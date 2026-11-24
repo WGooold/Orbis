@@ -65,3 +65,6 @@ aqtinstall.log
 *.tar.gz
 *.orbis-build.json
 *.pi-remote-build.json
+
+# Private Relay telemetry implementation and deployment overlay
+/.private/relay-telemetry/
