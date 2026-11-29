@@ -208,6 +208,13 @@ export class ClaudeModsBridge {
   }
   statusOf(runtimeId: string): RuntimeMetadata["status"] | undefined { return this.#sessions.get(runtimeId)?.runtime.status; }
   runtimeMetadata(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => session.runtime); }
+  processIdentities(): ReadonlyMap<string, ClaudeProcessIdentity> {
+    const entries: [string, ClaudeProcessIdentity][] = [];
+    for (const [runtimeId, session] of this.#sessions) {
+      if (session.process !== undefined) entries.push([runtimeId, session.process]);
+    }
+    return new Map(entries);
+  }
   findLaunch(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined {
     // Old plugins repeat the process environment's launchId after /clear or /resume.
     // Only the durable native identity can authorize recovering a timed-out launch.

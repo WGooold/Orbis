@@ -1,0 +1,951 @@
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
+import type {
+  AgentKind,
+  HostResourceAction,
+  HostResourceSnapshot,
+  HostResourcesActionResultMessage,
+  HostSelfSlice,
+  ManagedProcessItem,
+  ManagedProcessKind,
+  SessionResourceItem,
+  SharedServiceResourceItem,
+  WorkspaceResourceGroup,
+} from "@orbis/protocol";
+import { preserveDshDesktop } from "./desktop-shutdown.js";
+import {
+  isProcessChild,
+  processCommand,
+  processTable,
+  sameProcess,
+  stopOwnedProcesses,
+  type ProcessIdentity,
+} from "./owned-processes.js";
+import {
+  HostResourceCollector,
+  type HostSystemSample,
+  type SampledProcess,
+} from "./resource-collector.js";
+import type { SessionSpawner } from "./spawner.js";
+
+const UNATTRIBUTED_WORKSPACE_ID = "__unattributed__";
+const HISTORY_LIMIT = 20;
+const MAX_WORKSPACES = 64;
+const MAX_SESSIONS_PER_WORKSPACE = 64;
+const MAX_PROCESSES_PER_WORKSPACE = 64;
+const MAX_FLAT_PROCESSES = 128;
+const MAX_SHARED_SERVICES = 24;
+
+export type ResourceRuntimeSource = {
+  runtimeId: string;
+  sessionId: string | null;
+  agentKind: AgentKind;
+  title: string;
+  cwd: string;
+  status: "idle" | "running" | "starting" | "error";
+  pid?: number | undefined;
+  ownedProcess?: boolean | undefined;
+  canCloseSession?: boolean | undefined;
+  startedAt?: number | undefined;
+};
+
+export type ResourceSharedServiceSource = {
+  id: string;
+  agentKind: AgentKind;
+  label: string;
+  pid: number | null;
+  status: "running" | "starting" | "attached";
+  ownedProcess: boolean;
+  canTerminate: boolean;
+  canRestart: boolean;
+};
+
+export type HostResourceManagerOptions = {
+  collector?: HostResourceCollector;
+  hostCorePid?: number;
+  desktopUiPid?: number | undefined;
+  stateDir?: string | undefined;
+  spawner?: SessionSpawner | undefined;
+  runtimes?: () => readonly ResourceRuntimeSource[];
+  sharedServices?: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
+  closeSession?: (target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }) => Promise<boolean>;
+  restartService?: (serviceId: string) => Promise<boolean>;
+  terminateService?: (serviceId: string) => Promise<boolean>;
+  readProcessCommand?: (pid: number) => Promise<string>;
+  stopProcesses?: (
+    owned: ProcessIdentity[],
+    preserve?: (rows: ProcessIdentity[]) => Promise<readonly ProcessIdentity[]>,
+  ) => Promise<void>;
+  liveProcessTable?: () => Promise<ProcessIdentity[]>;
+};
+
+type OwnedRootRecord = {
+  targetId: string;
+  identity: ProcessIdentity;
+  label: string;
+  command: string;
+  cwd: string | null;
+  agentKind: AgentKind | null;
+  sessionId: string | null;
+  sessionTitle: string | null;
+  startedAt?: number | undefined;
+  source: "spawner" | "claude" | "service" | "registered";
+};
+
+type SubtreeMetrics = {
+  pidCount: number;
+  cpuPercent: number;
+  memoryBytes: number;
+  privateBytes?: number | undefined;
+};
+
+export function buildProcessTargetId(identity: Pick<ProcessIdentity, "pid" | "started" | "executable">): string {
+  const digest = createHash("sha256")
+    .update(`${identity.pid}\0${identity.started}\0${identity.executable}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `proc:${identity.pid}:${digest}`;
+}
+
+function normalizeWorkspacePath(cwd: string | null | undefined): string | null {
+  const trimmed = cwd?.trim();
+  if (!trimmed) return null;
+  const unified = trimmed.replace(/[\\/]+$/u, "");
+  return unified || trimmed;
+}
+
+function workspaceDisplayName(cwd: string): string {
+  const normalized = cwd.replaceAll("\\", "/").replace(/\/+$/u, "");
+  if (!normalized || normalized === "/") return "/";
+  return basename(normalized) || normalized;
+}
+
+function roundCpu(value: number): number {
+  return Math.round(Math.max(0, value) * 10) / 10;
+}
+
+function pushHistory(map: Map<string, number[]>, key: string, bytes: number): number[] {
+  const existing = map.get(key) ?? [];
+  existing.push(Math.max(0, Math.round(bytes)));
+  if (existing.length > HISTORY_LIMIT) {
+    existing.splice(0, existing.length - HISTORY_LIMIT);
+  }
+  map.set(key, existing);
+  return [...existing];
+}
+
+function computeSubtree(
+  rootPid: number,
+  byPid: ReadonlyMap<number, SampledProcess>,
+  childrenByPid: ReadonlyMap<number, readonly SampledProcess[]>,
+  excludedRoots: ReadonlySet<number>,
+): SubtreeMetrics {
+  const root = byPid.get(rootPid);
+  if (!root) return { pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
+  const visited = new Set<number>([rootPid]);
+  const queue: SampledProcess[] = [root];
+  let cpuPercent = 0;
+  let memoryBytes = 0;
+  let privateBytes = 0;
+  let hasPrivate = false;
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    cpuPercent += current.cpuPercent;
+    memoryBytes += current.memoryBytes;
+    if (current.privateBytes !== undefined) {
+      privateBytes += current.privateBytes;
+      hasPrivate = true;
+    }
+    for (const child of childrenByPid.get(current.pid) ?? []) {
+      if (visited.has(child.pid) || excludedRoots.has(child.pid)) continue;
+      visited.add(child.pid);
+      queue.push(child);
+    }
+  }
+
+  return {
+    pidCount: visited.size,
+    cpuPercent: roundCpu(cpuPercent),
+    memoryBytes: Math.max(0, Math.round(memoryBytes)),
+    ...(hasPrivate ? { privateBytes: Math.max(0, Math.round(privateBytes)) } : {}),
+  };
+}
+
+export class HostResourceManager {
+  readonly #collector: HostResourceCollector;
+  readonly #hostCorePid: number;
+  readonly #desktopUiPid: number | undefined;
+  readonly #stateDir: string | undefined;
+  readonly #spawner: SessionSpawner | undefined;
+  readonly #runtimes: () => readonly ResourceRuntimeSource[];
+  readonly #sharedServices: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
+  readonly #closeSession: ((target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }) => Promise<boolean>) | undefined;
+  readonly #restartService: ((serviceId: string) => Promise<boolean>) | undefined;
+  readonly #terminateService: ((serviceId: string) => Promise<boolean>) | undefined;
+  readonly #readCommand: (pid: number) => Promise<string>;
+  readonly #stopProcesses: (
+    owned: ProcessIdentity[],
+    preserve?: (rows: ProcessIdentity[]) => Promise<readonly ProcessIdentity[]>,
+  ) => Promise<void>;
+  readonly #liveTable: () => Promise<ProcessIdentity[]>;
+  readonly #ownedRoots = new Map<number, OwnedRootRecord>();
+  readonly #commandCache = new Map<string, string>();
+  readonly #workspaceHistory = new Map<string, number[]>();
+  readonly #hostHistory = new Map<string, number[]>();
+
+  constructor(options: HostResourceManagerOptions = {}) {
+    this.#collector = options.collector ?? new HostResourceCollector();
+    this.#hostCorePid = options.hostCorePid ?? process.pid;
+    this.#desktopUiPid = options.desktopUiPid && options.desktopUiPid > 1 && options.desktopUiPid !== this.#hostCorePid
+      ? options.desktopUiPid
+      : undefined;
+    this.#stateDir = options.stateDir;
+    this.#spawner = options.spawner;
+    this.#runtimes = options.runtimes ?? (() => []);
+    this.#sharedServices = options.sharedServices ?? (() => []);
+    this.#closeSession = options.closeSession;
+    this.#restartService = options.restartService;
+    this.#terminateService = options.terminateService;
+    this.#readCommand = options.readProcessCommand ?? (pid => processCommand(pid).catch(() => ""));
+    this.#stopProcesses = options.stopProcesses ?? ((owned, preserve) => stopOwnedProcesses(owned, undefined, preserve));
+    this.#liveTable = options.liveProcessTable ?? processTable;
+  }
+
+  /** Register an externally launched but Orbis-owned process (e.g. a local terminal agent). */
+  registerOwnedProcess(input: {
+    identity: ProcessIdentity;
+    label?: string;
+    cwd?: string | null;
+    agentKind?: AgentKind | null;
+    sessionId?: string | null;
+    startedAt?: number;
+  }): void {
+    const { identity } = input;
+    if (identity.pid <= 1 || identity.pid === this.#hostCorePid || identity.pid === this.#desktopUiPid) return;
+    const targetId = buildProcessTargetId(identity);
+    this.#ownedRoots.set(identity.pid, {
+      targetId,
+      identity,
+      label: input.label?.trim() || identity.executable,
+      command: identity.executable.slice(0, 256),
+      cwd: normalizeWorkspacePath(input.cwd),
+      agentKind: input.agentKind ?? null,
+      sessionId: input.sessionId ?? null,
+      sessionTitle: null,
+      ...(input.startedAt === undefined ? {} : { startedAt: input.startedAt }),
+      source: "registered",
+    });
+  }
+
+  async readSnapshot(forceFresh = false): Promise<HostResourceSnapshot> {
+    if (forceFresh) this.#collector.invalidate();
+    const [sample, serviceSources] = await Promise.all([
+      this.#collector.sample(forceFresh ? 0 : 900),
+      Promise.resolve(this.#sharedServices()),
+    ]);
+    return this.#buildSnapshot(sample, serviceSources);
+  }
+
+  async executeAction(requestId: string, action: HostResourceAction): Promise<HostResourcesActionResultMessage> {
+    try {
+      let terminatedCount = 0;
+      // Ensure `#ownedRoots` is reconciled against the current live system before acting.
+      const currentSnapshot = await this.readSnapshot(false);
+
+      switch (action.kind) {
+        case "terminate_process": {
+          terminatedCount = await this.#terminateOwnedTargets([{ targetId: action.targetId, pid: action.pid }]);
+          break;
+        }
+        case "terminate_processes": {
+          terminatedCount = await this.#terminateOwnedTargets(action.targets);
+          break;
+        }
+        case "terminate_session": {
+          terminatedCount = await this.#terminateSessionItem(currentSnapshot, action);
+          break;
+        }
+        case "cleanup_orphans": {
+          const orphanTargets = currentSnapshot.processes
+            .filter(item => item.isOrphan && item.canTerminate)
+            .map(item => ({ targetId: item.id, pid: item.pid }));
+          terminatedCount = orphanTargets.length > 0 ? await this.#terminateOwnedTargets(orphanTargets) : 0;
+          break;
+        }
+        case "terminate_all_managed": {
+          const processTargets = currentSnapshot.processes
+            .filter(item => item.canTerminate && item.kind !== "service")
+            .map(item => ({ targetId: item.id, pid: item.pid }));
+          if (processTargets.length > 0) {
+            terminatedCount += await this.#terminateOwnedTargets(processTargets);
+          }
+          if (this.#closeSession) {
+            for (const ws of currentSnapshot.workspaces) {
+              for (const session of ws.sessions) {
+                if (session.canTerminate && session.terminateMode === "session" && session.runtimeId) {
+                  const closed = await this.#closeSession({
+                    runtimeId: session.runtimeId,
+                    sessionId: session.sessionId,
+                    agentKind: session.agentKind,
+                  }).catch(() => false);
+                  if (closed) terminatedCount += 1;
+                }
+              }
+            }
+          }
+          break;
+        }
+        case "restart_service": {
+          if (!this.#restartService) throw new Error("当前运行模式不支持重启该后台服务");
+          const ok = await this.#restartService(action.serviceId);
+          if (!ok) throw new Error("重启后台服务未完成，请稍后重试");
+          terminatedCount = 1;
+          break;
+        }
+        case "terminate_service": {
+          const svc = currentSnapshot.sharedServices.find(item => item.id === action.serviceId);
+          if (!svc || !svc.canTerminate) throw new Error("该服务不受 Orbis 托管，无法直接结束");
+          if (this.#terminateService) {
+            const ok = await this.#terminateService(action.serviceId);
+            if (!ok) throw new Error("结束后台服务未完成，请稍后重试");
+            terminatedCount = 1;
+          } else if (svc.pid !== null) {
+            const owned = this.#ownedRoots.get(svc.pid);
+            if (!owned) throw new Error("无法核对后台服务进程身份");
+            terminatedCount = await this.#terminateOwnedTargets([{ targetId: owned.targetId, pid: svc.pid }]);
+          }
+          break;
+        }
+      }
+
+      const snapshot = await this.readSnapshot(true);
+      return {
+        type: "host.resources.result",
+        requestId,
+        ok: true,
+        terminatedCount,
+        snapshot,
+      };
+    } catch (error) {
+      const snapshot = await this.readSnapshot(true).catch(() => undefined);
+      return {
+        type: "host.resources.result",
+        requestId,
+        ok: false,
+        terminatedCount: 0,
+        error: (error instanceof Error ? error.message : String(error)).slice(0, 512),
+        ...(snapshot === undefined ? {} : { snapshot }),
+      };
+    }
+  }
+
+  async #terminateSessionItem(
+    snapshot: HostResourceSnapshot,
+    action: Extract<HostResourceAction, { kind: "terminate_session" }>,
+  ): Promise<number> {
+    const allSessions = snapshot.workspaces.flatMap(ws => ws.sessions);
+    const matched = allSessions.find(item => item.id === action.sessionItemId)
+      ?? (action.runtimeId ? allSessions.find(item => item.runtimeId === action.runtimeId) : undefined);
+    if (!matched || !matched.canTerminate) {
+      throw new Error("该会话已结束或不支持直接关闭");
+    }
+    if (matched.terminateMode === "process" && matched.pid !== null) {
+      const owned = this.#ownedRoots.get(matched.pid);
+      if (owned) {
+        const count = await this.#terminateOwnedTargets([{ targetId: owned.targetId, pid: matched.pid }]);
+        if (matched.runtimeId && this.#closeSession) {
+          await this.#closeSession({
+            runtimeId: matched.runtimeId,
+            sessionId: matched.sessionId,
+            agentKind: matched.agentKind,
+          }).catch(() => false);
+        }
+        return count;
+      }
+    }
+    if (matched.runtimeId && this.#closeSession) {
+      const ok = await this.#closeSession({
+        runtimeId: matched.runtimeId,
+        sessionId: matched.sessionId,
+        agentKind: matched.agentKind,
+      });
+      if (!ok) throw new Error("关闭会话未完成，请在电脑端检查会话状态");
+      return 1;
+    }
+    throw new Error("无法定位可安全结束的会话进程");
+  }
+
+  async #terminateOwnedTargets(targets: readonly { targetId: string; pid: number }[]): Promise<number> {
+    const liveRows = await this.#liveTable();
+    const byPid = new Map(liveRows.map(row => [row.pid, row]));
+    const verified: ProcessIdentity[] = [];
+
+    for (const target of targets) {
+      if (target.pid <= 1 || target.pid === this.#hostCorePid || target.pid === this.#desktopUiPid) {
+        throw new Error("拒绝结束 Orbis 核心或界面进程");
+      }
+      const owned = this.#ownedRoots.get(target.pid);
+      if (!owned || owned.targetId !== target.targetId) {
+        continue;
+      }
+      const current = byPid.get(target.pid);
+      if (!current || !sameProcess(owned.identity, current)) {
+        this.#ownedRoots.delete(target.pid);
+        this.#spawner?.forget(target.pid);
+        continue;
+      }
+      verified.push(owned.identity);
+    }
+
+    if (verified.length === 0) return 0;
+
+    const ownedMap = new Map(verified.map(row => [row.pid, row]));
+    const preserve = this.#stateDir
+      ? preserveDshDesktop(this.#stateDir, ownedMap, undefined, this.#readCommand)
+      : undefined;
+
+    await this.#stopProcesses(verified, preserve);
+    for (const row of verified) {
+      this.#ownedRoots.delete(row.pid);
+      this.#spawner?.forget(row.pid);
+    }
+    this.#collector.invalidate();
+    return verified.length;
+  }
+
+  async #buildSnapshot(
+    sample: HostSystemSample,
+    serviceSources: readonly ResourceSharedServiceSource[],
+  ): Promise<HostResourceSnapshot> {
+    const byPid = new Map<number, SampledProcess>();
+    for (const proc of sample.processes) {
+      byPid.set(proc.pid, proc);
+    }
+
+    const childrenByPid = new Map<number, SampledProcess[]>();
+    for (const proc of sample.processes) {
+      const parent = byPid.get(proc.parent);
+      if (parent && isProcessChild(parent, proc)) {
+        const list = childrenByPid.get(parent.pid) ?? [];
+        list.push(proc);
+        childrenByPid.set(parent.pid, list);
+      }
+    }
+
+    // Prune stale owned roots whose OS process exited or had its PID recycled.
+    for (const [pid, record] of this.#ownedRoots) {
+      const live = byPid.get(pid);
+      if (!live || !sameProcess(record.identity, live)) {
+        this.#ownedRoots.delete(pid);
+        this.#commandCache.delete(record.targetId);
+      }
+    }
+    if (this.#commandCache.size > 256) {
+      this.#commandCache.clear();
+    }
+
+    const runtimeList = this.#runtimes();
+    const spawnedList = this.#spawner?.running ?? [];
+
+    // Register / refresh owned roots from SessionSpawner.
+    for (const spawned of spawnedList) {
+      const live = byPid.get(spawned.pid);
+      if (!live || spawned.pid === this.#hostCorePid || spawned.pid === this.#desktopUiPid) continue;
+      const targetId = buildProcessTargetId(live);
+      const command = await this.#cachedCommand(targetId, live);
+      this.#ownedRoots.set(live.pid, {
+        targetId,
+        identity: { pid: live.pid, parent: live.parent, started: live.started, executable: live.executable },
+        label: live.label || spawned.agentKind,
+        command,
+        cwd: normalizeWorkspacePath(spawned.cwd),
+        agentKind: spawned.agentKind,
+        sessionId: spawned.sessionId ?? null,
+        sessionTitle: null,
+        startedAt: spawned.startedAt,
+        source: "spawner",
+      });
+    }
+
+    // Register / refresh owned roots from runtime sources (e.g., Claude Code Mods verified PID).
+    for (const rt of runtimeList) {
+      if (rt.pid === undefined || !rt.ownedProcess) continue;
+      const live = byPid.get(rt.pid);
+      if (!live || rt.pid === this.#hostCorePid || rt.pid === this.#desktopUiPid) continue;
+      const targetId = buildProcessTargetId(live);
+      const command = await this.#cachedCommand(targetId, live);
+      const prior = this.#ownedRoots.get(live.pid);
+      this.#ownedRoots.set(live.pid, {
+        targetId,
+        identity: { pid: live.pid, parent: live.parent, started: live.started, executable: live.executable },
+        label: live.label || rt.agentKind,
+        command,
+        cwd: normalizeWorkspacePath(rt.cwd) ?? prior?.cwd ?? null,
+        agentKind: rt.agentKind,
+        sessionId: rt.sessionId ?? prior?.sessionId ?? null,
+        sessionTitle: rt.title,
+        ...(rt.startedAt !== undefined ? { startedAt: rt.startedAt } : prior?.startedAt !== undefined ? { startedAt: prior.startedAt } : {}),
+        source: prior?.source ?? "claude",
+      });
+    }
+
+    // Register / refresh owned shared service roots.
+    for (const svc of serviceSources) {
+      if (svc.pid === null || !svc.ownedProcess) continue;
+      const live = byPid.get(svc.pid);
+      if (!live || svc.pid === this.#hostCorePid || svc.pid === this.#desktopUiPid) continue;
+      const targetId = buildProcessTargetId(live);
+      const command = await this.#cachedCommand(targetId, live);
+      this.#ownedRoots.set(live.pid, {
+        targetId,
+        identity: { pid: live.pid, parent: live.parent, started: live.started, executable: live.executable },
+        label: svc.label,
+        command,
+        cwd: null,
+        agentKind: svc.agentKind,
+        sessionId: null,
+        sessionTitle: null,
+        source: "service",
+      });
+    }
+
+    // Collect all claimed non-Host roots so Host Core / Desktop UI subtrees never double-count them.
+    const nonHostRootPids = new Set<number>();
+    for (const pid of this.#ownedRoots.keys()) nonHostRootPids.add(pid);
+    for (const rt of runtimeList) if (rt.pid !== undefined && byPid.has(rt.pid)) nonHostRootPids.add(rt.pid);
+    for (const svc of serviceSources) if (svc.pid !== null && byPid.has(svc.pid)) nonHostRootPids.add(svc.pid);
+
+    // 1. Build Host Self breakdown (`桌面界面` + `Host 核心` + `辅助子进程`).
+    const hostSelf = this.#computeHostSelf(byPid, childrenByPid, nonHostRootPids);
+
+    // 2. Build Shared Services list.
+    const activeServicePids = new Set<number>();
+    const sharedServices: SharedServiceResourceItem[] = [];
+    for (const svc of serviceSources.slice(0, MAX_SHARED_SERVICES)) {
+      const hasLivePid = svc.pid !== null && byPid.has(svc.pid);
+      if (hasLivePid && svc.pid !== null) activeServicePids.add(svc.pid);
+      const otherRoots = new Set<number>();
+      for (const candidate of nonHostRootPids) {
+        if (candidate !== svc.pid) otherRoots.add(candidate);
+      }
+      const metrics = hasLivePid && svc.pid !== null
+        ? computeSubtree(svc.pid, byPid, childrenByPid, otherRoots)
+        : { pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
+      sharedServices.push({
+        id: svc.id,
+        agentKind: svc.agentKind,
+        label: svc.label.slice(0, 128),
+        pid: hasLivePid ? svc.pid : null,
+        pidCount: metrics.pidCount,
+        status: svc.status,
+        cpuPercent: metrics.cpuPercent,
+        memoryBytes: metrics.memoryBytes,
+        ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
+        canTerminate: svc.canTerminate && (svc.ownedProcess || Boolean(this.#terminateService)),
+        canRestart: svc.canRestart && Boolean(this.#restartService),
+      });
+    }
+
+    // 3. Match runtimes & spawned processes to build Sessions and ManagedProcesses.
+    const activeSessionPids = new Set<number>();
+    const activeSessionIds = new Set<string>();
+    const sessionsByWorkspace = new Map<string, SessionResourceItem[]>();
+
+    // Map sessionId -> spawned record so loopback Pi runtimes inherit their spawned PID!
+    const spawnedBySessionId = new Map<string, typeof spawnedList[number]>();
+    for (const sp of spawnedList) {
+      if (sp.sessionId && byPid.has(sp.pid)) {
+        spawnedBySessionId.set(sp.sessionId, sp);
+      }
+    }
+
+    const representedSpawnPids = new Set<number>();
+    for (const rt of runtimeList) {
+      if (rt.sessionId) activeSessionIds.add(rt.sessionId);
+      const matchedSpawn = rt.pid === undefined && rt.sessionId ? spawnedBySessionId.get(rt.sessionId) : undefined;
+      const effectivePid = rt.pid ?? matchedSpawn?.pid ?? null;
+      const hasLivePid = effectivePid !== null && byPid.has(effectivePid);
+      const pid = hasLivePid ? effectivePid : null;
+      if (pid !== null) {
+        activeSessionPids.add(pid);
+        representedSpawnPids.add(pid);
+        const existingOwned = this.#ownedRoots.get(pid);
+        if (existingOwned) {
+          existingOwned.sessionTitle = rt.title;
+          if (!existingOwned.sessionId && rt.sessionId) existingOwned.sessionId = rt.sessionId;
+          if (!existingOwned.cwd && rt.cwd) existingOwned.cwd = normalizeWorkspacePath(rt.cwd);
+        }
+      }
+
+      const otherRoots = new Set<number>();
+      for (const candidate of nonHostRootPids) {
+        if (candidate !== pid) otherRoots.add(candidate);
+      }
+      // Do not fold a shared daemon's whole memory into every thread running inside that shared daemon.
+      const isSharedDaemonPid = pid !== null && activeServicePids.has(pid);
+      const metrics = pid !== null && !isSharedDaemonPid
+        ? computeSubtree(pid, byPid, childrenByPid, otherRoots)
+        : { pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
+
+      const ownsOsProcess = pid !== null && !isSharedDaemonPid && this.#ownedRoots.has(pid);
+      const canCloseViaSession = Boolean(rt.canCloseSession && this.#closeSession);
+      const terminateMode = ownsOsProcess ? "process" : canCloseViaSession ? "session" : "none";
+
+      const workspaceCwd = normalizeWorkspacePath(rt.cwd) ?? UNATTRIBUTED_WORKSPACE_ID;
+      const list = sessionsByWorkspace.get(workspaceCwd) ?? [];
+      if (list.length < MAX_SESSIONS_PER_WORKSPACE) {
+        list.push({
+          id: `session:${rt.runtimeId}`,
+          runtimeId: rt.runtimeId,
+          sessionId: rt.sessionId,
+          agentKind: rt.agentKind,
+          title: (rt.title.trim() || rt.agentKind).slice(0, 256),
+          cwd: rt.cwd || "/",
+          status: rt.status,
+          pid: isSharedDaemonPid ? null : pid,
+          pidCount: metrics.pidCount,
+          cpuPercent: metrics.cpuPercent,
+          memoryBytes: metrics.memoryBytes,
+          ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
+          ...(rt.startedAt !== undefined
+            ? { startedAt: rt.startedAt }
+            : matchedSpawn?.startedAt !== undefined ? { startedAt: matchedSpawn.startedAt } : {}),
+          canTerminate: terminateMode !== "none",
+          terminateMode,
+        });
+        sessionsByWorkspace.set(workspaceCwd, list);
+      }
+    }
+
+    // Spawned processes that have NOT yet connected a runtime (starting / standalone TUI) still appear as session rows or process rows!
+    for (const sp of spawnedList) {
+      if (representedSpawnPids.has(sp.pid) || !byPid.has(sp.pid)) continue;
+      if (sp.sessionId && activeSessionIds.has(sp.sessionId)) continue;
+      // Treat freshly spawned (<15s) TUI/headless agent as "starting" session; older disconnected ones become orphan processes!
+      const ageMs = sample.timestamp - sp.startedAt;
+      if (ageMs < 15_000) {
+        activeSessionPids.add(sp.pid);
+        const otherRoots = new Set<number>();
+        for (const candidate of nonHostRootPids) if (candidate !== sp.pid) otherRoots.add(candidate);
+        const metrics = computeSubtree(sp.pid, byPid, childrenByPid, otherRoots);
+        const workspaceCwd = normalizeWorkspacePath(sp.cwd) ?? UNATTRIBUTED_WORKSPACE_ID;
+        const list = sessionsByWorkspace.get(workspaceCwd) ?? [];
+        if (list.length < MAX_SESSIONS_PER_WORKSPACE) {
+          list.push({
+            id: `spawn:${sp.pid}`,
+            runtimeId: null,
+            sessionId: sp.sessionId ?? null,
+            agentKind: sp.agentKind,
+            title: `${sp.agentKind.toUpperCase()} (${sp.spawnMode === "tui" ? "终端" : "后台"})`,
+            cwd: sp.cwd,
+            status: "starting",
+            pid: sp.pid,
+            pidCount: metrics.pidCount,
+            cpuPercent: metrics.cpuPercent,
+            memoryBytes: metrics.memoryBytes,
+            ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
+            startedAt: sp.startedAt,
+            canTerminate: this.#ownedRoots.has(sp.pid),
+            terminateMode: this.#ownedRoots.has(sp.pid) ? "process" : "none",
+          });
+          sessionsByWorkspace.set(workspaceCwd, list);
+        }
+      }
+    }
+
+    // 4. Build ManagedProcessItem[] across all owned roots (both bound & orphan) for the `进程` tab and workspace trees.
+    const processesByWorkspace = new Map<string, ManagedProcessItem[]>();
+    const allManagedProcesses: ManagedProcessItem[] = [];
+    let orphanCount = 0;
+
+    for (const [pid, owned] of this.#ownedRoots) {
+      const live = byPid.get(pid);
+      if (!live) continue;
+      const otherRoots = new Set<number>();
+      for (const candidate of nonHostRootPids) if (candidate !== pid) otherRoots.add(candidate);
+      const metrics = computeSubtree(pid, byPid, childrenByPid, otherRoots);
+
+      const isService = activeServicePids.has(pid) || owned.source === "service";
+      const isBoundSession = activeSessionPids.has(pid)
+        || (owned.sessionId !== null && activeSessionIds.has(owned.sessionId));
+      const isOrphan = !isService && !isBoundSession;
+      if (isOrphan) orphanCount += 1;
+
+      const kind: ManagedProcessKind = isService
+        ? "service"
+        : isOrphan
+          ? "orphan"
+          : owned.source === "spawner"
+            ? "terminal"
+            : "agent";
+
+      const procItem: ManagedProcessItem = {
+        id: owned.targetId,
+        pid,
+        ppid: live.parent,
+        label: owned.label.slice(0, 128),
+        command: (owned.command || live.executable).slice(0, 256),
+        cwd: owned.cwd,
+        agentKind: owned.agentKind,
+        sessionId: owned.sessionId,
+        sessionTitle: isBoundSession ? (owned.sessionTitle ?? null) : null,
+        kind,
+        isOrphan,
+        pidCount: Math.max(1, metrics.pidCount),
+        cpuPercent: metrics.cpuPercent,
+        memoryBytes: metrics.memoryBytes,
+        ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
+        ...(owned.startedAt === undefined ? {} : { startedAt: owned.startedAt }),
+        canTerminate: !isService || sharedServices.some(s => s.pid === pid && s.canTerminate),
+      };
+
+      allManagedProcesses.push(procItem);
+
+      // In the `资源` workspace tree, avoid duplicating processes already shown as active session rows,
+      // unless they are orphan / standalone terminal processes!
+      if (!isService && !activeSessionPids.has(pid)) {
+        const wsKey = owned.cwd ?? UNATTRIBUTED_WORKSPACE_ID;
+        const wsProcs = processesByWorkspace.get(wsKey) ?? [];
+        if (wsProcs.length < MAX_PROCESSES_PER_WORKSPACE) {
+          wsProcs.push(procItem);
+          processesByWorkspace.set(wsKey, wsProcs);
+        }
+      }
+    }
+
+    allManagedProcesses.sort((a, b) => {
+      if (a.isOrphan !== b.isOrphan) return a.isOrphan ? -1 : 1;
+      if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+      return b.cpuPercent - a.cpuPercent;
+    });
+
+    // 5. Assemble WorkspaceResourceGroup[] with deduplicated metrics and Sparkline history.
+    const workspaceKeys = new Set<string>([
+      ...sessionsByWorkspace.keys(),
+      ...processesByWorkspace.keys(),
+    ]);
+    const workspaces: WorkspaceResourceGroup[] = [];
+
+    for (const wsKey of workspaceKeys) {
+      const sessions = (sessionsByWorkspace.get(wsKey) ?? []).sort((a, b) => b.memoryBytes - a.memoryBytes);
+      const processes = (processesByWorkspace.get(wsKey) ?? []).sort((a, b) => b.memoryBytes - a.memoryBytes);
+      if (sessions.length === 0 && processes.length === 0) continue;
+
+      let cpuPercent = 0;
+      let memoryBytes = 0;
+      let privateBytes = 0;
+      let hasPrivate = false;
+      const countedPids = new Set<number>();
+
+      for (const s of sessions) {
+        if (s.pid !== null) {
+          if (countedPids.has(s.pid)) continue;
+          countedPids.add(s.pid);
+        }
+        cpuPercent += s.cpuPercent;
+        memoryBytes += s.memoryBytes;
+        if (s.privateBytes !== undefined) {
+          privateBytes += s.privateBytes;
+          hasPrivate = true;
+        }
+      }
+      for (const p of processes) {
+        if (countedPids.has(p.pid)) continue;
+        countedPids.add(p.pid);
+        cpuPercent += p.cpuPercent;
+        memoryBytes += p.memoryBytes;
+        if (p.privateBytes !== undefined) {
+          privateBytes += p.privateBytes;
+          hasPrivate = true;
+        }
+      }
+
+      const isUnattributed = wsKey === UNATTRIBUTED_WORKSPACE_ID;
+      const history = pushHistory(this.#workspaceHistory, wsKey, memoryBytes);
+      workspaces.push({
+        id: wsKey,
+        cwd: isUnattributed ? "" : wsKey,
+        name: isUnattributed ? "unattributed" : workspaceDisplayName(wsKey),
+        isUnattributed,
+        cpuPercent: roundCpu(cpuPercent),
+        memoryBytes,
+        ...(hasPrivate ? { privateBytes } : {}),
+        history,
+        sessions,
+        processes,
+      });
+    }
+
+    workspaces.sort((a, b) => {
+      if (a.isUnattributed !== b.isUnattributed) return a.isUnattributed ? 1 : -1;
+      if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+      return a.name.localeCompare(b.name);
+    });
+
+    // Prune stale workspace history keys so memory stays strictly bounded.
+    for (const key of this.#workspaceHistory.keys()) {
+      if (!workspaceKeys.has(key)) this.#workspaceHistory.delete(key);
+    }
+
+    // 6. Compute Owner Split & System Memory Summary (Orca 3-way split: Host / Agent / Terminal).
+    const hostBytes = hostSelf.total.memoryBytes;
+    let agentBytes = 0;
+    let terminalBytes = 0;
+    let trackedCommitted = hostSelf.total.privateBytes ?? 0;
+    let hasCommitted = hostSelf.total.privateBytes !== undefined;
+    let totalCpuPercent = hostSelf.total.cpuPercent;
+
+    const splitCountedPids = new Set<number>();
+    for (const svc of sharedServices) {
+      if (svc.pid !== null) {
+        if (splitCountedPids.has(svc.pid)) continue;
+        splitCountedPids.add(svc.pid);
+      }
+      agentBytes += svc.memoryBytes;
+      totalCpuPercent += svc.cpuPercent;
+      if (svc.privateBytes !== undefined) {
+        trackedCommitted += svc.privateBytes;
+        hasCommitted = true;
+      }
+    }
+    for (const ws of workspaces) {
+      for (const s of ws.sessions) {
+        if (s.pid !== null) {
+          if (splitCountedPids.has(s.pid)) continue;
+          splitCountedPids.add(s.pid);
+        }
+        agentBytes += s.memoryBytes;
+        totalCpuPercent += s.cpuPercent;
+        if (s.privateBytes !== undefined) {
+          trackedCommitted += s.privateBytes;
+          hasCommitted = true;
+        }
+      }
+      for (const p of ws.processes) {
+        if (splitCountedPids.has(p.pid)) continue;
+        splitCountedPids.add(p.pid);
+        terminalBytes += p.memoryBytes;
+        totalCpuPercent += p.cpuPercent;
+        if (p.privateBytes !== undefined) {
+          trackedCommitted += p.privateBytes;
+          hasCommitted = true;
+        }
+      }
+    }
+
+    const trackedBytes = hostBytes + agentBytes + terminalBytes;
+    const usedBytes = Math.max(0, sample.totalBytes - sample.availableBytes);
+    const usedRatio = Math.max(0, Math.min(1, sample.totalBytes > 0 ? usedBytes / sample.totalBytes : 0));
+
+    const truncated = workspaces.length > MAX_WORKSPACES || allManagedProcesses.length > MAX_FLAT_PROCESSES;
+
+    return {
+      timestamp: sample.timestamp,
+      platform: sample.platform,
+      summary: {
+        metricKind: sample.metricKind,
+        trackedBytes,
+        totalBytes: sample.totalBytes,
+        availableBytes: sample.availableBytes,
+        usedBytes,
+        usedRatio: Math.round(usedRatio * 1000) / 1000,
+        ...(hasCommitted ? { committedBytes: trackedCommitted } : {}),
+        cpuCores: sample.cpuCores,
+        totalCpuPercent: roundCpu(totalCpuPercent),
+        loadAvg1m: sample.loadAvg1m,
+        ownerSplit: {
+          hostBytes,
+          agentBytes,
+          terminalBytes,
+        },
+      },
+      hostSelf,
+      workspaces: workspaces.slice(0, MAX_WORKSPACES),
+      sharedServices,
+      processes: allManagedProcesses.slice(0, MAX_FLAT_PROCESSES),
+      orphanCount,
+      ...(truncated ? { truncated: true } : {}),
+    };
+  }
+
+  #computeHostSelf(
+    byPid: ReadonlyMap<number, SampledProcess>,
+    childrenByPid: ReadonlyMap<number, readonly SampledProcess[]>,
+    nonHostRootPids: ReadonlySet<number>,
+  ) {
+    const coreRow = byPid.get(this.#hostCorePid);
+    const uiCandidate = this.#desktopUiPid !== undefined ? byPid.get(this.#desktopUiPid) : undefined;
+    const validUi = uiCandidate && (!coreRow || isProcessChild(uiCandidate, coreRow)) ? uiCandidate : undefined;
+
+    const coreSlice: HostSelfSlice = coreRow
+      ? {
+          pid: coreRow.pid,
+          pidCount: 1,
+          cpuPercent: coreRow.cpuPercent,
+          memoryBytes: coreRow.memoryBytes,
+          ...(coreRow.privateBytes === undefined ? {} : { privateBytes: coreRow.privateBytes }),
+        }
+      : { pid: this.#hostCorePid, pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
+
+    // Helpers = descendants of Host Core that are NOT claimed by nonHostRootPids.
+    const coreSubtree = computeSubtree(this.#hostCorePid, byPid, childrenByPid, nonHostRootPids);
+    const helperPidCount = Math.max(0, coreSubtree.pidCount - coreSlice.pidCount);
+    const helperCpu = roundCpu(Math.max(0, coreSubtree.cpuPercent - coreSlice.cpuPercent));
+    const helperMem = Math.max(0, coreSubtree.memoryBytes - coreSlice.memoryBytes);
+    const helperPrivate = coreSubtree.privateBytes !== undefined
+      ? Math.max(0, coreSubtree.privateBytes - (coreSlice.privateBytes ?? 0))
+      : undefined;
+
+    const helpersSlice: HostSelfSlice = {
+      pidCount: helperPidCount,
+      cpuPercent: helperCpu,
+      memoryBytes: helperMem,
+      ...(helperPrivate === undefined ? {} : { privateBytes: helperPrivate }),
+    };
+
+    let uiSlice: HostSelfSlice | undefined;
+    if (validUi) {
+      const uiExcluded = new Set<number>(nonHostRootPids);
+      uiExcluded.add(this.#hostCorePid);
+      const uiMetrics = computeSubtree(validUi.pid, byPid, childrenByPid, uiExcluded);
+      uiSlice = {
+        pid: validUi.pid,
+        pidCount: uiMetrics.pidCount,
+        cpuPercent: uiMetrics.cpuPercent,
+        memoryBytes: uiMetrics.memoryBytes,
+        ...(uiMetrics.privateBytes === undefined ? {} : { privateBytes: uiMetrics.privateBytes }),
+      };
+    }
+
+    const totalMem = coreSlice.memoryBytes + helpersSlice.memoryBytes + (uiSlice?.memoryBytes ?? 0);
+    const totalCpu = roundCpu(coreSlice.cpuPercent + helpersSlice.cpuPercent + (uiSlice?.cpuPercent ?? 0));
+    const totalPids = coreSlice.pidCount + helpersSlice.pidCount + (uiSlice?.pidCount ?? 0);
+    const hasPrivate = coreSlice.privateBytes !== undefined || helpersSlice.privateBytes !== undefined || uiSlice?.privateBytes !== undefined;
+    const totalPrivate = (coreSlice.privateBytes ?? 0) + (helpersSlice.privateBytes ?? 0) + (uiSlice?.privateBytes ?? 0);
+
+    const history = pushHistory(this.#hostHistory, "host", totalMem);
+
+    return {
+      total: {
+        pidCount: totalPids,
+        cpuPercent: totalCpu,
+        memoryBytes: totalMem,
+        ...(hasPrivate ? { privateBytes: totalPrivate } : {}),
+      },
+      history,
+      ...(uiSlice === undefined ? {} : { ui: uiSlice }),
+      core: coreSlice,
+      helpers: helpersSlice,
+    };
+  }
+
+  async #cachedCommand(targetId: string, live: SampledProcess): Promise<string> {
+    const cached = this.#commandCache.get(targetId);
+    if (cached !== undefined) return cached;
+    const raw = await this.#readCommand(live.pid);
+    const cleaned = (raw.trim() || live.executable).slice(0, 256);
+    this.#commandCache.set(targetId, cleaned);
+    return cleaned;
+  }
+}

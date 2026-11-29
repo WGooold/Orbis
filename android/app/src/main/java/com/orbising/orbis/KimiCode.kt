@@ -28,6 +28,7 @@ internal fun deviceAgentFeatures(ready: JsonObject): List<String> {
         RUNTIME_CLOSE_FEATURE,
         RUNTIME_VIEW_CLOSE_FEATURE,
         CODEX_UNIFIED_HISTORY,
+        HOST_FEATURE_RESOURCES,
     ).filter { it in advertised }
 }
 

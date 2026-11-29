@@ -142,6 +142,10 @@ export class CodexAppServer {
     return this.#options.mode ?? "owned";
   }
 
+  get pid(): number | undefined {
+    return this.#child?.pid;
+  }
+
   /** Exact CLI entry used by the app-server, for TUI attach on Windows. */
   get codexCommand(): CodexCommand | undefined {
     return this.#codexCommand;

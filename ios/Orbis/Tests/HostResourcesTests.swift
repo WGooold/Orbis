@@ -1,0 +1,184 @@
+import Foundation
+import Testing
+@testable import OrbisCore
+
+@Suite("Host resource manager protocol and store integration")
+@MainActor
+struct HostResourcesTests {
+    private final class Storage: SecureStorage {
+        var hosts = [HostPairing(
+            hostId: "host-1",
+            hostName: "Test Mac",
+            hostPub: "test-public-key",
+            pskRoot: Base64URL.encode(Data(repeating: 1, count: 32)),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "test-device", credential: "test-only"),
+            lan: []
+        )]
+        func deviceIdentity() throws -> DeviceIdentity { .generate() }
+        func savePairings(_ pairings: [HostPairing]) throws { hosts = pairings }
+        func pairings() -> [HostPairing] { hosts }
+    }
+
+    @MainActor
+    private final class Transport: OrbisTransport {
+        var sent: [[String: Any]] = []
+        var drain: (() async -> Void)?
+        var receive: (([String: Any], String?) -> Void)?
+        var state: ((ConnectionState, String?) -> Void)?
+        func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+            completion(.failure(PairingError.invalidQR))
+        }
+        func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+            self.receive = receive
+            self.state = state
+            state(.connecting, nil)
+        }
+        func disconnect() {}
+        func send(_ object: [String: Any]) -> Bool {
+            sent.append(object)
+            return true
+        }
+        func emit(_ object: [String: Any]) async {
+            receive?(object, "ctl")
+            await drain?()
+        }
+    }
+
+    private static var sampleSnapshotRaw: [String: Any] {
+        [
+            "timestamp": Int64(1_700_000_000_000),
+            "platform": "darwin",
+            "summary": [
+                "metricKind": "footprint",
+                "trackedBytes": Int64(536_870_912),
+                "totalBytes": Int64(17_179_869_184),
+                "availableBytes": Int64(8_589_934_592),
+                "usedBytes": Int64(8_589_934_592),
+                "usedRatio": 0.5,
+                "cpuCores": 8,
+                "totalCpuPercent": 12.4,
+                "loadAvg1m": 1.5,
+                "ownerSplit": [
+                    "hostBytes": Int64(134_217_728),
+                    "agentBytes": Int64(268_435_456),
+                    "terminalBytes": Int64(134_217_728),
+                ],
+            ],
+            "hostSelf": [
+                "total": ["pidCount": 2, "cpuPercent": 2.0, "memoryBytes": Int64(134_217_728)],
+                "history": [Int64(120_000_000), Int64(134_217_728)],
+                "core": ["pid": 200, "pidCount": 1, "cpuPercent": 1.5, "memoryBytes": Int64(100_000_000)],
+                "helpers": ["pidCount": 1, "cpuPercent": 0.5, "memoryBytes": Int64(34_217_728)],
+            ],
+            "workspaces": [
+                [
+                    "id": "/Users/dev/Orbis",
+                    "cwd": "/Users/dev/Orbis",
+                    "name": "Orbis",
+                    "isUnattributed": false,
+                    "cpuPercent": 10.4,
+                    "memoryBytes": Int64(268_435_456),
+                    "history": [Int64(250_000_000), Int64(268_435_456)],
+                    "sessions": [
+                        [
+                            "id": "session:pi-1",
+                            "runtimeId": "pi-1",
+                            "sessionId": "s-1",
+                            "agentKind": "pi",
+                            "title": "Resource Manager",
+                            "cwd": "/Users/dev/Orbis",
+                            "status": "running",
+                            "pid": 301,
+                            "pidCount": 1,
+                            "cpuPercent": 10.4,
+                            "memoryBytes": Int64(268_435_456),
+                            "canTerminate": true,
+                            "terminateMode": "process",
+                        ]
+                    ],
+                    "processes": [],
+                ]
+            ],
+            "sharedServices": [],
+            "processes": [],
+            "orphanCount": 1,
+        ]
+    }
+
+    @Test("Negotiates host.resources.v1 and parses snapshot")
+    func negotiatesFeatureAndParsesSnapshot() {
+        let ready: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": 19,
+            "hostFeatures": ["device.features", "host.resources.v1"],
+            "deviceFeatures": ["host.resources.v1"],
+            "dshDesktop": NSNull(),
+        ]
+        #expect(readyAdmitsHostResources(ready))
+        #expect(deviceAgentFeatures(ready).contains("host.resources.v1"))
+
+        let parsed = parseHostResourceSnapshot(Self.sampleSnapshotRaw)
+        #expect(parsed != nil)
+        #expect(parsed?.platform == "darwin")
+        #expect(parsed?.workspaces.first?.name == "Orbis")
+        #expect(parsed?.orphanCount == 1)
+        #expect(formatResourceBytes(536_870_912) == "512 MB")
+        #expect(formatResourceBytes(17_179_869_184) == "16.0 GB")
+        #expect(formatResourceCpu(12.4) == "12.4%")
+
+        let msg = buildHostResourcesActionMessage(protocolVersion: 19, requestId: "conn:1", action: ["kind": "cleanup_orphans"])
+        #expect(msg["type"] as? String == "host.resources.action")
+    }
+
+    @Test("OrbisStore reads snapshot and executes resource actions over secured connection")
+    func storeRoundtrip() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.resources.v1"],
+            "deviceFeatures": ["host.resources.v1"],
+            "dshDesktop": NSNull(),
+        ])
+
+        #expect(store.connection == .secured)
+        #expect(store.supportsHostResources)
+
+        store.refreshHostResources()
+        #expect(store.resourcesLoading)
+        let readReq = try #require(transport.sent.last { $0["type"] as? String == "host.resources.read" })
+        let readId = try #require(readReq["requestId"] as? String)
+
+        await transport.emit([
+            "type": "host.resources.snapshot",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": readId,
+            "snapshot": Self.sampleSnapshotRaw,
+        ])
+        #expect(!store.resourcesLoading)
+        #expect(store.resourceSnapshot?.summary.trackedBytes == 536_870_912)
+
+        store.performHostResourceAction(["kind": "cleanup_orphans"])
+        #expect(store.resourceActionBusy)
+        let actReq = try #require(transport.sent.last { $0["type"] as? String == "host.resources.action" })
+        let actId = try #require(actReq["requestId"] as? String)
+
+        var updatedRaw = Self.sampleSnapshotRaw
+        updatedRaw["orphanCount"] = 0
+        await transport.emit([
+            "type": "host.resources.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": actId,
+            "ok": true,
+            "snapshot": updatedRaw,
+        ])
+        #expect(!store.resourceActionBusy)
+        #expect(store.resourceError == nil)
+        #expect(store.resourceSnapshot?.orphanCount == 0)
+    }
+}

@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
+internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val CODEX_UNIFIED_HISTORY = "codex.history-unified.v1"
 internal const val AGY_KIND = "agy"
 internal const val AGY_FEATURE = "agent.agy"
@@ -17,6 +18,8 @@ internal fun readyAdmitsAgentEnablement(ready: JsonObject): Boolean =
     AGENT_ENABLEMENT_FEATURE in ready.features("hostFeatures") && AGENT_ENABLEMENT_FEATURE in ready.features("deviceFeatures")
 internal fun readyAdmitsAgentDialReview(ready: JsonObject): Boolean = readyAdmitsAgentEnablement(ready) &&
     AGENT_DIAL_REVIEW_FEATURE in ready.features("hostFeatures") && AGENT_DIAL_REVIEW_FEATURE in ready.features("deviceFeatures")
+internal fun readyAdmitsHostResources(ready: JsonObject): Boolean =
+    HOST_FEATURE_RESOURCES in ready.features("hostFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
 
@@ -42,6 +45,7 @@ internal fun requestedAgentFeatures(ready: JsonObject): List<String> {
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&
         (RUNTIME_CLOSE_FEATURE !in features || readyAdmitsRuntimeClose(ready)) &&
-        (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures"))) return emptyList()
+        (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")) &&
+        (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures"))) return emptyList()
     return deviceAgentFeatures(ready)
 }

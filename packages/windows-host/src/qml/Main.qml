@@ -34,7 +34,8 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源"]
+    property var sidebarPageOrder: [0, 1, 2, 5, 3, 4]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -1441,24 +1442,26 @@ ApplicationWindow {
                 }
                 Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
                 Repeater {
-                    model: window.pageNames
+                    model: window.sidebarPageOrder
                     delegate: Button {
                         id: pageButton
-                        objectName: "page-button-" + index
-                        property real selectionProgress: window.page === index || down ? 1 : 0
+                        readonly property int pageIndex: Number(modelData)
+                        readonly property string pageTitle: window.pageNames[pageIndex]
+                        objectName: "page-button-" + pageIndex
+                        property real selectionProgress: window.page === pageIndex || down ? 1 : 0
                         Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                         Accessible.role: Accessible.PageTab
-                        Accessible.name: modelData
-                        Accessible.selected: window.page === index
-                        required property string modelData
+                        Accessible.name: pageTitle
+                        Accessible.selected: window.page === pageIndex
+                        required property var modelData
                         required property int index
                         Layout.fillWidth: true; implicitHeight: 48
-                        onClicked: window.selectPage(index)
+                        onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu"][index]; color: window.page === index ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                            Label { text: modelData; color: window.page === index ? Theme.accent : Theme.inkMuted; font.weight: window.page === index ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
-                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(index) }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
                         background: Item {
                             Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
@@ -1489,7 +1492,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
@@ -3642,6 +3645,15 @@ ApplicationWindow {
                                     sourceComponent: DiagnosticLogView { surfaceColor: Theme.surfaceBase; textColor: Theme.inkMuted; highlightColor: Theme.highlight; shadeColor: Theme.shade; logModel: host.logModel }
                                 }
                             }
+                        }
+                    }
+
+                    Loader {
+                        active: window.page === 5
+                        visible: window.page === 5
+                        Layout.fillWidth: true
+                        sourceComponent: ResourceManagerView {
+                            activePolling: window.visible && window.page === 5
                         }
                     }
                     Item { Layout.preferredHeight: 30 }

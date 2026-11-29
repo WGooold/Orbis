@@ -2,6 +2,13 @@ import { TurnChangesListRequestSchema, TurnChangesReadRequestSchema, FileChangeD
 export * from "./turn-file-changes.js";
 import { z } from "zod";
 import { AgentEnablementReadSchema, AgentEnablementWriteSchema, AgentEnablementUpdateSchema } from "./agent-enablement.js";
+import {
+  HostResourcesReadRequestSchema,
+  HostResourcesActionRequestSchema,
+  HostResourcesSnapshotMessageSchema,
+  HostResourcesActionResultMessageSchema,
+} from "./host-resources.js";
+export * from "./host-resources.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
@@ -1317,6 +1324,8 @@ const ExternalImportReceiptIdentity = {
 export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentEnablementReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentEnablementWriteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesActionRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
@@ -1435,6 +1444,8 @@ export const SharedSessionContentSchema = z.strictObject({
 
 export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   ...AgentEnablementUpdateSchema.options,
+  HostResourcesSnapshotMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostResourcesActionResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SessionConfigurationResultSchema,
   SessionLaunchResultSchema,
   z.strictObject({ type: z.literal("session.catalog.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128), format: z.literal("v1") }),

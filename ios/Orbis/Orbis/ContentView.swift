@@ -6,7 +6,7 @@ private enum RootTab: String, CaseIterable {
     var symbol: String { switch self { case .chat: "bubble.left"; case .providers: "slider.horizontal.3"; case .settings: "gearshape" } }
 }
 
-private enum AppPage: Hashable { case chat, pairing, status, providers, history, downloads, filePreview(UUID), downloadedFile(String) }
+private enum AppPage: Hashable { case chat, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
 
 /// The legacy Hub may still publish for other pages; this wrapper does no page construction.
 struct ContentView: View {
@@ -381,7 +381,7 @@ private struct NavigationRoot: View, Equatable {
             })) {
                 rootContent(.chat) { home }
                 rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(.chat) }) }
-                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }, onOpenAgent: { selectRoot(.providers) }) }
+                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
             }
             .orbisConfigureVerticalTabBar()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -421,7 +421,8 @@ private struct NavigationRoot: View, Equatable {
                     .id(facts.target.pageIdentity)
             } else { OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("会话已离线")) }
         case .pairing: PairingEntryView(onCancel: back, onCode: store.pair)
-        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) })
+        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) })
+        case .resources: ResourceManagerView(onBack: back, onOpenSession: { rid in store.selectRuntime(rid); selectRoot(.chat); navigation.replace(with: [.chat]) })
         case .providers: AgentProvidersView(onBack: back)
         case .history: HistoryBranchView(onBack: back)
         case .downloads: DownloadsView(onBack: back, onOpen: { push(.downloadedFile($0)) })

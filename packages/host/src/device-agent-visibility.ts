@@ -81,8 +81,40 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
       const page = object(value.page);
       return page ? { ...value, page: { ...page, records: filter(view, page.records) } } : message;
     }
+    case "host.resources.snapshot": {
+      const snap = object(value.snapshot);
+      return snap ? { ...value, snapshot: projectResourceSnapshot(view, snap) } : message;
+    }
+    case "host.resources.result": {
+      const snap = object(value.snapshot);
+      return snap ? { ...value, snapshot: projectResourceSnapshot(view, snap) } : message;
+    }
     default: return message;
   }
+}
+
+function projectResourceSnapshot(view: AgentView, snap: Obj): Obj {
+  if (!view) return snap;
+  const processes = Array.isArray(snap.processes)
+    ? snap.processes.filter(row => safeIdentity(view, row))
+    : snap.processes;
+  const sharedServices = Array.isArray(snap.sharedServices)
+    ? snap.sharedServices.filter(row => safeIdentity(view, row))
+    : snap.sharedServices;
+  const workspaces = Array.isArray(snap.workspaces)
+    ? snap.workspaces.flatMap(wsRaw => {
+        const ws = object(wsRaw);
+        if (!ws) return [];
+        const sessions = Array.isArray(ws.sessions) ? ws.sessions.filter(row => safeIdentity(view, row)) : [];
+        const wsProcesses = Array.isArray(ws.processes) ? ws.processes.filter(row => safeIdentity(view, row)) : [];
+        if (sessions.length === 0 && wsProcesses.length === 0) return [];
+        return [{ ...ws, sessions, processes: wsProcesses }];
+      })
+    : snap.workspaces;
+  const orphanCount = Array.isArray(processes)
+    ? processes.filter(row => object(row)?.isOrphan === true).length
+    : snap.orphanCount;
+  return { ...snap, workspaces, sharedServices, processes, orphanCount };
 }
 
 export function projectBackendDomain(view: AgentView, domain: string, value: unknown): unknown {

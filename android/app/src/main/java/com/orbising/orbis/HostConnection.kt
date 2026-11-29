@@ -976,6 +976,30 @@ internal class HostConnection(
      *
      * 页由 Host 从窗口里最旧一条开始给；`cursor` 只在继续读更早的页时带上。
      */
+    fun refreshHostResources() {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
+        val req = buildHostResourcesReadPayload(PROTOCOL_VERSION, connectionRequestId())
+        updateState { it.copy(hostResourcesLoading = true) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(hostResourcesLoading = false) }
+        }
+    }
+
+    fun runHostResourceAction(action: JsonObject) {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
+        val req = buildHostResourcesActionPayload(PROTOCOL_VERSION, action, connectionRequestId())
+        updateState { it.copy(hostResourceActionBusy = true, hostResourceError = null) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(hostResourceActionBusy = false, hostResourceError = L10n.tr("操作未完成，请稍后重试")) }
+        }
+    }
+
+    fun clearHostResourceError() {
+        updateState { it.copy(hostResourceError = null) }
+    }
+
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
         if (current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
@@ -3228,6 +3252,30 @@ internal class HostConnection(
                             if (id != null) voiceProviderPending[id]?.takeIf { it.generation == currentGeneration }?.reply?.complete(incomingMessage)
                             continue
                         }
+                        "host.resources.snapshot" -> {
+                            val snapObj = incomingMessage["snapshot"] as? JsonObject
+                            if (snapObj != null) {
+                                val parsed = parseHostResourceSnapshot(snapObj)
+                                updateState { it.copy(hostResourceSnapshot = parsed, hostResourcesLoading = false, hostResourceError = null) }
+                            } else {
+                                updateState { it.copy(hostResourcesLoading = false) }
+                            }
+                            continue
+                        }
+                        "host.resources.result" -> {
+                            val snapObj = incomingMessage["snapshot"] as? JsonObject
+                            val ok = (incomingMessage["ok"] as? JsonPrimitive)?.booleanOrNull ?: true
+                            val err = if (!ok) (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("操作未完成，请稍后重试") else null
+                            updateState {
+                                it.copy(
+                                    hostResourceSnapshot = snapObj?.let(::parseHostResourceSnapshot) ?: it.hostResourceSnapshot,
+                                    hostResourceActionBusy = false,
+                                    hostResourcesLoading = false,
+                                    hostResourceError = err,
+                                )
+                            }
+                            continue
+                        }
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "device.ready") {
@@ -3252,6 +3300,8 @@ internal class HostConnection(
                         }
                     }
                     filteredReady.set(null)
+                    val supportsResources = readyAdmitsHostResources(incomingMessage)
+                    updateState { it.copy(supportsHostResources = supportsResources) }
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
                         val scoped = readyAdmitsAgentDialReview(incomingMessage)
@@ -3633,6 +3683,10 @@ internal class HostConnection(
                     updateState { current ->
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
+                            supportsHostResources = if (ready) current.supportsHostResources else false,
+                            hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
+                            hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
+                            hostResourceError = if (ready) current.hostResourceError else null,
                             connection = if (!ready && current.connection == RelayConnection.ONLINE) RelayConnection.RECONNECTING else current.connection,
                             feedback = if (ready) current.feedback
                                 .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)

@@ -371,6 +371,7 @@ internal fun RemoteApp(
     // 添加电脑：已经配对过也能再扫一台；取消只是回主界面，不动已有连接。
     var addingHost by rememberSaveable { mutableStateOf(false) }
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
+    var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var homeTab by rememberSaveable { mutableStateOf(HomeTab.Chat) }
     // The inline draft owns visibility separately from an optional directory shortcut preset.
     var newSessionOpen by rememberSaveable { mutableStateOf(false) }
@@ -491,7 +492,8 @@ internal fun RemoteApp(
                             onDismissAgentReview = model::dismissAgentDialReview,
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
-                            onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers })
+                            onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers },
+                            onOpenResources = { resourcesOpen = true })
                     }
                 }
                 }
@@ -555,6 +557,7 @@ internal fun RemoteApp(
         state.selectedRuntimeId == null && state.selectedOfflineSessionId != null -> HomeOverlay.OfflineHistory
         state.selectedRuntimeId != null -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
+        resourcesOpen -> HomeOverlay.Resources
         else -> null
     }
     OrbisSystemBars(
@@ -599,7 +602,7 @@ internal fun RemoteApp(
                     }
                     HomeTabBar(homeTab, onSelect = { tab ->
                         cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                        allDownloadsOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
+                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
                     }, reportFeedbackAnchor = false)
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
@@ -639,7 +642,7 @@ internal fun RemoteApp(
                             FeedbackAction.RECHECK -> model.retryFeedbackConnection()
                             FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
                                 context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://orbising.com/#download")))
-                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; homeTab = HomeTab.Settings }
+                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
                             FeedbackAction.UNDO -> Unit
                         }
                     }
@@ -656,6 +659,7 @@ internal fun RemoteApp(
                                     HomeOverlay.OfflineHistory -> model.selectOfflineSession(null)
                                     HomeOverlay.Chat -> { draftOrigin = null; model.selectRuntime(null) }
                                     HomeOverlay.Downloads -> allDownloadsOpen = false
+                                    HomeOverlay.Resources -> resourcesOpen = false
                                     null -> Unit
                                 }
                             },
@@ -681,6 +685,19 @@ internal fun RemoteApp(
                                         onAbandonLaunch = { openNewSessionDraft(it) })
                                 }
                                 HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
+                                HomeOverlay.Resources -> ResourceManagerScreen(
+                                    snapshot = state.hostResourceSnapshot,
+                                    loading = state.hostResourcesLoading,
+                                    actionBusy = state.hostResourceActionBusy,
+                                    errorMessage = state.hostResourceError,
+                                    connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+                                    supported = state.supportsHostResources,
+                                    onBack = { resourcesOpen = false },
+                                    onRefresh = model::refreshHostResources,
+                                    onRunAction = model::runHostResourceAction,
+                                    onDismissError = model::clearHostResourceError,
+                                    onOpenSession = { rid -> resourcesOpen = false; homeTab = HomeTab.Chat; model.selectRuntime(rid) },
+                                )
                                 null -> Unit
                             }
                         }
@@ -709,7 +726,7 @@ internal fun RemoteApp(
 }
 
 /** Pages that slide in over the home list. */
-private enum class HomeOverlay { Chat, Downloads, Pairing, OfflineHistory }
+private enum class HomeOverlay { Chat, Downloads, Pairing, OfflineHistory, Resources }
 
 internal data class FirstDraftSend(val hostId: String?, val send: PendingSend, val source: androidx.compose.ui.geometry.Rect)
 
@@ -3843,8 +3860,9 @@ internal fun StatusScreen(
     onBack: () -> Unit,
     root: Boolean = false,
     onOpenAgent: () -> Unit = {},
+    onOpenResources: (() -> Unit)? = null,
 ) {
-    DesignSettingsScreen(state, onBack, root, model, onOpenAgent)
+    DesignSettingsScreen(state, onBack, root, model, onOpenAgent, onOpenResources)
 }
 
 
