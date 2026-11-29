@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QJsonArray>
@@ -59,11 +60,81 @@ static bool validRelay(const QString &value) {
         && (url.scheme() == "wss" || (url.scheme() == "ws" && (url.host() == "localhost" || url.host() == "127.0.0.1" || url.host() == "::1")));
 }
 
+static constexpr auto kGitHubRepo = "WGooold/Orbis";
+static constexpr auto kGitHubRepoUrl = "https://github.com/WGooold/Orbis";
+static constexpr int kGitHubStarTimeoutMs = 15000;
+static constexpr qint64 kGitHubStarNagCooldownMs = 3LL * 24 * 60 * 60 * 1000;
+
+static QString findGitHubCli() {
+#ifdef Q_OS_WIN
+    auto gh = QStandardPaths::findExecutable("gh.exe");
+    if (!gh.isEmpty()) return gh;
+    const QStringList candidates{
+        QStringLiteral("C:/Program Files/GitHub CLI/gh.exe"),
+        QDir(qEnvironmentVariable("LOCALAPPDATA")).filePath("Programs/GitHub CLI/gh.exe")
+    };
+#else
+    auto gh = QStandardPaths::findExecutable("gh");
+    if (!gh.isEmpty()) return gh;
+    const QStringList candidates{
+        QStringLiteral("/opt/homebrew/bin/gh"),
+        QStringLiteral("/usr/local/bin/gh"),
+        QStringLiteral("/opt/local/bin/gh"),
+        QStringLiteral("/usr/bin/gh")
+    };
+#endif
+    for (const auto &candidate : candidates) {
+        const QFileInfo info(candidate);
+        if (!candidate.isEmpty() && info.exists() && info.isExecutable()) return candidate;
+    }
+    return {};
+}
+
+static HostController::GitHubStarCommandResult runGitHubCliCommand(HostController::GitHubStarAction action) {
+    HostController::GitHubStarCommandResult result;
+    const auto gh = findGitHubCli();
+    if (gh.isEmpty()) return result;
+    QProcess process;
+    process.setProgram(gh);
+    if (action == HostController::GitHubStarAction::Check) {
+        process.setArguments({"api", "--include", QStringLiteral("user/starred/%1").arg(QLatin1StringView(kGitHubRepo))});
+    } else {
+        process.setArguments({"api", "-X", "PUT", QStringLiteral("user/starred/%1").arg(QLatin1StringView(kGitHubRepo))});
+    }
+    process.start();
+    if (!process.waitForStarted(3000)) return result;
+    result.launched = true;
+    if (!process.waitForFinished(kGitHubStarTimeoutMs)) {
+        process.kill();
+        process.waitForFinished(1000);
+        return result;
+    }
+    result.normalExit = process.exitStatus() == QProcess::NormalExit;
+    result.exitCode = process.exitCode();
+    result.output = QString::fromUtf8(process.readAllStandardOutput()) + '\n' + QString::fromUtf8(process.readAllStandardError());
+    return result;
+}
+
+static QString classifyGitHubStarCheck(const HostController::GitHubStarCommandResult &result) {
+    if (!result.launched) return QStringLiteral("web");
+    static const QRegularExpression okRe(QStringLiteral("HTTP/\\S+\\s+(?:200|204)\\b"));
+    if (result.normalExit && result.exitCode == 0 && okRe.match(result.output).hasMatch()) {
+        return QStringLiteral("starred");
+    }
+    static const QRegularExpression notFoundRe(QStringLiteral("HTTP(?:/\\S+)?\\s+404\\b"));
+    if (notFoundRe.match(result.output).hasMatch()) {
+        return QStringLiteral("notStarred");
+    }
+    return QStringLiteral("web");
+}
+
 HostController::HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir, bool automaticIntegrations, QObject *parent)
     : QObject(parent), m_runtimeRoot(std::move(runtimeRoot)), m_dataDir(std::move(dataDir)), m_hostStateDir(std::move(hostStateDir)), m_credentialDir(std::move(credentialDir)),
       m_settings(m_dataDir + "/settings.ini", QSettings::IniFormat) {
     m_activationPool.setMaxThreadCount(1);
     m_agyVaultPool.setMaxThreadCount(1);
+    m_githubStarPool.setMaxThreadCount(1);
+    m_githubUrlOpener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
     m_automaticIntegrations = automaticIntegrations;
 #ifdef ORBIS_QA_BUILD
     m_qaMode = true;
@@ -218,6 +289,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     connect(&m_tick, &QTimer::timeout, this, &HostController::tick);
     m_tick.start(1000);
     QTimer::singleShot(0, this, &HostController::launchBridge);
+    QTimer::singleShot(0, this, &HostController::checkGitHubStarred);
 }
 
 HostController::~HostController() { shutdown(); }
@@ -531,7 +603,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         if (event == "state") {
             m_state = line.value("state").toString();
             if (m_state == "error") m_desiredRunning = false;
-            if (m_state == "connected") bindHostKey();
+            if (m_state == "connected") { bindHostKey(); evaluateGitHubStarPrompt(); }
             else m_activeAgentSessions.clear(); // Wait for a fresh status snapshot after reconnect.
             if (m_state == "stopped" || m_state == "error") clearRunningFacts();
             if (line.contains("message")) setMessage(line.value("message").toString());
@@ -589,6 +661,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
             m_devices = projected.devices;
             refreshDeviceUpdateIndicators();
+            evaluateGitHubStarPrompt();
             m_runtimeCount = line.value("runtimeCount").toInt();
             m_backends = projected.backends;
             m_openClawConnection = m_desiredRunning ? projected.openClawConnection : QVariantMap{};
@@ -652,7 +725,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             m_claudeLatestChecking = line.value("latestChecking").toBool();
             m_claudeUpdateAvailable = line.value("updateAvailable").toBool();
         }
-        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); }
+        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); evaluateGitHubStarPrompt(); }
     }
     emit changed();
 }
@@ -2083,6 +2156,84 @@ void HostController::finishExit() {
 }
 void HostController::openDownloads() { QDesktopServices::openUrl(QUrl("https://orbising.com/")); }
 void HostController::openDataDirectory() { QDesktopServices::openUrl(QUrl::fromLocalFile(m_dataDir)); }
+void HostController::evaluateGitHubStarPrompt() {
+    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_githubStarPromptDismissed
+        && (m_githubStarState == "notStarred" || m_githubStarState == "web")
+        && !m_settings.value("starNagCompleted", false).toBool()
+        && QDateTime::currentMSecsSinceEpoch() >= m_settings.value("starNagDeferredUntil", 0).toLongLong()
+        && activated() && !m_devices.isEmpty() && m_state == "connected";
+    if (m_githubStarPromptVisible == eligible) return;
+    m_githubStarPromptVisible = eligible;
+    emit githubStarChanged();
+}
+void HostController::dismissGitHubStarPrompt() {
+    deferGitHubStarPrompt();
+}
+void HostController::deferGitHubStarPrompt() {
+    m_githubStarPromptDismissed = true;
+    m_settings.setValue("starNagDeferredUntil", QDateTime::currentMSecsSinceEpoch() + kGitHubStarNagCooldownMs);
+    m_settings.sync();
+    if (m_githubStarPromptVisible) {
+        m_githubStarPromptVisible = false;
+        emit githubStarChanged();
+    }
+}
+void HostController::checkGitHubStarred() {
+    if (m_shutdown || m_tearingDown || m_githubStarCheckStarted) return;
+    m_githubStarCheckStarted = true;
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+        const auto nextState = watcher->result();
+        watcher->deleteLater();
+        if (m_shutdown || m_tearingDown || m_githubStarState != "checking") return;
+        m_githubStarState = nextState;
+        if (nextState == "starred") {
+            m_settings.setValue("starNagCompleted", true);
+            m_settings.sync();
+            m_githubStarPromptVisible = false;
+        }
+        emit githubStarChanged();
+        evaluateGitHubStarPrompt();
+    });
+    watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
+        return classifyGitHubStarCheck(runner(GitHubStarAction::Check));
+    }));
+}
+void HostController::starOnGitHub() {
+    if (m_shutdown || m_tearingDown || m_githubStarState == "starring") return;
+    const QUrl repoUrl(QString::fromLatin1(kGitHubRepoUrl));
+    if (m_githubStarState != "notStarred") {
+        m_githubUrlOpener(repoUrl);
+        if (m_githubStarState == "web" && m_githubStarPromptVisible) deferGitHubStarPrompt();
+        return;
+    }
+    m_githubStarState = QStringLiteral("starring");
+    emit githubStarChanged();
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, repoUrl] {
+        const bool ok = watcher->result();
+        watcher->deleteLater();
+        if (m_shutdown || m_tearingDown) return;
+        if (ok) {
+            m_githubStarState = QStringLiteral("starred");
+            m_settings.setValue("starNagCompleted", true);
+            m_settings.sync();
+            m_githubStarPromptVisible = false;
+            emit githubStarChanged();
+        } else {
+            m_githubStarState = QStringLiteral("web");
+            if (m_githubStarPromptVisible) deferGitHubStarPrompt();
+            else emit githubStarChanged();
+            m_githubUrlOpener(repoUrl);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
+        const auto result = runner(GitHubStarAction::Star);
+        return result.launched && result.normalExit && result.exitCode == 0;
+    }));
+}
 void HostController::clearMessage() { m_message.clear(); emit changed(); }
 void HostController::setMessage(const QString &message) { m_message = message; appendLog(message); emit changed(); }
 void HostController::setDownload(const QString &label, qint64 received, qint64 total) {

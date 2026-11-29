@@ -223,9 +223,14 @@ if(BUILD_TESTING)
   target_link_libraries(mobile-download-layout-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME mobile-download-layout COMMAND mobile-download-layout-test -o -,txt)
 
+  qt_add_executable(github-star-test src/tests/GitHubStarTest.cpp)
+  target_link_libraries(github-star-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
+  add_test(NAME github-star COMMAND github-star-test -o -,txt)
+
   # Serialize windowed Quick tests so parallel CTest workers never contend for hover/focus.
   set_tests_properties(
     host-exit installer-update diagnostic-log motion-text action-button
     provider-model registration-input overview-row-hover mobile-download-layout
+    github-star
     PROPERTIES RESOURCE_LOCK gui_window)
 endif()
