@@ -32,7 +32,7 @@ class DesignAlignmentInstrumentedTest {
         val providers = listOf("codex","claude","dsh","pi").associateWith { kind -> listOf(
             AgentProvider("$kind-local",kind,"本机配置",true,kind=="pi",official=true,subscriptionSupported=kind=="codex"),
             AgentProvider("$kind-relay",kind,"relay-b",false,kind=="pi")) }
-        return ready().copy(deviceId = "fixture-device", path = "relay", pathRttMs = 12, relayTransportKind = RelayTransportKind.QUIC,
+        return ready().copy(deviceId = "fixture-device", path = "relay", pathRttMs = 12,
             runtimes = rows.withIndex().associate { (i,row) -> "visual-$i" to RuntimeSummary("visual-$i",row.second,row.third,
                 if (i==0) "running" else "idle", "session-$i",agentKind=row.first,sessionName=row.second) },
             sessions = rows.withIndex().associate { (i,row) -> "session-$i" to SessionCatalogEntry("session-$i",name=row.second,
@@ -94,20 +94,6 @@ class DesignAlignmentInstrumentedTest {
         compose.runOnIdle { assertEquals(listOf("opencode"), selections) }
     }
 
-    @Test fun protocolSelectionRequiresAnExplicitApplyAndRespectsOfflineDisablement() {
-        val choices = mutableListOf<RelayTransportMode>()
-        val enabled = mutableStateOf(true)
-        compose.setContent { OrbisTheme { ProtocolChoiceSheet(RelayTransportMode.AUTO, enabled.value, {}) { choices += it } } }
-        compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-        compose.onNodeWithTag("relay-mode-QUIC").performClick()
-        compose.runOnIdle { assertTrue(choices.isEmpty()) }
-        compose.onNodeWithTag("protocol-apply").assertIsEnabled()
-        compose.runOnIdle { enabled.value = false }
-        compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-        compose.runOnIdle { enabled.value = true }
-        compose.onNodeWithTag("protocol-apply").performClick()
-        compose.runOnIdle { assertEquals(listOf(RelayTransportMode.QUIC),choices) }
-    }
 
     /** S49 / SC70: the same card starts empty, switches its action for text, and keeps launch gates. */
     @Test fun emptyDraftOffersStartAndSubmitsWithoutText() {
@@ -190,7 +176,6 @@ class DesignAlignmentInstrumentedTest {
             compose.onNodeWithTag("home-tab-settings").performClick()
             compose.onNodeWithTag("permanent-directory").assertIsDisplayed()
             compose.onNodeWithTag("home-tab-settings").assertIsSelected()
-            compose.onNodeWithTag("settings-protocol").assertExists()
             capture("tablet-root")
         } finally { compose.runOnIdle { owner.clear() }; app.dispose() }
     }
@@ -396,10 +381,6 @@ class DesignAlignmentInstrumentedTest {
             compose.onNodeWithTag("settings-language").performScrollTo()
             val language=compose.onNodeWithTag("settings-language-group").fetchSemanticsNode().boundsInRoot
             assertEquals(64f,with(density!!) { language.height.toDp().value },0.6f)
-            compose.onNodeWithTag("settings-protocol").performScrollTo().performClick()
-            compose.onNodeWithTag("relay-mode-WS").assertIsDisplayed()
-            compose.onNodeWithTag("protocol-apply").assertIsNotEnabled()
-            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
             compose.waitForIdle()
             compose.waitUntil(2_000) { compose.onAllNodesWithTag("orbis-choice-sheet").fetchSemanticsNodes().isEmpty() }
             capture("settings-density-$value")
@@ -422,7 +403,6 @@ class DesignAlignmentInstrumentedTest {
             capture("settings-sage-light")
             compose.onNodeWithTag("appearance-system").performScrollTo().performClick()
             compose.runOnIdle { assertEquals(OrbisAppearanceMode.System,AppAppearance.mode) }
-            compose.onNodeWithTag("settings-protocol").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("配对信息").assertDoesNotExist()
         } finally { compose.runOnIdle { AppAppearance.selectMode(oldMode); AppAppearance.selectMaterial(oldMaterial) } }
     }

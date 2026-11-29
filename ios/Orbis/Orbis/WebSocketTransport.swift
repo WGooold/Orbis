@@ -123,10 +123,6 @@ protocol OrbisTransport: AnyObject {
     /// Valid only during receive; the authenticated wire bytes avoid re-encoding large events.
     var receivedPayload: Data? { get }
     var feedbackCondition: FeedbackCondition? { get }
-    /// The established Relay adapter, independent of the requested ws/quic/auto mode.
-    var relayTransportKind: RelayTransportKind? { get }
-    /// This Host's saved phone-to-Relay policy, independent of the active adapter.
-    var relayTransportMode: RelayTransportMode { get }
     func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void)
     func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void)
     func disconnect()
@@ -134,18 +130,14 @@ protocol OrbisTransport: AnyObject {
     var allowsExternalImports: Bool { get }
     @discardableResult func sendFilePreviewControl(_ object: [String: Any]) -> Bool
     @discardableResult func sendBinary(_ data: Data) -> Bool
-    func setRelayTransportMode(_ mode: RelayTransportMode)
 }
 
 extension OrbisTransport {
     var receivedPayload: Data? { nil }
     var feedbackCondition: FeedbackCondition? { nil }
-    var relayTransportKind: RelayTransportKind? { nil }
-    var relayTransportMode: RelayTransportMode { .auto }
     var allowsExternalImports: Bool { true } // Injected transports are also gated by the Store's authenticated ready.
     func sendFilePreviewControl(_ object: [String: Any]) -> Bool { send(object) }
     @discardableResult func sendBinary(_ data: Data) -> Bool { false }
-    func setRelayTransportMode(_ mode: RelayTransportMode) {}
 }
 
 /// One instance per path/handshake generation. No mutable cipher or reassembly state crosses
@@ -221,23 +213,13 @@ actor InboundFrameDecoder {
 /// hop here before touching keys, continuations, queues or connection identity.
 @MainActor
 final class RelayTransport: NSObject, OrbisTransport {
-    typealias SocketFactory = (URL, RelayTransportMode, @escaping (any RelaySocketConnection) -> Void, @escaping (any RelaySocketConnection, Error?) -> Void) -> any RelaySocketConnection
+    typealias SocketFactory = (URL, @escaping (any RelaySocketConnection) -> Void, @escaping (any RelaySocketConnection, Error?) -> Void) -> any RelaySocketConnection
     private var session: URLSession?
     private var socket: (any RelaySocketConnection)?
-    private var candidate: (any RelaySocketConnection)?
-    private var switchTask: Task<Void, Never>?
     private var retirement: Task<Void, Never>?
     private var retirementID = UUID()
     private var retirementPending = false
-    private var switchAttempt = UUID()
-    private let initialMode: RelayTransportMode?
-    private let preferences: UserDefaults?
     private let makeSocket: SocketFactory
-    private(set) var desiredRelayMode: RelayTransportMode = .auto
-    private(set) var relaySwitchPhase = "idle"
-    private(set) var relaySwitchError: String?
-    var relayTransportKind: RelayTransportKind? { socket?.kind }
-    var relayTransportMode: RelayTransportMode { desiredRelayMode }
     private var bootstrapReady = false
     private var relayAllowsExternalImports = false
     private var relayFilePreviewFeatures: Set<String> = []
@@ -271,16 +253,14 @@ final class RelayTransport: NSObject, OrbisTransport {
     private let inbound = InboundFrameLanes()
     private var deliveryTask: Task<Void, Never>?
     private var deliveryGeneration = UUID()
-    private var sendingLanes = Set<RelayLane>()
+    private var sending = false
     private var outboundGeneration = UUID()
     private let outboundEncoding = OutboundEncodingQueue()
     private var outboundBytes = 0
     private let maxOutboundBytes = 4 * 1024 * 1024
 
-    init(relayMode: RelayTransportMode? = nil, preferences: UserDefaults? = .standard, makeSocket: SocketFactory? = nil) {
-        self.initialMode = relayMode
-        self.preferences = preferences
-        self.makeSocket = makeSocket ?? { url, mode, opened, closed in RelaySocket(url: url, mode: mode, onOpen: opened, onClose: closed) }
+    init(makeSocket: SocketFactory? = nil) {
+        self.makeSocket = makeSocket ?? { url, opened, closed in RelaySocket(url: url, onOpen: opened, onClose: closed) }
         super.init()
     }
 
@@ -336,7 +316,6 @@ final class RelayTransport: NSObject, OrbisTransport {
         receiveHandler = receive
         stateHandler = state
         hostId = pairing.hostId
-        desiredRelayMode = initialMode ?? preferences?.string(forKey: modeKey).flatMap(RelayTransportMode.init(rawValue:)) ?? .auto
         fromId = pairing.relay.deviceId
         reconnect = true
         updateLANEndpoints(pairing.lan)
@@ -350,10 +329,6 @@ final class RelayTransport: NSObject, OrbisTransport {
 
     private func closeConnection() {
         reconnect = false
-        switchAttempt = UUID()
-        candidate?.cancel(); candidate = nil
-        switchTask?.cancel(); switchTask = nil
-        relaySwitchPhase = "idle"
         deliveryGeneration = UUID()
         deliveryTask?.cancel(); deliveryTask = nil
         inbound.clear()
@@ -384,7 +359,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         outboundBytes = 0
         // An in-flight send finishes before the new handshake queue is drained.
         // Keep busy lane slots until callbacks return on the same socket.
-        if socket == nil { sendingLanes.removeAll() }
+        if socket == nil { sending = false }
     }
 
     @discardableResult
@@ -480,7 +455,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             reconnectTask = Task { @MainActor [weak self] in
                 await retired?.value
                 guard let self, !Task.isCancelled, self.pairingGeneration == generation,
-                      self.socket == nil, self.candidate == nil else { return }
+                      self.socket == nil else { return }
                 self.openSocket()
             }
             return
@@ -491,56 +466,9 @@ final class RelayTransport: NSObject, OrbisTransport {
             return
         }
         if !hasDirectPath { stateHandler?(.connecting, nil) }
-        let task = makeSocket(url, desiredRelayMode, { [weak self] in self?.socketOpened($0) },
+        let task = makeSocket(url, { [weak self] in self?.socketOpened($0) },
             { [weak self] in self?.socketClosed($0, error: $1) })
         socket = task
-        relaySwitchPhase = "preparing"
-        task.start()
-    }
-
-    private var modeKey: String { "orbis.relay.mode." + Data(hostId.utf8).base64EncodedString() }
-
-    /// Changes only this Host's Relay. LAN, outboxes, caches and UI identity stay owned above.
-    func setRelayTransportMode(_ mode: RelayTransportMode) {
-        if desiredRelayMode == mode, candidate != nil { return }
-        desiredRelayMode = mode
-        if !hostId.isEmpty { preferences?.set(mode.rawValue, forKey: modeKey) }
-        relaySwitchError = nil
-        switchAttempt = UUID()
-        let attempt = switchAttempt
-        candidate?.cancel(); candidate = nil
-        switchTask?.cancel(); switchTask = nil
-        guard pairing != nil else { return }
-        let desiredKind: RelayTransportKind = mode == .quic ? .quic : .ws
-        if let socket, socket.kind == desiredKind {
-            relaySwitchPhase = bootstrapReady ? "active" : "handshaking"; return
-        }
-        guard let credential, let url = RelayURL.endpoint(credential.relayUrl, path: "v1/device", webSocket: true) else { return }
-        relaySwitchPhase = "preparing"
-        let task = makeSocket(url, mode, { [weak self] candidate in
-            guard let self, self.switchAttempt == attempt, self.candidate === candidate else { candidate.cancel(); return }
-            self.reconnectTask?.cancel(); self.reconnectTask = nil
-            self.relaySwitchPhase = "retiring"
-            let old = self.socket; self.socket = nil
-            self.timeoutTask?.cancel(); self.timeoutTask = nil
-            self.resetChannel()
-            let retired = self.retire(old)
-            self.switchTask = Task { @MainActor [weak self, weak candidate] in
-                await retired.value
-                guard let self, let candidate, !Task.isCancelled, self.switchAttempt == attempt, self.candidate === candidate else { return }
-                self.candidate = nil; self.socket = candidate
-                self.socketOpened(candidate)
-            }
-        }, { [weak self] candidate, error in
-            guard let self else { return }
-            if self.socket === candidate { self.socketClosed(candidate, error: error); return }
-            guard self.switchAttempt == attempt, self.candidate === candidate else { return }
-            self.candidate = nil; candidate.cancel()
-            self.relaySwitchError = error?.localizedDescription ?? "Relay transport preparation failed"
-            self.relaySwitchPhase = self.socket == nil ? "offline" : "active"
-            if self.socket == nil, self.reconnect { self.scheduleReconnect() }
-        })
-        candidate = task
         task.start()
     }
 
@@ -548,7 +476,6 @@ final class RelayTransport: NSObject, OrbisTransport {
         hostId = qr.hostId
         fromId = relay.deviceId
         credential = relay
-        desiredRelayMode = initialMode ?? .auto
         self.pairingSession = pairingSession
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             self.pairingContinuation = continuation
@@ -559,7 +486,6 @@ final class RelayTransport: NSObject, OrbisTransport {
 
     private func socketOpened(_ task: any RelaySocketConnection) {
         guard socket === task, let credential else { return }
-        relaySwitchPhase = "handshaking"
         if !hasDirectPath { stateHandler?(.online, nil) }
         do {
             try enqueueRaw(["type": "device.authenticate", "protocolVersion": orbisProtocolVersion, "credential": credential.credential])
@@ -614,26 +540,23 @@ final class RelayTransport: NSObject, OrbisTransport {
     }
 
     private func drainQueue() {
-        guard let task = socket, !outbound.isEmpty else { return }
+        guard let task = socket, !sending, !outbound.isEmpty else { return }
         // Per-channel sequence order stays FIFO. Control frames can pass bulk
         // pieces because each authenticated channel has its own nonce sequence.
-        let available = outbound.indices.filter { !sendingLanes.contains(task.kind == .quic ? RelayLane(channel: outbound[$0].channel) : .ctl) }
-        guard let index = available.first(where: { outbound[$0].channel != "bulk" }) ?? available.first else { return }
-        let (text, channel, completion) = outbound.remove(at: index)
+        let index = outbound.indices.first(where: { outbound[$0].channel != "bulk" }) ?? 0
+        let (text, _, completion) = outbound.remove(at: index)
         outboundBytes -= text.utf8.count
-        let lane = RelayLane(channel: channel), writeLane: RelayLane = task.kind == .quic ? lane : .ctl
         let generation = outboundGeneration
-        sendingLanes.insert(writeLane)
-        task.send(.string(text), lane: lane) { [weak self, weak task] error in
+        sending = true
+        task.send(.string(text)) { [weak self, weak task] error in
             Task { @MainActor in
                 guard let self, let task, self.socket === task else { return }
-                self.sendingLanes.remove(writeLane)
+                self.sending = false
                 if self.outboundGeneration == generation { completion?(error) }
                 if let error { self.socketClosed(task, error: error) }
                 else { self.drainQueue() }
             }
         }
-        drainQueue()
     }
 
     private func receive(from task: any RelaySocketConnection) {
@@ -644,7 +567,7 @@ final class RelayTransport: NSObject, OrbisTransport {
                 do {
                     let message = try result.get()
                     let decoded = try await decoder.decode(message, hostId: self.hostId, deviceId: self.fromId,
-                        keys: self.channel?.keys, relay: true, allowPriorSession: task.kind == .quic)
+                        keys: self.channel?.keys, relay: true, allowPriorSession: false)
                     // A timeout, disconnect or a replacement handshake can win while decoding.
                     guard self.socket === task, self.decoder === decoder else { return }
                     if let decoded { try self.handle(decoded) }
@@ -693,20 +616,11 @@ final class RelayTransport: NSObject, OrbisTransport {
                 guard let keys = handshake.keys else { throw PairingError.handshake(L10n.tr("会话密钥未建立")) }
                 channel = E2EChannel(keys: keys)
                 self.handshake = nil
-                if socket?.kind == .ws {
-                    // Preserve the original WS readiness callback after HS3 write completion.
-                    let establishedChannel = channel
-                    try sendPlain(kind: "hs", body: reply) { [weak self] error in
-                        if let self, error == nil, self.channel === establishedChannel { self.activateRelay() }
-                    }
-                    timeoutTask?.cancel(); timeoutTask = nil
-                } else {
-                    // Only authenticated Host bootstrap enables other QUIC streams/sends.
-                    try sendPlain(kind: "hs", body: reply)
-                    // ADR-0064 binds the business format before Host publishes ready.
-                    // Both HS3 and this read-only bootstrap stay FIFO on ctl.
-                    _ = queueEncrypted(["type": "host.lan.request", "protocolVersion": orbisProtocolVersion], keys: keys)
+                let establishedChannel = channel
+                try sendPlain(kind: "hs", body: reply) { [weak self] error in
+                    if let self, error == nil, self.channel === establishedChannel { self.activateRelay() }
                 }
+                timeoutTask?.cancel(); timeoutTask = nil
             }
         case .authenticated(let header, let payload, let message):
             guard channel != nil else { return }
@@ -745,7 +659,6 @@ final class RelayTransport: NSObject, OrbisTransport {
 
     private func activateRelay() {
         bootstrapReady = true; socket?.setBusinessReady(true)
-        relaySwitchPhase = "active"; relaySwitchError = nil
         timeoutTask?.cancel(); timeoutTask = nil
         feedbackCondition = nil
         stateHandler?(.secured, nil)
@@ -841,7 +754,6 @@ final class RelayTransport: NSObject, OrbisTransport {
         _ = retire(task)
         timeoutTask?.cancel(); timeoutTask = nil
         resetChannel()
-        relaySwitchPhase = "offline"
         let pending = pairingContinuation
         pairingContinuation = nil
         pending?.resume(throwing: error ?? PairingError.relay(L10n.tr("配对连接已关闭")))
@@ -856,7 +768,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
             guard let self else { return }
             await self.retirement?.value
-            guard !Task.isCancelled, self.reconnect, self.socket == nil, self.candidate == nil else { return }
+            guard !Task.isCancelled, self.reconnect, self.socket == nil else { return }
             self.openSocket()
         }
     }

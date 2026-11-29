@@ -22,7 +22,7 @@ class SigningTests(unittest.TestCase):
             framework = app / "Contents/Frameworks/QtCore.framework"
             binary = framework / "Versions/A/QtCore"
             addon = app / "Contents/Resources/runtime/native.node"
-            helper = app / "Contents/Resources/runtime/quic"
+            helper = app / "Contents/Resources/runtime/helper"
             outside = Path(temporary) / "outside"
             for path in (binary, addon, helper, outside):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,14 +48,14 @@ class SigningTests(unittest.TestCase):
             framework = app / "Contents/Frameworks/QtCore.framework"
             qt_bin = framework / "Versions/A/QtCore"
             node_bin = app / "Contents/Resources/runtime/node/node"
-            quic_bin = app / "Contents/Resources/runtime/quic"
-            for path in (host_bin, qt_bin, node_bin, quic_bin):
+            helper_bin = app / "Contents/Resources/runtime/helper"
+            for path in (host_bin, qt_bin, node_bin, helper_bin):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(bytes.fromhex("cffaedfe") + bytes(64))
 
             layers = SIGN.signing_layers(SIGN.signing_targets(app))
             self.assertEqual(len(layers), 3)
-            self.assertEqual(set(layers[0]), {host_bin, qt_bin, node_bin, quic_bin})
+            self.assertEqual(set(layers[0]), {host_bin, qt_bin, node_bin, helper_bin})
             self.assertEqual(layers[1], [framework])
             self.assertEqual(layers[2], [app])
 

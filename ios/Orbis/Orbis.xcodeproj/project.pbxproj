@@ -124,7 +124,6 @@
 		C05800010000000000000002 /* InteractionMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = C05810010000000000000002 /* InteractionMotion.swift */; };
 		C07100010000000000000001 /* PageNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07110010000000000000001 /* PageNavigation.swift */; };
 		C03300010000000000000001 /* HomePullRefresh.swift in Sources */ = {isa = PBXBuildFile; fileRef = C03310010000000000000001 /* HomePullRefresh.swift */; };
-        C06400010000000000000001 = {isa = PBXBuildFile; fileRef = C06410010000000000000001; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -243,7 +242,6 @@
 		C05810010000000000000002 /* InteractionMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionMotion.swift; sourceTree = "<group>"; };
 		C07110010000000000000001 /* PageNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageNavigation.swift; sourceTree = "<group>"; };
 		C03310010000000000000001 /* HomePullRefresh.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomePullRefresh.swift; sourceTree = "<group>"; };
-        C06410010000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTests/RelayQUICDeviceTests.swift; sourceTree = SOURCE_ROOT; };
         C01410010000000000000001 /* ChatNativeSnapshotTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTests/ChatNativeSnapshotTests.swift; sourceTree = SOURCE_ROOT; };
         C01410010000000000000002 /* ChatMountPreparationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTests/ChatMountPreparationTests.swift; sourceTree = SOURCE_ROOT; };
         C01410010000000000000003 /* OrbisSheetPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceTests/OrbisSheetPresentationTests.swift; sourceTree = SOURCE_ROOT; };
@@ -335,7 +333,7 @@
 				A0011001000000000000002B /* ToolInventory.swift */,
 				A0011001000000000000002A /* ToolContent.swift */,
                 B00110010000000000000001,
-                C06410010000000000000001, F09310010000000000000003,
+                F09310010000000000000003,
                 A07110010000000000000002,
                 A07110010000000000000003,
 				A00110010000000000000029 /* DownloadView.swift */,

@@ -177,10 +177,6 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     }
     fun refreshAgentEnablement(hostId: String?) { active()?.takeIf { it.hostId == hostId }?.refreshAgentEnablement() }
 
-    fun setRelayTransportMode(mode: RelayTransportMode) {
-        active()?.setRelayTransportMode(mode)
-    }
-
     fun hasActiveRelayPairing(): Boolean = pairingOrder.value.any { it.hostId == activeHostId.value }
 
     suspend fun relayTelemetryConsent(): Boolean? {

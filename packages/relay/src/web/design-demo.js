@@ -78,7 +78,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   const agentOrder = [1, 3, 2, 0];
   /* All 12 Host catalog entries in the exact agentEnablementOrder for the upgraded Agent dial. */
   const dialAgents = [
-    { kind: "codex", brand: "codex", title: "Codex", label: "Codex CLI", icon: "codex.svg", variant: "terminal", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["配置 iOS 应用 TestFlight 上传", "修复 QUIC 重连后的历史停顿"] },
+    { kind: "codex", brand: "codex", title: "Codex", label: "Codex CLI", icon: "codex.svg", variant: "terminal", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["配置 iOS 应用 TestFlight 上传", "修复重连后的历史停顿"] },
     { kind: "codexDesktop", brand: "codex", title: "Codex Desktop", label: "Codex Desktop", icon: "codex.svg", variant: "desktop", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["核对下载页与动效参数"] },
     { kind: "claude", brand: "claude", title: "Claude Code", label: "Claude Code", icon: "lobe-claudecode-color.svg", variant: null, group: "claude", enabled: true, status: "已连接", tone: "success", sessions: ["新拟物菜单栏设计稿实现"] },
     { kind: "dsh", brand: "deepseek", title: "DeepSeek", label: "DeepSeek CLI", icon: "deepseek.svg", variant: "terminal", group: "dsh", enabled: true, status: "可启动", tone: "neutral", sessions: [] },
@@ -140,10 +140,9 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   const button = (action, label, name, extra = "") => `<button type="button" class="demo-icon" data-demo-action="${action}" aria-label="${label}" ${extra}>${icon(name)}</button>`;
   const codexName = variant => variant === "desktop" ? "Codex 桌面版" : "Codex 终端版";
   const sessionAgentName = session => session.agent === 1 ? codexName(session.codexVariant) : agents[session.agent].name;
-  const protocolName = value => ({ auto: "自动", ws: "WebSocket", quic: "QUIC" })[value];
 
   const state = {
-    codexVariant: "terminal", codexMenu: null, agentSheet: false, draftAgent: 1, protocolInfo: false,
+    codexVariant: "terminal", codexMenu: null, agentSheet: false, draftAgent: 1,
     page: scene === "agent" ? "providers" : "home",
     draft: false, text: "", directory: "/Projects/orbis",
     dialIndex: 0,
@@ -155,8 +154,8 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     pinArmed: false,
     drawer: false, search: "", expanded: new Set(["/Projects/orbis"]), selected: new Set(),
     moving: false, dialog: null, disableTarget: null,
-    protocolSheet: false, languageSheet: false, language: "system", draftLanguage: "system",
-    directorySheet: false, protocol: "auto", draftProtocol: "auto",
+    languageSheet: false, language: "system", draftLanguage: "system",
+    directorySheet: false,
     notice: "", undoKind: null,
   };
   let sessions = [
@@ -164,7 +163,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { id: 2, title: "配置 iOS 应用 TestFlight 上传", directory: "/Projects/orbis", agent: 1 },
     { id: 3, title: "新拟物菜单栏设计稿实现", directory: "/Projects/orbis", agent: 3, status: "等待审批", tone: "warning" },
     { id: 4, title: "整理下载记录与回收空间", directory: "/Projects/website", agent: 0 },
-    { id: 5, title: "修复 QUIC 重连后的历史停顿", directory: "/Projects/orbis", agent: 1 },
+    { id: 5, title: "修复重连后的历史停顿", directory: "/Projects/orbis", agent: 1 },
   ];
   let nextId = 6, gesture, selectionHold, dialAnimation = 0, pinAnimation = 0, hintTimer = 0, fxTimer = 0, playback = [], animations = [], playing = false, disposed = false, suppressClick = false;
   const $ = selector => root.querySelector(selector);
@@ -186,7 +185,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   }
   function render() {
     if (disposed) return;
-    const focusedLayer = !state.dialog && !state.drawer && !state.agentSheet && !state.protocolSheet && !state.languageSheet && !state.directorySheet
+    const focusedLayer = !state.dialog && !state.drawer && !state.agentSheet && !state.languageSheet && !state.directorySheet
       ? document.activeElement?.closest?.("[data-dial-layer]")?.dataset?.dialLayer
       : null;
     const dialAgent = currentDialAgent();
@@ -201,7 +200,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
       `${state.drawer ? drawer() : ""}` +
       `${state.codexMenu ? `<div class="demo-menu-scrim" data-demo-action="codex-menu-close"></div>` : ""}` +
       `${state.dialog === "provider" ? confirmation() : state.dialog === "disable" ? disableConfirmation() : ""}` +
-      `${state.protocolSheet ? protocolSheet() : ""}${state.languageSheet ? languageSheet() : ""}${state.protocolInfo ? protocolInfo() : ""}${state.directorySheet ? directorySheet() : ""}${state.agentSheet ? agentSheet() : ""}` +
+      `${state.languageSheet ? languageSheet() : ""}${state.directorySheet ? directorySheet() : ""}${state.agentSheet ? agentSheet() : ""}` +
       `${state.notice ? `<div class="demo-notice" role="status"><span>${esc(state.notice)}</span>${state.undoKind ? `<button type="button" class="demo-notice-undo" data-demo-action="agent-undo">撤销</button>` : ""}${button("notice-close", "关闭提示", "close")}</div>` : ""}` +
       `<div class="film-home-indicator"></div>`;
     layoutDial();
@@ -384,7 +383,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   }
   function settings() {
     const pref = currentAppearance(), theme = dark => `${pref.material === "sage" ? "sage-" : ""}${dark ? "dark" : "light"}`;
-    return `<header class="demo-topbar"><h2>设置</h2></header><div class="demo-settings"><section><h3>连接</h3><div class="demo-setting-group"><div class="demo-setting-host"><span class="demo-connection-leading">${icon("desktop")}</span><span><strong>workstation</strong><small>局域网，${state.protocol === "ws" ? "WebSocket" : "QUIC"}，12 ms</small></span><span class="demo-connected"><i class="demo-dot"></i>已连接</span></div><button type="button" data-demo-action="protocol"><strong>连接协议</strong><span class="demo-protocol-value">${protocolName(state.protocol)}${icon("chevron-right")}</span></button></div></section><section><h3>外观</h3><div class="demo-appearance"><div class="demo-appearance-tiles" role="radiogroup" aria-label="浅色与深色">${[false, true].map(dark => `<button type="button" class="demo-appearance-tile" role="radio" aria-checked="${pref.mode !== "system" && pref.dark === dark}" data-demo-action="appearance-mode" data-value="${dark ? "dark" : "light"}"><span class="demo-preview-frame">${preview(theme(dark))}</span><span class="demo-appearance-name"><i class="demo-radio"></i>${dark ? "深色" : "浅色"}</span></button>`).join("")}</div><button type="button" class="demo-follow-row" data-demo-action="appearance-follow" role="radio" aria-checked="${pref.mode === "system"}">${icon("gear")}<span>跟随系统</span>${pref.mode === "system" ? icon("check") : ""}</button><div class="demo-material-row"><span>材质</span><div role="radiogroup" aria-label="材质">${[["mist", "雾蓝"], ["sage", "灰绿"]].map(([id, name]) => `<button type="button" class="demo-material" role="radio" aria-checked="${pref.material === id}" data-demo-action="appearance-material" data-value="${id}"><span class="demo-material-frame"><i data-ob="${id === "sage" ? "sage-" : ""}${pref.dark ? "dark" : "light"}"></i></span>${name}</button>`).join("")}</div></div></div></section><section><h3>语言</h3><div class="demo-setting-group"><button type="button" data-demo-action="language"><span><strong>${state.language === "system" ? "跟随手机" : state.language === "en" ? "English" : "简体中文"}</strong><small>${state.language === "en" ? "English" : "简体中文"}</small></span>${icon("chevron-right")}</button></div></section></div>${tabs("settings")}`;
+    return `<header class="demo-topbar"><h2>设置</h2></header><div class="demo-settings"><section><h3>连接</h3><div class="demo-setting-group"><div class="demo-setting-host"><span class="demo-connection-leading">${icon("desktop")}</span><span><strong>workstation</strong><small>局域网，WebSocket，12 ms</small></span><span class="demo-connected"><i class="demo-dot"></i>已连接</span></div></div></section><section><h3>外观</h3><div class="demo-appearance"><div class="demo-appearance-tiles" role="radiogroup" aria-label="浅色与深色">${[false, true].map(dark => `<button type="button" class="demo-appearance-tile" role="radio" aria-checked="${pref.mode !== "system" && pref.dark === dark}" data-demo-action="appearance-mode" data-value="${dark ? "dark" : "light"}"><span class="demo-preview-frame">${preview(theme(dark))}</span><span class="demo-appearance-name"><i class="demo-radio"></i>${dark ? "深色" : "浅色"}</span></button>`).join("")}</div><button type="button" class="demo-follow-row" data-demo-action="appearance-follow" role="radio" aria-checked="${pref.mode === "system"}">${icon("gear")}<span>跟随系统</span>${pref.mode === "system" ? icon("check") : ""}</button><div class="demo-material-row"><span>材质</span><div role="radiogroup" aria-label="材质">${[["mist", "雾蓝"], ["sage", "灰绿"]].map(([id, name]) => `<button type="button" class="demo-material" role="radio" aria-checked="${pref.material === id}" data-demo-action="appearance-material" data-value="${id}"><span class="demo-material-frame"><i data-ob="${id === "sage" ? "sage-" : ""}${pref.dark ? "dark" : "light"}"></i></span>${name}</button>`).join("")}</div></div></div></section><section><h3>语言</h3><div class="demo-setting-group"><button type="button" data-demo-action="language"><span><strong>${state.language === "system" ? "跟随手机" : state.language === "en" ? "English" : "简体中文"}</strong><small>${state.language === "en" ? "English" : "简体中文"}</small></span>${icon("chevron-right")}</button></div></section></div>${tabs("settings")}`;
   }
   function languageSheet() {
     return choiceSheet("语言", "language", state.draftLanguage, [{ id: "system", title: "跟随手机" }, { id: "zh-Hans", title: "简体中文" }, { id: "en", title: "English" }], state.draftLanguage === state.language ? "正在使用" : "应用语言", state.draftLanguage === state.language);
@@ -397,13 +396,6 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   }
   function downloads() {
     return `<header class="demo-topbar">${button("back-home", "返回聊天列表", "arrow-left")}<h2>下载</h2></header><p class="demo-empty">暂无下载</p>`;
-  }
-  function protocolSheet() {
-    const options = [{ id: "auto", title: "自动", tag: "推荐" }, { id: "quic", title: "QUIC", info: true }, { id: "ws", title: "WebSocket" }];
-    return `<div class="demo-modal-scrim" data-demo-action="protocol-cancel"></div><section class="demo-protocol-sheet" role="dialog" aria-modal="true" aria-labelledby="demo-protocol-title"><h2 id="demo-protocol-title">连接协议</h2><div role="radiogroup" aria-label="连接协议">${options.map(option => `<div class="demo-protocol-option"><button type="button" class="demo-protocol-choice" role="radio" aria-checked="${state.draftProtocol === option.id}" data-demo-action="protocol-choice" data-value="${option.id}"><i></i><span><strong>${option.title}</strong></span>${option.tag ? `<small>${option.tag}</small>` : ""}</button>${option.info ? `<button type="button" class="demo-info" aria-label="查看 QUIC 说明" data-demo-action="protocol-info"><span aria-hidden="true">i</span></button>` : ""}</div>`).join("")}</div><button type="button" class="demo-primary" data-demo-action="protocol-apply" ${state.draftProtocol === state.protocol ? "disabled" : ""}>${state.draftProtocol === state.protocol ? "当前使用" : "切换到 " + protocolName(state.draftProtocol) + " 并重连"}</button><button type="button" class="demo-sheet-cancel" data-demo-action="protocol-cancel">取消</button></section>`;
-  }
-  function protocolInfo() {
-    return `<div class="demo-info-scrim" data-demo-action="protocol-info-close"></div><section class="demo-dialog demo-info-dialog" role="dialog" aria-modal="true" aria-labelledby="demo-quic-title"><h2 id="demo-quic-title">QUIC</h2><p>当前网络不支持 QUIC 时无法连接</p><div><button type="button" class="demo-text-button primary" data-demo-action="protocol-info-close">知道了</button></div></section>`;
   }
   function chat() {
     const session = sessions.find(item => item.id === state.session) || sessions[0];
@@ -636,12 +628,6 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     if (action === "quota-refresh") { notice("配额已更新"); return; }
     if (action === "notice-close") { state.notice = ""; state.undoKind = null; render(); return; }
     if (action === "downloads") { state.page = "downloads"; render(); return; }
-    if (action === "protocol") { state.draftProtocol = state.protocol; state.protocolSheet = true; render(); return; }
-    if (action === "protocol-choice") { state.draftProtocol = target.dataset.value; render(); return; }
-    if (action === "protocol-info") { state.protocolInfo = true; render(); $(".demo-info-dialog button")?.focus(); return; }
-    if (action === "protocol-info-close") { state.protocolInfo = false; render(); $(".demo-info")?.focus(); return; }
-    if (action === "protocol-cancel") { state.protocolInfo = false; state.protocolSheet = false; render(); return; }
-    if (action === "protocol-apply") { state.protocol = state.draftProtocol; state.protocolSheet = false; notice("已应用连接协议，演示连接已恢复"); return; }
     if (action === "chat-send") { const input = $(".demo-chat-composer input"); if (input.value.trim()) { notice("已发送"); } }
   }
   root.addEventListener("click", event => {
@@ -672,7 +658,6 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     }
     if (event.key === "Escape") {
       if (state.agentSheet) closeAgentSheet();
-      else if (state.protocolInfo) handleAction("protocol-info-close", event.target);
       else if (state.codexMenu) handleAction("codex-menu-close", event.target);
       else if (state.languageSheet) { state.languageSheet = false; render(); }
       else if (state.directorySheet) { state.directorySheet = false; render(); }

@@ -300,9 +300,6 @@ final class OrbisStore: ObservableObject {
     var selectedRuntimeId: String? { activeConnection.selectedRuntimeId }
     var connection: ConnectionState { activeConnection.connection }
     var activePath: String? { activeConnection.activePath }
-    var relayTransportKind: RelayTransportKind? { activeConnection.relayTransportKind }
-    var relayTransportMode: RelayTransportMode { activeConnection.relayTransportMode }
-    func setRelayTransportMode(_ mode: RelayTransportMode) { activeConnection.setRelayTransportMode(mode) }
     var errorMessage: String? { activeConnection.errorMessage }
     var feedback: FeedbackState { activeConnection.feedback }
     func presentFeedback(_ level: FeedbackLevel, _ message: String, condition: FeedbackCondition? = nil, key: String? = nil, action: FeedbackAction? = nil) {

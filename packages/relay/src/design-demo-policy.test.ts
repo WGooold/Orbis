@@ -201,24 +201,6 @@ describe("public demo refined controls", () => {
     expect(app.root.innerHTML).toContain(">Codex 桌面版</b>");
   });
 
-  it("shows protocol state on the right and opens QUIC consequences only on request", () => {
-    const app = demoHarness();
-    app.action("tab", { page: "settings" });
-    return app.flush().then(() => {
-      expect(app.root.innerHTML).toContain('<strong>连接协议</strong><span class="demo-protocol-value">自动');
-      app.action("protocol");
-      expect(app.root.innerHTML).not.toContain("当前网络不支持 QUIC 时无法连接");
-      app.action("protocol-info");
-      expect(app.root.innerHTML).toContain("当前网络不支持 QUIC 时无法连接");
-      app.action("protocol-info-close");
-      expect(app.root.innerHTML).toContain('aria-checked="true" data-demo-action="protocol-choice" data-value="auto"');
-      app.action("protocol-choice", { value: "quic" });
-      expect(app.root.innerHTML).toContain("切换到 QUIC 并重连");
-      app.action("protocol-cancel");
-      expect(app.root.innerHTML).toContain('<span class="demo-protocol-value">自动');
-    });
-  });
-
   it("exposes all 12 Host Agents on the upgraded switching dial and enforces enablement and reload confirmations", async () => {
     const app = demoHarness("agent");
     expect(app.root.innerHTML).toContain("<h2>Agent</h2>");

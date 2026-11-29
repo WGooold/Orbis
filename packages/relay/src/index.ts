@@ -60,12 +60,6 @@ export interface RelayServerOptions {
   /** Enable only when a trusted reverse proxy overwrites X-Real-IP. */
   trustProxy?: boolean;
   buildCommit?: string;
-  /** Advertise only after the same-host native QUIC adapter is deployed. */
-  quicPort?: number;
-  /** Advertise only when the adapter also enables its fixed runtime endpoint. */
-  quicHostEnabled?: boolean;
-  /** Advertise v3 only after the five-stream adapter is deployed. */
-  quicHistoryStreamsEnabled?: boolean;
   /** Aggregate device-bound bulk JSON bytes/second; defaults to 2 MB/s, 0 disables pacing. */
   bulkBytesPerSecond?: number;
 }
@@ -242,9 +236,6 @@ const logProtocolValidationFailure = (value: unknown, issues: readonly { path: P
 };
 
 export async function createRelayServer(options: RelayServerOptions = {}): Promise<RelayServer> {
-  if (options.quicPort !== undefined && (!Number.isInteger(options.quicPort) || options.quicPort < 1 || options.quicPort > 65535)) {
-    throw new Error("quicPort must be an integer between 1 and 65535");
-  }
   const bulkBudget = new BulkSendBudget(options.bulkBytesPerSecond ?? DEFAULT_BULK_BYTES_PER_SECOND);
   const serveWeb = await createWebHandler(options.downloadsDir, options.androidDownloadsDir);
   const runtimeWss = new WebSocketServer({ noServer: true });
@@ -757,15 +748,6 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       }
       if (request.method === "GET" && path === "/healthz") {
         jsonResponse(response, 200, { status: "ok", ...(options.buildCommit ? { commit: options.buildCommit } : {}) });
-        return;
-      }
-      if (request.method === "GET" && path === "/v1/transports") {
-        response.setHeader("cache-control", "no-store");
-        jsonResponse(response, 200, { version: 1, quic: options.quicPort === undefined ? null : {
-          port: options.quicPort, alpn: "orbis-relay-v2",
-          ...(options.quicHistoryStreamsEnabled ? { historyAlpn: "orbis-relay-v3" } : {}),
-          ...(options.quicHostEnabled ? { hostAlpn: "orbis-relay-host-v2", ...(options.quicHistoryStreamsEnabled ? { historyHostAlpn: "orbis-relay-host-v3" } : {}) } : {}),
-        } });
         return;
       }
       if (path.startsWith("/v1/registration/")) {

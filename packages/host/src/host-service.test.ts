@@ -66,7 +66,7 @@ import {
   type ToolContentReadRequest, type ToolInventorySnapshot,
 } from "@orbis/protocol";
 import { type RelayServer } from "@orbis/relay";
-import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions, restartBusinessHostQUIC } from "./fixtures/relay-business-transport.js";
+import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions } from "./fixtures/relay-business-transport.js";
 
 import type { HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
 import { HostService, channelForDeviceMessage } from "./host-service.js";
@@ -456,8 +456,8 @@ class TestDevice {
   }
 
   /** Reference-phone handover: prepare unauthed, join old socket, then authenticate with the same identity. */
-  async replaceRelay(mode: "ws" | "quic", pskRoot: Buffer, hostId: string): Promise<void> {
-    const socket = new WebSocket(await relayBusinessDeviceURL(this.relayURL, mode));
+  async replaceRelay(pskRoot: Buffer, hostId: string): Promise<void> {
+    const socket = new WebSocket(await relayBusinessDeviceURL(this.relayURL));
     try {
       await new Promise<void>((resolve, reject) => {
         socket.once("open", resolve); socket.once("error", reject);
@@ -909,17 +909,8 @@ describe("host end-to-end over relay", () => {
     return { device: connected.device, payload: opened.payload, pskRoot };
   };
 
-  // Default runs exercise WS reconnection; the QUIC run exercises QUIC→WS→QUIC
-  // with the same assertions. These are real Host tests, not native mobile/UI tests.
-  const handoverModes = (side: "device" | "host"): ("ws" | "quic")[] => ["ws",
-    (side === "host" ? process.env.ORBIS_TEST_HOST_TRANSPORT : process.env.ORBIS_TEST_RELAY_TRANSPORT) === "quic" ? "quic" : "ws"];
-  const handover = async (side: "device" | "host", mode: "ws" | "quic", psk: Buffer, hostId: string): Promise<void> => {
-    if (side === "device") await device!.replaceRelay(mode, psk, hostId);
-    else {
-      await host!.setRelayTransportMode(mode);
-      expect(host!.relayTransportKind).toBe(mode);
-      await device!.openChannel("relay", psk, hostId, hostId);
-    }
+  const handover = async (psk: Buffer, hostId: string): Promise<void> => {
+    await device!.replaceRelay(psk, hostId);
   };
   // Optional independent release Relay and strict decoder; no version negotiation or mobile UI is simulated here.
   const startInteractionRelay = (dir: string): Promise<RelayServer> => interactionCompatReleaseRoot
@@ -996,7 +987,7 @@ describe("host end-to-end over relay", () => {
     expect(await receive("commandId", "confirmed-import")).toMatchObject({ event: { ok: true, status: "success" } });
     const read = (id: string, importTarget: typeof target) => device!.sendData(JSON.stringify({ type: "external-import.result.read",
       protocolVersion: PROTOCOL_VERSION, runtimeId, commandId: id, importTarget }));
-    await handover("device", "ws", paired.pskRoot, paired.payload.hostId);
+    await handover(paired.pskRoot, paired.payload.hostId);
     expect(await readMatching(device, message => message.type === "device.ready"))
       .toMatchObject({ hostFeatures: expect.arrayContaining([HOST_FEATURE_IMPORT_TARGET]) });
     await readMatching(device, message => message.type === "device.path");
@@ -1011,7 +1002,7 @@ describe("host end-to-end over relay", () => {
     await expect(runtime.next()).resolves.toMatchObject({ commandId: "legacy-barrier", command: { type: "stop" } });
   });
 
-  it.each(["device", "host"] as const)("keeps accepted commands and pending interaction results across Relay handovers without dispatching twice (%s)", async side => {
+  it("keeps accepted commands and pending interaction results across Relay handovers without dispatching twice", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-command-")); relay = await startRelay(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
     await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -1022,7 +1013,7 @@ describe("host end-to-end over relay", () => {
       metadata: { runtimeId: "pi-handover", name: "handover", cwd: stateDir, status: "idle", sessionId: "s" } });
     await runtime.next(); await readMatching(device, message => message.type === "runtime.online");
     let sequence = 0;
-    for (const [index, mode] of handoverModes(side).entries()) {
+    for (const index of [0, 1]) {
       const requestId = `question-${index}`; const commandId = `accepted-${index}`;
       runtime.publish(++sequence, { type: "interaction.requested", request: { runtimeId: "pi-handover", requestId,
         extensionId: "ask", kind: "confirm", title: "Continue?", expiresAt: Date.now() + 60_000 } });
@@ -1030,7 +1021,7 @@ describe("host end-to-end over relay", () => {
       device.sendCommand("pi-handover", commandId, { type: "stop" });
       await expect(runtime.next()).resolves.toMatchObject({ commandId, command: { type: "stop" } });
       // The backend accepted the command, but neither its result nor the pending interaction's terminal event has been sent.
-      await handover(side, mode, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       await expect(runtime.next()).resolves.toMatchObject({ type: "runtime.resync", reason: "device_reconnected" });
       runtime.publish(++sequence, { type: "command.result", commandId, ok: true });
@@ -1047,7 +1038,7 @@ describe("host end-to-end over relay", () => {
     }
   });
 
-  it.each(["device", "host"] as const)("recovers an unacknowledged snapshot across Relay handover without a permanently busy sync (%s)", async side => {
+  it("recovers an unacknowledged snapshot across Relay handover without a permanently busy sync", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-sync-")); relay = await startRelay(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
     await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -1067,8 +1058,8 @@ describe("host end-to-end over relay", () => {
       live: { complete: true, turn: null, messages: [], tools: [] } });
     const original = await readMatching(device, message => (message.event as Record<string, unknown>)?.type === "session.snapshot");
     // Deliberately withhold applied. The reference client only retries this read-only sync, never a user command.
-    for (const mode of handoverModes(side)) {
-      await handover(side, mode, paired.pskRoot, paired.payload.hostId);
+    for (let round = 0; round < 2; round++) {
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       device.sendCommand("pi-handover-sync", "sync-command", request);
       const recovered = await readMatching(device, message => (message.event as Record<string, unknown>)?.type === "session.snapshot");
@@ -2252,14 +2243,12 @@ describe("host end-to-end over relay", () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
     relay = await startRelay(stateDir);
 
-    // WS 掐 TCP 代理；QUIC 关闭并重开独立 Host 接入端。Node Relay 与手机连接
-    // 均保持，验证 Host 断链后出口重挂，手机无需重新连接才能再次握手。
-    const quicHost = process.env.ORBIS_TEST_HOST_TRANSPORT === "quic";
-    if (!quicHost) proxy = await TcpProxy.listen(relay.url);
+    // 掐断 TCP 代理；Node Relay 与手机连接均保持，验证 Host 断链后出口重挂，手机无需重新连接才能再次握手。
+    proxy = await TcpProxy.listen(relay.url);
 
     const relayStates: string[] = [];
     host = await HostService.create({
-      relayUrl: proxy?.url ?? relay.url,
+      relayUrl: proxy.url,
       ...relayBusinessHostOptions(relay.url),
       credential: "runtime-secret",
       adminToken: "owner-secret",
@@ -2275,8 +2264,7 @@ describe("host end-to-end over relay", () => {
     await expect(device.receiveMessage()).resolves.toMatchObject({ type: "device.ready" });
     await expect(device.receiveMessage()).resolves.toMatchObject({ type: "device.path", path: "relay" });
 
-    if (quicHost) await restartBusinessHostQUIC(relay.url);
-    else proxy!.dropAll();
+    proxy.dropAll();
     await vi.waitFor(() => {
       expect(relayStates).toContain("reconnecting");
     }, { timeout: 5_000 });
@@ -3240,7 +3228,7 @@ describe("host end-to-end over relay", () => {
       }
     };
 
-    it.each(["device", "host"] as const)("keeps an upload durable prefix and downloads only missing ranges across Relay handovers (%s)", async side => {
+    it("keeps an upload durable prefix and downloads only missing ranges across Relay handovers", async () => {
       stateDir = await mkdtemp(join(tmpdir(), "orbis-handover-files-")); relay = await startRelay(stateDir);
       host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
       await host.start(); const paired = await pairDevice({ relay, host }); device = paired.device;
@@ -3256,7 +3244,7 @@ describe("host end-to-end over relay", () => {
         data: bytes.subarray(0, first.length as number) }), "bulk");
       const pending = await readMatching(device, message => message.type === "file.upload.read");
       expect(pending.offset).toBe(first.length); // A second read proves the first prefix was durably written.
-      await handover(side, handoverModes(side)[0]!, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       device.sendBinary(encodeArtifactChunkFrame({ runtimeId: "runtime-a", transferId: uploadId, offset: pending.offset as number,
         data: bytes.subarray(pending.offset as number, (pending.offset as number) + (pending.length as number)) }), "bulk");
@@ -3277,7 +3265,7 @@ describe("host end-to-end over relay", () => {
         downloaded.set(chunk.data, offset);
       };
       await readRange(0);
-      await handover(side, handoverModes(side)[1]!, paired.pskRoot, paired.payload.hostId);
+      await handover(paired.pskRoot, paired.payload.hostId);
       await readMatching(device, message => message.type === "device.path");
       // Keep the saved prefix and request only the remaining holes using the same transfer identity.
       for (let offset = 16 * 1024; offset < bytes.length; offset += 16 * 1024) await readRange(offset);
@@ -6614,7 +6602,7 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     directory = await mkdtemp(join(tmpdir(), "orbis-push-audit-"));
     relay = await createRelayServer({ port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret" });
     host = await HostService.create({ relayUrl: relay.url, credential: "runtime-secret", adminToken: "owner-secret",
-      stateDir: directory, reconnect: false, relayTransport: "ws", lan: false, probeIntervalMs: 20, log: line => logs.push(line) });
+      stateDir: directory, reconnect: false, lan: false, probeIntervalMs: 20, log: line => logs.push(line) });
     await host.start();
   };
   const pair = async () => {

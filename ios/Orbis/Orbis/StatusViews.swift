@@ -14,8 +14,6 @@ struct ConnectionStatusView: View {
     @State private var languageOpen = false
     @State private var voiceCleanupOpen = false
     @State private var voiceCleanupUsesAPI = false
-    @State private var protocolOpen = false
-    @State private var proposedProtocol: RelayTransportMode = .auto
     @State private var relayTelemetryEnabled = false
     @State private var relayTelemetryAvailable = false
     @State private var relayTelemetryBusy = false
@@ -46,16 +44,6 @@ struct ConnectionStatusView: View {
                                 ConnectionPill(connection: store.connection, path: store.activePath, stateLabel: true)
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-connection")
-                        OrbisMotionButton {
-                            proposedProtocol = store.relayTransportMode; protocolOpen = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(L10n.tr("连接协议")).font(.orbisBody(.semibold))
-                                Spacer()
-                                Text(protocolTitle(store.relayTransportMode)).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
-                                Image(systemName: "chevron.right").font(.orbisLabel())
-                            }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-protocol")
                     }
                     StatusSection(title: "Agent") {
                         Button(action: onOpenAgent) {
@@ -136,7 +124,6 @@ struct ConnectionStatusView: View {
                     voiceCleanupOpen = false
                 }).orbisSheet([.large])
             }
-            .orbisBottomSheet(isPresented: $protocolOpen) { protocolSheet.orbisSheet([.medium, .large]) }
     }
 
     @MainActor
@@ -277,26 +264,7 @@ struct ConnectionStatusView: View {
         }.buttonStyle(.plain).accessibilityIdentifier(dark ? "appearance-dark" : "appearance-light")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
-    private var protocolSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            OrbisPageHeader(title: L10n.tr("连接协议"), closes: true, back: { protocolOpen = false }) { EmptyView() }
-            ForEach([RelayTransportMode.auto, .ws, .quic], id: \.rawValue) { mode in
-                HStack(spacing: 0) {
-                    OrbisChoiceRow(title: protocolTitle(mode), subtitle: "", selected: proposedProtocol == mode) { proposedProtocol = mode }
-                        .accessibilityIdentifier("relay-mode-" + mode.rawValue)
-                    if mode == .quic { OrbisInfoButton(title: "QUIC", message: L10n.tr("当前网络不支持 QUIC 时无法连接")) }
-                }
-            }
-            OrbisActionButton(title: proposedProtocol == store.relayTransportMode ? L10n.tr("正在使用") : L10n.tr("改用 {0} 并重新连接", protocolTitle(proposedProtocol))) {
-                store.setRelayTransportMode(proposedProtocol); protocolOpen = false
-            }.disabled(proposedProtocol == store.relayTransportMode || store.selectedHost == nil)
-                .accessibilityIdentifier("relay-mode-apply")
-            Spacer(minLength: 0)
-        }.padding(16).background(OrbisPalette(scheme).base)
-    }
-    private func protocolTitle(_ mode: RelayTransportMode) -> String {
-        switch mode { case .auto: L10n.tr("自动"); case .ws: "WebSocket"; case .quic: "QUIC" }
-    }
+
     private func languageChoice(_ choice: AppLanguage) -> some View {
         let selected = AppLocalization.shared.preference == choice
         let title = choice == .system ? L10n.tr("跟随系统") : choice == .chinese ? "简体中文" : "English"
