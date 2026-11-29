@@ -45,10 +45,25 @@
 .cinema-site :is(.status-dot,.card-status) { width: var(--dot); height: var(--dot); background: var(--success); box-shadow: none; }
 .cinema-site .agent-current.is-preview .status-dot { background: transparent; border: 1.5px solid var(--ink-faint); }
 .cinema-site .agent-availability { border-radius: var(--radius-full); background: var(--surface-base); box-shadow: none; }
+.cinema-site .hero-download { margin: 24px auto 0; max-width: 880px; scroll-margin-top: 24px; }
+.cinema-site .hero-actions { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 14px; }
+.cinema-site .button.hero-download-primary { min-height: 48px; padding: 12px 24px; gap: 10px; border-radius: var(--radius-md); background: var(--accent); color: var(--on-accent); box-shadow: var(--raised-md); }
+.cinema-site .button.hero-download-primary:hover { background-color: var(--accent); color: var(--on-accent); filter: brightness(1.07); }
+.cinema-site .button.hero-download-primary:active { background-color: var(--accent); color: var(--on-accent); filter: brightness(.95); box-shadow: var(--raised-sm); }
+.cinema-site .button.hero-github-link { min-height: 48px; padding: 12px 22px; gap: 10px; border-radius: var(--radius-md); background: var(--surface-base); color: var(--ink); border: 1px solid var(--hairline); box-shadow: var(--raised-md); }
+.cinema-site .button.hero-github-link:hover { background-color: var(--surface-lift); }
+.cinema-site .download-more-toggle { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding: 6px 14px; min-height: 36px; border-radius: var(--radius-full); background: transparent; color: var(--ink-muted); font: 400 13px/20px var(--font-sans); transition: background-color var(--dur-state) var(--ease-out), color var(--dur-state) var(--ease-out); }
+.cinema-site .download-more-toggle:hover { color: var(--ink); background-color: var(--surface-lift); }
+.cinema-site .download-more-toggle:active { transform: none; background-color: var(--surface-base); box-shadow: var(--inset-sm); }
+.cinema-site .download-more-toggle .ico { width: 16px; height: 16px; transition: transform var(--dur-state) var(--ease-out); }
+.cinema-site .download-more-toggle[aria-expanded=true] .ico { transform: rotate(180deg); }
+.cinema-site .download-drawer { margin-top: 20px; text-align: left; animation: appearance-enter var(--dur-panel) var(--ease-out); }
+.cinema-site .download-drawer .release-link { display: inline-flex; margin: 0 auto; }
+.cinema-site .download-drawer .registration-status, .cinema-site .download-drawer .release-link { width: 100%; justify-content: center; }
 .cinema-site .download-card { padding: var(--space-16); border-radius: var(--radius-lg); box-shadow: var(--raised-md); }
 .cinema-site .download-card.is-recommended { box-shadow: var(--raised-md), 0 0 0 1.5px var(--accent); }
-.cinema-site .download-grid { max-width: 880px; gap: var(--space-12); margin-top: 28px; }
-.cinema-site .device-recommendation { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-8); width: fit-content; max-width: 100%; margin: 28px auto 0; padding: 10px 16px; border-radius: var(--radius-full); background: var(--surface-lift); border: 1px solid var(--hairline); box-shadow: var(--raised-sm); font: 400 13px/20px var(--font-sans); color: var(--ink-muted); text-align: center; }
+.cinema-site .download-grid { max-width: 880px; gap: var(--space-12); margin-top: 20px; }
+.cinema-site .device-recommendation { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: var(--space-8); width: fit-content; max-width: 100%; margin: 0 auto; padding: 10px 16px; border-radius: var(--radius-full); background: var(--surface-lift); border: 1px solid var(--hairline); box-shadow: var(--raised-sm); font: 400 13px/20px var(--font-sans); color: var(--ink-muted); text-align: center; }
 .cinema-site .device-recommendation strong { color: var(--ink); font-weight: 600; }
 .cinema-site .recommend-badge, .cinema-site .recommend-tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-full); background: var(--accent-soft); color: var(--accent); font: 600 12px/18px var(--font-sans); }
 .cinema-site .recommend-tag { font-size: 11px; line-height: 16px; }
@@ -70,6 +85,7 @@
 .cinema-site .outro-tagline span { font-size: 13px; line-height: 20px; }
 .cinema-site .shell { width: min(960px,100%); padding-inline: var(--space-40); }
 .cinema-site .experience-section,.cinema-site .download-section { padding-top: var(--space-64); }
+.cinema-site .experience-section { padding-bottom: var(--space-64); }
 .cinema-site .orbit-shadow { background: none; }
 .cinema-site .hero-heading .eyebrow { font-weight: 400; }
 .cinema-site .scroll-cue { letter-spacing: 0; }
@@ -79,9 +95,11 @@
 .cinema-site .i-arrow-left { --i: url(promo/icons/material-arrow-left.svg); }
 .cinema-site .i-arrow-up { --i: url(promo/icons/material-arrow-up.svg); }
 .cinema-site .i-arrow-down { --i: url(promo/icons/material-arrow-down.svg); }
+.cinema-site .i-chevron-down { --i: url(promo/icons/material-chevron-down.svg); }
 .cinema-site .i-refresh { --i: url(promo/icons/material-refresh.svg); }
 .cinema-site .i-desktop { --i: url(promo/icons/material-desktop.svg); }
 .cinema-site .i-download { --i: url(promo/icons/material-download.svg); }
+.cinema-site .i-github { --i: url(promo/agents/si-github.svg); }
 .cinema-site .i-palette { --i: url(promo/icons/material-palette.svg); }
 .cinema-site .i-close { --i: url(promo/icons/material-close.svg); }
 .cinema-site .i-wechat { --i: url(promo/icons/wechat.svg); }
@@ -139,6 +157,10 @@
   .cinema-site .site-header { height: auto; min-height: 80px; gap: 8px; flex-wrap: wrap; }
   .cinema-site .site-header nav { margin-left: auto; }
   .cinema-site .site-header .button.small { font-size: 12px; padding-inline: 12px; }
+  .cinema-site .hero-download { margin-top: 20px; }
+  .cinema-site .hero-actions { gap: 10px; }
+  .cinema-site .button.hero-download-primary, .cinema-site .button.hero-github-link { padding: 12px 18px; font-size: 14px; }
+  .cinema-site .download-more-toggle { font-size: 12px; padding: 6px 10px; }
   .cinema-site .download-grid { gap: var(--space-12); }
   .cinema-site .download-card.is-recommended { order: -1; }
   .cinema-site .agent-picks { gap: 0; max-width: 336px; }

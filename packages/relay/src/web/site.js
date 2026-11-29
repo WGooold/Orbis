@@ -201,10 +201,142 @@ function renderApp(platform) {
   }
 }
 
+const primaryPlatformMeta = {
+  windows: { label: "下载 Windows 版", others: "也支持 macOS · Linux CLI · Android · iOS" },
+  "macos-arm64": { label: "下载 macOS 版", others: "也支持 Intel · Windows · Linux CLI · Android · iOS" },
+  "macos-x64": { label: "下载 macOS（Intel）", others: "也支持 Apple Silicon · Windows · Linux CLI · Android · iOS" },
+  "linux-x64": { label: "下载 Linux CLI（x64）", others: "也支持 Linux ARM64 · Windows · macOS · Android · iOS" },
+  "linux-arm64": { label: "下载 Linux CLI（ARM64）", others: "也支持 Linux x64 · Windows · macOS · Android · iOS" },
+  android: { label: "下载 Android 版", others: "也支持 Windows · macOS · Linux CLI · iOS" },
+  ios: { label: "加入 iOS 测试", others: "也支持 Windows · macOS · Linux CLI · Android" },
+};
+const releasesFallbackUrl = "https://github.com/WGooold/Orbis/releases";
+
+function resolvePrimaryDownload(hostPlatform) {
+  const recommended = deviceRecommendation;
+  const fallbackOthers = "也支持 Windows · macOS · Linux CLI · Android · iOS";
+  if (!siteData) {
+    const meta = recommended ? primaryPlatformMeta[recommended.platform] : undefined;
+    return {
+      href: releasesFallbackUrl,
+      label: meta ? meta.label : "前往 GitHub 下载",
+      others: meta ? meta.others : fallbackOthers,
+      external: true,
+    };
+  }
+  if (recommended?.card === "app") {
+    if (recommended.platform === "ios") {
+      const url = typeof siteData.ios === "string" && /^https:\/\//.test(siteData.ios) ? siteData.ios : undefined;
+      if (url) {
+        const testFlight = url.startsWith("https://testflight.apple.com/join/");
+        return {
+          href: url,
+          label: testFlight ? "加入 iOS 测试" : "获取 iOS 版",
+          others: primaryPlatformMeta.ios.others,
+          external: true,
+        };
+      }
+      return {
+        href: "#download-drawer",
+        label: "iOS 安装入口暂未提供",
+        others: primaryPlatformMeta.ios.others,
+        expandDrawer: true,
+      };
+    }
+    if (typeof siteData.android === "string" && /^https:\/\//.test(siteData.android)) {
+      return {
+        href: siteData.android,
+        label: primaryPlatformMeta.android.label,
+        others: primaryPlatformMeta.android.others,
+        external: false,
+      };
+    }
+    return {
+      href: "#download-drawer",
+      label: "Android 安装入口暂未提供",
+      others: primaryPlatformMeta.android.others,
+      expandDrawer: true,
+    };
+  }
+  const targetPlatform = recommended?.card === "host" ? recommended.platform : hostPlatform;
+  const targetRelease = hostReleases(targetPlatform)[0];
+  if (targetRelease) {
+    const meta = primaryPlatformMeta[targetPlatform];
+    return {
+      href: targetPlatform.startsWith("linux-") ? `./downloads/${targetRelease.name}` : targetRelease.url,
+      label: meta ? meta.label : `下载 ${hostPlatforms[targetPlatform].label}`,
+      others: meta ? meta.others : fallbackOthers,
+      external: false,
+    };
+  }
+  if (recommended?.platform.startsWith("linux-")) {
+    return {
+      href: "#download-drawer",
+      label: "Linux CLI 预览包准备中",
+      others: "查看全部平台：Windows · macOS · Android · iOS",
+      expandDrawer: true,
+    };
+  }
+  const fallbackRelease = hostReleases(hostPlatform)[0];
+  if (fallbackRelease) {
+    const meta = primaryPlatformMeta[hostPlatform];
+    return {
+      href: hostPlatform.startsWith("linux-") ? `./downloads/${fallbackRelease.name}` : fallbackRelease.url,
+      label: meta ? meta.label : `下载 ${hostPlatforms[hostPlatform].label}`,
+      others: meta ? meta.others : fallbackOthers,
+      external: false,
+    };
+  }
+  return {
+    href: releasesFallbackUrl,
+    label: "前往 GitHub 下载",
+    others: fallbackOthers,
+    external: true,
+  };
+}
+
+function renderPrimaryDownload(hostPlatform, loaded = true) {
+  const button = document.getElementById("primary-download");
+  const label = document.getElementById("primary-download-label");
+  const moreText = document.getElementById("download-more-text");
+  if (!button || !label) return;
+  const spec = resolvePrimaryDownload(hostPlatform);
+  button.href = spec.href;
+  button.setAttribute("aria-busy", loaded ? "false" : "true");
+  button.setAttribute("data-expand-drawer", spec.expandDrawer ? "true" : "false");
+  if (spec.external) {
+    button.setAttribute("target", "_blank");
+    button.setAttribute("rel", "noopener noreferrer");
+  } else if (typeof button.removeAttribute === "function") {
+    button.removeAttribute("target");
+    button.removeAttribute("rel");
+  }
+  label.textContent = loaded ? spec.label : (deviceRecommendation ? spec.label : "正在读取下载…");
+  if (moreText) moreText.textContent = spec.others;
+}
+
 async function loadDownloads() {
   const hostSelect = document.getElementById("host-platform");
   const appSelect = document.getElementById("app-platform");
   if (!hostSelect || !appSelect) return;
+  const moreToggle = document.getElementById("download-more-toggle");
+  const drawer = document.getElementById("download-drawer");
+  const primaryButton = document.getElementById("primary-download");
+  function setDrawerOpen(open) {
+    if (!drawer || !moreToggle) return;
+    drawer.hidden = !open;
+    moreToggle.setAttribute("aria-expanded", String(open));
+  }
+  moreToggle?.addEventListener("click", () => {
+    setDrawerOpen(Boolean(drawer?.hidden));
+  });
+  primaryButton?.addEventListener("click", event => {
+    if (primaryButton.getAttribute?.("data-expand-drawer") === "true") {
+      event?.preventDefault?.();
+      setDrawerOpen(true);
+    }
+  });
+
   let hostTouched = false;
   let appTouched = false;
   deviceRecommendation = detectDeviceRecommendation();
@@ -222,6 +354,7 @@ async function loadDownloads() {
 
   if (deviceRecommendation?.card === "app") appSelect.value = deviceRecommendation.platform;
   renderRecommendation(hostSelect.value, appSelect.value);
+  renderPrimaryDownload(hostSelect.value, false);
 
   hostSelect.addEventListener("change", () => {
     hostTouched = true;
@@ -252,6 +385,7 @@ async function loadDownloads() {
   renderHost(hostSelect.value);
   renderApp(appSelect.value);
   renderRecommendation(hostSelect.value, appSelect.value);
+  renderPrimaryDownload(hostSelect.value, true);
 }
 
 async function loadRegistration() {
