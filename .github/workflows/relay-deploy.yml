@@ -311,6 +311,13 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "expected_commit=$RELEASE" >> "$GITHUB_OUTPUT"
             echo "服务器已经是 $RELEASE，跳过构建与切换。"
+          elif [[ -n "$ANDROID_RELEASE_TAG" && -z "$WINDOWS_BUILD_RUN" && -z "$MACOS_BUILD_RUN" && -z "$LINUX_BUILD_RUN" && "$deployed" =~ ^[a-f0-9]{12,40}$ ]] &&
+            git merge-base --is-ancestor "$deployed" "$RELEASE" &&
+            git diff --quiet "$deployed" "$RELEASE" -- . ':(exclude)deploy/remote-publish-android.sh' ':(exclude).github/workflows/relay-deploy.yml'; then
+            # A retry that changes only the Android publication path can keep the healthy Relay.
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "expected_commit=$deployed" >> "$GITHUB_OUTPUT"
+            echo "Relay sources unchanged at $deployed; publishing Android downloads only."
           elif [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" && -n "$deployed" && -z "$WINDOWS_BUILD_RUN" && -z "$MACOS_BUILD_RUN" && -z "$LINUX_BUILD_RUN" && -z "$ANDROID_RELEASE_TAG" ]] &&
             git cat-file -e "${deployed}^{commit}" 2>/dev/null &&
             git merge-base --is-ancestor "$RELEASE" "$deployed"; then
@@ -410,16 +417,16 @@ jobs:
         if: inputs.android_release_tag != ''
         run: |
           set -euo pipefail
+          artifact_dir=/tmp/orbis-android-artifact
           remote_dir="/tmp/orbis-android-$ANDROID_APK_SHA256"
-          ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            "$TARGET" "install -d -m 700 '$remote_dir'"
-          scp -P "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            /tmp/orbis-android-artifact/orbis.apk /tmp/orbis-android-artifact/orbis.apk.sha256 \
-            /tmp/orbis-android-artifact/orbis-universal.apk /tmp/orbis-android-artifact/orbis-universal.apk.sha256 \
-            /tmp/orbis-android-artifact/orbis.apk.version.json \
-            "$TARGET:$remote_dir/"
-          ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            "$TARGET" "bash -s -- '$ANDROID_APK_SHA256' '$ANDROID_APP_VERSION' '$ANDROID_APP_VERSION_CODE' '$ANDROID_UNIVERSAL_APK_SHA256'" < deploy/remote-publish-android.sh
+          files=(orbis.apk orbis.apk.sha256 orbis-universal.apk orbis-universal.apk.sha256 orbis.apk.version.json)
+          ssh_options=(-i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20)
+          if (cd "$artifact_dir" && sha256sum -- "${files[@]}") |
+            ssh -p "$PORT" "${ssh_options[@]}" "$TARGET" "cd '$remote_dir' 2>/dev/null && sha256sum -c - >/dev/null 2>&1"; then
+            echo 'Verified existing Android staging files on the server; skipping upload.'
+          else
+            ssh -p "$PORT" "${ssh_options[@]}" "$TARGET" "install -d -m 700 '$remote_dir'"
+            scp -P "$PORT" "${ssh_options[@]}" "${files[@]/#/$artifact_dir/}" "$TARGET:$remote_dir/"
+          fi
+          ssh -p "$PORT" "${ssh_options[@]}" "$TARGET" \
+            "bash -s -- '$ANDROID_APK_SHA256' '$ANDROID_APP_VERSION' '$ANDROID_APP_VERSION_CODE' '$ANDROID_UNIVERSAL_APK_SHA256'" < deploy/remote-publish-android.sh
