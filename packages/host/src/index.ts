@@ -7,3 +7,8 @@ export * from "./device-session.js";
 export * from "./device-link.js";
 export * from "./pairing.js";
 export * from "./host-service.js";
+export * from "./extension-targets.js";
+export * from "./mcp-native.js";
+export * from "./skill-library.js";
+export * from "./extension-importer.js";
+export * from "./extension-manager.js";

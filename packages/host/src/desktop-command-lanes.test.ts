@@ -18,10 +18,10 @@ const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0
 // detection held Connect, Pause and Add phone. These cases pin which commands may now pass which.
 describe("desktop command lanes", () => {
   it("classifies only read-only probes as background and connection commands as lifecycle", () => {
-    expect(["detect", "state.read", "state.range", "provider.check", "provider.models"].map(desktopCommandLane)).toEqual(Array(5).fill("background"));
+    expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get"].map(desktopCommandLane)).toEqual(Array(7).fill("background"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);
-    for (const method of ["initialize", "updateAgent", "installAll", "provider.save", "rename", "revoke", "restartDshServer", "unknown"]) {
+    for (const method of ["initialize", "updateAgent", "installAll", "provider.save", "extensions.mcp.save", "extensions.mcp.toggle", "extensions.skill.install", "extensions.skill.toggle", "extensions.import", "extensions.resync", "rename", "revoke", "restartDshServer", "unknown"]) {
       expect(desktopCommandLane(method)).toBe("exclusive");
     }
   });

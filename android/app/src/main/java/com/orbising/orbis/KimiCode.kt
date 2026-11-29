@@ -23,6 +23,7 @@ internal fun deviceAgentFeatures(ready: JsonObject): List<String> {
         AGY_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,
+        AGENT_EXTENSIONS_FEATURE,
         "state.compact-bootstrap.v1",
         "claude.send-now.v1",
         RUNTIME_CLOSE_FEATURE,

@@ -86,6 +86,109 @@ private final class SingleCommitGate: @unchecked Sendable {
 @Suite("Native app state") @MainActor
 struct StoreTests {
     // Published Hosts can send translated labels; display names still follow the known wire kinds.
+    @Test func agentExtensionsNegotiateParseSanitizedSnapshotAndGuardRevision() async throws {
+        let offer: [String: Any] = ["hostFeatures": ["device.features", "agent.extensions.v1"], "dshDesktop": NSNull()]
+        #expect(deviceAgentFeatures(offer).contains("agent.extensions.v1"))
+        #expect(!readyAdmitsAgentExtensions(offer))
+
+        let (store, transport) = setup()
+        let owner = store.activeConnection
+        await transport.emit([
+            "type": "device.ready",
+            "runtimes": [],
+            "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.extensions.v1"],
+            "deviceFeatures": ["agent.extensions.v1"],
+        ])
+        #expect(owner.agentExtensionsAvailable)
+        let initialReadId = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.read" }?["requestId"] as? String)
+        #expect(owner.agentExtensionsRequestId == initialReadId)
+
+        func makeSnapshot(_ revision: Int, mcpState: String = "synced", skillState: String = "drifted") -> [String: Any] {
+            [
+                "revision": revision,
+                "skillDeployMode": "auto",
+                "targets": [[
+                    "target": "claude",
+                    "installed": true,
+                    "remote": false,
+                    "supportsMcp": true,
+                    "supportsSkills": true,
+                    "mcpReloadEffect": "next_session",
+                    "skillReloadEffect": "next_session",
+                ]],
+                "skills": [[
+                    "id": "code-review",
+                    "directory": "code-review",
+                    "name": "Code Review",
+                    "source": "manual",
+                    "targets": [["target": "claude", "enabled": true, "state": skillState]],
+                ]],
+                "mcpServers": [[
+                    "id": "ctx7",
+                    "name": "Context7",
+                    "transport": "stdio",
+                    "endpointSummary": "stdio: npx",
+                    "envKeys": ["CTX7_API_KEY"],
+                    "headerKeys": [],
+                    "source": "cc-switch",
+                    "targets": [["target": "claude", "enabled": true, "state": mcpState]],
+                ]],
+                "unmanaged": [[
+                    "kind": "skill",
+                    "target": "openclaw",
+                    "id": "local-helper",
+                    "name": "Local Helper",
+                ]],
+            ]
+        }
+
+        await transport.emit(["type": "agent.extensions.snapshot", "requestId": initialReadId, "snapshot": makeSnapshot(4)])
+        #expect(owner.agentExtensionsRequestId == nil)
+        #expect(owner.agentExtensionsSnapshot?.revision == 4)
+        #expect(owner.agentExtensionsSnapshot?.driftedCount == 1)
+        #expect(owner.agentExtensionsSnapshot?.mcpServers.first?.envKeys == ["CTX7_API_KEY"])
+        #expect(owner.agentExtensionsSnapshot?.unmanaged.first?.target == "openclaw")
+
+        // Stale broadcast must not regress revision
+        await transport.emit(["type": "agent.extensions.snapshot", "snapshot": makeSnapshot(2)])
+        #expect(owner.agentExtensionsSnapshot?.revision == 4)
+
+        // Toggle MCP sends expectedRevision = 4
+        owner.toggleExtensionMcp(serverId: "ctx7", target: "claude", enabled: false)
+        let toggleMsg = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.mcp.toggle" })
+        #expect(toggleMsg["expectedRevision"] as? Int == 4)
+        #expect(toggleMsg["serverId"] as? String == "ctx7")
+        #expect(toggleMsg["enabled"] as? Bool == false)
+        await transport.emit([
+            "type": "agent.extensions.result",
+            "requestId": toggleMsg["requestId"]!,
+            "status": "applied",
+            "snapshot": makeSnapshot(5, skillState: "drifted"),
+        ])
+        #expect(owner.agentExtensionsSnapshot?.revision == 5)
+        #expect(owner.agentExtensionsRequestId == nil)
+
+        // Resync sends expectedRevision = 5
+        owner.resyncAgentExtensions(target: nil)
+        let resyncMsg = try #require(transport.sent.last { $0["type"] as? String == "agent.extensions.resync" })
+        #expect(resyncMsg["expectedRevision"] as? Int == 5)
+        await transport.emit([
+            "type": "agent.extensions.result",
+            "requestId": resyncMsg["requestId"]!,
+            "status": "conflict",
+            "message": "扩展配置已在其他设备或桌面端更新，请刷新后重试",
+            "snapshot": makeSnapshot(6, skillState: "synced"),
+        ])
+        #expect(owner.agentExtensionsSnapshot?.revision == 6)
+        #expect(owner.agentExtensionsSnapshot?.driftedCount == 0)
+        #expect(owner.agentExtensionsNotice == "扩展配置已在其他设备或桌面端更新，请刷新后重试")
+
+        transport.state?(.offline, nil)
+        #expect(!owner.agentExtensionsAvailable)
+        #expect(owner.agentExtensionsSnapshot == nil)
+    }
+
     @Test func olderHostLabelsDoNotChangeDesktopProductNames() async throws {
         let (store, transport) = setup()
         await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),

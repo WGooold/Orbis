@@ -27,6 +27,7 @@ import { PushWakeReceipts } from "./push-wake.js";
 import { HermesHostConnection, type HermesHostOptions } from "./hermes-host-connection.js";
 import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
+import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
@@ -76,8 +77,10 @@ import {
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
   AGENT_ENABLEMENT_REVIEW_FEATURE,
+  AGENT_EXTENSIONS_FEATURE,
   PROTOCOL_VERSION,
   type AgentDisableReview,
+  type AgentExtensionsSnapshot,
   type AgentKind,
   type HostProviderSummary,
   type AgentSessionSummary,
@@ -357,6 +360,7 @@ export type HostServiceOptions = {
   openClawLauncher?: OpenClawLocalLauncher;
   /** Staged composition: only sources with a registered lifecycle can be edited by paired clients. */
   agentEnablement?: AgentEnablementController;
+  extensionManager?: ExtensionManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
   hermes?: HermesHostOptions;
   providers?: ProviderManager;
@@ -450,6 +454,7 @@ export class HostService {
   #managedPolicy: AgentEnablementSnapshot | undefined;
   #disabledSources = new Set<AgentKind>();
   #unsubscribeEnablement: (() => void) | undefined;
+  #unsubscribeExtensions: (() => void) | undefined;
   #hermes: HermesHostConnection | undefined;
   #kimi: Partial<Record<KimiKind, KimiRuntime>> = {};
   /** Keep the per-backend announcement ledger aligned when a viewer detaches. */
@@ -2024,7 +2029,7 @@ export class HostService {
     if (visible === undefined) return undefined;
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -2263,6 +2268,7 @@ export class HostService {
         HOST_FEATURE_DEVICE_FEATURES,
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
+        ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
@@ -2282,7 +2288,7 @@ export class HostService {
         ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE)) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE)) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2342,6 +2348,9 @@ export class HostService {
     if (this.#options.agentEnablement) {
       this.#setManagedPolicy(await this.#options.agentEnablement.read());
       this.#unsubscribeEnablement = this.#options.agentEnablement.subscribe(snapshot => this.#applyManagedPolicy(snapshot));
+    }
+    if (this.#options.extensionManager) {
+      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
     }
     void this.#hermes?.discover().catch(() => undefined);
     if (!this.#managedPolicy) void this.#startClaudeBridge();
@@ -2739,6 +2748,153 @@ export class HostService {
     }
   }
 
+  #extensionsForDevice(deviceId: string, snapshot: AgentExtensionsSnapshot): AgentExtensionsSnapshot {
+    const features = this.#deviceFeatures.get(deviceId);
+    const targets = snapshot.targets.flatMap(info => {
+      const agentKinds = info.agentKinds.filter(kind => {
+        const feature = negotiatedAgentFeature(kind);
+        return (kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
+          && (feature === undefined || features?.has(feature) === true);
+      });
+      return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
+    });
+    const visibleTargets = new Set(targets.map(info => info.target));
+    return {
+      ...snapshot,
+      targets,
+      skills: snapshot.skills.map(skill => ({
+        ...skill,
+        targets: skill.targets.filter(binding => visibleTargets.has(binding.target)),
+      })),
+      mcpServers: snapshot.mcpServers.map(server => ({
+        ...server,
+        targets: server.targets.filter(binding => visibleTargets.has(binding.target)),
+      })),
+      unmanaged: snapshot.unmanaged.filter(item => visibleTargets.has(item.target)),
+    };
+  }
+
+  #broadcastExtensionsSnapshot(snapshot: AgentExtensionsSnapshot): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    for (const [id, features] of this.#deviceFeatures) {
+      if (features.has(AGENT_EXTENSIONS_FEATURE)) {
+        this.#sendToDevice(id, { type: "agent.extensions.snapshot", snapshot: this.#extensionsForDevice(id, snapshot) });
+      }
+    }
+  }
+
+  #allowsExtensionTarget(deviceId: string, target: string): boolean {
+    const features = this.#deviceFeatures.get(deviceId);
+    if (!features) return false;
+    if (target === "agy") return this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY);
+    if (target === "opencode") return features.has(DEVICE_FEATURE_OPENCODE);
+    if (target === "hermes") return features.has(DEVICE_FEATURE_HERMES);
+    if (target === "kimiCode") return features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP);
+    if (target === "openclaw") return features.has(DEVICE_FEATURE_OPENCLAW);
+    return true;
+  }
+
+  async #handleAgentExtensions(
+    deviceId: string,
+    message: Extract<DeviceE2ePayload, {
+      type: "agent.extensions.read" | "agent.extensions.skill.toggle" | "agent.extensions.mcp.toggle" | "agent.extensions.resync";
+    }>,
+  ): Promise<void> {
+    const manager = this.#options.extensionManager;
+    const link = this.#links.get(deviceId);
+    const features = this.#deviceFeatures.get(deviceId);
+    const active = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed
+      && !!link?.active && link === this.#links.get(deviceId) && features === this.#deviceFeatures.get(deviceId);
+    const { requestId } = message;
+    if (!manager || !features?.has(AGENT_EXTENSIONS_FEATURE) || !active()) {
+      this.#rejectAgentFeature(deviceId, { requestId });
+      return;
+    }
+    try {
+      if (message.type === "agent.extensions.read") {
+        const snapshot = await manager.read();
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.snapshot",
+            requestId,
+            snapshot: this.#extensionsForDevice(deviceId, snapshot),
+          });
+        }
+        return;
+      }
+      if (message.type === "agent.extensions.skill.toggle") {
+        if (!this.#allowsExtensionTarget(deviceId, message.target)) {
+          this.#rejectAgentFeature(deviceId, { requestId });
+          return;
+        }
+        const result = await manager.toggleSkill({
+          skillId: message.skillId,
+          target: message.target,
+          enabled: message.enabled,
+          expectedRevision: message.expectedRevision,
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.result",
+            requestId,
+            status: result.status,
+            ...(result.message ? { message: result.message } : {}),
+            snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+          });
+        }
+        return;
+      }
+      if (message.type === "agent.extensions.mcp.toggle") {
+        if (!this.#allowsExtensionTarget(deviceId, message.target)) {
+          this.#rejectAgentFeature(deviceId, { requestId });
+          return;
+        }
+        const result = await manager.toggleMcp({
+          serverId: message.serverId,
+          target: message.target,
+          enabled: message.enabled,
+          expectedRevision: message.expectedRevision,
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "agent.extensions.result",
+            requestId,
+            status: result.status,
+            ...(result.message ? { message: result.message } : {}),
+            snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+          });
+        }
+        return;
+      }
+      if (message.target !== undefined && !this.#allowsExtensionTarget(deviceId, message.target)) {
+        this.#rejectAgentFeature(deviceId, { requestId });
+        return;
+      }
+      const result = await manager.resync({
+        expectedRevision: message.expectedRevision,
+        target: message.target,
+      });
+      if (active()) {
+        this.#sendToDevice(deviceId, {
+          type: "agent.extensions.result",
+          requestId,
+          status: result.status,
+          ...(result.message ? { message: result.message } : {}),
+          snapshot: this.#extensionsForDevice(deviceId, result.snapshot),
+        });
+      }
+    } catch (error) {
+      if (active()) {
+        this.#sendToDevice(deviceId, {
+          type: "protocol.error",
+          requestId,
+          code: error instanceof ExtensionError ? error.code : "extension_operation_failed",
+          message: error instanceof ExtensionError ? error.message : "无法读取或保存扩展设置",
+        });
+      }
+    }
+  }
+
   // Desktop-only settings and diagnostics. Do not add credentials, grants, or config to mobile/Relay state.
   get openClawConnectionState() { return this.#openClaw?.connectionState; }
   get openClawSettingsConnection() { return this.#openClaw?.settingsConnection; }
@@ -2839,6 +2995,8 @@ export class HostService {
     this.#modelLifecycle = "stopping";
     this.#unsubscribeEnablement?.();
     this.#unsubscribeEnablement = undefined;
+    this.#unsubscribeExtensions?.();
+    this.#unsubscribeExtensions = undefined;
     if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
     else await this.#stopManagedOpenClaw();
     await stoppedOpenCode;
@@ -3091,6 +3249,7 @@ export class HostService {
       const closeChanged = [RUNTIME_CLOSE_FEATURE, RUNTIME_VIEW_CLOSE_FEATURE].some(feature =>
         !!previous?.has(feature) !== message.features.includes(feature));
       const codexViewChanged = this.#unifiedCodex(deviceId) !== message.features.includes(CODEX_UNIFIED_HISTORY);
+      const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
         !!previous?.has(DEVICE_FEATURE_OPENCLAW) !== message.features.includes(DEVICE_FEATURE_OPENCLAW) ||
@@ -3102,7 +3261,7 @@ export class HostService {
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -3121,6 +3280,15 @@ export class HostService {
     }
     if (message.type === "agent.enablement.read" || message.type === "agent.enablement.write") {
       void this.#handleAgentEnablement(deviceId, message);
+      return;
+    }
+    if (
+      message.type === "agent.extensions.read" ||
+      message.type === "agent.extensions.skill.toggle" ||
+      message.type === "agent.extensions.mcp.toggle" ||
+      message.type === "agent.extensions.resync"
+    ) {
+      void this.#handleAgentExtensions(deviceId, message);
       return;
     }
     if (!((message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription")

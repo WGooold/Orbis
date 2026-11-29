@@ -7,8 +7,9 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSecret, fromBase64UrlFixed, loadDeviceStore, loadOrCreateHostIdentity, encodePairingQrText, privateKeyFromRaw, resolveStateDir, revokeDeviceRecord, saveDeviceStore, toBase64Url } from "@orbis/e2e";
 import QRCode from "qrcode";
-import { AgentEnablementChoiceSchema, AgentKindSchema, hostRecoveryProof, type AgentDisableReview, type AgentKind, type AgentStateRangeRequest } from "@orbis/protocol";
+import { AgentEnablementChoiceSchema, AgentKindSchema, ManagedExtensionTargetSchema, SkillDeployModeSchema, hostRecoveryProof, type AgentDisableReview, type AgentExtensionsSnapshot, type AgentKind, type AgentStateRangeRequest } from "@orbis/protocol";
 import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, AgentEnablementController, AgentEnablementStore, type AgentEnablementResult, type AgentEnablementSnapshot } from "./agent-enablement.js";
+import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
@@ -220,6 +221,7 @@ export class DesktopRuntime {
   readonly #usage: ProviderUsageCache;
 
   readonly #agentEnablement: AgentEnablementController;
+  readonly #extensions: ExtensionManager;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -246,6 +248,22 @@ export class DesktopRuntime {
       this.#reconcileCodexRouting(snapshot.agents.some(row => (row.kind === "codex" || row.kind === "codexDesktop") && row.enabled));
       this.#emit({ event: "agentEnablement", snapshot });
     });
+    this.#extensions = new ExtensionManager(this.#stateDir, {
+      ...(this.#qa ? { homeDir: this.#qa.home } : {}),
+      ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
+      ...(providerPaths?.pi ? { piAgentDir: providerPaths.pi } : {}),
+      ...(providerPaths?.dsh ? { dshDir: providerPaths.dsh } : {}),
+      ...(providerPaths?.claude ? { claudeDir: providerPaths.claude, claudeMcpPath: join(providerPaths.claude, "..", ".claude.json") } : {}),
+      isHermesRemote: async () => !this.#qa && (await loadHermesRemoteGatewayConfig(this.#stateDir).catch(() => undefined)) !== undefined,
+      isOpenClawRemote: async () => {
+        if (this.#qa) return false;
+        const openClaw = await readOpenClawDesktopSettings(this.#stateDir).catch(() => undefined);
+        if (!openClaw?.url) return false;
+        const parsed = URL.parse(openClaw.url);
+        return !!parsed && !["127.0.0.1", "[::1]", "localhost"].includes(parsed.hostname);
+      },
+    });
+    this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     const liveApply = (kind: string, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
@@ -287,6 +305,7 @@ export class DesktopRuntime {
     // DMG / portable installs have no installer hook. Registration runs in the background (HOST-PREP-04):
     // it may run four `claude` commands, and the desktop must not look frozen meanwhile.
     const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
+    const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
@@ -297,7 +316,7 @@ export class DesktopRuntime {
     const kimi = await this.#kimiCodeConfig();
     return { kimiCodeSupported: !this.#qa, kimiCodeDefaultSource: kimi?.kimiCodeSource ?? "web",
       kimiDesktopSupported: !this.#qa && supportsKimiDesktop, hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: resolve(this.#stateDir), devices, nodeVersion: process.version,
-      agentEnablement: enablement, agentVersionRequirements,
+      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), agentVersionRequirements,
       ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
         ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
       agySetup: await this.agySetupInfo(),
@@ -1094,6 +1113,7 @@ export class DesktopRuntime {
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
         agentEnablement: this.#agentEnablement,
+        extensionManager: this.#extensions,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
         prepareLocalAgent: async (kind, lease) => {
@@ -2070,6 +2090,137 @@ export class DesktopRuntime {
       if (abort.signal.aborted) return;
       if (error !== undefined) this.log(`打开 DeepSeek Desktop 失败：${error}`);
       this.#emit({ event: "dshDesktopOpen", state: "idle", ...(error === undefined ? {} : { error }) });
+    });
+  }
+
+  readExtensions(): Promise<AgentExtensionsSnapshot> {
+    return this.#extensions.read();
+  }
+
+  getExtensionMcp(id: string): Promise<DesktopMcpServerDetail> {
+    return this.#extensions.getMcpServer(id);
+  }
+
+  saveExtensionMcp(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const enabledTargets = input.enabledTargets && typeof input.enabledTargets === "object" && !Array.isArray(input.enabledTargets)
+      ? Object.fromEntries(
+        Object.entries(input.enabledTargets as Record<string, unknown>)
+          .filter(([k, v]) => ManagedExtensionTargetSchema.safeParse(k).success && typeof v === "boolean")
+          .map(([k, v]) => [k, v as boolean]),
+      )
+      : undefined;
+    return this.#extensions.saveMcpServer({
+      id: String(input.id ?? ""),
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      spec: input.spec,
+      ...(typeof input.description === "string" ? { description: input.description } : {}),
+      ...(typeof input.homepage === "string" ? { homepage: input.homepage } : {}),
+      ...(typeof input.docs === "string" ? { docs: input.docs } : {}),
+      ...(Array.isArray(input.tags) ? { tags: input.tags.filter((t): t is string => typeof t === "string") } : {}),
+      ...(enabledTargets ? { enabledTargets } : {}),
+      ...(typeof input.create === "boolean" ? { create: input.create } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  deleteExtensionMcp(id: string, expectedRevision?: unknown): Promise<ExtensionMutationResult> {
+    return this.#extensions.deleteMcpServer(id, typeof expectedRevision === "number" ? expectedRevision : undefined);
+  }
+
+  toggleExtensionMcp(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const target = ManagedExtensionTargetSchema.safeParse(input.target);
+    if (!target.success || typeof input.enabled !== "boolean") {
+      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或启用状态");
+    }
+    return this.#extensions.toggleMcp({
+      serverId: String(input.serverId ?? input.id ?? ""),
+      target: target.data,
+      enabled: input.enabled,
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  installExtensionSkill(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const enabledTargets = input.enabledTargets && typeof input.enabledTargets === "object" && !Array.isArray(input.enabledTargets)
+      ? Object.fromEntries(
+        Object.entries(input.enabledTargets as Record<string, unknown>)
+          .filter(([k, v]) => ManagedExtensionTargetSchema.safeParse(k).success && typeof v === "boolean")
+          .map(([k, v]) => [k, v as boolean]),
+      )
+      : undefined;
+    const extraFiles = input.extraFiles && typeof input.extraFiles === "object" && !Array.isArray(input.extraFiles)
+      ? Object.fromEntries(
+        Object.entries(input.extraFiles as Record<string, unknown>)
+          .filter(([, v]) => typeof v === "string")
+          .map(([k, v]) => [k, v as string]),
+      )
+      : undefined;
+    return this.#extensions.installSkill({
+      directory: String(input.directory ?? input.id ?? ""),
+      ...(typeof input.sourceDir === "string" ? { sourceDir: input.sourceDir } : {}),
+      ...(typeof input.markdown === "string" ? { markdown: input.markdown } : {}),
+      ...(extraFiles ? { extraFiles } : {}),
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      ...(typeof input.description === "string" ? { description: input.description } : {}),
+      ...(typeof input.repoUrl === "string" ? { repoUrl: input.repoUrl } : {}),
+      ...(typeof input.overwriteExisting === "boolean" ? { overwriteExisting: input.overwriteExisting } : {}),
+      ...(enabledTargets ? { enabledTargets } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  deleteExtensionSkill(id: string, input: Record<string, unknown> = {}): Promise<ExtensionMutationResult> {
+    return this.#extensions.deleteSkill(id, {
+      ...(typeof input.keepSsotFiles === "boolean" ? { keepSsotFiles: input.keepSsotFiles } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  toggleExtensionSkill(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
+    const target = ManagedExtensionTargetSchema.safeParse(input.target);
+    if (!target.success || typeof input.enabled !== "boolean") {
+      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或启用状态");
+    }
+    return this.#extensions.toggleSkill({
+      skillId: String(input.skillId ?? input.id ?? ""),
+      target: target.data,
+      enabled: input.enabled,
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  async setExtensionDeployMode(mode: unknown, expectedRevision?: unknown): Promise<ExtensionMutationResult> {
+    const parsed = SkillDeployModeSchema.safeParse(mode);
+    if (!parsed.success) {
+      throw new ExtensionError("invalid_deploy_mode", "无效的 Skill 部署模式");
+    }
+    return this.#extensions.setSkillDeployMode(
+      parsed.data,
+      typeof expectedRevision === "number" ? expectedRevision : undefined,
+    );
+  }
+
+  importExtensions(input: Record<string, unknown> = {}): Promise<ImportExtensionsResult> {
+    const sources = Array.isArray(input.sources)
+      ? input.sources.filter((s): s is "native" | "cc-switch" => s === "native" || s === "cc-switch")
+      : undefined;
+    return this.#extensions.importExtensions({
+      ...(sources && sources.length > 0 ? { sources } : {}),
+      ...(typeof input.syncAfterImport === "boolean" ? { syncAfterImport: input.syncAfterImport } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  resyncExtensions(input: Record<string, unknown> = {}): Promise<ExtensionMutationResult> {
+    let target: ReturnType<typeof ManagedExtensionTargetSchema.parse> | undefined;
+    if (input.target !== undefined) {
+      const parsed = ManagedExtensionTargetSchema.safeParse(input.target);
+      if (!parsed.success) throw new ExtensionError("invalid_extension_target", "无效的目标 Agent");
+      target = parsed.data;
+    }
+    return this.#extensions.resync({
+      ...(target ? { target } : {}),
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
     });
   }
 

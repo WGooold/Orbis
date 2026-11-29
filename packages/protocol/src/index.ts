@@ -2,6 +2,7 @@ import { TurnChangesListRequestSchema, TurnChangesReadRequestSchema, FileChangeD
 export * from "./turn-file-changes.js";
 import { z } from "zod";
 import { AgentEnablementReadSchema, AgentEnablementWriteSchema, AgentEnablementUpdateSchema } from "./agent-enablement.js";
+import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
@@ -268,6 +269,7 @@ export type SessionCatalogEntry = z.infer<typeof SessionCatalogEntrySchema>;
  */
 export * from "./agent-state.js";
 export * from "./agent-enablement.js";
+export * from "./agent-extensions.js";
 export * from "./host-model-domains.js";
 
 /**
@@ -1317,6 +1319,10 @@ const ExternalImportReceiptIdentity = {
 export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentEnablementReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentEnablementWriteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsSkillToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsMcpToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  AgentExtensionsResyncSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
@@ -1435,6 +1441,7 @@ export const SharedSessionContentSchema = z.strictObject({
 
 export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   ...AgentEnablementUpdateSchema.options,
+  ...AgentExtensionsUpdateSchema.options,
   SessionConfigurationResultSchema,
   SessionLaunchResultSchema,
   z.strictObject({ type: z.literal("session.catalog.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128), format: z.literal("v1") }),

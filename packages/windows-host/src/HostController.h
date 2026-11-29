@@ -130,6 +130,7 @@ class HostController : public QObject {
     Q_PROPERTY(QString piDefaultProvider READ piDefaultProvider NOTIFY changed)
     Q_PROPERTY(QStringList checkingProviderIds READ checkingProviderIds NOTIFY changed)
     Q_PROPERTY(bool providerModelsLoading READ providerModelsLoading NOTIFY changed)
+    Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -231,6 +232,7 @@ public:
     QString piDefaultProvider() const { return m_piDefaultProvider; }
     QStringList checkingProviderIds() const;
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
+    QVariantMap agentExtensions() const { return m_agentExtensions; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -286,6 +288,18 @@ public:
     Q_INVOKABLE void setDefaultProvider(const QString &id);
     Q_INVOKABLE void removeProvider(const QString &id);
     Q_INVOKABLE void copyProvider(const QString &id);
+    Q_INVOKABLE void loadExtensions();
+    Q_INVOKABLE void loadExtensionMcp(const QString &id);
+    Q_INVOKABLE void saveExtensionMcp(const QVariantMap &draft);
+    Q_INVOKABLE void deleteExtensionMcp(const QString &id);
+    Q_INVOKABLE void toggleExtensionMcp(const QString &serverId, const QString &target, bool enabled);
+    Q_INVOKABLE void installExtensionSkill(const QVariantMap &draft);
+    Q_INVOKABLE void deleteExtensionSkill(const QString &id, bool keepSsotFiles = false);
+    Q_INVOKABLE void toggleExtensionSkill(const QString &skillId, const QString &target, bool enabled);
+    Q_INVOKABLE void setExtensionDeployMode(const QString &mode);
+    Q_INVOKABLE void importExtensions(const QStringList &sources = {});
+    Q_INVOKABLE void resyncExtensions(const QString &target = {});
+    Q_INVOKABLE QString pickSkillDirectory();
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
     Q_INVOKABLE void openAgentTui(const QString &kind);
@@ -338,6 +352,9 @@ signals:
     void oauthAccountResult(const QString &operation, const QVariant &value);
     void providerInfoReady(const QString &title, const QString &text);
     void providerSaved();
+    void agentExtensionsChanged();
+    void extensionMcpLoaded(const QVariantMap &detail);
+    void extensionSaved(const QString &kind);
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();
     void updateConfirmationRequested();
@@ -394,6 +411,7 @@ private:
     void beginAgySetup();
     bool canEditAgySetup() const;
     void applyAgentEnablement(const QJsonObject &snapshot, bool announce = false);
+    void applyAgentExtensions(const QJsonObject &snapshot);
     void enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch);
     void pumpAgentChoices();
     void failAgentChoice();
@@ -505,6 +523,7 @@ private:
     QVariantMap m_providerQuotas;
     QString m_providerKind = "codex";
     QString m_piDefaultProvider;
+    QVariantMap m_agentExtensions;
     int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;

@@ -119,6 +119,128 @@ final class HostConnection: ObservableObject {
         agentDialRequest = nil; agentDialReview = nil; agentDialQueue = []
         agentEnablementRevision = nil; agentEnablementRows = []
         if !keepDialCache { agentDialCached = nil; agentDialLastSync = nil; agentDialNotice = nil }
+        resetAgentExtensions()
+    }
+
+    @Published private(set) var agentExtensionsAvailable = false
+    @Published private(set) var agentExtensionsSnapshot: AgentExtensionsSnapshotData?
+    @Published private(set) var agentExtensionsRequestId: String?
+    @Published private(set) var agentExtensionsNotice: String?
+
+    private func resetAgentExtensions() {
+        agentExtensionsAvailable = false
+        agentExtensionsSnapshot = nil
+        agentExtensionsRequestId = nil
+        agentExtensionsNotice = nil
+    }
+
+    func refreshAgentExtensions() {
+        guard agentExtensionsAvailable, agentExtensionsRequestId == nil else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.read",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+        ])
+    }
+
+    func toggleExtensionMcp(serverId: String, target: String, enabled: Bool) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.mcp.toggle",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "serverId": serverId,
+            "target": target,
+            "enabled": enabled,
+            "expectedRevision": rev,
+        ])
+    }
+
+    func toggleExtensionSkill(skillId: String, target: String, enabled: Bool) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        sendAgentExtensionPayload(id: id, payload: [
+            "type": "agent.extensions.skill.toggle",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "skillId": skillId,
+            "target": target,
+            "enabled": enabled,
+            "expectedRevision": rev,
+        ])
+    }
+
+    func resyncAgentExtensions(target: String? = nil) {
+        guard agentExtensionsAvailable, connection == .secured, agentExtensionsRequestId == nil,
+              let rev = agentExtensionsSnapshot?.revision else { return }
+        let id = "agent-extensions:" + UUID().uuidString
+        agentExtensionsRequestId = id
+        agentExtensionsNotice = nil
+        var payload: [String: Any] = [
+            "type": "agent.extensions.resync",
+            "requestId": id,
+            "protocolVersion": orbisProtocolVersion,
+            "expectedRevision": rev,
+        ]
+        if let target, !target.isEmpty { payload["target"] = target }
+        sendAgentExtensionPayload(id: id, payload: payload)
+    }
+
+    private func sendAgentExtensionPayload(id: String, payload: [String: Any]) {
+        guard transport.send(payload) else {
+            if agentExtensionsRequestId == id {
+                agentExtensionsRequestId = nil
+                agentExtensionsNotice = L10n.tr("扩展设置尚未确认，请重试")
+            }
+            return
+        }
+        let generation = connectionGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.agentExtensionsRequestId == id else { return }
+            self.agentExtensionsRequestId = nil
+            self.agentExtensionsNotice = L10n.tr("扩展设置尚未确认，请重试")
+        }
+    }
+
+    private func receiveAgentExtensions(_ message: [String: Any]) {
+        guard agentExtensionsAvailable,
+              let incoming = AgentExtensionsSnapshotData.parse(message["snapshot"] as? [String: Any]) else { return }
+        let isResult = message["type"] as? String == "agent.extensions.result"
+        let status = message["status"] as? String
+        guard !isResult || ["applied", "conflict", "unchanged"].contains(status ?? "") else { return }
+        let reqId = message["requestId"] as? String
+        if let reqId, reqId != agentExtensionsRequestId { return }
+        let currentRev = agentExtensionsSnapshot?.revision ?? -1
+        if incoming.revision >= currentRev {
+            agentExtensionsSnapshot = incoming
+        }
+        if let reqId, reqId == agentExtensionsRequestId {
+            agentExtensionsRequestId = nil
+            let detail = (message["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if status == "conflict" {
+                agentExtensionsNotice = detail ?? L10n.tr("扩展配置已在其他设备更新，请确认后重试")
+            } else {
+                agentExtensionsNotice = detail
+            }
+        }
+    }
+
+    private func rejectAgentExtensions(_ message: [String: Any]) {
+        guard let reqId = message["requestId"] as? String, reqId == agentExtensionsRequestId else { return }
+        agentExtensionsRequestId = nil
+        let detail = (message["message"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        agentExtensionsNotice = detail ?? L10n.tr("无法读取或保存扩展设置")
     }
 
     func dismissAgentDialReview(_ review: AgentDialReview) {
@@ -1726,6 +1848,7 @@ final class HostConnection: ObservableObject {
             else { self.ledgerOpenConnection() }
             self.connection = state
             if state == .secured, self.agentEnablementAvailable, !self.agentDialSynchronized { self.refreshAgentEnablement() }
+            if state == .secured, self.agentExtensionsAvailable, self.agentExtensionsSnapshot == nil, self.agentExtensionsRequestId == nil { self.refreshAgentExtensions() }
             if state != .secured, self.browse?.forDownload == true, self.browse?.loading == true { self.dismissDownloadBrowser() }
             if state != .secured { self.pathRTT = nil }
             if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
@@ -4082,6 +4205,8 @@ final class HostConnection: ObservableObject {
             if channel != nil { receiveAgentEnablement(message) }
         case "agent.enablement.review":
             if channel != nil { rejectAgentDial(message) }
+        case "agent.extensions.snapshot", "agent.extensions.result":
+            if channel != nil { receiveAgentExtensions(message) }
         case "device.ready":
             guard channel != nil, let values = message["runtimes"] as? [[String: Any]] else { return }
             // OpenClaw's echo is independent of Gateway readiness. The old Host
@@ -4098,6 +4223,7 @@ final class HostConnection: ObservableObject {
             let filtered = features.contains("device.features") && (message["dshDesktop"] == nil || features.contains("agent.openclaw") && !admittedOpenClaw ||
                features.contains(Self.agentEnablementFeature) && !readyAdmitsAgentEnablement(message) ||
                features.contains(agentDialReviewFeature) && !readyAdmitsAgentDialReview(message) ||
+               features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
                features.contains(agyFeature) && !readyAdmitsAgy(message) ||
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
@@ -4125,6 +4251,10 @@ final class HostConnection: ObservableObject {
                 agentDialScoped = readyAdmitsAgentDialReview(message)
                 if !agentDialSynchronized && agentDialNotice?.status != "readFailed" { refreshAgentEnablement() }
             } else if agentEnablementAvailable || agentDialCached != nil { resetAgentEnablement(keepDialCache: false) }
+            if readyAdmitsAgentExtensions(message) {
+                if !agentExtensionsAvailable { agentExtensionsAvailable = true }
+                if agentExtensionsSnapshot == nil && agentExtensionsRequestId == nil { refreshAgentExtensions() }
+            } else if agentExtensionsAvailable || agentExtensionsSnapshot != nil { resetAgentExtensions() }
             let previousDisplayVersion = expectedMessageDisplayVersion
             // The Host advertises the rich projection on its ready message; older Hosts keep the
             // released display version, and the filtered (non-`dshDesktop`) view never carries it.
@@ -4375,6 +4505,10 @@ final class HostConnection: ObservableObject {
         case "protocol.error":
             if let id = message["requestId"] as? String, id.hasPrefix("agent-enablement:") {
                 if channel != nil { rejectAgentDial(message) }
+                return
+            }
+            if let id = message["requestId"] as? String, id.hasPrefix("agent-extensions:") {
+                if channel != nil { rejectAgentExtensions(message) }
                 return
             }
             if let result = menuOptions.consume(message) {

@@ -419,6 +419,134 @@ internal class HostConnection(
         pumpAgentDial()
     }
 
+    fun refreshAgentExtensions() {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        updateState { state ->
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null) state
+            else state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+        }
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.read")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun toggleExtensionMcp(serverId: String, target: String, enabled: Boolean) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.mcp.toggle")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("serverId", serverId)
+            put("target", target)
+            put("enabled", enabled)
+            put("expectedRevision", rev)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun toggleExtensionSkill(skillId: String, target: String, enabled: Boolean) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.skill.toggle")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("skillId", skillId)
+            put("target", target)
+            put("enabled", enabled)
+            put("expectedRevision", rev)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    fun resyncAgentExtensions(target: String? = null) {
+        val id = "agent-extensions:${UUID.randomUUID()}"
+        val owner = generation
+        var expectedRev: Long? = null
+        updateState { state ->
+            val rev = state.agentExtensions.snapshot?.revision
+            if (!state.e2eReady || !state.agentExtensions.available || state.agentExtensions.requestId != null || rev == null) state
+            else {
+                expectedRev = rev
+                state.copy(agentExtensions = state.agentExtensions.copy(requestId = id, notice = null))
+            }
+        }
+        val rev = expectedRev ?: return
+        if (mutableState.value.agentExtensions.requestId != id) return
+        val payload = buildJsonObject {
+            put("type", "agent.extensions.resync")
+            put("requestId", id)
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("expectedRevision", rev)
+            if (!target.isNullOrBlank()) put("target", target)
+        }
+        sendAgentExtensionPayload(id, owner, payload)
+    }
+
+    private fun sendAgentExtensionPayload(id: String, owner: Int, payload: JsonObject) {
+        fun fail() {
+            if (owner != generation || mutableState.value.agentExtensions.requestId != id) return
+            updateState { state ->
+                if (state.agentExtensions.requestId != id) state
+                else state.copy(agentExtensions = state.agentExtensions.copy(
+                    requestId = null,
+                    notice = L10n.tr("扩展设置尚未确认，请重试"),
+                ))
+            }
+        }
+        if (!relay.sendReadyDeviceMessage(payload) { owner == generation && mutableState.value.agentExtensions.requestId == id }) fail()
+        else scope.launch { delay(10_000); fail() }
+    }
+
+    private fun receiveAgentExtensions(message: JsonObject) {
+        val type = (message["type"] as? JsonPrimitive)?.contentOrNull
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull
+        val status = (message["status"] as? JsonPrimitive)?.contentOrNull
+        val noticeMsg = (message["message"] as? JsonPrimitive)?.contentOrNull
+        val incoming = parseAgentExtensionsSnapshot(message["snapshot"] as? JsonObject) ?: return
+        if (type == "agent.extensions.result" && status !in setOf("applied", "conflict", "unchanged")) return
+        updateState { state ->
+            state.copy(agentExtensions = state.agentExtensions.withSnapshot(incoming, id, status, noticeMsg))
+        }
+    }
+
+    private fun receiveAgentExtensionsError(message: JsonObject) {
+        val id = (message["requestId"] as? JsonPrimitive)?.contentOrNull ?: return
+        val detail = (message["message"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("无法读取或保存扩展设置")
+        updateState { state ->
+            if (state.agentExtensions.requestId != id) state
+            else state.copy(agentExtensions = state.agentExtensions.copy(requestId = null, notice = detail))
+        }
+    }
+
     fun setRelayTransportMode(mode: RelayTransportMode) {
         relayPreferences.edit().putString(hostId, mode.name).apply()
         relay.setRelayTransportMode(mode)
@@ -3271,6 +3399,10 @@ internal class HostConnection(
                         if (!mutableState.value.agentDial.synchronized && mutableState.value.agentDial.notice?.status != "readFailed") refreshAgentEnablement()
                     } else updateState { it.copy(agentEnablementAvailable = false, agentEnablementRevision = null,
                         agentEnablementRows = emptyList(), agentDial = AgentDialSync()) }
+                    if (readyAdmitsAgentExtensions(incomingMessage)) {
+                        updateState { it.copy(agentExtensions = it.agentExtensions.copy(available = true)) }
+                        if (mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
+                    } else updateState { it.copy(agentExtensions = AgentExtensionsSync()) }
                     expectedMessageDisplayVersion = when {
                         MESSAGE_RENDER_FEATURE !in deviceAgentFeatures(incomingMessage) -> LEGACY_DISPLAY_PROJECTION_VERSION
                         incomingMessage.containsKey("dshDesktop") -> DISPLAY_PROJECTION_VERSION
@@ -3285,6 +3417,12 @@ internal class HostConnection(
                     }
                     if (settingsType == "agent.enablement.review" || settingsType == "protocol.error" && id?.startsWith("agent-enablement:") == true) {
                         receiveAgentDialRejection(incomingMessage); continue
+                    }
+                    if (settingsType == "agent.extensions.snapshot" || settingsType == "agent.extensions.result") {
+                        receiveAgentExtensions(incomingMessage); continue
+                    }
+                    if (settingsType == "protocol.error" && id?.startsWith("agent-extensions:") == true) {
+                        receiveAgentExtensionsError(incomingMessage); continue
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull in setOf("agent.menu.options.page", "protocol.error") && menuOptions.owns(incomingMessage)) {
@@ -3659,6 +3797,7 @@ internal class HostConnection(
                 }
                 if (ready) {
                     if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
+                    if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
                     flushReadySends()
                     autoResumeDownloads()
                     // device.ready can be reduced before the handshake flips e2eReady (device order:

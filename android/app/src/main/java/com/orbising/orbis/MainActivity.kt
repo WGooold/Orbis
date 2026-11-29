@@ -412,6 +412,7 @@ internal fun RemoteApp(
         model.selectRuntime(null)
     }
     // Keep the directory page's drawer, filters, expansion and scroll position across navigation.
+    var extensionsSheetOpen by rememberSaveable { mutableStateOf(false) }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = homeUi?.state ?: state
@@ -489,6 +490,7 @@ internal fun RemoteApp(
                             onAgentEnabled = model::setAgentEnabled,
                             onAgentRefresh = model::refreshAgentEnablement,
                             onDismissAgentReview = model::dismissAgentDialReview,
+                            onOpenExtensions = { extensionsSheetOpen = true },
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
                             onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers })
@@ -703,6 +705,7 @@ internal fun RemoteApp(
             }
         }
     }
+    if (extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     BackHandler(enabled = LocalPageActive.current && newSessionOpen && page == null) {
         closeSessionDraft()
     }

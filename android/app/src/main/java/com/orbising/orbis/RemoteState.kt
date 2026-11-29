@@ -547,6 +547,7 @@ data class RemoteState(
     val agentEnablementRows: List<AgentEnablementRow> = emptyList(),
     val agentEnablementRevision: Long? = null,
     val agentDial: AgentDialSync = AgentDialSync(),
+    val agentExtensions: AgentExtensionsSync = AgentExtensionsSync(),
     val notificationEpoch: String? = null,
     val notificationProjections: Map<String, NoticeProjection> = emptyMap(),
     val notificationReceipts: Map<String, Long> = emptyMap(),
@@ -1932,6 +1933,7 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         sessionBrowse = sessionBrowse?.takeUnless { it.forDownload && it.isLoading },
         agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
         agentDial = agentDial.disconnected(),
+        agentExtensions = agentExtensions.disconnected(),
         conversations = conversations.mapValues { (_, conversation) ->
             conversation.withoutActiveTurn().copy(
                 interactions = conversation.interactions.mapValues { (_, interaction) ->
@@ -2478,6 +2480,7 @@ class RelayReducer(
                     runtimeCloseNegotiated = false,
                     agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
                     agentDial = state.agentDial.disconnected(),
+                    agentExtensions = state.agentExtensions.disconnected(),
                     homeDirectoryReceived = false,
                     kimiCodeSupported = false,
                     kimiCodeDesktopSupported = false,

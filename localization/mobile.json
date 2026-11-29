@@ -1931,5 +1931,22 @@
   "预览 {0}": "Preview {0}",
   "收起 {0}": "Collapse {0}",
   "下载原文件": "Download original",
-  "超过预览上限 {0}": "Over the {0} preview limit"
+  "超过预览上限 {0}": "Over the {0} preview limit",
+  "Skill 与 MCP": "Skills & MCP",
+  "重新同步": "Resync",
+  "请更新电脑上的 Orbis 以管理 Skill 与 MCP": "Update Orbis on your computer to manage Skills & MCP",
+  "新建、编辑与导入请在电脑上的 Orbis 中操作": "Create, edit, and import items in Orbis on your computer",
+  "未纳管": "Unmanaged",
+  "全部目标": "All targets",
+  "没有可显示的 MCP 服务": "No MCP servers to display",
+  "没有可显示的 Skill": "No Skills to display",
+  "没有发现未纳管的原生配置条目": "No unmanaged native items found",
+  "已同步": "Synced",
+  "待同步": "Out of sync",
+  "存在冲突": "Conflict",
+  "目录未就绪": "Directory not ready",
+  "远程跳过": "Skipped (remote)",
+  "扩展设置尚未确认，请重试": "Extension settings are unconfirmed. Try again.",
+  "扩展配置已在其他设备更新，请确认后重试": "Extension settings changed on another device. Review and retry.",
+  "无法读取或保存扩展设置": "Could not read or save extension settings"
 }

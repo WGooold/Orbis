@@ -54,7 +54,8 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
     onLoad: (String) -> Unit, onEnable: (AgentProvider, String?) -> Unit,
     onQuerySubscription: (AgentProvider, String?) -> Unit, showBack: Boolean = true,
     onAgentEnabled: (String?, String, Boolean, AgentDialReview?, Long?) -> Unit = { _, _, _, _, _ -> },
-    onAgentRefresh: (String?) -> Unit = {}, onDismissAgentReview: (String?, AgentDialReview) -> Unit = { _, _ -> }) {
+    onAgentRefresh: (String?) -> Unit = {}, onDismissAgentReview: (String?, AgentDialReview) -> Unit = { _, _ -> },
+    onOpenExtensions: (() -> Unit)? = null) {
     val active = LocalPageActive.current
     var chosenKind by rememberSaveable(state.hostId) { mutableStateOf("codex") }
     var previewId by rememberSaveable(state.hostId, chosenKind) { mutableStateOf("") }
@@ -109,6 +110,8 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                 NeumorphIconButton({ dispatcher?.onBackPressedDispatcher?.onBackPressed() }, OrbisSymbols.ArrowBack, L10n.tr("返回"))
             }
         }, actions = {
+            if (connected && state.agentExtensions.available && onOpenExtensions != null)
+                NeumorphIconButton(onOpenExtensions, OrbisSymbols.Build, L10n.tr("Skill 与 MCP"), modifier = Modifier.testTag("provider-open-extensions"))
             if (connected && managed && !state.agentDial.synchronized)
                 NeumorphIconButton({ onAgentRefresh(hostId) }, OrbisSymbols.Refresh, L10n.tr("刷新"))
         })

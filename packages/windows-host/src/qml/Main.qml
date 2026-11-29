@@ -34,7 +34,7 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "扩展"]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -826,7 +826,7 @@ ApplicationWindow {
         return draft
     }
     onVisibleChanged: if (visible) host.refreshRegistrationPolicy()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 5) host.loadExtensions() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1441,24 +1441,30 @@ ApplicationWindow {
                 }
                 Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
                 Repeater {
-                    model: window.pageNames
+                    model: [
+                        { page: 0, label: "概览", icon: "computer" },
+                        { page: 1, label: "设备", icon: "qr_code_scanner" },
+                        { page: 2, label: "Agent", icon: "tune" },
+                        { page: 5, label: "扩展", icon: "build" },
+                        { page: 3, label: "设置", icon: "settings" },
+                        { page: 4, label: "诊断", icon: "menu" }
+                    ]
                     delegate: Button {
                         id: pageButton
-                        objectName: "page-button-" + index
-                        property real selectionProgress: window.page === index || down ? 1 : 0
+                        objectName: "page-button-" + modelData.page
+                        property real selectionProgress: window.page === modelData.page || down ? 1 : 0
                         Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                         Accessible.role: Accessible.PageTab
-                        Accessible.name: modelData
-                        Accessible.selected: window.page === index
-                        required property string modelData
-                        required property int index
+                        Accessible.name: modelData.label
+                        Accessible.selected: window.page === modelData.page
+                        required property var modelData
                         Layout.fillWidth: true; implicitHeight: 48
-                        onClicked: window.selectPage(index)
+                        onClicked: window.selectPage(modelData.page)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu"][index]; color: window.page === index ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                            Label { text: modelData; color: window.page === index ? Theme.accent : Theme.inkMuted; font.weight: window.page === index ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
-                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(index) }
+                            SymbolIcon { name: modelData.icon; color: window.page === modelData.page ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            Label { text: modelData.label; color: window.page === modelData.page ? Theme.accent : Theme.inkMuted; font.weight: window.page === modelData.page ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(modelData.page) }
                         }
                         background: Item {
                             Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
@@ -1489,7 +1495,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "统一管理所有 Agent 的 Skill 与 MCP。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     Rectangle {
@@ -2190,6 +2196,7 @@ ApplicationWindow {
                                 ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
+                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(5) }
                             ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent; onClicked: window.showAgentBatch() }
                         }
@@ -3540,6 +3547,12 @@ ApplicationWindow {
                                 }
                             }
                         }
+                    }
+                    ExtensionsPane {
+                        id: extensionsPane
+                        controller: host
+                        visible: window.page === 5
+                        Layout.fillWidth: true
                     }
                     Item { Layout.preferredHeight: 30 }
                 }
