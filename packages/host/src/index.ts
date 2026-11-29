@@ -9,3 +9,8 @@ export * from "./pairing.js";
 export * from "./host-service.js";
 export * from "./resource-collector.js";
 export * from "./resource-manager.js";
+export * from "./extension-targets.js";
+export * from "./mcp-native.js";
+export * from "./skill-library.js";
+export * from "./extension-importer.js";
+export * from "./extension-manager.js";

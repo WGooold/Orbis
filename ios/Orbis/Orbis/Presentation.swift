@@ -216,6 +216,158 @@ func readyAdmitsAgentDialReview(_ ready: [String: Any]) -> Bool {
         (ready["deviceFeatures"] as? [String] ?? []).contains(agentDialReviewFeature)
 }
 
+let agentExtensionsFeature = "agent.extensions.v1"
+func readyAdmitsAgentExtensions(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(agentExtensionsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agentExtensionsFeature)
+}
+
+struct AgentExtensionsSnapshotData: Equatable {
+    struct TargetInfo: Equatable, Identifiable {
+        let target: String
+        let installed: Bool
+        let remote: Bool
+        let supportsMcp: Bool
+        let supportsSkills: Bool
+        let mcpReloadEffect: String
+        let skillReloadEffect: String
+        var id: String { target }
+    }
+    struct TargetBinding: Equatable, Identifiable {
+        let target: String
+        let enabled: Bool
+        let state: String
+        let detail: String?
+        var id: String { target }
+    }
+    struct SkillItem: Equatable, Identifiable {
+        let id: String
+        let directory: String
+        let name: String
+        let description: String?
+        let source: String
+        let targets: [TargetBinding]
+    }
+    struct McpItem: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let transport: String
+        let endpointSummary: String
+        let envKeys: [String]
+        let headerKeys: [String]
+        let description: String?
+        let source: String
+        let targets: [TargetBinding]
+    }
+    struct UnmanagedItem: Equatable, Identifiable {
+        let kind: String
+        let target: String
+        let itemId: String
+        let name: String
+        let transport: String?
+        let description: String?
+        var id: String { "\(kind):\(target):\(itemId)" }
+    }
+
+    let revision: Int
+    let skillDeployMode: String
+    let targets: [TargetInfo]
+    let skills: [SkillItem]
+    let mcpServers: [McpItem]
+    let unmanaged: [UnmanagedItem]
+
+    var driftedCount: Int {
+        mcpServers.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count } +
+            skills.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count }
+    }
+
+    private static func parseBindings(_ raw: [[String: Any]]?) -> [TargetBinding]? {
+        guard let raw else { return [] }
+        var out: [TargetBinding] = []
+        for item in raw {
+            guard let target = item["target"] as? String, !target.isEmpty,
+                  let enabled = item["enabled"] as? Bool,
+                  let state = item["state"] as? String, !state.isEmpty else { return nil }
+            out.append(TargetBinding(target: target, enabled: enabled, state: state, detail: item["detail"] as? String))
+        }
+        return out
+    }
+
+    static func parse(_ raw: [String: Any]?) -> AgentExtensionsSnapshotData? {
+        guard let raw,
+              let revision = (raw["revision"] as? Int) ?? (raw["revision"] as? NSNumber)?.intValue,
+              revision >= 0 else { return nil }
+        let deployMode = raw["skillDeployMode"] as? String ?? "auto"
+        let targets = (raw["targets"] as? [[String: Any]] ?? []).compactMap { obj -> TargetInfo? in
+            guard let target = obj["target"] as? String, !target.isEmpty else { return nil }
+            return TargetInfo(
+                target: target,
+                installed: obj["installed"] as? Bool == true,
+                remote: obj["remote"] as? Bool == true,
+                supportsMcp: obj["supportsMcp"] as? Bool == true,
+                supportsSkills: obj["supportsSkills"] as? Bool == true,
+                mcpReloadEffect: obj["mcpReloadEffect"] as? String ?? "next_session",
+                skillReloadEffect: obj["skillReloadEffect"] as? String ?? "next_session"
+            )
+        }
+        var skills: [SkillItem] = []
+        for obj in (raw["skills"] as? [[String: Any]] ?? []) {
+            guard let id = obj["id"] as? String, !id.isEmpty,
+                  let bindings = parseBindings(obj["targets"] as? [[String: Any]]) else { return nil }
+            let dir = (obj["directory"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            skills.append(SkillItem(
+                id: id,
+                directory: dir,
+                name: name,
+                description: obj["description"] as? String,
+                source: obj["source"] as? String ?? "manual",
+                targets: bindings
+            ))
+        }
+        var mcpServers: [McpItem] = []
+        for obj in (raw["mcpServers"] as? [[String: Any]] ?? []) {
+            guard let id = obj["id"] as? String, !id.isEmpty,
+                  let bindings = parseBindings(obj["targets"] as? [[String: Any]]) else { return nil }
+            let name = (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let transport = obj["transport"] as? String ?? "stdio"
+            let endpoint = obj["endpointSummary"] as? String ?? transport
+            mcpServers.append(McpItem(
+                id: id,
+                name: name,
+                transport: transport,
+                endpointSummary: endpoint,
+                envKeys: obj["envKeys"] as? [String] ?? [],
+                headerKeys: obj["headerKeys"] as? [String] ?? [],
+                description: obj["description"] as? String,
+                source: obj["source"] as? String ?? "manual",
+                targets: bindings
+            ))
+        }
+        let unmanaged = (raw["unmanaged"] as? [[String: Any]] ?? []).compactMap { obj -> UnmanagedItem? in
+            guard let kind = obj["kind"] as? String, !kind.isEmpty,
+                  let target = obj["target"] as? String, !target.isEmpty,
+                  let id = obj["id"] as? String, !id.isEmpty else { return nil }
+            return UnmanagedItem(
+                kind: kind,
+                target: target,
+                itemId: id,
+                name: (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id,
+                transport: obj["transport"] as? String,
+                description: obj["description"] as? String
+            )
+        }
+        return AgentExtensionsSnapshotData(
+            revision: revision,
+            skillDeployMode: deployMode,
+            targets: targets,
+            skills: skills,
+            mcpServers: mcpServers,
+            unmanaged: unmanaged
+        )
+    }
+}
+
 func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
     let advertised = ready["hostFeatures"] as? [String] ?? []
     guard advertised.contains("device.features") else { return [] }
@@ -229,6 +381,7 @@ func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
         agyFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
+        agentExtensionsFeature,
         "state.compact-bootstrap.v1",
         "claude.send-now.v1",
         runtimeCloseFeature,

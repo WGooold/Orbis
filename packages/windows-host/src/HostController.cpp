@@ -230,6 +230,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             refreshDeviceUpdateIndicators();
             m_agentVersionRequirements = obj.value("agentVersionRequirements").toObject().toVariantMap();
             applyAgentEnablement(obj.value("agentEnablement").toObject());
+            if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
             m_openClaw = obj.value("openClaw").toObject().toVariantMap();
             m_hermesRemote = obj.value("hermesRemote").toObject().toVariantMap();
             m_kimiCodeSupported = obj.value("kimiCodeSupported").toBool();
@@ -377,6 +378,7 @@ void HostController::finishBridge(int code) {
     ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
+    m_agentExtensions.clear(); emit agentExtensionsChanged();
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
     m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
@@ -430,7 +432,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -466,6 +468,12 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         if (method == "provider.copy") return { "provider", "正在复制供应商" };
         // Reads have their own kind: an empty list shows as loading, and the list caption only names changes.
         return { "providerList", "正在读取供应商配置" };
+    }
+    if (method.startsWith("extensions.")) {
+        if (method == "extensions.read" || method == "extensions.mcp.get") return { "extensionsRead", "正在读取扩展配置" };
+        if (method == "extensions.import") return { "extensions", "正在导入扩展配置" };
+        if (method == "extensions.resync") return { "extensions", "正在同步扩展配置" };
+        return { "extensions", "正在保存扩展设置" };
     }
     return {};
 }
@@ -665,6 +673,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             }
         }
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
+        else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
         else if (event == "status") {
             const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
             m_devices = projected.devices;
@@ -1762,6 +1771,144 @@ void HostController::removeProvider(const QString &id) {
 void HostController::copyProvider(const QString &id) {
     const auto kind = m_providerKind;
     command("provider.copy", {{"kind", kind}, {"id", id}}, [this, kind](const QJsonValue &value) { if (kind == m_providerKind) { setProviders(value.toArray().toVariantList()); setMessage("供应商已复制，请编辑副本后启用"); } });
+}
+void HostController::applyAgentExtensions(const QJsonObject &snapshot) {
+    if (snapshot.isEmpty()) return;
+    if (!m_agentExtensions.isEmpty() && snapshot.value("revision").toDouble(-1) < m_agentExtensions.value("revision").toDouble(-1)) return;
+    m_agentExtensions = snapshot.toVariantMap();
+    emit agentExtensionsChanged();
+}
+void HostController::loadExtensions() {
+    if (!m_bridgeReady) return;
+    command("extensions.read", {}, [this](const QJsonValue &value) { applyAgentExtensions(value.toObject()); });
+}
+void HostController::loadExtensionMcp(const QString &id) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    const auto generation = ++m_draftGeneration;
+    command("extensions.mcp.get", {{"id", id}}, [this, generation](const QJsonValue &value) {
+        if (generation == m_draftGeneration) emit extensionMcpLoaded(value.toObject().toVariantMap());
+    });
+}
+void HostController::saveExtensionMcp(const QVariantMap &draft) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("expectedRevision") && m_agentExtensions.contains("revision"))
+        params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.save", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") { setMessage(msg.isEmpty() ? "扩展配置发生冲突，请刷新后重试" : msg); return; }
+        emit extensionSaved("mcp");
+        setMessage(msg.isEmpty() ? "MCP 服务已保存并同步到已启用目标" : "MCP 服务已保存：" + msg);
+    });
+}
+void HostController::deleteExtensionMcp(const QString &id) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    QJsonObject params{{"id", id}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.delete", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("MCP 服务已删除");
+    });
+}
+void HostController::toggleExtensionMcp(const QString &serverId, const QString &target, bool enabled) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"serverId", serverId}, {"target", target}, {"enabled", enabled}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.mcp.toggle", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "无法切换该目标 MCP 状态" : msg);
+        else if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::installExtensionSkill(const QVariantMap &draft) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("expectedRevision") && m_agentExtensions.contains("revision"))
+        params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.install", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") { setMessage(msg.isEmpty() ? "Skill 安装冲突，请检查同名目录" : msg); return; }
+        emit extensionSaved("skill");
+        setMessage(msg.isEmpty() ? "Skill 已安装并同步目标" : "Skill 已安装：" + msg);
+    });
+}
+void HostController::deleteExtensionSkill(const QString &id, bool keepSsotFiles) {
+    if (!m_bridgeReady || id.trimmed().isEmpty()) return;
+    QJsonObject params{{"id", id}, {"keepSsotFiles", keepSsotFiles}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.delete", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("Skill 已移除");
+    });
+}
+void HostController::toggleExtensionSkill(const QString &skillId, const QString &target, bool enabled) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"skillId", skillId}, {"target", target}, {"enabled", enabled}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.skill.toggle", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "无法切换该目标 Skill 状态" : msg);
+        else if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::setExtensionDeployMode(const QString &mode) {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"mode", mode}};
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.deployMode.set", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        if (res.value("status").toString() == "conflict") setMessage(res.value("message").toString("扩展配置已变化，请重试"));
+        else setMessage("Skill 部署模式已更新，新启用的目标将按新模式部署");
+    });
+}
+void HostController::importExtensions(const QStringList &sources) {
+    if (!m_bridgeReady) return;
+    QJsonObject params;
+    if (!sources.isEmpty()) params.insert("sources", QJsonArray::fromStringList(sources));
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.import", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const int mcpCount = res.value("importedMcpIds").toArray().size() + res.value("updatedMcpIds").toArray().size();
+        const int skillCount = res.value("importedSkillIds").toArray().size() + res.value("updatedSkillIds").toArray().size();
+        if (res.value("status").toString() == "conflict") setMessage("扩展配置已变化，请重试导入");
+        else if (mcpCount == 0 && skillCount == 0) setMessage("没有发现新的本机或 CC Switch 扩展配置");
+        else setMessage(QString("已导入或更新 %1 个 MCP、%2 个 Skill").arg(mcpCount).arg(skillCount));
+    });
+}
+void HostController::resyncExtensions(const QString &target) {
+    if (!m_bridgeReady) return;
+    QJsonObject params;
+    if (!target.trimmed().isEmpty()) params.insert("target", target.trimmed());
+    if (m_agentExtensions.contains("revision")) params.insert("expectedRevision", m_agentExtensions.value("revision").toDouble());
+    command("extensions.resync", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyAgentExtensions(res.value("snapshot").toObject());
+        const auto msg = res.value("message").toString();
+        if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "部分扩展目标存在冲突，未覆盖手动修改项" : msg);
+        else setMessage(msg.isEmpty() ? "已重新同步扩展配置" : msg);
+    });
+}
+QString HostController::pickSkillDirectory() {
+    const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择本地目录",
+        m_settings.value("lastSkillSourceDir", QDir::homePath()).toString());
+    if (!dir.isEmpty()) m_settings.setValue("lastSkillSourceDir", dir);
+    return dir;
 }
 static QString terminalAgentLabel(const QString &kind) {
     if (kind == "pi") return "Pi";

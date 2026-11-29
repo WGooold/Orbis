@@ -34,8 +34,8 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源"]
-    property var sidebarPageOrder: [0, 1, 2, 5, 3, 4]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展"]
+    property var sidebarPageOrder: [0, 1, 2, 5, 6, 3, 4]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -827,7 +827,7 @@ ApplicationWindow {
         return draft
     }
     onVisibleChanged: if (visible) host.refreshRegistrationPolicy()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 5) host.loadExtensions() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1459,7 +1459,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -1492,7 +1492,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
@@ -2278,6 +2278,7 @@ ApplicationWindow {
                                 ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
+                            ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(5) }
                             ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent; onClicked: window.showAgentBatch() }
                         }
@@ -3647,7 +3648,6 @@ ApplicationWindow {
                             }
                         }
                     }
-
                     Loader {
                         active: window.page === 5
                         visible: window.page === 5
@@ -3655,6 +3655,13 @@ ApplicationWindow {
                         sourceComponent: ResourceManagerView {
                             activePolling: window.visible && window.page === 5
                         }
+                    }
+
+                    ExtensionsPane {
+                        id: extensionsPane
+                        controller: host
+                        visible: window.page === 6
+                        Layout.fillWidth: true
                     }
                     Item { Layout.preferredHeight: 30 }
                 }

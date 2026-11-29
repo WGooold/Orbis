@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import {
+  AGENT_EXTENSIONS_FEATURE,
+  AgentExtensionsMcpToggleSchema,
+  AgentExtensionsReadSchema,
+  AgentExtensionsResyncSchema,
+  AgentExtensionsSkillToggleSchema,
+  AgentExtensionsSnapshotSchema,
+  AgentExtensionsUpdateSchema,
+  AgentMcpServerSummarySchema,
+  DeviceE2ePayloadSchema,
+  PROTOCOL_VERSION,
+  RelayToDeviceMessageSchema,
+} from "./index.js";
+
+describe("agent-extensions protocol schemas", () => {
+  it("keeps PROTOCOL_VERSION at 19 and negotiates extensions via feature flag", () => {
+    expect(PROTOCOL_VERSION).toBe(19);
+    expect(AGENT_EXTENSIONS_FEATURE).toBe("agent.extensions.v1");
+  });
+
+  it("validates sanitized snapshot and update unions on RelayToDeviceMessageSchema", () => {
+    const snapshot = {
+      revision: 3,
+      skillDeployMode: "auto" as const,
+      targets: [
+        {
+          target: "claude" as const,
+          agentKinds: ["claude" as const],
+          installed: true,
+          remote: false,
+          supportsMcp: true,
+          supportsSkills: true,
+          supportsSseMcp: true,
+          mcpReloadEffect: "next_session" as const,
+          skillReloadEffect: "immediate" as const,
+        },
+        {
+          target: "openclaw" as const,
+          agentKinds: ["openclaw" as const],
+          installed: true,
+          remote: false,
+          supportsMcp: false,
+          supportsSkills: true,
+          supportsSseMcp: false,
+          mcpReloadEffect: "restart_required" as const,
+          skillReloadEffect: "next_session" as const,
+        },
+      ],
+      skills: [
+        {
+          id: "code-review",
+          directory: "code-review",
+          name: "Code Review",
+          description: "Review pull requests",
+          contentHash: "a".repeat(64),
+          source: "manual" as const,
+          installedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_100,
+          targets: [{ target: "claude" as const, enabled: true, state: "synced" as const }],
+        },
+      ],
+      mcpServers: [
+        {
+          id: "context7",
+          name: "Context7",
+          transport: "http" as const,
+          endpointSummary: "https://mcp.context7.com/mcp",
+          envKeys: [],
+          headerKeys: ["X-Custom-Client"],
+          tags: ["docs"],
+          source: "cc-switch" as const,
+          updatedAt: 1_700_000_000_200,
+          targets: [{ target: "claude" as const, enabled: true, state: "synced" as const }],
+        },
+      ],
+      unmanaged: [
+        {
+          kind: "skill" as const,
+          target: "openclaw" as const,
+          id: "local-helper",
+          name: "Local Helper",
+        },
+      ],
+    };
+
+    expect(AgentExtensionsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+
+    const snapshotMsg = { type: "agent.extensions.snapshot" as const, requestId: "req-1", snapshot };
+    const resultMsg = {
+      type: "agent.extensions.result" as const,
+      requestId: "req-2",
+      status: "applied" as const,
+      snapshot,
+    };
+
+    expect(AgentExtensionsUpdateSchema.parse(snapshotMsg)).toEqual(snapshotMsg);
+    expect(AgentExtensionsUpdateSchema.parse(resultMsg)).toEqual(resultMsg);
+    expect(RelayToDeviceMessageSchema.parse(snapshotMsg)).toEqual(snapshotMsg);
+    expect(RelayToDeviceMessageSchema.parse(resultMsg)).toEqual(resultMsg);
+  });
+
+  it("rejects raw spec fields on MCP summary and mobile requests", () => {
+    const baseSummary = {
+      id: "docs-mcp",
+      name: "Docs MCP",
+      transport: "stdio" as const,
+      endpointSummary: "stdio: npx",
+      envKeys: ["DOCS_ENV_VAR"],
+      headerKeys: [],
+      tags: [],
+      source: "manual" as const,
+      updatedAt: 100,
+      targets: [],
+    };
+    expect(AgentMcpServerSummarySchema.parse(baseSummary)).toEqual(baseSummary);
+
+    for (const forbidden of [
+      { env: { DOCS_ENV_VAR: "raw-val" } },
+      { headers: { "X-Custom-Header": "raw-val" } },
+      { command: "npx" },
+      { args: ["-y", "docs-server"] },
+      { url: "https://api.example.com/mcp" },
+    ]) {
+      expect(AgentMcpServerSummarySchema.safeParse({ ...baseSummary, ...forbidden }).success).toBe(false);
+    }
+
+    const readReq = { type: "agent.extensions.read" as const, protocolVersion: PROTOCOL_VERSION, requestId: "r1" };
+    const skillToggle = {
+      type: "agent.extensions.skill.toggle" as const,
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r2",
+      skillId: "code-review",
+      target: "codex" as const,
+      enabled: true,
+      expectedRevision: 0,
+    };
+    const mcpToggle = {
+      type: "agent.extensions.mcp.toggle" as const,
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r3",
+      serverId: "docs-mcp",
+      target: "pi" as const,
+      enabled: false,
+      expectedRevision: 4,
+    };
+    const resyncReq = {
+      type: "agent.extensions.resync" as const,
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r4",
+      expectedRevision: 4,
+      target: "dsh" as const,
+    };
+
+    expect(DeviceE2ePayloadSchema.parse(readReq)).toEqual(readReq);
+    expect(DeviceE2ePayloadSchema.parse(skillToggle)).toEqual(skillToggle);
+    expect(DeviceE2ePayloadSchema.parse(mcpToggle)).toEqual(mcpToggle);
+    expect(DeviceE2ePayloadSchema.parse(resyncReq)).toEqual(resyncReq);
+
+    expect(AgentExtensionsSkillToggleSchema.safeParse({
+      type: "agent.extensions.skill.toggle",
+      requestId: "r5",
+      skillId: "code-review",
+      target: "openclaw",
+      enabled: true,
+      expectedRevision: 0,
+    }).success).toBe(false);
+
+    expect(AgentExtensionsMcpToggleSchema.safeParse({
+      type: "agent.extensions.mcp.toggle",
+      requestId: "r6",
+      serverId: "docs-mcp",
+      target: "claude",
+      enabled: true,
+      expectedRevision: -1,
+    }).success).toBe(false);
+
+    expect(AgentExtensionsMcpToggleSchema.safeParse({
+      type: "agent.extensions.mcp.toggle",
+      requestId: "r7",
+      serverId: "docs-mcp",
+      target: "claude",
+      enabled: true,
+      expectedRevision: 1,
+      command: "custom-binary",
+    }).success).toBe(false);
+
+    expect(AgentExtensionsReadSchema.safeParse({
+      type: "agent.extensions.read",
+      requestId: "",
+    }).success).toBe(false);
+
+    expect(AgentExtensionsResyncSchema.safeParse({
+      type: "agent.extensions.resync",
+      requestId: "r8",
+      expectedRevision: Number.MAX_SAFE_INTEGER + 1,
+    }).success).toBe(false);
+  });
+});

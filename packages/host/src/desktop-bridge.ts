@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { DesktopRuntime, type DesktopSettings } from "./desktop-runtime.js";
+import { ExtensionError } from "./extension-manager.js";
 import { ProviderError } from "./provider-manager.js";
 import { join } from "node:path";
 import { AgentStateRangeRequestSchema } from "@orbis/protocol";
@@ -138,6 +139,17 @@ input.on("line", line => {
         case "provider.copy": result = await runtime.mutateProvider(String(p.kind), "copy", p); break;
         case "openAgent": await runtime.openAgent(String(p.kind), p.mode === undefined ? "setup" : String(p.mode), typeof p.cwd === "string" ? p.cwd : undefined); break;
         case "restartDshServer": await runtime.restartDshServer(); break;
+        case "extensions.read": result = await runtime.readExtensions(); break;
+        case "extensions.mcp.get": result = await runtime.getExtensionMcp(String(p.id ?? "")); break;
+        case "extensions.mcp.save": result = await runtime.saveExtensionMcp(p); break;
+        case "extensions.mcp.delete": result = await runtime.deleteExtensionMcp(String(p.id ?? ""), p.expectedRevision); break;
+        case "extensions.mcp.toggle": result = await runtime.toggleExtensionMcp(p); break;
+        case "extensions.skill.install": result = await runtime.installExtensionSkill(p); break;
+        case "extensions.skill.delete": result = await runtime.deleteExtensionSkill(String(p.id ?? ""), p); break;
+        case "extensions.skill.toggle": result = await runtime.toggleExtensionSkill(p); break;
+        case "extensions.deployMode.set": result = await runtime.setExtensionDeployMode(p.mode, p.expectedRevision); break;
+        case "extensions.import": result = await runtime.importExtensions(p); break;
+        case "extensions.resync": result = await runtime.resyncExtensions(p); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }
@@ -147,6 +159,7 @@ input.on("line", line => {
       const method = request?.method;
       const safeError = typeof method === "string" && method.startsWith("agy.setup.") ? "Antigravity CLI 设置失败"
         : typeof method === "string" && method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限"
+        : typeof method === "string" && method.startsWith("extensions.") && !(error instanceof ExtensionError) ? "扩展操作失败，请检查配置格式与文件权限"
         : error instanceof Error ? error.message : String(error);
       output({ id: request?.id ?? 0, error: safeError });
     }

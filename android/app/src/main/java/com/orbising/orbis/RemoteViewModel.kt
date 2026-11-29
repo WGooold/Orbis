@@ -176,6 +176,16 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         active()?.takeIf { it.hostId == hostId }?.dismissAgentDialReview(review)
     }
     fun refreshAgentEnablement(hostId: String?) { active()?.takeIf { it.hostId == hostId }?.refreshAgentEnablement() }
+    fun refreshAgentExtensions(hostId: String?) { active()?.takeIf { it.hostId == hostId }?.refreshAgentExtensions() }
+    fun toggleExtensionMcp(hostId: String?, serverId: String, target: String, enabled: Boolean) {
+        active()?.takeIf { it.hostId == hostId }?.toggleExtensionMcp(serverId, target, enabled)
+    }
+    fun toggleExtensionSkill(hostId: String?, skillId: String, target: String, enabled: Boolean) {
+        active()?.takeIf { it.hostId == hostId }?.toggleExtensionSkill(skillId, target, enabled)
+    }
+    fun resyncAgentExtensions(hostId: String?, target: String? = null) {
+        active()?.takeIf { it.hostId == hostId }?.resyncAgentExtensions(target)
+    }
 
     fun hasActiveRelayPairing(): Boolean = pairingOrder.value.any { it.hostId == activeHostId.value }
 

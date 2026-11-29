@@ -39,6 +39,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
+    var extensionsOpen by rememberSaveable { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
     var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
     var telemetryAvailable by remember(state.hostId) { mutableStateOf(false) }
@@ -117,6 +118,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             }
             SettingsGroup("Agent", padding = 8.dp, tag = "settings-agent-enablement") {
                 SettingsRow("Agent", "", "settings-open-agent", onClick = onOpenAgent)
+                SettingsRow(L10n.tr("Skill 与 MCP"), "", "settings-open-extensions", onClick = { extensionsOpen = true })
             }
             SettingsGroup(L10n.tr("语音"), padding = 8.dp) {
                 SettingsRow(L10n.tr("语音清理"), L10n.tr(if (voiceApiEnabled) "自定义模型 API" else "手机本地规则"),
@@ -174,6 +176,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {
         voiceApiEnabled = it; voiceOpen = false
     }
+    if (extensionsOpen && model != null) AgentExtensionsSheet(state, model) { extensionsOpen = false }
     if (languageOpen) OrbisChoiceSheet(title = L10n.tr("语言"), onDismiss = { languageOpen = false }) {
         AppLanguage.entries.forEach { choice ->
             val label = when (choice) { AppLanguage.System -> L10n.tr("跟随手机"); AppLanguage.Chinese -> "简体中文"; AppLanguage.English -> "English" }

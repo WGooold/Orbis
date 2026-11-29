@@ -14,6 +14,7 @@ struct ConnectionStatusView: View {
     @State private var languageOpen = false
     @State private var voiceCleanupOpen = false
     @State private var voiceCleanupUsesAPI = false
+    @State private var extensionsOpen = false
     @State private var relayTelemetryEnabled = false
     @State private var relayTelemetryAvailable = false
     @State private var relayTelemetryBusy = false
@@ -64,6 +65,13 @@ struct ConnectionStatusView: View {
                                 Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-open-agent")
+                        OrbisMotionButton { extensionsOpen = true } label: {
+                            HStack {
+                                Label(L10n.tr("Skill 与 MCP"), systemImage: "wrench.and.screwdriver").font(.orbisBody(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
+                            }.frame(minHeight: 56).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-open-extensions")
                     }
                     StatusSection(title: L10n.tr("语音")) {
                         OrbisMotionButton { voiceCleanupOpen = true } label: {
@@ -135,6 +143,7 @@ struct ConnectionStatusView: View {
                     voiceCleanupOpen = false
                 }).orbisSheet([.large])
             }
+            .orbisBottomSheet(isPresented: $extensionsOpen) { AgentExtensionsSheetView(onClose: { extensionsOpen = false }).orbisSheet([.large]) }
     }
 
     @MainActor
@@ -372,6 +381,7 @@ struct AgentProvidersView: View {
     @State private var displayedNotice: HostConnection.AgentDialNotice?
     @State private var previousProfiles: [AgentProvider] = []
     @State private var reviewDialogID: UUID?
+    @State private var extensionsOpen = false
     var root = false
     let onBack: () -> Void
     private var owner: HostConnection { store.activeConnection }
@@ -429,7 +439,13 @@ struct AgentProvidersView: View {
                 OrbisHeader {
                     if !root { OrbisIconButton(symbol: "arrow.left", label: L10n.tr("返回"), action: onBack) }
                 } title: { Text("Agent").font(.orbisTitle()) } trailing: {
-                    OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新"), action: refresh).disabled(refreshDisabled)
+                    HStack(spacing: 8) {
+                        if online && owner.agentExtensionsAvailable {
+                            OrbisIconButton(symbol: "wrench.and.screwdriver", label: L10n.tr("Skill 与 MCP")) { extensionsOpen = true }
+                                .accessibilityIdentifier("provider-open-extensions")
+                        }
+                        OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新"), action: refresh).disabled(refreshDisabled)
+                    }
                 }
             }
             HStack(spacing: 12) {
@@ -484,6 +500,7 @@ struct AgentProvidersView: View {
             .onChange(of: visible) { _, value in if value { showReview(owner.agentDialReview) } else { dismissReviewDialog(); moving = false } }
             .onAppear { showReview(owner.agentDialReview) }
             .onDisappear { dismissReviewDialog() }
+            .orbisBottomSheet(isPresented: $extensionsOpen) { AgentExtensionsSheetView(onClose: { extensionsOpen = false }).orbisSheet([.large]) }
     }
     private struct DialNoticeKey: Hashable { let host: String?; let id: String? }
     private struct DialLoadKey: Hashable { let host: String?; let group: String?; let powered: Bool; let online: Bool; let visible: Bool }
@@ -1505,5 +1522,321 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
             if owner == .agent { owner = .profile; changeFocus(.profile) }
             else { owner = nil; changeFocus(nil); resignFirstResponder() }
         }
+    }
+}
+
+
+private struct ManagedExtensionTarget: Identifiable {
+    let id: String
+    let label: String
+}
+
+private let managedExtensionTargets: [ManagedExtensionTarget] = [
+    .init(id: "claude", label: "Claude Code"),
+    .init(id: "codex", label: "Codex"),
+    .init(id: "dsh", label: "DeepSeek"),
+    .init(id: "pi", label: "Pi"),
+    .init(id: "opencode", label: "OpenCode"),
+    .init(id: "kimiCode", label: "Kimi Code"),
+    .init(id: "hermes", label: "Hermes"),
+    .init(id: "agy", label: "Antigravity"),
+]
+
+private func extensionTargetTitle(_ target: String) -> String {
+    if target == "openclaw" { return "OpenClaw" }
+    return managedExtensionTargets.first { $0.id == target }?.label ?? target
+}
+
+private func extensionSyncLabel(_ state: String) -> String {
+    switch state {
+    case "synced": return L10n.tr("已同步")
+    case "disabled": return L10n.tr("未启用")
+    case "drifted": return L10n.tr("待同步")
+    case "conflict": return L10n.tr("存在冲突")
+    case "target_missing": return L10n.tr("目录未就绪")
+    case "remote_skipped": return L10n.tr("远程跳过")
+    case "unsupported": return L10n.tr("不支持")
+    default: return state
+    }
+}
+
+private struct ExtensionFlowLayout: Layout {
+    var spacing: CGFloat = 8
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, usedWidth: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0; y += rowHeight + spacing; rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX; y += rowHeight + spacing; rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+    }
+}
+
+struct AgentExtensionsSheetView: View {
+    @EnvironmentObject private var store: OrbisStore
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @State private var tab = 0
+    @State private var targetFilter = ""
+    let onClose: () -> Void
+
+    private var owner: HostConnection { store.activeConnection }
+    private var online: Bool { owner.connection == .secured }
+    private var snap: AgentExtensionsSnapshotData? { owner.agentExtensionsSnapshot }
+    private var busy: Bool { !online || !owner.agentExtensionsAvailable || owner.agentExtensionsRequestId != nil }
+    private var palette: OrbisPalette { OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist) }
+
+    private func syncTone(_ state: String) -> Color {
+        switch state {
+        case "synced": return palette.success
+        case "drifted", "conflict", "unsupported": return palette.warning
+        case "remote_skipped", "target_missing": return palette.secondary
+        default: return palette.faint
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            OrbisPageHeader(title: L10n.tr("Skill 与 MCP"), closes: true, back: onClose) {
+                HStack(spacing: 8) {
+                    if let snap, snap.driftedCount > 0 {
+                        OrbisTextButton(title: L10n.tr("重新同步"), symbol: "arrow.triangle.2.circlepath") {
+                            owner.resyncAgentExtensions(target: nil)
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("extensions-resync")
+                    }
+                    OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("刷新")) {
+                        owner.refreshAgentExtensions()
+                    }
+                    .disabled(!online || !owner.agentExtensionsAvailable || owner.agentExtensionsRequestId != nil)
+                    .accessibilityIdentifier("extensions-refresh")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                if !online {
+                    Text(L10n.tr("等待电脑连接")).font(.orbisBody()).foregroundStyle(palette.warning)
+                    Spacer(minLength: 0)
+                } else if !owner.agentExtensionsAvailable {
+                    Text(L10n.tr("请更新电脑上的 Orbis 以管理 Skill 与 MCP")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    Text(L10n.tr("新建、编辑与导入请在电脑上的 Orbis 中操作"))
+                        .font(.orbisCaption()).foregroundStyle(palette.secondary)
+
+                    if let notice = owner.agentExtensionsNotice, !notice.isEmpty {
+                        Text(L10n.hostText(notice))
+                            .font(.orbisLabel()).foregroundStyle(palette.warning)
+                            .accessibilityIdentifier("extensions-notice")
+                    }
+
+                    HStack(spacing: 8) {
+                        let titles = [
+                            "MCP (\(snap?.mcpServers.count ?? 0))",
+                            "Skill (\(snap?.skills.count ?? 0))",
+                            "\(L10n.tr("未纳管")) (\(snap?.unmanaged.count ?? 0))",
+                        ]
+                        ForEach(0..<3, id: \.self) { index in
+                            let selected = tab == index
+                            OrbisMotionButton { tab = index } label: {
+                                Text(titles[index])
+                                    .font(.orbisLabel(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                            }
+                            .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+                            .accessibilityIdentifier("extensions-tab-\(index)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            filterChip(label: L10n.tr("全部目标"), kind: nil, selected: targetFilter.isEmpty) {
+                                targetFilter = ""
+                            }
+                            ForEach(managedExtensionTargets) { target in
+                                filterChip(label: target.label, kind: target.id, selected: targetFilter == target.id) {
+                                    targetFilter = targetFilter == target.id ? "" : target.id
+                                }
+                            }
+                        }.padding(.vertical, 2)
+                    }
+
+                    if owner.agentExtensionsRequestId != nil && snap == nil {
+                        ProgressView().frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                        Spacer(minLength: 0)
+                    } else if let snap {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                if tab == 0 {
+                                    let rows = snap.mcpServers.filter { item in
+                                        targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
+                                    }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有可显示的 MCP 服务")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in mcpCard(item) }
+                                    }
+                                } else if tab == 1 {
+                                    let rows = snap.skills.filter { item in
+                                        targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
+                                    }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有可显示的 Skill")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in skillCard(item) }
+                                    }
+                                } else {
+                                    let rows = snap.unmanaged.filter { targetFilter.isEmpty || $0.target == targetFilter }
+                                    if rows.isEmpty {
+                                        Text(L10n.tr("没有发现未纳管的原生配置条目")).font(.orbisBody()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        ForEach(rows) { item in unmanagedCard(item) }
+                                    }
+                                }
+                            }.padding(.bottom, 16)
+                        }
+                    }
+                }
+            }.padding(.horizontal, 16)
+        }
+        .task(id: "\(store.selectedHostId ?? "")|\(online)|\(owner.agentExtensionsAvailable)") {
+            if online && owner.agentExtensionsAvailable && owner.agentExtensionsSnapshot == nil && owner.agentExtensionsRequestId == nil {
+                owner.refreshAgentExtensions()
+            }
+        }
+    }
+
+    private func filterChip(label: String, kind: String?, selected: Bool, action: @escaping () -> Void) -> some View {
+        OrbisMotionButton(action: action) {
+            HStack(spacing: 6) {
+                if let kind, AgentIdentity(kind: kind) != nil {
+                    AgentEmblem(kind: kind, size: 16, recessed: false)
+                }
+                Text(label)
+                    .font(.orbisLabel(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+            }.padding(.horizontal, 12).frame(minHeight: 48)
+        }
+        .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func mcpCard(_ item: AgentExtensionsSnapshotData.McpItem) -> some View {
+        let keyParts: [String] = [
+            item.envKeys.isEmpty ? nil : "ENV: " + item.envKeys.joined(separator: ", "),
+            item.headerKeys.isEmpty ? nil : "Header: " + item.headerKeys.joined(separator: ", "),
+        ].compactMap { $0 }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Text(item.transport.uppercased()).font(.orbisCaption(.semibold)).foregroundStyle(palette.accent)
+            }
+            Text(item.endpointSummary).font(.orbisLabel(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
+            if !keyParts.isEmpty {
+                Text(keyParts.joined(separator: "  ")).font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(1)
+            }
+            if let desc = item.description, !desc.isEmpty {
+                Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }
+            ExtensionFlowLayout(spacing: 8) {
+                ForEach(managedExtensionTargets) { target in
+                    let binding = item.targets.first { $0.target == target.id }
+                    let on = binding?.enabled == true
+                    let st = binding?.state ?? "disabled"
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                        owner.toggleExtensionMcp(serverId: item.id, target: target.id, enabled: !on)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+        .accessibilityIdentifier("mobile-mcp-\(item.id)")
+    }
+
+    private func skillCard(_ item: AgentExtensionsSnapshotData.SkillItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+            Text("~/.agents/skills/\(item.directory)").font(.orbisCaption(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
+            if let desc = item.description, !desc.isEmpty {
+                Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }
+            ExtensionFlowLayout(spacing: 8) {
+                ForEach(managedExtensionTargets) { target in
+                    let binding = item.targets.first { $0.target == target.id }
+                    let on = binding?.enabled == true
+                    let st = binding?.state ?? "disabled"
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                        owner.toggleExtensionSkill(skillId: item.id, target: target.id, enabled: !on)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+        .accessibilityIdentifier("mobile-skill-\(item.id)")
+    }
+
+    private func unmanagedCard(_ item: AgentExtensionsSnapshotData.UnmanagedItem) -> some View {
+        HStack(spacing: 10) {
+            if AgentIdentity(kind: item.target) != nil {
+                AgentEmblem(kind: item.target, size: 20, recessed: false)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+                Text("\(item.kind == "mcp" ? "MCP" : "Skill")  \(extensionTargetTitle(item.target))")
+                    .font(.orbisCaption()).foregroundStyle(palette.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Text(L10n.tr("电脑端管理")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(radius: 16)
+    }
+
+    private func targetToggleChip(targetId: String, label: String, checked: Bool, syncState: String, action: @escaping () -> Void) -> some View {
+        let tone = syncTone(syncState)
+        return OrbisMotionButton(action: action) {
+            HStack(spacing: 6) {
+                if AgentIdentity(kind: targetId) != nil {
+                    AgentEmblem(kind: targetId, size: 16, recessed: false)
+                        .opacity(checked ? 1 : 0.6)
+                }
+                Text(label)
+                    .font(.orbisCaption(checked ? .semibold : .regular))
+                    .foregroundStyle(checked ? palette.text : palette.secondary)
+                Circle().fill(tone).frame(width: 6, height: 6)
+                if syncState != "synced" && syncState != "disabled" {
+                    Text(extensionSyncLabel(syncState)).font(.orbisCaption()).foregroundStyle(tone)
+                }
+            }.padding(.horizontal, 12).frame(minHeight: 48)
+        }
+        .buttonStyle(NeuButtonStyle(selected: checked, radius: 12))
+        .disabled(busy)
+        .accessibilityAddTraits(checked ? [.isToggle, .isSelected] : [.isToggle])
     }
 }

@@ -142,7 +142,16 @@
     "原生权限预设：完全访问。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: Full access. The name only identifies a configuration; the effective scope is determined by native permission facts.",
     "原生权限预设：自动审查。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: Automatic review. The name only identifies a configuration; the effective scope is determined by native permission facts.",
     "原生权限预设：自定义。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: Custom. The name only identifies a configuration; the effective scope is determined by native permission facts.",
-    "原生权限预设：未知。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: Unknown. The name only identifies a configuration; the effective scope is determined by native permission facts."
+    "原生权限预设：未知。预设名称只标识配置，实际范围以原生报告的权限事实为准。": "Native permission preset: Unknown. The name only identifies a configuration; the effective scope is determined by native permission facts.",
+    "扩展配置已在其他设备或桌面端更新，请刷新后重试": "Extension settings changed on another device or on the computer. Refresh and try again.",
+    "扩展配置已被并发修改，请刷新后重试": "Extension settings were modified concurrently. Refresh and try again.",
+    "当前目标连接到远程主机，无法从本机同步技能目录": "This target connects to a remote host and cannot sync local Skill directories.",
+    "当前目标连接到远程主机，本机文件不同步": "This target connects to a remote host; local files are not synced.",
+    "目标 Agent 配置目录尚未初始化": "The target Agent configuration directory is not initialized yet.",
+    "技能内容已更新，待重新同步": "Skill content changed and needs resyncing.",
+    "目标技能目录存在未托管同名内容": "An unmanaged item with the same name exists in the target Skill directory.",
+    "目标技能目录被非托管内容占用": "The target Skill directory is occupied by unmanaged content.",
+    "目标路径冲突": "Target path conflict."
   },
   "templates": {
     "未知（{0}）": "Unknown ({0})",
