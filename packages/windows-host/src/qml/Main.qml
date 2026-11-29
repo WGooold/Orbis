@@ -1485,13 +1485,98 @@ ApplicationWindow {
                 Layout.fillWidth: true; Layout.preferredHeight: 82; color: Theme.surfaceBase
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: Theme.hairline }
                 RowLayout {
-                    anchors.fill: parent; anchors.leftMargin: 40; anchors.rightMargin: 40
+                    anchors.fill: parent; anchors.leftMargin: 40; anchors.rightMargin: 40; spacing: 12
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
                         Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
+                    // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
+                    Button {
+                        id: githubStarButton
+                        objectName: "githubStarButton"
+                        readonly property bool starring: host.githubStarState === "starring"
+                        readonly property bool starred: host.githubStarState === "starred"
+                        readonly property bool directGh: host.githubStarState === "notStarred"
+                        implicitHeight: 40
+                        implicitWidth: Math.max(116, starBtnRow.implicitWidth + 28)
+                        enabled: !starring
+                        hoverEnabled: true
+                        font.pixelSize: Theme.label
+                        font.weight: Font.DemiBold
+                        Accessible.role: Accessible.Button
+                        Accessible.name: starred ? "已在 GitHub 为 Orbis 点 Star" : "在 GitHub 上为 Orbis 点 Star"
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 300
+                        ToolTip.text: starred ? "感谢支持！点击打开 GitHub 仓库"
+                            : directGh ? "一键通过 GitHub CLI 为 Orbis 点 Star"
+                            : "在 GitHub 上为 Orbis 点 Star"
+                        onClicked: host.starOnGitHub()
+                        HoverHandler { cursorShape: githubStarButton.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                        contentItem: Item {
+                            implicitWidth: starBtnRow.implicitWidth
+                            implicitHeight: Math.max(20, starBtnCaption.implicitHeight)
+                            scale: githubStarButton.down ? 0.94 : 1
+                            opacity: githubStarButton.down ? 0.82 : 1
+                            Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: githubStarButton.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                            Row {
+                                id: starBtnRow
+                                anchors.centerIn: parent
+                                spacing: 7
+                                Item {
+                                    width: 16; height: 16
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    SymbolIcon {
+                                        anchors.fill: parent
+                                        visible: !githubStarButton.starring
+                                        name: "star.fill"
+                                        color: Theme.warning
+                                    }
+                                    Canvas {
+                                        id: starSpinner
+                                        anchors.centerIn: parent; width: 16; height: 16
+                                        visible: githubStarButton.starring
+                                        property color color: Theme.warning
+                                        onColorChanged: requestPaint()
+                                        onPaint: {
+                                            var ctx = getContext("2d")
+                                            ctx.clearRect(0, 0, width, height)
+                                            ctx.strokeStyle = color
+                                            ctx.lineWidth = 2; ctx.lineCap = "round"
+                                            ctx.beginPath()
+                                            ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                                            ctx.stroke()
+                                        }
+                                        RotationAnimator on rotation {
+                                            from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                                            running: starSpinner.visible && window.motionEnabled
+                                        }
+                                        Accessible.ignored: true
+                                    }
+                                }
+                                MotionText {
+                                    id: starBtnCaption
+                                    objectName: "githubStarCaption"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: githubStarButton.starring ? "正在 Star…"
+                                        : githubStarButton.starred ? "已 Star"
+                                        : "Star on GitHub"
+                                    font: githubStarButton.font
+                                    color: githubStarButton.starred ? Theme.success : Theme.ink
+                                    Accessible.ignored: true
+                                }
+                            }
+                        }
+                        background: Surface {
+                            anchors.fill: parent; anchors.margins: -10; margin: 10
+                            cornerRadius: 20
+                            inset: githubStarButton.down || githubStarButton.starred
+                            focused: githubStarButton.activeFocus
+                            hovered: githubStarButton.hovered
+                            shadowScale: githubStarButton.starred ? 0.35 : 0.7
+                        }
+                    }
                     Rectangle {
                         implicitWidth: statusLabel.implicitWidth + 32; implicitHeight: 32; radius: 16
                         color: host.state === "connected" ? Theme.surfaceBase : Theme.surfaceBase
@@ -3513,6 +3598,24 @@ ApplicationWindow {
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 12
+                                Label { text: "在 GitHub 上为 Orbis 点 Star"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
+                                ActionButton {
+                                    objectName: "settingsGithubStarButton"
+                                    symbol: "star.fill"
+                                    primary: host.githubStarState !== "starred"
+                                    loading: host.githubStarState === "starring"
+                                    enabled: host.githubStarState !== "starring"
+                                    text: host.githubStarState === "starring" ? "正在 Star…"
+                                        : host.githubStarState === "starred" ? "已 Star · 感谢支持"
+                                        : host.githubStarState === "web" ? "打开 GitHub"
+                                        : "Star on GitHub"
+                                    onClicked: host.starOnGitHub()
+                                }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
                             RowLayout { spacing: 10; ActionButton { text: "检查更新"; onClicked: host.checkUpdates() } ActionButton { text: "更新 Host"; visible: host.message.indexOf("点击“更新 Host”") >= 0; onClicked: host.updateHost() } ActionButton { text: "打开下载页"; onClicked: host.openDownloads() } Hint { text: "v" + host.version } }
                         }
                     }
@@ -3542,6 +3645,67 @@ ApplicationWindow {
                         }
                     }
                     Item { Layout.preferredHeight: 30 }
+                }
+            }
+        }
+    }
+    // HOST-STAR-02: low-intrusion floating GitHub Star prompt once Host is activated, paired and connected.
+    Item {
+        id: githubStarPromptCard
+        objectName: "githubStarPromptCard"
+        visible: host.githubStarPromptVisible
+        z: 50
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 28
+        width: 332
+        implicitHeight: starPromptContent.implicitHeight + 36
+        height: implicitHeight
+        Accessible.role: Accessible.Pane
+        Accessible.name: "在 GitHub 上为 Orbis 点 Star"
+        Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1.0
+        }
+        ColumnLayout {
+            id: starPromptContent
+            anchors.fill: parent; anchors.margins: 18; spacing: 10
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                SymbolIcon { name: "star.fill"; color: Theme.warning; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                Heading { text: "喜欢 Orbis 吗？"; Layout.fillWidth: true }
+                SoftToolButton {
+                    objectName: "githubStarPromptDismiss"
+                    symbol: "close"
+                    implicitWidth: 32; implicitHeight: 32
+                    enabled: host.githubStarState !== "starring"
+                    Accessible.name: "关闭提醒"
+                    onClicked: host.dismissGitHubStarPrompt()
+                }
+            }
+            Hint {
+                Layout.fillWidth: true
+                text: "Orbis 是开源项目，点个 Star 能帮更多开发者发现它。"
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
+                ActionButton {
+                    objectName: "githubStarPromptAction"
+                    Layout.fillWidth: true
+                    primary: true
+                    symbol: "star.fill"
+                    loading: host.githubStarState === "starring"
+                    enabled: host.githubStarState !== "starring"
+                    text: host.githubStarState === "starring" ? "正在 Star…"
+                        : host.githubStarState === "web" ? "打开 GitHub"
+                        : "Star on GitHub"
+                    onClicked: host.starOnGitHub()
+                }
+                ActionButton {
+                    objectName: "githubStarPromptLater"
+                    enabled: host.githubStarState !== "starring"
+                    text: "稍后"
+                    onClicked: host.deferGitHubStarPrompt()
                 }
             }
         }

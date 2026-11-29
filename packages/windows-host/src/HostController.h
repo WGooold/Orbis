@@ -130,6 +130,9 @@ class HostController : public QObject {
     Q_PROPERTY(QString piDefaultProvider READ piDefaultProvider NOTIFY changed)
     Q_PROPERTY(QStringList checkingProviderIds READ checkingProviderIds NOTIFY changed)
     Q_PROPERTY(bool providerModelsLoading READ providerModelsLoading NOTIFY changed)
+    /** HOST-STAR-01: GitHub Star state ("checking", "notStarred", "web", "starring", "starred"). */
+    Q_PROPERTY(QString githubStarState READ githubStarState NOTIFY githubStarChanged)
+    Q_PROPERTY(bool githubStarPromptVisible READ githubStarPromptVisible NOTIFY githubStarChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -231,6 +234,8 @@ public:
     QString piDefaultProvider() const { return m_piDefaultProvider; }
     QStringList checkingProviderIds() const;
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
+    QString githubStarState() const { return m_githubStarState; }
+    bool githubStarPromptVisible() const { return m_githubStarPromptVisible; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -305,6 +310,9 @@ public:
     void deferStartup() { m_deferStartup = true; }
     Q_INVOKABLE void openDownloads();
     Q_INVOKABLE void openDataDirectory();
+    Q_INVOKABLE void starOnGitHub();
+    Q_INVOKABLE void dismissGitHubStarPrompt();
+    Q_INVOKABLE void deferGitHubStarPrompt();
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -345,6 +353,7 @@ signals:
     void installerConfirmationRequested();
     void exitCancelled();
     void exitFailed();
+    void githubStarChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -352,6 +361,11 @@ private:
     friend class HostLiveChangeTest;
     friend class OverviewRowHoverTest;
     friend class MobileDownloadLayoutTest;
+    friend class GitHubStarTest;
+public:
+    enum class GitHubStarAction { Check, Star };
+    struct GitHubStarCommandResult { bool launched = false; bool normalExit = false; int exitCode = -1; QString output; };
+private:
     using Callback = std::function<void(const QJsonValue &)>;
     void launchBridge();
     bool configureBridge();
@@ -410,6 +424,8 @@ private:
     void handleRegistrationError(const QJsonObject &result, bool mailboxVerified = false);
     void setMessage(const QString &message);
     void checkUpdatesInternal(bool announce);
+    void checkGitHubStarred();
+    void evaluateGitHubStarPrompt();
     void refreshDeviceUpdateIndicators();
     /** 开始/更新/结束一次下载进度（`total <= 0` 表示总大小未知）。 */
     void setDownload(const QString &label, qint64 received, qint64 total);
@@ -526,4 +542,13 @@ private:
     QString m_updateVersion, m_updateInstallerUrl, m_updateChecksumUrl;
     QString m_androidLatestVersion;
     int m_androidLatestVersionCode = 0;
+    using GitHubStarRunner = std::function<GitHubStarCommandResult(GitHubStarAction)>;
+    /** Test seam: replaces gh CLI execution; set before construction. */
+    static inline GitHubStarRunner s_githubStarRunner;
+    std::function<bool(const QUrl &)> m_githubUrlOpener;
+    QThreadPool m_githubStarPool;
+    QString m_githubStarState = QStringLiteral("checking");
+    bool m_githubStarCheckStarted = false;
+    bool m_githubStarPromptVisible = false;
+    bool m_githubStarPromptDismissed = false;
 };
