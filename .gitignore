@@ -68,3 +68,6 @@ aqtinstall.log
 
 # Blender 保存时自动生成的备份文件；.blend 本身入库
 *.blend1
+
+# Local design assets
+/docs/design/
