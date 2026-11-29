@@ -71,6 +71,29 @@ ApplicationWindow {
             return {kind: agent.kind, name: agent.label, installed: window.backendFor(agent.kind)?.ready === true, broken: false, passive: true}
          })).filter(row => window.agentEnabled(row.kind)).sort((a, b) => window.agentRows.findIndex(row => row.kind === a.kind) - window.agentRows.findIndex(row => row.kind === b.kind))
     }
+    // HOST-PERF-03: a status snapshot can change values without changing which rows
+    // exist. Keep the Repeater's model stable so focus, hover and row geometry survive.
+    component StableRows: QtObject {
+        required property var rows
+        required property string keyField
+        readonly property var snapshot: {
+            const lookup = Object.create(null)
+            const orderedKeys = []
+            for (const row of rows) {
+                const key = String(row[keyField])
+                lookup[key] = row
+                orderedKeys.push(key)
+            }
+            return { byKey: lookup, order: JSON.stringify(orderedKeys) }
+        }
+        readonly property string order: snapshot.order
+        readonly property var keys: JSON.parse(order)
+        function row(key) { return snapshot.byKey[key] }
+    }
+    StableRows { id: overviewRows; rows: window.overviewAgents; keyField: "kind" }
+    StableRows { id: deviceRows; rows: host.devices; keyField: "deviceId" }
+    StableRows { id: railRows; rows: window.agentRows; keyField: "kind" }
+
     function agentEnabled(kind) {
         if (kind === "kimiCodeDesktop" && !host.kimiDesktopSupported) return false
         const row = (host.agentEnablement.agents || []).find(function(agent) { return agent.kind === kind })
@@ -1676,16 +1699,18 @@ ApplicationWindow {
                                     objectName: "overviewDevices"
                                     visible: host.devices.length > 0; Layout.fillWidth: true; spacing: 8
                                     Repeater {
-                                        model: host.devices
+                                        model: deviceRows.keys
                                         delegate: AbstractButton {
                                             id: deviceChip
-                                            required property var modelData
-                                            readonly property string path: window.hostOnline ? (modelData.path || "offline") : "offline"
-                                            readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : modelData.lastSeen ? "离线 · " + new Date(modelData.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
+                                            required property string modelData
+                                            readonly property var device: deviceRows.row(modelData) || ({deviceId: modelData})
+                                            objectName: "overviewDevice-" + modelData
+                                            readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
+                                            readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
                                             implicitHeight: 32
                                             implicitWidth: chipRow.implicitWidth + 24
                                             hoverEnabled: true
-                                            Accessible.name: (modelData.label || "手机") + "，" + pathLabel
+                                            Accessible.name: (device.label || "手机") + "，" + pathLabel
                                             onClicked: window.selectPage(1)
                                             background: Rectangle {
                                                 radius: 16
@@ -1698,7 +1723,7 @@ ApplicationWindow {
                                                 anchors.centerIn: parent; spacing: 8
                                                 StatusLabel {
                                                     objectName: "overviewDeviceStatus"
-                                                    text: deviceChip.modelData.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
+                                                    text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
                                                     dotDiameter: 6; dotColor: deviceChip.path === "offline" ? Theme.inkFaint : Theme.success
                                                 }
                                                 Label { text: deviceChip.pathLabel; color: Theme.inkMuted; font.pixelSize: Theme.caption }
@@ -1745,25 +1770,26 @@ ApplicationWindow {
                                     ActionButton { objectName: "overviewEnableAgents"; text: "启用 Agent"; visible: window.agentRows.length > 0; primary: window.nextStep === "enable"; onClicked: window.goAgent("") }
                                 }
                                 Repeater {
-                                    model: window.overviewAgents
+                                    model: overviewRows.keys
                                     delegate: Item {
                                         id: agentRow
-                                        objectName: "overviewAgentRow-" + agentRow.modelData.kind
-                                        required property var modelData
-                                        readonly property var backend: window.backendFor(modelData.kind)
+                                        objectName: "overviewAgentRow-" + modelData
+                                        required property string modelData
+                                        readonly property var agent: overviewRows.row(modelData) || ({kind: modelData, name: ""})
+                                        readonly property var backend: window.backendFor(agent.kind)
                                         readonly property int sessions: window.hostOnline && backend ? backend.runtimeCount : 0
-                                        readonly property bool reachable: window.agentReachable(modelData)
-                                        readonly property string cliHint: window.agentCliHint(modelData)
+                                        readonly property bool reachable: window.agentReachable(agent)
+                                        readonly property string cliHint: window.agentCliHint(agent)
                                         // CODEX-DESKTOP-MAC-RECOVERY-01: local opening remains available even without phone attachment.
-                                        readonly property bool desktopNotice: modelData.kind === "codexDesktop" && window.codexDesktopNeedsAttention
-                                        readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[modelData.kind]
-                                        readonly property bool installable: modelData.data !== undefined
+                                        readonly property bool desktopNotice: agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention
+                                        readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[agent.kind]
+                                        readonly property bool installable: agent.data !== undefined
                                         Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8
                                         implicitWidth: overviewRowContent.implicitWidth
                                         implicitHeight: Math.max(Theme.controlHeight + 8, overviewRowContent.implicitHeight)
                                         Accessible.role: Accessible.ListItem
-                                        Accessible.name: modelData.name + "，" + window.agentPhoneState(modelData, sessions)
-                                        Accessible.onPressAction: window.goAgent(agentRow.modelData.kind)
+                                        Accessible.name: agent.name + "，" + window.agentPhoneState(agent, sessions)
+                                        Accessible.onPressAction: window.goAgent(agentRow.agent.kind)
                                         activeFocusOnTab: true
                                         HoverHandler { id: overviewRowHover }
                                         TapHandler {
@@ -1771,11 +1797,11 @@ ApplicationWindow {
                                                 const x = point.position.x
                                                 const statusX = overviewRowContent.x + overviewAgentStatus.x
                                                 const actionX = overviewRowContent.x + overviewAgentAction.x
-                                                if (x < statusX || (x > statusX + overviewAgentStatus.width && (!overviewAgentAction.visible || x < actionX))) window.goAgent(agentRow.modelData.kind)
+                                                if (x < statusX || (x > statusX + overviewAgentStatus.width && (!overviewAgentAction.visible || x < actionX))) window.goAgent(agentRow.agent.kind)
                                             }
                                         }
-                                        Keys.onReturnPressed: window.goAgent(agentRow.modelData.kind)
-                                        Keys.onSpacePressed: window.goAgent(agentRow.modelData.kind)
+                                        Keys.onReturnPressed: window.goAgent(agentRow.agent.kind)
+                                        Keys.onSpacePressed: window.goAgent(agentRow.agent.kind)
                                         // Keep the hover pill out of the RowLayout; a direct child with anchors.fill
                                         // turns into a layout column on hover and squeezes the row content sideways.
                                         Rectangle {
@@ -1792,22 +1818,22 @@ ApplicationWindow {
                                                 Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
                                                 Item {
                                                     anchors.fill: parent
-                                                    opacity: agentRow.modelData.installed === false ? 0.4 : 1
+                                                    opacity: agentRow.agent.installed === false ? 0.4 : 1
                                                     AgentMark {
                                                         id: overviewMark
-                                                        objectName: "overviewAgentMark-" + agentRow.modelData.kind
-                                                        anchors.fill: parent; kind: agentRow.modelData.kind; visible: hasMark
+                                                        objectName: "overviewAgentMark-" + agentRow.agent.kind
+                                                        anchors.fill: parent; kind: agentRow.agent.kind; visible: hasMark
                                                     }
                                                     SymbolIcon { anchors.fill: parent; visible: !overviewMark.hasMark; name: "chat_bubble"; color: Theme.inkMuted }
                                                 }
                                                 VariantBadge {
                                                     x: parent.width - 9; y: parent.height - 9
                                                     width: 13; height: 13; iconSize: 8
-                                                    kind: agentRow.modelData.kind
-                                                    active: agentRow.modelData.installed !== false
+                                                    kind: agentRow.agent.kind
+                                                    active: agentRow.agent.installed !== false
                                                 }
                                             }
-                                            Label { text: agentRow.modelData.name; color: agentRow.modelData.installed === false ? Theme.inkFaint : Theme.ink; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
+                                            Label { text: agentRow.agent.name; color: agentRow.agent.installed === false ? Theme.inkFaint : Theme.ink; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
                                             Item {
                                                 id: overviewAgentStatus
                                                 Layout.preferredWidth: Math.max(72, agentStatusRow.implicitWidth); Layout.preferredHeight: Theme.touchTarget
@@ -1815,37 +1841,37 @@ ApplicationWindow {
                                                     id: agentStatusRow
                                                     anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
                                                     SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
-                                                    MotionText { objectName: "overviewAgentSessions-" + agentRow.modelData.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
+                                                    MotionText { objectName: "overviewAgentSessions-" + agentRow.agent.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
                                                     Label {
-                                                        objectName: agentRow.modelData.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
+                                                        objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
                                                         visible: agentRow.desktopNotice
                                                         text: visible ? window.codexDesktopLabel() : ""
                                                         color: window.codexDesktopColor(); font.pixelSize: Theme.label
                                                     }
-                                                    Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.modelData, 0); color: window.agentPhoneStateColor(agentRow.modelData); font.pixelSize: Theme.label }
+                                                    Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.agent, 0); color: window.agentPhoneStateColor(agentRow.agent); font.pixelSize: Theme.label }
                                                     Item {
                                                         id: agentState
-                                                        objectName: "overviewAgentState-" + agentRow.modelData.kind
+                                                        objectName: "overviewAgentState-" + agentRow.agent.kind
                                                         readonly property bool hintVisible: agentHint.visible
-                                                        readonly property bool preparing: window.preparing(agentRow.modelData.kind)
-                                                        readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.modelData.kind)
+                                                        readonly property bool preparing: window.preparing(agentRow.agent.kind)
+                                                        readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.agent.kind)
                                                         readonly property bool canAct: canEdit || agentRow.desktopNotice
                                                         readonly property string detail: agentRow.desktopNotice ? window.codexDesktopReason()
-                                                            : agentRow.cliHint || window.agentPhoneState(agentRow.modelData, agentRow.sessions)
+                                                            : agentRow.cliHint || window.agentPhoneState(agentRow.agent, agentRow.sessions)
                                                                 + (agentRow.pathAction && canEdit ? "。点击圆点管理 CLI 路径。" : "")
                                                         function activate() {
                                                             if (agentRow.desktopNotice) window.goAgent("codexDesktop")
-                                                            else if (canEdit) window.showAgentEntry(agentRow.modelData)
+                                                            else if (canEdit) window.showAgentEntry(agentRow.agent)
                                                         }
                                                         Layout.preferredWidth: Theme.touchTarget; Layout.preferredHeight: Theme.touchTarget
                                                         activeFocusOnTab: canAct
                                                         Accessible.role: canAct ? Accessible.Button : Accessible.StaticText
-                                                        Accessible.name: agentRow.modelData.name + "，" + detail
+                                                        Accessible.name: agentRow.agent.name + "，" + detail
                                                         Accessible.description: agentRow.desktopNotice ? "查看 Agent 接入情况" : canEdit && !agentRow.cliHint ? "管理手动指定的 CLI 路径" : ""
                                                         Accessible.onPressAction: agentState.activate()
                                                         ToolTip {
                                                             id: agentHint
-                                                            objectName: "overviewAgentHint-" + agentRow.modelData.kind
+                                                            objectName: "overviewAgentHint-" + agentRow.agent.kind
                                                             visible: dotHover.hovered || (agentState.canAct && agentState.activeFocus)
                                                             delay: 300; width: Math.min(implicitWidth, 320); text: agentState.detail
                                                         }
@@ -1856,30 +1882,30 @@ ApplicationWindow {
                                                         Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: "transparent"; border.color: Theme.accent; visible: agentState.activeFocus && agentState.canAct }
                                                         StatusDot {
                                                             anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                                            color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.modelData.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
-                                                            idle: !agentRow.desktopNotice && !agentRow.modelData.broken && !agentRow.reachable && (agentRow.modelData.installed === false || agentRow.modelData.installed === true && !window.hostLinking && !agentState.preparing)
-                                                            syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.modelData.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.modelData.kind))
+                                                            color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
+                                                            idle: !agentRow.desktopNotice && !agentRow.agent.broken && !agentRow.reachable && (agentRow.agent.installed === false || agentRow.agent.installed === true && !window.hostLinking && !agentState.preparing)
+                                                            syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.agent.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.agent.kind))
                                                         }
                                                     }
                                                 }
                                             }
-                                            Item { visible: agentRow.modelData.passive === true && !overviewAgentAction.visible; Layout.preferredWidth: 112 }
+                                            Item { visible: agentRow.agent.passive === true && !overviewAgentAction.visible; Layout.preferredWidth: 112 }
                                             ActionButton {
                                                 id: overviewAgentAction
-                                                objectName: "overviewAgent-" + agentRow.modelData.kind
-                                                visible: agentRow.modelData.passive !== true || window.startActionVisible(agentRow.modelData.kind)
-                                                    || window.openCodeTerminalAvailable(agentRow.modelData.kind)
+                                                objectName: "overviewAgent-" + agentRow.agent.kind
+                                                visible: agentRow.agent.passive !== true || window.startActionVisible(agentRow.agent.kind)
+                                                    || window.openCodeTerminalAvailable(agentRow.agent.kind)
                                                 Layout.preferredWidth: 112
-                                                text: window.overviewAgentActionText(agentRow.modelData, agentRow.installable)
-                                                primary: window.overviewAgentActionPrimary(agentRow.modelData, agentRow.installable)
-                                                enabled: window.overviewAgentActionEnabled(agentRow.modelData, agentRow.installable)
-                                                loading: host.agentInstalling && host.agentInstallKind === agentRow.modelData.kind
-                                                    || agentRow.modelData.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
-                                                    || window.startingAgent(agentRow.modelData.kind)
-                                                Accessible.name: text + " " + agentRow.modelData.name
+                                                text: window.overviewAgentActionText(agentRow.agent, agentRow.installable)
+                                                primary: window.overviewAgentActionPrimary(agentRow.agent, agentRow.installable)
+                                                enabled: window.overviewAgentActionEnabled(agentRow.agent, agentRow.installable)
+                                                loading: host.agentInstalling && host.agentInstallKind === agentRow.agent.kind
+                                                    || agentRow.agent.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
+                                                    || window.startingAgent(agentRow.agent.kind)
+                                                Accessible.name: text + " " + agentRow.agent.name
                                                 onClicked: {
-                                                    if (agentRow.installable && (agentRow.modelData.installed === false || agentRow.modelData.broken)) window.showAgentInstaller(agentRow.modelData.data)
-                                                    else window.openOverviewAgent(agentRow.modelData.kind)
+                                                    if (agentRow.installable && (agentRow.agent.installed === false || agentRow.agent.broken)) window.showAgentInstaller(agentRow.agent.data)
+                                                    else window.openOverviewAgent(agentRow.agent.kind)
                                                 }
                                             }
                                         }
@@ -2127,21 +2153,23 @@ ApplicationWindow {
                             Heading { text: "还没有连接的手机" }
                         }
                         Repeater {
-                            model: host.devices
+                            model: deviceRows.keys
                             delegate: Card {
-                                required property var modelData
+                                required property string modelData
+                                readonly property var device: deviceRows.row(modelData) || ({deviceId: modelData})
+                                objectName: "deviceCard-" + modelData
                                 Layout.fillWidth: true
                                 RowLayout {
                                     anchors.fill: parent; spacing: 20
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 8
-                                        Heading { text: modelData.label || "手机（" + modelData.deviceId.slice(0, 8) + "）"; font.pixelSize: Theme.body }
-                                        Hint { text: "连接方式：" + (({lan: "局域网直连", relay: "中继", offline: "离线"})[modelData.path || "offline"]) }
-                                        Hint { text: modelData.lastSeen ? "最近连接：" + new Date(modelData.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "配对时间：" + new Date(modelData.createdAt * 1000).toLocaleDateString(); font.pixelSize: Theme.caption }
-                                        Hint { visible: modelData.androidUpdateAvailable; text: "Android " + modelData.appVersion + " → " + modelData.latestAndroidVersion; color: Theme.warning }
+                                        Heading { text: device.label || "手机（" + device.deviceId.slice(0, 8) + "）"; font.pixelSize: Theme.body }
+                                        Hint { text: "连接方式：" + (({lan: "局域网直连", relay: "中继", offline: "离线"})[device.path || "offline"]) }
+                                        Hint { text: device.lastSeen ? "最近连接：" + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "配对时间：" + new Date(device.createdAt * 1000).toLocaleDateString(); font.pixelSize: Theme.caption }
+                                        Hint { visible: !!device.androidUpdateAvailable; text: "Android " + device.appVersion + " → " + device.latestAndroidVersion; color: Theme.warning }
                                     }
-                                    ActionButton { text: "重命名"; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = modelData.deviceId; deviceNameField.text = modelData.label || ""; renameDialog.open() } }
-                                    ActionButton { text: "撤销配对"; danger: true; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = modelData.deviceId; revokeDialog.open() } }
+                                    ActionButton { text: "重命名"; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = device.deviceId; deviceNameField.text = device.label || ""; renameDialog.open() } }
+                                    ActionButton { text: "撤销配对"; danger: true; enabled: host.bridgeReady && !host.busy; onClicked: { window.revokeId = device.deviceId; revokeDialog.open() } }
                                 }
                             }
                         }
@@ -2190,24 +2218,25 @@ ApplicationWindow {
                                     ColumnLayout {
                                         anchors.fill: parent; spacing: 2
                                         Repeater {
-                                            model: window.agentRows
+                                            model: railRows.keys
                                             delegate: Item {
                                                 id: railRow
-                                                required property var modelData
-                                                readonly property string kind: modelData.kind
+                                                required property string modelData
+                                                readonly property var agent: railRows.row(modelData) || ({kind: modelData, label: ""})
+                                                readonly property string kind: modelData
                                                 readonly property bool chosen: window.detailKind === kind
                                                 readonly property bool multi: window.selectedAgents.includes(kind)
                                                 readonly property var change: window.choiceFor(kind)
-                                                readonly property var state: window.agentStatus(modelData)
+                                                readonly property var state: window.agentStatus(agent)
                                                 readonly property int sessions: window.runningSessionsFor(kind).total
-                                                readonly property bool hasUpdate: railRow.modelData.enabled === true && (railRow.kind === "claude"
+                                                readonly property bool hasUpdate: railRow.agent.enabled === true && (railRow.kind === "claude"
                                                     ? (host.claudeInstalled && host.claudeUpdateAvailable && host.claudeLatestVersion.length > 0)
                                                     : Boolean(host.agents.find(a => a.kind === railRow.kind)?.installed && host.agents.find(a => a.kind === railRow.kind)?.updateAvailable))
                                                 readonly property string subText: window.agentStatusWithSessions(state, sessions)
                                                 objectName: "agent-rail-" + kind
                                                 Layout.fillWidth: true; Layout.preferredHeight: 56
                                                 Accessible.role: Accessible.ListItem
-                                                Accessible.name: modelData.label + "，" + subText + (hasUpdate ? "，有可用更新" : "")
+                                                Accessible.name: agent.label + "，" + subText + (hasUpdate ? "，有可用更新" : "")
                                                 Accessible.onPressAction: window.chooseAgent(kind, 0)
                                                 Rectangle {
                                                     anchors.fill: parent; radius: Theme.radiusMd
@@ -2223,18 +2252,18 @@ ApplicationWindow {
                                                 TapHandler { acceptedButtons: Qt.RightButton; onTapped: { window.chooseAgent(railRow.kind, 0); agentMenu.popup() } }
                                                 Menu {
                                                     id: agentMenu
-                                                    MenuItem { text: railRow.change && railRow.change.withdrawable ? "撤回排队" : railRow.modelData.enabled ? "停用" : "启用"; enabled: window.canEditAgent && (!railRow.change || railRow.change.withdrawable); onTriggered: window.flipAgent(railRow.kind) }
+                                                    MenuItem { text: railRow.change && railRow.change.withdrawable ? "撤回排队" : railRow.agent.enabled ? "停用" : "启用"; enabled: window.canEditAgent && (!railRow.change || railRow.change.withdrawable); onTriggered: window.flipAgent(railRow.kind) }
                                                     MenuItem { text: "复制诊断信息"; onTriggered: host.copyDiagnostics() }
                                                 }
                                                 RowLayout {
                                                     anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 10; spacing: 11
                                                     id: railControls
-                                                    AgentDisc { kind: railRow.kind; powered: window.agentVisualOn(railRow.modelData); showVariant: true }
+                                                    AgentDisc { kind: railRow.kind; powered: window.agentVisualOn(railRow.agent); showVariant: true }
                                                     ColumnLayout {
                                                         Layout.fillWidth: true; spacing: 1
                                                         RowLayout {
                                                             Layout.fillWidth: true; spacing: 6
-                                                            Label { text: railRow.modelData.label; font.pixelSize: Theme.body; color: Theme.ink; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                            Label { text: railRow.agent.label; font.pixelSize: Theme.body; color: Theme.ink; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
                                                             Rectangle {
                                                                 objectName: "agentRailUpdateDot-" + railRow.kind
                                                                 visible: railRow.hasUpdate
@@ -2247,8 +2276,8 @@ ApplicationWindow {
                                                     AgentLatch {
                                                         id: railLatch
                                                         objectName: "enableAgent-" + railRow.kind
-                                                        Accessible.name: railRow.modelData.label
-                                                        powered: window.agentVisualOn(railRow.modelData); change: railRow.change; tint: Theme.agent(railRow.kind)
+                                                        Accessible.name: railRow.agent.label
+                                                        powered: window.agentVisualOn(railRow.agent); change: railRow.change; tint: Theme.agent(railRow.kind)
                                                         failed: window.agentFeedback.status === "conflict" && (window.agentFeedback.kinds || []).includes(railRow.kind)
                                                         enabled: window.canEditAgent && (!change || change.withdrawable)
                                                         onClicked: window.flipAgent(railRow.kind)

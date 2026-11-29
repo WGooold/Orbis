@@ -15,6 +15,7 @@ include(CTest)
 # instead of recompiling them across OrbisHost and 15 test executables.
 qt_add_library(orbis-host-support STATIC
   src/StartupSettings.cpp src/StartupSettings.h
+  src/HostBridgeOutput.cpp src/HostBridgeOutput.h
   src/DiagnosticLogModel.cpp src/DiagnosticLogModel.h
   src/CredentialStore.cpp src/CredentialStore.h)
 target_include_directories(orbis-host-support PUBLIC src)
@@ -60,7 +61,8 @@ if(ORBIS_QA_BUILD)
 endif()
 if(APPLE)
   enable_language(OBJCXX)
-  target_sources(OrbisHost PRIVATE src/MotionPreferences.mm)
+  target_sources(OrbisHost PRIVATE src/MotionPreferences.mm src/HostRendering.mm)
+  set_source_files_properties(src/HostRendering.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
   set_target_properties(OrbisHost PROPERTIES MACOSX_BUNDLE TRUE)
   if(NOT ORBIS_QA_BUILD)
     set_target_properties(OrbisHost PROPERTIES OUTPUT_NAME "Orbis Host"
@@ -71,7 +73,7 @@ if(APPLE)
   set_source_files_properties(src/assets/orbis.icns PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
   target_sources(OrbisHost PRIVATE src/assets/orbis.icns)
   qt_add_resources(OrbisHost macos_branding PREFIX "/" FILES src/assets/orbis-macos.png)
-  target_link_libraries(OrbisHost PRIVATE "-framework Security" "-framework CoreFoundation" "-framework AppKit")
+  target_link_libraries(OrbisHost PRIVATE "-framework Security" "-framework CoreFoundation" "-framework AppKit" "-framework Metal")
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
@@ -111,7 +113,7 @@ if(BUILD_TESTING)
 
   qt_add_library(orbis-neu-surface STATIC src/NeuSurface.cpp src/NeuSurface.h)
   target_include_directories(orbis-neu-surface PUBLIC src)
-  target_link_libraries(orbis-neu-surface PUBLIC Qt6::Quick)
+  target_link_libraries(orbis-neu-surface PUBLIC Qt6::Quick PRIVATE Qt6::Concurrent)
 
   if(ORBIS_QA_BUILD)
     qt_add_library(orbis-host-controller-standard STATIC src/HostController.cpp src/HostController.h)

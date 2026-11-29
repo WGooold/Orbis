@@ -8,6 +8,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QMouseEvent>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -305,6 +306,62 @@ private slots:
         QQuickStyle::setStyle("Basic");
         QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
         qmlRegisterType<NeuSurface>("Orbis.Host", 1, 0, "NeuSurface");
+    }
+
+    // HOST-PERF-03: updating the device and session facts must not discard their
+    // delegates, while a changed device identity must replace the visible row.
+    void statusRefreshPreservesDelegates() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        writeFixtureBridge(root.path());
+        const QString dataDir = root.filePath("desktop");
+        HostController controller(root.path(), dataDir, root.filePath("state"), dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+
+        const auto item = [window](const QString &name) { return findVisualItem(window->contentItem(), name); };
+        const QPointer<QQuickItem> row = item("overviewAgentRow-codexDesktop");
+        const QPointer<QQuickItem> chip = item("overviewDevice-phone-1");
+        const QPointer<QQuickItem> card = item("deviceCard-phone-1");
+        const QPointer<QQuickItem> rail = item("agent-rail-codexDesktop");
+        QVERIFY(row && chip && card && rail);
+
+        const auto publishStatus = [&controller](const QString &deviceId) {
+            const QJsonArray devices{QJsonObject{{"deviceId", deviceId}, {"label", "Renamed phone"}, {"path", "lan"}, {"createdAt", 1}}};
+            const QJsonArray backends{QJsonObject{{"kind", "codexDesktop"}, {"ready", true}, {"runtimeCount", 5}}};
+            const QJsonArray domains{QJsonObject{{"domain", "backends"}, {"value", QJsonObject{{"backends", backends}}}}};
+            controller.receiveLine({{"event", "status"}, {"devices", devices}, {"model", QJsonObject{{"domains", domains}}}});
+        };
+        publishStatus("phone-1");
+        auto enablement = QJsonObject::fromVariantMap(controller.agentEnablement());
+        enablement.insert("revision", enablement.value("revision").toInt() + 1);
+        controller.applyAgentEnablement(enablement);
+        QCoreApplication::processEvents();
+        QVERIFY(row && chip && card && rail);
+        QCOMPARE(item("overviewAgentRow-codexDesktop"), row.data());
+        QCOMPARE(item("overviewDevice-phone-1"), chip.data());
+        QCOMPARE(item("deviceCard-phone-1"), card.data());
+        QCOMPARE(item("agent-rail-codexDesktop"), rail.data());
+        QCOMPARE(row->property("sessions").toInt(), 5);
+        auto *label = findVisualItem(chip, "overviewDeviceStatus");
+        QVERIFY(label);
+        QCOMPARE(label->property("text").toString(), QString("Renamed phone"));
+        QCOMPARE(chip->property("path").toString(), QString("lan"));
+
+        publishStatus("phone-2");
+        QTRY_VERIFY(item("overviewDevice-phone-2") && item("deviceCard-phone-2"));
+        QVERIFY(!item("overviewDevice-phone-1") && !item("deviceCard-phone-1"));
     }
 
     // HOST-AGENT-VERSION-01: the explanation follows the selected Agent, including powered-off

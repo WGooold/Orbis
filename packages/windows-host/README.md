@@ -58,6 +58,8 @@ For development, run the built executable with `--runtime-root <repository>`. `-
 
 ## macOS builds
 
+The native Host prefers Metal on macOS. It uses software rendering when no Metal command queue is available or when running headless. Set `QT_QUICK_BACKEND=software` before launching a new instance to use the software renderer for graphics troubleshooting. Windows keeps its software renderer for Remote Desktop compatibility.
+
 The same Qt sources are packaged by `.github/workflows/macos-host-build.yml`, triggered manually with `workflow_dispatch`. Separate native runners produce `macos-arm64.dmg` for Apple Silicon and `macos-x64.dmg` for Intel, with SHA-256 files. The deployment target is macOS 12 or later. The workflow runs the complete existing test suite on Windows, portable tests and native CTest on each Mac, and a bundled application smoke test with development Node removed from PATH.
 
 The `.app` includes Qt, Node, npm and the runtime dependency closure in `Contents/Resources/runtime`. Activation credentials use the native macOS Keychain; the local activation file contains only an opaque reference. Login startup uses a per-user LaunchAgent. Pi and Codex terminal shortcuts open Terminal, which may request macOS automation permission. The Windows Codex PATH shim and Codex Desktop wrapper integration are not available on macOS in this preview.

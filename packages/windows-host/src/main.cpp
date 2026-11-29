@@ -19,6 +19,9 @@
 #include <QQuickStyle>
 #include <QQmlProperty>
 #include "MotionPreferences.h"
+#ifdef Q_OS_MACOS
+#include "HostRendering.h"
+#endif
 #include <QQuickWindow>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -70,8 +73,6 @@ int main(int argc, char *argv[]) {
     app.setWindowIcon(QIcon(":/src/assets/orbis.png"));
 #endif
     QQuickStyle::setStyle("Basic");
-    // Reliable scaling and soft surfaces on integrated graphics and Windows Remote Desktop.
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     QCommandLineParser parser; parser.addHelpOption(); parser.addVersionOption();
     parser.addOption({"runtime-root", "Host runtime directory (development only)", "path"});
     parser.addOption({"data-dir", "Isolated desktop settings directory", "path"});
@@ -164,6 +165,14 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
     if (parser.isSet("prepare-update")) controller.deferStartup();
+    // HOST-PERF-01: let Metal composite the scene on macOS. Headless Qt,
+    // Macs without a usable device, and Windows/RDP retain the software path.
+    auto graphicsApi = QSGRendererInterface::Software;
+#ifdef Q_OS_MACOS
+    if (QGuiApplication::platformName() == "cocoa" && qgetenv("QT_QUICK_BACKEND") != "software" && macMetalAvailable())
+        graphicsApi = QSGRendererInterface::Metal;
+#endif
+    QQuickWindow::setGraphicsApi(graphicsApi);
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("host", &controller);
     engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
@@ -270,8 +279,10 @@ int main(int argc, char *argv[]) {
         QTimer::singleShot(8000, Qt::PreciseTimer, &app, [&] {
             bool imageOk = true;
             if (parser.isSet("screenshot") && !parser.isSet("smoke-kimi")) imageOk = window->grabWindow().save(parser.value("screenshot"));
+            const auto api = window->rendererInterface()->graphicsApi();
+            const auto renderer = api == QSGRendererInterface::Metal ? "metal" : api == QSGRendererInterface::Software ? "software" : "other";
             QFile report(dataDir + "/smoke-result.json");
-            if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{{"bridgeReady", controller.bridgeReady()}, {"windowVisible", window->isVisible()}, {"screenshotSaved", imageOk}, {"message", controller.message()}, {"claudeInstalled", controller.claudeInstalled()}, {"agents", QJsonArray::fromVariantList(controller.agents())}}).toJson());
+            if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{{"bridgeReady", controller.bridgeReady()}, {"windowVisible", window->isVisible()}, {"graphicsApi", renderer}, {"screenshotSaved", imageOk}, {"message", controller.message()}, {"claudeInstalled", controller.claudeInstalled()}, {"agents", QJsonArray::fromVariantList(controller.agents())}}).toJson());
             if (!controller.bridgeReady() || !imageOk) { app.exit(5); return; }
 #ifdef ORBIS_SMOKE_INTERACTION
             if (parser.isSet("smoke-codex-desktop")) {

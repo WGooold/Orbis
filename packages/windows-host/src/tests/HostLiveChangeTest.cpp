@@ -110,6 +110,115 @@ private slots:
     }
     void cleanup() { m_host.reset(); m_root.reset(); }
 
+    // HOST-PERF-04: split JSON/CRLF, malformed and oversize lines, and two batches
+    // of valid frames all share a pipe; no frame may be joined to its neighbour.
+    void bridgeDecoderPreservesFramesAndBounds() {
+        using namespace HostBridgeOutput;
+        auto first = decode({}, "{\"id\":1,\"result\":\"");
+        QVERIFY(first.frames.isEmpty());
+        auto second = decode(std::move(first.next), "first\"}\r\nnot json\n{\"id\":2}\n");
+        QCOMPARE(second.frames.size(), 2);
+        QCOMPARE(second.frames.at(0).object.value("result").toString(), QString("first"));
+        QCOMPARE(second.frames.at(1).object.value("id").toInt(), 2);
+
+        auto full = decode({}, QByteArray(maxFrameBytes, 'x'));
+        QCOMPARE(full.next.partial.size(), maxFrameBytes);
+        QVERIFY(full.frames.isEmpty());
+        auto overflow = decode(std::move(full.next), "still on the same line");
+        QCOMPARE(overflow.frames.size(), 1);
+        QVERIFY(overflow.frames.first().oversized);
+        QVERIFY(overflow.next.discarding);
+        QVERIFY(overflow.next.partial.isEmpty());
+        auto recovery = decode(std::move(overflow.next), QByteArray("discard\n") + QByteArray("{\"id\":3}\n").repeated(maxFramesPerBatch));
+        QCOMPARE(recovery.frames.size(), maxFramesPerBatch - 1);
+        QVERIFY(!recovery.next.discarding);
+        auto remainder = decode(std::move(recovery.next), {});
+        QCOMPARE(remainder.frames.size(), 1);
+        QVERIFY(remainder.next.unread.isEmpty());
+        QCOMPARE(remainder.frames.first().object.value("id").toInt(), 3);
+    }
+
+    // HOST-PERF-04: the real QProcess emits a burst then exits. The UI must get
+    // another event-loop turn before the last reply, and EOF must not erase that reply.
+    void bridgeBurstYieldsAndDrainsBeforeExit() {
+        const QByteArray script = R"JS(
+const rl = require('node:readline').createInterface({input: process.stdin});
+rl.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') return process.stdout.write(JSON.stringify({id, error:'fixture ready'}) + '\n');
+  if (method === 'shutdown') { rl.close(); return; }
+  if (method !== 'fixtureBurst') return;
+  let out = '';
+  for (let i = 1; i <= 96; ++i)
+    out += JSON.stringify({event:'status', runtimeCount:i, devices:[{deviceId:'phone', label:String(i)}]}) + '\n';
+  out += JSON.stringify({id, result:97}) + '\n{"id":';
+  process.stdout.write(out, () => process.exit(7));
+});
+)JS";
+        QFile bridgeFile(root() + "/packages/host/dist/desktop-bridge.js");
+        QVERIFY(bridgeFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(bridgeFile.write(script), script.size());
+        bridgeFile.close();
+
+        auto &host = *m_host;
+        host.m_tick.stop();
+        QTRY_COMPARE(host.message(), QString("fixture ready"));
+        QList<int> delivered;
+        bool yielded = false;
+        int reply = 0;
+        QObject observer;
+        connect(&host, &HostController::changed, &observer, [&] {
+            const auto count = host.runtimeCount();
+            if (!count || (!delivered.isEmpty() && delivered.last() == count)) return;
+            delivered.append(count);
+            if (count == 1) QMetaObject::invokeMethod(&observer, [&] { yielded = (reply == 0); }, Qt::QueuedConnection);
+        });
+        QVERIFY(host.command("fixtureBurst", {}, [&](const QJsonValue &value) {
+            QCOMPARE(host.runtimeCount(), 96);
+            QCOMPARE(host.devices().first().toMap().value("label").toString(), QString("96"));
+            reply = value.toInt();
+        }) >= 0);
+        QTRY_COMPARE(host.state(), QString("error"));
+        QVERIFY(yielded);
+        QCOMPARE(reply, 97);
+        QCOMPARE(delivered.size(), 96);
+        for (int i = 0; i < delivered.size(); ++i) QCOMPARE(delivered.at(i), i + 1);
+        QVERIFY(!host.busy() && !host.m_bridgeExitCode && host.m_bridgeRead.partial.isEmpty());
+        host.m_shutdown = true;
+    }
+
+    // HOST-PERF-02: the idle tick is silent; active countdowns notify their own
+    // controls, and QR expiry still clears the visible pairing and cancels it once.
+    void tickOnlyNotifiesActiveCountdowns() {
+        auto &host = *m_host;
+        connectHost(host, root());
+        QSignalSpy general(&host, &HostController::changed);
+        QSignalSpy cooldown(&host, &HostController::cooldownChanged);
+        QSignalSpy pairing(&host, &HostController::pairSecondsChanged);
+        host.tick();
+        QVERIFY(general.isEmpty() && cooldown.isEmpty() && pairing.isEmpty());
+
+        host.setCooldown(1);
+        host.setPairing("fixture-qr", QDateTime::currentMSecsSinceEpoch() + 30000);
+        QCOMPARE(cooldown.count(), 1);
+        QCOMPARE(pairing.count(), 1);
+        host.tick();
+        QCOMPARE(host.cooldown(), 0);
+        QCOMPARE(cooldown.count(), 2);
+        QCOMPARE(pairing.count(), 2);
+        QVERIFY(general.isEmpty());
+        QVERIFY(methods(root()).isEmpty());
+
+        host.setPairing("fixture-qr", QDateTime::currentMSecsSinceEpoch() - 1);
+        host.tick();
+        host.tick();
+        QVERIFY(host.qr().isEmpty());
+        QCOMPARE(host.pairSeconds(), 0);
+        QCOMPARE(pairing.count(), 4);
+        QVERIFY(!general.isEmpty());
+        QTRY_COMPARE(methods(root()), QStringList{"cancelPair"});
+    }
+
     // AGY-15: the secure-vault boundary must commit the verified candidate before the private
     // bridge receives it. A failed replacement leaves the old connection and key alone.
     void managesLocalAgyCredentialWithoutRestartingHost() {
