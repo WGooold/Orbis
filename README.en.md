@@ -104,4 +104,4 @@ The QR code is valid for **7 days after generation**; reopen the QR-code page in
 
 ## Open source and license
 
-Original Orbis code is available under the [MIT License](LICENSE). Third-party components and icons retain their own licenses; see [Third-party notices](THIRD-PARTY-NOTICES.md). Contributions through [Issues](https://github.com/WGooold/Orbis/issues) and [Pull Requests](https://github.com/WGooold/Orbis/pulls) are welcome.
+Original Orbis code is available under the [MIT License](LICENSE). Host provider presets and native configuration management are adapted from [CC Switch](https://github.com/farion1231/cc-switch) (MIT). Third-party components and icons retain their own licenses; see [Third-party notices](THIRD-PARTY-NOTICES.md). Contributions through [Issues](https://github.com/WGooold/Orbis/issues) and [Pull Requests](https://github.com/WGooold/Orbis/pulls) are welcome.
