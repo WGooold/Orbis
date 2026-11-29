@@ -430,7 +430,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "detect" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -590,7 +590,15 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             else if (method == "agent.enablement.read") m_agentReadPending = false;
             if (method == "start") { m_desiredRunning = false; m_state = "error"; }
             if (method == "updateAgent" || method == "installAll") { if (m_agentInstallStage != "cancelled") m_agentInstallStage = "error"; clearDownload(); detectAgents(); }
-            if (method.startsWith("openclaw.config.")) m_openClawNativeFeedback = line.value("error").toString();
+            if (method == "resources.read") {
+                m_resourcesReadPending = false;
+                m_resourceError = line.value("error").toString();
+                emit resourcesChanged();
+            } else if (method == "resources.action") {
+                m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+                m_resourceError = line.value("error").toString();
+                emit resourcesChanged();
+            } else if (method.startsWith("openclaw.config.")) m_openClawNativeFeedback = line.value("error").toString();
             else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
             else setMessage(line.value("error").toString());
             if (method == "start" && line.value("error").toString().startsWith("Relay 认证失败：unauthorized ")) invalidateActivation();
@@ -2265,4 +2273,52 @@ void HostController::shutdown() {
         command("shutdown"); m_bridge.closeWriteChannel();
         if (!m_bridge.waitForFinished(45000)) { m_bridge.terminate(); if (!m_bridge.waitForFinished(2000)) { m_bridge.kill(); m_bridge.waitForFinished(1000); } }
     }
+}
+
+void HostController::refreshResources(bool force) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    if (m_resourcesReadPending && !force) return;
+    m_resourcesReadPending = true;
+    emit resourcesChanged();
+    const int id = command("resources.read", QJsonObject{{"force", force}}, [this](const QJsonValue &result) {
+        m_resourcesReadPending = false;
+        if (result.isObject()) {
+            m_resourceSnapshot = result.toObject().toVariantMap();
+            m_resourceError.clear();
+        }
+        emit resourcesChanged();
+    });
+    if (id < 0) {
+        m_resourcesReadPending = false;
+        emit resourcesChanged();
+    }
+}
+void HostController::runResourceAction(const QVariantMap &action) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    ++m_resourceActionPending;
+    m_resourceError.clear();
+    emit resourcesChanged();
+    const QJsonObject payload{{"action", QJsonObject::fromVariantMap(action)}};
+    const int id = command("resources.action", payload, [this](const QJsonValue &result) {
+        m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+        const auto obj = result.toObject();
+        if (obj.contains("snapshot") && obj.value("snapshot").isObject()) {
+            m_resourceSnapshot = obj.value("snapshot").toObject().toVariantMap();
+        }
+        if (!obj.value("ok").toBool(true)) {
+            m_resourceError = obj.value("error").toString("操作未完成，请稍后重试");
+        } else {
+            m_resourceError.clear();
+        }
+        emit resourcesChanged();
+    });
+    if (id < 0) {
+        m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
+        emit resourcesChanged();
+    }
+}
+void HostController::clearResourceError() {
+    if (m_resourceError.isEmpty()) return;
+    m_resourceError.clear();
+    emit resourcesChanged();
 }

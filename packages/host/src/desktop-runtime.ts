@@ -7,10 +7,21 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSecret, fromBase64UrlFixed, loadDeviceStore, loadOrCreateHostIdentity, encodePairingQrText, privateKeyFromRaw, resolveStateDir, revokeDeviceRecord, saveDeviceStore, toBase64Url } from "@orbis/e2e";
 import QRCode from "qrcode";
-import { AgentEnablementChoiceSchema, AgentKindSchema, hostRecoveryProof, type AgentDisableReview, type AgentKind, type AgentStateRangeRequest } from "@orbis/protocol";
+import {
+  AgentEnablementChoiceSchema,
+  AgentKindSchema,
+  HostResourceActionSchema,
+  hostRecoveryProof,
+  type AgentDisableReview,
+  type AgentKind,
+  type AgentStateRangeRequest,
+  type HostResourceSnapshot,
+  type HostResourcesActionResultMessage,
+} from "@orbis/protocol";
 import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, AgentEnablementController, AgentEnablementStore, type AgentEnablementResult, type AgentEnablementSnapshot } from "./agent-enablement.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
+import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { AGY_VERSION, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
@@ -218,6 +229,7 @@ export class DesktopRuntime {
   #detected = new Map<string, AgentInstallStatus>();
   readonly #providers: ProviderManager;
   readonly #usage: ProviderUsageCache;
+  readonly #pausedResources: HostResourceManager;
 
   readonly #agentEnablement: AgentEnablementController;
   #legacyDshEnabled = false;
@@ -232,6 +244,13 @@ export class DesktopRuntime {
     this.#emit = emit;
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
+    this.#pausedResources = new HostResourceManager({
+      stateDir: this.#stateDir,
+      desktopUiPid: process.ppid,
+      sharedServices: () => this.#sharedResourceServices(),
+      restartService: serviceId => this.#restartResourceService(serviceId),
+      terminateService: serviceId => this.#terminateResourceService(serviceId),
+    });
     this.#agentEnablement = new AgentEnablementController(new AgentEnablementStore(this.#stateDir, async () => {
       if (this.#qa) return {};
       const openClaw = await readOpenClawDesktopSettings(this.#stateDir);
@@ -1111,6 +1130,10 @@ export class DesktopRuntime {
           return { kind, installed: status?.installed ?? null, version: status?.version ?? null };
         }),
         stateDir: this.#stateDir, relayUrl: settings.relayUrl, credential: settings.credential,
+        desktopUiPid: process.ppid,
+        sharedResourceServices: () => this.#sharedResourceServices(),
+        restartResourceService: serviceId => this.#restartResourceService(serviceId),
+        terminateResourceService: serviceId => this.#terminateResourceService(serviceId),
         ...(this.#qa ? { sessionsRoot: join(this.#qa.home, ".pi", "agent", "sessions") } : {}),
         ...(settings.lanPort === undefined ? {} : { lanPort: settings.lanPort }),
         // 终端 Codex 后端在后台接入（见 #prepareCodex）。启动时它可能还没就绪：
@@ -1376,6 +1399,130 @@ export class DesktopRuntime {
 
   async readRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}): Promise<Awaited<ReturnType<HostService["readHostRange"]>> | null> {
     return await this.#service?.readHostRange(request) ?? null;
+  }
+
+  async readResources(forceFresh = false): Promise<HostResourceSnapshot> {
+    return this.#service
+      ? await this.#service.readResources(forceFresh)
+      : await this.#pausedResources.readSnapshot(forceFresh);
+  }
+
+  async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {
+    const raw = input && typeof input === "object" ? input as { requestId?: unknown; action?: unknown } : {};
+    const requestId = typeof raw.requestId === "string" && raw.requestId.trim() ? raw.requestId.trim().slice(0, 128) : `desktop:${randomUUID()}`;
+    const parsed = HostResourceActionSchema.safeParse(raw.action ?? input);
+    if (!parsed.success) throw new Error("无效的资源管理操作请求");
+    return this.#service
+      ? await this.#service.executeResourceAction(requestId, parsed.data)
+      : await this.#pausedResources.executeAction(requestId, parsed.data);
+  }
+
+  async #sharedResourceServices(): Promise<readonly ResourceSharedServiceSource[]> {
+    const services: ResourceSharedServiceSource[] = [];
+    if (this.#codex) {
+      const owned = this.#codex.mode === "owned";
+      services.push({
+        id: "service:codex",
+        agentKind: "codex",
+        label: "Codex App Server",
+        pid: this.#codex.pid ?? null,
+        status: this.#codexRuntime?.isReady() ? "running" : "starting",
+        ownedProcess: owned,
+        canTerminate: owned,
+        canRestart: owned && this.#desired !== undefined,
+      });
+    } else if (this.#codexPrepare) {
+      services.push({
+        id: "service:codex",
+        agentKind: "codex",
+        label: "Codex App Server",
+        pid: null,
+        status: "starting",
+        ownedProcess: true,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    if (this.#codexDesktopLifecycle?.runtime) {
+      services.push({
+        id: "service:codexDesktop",
+        agentKind: "codexDesktop",
+        label: "Codex Desktop",
+        pid: null,
+        status: "attached",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    const dshPid = await this.#readOwnedDshWebPid();
+    if (dshPid !== null || this.#dshRuntime?.isReady()) {
+      const externalUrl = Boolean(process.env.ORBIS_DSH_WEB_URL?.trim());
+      const owned = !externalUrl && dshPid !== null;
+      services.push({
+        id: "service:dsh",
+        agentKind: "dsh",
+        label: "DeepSeek Web 服务",
+        pid: dshPid,
+        status: "running",
+        ownedProcess: owned,
+        canTerminate: false,
+        canRestart: !externalUrl && !this.#desired && process.platform === "win32",
+      });
+    }
+    if (this.#dshDesktopRuntime?.isReady()) {
+      services.push({
+        id: "service:dshDesktop",
+        agentKind: "dshDesktop",
+        label: "DeepSeek Desktop",
+        pid: null,
+        status: "attached",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    return services;
+  }
+
+  async #readOwnedDshWebPid(): Promise<number | null> {
+    if (this.#qa || process.env.ORBIS_DSH_WEB_URL?.trim()) return null;
+    const configured = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+    const home = resolve(configured === "~" ? homedir() : /^~[/\\]/u.test(configured) ? join(homedir(), configured.slice(2)) : configured);
+    try {
+      const raw = JSON.parse(await readFile(join(home, "cache", "orbis-web.json"), "utf8")) as Record<string, unknown>;
+      if (raw.version === 1 && raw.owner === "orbis" && Number.isSafeInteger(raw.pid) && Number(raw.pid) > 1) {
+        process.kill(Number(raw.pid), 0);
+        return Number(raw.pid);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  async #restartResourceService(serviceId: string): Promise<boolean> {
+    if (serviceId === "service:codex") {
+      const settings = this.#desired;
+      if (!settings) return false;
+      await this.#stopCodex();
+      const restarted = await this.#ensureCodex(settings);
+      return restarted !== undefined;
+    }
+    if (serviceId === "service:dsh") {
+      await this.restartDshServer();
+      return true;
+    }
+    return false;
+  }
+
+  async #terminateResourceService(serviceId: string): Promise<boolean> {
+    if (serviceId === "service:codex") {
+      await this.#stopCodex();
+      this.#emit({ event: "preparation", kind: "codex", state: "idle" });
+      return true;
+    }
+    return false;
   }
 
   async pair(): Promise<unknown> {

@@ -133,6 +133,10 @@ class HostController : public QObject {
     /** HOST-STAR-01: GitHub Star state ("checking", "notStarred", "web", "starring", "starred"). */
     Q_PROPERTY(QString githubStarState READ githubStarState NOTIFY githubStarChanged)
     Q_PROPERTY(bool githubStarPromptVisible READ githubStarPromptVisible NOTIFY githubStarChanged)
+    Q_PROPERTY(QVariantMap resourceSnapshot READ resourceSnapshot NOTIFY resourcesChanged)
+    Q_PROPERTY(bool resourcesLoading READ resourcesLoading NOTIFY resourcesChanged)
+    Q_PROPERTY(bool resourceActionBusy READ resourceActionBusy NOTIFY resourcesChanged)
+    Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -236,6 +240,10 @@ public:
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
     QString githubStarState() const { return m_githubStarState; }
     bool githubStarPromptVisible() const { return m_githubStarPromptVisible; }
+    QVariantMap resourceSnapshot() const { return m_resourceSnapshot; }
+    bool resourcesLoading() const { return m_resourcesReadPending; }
+    bool resourceActionBusy() const { return m_resourceActionPending > 0; }
+    QString resourceError() const { return m_resourceError; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -313,6 +321,9 @@ public:
     Q_INVOKABLE void starOnGitHub();
     Q_INVOKABLE void dismissGitHubStarPrompt();
     Q_INVOKABLE void deferGitHubStarPrompt();
+    Q_INVOKABLE void refreshResources(bool force = false);
+    Q_INVOKABLE void runResourceAction(const QVariantMap &action);
+    Q_INVOKABLE void clearResourceError();
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -354,6 +365,7 @@ signals:
     void exitCancelled();
     void exitFailed();
     void githubStarChanged();
+    void resourcesChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -551,4 +563,8 @@ private:
     bool m_githubStarCheckStarted = false;
     bool m_githubStarPromptVisible = false;
     bool m_githubStarPromptDismissed = false;
+    QVariantMap m_resourceSnapshot;
+    QString m_resourceError;
+    bool m_resourcesReadPending = false;
+    int m_resourceActionPending = 0;
 };

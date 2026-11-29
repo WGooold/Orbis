@@ -334,6 +334,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshHome() = active()?.refreshHome()
 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
+    fun refreshHostResources() = active()?.refreshHostResources()
+    fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
+    fun clearHostResourceError() = active()?.clearHostResourceError()
 
     fun refreshProviderFacts() = active()?.refreshProviderModel()
     fun refreshHostModel(domains: List<String> = HOME_HOST_MODEL_DOMAINS, force: Boolean = false) = active()?.refreshHostModel(domains, force)

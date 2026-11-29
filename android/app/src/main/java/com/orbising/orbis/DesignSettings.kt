@@ -34,7 +34,8 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
     onApplyProtocol: (RelayTransportMode) -> Unit, model: RemoteViewModel? = null,
-    onOpenAgent: () -> Unit = {}) {
+    onOpenAgent: () -> Unit = {}, onOpenResources: (() -> Unit)? = null) {
+    var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var protocolOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
@@ -68,6 +69,22 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             telemetryStatus = L10n.tr("无法读取遥测设置")
         }
     }
+    if (fallbackResourcesOpen) {
+        ResourceManagerScreen(
+            snapshot = state.hostResourceSnapshot,
+            loading = state.hostResourcesLoading,
+            actionBusy = state.hostResourceActionBusy,
+            errorMessage = state.hostResourceError,
+            connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+            supported = state.supportsHostResources,
+            onBack = { fallbackResourcesOpen = false },
+            onRefresh = { model?.refreshHostResources() },
+            onRunAction = { act -> model?.runHostResourceAction(act) },
+            onDismissError = { model?.clearHostResourceError() },
+            onOpenSession = { rid -> fallbackResourcesOpen = false; model?.selectRuntime(rid) },
+        )
+        return
+    }
     Scaffold(containerColor = MaterialTheme.colorScheme.surface, topBar = {
         RemoteTopAppBar(title = { Text(L10n.tr("设置"), fontWeight = FontWeight.SemiBold) }, navigationIcon = {
             if (!root) NeumorphIconButton(onBack, OrbisSymbols.ArrowBack, L10n.tr("返回"))
@@ -95,6 +112,9 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 }
                 SettingsRow(L10n.tr("连接协议"), "", "settings-protocol", value = protocolName(state.relayTransportMode),
                     minHeight = 56.dp, onClick = { protocolOpen = true })
+                SettingsRow(L10n.tr("资源管理"), "", "settings-resources",
+                    value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) } ?: "",
+                    minHeight = 56.dp, onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true })
                 }
             }
             SettingsGroup("Agent", padding = 8.dp, tag = "settings-agent-enablement") {

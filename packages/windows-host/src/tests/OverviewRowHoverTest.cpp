@@ -1386,6 +1386,100 @@ private slots:
         QVERIFY(!remote->isEnabled() && !local->isEnabled() && !apply->isVisible());
         controller.shutdown();
     }
+
+    void resourceManagerPageRendersSnapshotAndTabs() {
+        QVERIFY(!QStandardPaths::findExecutable("node").isEmpty());
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        writeFixtureBridge(root.path());
+        const QString dataDir = root.filePath("desktop");
+        QDir().mkpath(dataDir);
+        HostController controller(root.path(), dataDir, root.filePath("state"), dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 820);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *resourceSidebarButton = findVisualItem(window->contentItem(), "page-button-5");
+        QVERIFY(resourceSidebarButton && resourceSidebarButton->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 5)));
+        auto *resourceView = findVisualItem(window->contentItem(), "resourceManagerView");
+        QTRY_VERIFY(resourceView && resourceView->isVisible());
+
+        QVariantMap ownerSplit{{"hostBytes", 134217728LL}, {"agentBytes", 268435456LL}, {"terminalBytes", 67108864LL}};
+        QVariantMap summary{
+            {"metricKind", "footprint"},
+            {"trackedBytes", 469762048LL},
+            {"totalBytes", 17179869184LL},
+            {"availableBytes", 8589934592LL},
+            {"usedBytes", 8589934592LL},
+            {"usedRatio", 0.5},
+            {"cpuCores", 8},
+            {"totalCpuPercent", 14.2},
+            {"ownerSplit", ownerSplit},
+        };
+        QVariantMap coreSlice{{"pid", 200}, {"pidCount", 1}, {"cpuPercent", 1.5}, {"memoryBytes", 100000000LL}};
+        QVariantMap helperSlice{{"pidCount", 1}, {"cpuPercent", 0.5}, {"memoryBytes", 34217728LL}};
+        QVariantMap totalSlice{{"pidCount", 2}, {"cpuPercent", 2.0}, {"memoryBytes", 134217728LL}};
+        QVariantMap hostSelf{{"total", totalSlice}, {"history", QVariantList{120000000LL, 134217728LL}}, {"core", coreSlice}, {"helpers", helperSlice}};
+        QVariantMap sessionItem{
+            {"id", "session:pi-1"}, {"runtimeId", "pi-1"}, {"sessionId", "s-1"}, {"agentKind", "pi"},
+            {"title", "Resource Manager"}, {"cwd", "/Users/dev/Orbis"}, {"status", "running"},
+            {"pid", 301}, {"pidCount", 1}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
+            {"canTerminate", true}, {"terminateMode", "process"},
+        };
+        QVariantMap workspace{
+            {"id", "/Users/dev/Orbis"}, {"cwd", "/Users/dev/Orbis"}, {"name", "Orbis"},
+            {"isUnattributed", false}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
+            {"history", QVariantList{250000000LL, 268435456LL}}, {"sessions", QVariantList{sessionItem}},
+            {"processes", QVariantList{}},
+        };
+        QVariantMap procItem{
+            {"id", "proc:401"}, {"pid", 401}, {"pidCount", 1}, {"label", "orphan-node"},
+            {"command", "node worker.js"}, {"kind", "orphan"}, {"isOrphan", true},
+            {"cpuPercent", 1.8}, {"memoryBytes", 67108864LL}, {"canTerminate", true},
+        };
+        controller.m_resourceSnapshot = QVariantMap{
+            {"timestamp", 1700000000000LL}, {"platform", "darwin"}, {"summary", summary},
+            {"hostSelf", hostSelf}, {"workspaces", QVariantList{workspace}},
+            {"sharedServices", QVariantList{}}, {"processes", QVariantList{procItem}}, {"orphanCount", 1},
+        };
+        emit controller.resourcesChanged();
+        QCoreApplication::processEvents();
+        QCOMPARE(resourceView->property("hasSnapshot").toBool(), true);
+        QCOMPARE(resourceView->property("orphanCount").toInt(), 1);
+
+        QVERIFY(resourceView->setProperty("activeTab", "processes"));
+        QCoreApplication::processEvents();
+        QCOMPARE(resourceView->property("activeTab").toString(), QString("processes"));
+        QVERIFY(QMetaObject::invokeMethod(
+            resourceView, "askConfirm",
+            Q_ARG(QVariant, QString("清理孤儿？")),
+            Q_ARG(QVariant, QString("确认说明")),
+            Q_ARG(QVariant, (QVariantMap{{"kind", "cleanup_orphans"}})),
+            Q_ARG(QVariant, true)));
+        QCoreApplication::processEvents();
+        QVERIFY(!resourceView->property("confirmDialogState").isNull());
+        QVERIFY(resourceView->setProperty("confirmDialogState", QVariant()));
+        QCoreApplication::processEvents();
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 QTEST_MAIN(OverviewRowHoverTest)
 #include "OverviewRowHoverTest.moc"

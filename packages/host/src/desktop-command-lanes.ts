@@ -13,16 +13,18 @@
  * - 其余全部是 `exclusive`：等连接和后台通道结束，之后的命令也都等它。暂停—改动—恢复
  *   （HOST-LIVE-01）因此仍按 stop → 改动 → start 的顺序执行。
  */
-export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "agySetup" | "preempt";
+export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "agySetup" | "resources" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
 const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read"]);
+const RESOURCES = new Set(["resources.read", "resources.action"]);
 const PREEMPT = new Set(["stop", "shutdown"]);
 
 export function desktopCommandLane(method: string): DesktopCommandLane {
   if (method.startsWith("agy.setup.")) return "agySetup";
   if (LIFECYCLE.has(method)) return "lifecycle";
   if (BACKGROUND.has(method)) return "background";
+  if (RESOURCES.has(method)) return "resources";
   if (PREEMPT.has(method)) return "preempt";
   return "exclusive";
 }
@@ -33,6 +35,7 @@ export class DesktopCommandLanes {
   #lifecycle: Promise<void> = Promise.resolve();
   #background: Promise<void> = Promise.resolve();
   #agySetup: Promise<void> = Promise.resolve();
+  #resources: Promise<void> = Promise.resolve();
 
   /** 排入一条命令。`task` 自己处理并上报错误；这里只决定它何时开始。 */
   enqueue(method: string, task: () => Promise<void>): Promise<void> {
@@ -55,10 +58,19 @@ export class DesktopCommandLanes {
         this.#agySetup = done;
         return done;
       }
+      case "resources": {
+        // 2s resource snapshots and process termination run on their own lane so
+        // they neither wait behind a 25s Agent detect nor delay start/pair.
+        const done = Promise.all([this.#exclusive, this.#resources]).then(run);
+        this.#resources = done;
+        return done;
+      }
       case "preempt": {
         // 只等独占命令（配置、安装、身份）落定，不等在途连接；退出还要等后台命令写完它们的文件。
         // 之后的 start 要等这次暂停结束，后面的独占命令也一样。
-        const before = method === "shutdown" ? Promise.all([this.#exclusive, this.#background, this.#agySetup]) : this.#exclusive;
+        const before = method === "shutdown"
+          ? Promise.all([this.#exclusive, this.#background, this.#agySetup, this.#resources])
+          : this.#exclusive;
         const done = before.then(run);
         this.#lifecycle = Promise.all([this.#lifecycle, done]).then(() => undefined);
         return done;
@@ -73,6 +85,6 @@ export class DesktopCommandLanes {
 
   /** 等到此刻已排入的所有命令都结束（含后台与连接两条通道）。 */
   async drain(): Promise<void> {
-    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#agySetup]);
+    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#agySetup, this.#resources]);
   }
 }

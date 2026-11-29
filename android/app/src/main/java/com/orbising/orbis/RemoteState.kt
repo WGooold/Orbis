@@ -51,6 +51,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "session.catalog.capabilities", "session.catalog.page",
     "session.history.capabilities", "session.history.interest.result",
     "agent.menu.options.page",
+    "host.resources.snapshot", "host.resources.result",
 )
 
 @Serializable
@@ -727,6 +728,11 @@ data class RemoteState(
      * 进程激活要求 data 通道可用，判定依据必须是这个字段，而不是 connection。
      */
     val e2eReady: Boolean = false,
+    val supportsHostResources: Boolean = false,
+    val hostResourceSnapshot: HostResourceSnapshotUi? = null,
+    val hostResourcesLoading: Boolean = false,
+    val hostResourceActionBusy: Boolean = false,
+    val hostResourceError: String? = null,
     val feedback: FeedbackState = FeedbackState(),
     val pairingFailure: String? = null,
     val agentProjectionFailure: String? = null,

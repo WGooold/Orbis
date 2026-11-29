@@ -79,6 +79,7 @@ set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.q
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
 set_source_files_properties(src/qml/ActionButton.qml PROPERTIES QT_RESOURCE_ALIAS ActionButton.qml)
 set_source_files_properties(src/qml/DiagnosticLogView.qml PROPERTIES QT_RESOURCE_ALIAS DiagnosticLogView.qml)
+set_source_files_properties(src/qml/ResourceManagerView.qml PROPERTIES QT_RESOURCE_ALIAS ResourceManagerView.qml)
 set_source_files_properties(src/qml/ProviderFlow.js PROPERTIES QT_RESOURCE_ALIAS ProviderFlow.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 set_source_files_properties(src/qml/MotionText.qml PROPERTIES QT_RESOURCE_ALIAS MotionText.qml)
 set_source_files_properties(src/qml/Motion.js PROPERTIES QT_RESOURCE_ALIAS Motion.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
@@ -96,7 +97,7 @@ set(_orbis_host_qml_files
   src/qml/StatusDot.qml src/qml/StatusLabel.qml src/qml/ThemePreview.qml src/qml/Theme.qml src/qml/Surface.qml
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
   src/qml/AgentMarks.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml
-  src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ProviderFlow.js)
+  src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
 set(agent_mark_dir src/assets/agents)

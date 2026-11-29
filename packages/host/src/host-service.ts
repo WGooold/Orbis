@@ -32,6 +32,11 @@ import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { KeyedLanes, ProviderLaunchGate, providerGroup } from "./launch-lanes.js";
 import type { ProviderSummary } from "./provider-manager.js";
+import {
+  HostResourceManager,
+  type ResourceRuntimeSource,
+  type ResourceSharedServiceSource,
+} from "./resource-manager.js";
 
 import {
   E2eError,
@@ -73,10 +78,14 @@ import {
   HOST_FEATURE_WEB_PREVIEW,
   HOST_FEATURE_NATIVE_FILE_PREVIEW,
   HOST_FEATURE_SESSION_SPAWN_AUTO,
+  HOST_FEATURE_RESOURCES,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
   AGENT_ENABLEMENT_REVIEW_FEATURE,
   PROTOCOL_VERSION,
+  type HostResourceAction,
+  type HostResourceSnapshot,
+  type HostResourcesActionResultMessage,
   type AgentDisableReview,
   type AgentKind,
   type HostProviderSummary,
@@ -362,6 +371,10 @@ export type HostServiceOptions = {
   providers?: ProviderManager;
   providerUsage?: (kind: AgentKind, providerId: string) => UsageSnapshot | undefined;
   managementBackends?: () => HostManagementState["backends"];
+  desktopUiPid?: number;
+  sharedResourceServices?: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
+  restartResourceService?: (serviceId: string) => Promise<boolean>;
+  terminateResourceService?: (serviceId: string) => Promise<boolean>;
   log?: (line: string) => void;
   /** 配对成功。调用方负责对外报告；落盘已经由 HostService 完成。 */
   onPaired?: (device: DeviceRecord) => void;
@@ -399,6 +412,7 @@ export class HostService {
   #loopback: HostLoopbackServer | undefined;
   #lan: HostLanServer | undefined;
   readonly #spawner: SessionSpawner;
+  readonly #resources: HostResourceManager;
   /**
    * 本机的全部 agent 后端（spec §7.4 的适配器收口）。顺序即 resume 的尝试顺序：
    * Pi 在前（磁盘会话），Codex 在后（thread 空间）。分派只面向 `AgentBackend`
@@ -1133,6 +1147,16 @@ export class HostService {
     this.#liveActivities = new LiveActivityPublisher({ registry: agentStateRegistry,
       hostId: this.#identity.hostId, relayUrl: options.relayUrl, credential: options.credential,
       ...(options.log === undefined ? {} : { log: options.log }) });
+    this.#resources = new HostResourceManager({
+      stateDir,
+      spawner: this.#spawner,
+      ...(options.desktopUiPid === undefined ? {} : { desktopUiPid: options.desktopUiPid }),
+      runtimes: () => this.#resourceRuntimes(),
+      sharedServices: () => this.#resourceSharedServices(),
+      closeSession: target => this.#closeSessionFromResources(target),
+      ...(options.restartResourceService === undefined ? {} : { restartService: options.restartResourceService }),
+      ...(options.terminateResourceService === undefined ? {} : { terminateService: options.terminateResourceService }),
+    });
     this.#conversationState = new AgentConversationState(agentStateRegistry);
     this.#toolInventory = new AgentToolInventory(agentStateRegistry);
     const changeScope = (runtimeId: string) => { const scope = this.#agentFacts.scopeOf(runtimeId); return scope?.kind === "agent" ? scope.key : undefined; };
@@ -2266,6 +2290,7 @@ export class HostService {
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
+        HOST_FEATURE_RESOURCES,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2282,7 +2307,7 @@ export class HostService {
         ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE)) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE)) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2630,6 +2655,93 @@ export class HostService {
       sessions: [...entries.values()].slice(0, 24).map(name => (name || "未命名会话").slice(0, 256)),
       total: entries.size,
     }]));
+  }
+
+  readResources(forceFresh = false): Promise<HostResourceSnapshot> {
+    return this.#resources.readSnapshot(forceFresh);
+  }
+
+  executeResourceAction(requestId: string, action: HostResourceAction): Promise<HostResourcesActionResultMessage> {
+    return this.#resources.executeAction(requestId, action);
+  }
+
+  #resourceRuntimes(): readonly ResourceRuntimeSource[] {
+    const claudeProcesses = this.#claudeModsBridge.processIdentities();
+    const backends = this.#backends.filter(backend => !this.#disabledSources.has(backend.kind) && backend.isReady());
+    const result: ResourceRuntimeSource[] = [];
+    const seen = new Set<string>();
+
+    for (const backend of backends) {
+      const entries = backend.kind === "pi" ? this.localRuntimes : backend.directoryEntries?.() ?? [];
+      for (const entry of entries) {
+        if (seen.has(entry.runtimeId)) continue;
+        seen.add(entry.runtimeId);
+        const claudeProc = backend.kind === "claude" ? claudeProcesses.get(entry.runtimeId) : undefined;
+        const canCloseSession = !sharedViewBackend(backend.kind) && (
+          backend.kind === "pi"
+          || (backend.kind === "claude" && claudeProc !== undefined)
+          || backend.kind === AGY_KIND
+          || backend.kind === "codex"
+          || backend.kind === "dsh"
+          || backend.kind === KIMI_KIND
+        );
+        result.push({
+          runtimeId: entry.runtimeId,
+          sessionId: entry.sessionId ?? null,
+          agentKind: backend.kind,
+          title: (entry.sessionName?.trim() || entry.name.trim() || backend.kind).slice(0, 256),
+          cwd: entry.cwd,
+          status: entry.status === "running" || entry.status === "waiting_local_interaction" ? "running" : "idle",
+          ...(claudeProc ? { pid: claudeProc.pid, ownedProcess: true } : {}),
+          canCloseSession,
+        });
+      }
+    }
+    return result;
+  }
+
+  async #resourceSharedServices(): Promise<readonly ResourceSharedServiceSource[]> {
+    const extra = this.#options.sharedResourceServices ? await this.#options.sharedResourceServices() : [];
+    const services: ResourceSharedServiceSource[] = [...extra];
+    if (this.#opencodeConnection && !services.some(item => item.id === "service:opencode")) {
+      const status = this.#opencodeConnection.status;
+      if (status.state === "ready" || this.#opencodeConnection.starting) {
+        services.push({
+          id: "service:opencode",
+          agentKind: "opencode",
+          label: "OpenCode 服务",
+          pid: null,
+          status: this.#opencodeConnection.starting ? "starting" : "running",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    return services;
+  }
+
+  async #closeSessionFromResources(target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }): Promise<boolean> {
+    if (target.agentKind === "claude") {
+      const generation = this.#claudeModsBridge.generationOf(target.runtimeId);
+      if (!generation) return false;
+      await this.#claudeModsBridge.quit(target.runtimeId, { closeGeneration: generation, confirmed: true });
+      return true;
+    }
+    if (target.agentKind === "pi") {
+      return this.#loopback?.sendCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) ?? false;
+    }
+    if (sharedViewBackend(target.agentKind)) return false;
+    const backend = this.#backends.find(candidate => candidate.kind === target.agentKind && candidate.isReady() && candidate.ownsRuntime(target.runtimeId));
+    if (!backend) return false;
+    if (target.agentKind === AGY_KIND && target.sessionId) {
+      return backend.dispatchCommand(target.runtimeId, randomUUID(), {
+        type: "session.close",
+        sessionId: target.sessionId,
+        confirmed: true,
+      }) === "handled";
+    }
+    return backend.dispatchCommand(target.runtimeId, randomUUID(), { type: "slash.execute", name: "quit", args: "" }) === "handled";
   }
 
   verifyAgentDisable(kind: AgentKind, revision: number, token?: string, audience = "desktop"): void {
@@ -3324,6 +3436,32 @@ export class HostService {
         ...(message.agentKind === undefined ? {} : { agentKind: message.agentKind }),
       }, this.#agentView(deviceId));
       this.#sendToDevice(deviceId, buildDiagnosticsPageMessage(message, page));
+      return;
+    }
+    if (message.type === "host.resources.read") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      void this.readResources(false).then(snapshot => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, {
+          type: "host.resources.snapshot",
+          protocolVersion: PROTOCOL_VERSION,
+          requestId: message.requestId,
+          snapshot,
+        });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.resources.action") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      void this.executeResourceAction(message.requestId, message.action).then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, {
+          ...result,
+          protocolVersion: PROTOCOL_VERSION,
+        });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
       return;
     }
     if (message.type === "notification.sync" || message.type === "notification.dismiss") {

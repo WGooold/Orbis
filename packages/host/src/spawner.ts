@@ -307,6 +307,11 @@ export class SessionSpawner {
     return [...this.#running.values()];
   }
 
+  forget(pid: number): void {
+    this.#terminalPids.delete(pid);
+    this.#running.delete(pid);
+  }
+
   /** End RPC input for Pi processes started by this spawner, not attached or terminal sessions. */
   stopHeadless(): Promise<void> {
     return this.#stopping ??= Promise.all([...this.#headlessChildren].map(([child, closed]) =>

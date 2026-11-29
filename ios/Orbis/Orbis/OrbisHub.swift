@@ -436,6 +436,14 @@ final class OrbisStore: ObservableObject {
     func currentProvider(for kind: String) -> String? { activeConnection.currentProvider(for: kind) }
     func agentKind(_ runtime: RuntimeSummary) -> String? { activeConnection.agentKind(runtime) }
     func providerMismatch(_ session: SessionSummary) -> String? { activeConnection.providerMismatch(session) }
+    var supportsHostResources: Bool { activeConnection.supportsHostResources }
+    var resourceSnapshot: HostResourceSnapshotUi? { activeConnection.resourceSnapshot }
+    var resourcesLoading: Bool { activeConnection.resourcesLoading }
+    var resourceActionBusy: Bool { activeConnection.resourceActionBusy }
+    var resourceError: String? { activeConnection.resourceError }
+    func refreshHostResources() { activeConnection.refreshHostResources() }
+    func performHostResourceAction(_ action: [String: Any]) { activeConnection.performHostResourceAction(action) }
+    func clearResourceError() { activeConnection.clearResourceError() }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {
         for connection in Array(connections.values) { await connection.waitForPendingEvents() }

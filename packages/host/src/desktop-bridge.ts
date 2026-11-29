@@ -74,6 +74,8 @@ input.on("line", line => {
           const range = AgentStateRangeRequestSchema.parse({ type: "agent.state.range.request", requestId: "desktop:host-range", ...p });
           result = await runtime.readRange(range); break;
         }
+        case "resources.read": result = await runtime.readResources(p.force === true); break;
+        case "resources.action": result = await runtime.runResourceAction(p); break;
         case "agent.enablement.read": result = await runtime.readAgentEnablement(); break;
         case "agent.enablement.write": {
           const { scoped, ...choice } = p;

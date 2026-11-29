@@ -851,6 +851,20 @@ final class HostConnection: ObservableObject {
     }
     // IMPORT-06: sending a draft must not resolve through the currently selected chat or Host.
     private var importReady = false
+    @Published private(set) var supportsHostResources = false
+    @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
+    @Published private(set) var resourcesLoading = false
+    @Published private(set) var resourceActionBusy = false
+    @Published private(set) var resourceError: String?
+    private var resourceActionRequestId: String?
+    private func resetHostResources() {
+        supportsHostResources = false
+        resourceSnapshot = nil
+        resourcesLoading = false
+        resourceActionBusy = false
+        resourceError = nil
+        resourceActionRequestId = nil
+    }
     private var importDeliveryActive = false
     private var importWait: (attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
                              continuation: CheckedContinuation<ExternalImportReceipt, Never>, timeout: Task<Void, Never>)?
@@ -1608,7 +1622,7 @@ final class HostConnection: ObservableObject {
         }
         pairings = []
         guard selectedHostId == hostId else { return }
-        importReady = false; finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
@@ -1632,7 +1646,7 @@ final class HostConnection: ObservableObject {
 
     func shutdown() {
         clearFeedbackScope()
-        importReady = false; finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
@@ -1666,7 +1680,7 @@ final class HostConnection: ObservableObject {
         notificationConnectionStartedAt = Date(); notificationDirectoryConfirmedAt = nil
         notificationDirectoryUpdates = 0; notificationOfflineRuntimes = []
         defaultSessionSpawnMode = "tui"
-        importReady = false; finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
+        importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
         admittedRuntimeSessions = [:]; admittedModelEpoch = nil; runtimeOwnership = [:]
@@ -1728,7 +1742,7 @@ final class HostConnection: ObservableObject {
             if state == .secured, self.agentEnablementAvailable, !self.agentDialSynchronized { self.refreshAgentEnablement() }
             if state != .secured, self.browse?.forDownload == true, self.browse?.loading == true { self.dismissDownloadBrowser() }
             if state != .secured { self.pathRTT = nil }
-            if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
+            if state != .secured { self.homeDirectoryReceived = false; self.defaultSessionSpawnMode = "tui"; self.filteredReady = nil; self.resetAgentEnablement(); self.importReady = false; self.resetHostResources(); self.finishExternalImport(.unconfirmed); self.finishExternalLaunch(.unconfirmed) }
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
             if state != .secured {
@@ -3991,6 +4005,17 @@ final class HostConnection: ObservableObject {
             }
             owned = true
         }
+        if let requestId, requestId.hasPrefix("host-resources:") {
+            resourcesLoading = false
+            owned = true
+        }
+        if let requestId, requestId == resourceActionRequestId {
+            resourceActionRequestId = nil
+            resourceActionBusy = false
+            resourcesLoading = false
+            resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
+            owned = true
+        }
         return owned
     }
 
@@ -4102,7 +4127,8 @@ final class HostConnection: ObservableObject {
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
-               features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature))
+               features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
+               features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -4161,6 +4187,7 @@ final class HostConnection: ObservableObject {
             let hostRestarted = modelEpoch != nil && authenticatedModelEpoch != nil && modelEpoch != authenticatedModelEpoch
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
+            supportsHostResources = readyAdmitsHostResources(message)
             homeDirectoryReceived = true
             // Older empty directories cannot retire an APNs alert that arrived
             // during the handshake; the next ready/inventory can reconcile it.
@@ -4390,11 +4417,29 @@ final class HostConnection: ObservableObject {
                handledSyncRejections.contains(commandId) { return }
             if rejectCorrelatedProtocolOperation(message) { return }
             recordConnectionEvent("protocol.error.unowned: " + String(describing: message))
+        case "host.resources.snapshot":
+            guard channel != nil else { return }
+            resourcesLoading = false
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostResourceSnapshot(snapDict) {
+                resourceSnapshot = parsed
+                resourceError = nil
+            }
+        case "host.resources.result":
+            guard channel != nil else { return }
+            if message["requestId"] as? String == resourceActionRequestId { resourceActionRequestId = nil }
+            resourceActionBusy = false
+            resourcesLoading = false
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostResourceSnapshot(snapDict) {
+                resourceSnapshot = parsed
+            }
+            let ok = message["ok"] as? Bool ?? true
+            resourceError = ok ? nil : ((message["error"] as? String) ?? L10n.tr("操作未完成，请稍后重试"))
         default:
             // A known reader may decline a late, disconnected or out-of-scope
             // reply. Its missing owner does not make the wire type unknown.
             if ["session.catalog.capabilities", "session.history.capabilities", "session.history.interest.result", "session.catalog.page", "agent.menu.options.page",
-                "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page"].contains(type) {
+                "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
+                "host.resources.snapshot", "host.resources.result"].contains(type) {
                 recordConnectionEvent("reply.unowned: " + type)
             } else {
                 recordConnectionEvent("unknown_message: " + type); connectionFeedback(.version)
@@ -5290,5 +5335,33 @@ final class HostConnection: ObservableObject {
         guard let data = try? JSONEncoder().encode(current), var merged = try? E2ECrypto.jsonObject(data) else { return current }
         for (key, value) in metadata { merged[key] = value }
         return jsonDecode(merged) ?? current
+    }
+
+    func refreshHostResources() {
+        guard connection == .secured, supportsHostResources else { return }
+        resourcesLoading = true
+        let requestId = "host-resources:" + UUID().uuidString
+        let payload = buildHostResourcesReadMessage(protocolVersion: orbisProtocolVersion, requestId: requestId)
+        if !transport.send(payload) {
+            resourcesLoading = false
+        }
+    }
+
+    func performHostResourceAction(_ action: [String: Any]) {
+        guard connection == .secured, supportsHostResources else { return }
+        resourceActionBusy = true
+        resourceError = nil
+        let requestId = "host-resources-action:" + UUID().uuidString
+        resourceActionRequestId = requestId
+        let payload = buildHostResourcesActionMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, action: action)
+        if !transport.send(payload) {
+            resourceActionRequestId = nil
+            resourceActionBusy = false
+            resourceError = L10n.tr("操作未完成，请稍后重试")
+        }
+    }
+
+    func clearResourceError() {
+        resourceError = nil
     }
 }

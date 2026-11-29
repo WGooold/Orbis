@@ -23,6 +23,7 @@ struct ConnectionStatusView: View {
     var root = false
     let onBack: () -> Void
     var onOpenAgent: () -> Void = {}
+    var onOpenResources: () -> Void = {}
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let useSystemBar = root && systemVerticalBar
@@ -56,6 +57,16 @@ struct ConnectionStatusView: View {
                                 Image(systemName: "chevron.right").font(.orbisLabel())
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-protocol")
+                        OrbisMotionButton(action: onOpenResources) {
+                            HStack(spacing: 8) {
+                                Text(L10n.tr("资源管理")).font(.orbisBody(.semibold))
+                                Spacer()
+                                if let tracked = store.resourceSnapshot?.summary.trackedBytes {
+                                    Text(formatResourceBytes(tracked)).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
+                                }
+                                Image(systemName: "chevron.right").font(.orbisLabel())
+                            }.frame(minHeight: 56).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityIdentifier("settings-resources")
                     }
                     StatusSection(title: "Agent") {
                         Button(action: onOpenAgent) {

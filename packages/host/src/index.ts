@@ -7,3 +7,5 @@ export * from "./device-session.js";
 export * from "./device-link.js";
 export * from "./pairing.js";
 export * from "./host-service.js";
+export * from "./resource-collector.js";
+export * from "./resource-manager.js";
