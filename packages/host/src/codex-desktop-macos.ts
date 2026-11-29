@@ -228,7 +228,7 @@ async function launchingCodexBundle(options: MacDesktopCliOptions, log: (message
     // Started outside a Codex process tree (another tool honouring CODEX_CLI_PATH, or by hand).
     const running = [...new Set((await runningCodexDesktops(table, identify)).map(entry => entry.app))];
     if (running.length === 1) return { app: running[0]!, origin: "running" };
-    if (running.length > 1) log(`有多个 Codex 桌面版在运行，无法确定发起者：${running.join("，")}`);
+    if (running.length > 1) log(`有多个 Codex Desktop 在运行，无法确定发起者：${running.join("，")}`);
   }
   const installed = await (options.installedExecutable ?? resolveMacCodexDesktopExecutable)().catch(() => undefined);
   const app = installed === undefined ? undefined : appBundleOf(installed);
@@ -269,7 +269,7 @@ export async function macDesktopCliCandidates(env: NodeJS.ProcessEnv, options: M
   const launching = await launchingCodexBundle(options, log, reason => { uncertain = reason; });
   const unknown = uncertain === undefined ? {} : { uncertain };
   if (launching === undefined) {
-    if (candidates.length === 0) log("未找到 Codex 桌面版安装包");
+    if (candidates.length === 0) log("未找到 Codex Desktop 安装包");
     return { candidates, origin: candidates.length > 0 ? "explicit" : "none", ...unknown };
   }
   const root = realpathOrResolve(launching.app);

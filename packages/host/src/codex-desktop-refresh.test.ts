@@ -282,7 +282,7 @@ describe("phone tree to desktop lifecycle", () => {
     expect(h.lifecycle).toEqual(["resume", "revert"]);
     expect(app.open).not.toHaveBeenCalled();
     const notifications = h.events.filter(event => event.type === "notification.source").at(-1)?.notifications ?? [];
-    expect(notifications).toContainEqual(expect.objectContaining({ code: "codex.refresh", message: expect.stringContaining("当前 Host 尚未支持此 Codex 桌面版本") }));
+    expect(notifications).toContainEqual(expect.objectContaining({ code: "codex.refresh", message: expect.stringContaining("当前 Host 尚未支持此 Codex Desktop 版本") }));
   });
 
   it("wires real refresh after committed tree, retaining the mobile session throughout temporary archive", async () => {

@@ -81,7 +81,7 @@ begin
   end;
   if ExitCode = 1 then begin
     { Older executables or running instances cannot accept setup-owned confirmation. }
-    if SuppressibleMsgBox('旧版 Host 不支持安装器自动收尾。请先退出 Host、DeepSeek Web 和 Codex 桌面端，相关任务会中断。确认全部关闭后继续安装？', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
+    if SuppressibleMsgBox('旧版 Host 不支持安装器自动收尾。请先退出 Host、DeepSeek Web 和 Codex Desktop，相关任务会中断。确认全部关闭后继续安装？', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
       Result := '安装已取消。';
   end else if ExitCode <> 0 then
     Result := '后台收尾未完成，安装已暂停。请关闭相关应用后重试。';

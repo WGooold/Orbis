@@ -596,7 +596,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             m_kimiCodeState = m_desiredRunning && kimiCodeEnabled() ? line.value("kimiCodeState").toString() : QString();
             m_kimiCodeDesktopState = m_desiredRunning && agentEnabled("kimiCodeDesktop") ? line.value("kimiCodeDesktopState").toString() : QString();
         }
-        // Codex 桌面版 app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
+        // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
         // DeepSeek 要起本地服务）。它们只影响对应 Agent 何时可用，中继连接与手机早已就绪，
@@ -1711,7 +1711,7 @@ void HostController::openAgent(const QString &kind) {
             (kind == "agy" && !agentEnabled(kind)) ||
             (kind == "kimiCode" && (!kimiCodeAvailable() || !kimiCodeEnabled())) ||
             (kind == "kimiCodeDesktop" && (!kimiDesktopSupported() || !agentEnabled(kind)))) return;
-        const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code 桌面版" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : "OpenClaw";
+        const auto label = kind == "kimiCode" ? "Kimi Code Web" : kind == "kimiCodeDesktop" ? "Kimi Code Desktop" : kind == "opencode" ? "OpenCode" : kind == "hermes" ? "Hermes Agent" : kind == "agy" ? "Antigravity CLI" : "OpenClaw";
         command("openAgent", {{"kind", kind}}, [this, label](const QJsonValue &) { setMessage(QString("%1 已接入").arg(label)); });
         return;
     }

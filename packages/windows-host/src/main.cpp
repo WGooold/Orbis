@@ -335,7 +335,7 @@ int main(int argc, char *argv[]) {
                 QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 0));
                 QTest::qWait(400);
                 if (visibleText("overviewCodexDesktopNotice") != "接入失败") { app.exit(107); return; }
-                publish("attached", "已接入 Codex 桌面版");
+                publish("attached", "已接入 Codex Desktop");
                 if (!visibleText("overviewCodexDesktopNotice").isEmpty()) { app.exit(108); return; }
                 app.exit(0);
                 return;
@@ -1016,14 +1016,14 @@ int main(int argc, char *argv[]) {
                         // DSH-DESKTOP-09: a DeepSeek Desktop opened elsewhere keeps opening it from Orbis as the accented
                         // step, and the wait for the user to quit it shows on that button, without explanatory text.
                         if (!agentAccented("dshDesktop")) { app.exit(78); return; }
-                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "running"}, {"reason", "DeepSeek 桌面版需由 Orbis 打开"}, {"version", "0.2.2-rc.2"}}}});
+                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "running"}, {"reason", "DeepSeek Desktop 需由 Orbis 打开"}, {"version", "0.2.2-rc.2"}}}});
                         auto *desktop = item("overviewAgent-dshDesktop");
                         if (!agentAccented("dshDesktop") || !desktop || desktop->property("loading").toBool() || desktop->property("text").toString() != "打开") { app.exit(79); return; }
                         controller.smokeReceive({{"event", "dshDesktopOpen"}, {"state", "waiting"}});
                         if (!item("overviewAgent-dshDesktop")->property("loading").toBool()) { app.exit(80); return; }
                         shot("4-dsh-desktop-waiting");
                         controller.smokeReceive({{"event", "dshDesktopOpen"}, {"state", "idle"}});
-                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "attached"}, {"reason", "已接入 DeepSeek 桌面版 0.2.2-rc.2"}, {"version", "0.2.2-rc.2"}}}});
+                        controller.smokeReceive({{"event", "dshDesktop"}, {"status", QJsonObject{{"state", "attached"}, {"reason", "已接入 DeepSeek Desktop 0.2.2-rc.2"}, {"version", "0.2.2-rc.2"}}}});
                         if (item("overviewAgent-dshDesktop")->property("loading").toBool() || !agentAccented("dshDesktop")) { app.exit(81); return; }
                         controller.smokePauseForChange();
                     });

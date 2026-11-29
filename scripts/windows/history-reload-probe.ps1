@@ -117,7 +117,7 @@ function Find-OnlineSessions {
         $beforeCount = $titles.Count
         foreach ($row in @($layout.SelectNodes('//node') | Where-Object { $_.clickable -eq 'true' })) {
             $texts = @($row.SelectNodes('.//node') | Where-Object { $_.text } | ForEach-Object { [string]$_.text })
-            if (@($texts | Where-Object { $_ -in @('Codex','Codex 终端','Codex 桌面版') }).Count -eq 0) { continue }
+            if (@($texts | Where-Object { $_ -in @('Codex','Codex 终端','Codex Desktop') }).Count -eq 0) { continue }
             if ($texts.Count -gt 0 -and -not $titles.Contains($texts[0])) { $titles.Add($texts[0]) }
         }
         if ($page -gt 0 -and $titles.Count -eq $beforeCount) { break }
@@ -144,7 +144,7 @@ function Open-Session([string] $Title) {
     if ($nodes.Count -ne 1) { throw 'Runtime title is not uniquely visible; no arbitrary row was tapped.' }
     $row = $nodes[0]
     while ($row.Name -eq 'node' -and $row.clickable -ne 'true' -and $null -ne $row.ParentNode) { $row = $row.ParentNode }
-    $agentLabels = @($row.SelectNodes('.//node') | Where-Object { $_.text -in @('Codex','Codex 终端','Codex 桌面版') })
+    $agentLabels = @($row.SelectNodes('.//node') | Where-Object { $_.text -in @('Codex','Codex 终端','Codex Desktop') })
     if ($row.Name -ne 'node' -or $row.clickable -ne 'true' -or $agentLabels.Count -eq 0) { throw 'Not a verified online Codex runtime card; refusing to activate a session.' }
     # Capture before selection: Compose may start and finish cached pages before
     # Open-Session's initial settling delay or the next Measure-Page call returns.

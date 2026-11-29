@@ -230,7 +230,6 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         ).semantics {
                             this.selected = selected
                             if (chooseCodexVersion) stateDescription = if (agent == "codex" && state.unifiedCodexHistory) L10n.tr("启动方式")
-                                else if (agent == "codex") L10n.tr("选择 Codex 终端版或桌面版")
                                 else variants.joinToString(" / ") { launchLabel(it) }
                         }) {
                             Box(Modifier.align(Alignment.Center).size(36.dp), contentAlignment = Alignment.Center) {
@@ -419,12 +418,12 @@ internal fun agentVariants(family: String): List<String> = when (family) {
     else -> listOf(family)
 }
 internal fun agentVariantTitle(kind: String): String = when (kind) {
-    "codex" -> L10n.tr("Codex 终端版")
-    "codexDesktop" -> L10n.tr("Codex 桌面版")
-    "dsh" -> L10n.tr("DeepSeek 网页版")
-    "dshDesktop" -> L10n.tr("DeepSeek 桌面版")
+    "codex" -> "Codex CLI"
+    "codexDesktop" -> CODEX_DESKTOP_LABEL
+    "dsh" -> "DeepSeek Web"
+    "dshDesktop" -> DEEPSEEK_DESKTOP_LABEL
     KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
-    KIMI_CODE_DESKTOP_KIND -> L10n.tr("Kimi Code 桌面版")
+    KIMI_CODE_DESKTOP_KIND -> agentTitle(kind)
     "openclaw" -> "OpenClaw"
     else -> agentTitle(kind)
 }

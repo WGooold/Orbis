@@ -39,9 +39,20 @@ internal enum class AgentBrand(val title: String, val icon: Int, val darkIcon: I
 
 internal fun agentBrand(isCodex: Boolean) = if (isCodex) AgentBrand.Codex else AgentBrand.Pi
 internal fun agentBrand(kind: String?) = knownAgentBrand(kind) ?: AgentBrand.Pi
+internal const val CODEX_DESKTOP_LABEL = "Codex Desktop"
+internal const val DEEPSEEK_DESKTOP_LABEL = "DeepSeek Desktop"
+internal const val KIMI_CODE_DESKTOP_LABEL = "Kimi Code Desktop"
+
+internal fun desktopAgentTitle(kind: String?): String? = when (kind) {
+    "codexDesktop" -> CODEX_DESKTOP_LABEL
+    "dshDesktop" -> DEEPSEEK_DESKTOP_LABEL
+    KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_DESKTOP_LABEL
+    else -> null
+}
+
 internal fun agentTitle(kind: String?): String = when (kind) {
     KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
-    KIMI_CODE_DESKTOP_KIND -> L10n.tr("Kimi Code 桌面版")
+    KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_DESKTOP_LABEL
     else -> agentBrand(kind).title
 }
 internal fun knownAgentBrand(kind: String?): AgentBrand? = when (kind) {

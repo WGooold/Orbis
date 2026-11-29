@@ -164,7 +164,7 @@ describe.skipIf(process.env.ORBIS_CODEX_NATIVE_TEST !== "1")("Codex native termi
     expect(terminal.directoryEntries().map(entry => entry.runtimeId)).toEqual([`codex:${terminalId}`]);
     expect(desktop.directoryEntries().map(entry => entry.runtimeId)).toEqual([desktopId]);
     await expect(terminal.activate({ type: "resume", sessionId: nativeDesktopId })).rejects.toThrow("不属于 Codex");
-    await expect(terminal.setArchived(nativeDesktopId, true)).rejects.toThrow("属于 Codex 桌面版");
+    await expect(terminal.setArchived(nativeDesktopId, true)).rejects.toThrow("属于 Codex Desktop");
     expect(h.calls()).toBe(2);
   }, 60_000);
 

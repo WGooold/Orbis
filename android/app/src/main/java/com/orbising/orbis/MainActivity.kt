@@ -4069,7 +4069,7 @@ internal fun pairingText(pairing: PairingStatus): String = when {
 }
 
 /**
- * Codex 桌面版 app-server 的接入分档（ADR-0022）。
+ * Codex Desktop app-server 的接入分档（ADR-0022）。
  *
  * Host 没下发（未启用 Codex、电脑离线、旧版本）时只能是「未知」：把未知说成未接入
  * 会让人去重开桌面版，而真正的问题在别处。

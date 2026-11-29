@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 探针：定位「Codex 桌面版新建会话后发送，任务却跑在另一个会话里，空白会话还留着」的链路。
+ * 探针：定位「Codex Desktop 新建会话后发送，任务却跑在另一个会话里，空白会话还留着」的链路。
  *
  * 它只观察，不改桌面版、不改 Host、不写原生库：
  *   1. 以第二个客户端接入桌面版自己的 app-server（只发只读 RPC：thread/loaded/list、
@@ -651,7 +651,7 @@ function relative(at, base) {
 function printReport(report) {
   const lines = [];
   lines.push("");
-  lines.push("══════ Codex 桌面版「新建会话 → 发送」链路探针报告 ══════");
+  lines.push("══════ Codex Desktop「新建会话 → 发送」链路探针报告 ══════");
   lines.push(`起点：${new Date(report.startedAt).toISOString()}`);
   lines.push(`数据源：${report.sources.nativeAppServer}`);
   lines.push(`        原生日志 ${report.sources.nativeLog}`);

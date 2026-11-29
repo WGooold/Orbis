@@ -204,7 +204,7 @@ async function readRegistryPath(key: string): Promise<string[]> {
 function splitPath(value: string): string[] { return value.split(";").map(entry => entry.trim()).filter(Boolean); }
 
 /**
- * 「用户自己打开 Codex 桌面版」的接入入口。
+ * 「用户自己打开 Codex Desktop」的接入入口。
  *
  * 桌面版在 Windows 上永远用 stdio 起它自己的 app-server，而它认一个 CLI 覆盖环境变量
  * `CODEX_CLI_PATH`（asar 里的 `gc()`）。把它指到包装器，用户从开始菜单直接打开桌面版也
@@ -229,7 +229,7 @@ export function looksLikeOrbisWrapperEntry(value: string): boolean {
  */
 export function codexDesktopEntryDecision(current: string | undefined, launcher: string, platform: NodeJS.Platform = process.platform): { state: "enabled" | "foreign"; write?: string; detail: string } {
   const value = current?.trim() ?? "";
-  const ready = platform === "darwin" ? "从程序坞或启动台直接打开 Codex 桌面版即可接入" : "从开始菜单直接打开 Codex 桌面版即可接入";
+  const ready = platform === "darwin" ? "从程序坞或启动台直接打开 Codex Desktop 即可接入" : "从开始菜单直接打开 Codex Desktop 即可接入";
   if (value.length === 0) return { state: "enabled", write: launcher, detail: ready };
   if (samePath(value, launcher)) return { state: "enabled", detail: ready };
   if (looksLikeOrbisWrapperEntry(value)) return { state: "enabled", write: launcher, detail: "包装器位置已更新，已重新指向" };
@@ -320,7 +320,7 @@ async function updateWindowsEntry(request: Exclude<WindowsEntryRequest, { action
 /** 幂等地把桌面版接入入口指向包装器。 */
 export async function ensureCodexDesktopEntry(launcher: string): Promise<CodexDesktopEntry> {
   if (process.platform === "darwin") return ensureMacCodexDesktopEntry(launcher);
-  if (process.platform !== "win32") return { state: "unsupported", detail: "Codex 桌面版只支持 Windows 与 macOS" };
+  if (process.platform !== "win32") return { state: "unsupported", detail: "Codex Desktop 只支持 Windows 与 macOS" };
   let current: WindowsEntry | undefined;
   try { current = await readWindowsEntry(); }
   catch { return { state: "foreign", detail: "无法读取用户环境变量 CODEX_CLI_PATH，未改动桌面入口" }; }
@@ -372,7 +372,7 @@ export async function suspendCodexDesktopEntry(expectedLauncher?: string): Promi
  * launcher 没写出来时绝不写入口——指向不存在的文件虽然会被桌面版忽略，但会让诊断说谎。
  */
 async function ensureMacCodexDesktopEntry(launcher: string): Promise<CodexDesktopEntry> {
-  if (!existsSync(launcher)) return { state: "unsupported", detail: `Orbis 包装器 launcher 未就位（${launcher}）；桌面版暂时无法接入` };
+  if (!existsSync(launcher)) return { state: "unsupported", detail: `Orbis 包装器 launcher 未就位（${launcher}）；Codex Desktop 暂时无法接入` };
   let current: string | undefined;
   try { current = await readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME); }
   catch { return { state: "foreign", detail: "无法读取 launchd 环境变量 CODEX_CLI_PATH，未改动桌面入口" }; }
@@ -381,7 +381,7 @@ async function ensureMacCodexDesktopEntry(launcher: string): Promise<CodexDeskto
   const write = decision.write ?? (decision.state === "enabled" ? launcher : undefined);
   if (write !== undefined) {
     try { await writeLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME, write); }
-    catch { return { state: "foreign", detail: `无法写入 launchd 环境变量 ${CODEX_DESKTOP_ENTRY_NAME}；桌面版需由 Orbis 打开才能接入` }; }
+    catch { return { state: "foreign", detail: `无法写入 launchd 环境变量 ${CODEX_DESKTOP_ENTRY_NAME}；Codex Desktop 需由 Orbis 打开才能接入` }; }
   }
   return { state: decision.state, detail: decision.detail };
 }

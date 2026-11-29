@@ -65,7 +65,7 @@ data class RuntimeModelInfo(
 }
 
 /**
- * Host 到 Codex 桌面版 app-server 的接入状态（ADR-0022）。
+ * Host 到 Codex Desktop app-server 的接入状态（ADR-0022）。
  *
  * 它只描述那条 proxy 连接：`attached` 时桌面会话才会出现在目录里，其余分档只是
  * 那条后端不可用，终端 Codex 不受影响。[reason] 由 Host 给出，含可照做的下一步。
@@ -631,7 +631,7 @@ data class RemoteState(
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
-     * Codex 桌面版 app-server 的接入状态；null = 未知或这台电脑没跑这条后端。
+     * Codex Desktop app-server 的接入状态；null = 未知或这台电脑没跑这条后端。
      * 它比 [launchableAgents] 多回答一个问题：桌面版装了但没打开、还是打开了却接入失败。
      */
     val codexDesktop: CodexDesktopAttach? = null,

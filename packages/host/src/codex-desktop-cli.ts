@@ -255,6 +255,6 @@ export async function resolveDesktopCli(env: NodeJS.ProcessEnv, options: Desktop
   // No Desktop exists here; an explicit CLI keeps development and isolated tests runnable.
   const explicit = env.ORBIS_CODEX_REAL?.trim();
   if (explicit && isFile(explicit)) return { candidates: [{ command: explicit, prefixArgs: [], source: "ORBIS_CODEX_REAL" }], fromDesktop: true };
-  options.log?.(explicit ? "ORBIS_CODEX_REAL 文件不存在：" + explicit : "当前平台没有 Codex 桌面版");
+  options.log?.(explicit ? "ORBIS_CODEX_REAL 文件不存在：" + explicit : "当前平台没有 Codex Desktop");
   return { candidates: [], fromDesktop: false };
 }

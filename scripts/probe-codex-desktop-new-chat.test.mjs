@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
  * 判错会把修复方向带偏。这里只跑 `--self-test`：喂合成的 otel span 与线程状态，
  * 断言三种结论各自成立；不接真实桌面版、不调模型、不写用户目录。
  */
-describe("Codex 桌面版新会话探针", () => {
+describe("Codex Desktop 新会话探针", () => {
   it("解析原生日志并在双线程 / Orbis 自建 / 单线程三种场景给出对应结论", () => {
     const result = spawnSync(process.execPath, ["--no-warnings", "scripts/probe-codex-desktop-new-chat.mjs", "--self-test"], {
       cwd: process.cwd(), encoding: "utf8", timeout: 60_000,

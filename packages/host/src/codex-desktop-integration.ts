@@ -34,7 +34,7 @@ export async function diagnoseNoEndpoint(endpointPath: string, options: {
 } = {}): Promise<NoEndpointDiagnosis | undefined> {
   const platform = options.platform ?? process.platform;
   if ((options.starting ?? (() => startingBackendLease(endpointPath) !== undefined))()) {
-    return { status: { state: "closed", reason: "Codex 桌面版正在启动 Orbis 接入，请稍候。" }, pending: true };
+    return { status: { state: "closed", reason: "Codex Desktop 正在启动 Orbis 接入，请稍候。" }, pending: true };
   }
   const readEntry = options.readEntry ?? (platform === "darwin" ? () => readLaunchdEnvironment(CODEX_DESKTOP_ENTRY_NAME)
     : platform === "win32" ? readWindowsCodexDesktopEntry : undefined);
@@ -45,19 +45,19 @@ export async function diagnoseNoEndpoint(endpointPath: string, options: {
   const quit = platform === "darwin" ? "完全退出 Codex（⌘Q）" : "从托盘完全退出 Codex";
   if (entry !== undefined && !looksLikeOrbisWrapperEntry(entry)) {
     if (platform === "win32" && await isRegisteredWindowsDesktopCli(entry)) {
-      return { status: { state: "closed", reason: `Codex 桌面版以原生方式运行，尚未接入。请${quit}，再从 Orbis 打开。` } };
+      return { status: { state: "closed", reason: `Codex Desktop 以原生方式运行，尚未接入。请${quit}，再从 Orbis 打开。` } };
     }
-    return { status: { state: "error", reason: `${CODEX_DESKTOP_ENTRY_NAME} 已被其他程序设置为 ${entry}，Orbis 没有改动它，因此无法接入 Codex 桌面版。如需接入，请移除该设置，再${quit}后从 Orbis 打开。` } };
+    return { status: { state: "error", reason: `${CODEX_DESKTOP_ENTRY_NAME} 已被其他程序设置为 ${entry}，Orbis 没有改动它，因此无法接入 Codex Desktop。如需接入，请移除该设置，再${quit}后从 Orbis 打开。` } };
   }
   if (entry === undefined) {
     return { status: { state: "closed", reason: `Orbis 的桌面接入入口尚未登记，当前 Codex 未接入。请${quit}后从 Orbis 打开。` } };
   }
-  return { status: { state: "closed", reason: `Codex 桌面版是以未接入方式打开的（早于接入入口登记，或接入曾被暂停）。请${quit}后从 Orbis 或程序坞重新打开。` } };
+  return { status: { state: "closed", reason: `Codex Desktop 是以未接入方式打开的（早于接入入口登记，或接入曾被暂停）。请${quit}后从 Orbis 或程序坞重新打开。` } };
 }
 
 export function createCodexDesktopLifecycle({ stateDir, log, ...callbacks }: CodexDesktopIntegrationOptions): CodexDesktopLifecycle {
   const endpointPath = codexDesktopEndpointPath(stateDir);
-  if (resolveCodexWrapper() === undefined) log("未找到 Orbis 包装器（codex-launcher 或 codex-desktop-wrapper.js），Codex 桌面版将以原生方式打开，无法接入");
+  if (resolveCodexWrapper() === undefined) log("未找到 Orbis 包装器（codex-launcher 或 codex-desktop-wrapper.js），Codex Desktop 将以原生方式打开，无法接入");
   // Reading the system entry costs a process: reuse a settled diagnosis briefly while the status polls.
   let cached: { at: number; value: NoEndpointDiagnosis | undefined } | undefined;
   return new CodexDesktopLifecycle({

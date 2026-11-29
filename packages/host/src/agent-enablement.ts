@@ -13,7 +13,7 @@ export const agentEnablementCatalog = {
   dshDesktop: { label: "DeepSeek Desktop" },
   pi: { label: "Pi" },
   kimiCode: { label: "Kimi Code Web" },
-  kimiCodeDesktop: { label: "Kimi Code 桌面版" },
+  kimiCodeDesktop: { label: "Kimi Code Desktop" },
   opencode: { label: "OpenCode" },
   agy: { label: "Antigravity CLI" },
   hermes: { label: "Hermes Agent" },

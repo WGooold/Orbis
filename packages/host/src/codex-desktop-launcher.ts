@@ -246,7 +246,7 @@ export async function launchCodexDesktop(wrapper: CodexDesktopWrapper | undefine
   options.signal?.throwIfAborted();
   if (process.platform === "darwin") return launchMacCodexDesktop(wrapper, endpointPath, options);
   if (process.platform === "win32") return launchWindowsCodexDesktop(wrapper, endpointPath, options);
-  throw new Error("Codex 桌面版只支持 Windows 与 macOS");
+  throw new Error("Codex Desktop 只支持 Windows 与 macOS");
 }
 
 async function launchMacCodexDesktop(wrapper: CodexDesktopWrapper | undefined, endpointPath: string, { root, signal }: LaunchCodexDesktopOptions): Promise<void> {
@@ -294,7 +294,7 @@ async function launchMacCodexDesktop(wrapper: CodexDesktopWrapper | undefined, e
   try { await launchCodexDesktopApp(env, signal); }
   catch (error) {
     signal?.throwIfAborted();
-    try { recordDesktopStartupFailure(endpointPath, "无法打开 Codex 桌面版，请检查桌面版安装。", `${String(failure)}\n${String(error)}`); }
+    try { recordDesktopStartupFailure(endpointPath, "无法打开 Codex Desktop，请检查安装。", `${String(failure)}\n${String(error)}`); }
     catch { /* Preserve the launch error. */ }
     throw error;
   }

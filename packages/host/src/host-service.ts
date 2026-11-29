@@ -308,15 +308,15 @@ export type HostServiceOptions = {
   agyCredentialVerified?: () => boolean;
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
-  /** 按需启动并连接 Codex 桌面版；返回的 runtime 会被动态挂载到本服务。 */
+  /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
-  /** Codex 桌面版已安装，可在手机新建会话时按需启动；不代表 GUI 当前在线。 */
+  /** Codex Desktop 已安装，可在手机新建会话时按需启动；不代表 GUI 当前在线。 */
   codexDesktopLaunchable?: boolean;
   ensureCodexRuntime?: () => Promise<CodexRuntime | undefined>;
   prepareManagedCodex?: (kind: "codex" | "codexDesktop", lease: AgentLifecycleLease) => Promise<boolean>;
   releaseManagedCodex?: (kind: "codex" | "codexDesktop") => Promise<void>;
   /**
-   * Codex 桌面版 app-server 此刻的接入分档（ADR-0022），随 `device.ready` 下发。
+   * Codex Desktop app-server 此刻的接入分档（ADR-0022），随 `device.ready` 下发。
    * 缺省/返回 `undefined` 时下发 `null`：手机端只能知道「不知道」，不能把它当成未接入。
    */
   codexDesktopStatus?: () => CodexDesktopAttach | undefined;
@@ -4331,7 +4331,7 @@ export class HostService {
             if (runtime !== undefined) {
               backend = this.#backends.find((candidate) => candidate.kind === target.agentKind);
             }
-          } catch (error) { throw new ActivationError("agent_unsupported", `Codex 桌面版启动或接入失败：${describeError(error)}`); }
+          } catch (error) { throw new ActivationError("agent_unsupported", `Codex Desktop 启动或接入失败：${describeError(error)}`); }
         }
         if ((backend === undefined || !backend.isReady()) && (target.agentKind === "dsh" || target.agentKind === "dshDesktop")) {
           const kind = target.agentKind;
@@ -4349,9 +4349,9 @@ export class HostService {
             target.agentKind === "codex"
               ? "Codex 后端未启用：请用 `orbis host --codex` 启动"
               : target.agentKind === "codexDesktop"
-                ? "Codex 桌面版未安装，或 Host 无法启动并接入它"
+                ? "Codex Desktop 未安装，或 Host 无法启动并接入它"
               : target.agentKind === "dsh" ? "DeepSeek Harness 未安装，或 Host 无法启动并接入它"
-              : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek 桌面版不可用"
+              : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek Desktop 不可用"
               : "未知的 agent 类型",
           );
         }
@@ -4387,11 +4387,11 @@ export class HostService {
       if (resumeKind === "codexDesktop" && this.#backends.every(backend => backend.kind !== "codexDesktop" || !backend.isReady())) {
         try {
           const runtime = await this.#ensureManagedCodex("codexDesktop");
-          if (!runtime?.isReady()) throw new Error("Codex 桌面版没有完成 app-server 握手");
-        } catch (error) { throw new ActivationError("agent_unsupported", `Codex 桌面版启动或接入失败：${describeError(error)}`); }
+          if (!runtime?.isReady()) throw new Error("Codex Desktop 没有完成 app-server 握手");
+        } catch (error) { throw new ActivationError("agent_unsupported", `Codex Desktop 启动或接入失败：${describeError(error)}`); }
       }
       if ((resumeKind === "dsh" || resumeKind === "dshDesktop") && this.#backends.every(backend => backend.kind !== resumeKind || !backend.isReady())) {
-        const product = resumeKind === "dsh" ? "DeepSeek Harness" : "DeepSeek 桌面版";
+        const product = resumeKind === "dsh" ? "DeepSeek Harness" : "DeepSeek Desktop";
         try {
           const runtime = await this.#ensureDshRuntime(false, resumeKind);
           if (!runtime?.isReady()) throw new Error(`${product} 没有完成握手`);

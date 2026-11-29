@@ -115,7 +115,7 @@ export class KimiRuntime implements AgentBackend {
     return state === "connected" ? "connecting" : state;
   }
   get reason(): string | null {
-    return this.connectionState === "not_installed" ? (this.#desktop ? "未找到 Kimi Code 桌面版" : "未找到 Kimi Code CLI")
+    return this.connectionState === "not_installed" ? (this.#desktop ? "未找到 Kimi Code Desktop" : "未找到 Kimi Code CLI")
       : this.#connector.status.state === "not_running" && this.#startFailure ? this.#startFailure.message : this.#connector.status.reason;
   }
   canLaunch(): boolean {
@@ -268,7 +268,7 @@ export class KimiRuntime implements AgentBackend {
   }
   #requireConnection(): Connection {
     if (!this.#connection || !this.isReady()) throw new ActivationError("agent_unsupported", this.reason ??
-      (this.#desktop ? "Kimi Code 桌面版尚未连接" : "Kimi Code Web 尚未连接"));
+      (this.#desktop ? "Kimi Code Desktop 尚未连接" : "Kimi Code Web 尚未连接"));
     return this.#connection;
   }
   #assertConnection(connection: Connection): void {

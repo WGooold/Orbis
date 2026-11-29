@@ -55,7 +55,7 @@ describe("Codex session backend ownership", () => {
     const h = await fixture(); await h.write(desktopId, "Codex Desktop");
     h.runtime.seedDesktopThreads([desktopId]);
     await expect(h.runtime.activate({ type: "resume", sessionId: desktopId })).rejects.toThrow("不属于 Codex");
-    await expect(h.runtime.setArchived(desktopId, true)).rejects.toThrow("属于 Codex 桌面版");
+    await expect(h.runtime.setArchived(desktopId, true)).rejects.toThrow("属于 Codex Desktop");
     expect(h.request).not.toHaveBeenCalled(); expect(h.open).not.toHaveBeenCalled();
   });
 

@@ -96,7 +96,7 @@ async function serveDesktop(candidates: readonly DesktopCliCandidate[], argv: re
       if (!native.stopped && native.code !== 0) {
         const detail = `Codex 原生 CLI ${selected.command} 退出（code=${native.code}）`;
         log(detail);
-        try { recordDesktopStartupFailure(endpointFile, "Codex 原生进程已异常退出。请完全退出后重新打开 Codex；仍失败时，请检查桌面版安装。", detail); }
+        try { recordDesktopStartupFailure(endpointFile, "Codex Desktop 原生进程已异常退出。请完全退出后重新打开；仍失败时，请检查安装。", detail); }
         catch (recordError) { log(`无法记录桌面恢复状态：${String(recordError)}`); }
       }
       return native.code;
@@ -158,10 +158,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       case "server":
         if (!fromDesktop) {
           // Another client honouring CODEX_CLI_PATH must not be published as the Desktop backend.
-          log("调用方不是 Codex 桌面版，透明转发，不接入 Orbis");
+          log("调用方不是 Codex Desktop，透明转发，不接入 Orbis");
           // When the caller could not be checked at all, it may well be the Desktop: say so.
           if (uncertain !== undefined) {
-            try { recordDesktopUnattached(endpointFile, `无法确认 Codex 桌面版进程（${uncertain.slice(0, 80)}），本次未接入 Orbis。请完全退出 Codex 后重新打开。`); }
+            try { recordDesktopUnattached(endpointFile, `无法确认 Codex Desktop 进程（${uncertain.slice(0, 80)}），本次未接入 Orbis。请完全退出 Codex 后重新打开。`); }
             catch { /* Diagnostic only. */ }
           }
           process.exitCode = await passthroughCandidates(candidates, argv, env, report);

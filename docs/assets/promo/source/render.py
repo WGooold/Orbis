@@ -334,7 +334,7 @@ def poster_shell(
 def build_poster_01() -> tuple[str, str]:
     cards = [
         ("deepseek", "优化首页交互与动画", "/Projects/orbis", "DeepSeek", "运行中", "running"),
-        ("codex", "整理新版本发布说明", "/Projects/orbis", "Codex 终端版", "空闲", "idle"),
+        ("codex", "整理新版本发布说明", "/Projects/orbis", "Codex CLI", "空闲", "idle"),
         ("claude", "实现项目仪表盘界面", "/Projects/orbis", "Claude Code", "等待审批", "approval"),
         ("kimi", "生成季度产品原型页", "/Projects/website", "Kimi Code Web", "空闲", "idle"),
         ("opencode", "补齐端到端测试脚本", "/Projects/orbis", "OpenCode", "空闲", "idle"),
@@ -395,9 +395,9 @@ def build_poster_02() -> tuple[str, str]:
             </div>"""
         )
     cards = [
-        ("codex", "重构构建缓存流水线", "/Projects/orbis", "Codex 桌面版", "运行中", "running"),
+        ("codex", "重构构建缓存流水线", "/Projects/orbis", "Codex Desktop", "运行中", "running"),
         ("claude", "排查音频流断连问题", "/Projects/orbis", "Claude Code", "等待审批", "approval"),
-        ("kimi", "完善活动落地页排版", "/Projects/website", "Kimi Code 桌面版", "运行中", "running"),
+        ("kimi", "完善活动落地页排版", "/Projects/website", "Kimi Code Desktop", "运行中", "running"),
         ("agy", "验证 ACP 协议兼容层", "/Projects/orbis", "Antigravity CLI", "空闲", "idle"),
         ("openclaw", "巡检定时任务与日志", "/Projects/ops", "OpenClaw", "空闲", "idle"),
     ]

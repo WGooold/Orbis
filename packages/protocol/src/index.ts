@@ -271,7 +271,7 @@ export * from "./agent-enablement.js";
 export * from "./host-model-domains.js";
 
 /**
- * Codex 桌面版 app-server 的接入分档（ADR-0022）。
+ * Codex Desktop app-server 的接入分档（ADR-0022）。
  *
  * 它描述的是 **Host 到桌面版 daemon 的 proxy 连接**，不是进程目录：`attached` 时
  * 桌面会话才算这条后端的在线会话，`closed` / `notInstalled` 时它只是不可用，
@@ -1468,7 +1468,7 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      /** Agent kinds that Host can start or attach on a session request. Unlike `agents`, these need not be ready yet. */
      launchableAgents: z.array(AgentKindSchema).nullable().optional(),
      /**
-      * Codex 桌面版 app-server 的接入状态（ADR-0022）。
+      * Codex Desktop app-server 的接入状态（ADR-0022）。
       *
       * `null` = Host 或客户端尚不能报告这条后端状态（例如版本不一致）。`launchableAgents`
       * 说明 Host 能否按需启动 / 接入；本分档继续区分未安装、未打开和打开但接入失败。

@@ -60,7 +60,7 @@ export function clearDesktopRecovery(endpointFile: string): void {
 }
 
 export function markDesktopRecoveryRetry(endpointFile: string,
-  reason = "正在等待 Codex 桌面版接入；如果它已用原生方式打开，请完全退出后从 Orbis 打开。"): void {
+  reason = "正在等待 Codex Desktop 接入；如果它已用原生方式打开，请完全退出后从 Orbis 打开。"): void {
   writeRecovery(endpointFile, "retrying", reason);
 }
 

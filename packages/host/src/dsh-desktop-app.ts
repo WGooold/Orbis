@@ -308,7 +308,7 @@ export async function readDshDesktopEndpoint(stateDir: string, installation: Dsh
 }
 
 /** Short state shared by the Host UI and phones: a Desktop Orbis did not open cannot be attached (DSH-DESKTOP-09). */
-export const DSH_DESKTOP_OPEN_FROM_ORBIS = "DeepSeek 桌面版需由 Orbis 打开";
+export const DSH_DESKTOP_OPEN_FROM_ORBIS = "DeepSeek Desktop 需由 Orbis 打开";
 
 export class DshDesktopRunningElsewhereError extends Error {
   constructor(message = DSH_DESKTOP_OPEN_FROM_ORBIS) { super(message); }
@@ -325,7 +325,7 @@ export function revealDshDesktop(installation: DshDesktopInstallation, options: 
     const child = (options.spawnDesktop ?? spawn)(installation.executable, [], {
       cwd: homedir(), detached: true, env: dshDesktopLaunchEnvironment(options.env ?? process.env), stdio: "ignore",
     });
-    child.once("error", error => { reject(new Error(`无法打开 DeepSeek 桌面版：${error.message}`)); });
+    child.once("error", error => { reject(new Error(`无法打开 DeepSeek Desktop：${error.message}`)); });
     child.once("spawn", () => { child.unref(); resolve(); });
   });
 }
@@ -412,14 +412,14 @@ async function launchOnce(installation: DshDesktopInstallation, stateDir: string
   if (child.pid === undefined) {
     await delay(0);
     await clearIntent();
-    throw new Error(`无法打开 DeepSeek 桌面版：${spawnError?.message ?? "启动失败"}`);
+    throw new Error(`无法打开 DeepSeek Desktop：${spawnError?.message ?? "启动失败"}`);
   }
   const descriptor: DshDesktopDescriptor = { ...intent, pid: child.pid };
   await writeDescriptor(stateDir, descriptor);
   child.unref();
   const deadline = Date.now() + (options.timeoutMs ?? 120_000);
   while (Date.now() < deadline) {
-    if (spawnError) throw new Error(`无法打开 DeepSeek 桌面版：${spawnError.message}`);
+    if (spawnError) throw new Error(`无法打开 DeepSeek Desktop：${spawnError.message}`);
     const url = await latestDshDesktopUrl(logPath);
     if (url !== undefined && await dshDesktopUrlAuthenticates(url)) {
       const ready = { ...descriptor, url };
@@ -429,10 +429,10 @@ async function launchOnce(installation: DshDesktopInstallation, stateDir: string
     if (exitCode !== undefined) {
       // Electron's single-instance handoff focuses the existing window and quits this one cleanly.
       if (exitCode === 0) throw new DshDesktopRunningElsewhereError();
-      throw new Error(`DeepSeek 桌面版启动后退出（${exitCode ?? "signal"}）`);
+      throw new Error(`DeepSeek Desktop 启动后退出（${exitCode ?? "signal"}）`);
     }
     await delay(200);
   }
   // First-run setup has no backend yet; the endpoint is recovered once Desktop prints it.
-  throw new Error("等待 DeepSeek 桌面版完成设置");
+  throw new Error("等待 DeepSeek Desktop 完成设置");
 }

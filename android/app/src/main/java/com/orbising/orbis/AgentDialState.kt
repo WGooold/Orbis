@@ -92,7 +92,8 @@ internal fun parseAgentDialSnapshot(snapshot: JsonObject?): AgentDialSnapshot? {
         val kind = (row["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.length in 1..64 } ?: return null
         val label = (row["label"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.length in 1..128 } ?: return null
         val enabled = (row["enabled"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: return null
-        AgentEnablementRow(kind, label, enabled)
+        // Keep the product name stable when an older Host sends a translated label.
+        AgentEnablementRow(kind, desktopAgentTitle(kind) ?: label, enabled)
     }
     return AgentDialSnapshot(revision, rows).takeIf { rows.map { it.kind }.toSet().size == rows.size }
 }

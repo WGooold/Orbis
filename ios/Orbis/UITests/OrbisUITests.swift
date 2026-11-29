@@ -469,19 +469,19 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(newSession.waitForExistence(timeout: 8)); newSession.tap()
         let codex = app.buttons["draft-agent-codex"]
         XCTAssertTrue(codex.waitForExistence(timeout: 4)); codex.press(forDuration: 1)
-        let desktop = app.buttons["Codex 桌面版"]
+        let desktop = app.buttons["Codex Desktop"]
         XCTAssertTrue(desktop.waitForExistence(timeout: 3)); desktop.tap()
         let version = app.buttons["draft-codex-version"]
         XCTAssertTrue(version.waitForExistence(timeout: 3))
         XCTAssertEqual(version.label, "Codex")
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         // S48 / SC69: the compact trailing label opens the same version menu.
         version.tap()
-        let terminal = app.buttons["Codex 终端版"]
+        let terminal = app.buttons["Codex CLI"]
         XCTAssertTrue(terminal.waitForExistence(timeout: 3)); terminal.tap()
-        XCTAssertEqual(version.value as? String, "Codex 终端版")
+        XCTAssertEqual(version.value as? String, "Codex CLI")
         version.tap(); desktop.tap()
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         capture("design-draft-codex-desktop", app: app)
     }
 
@@ -591,7 +591,7 @@ final class OrbisUITests: XCTestCase {
         let version = app.buttons["draft-codex-version"]
         XCTAssertTrue(version.waitForExistence(timeout: 3))
         XCTAssertEqual(version.label, "Codex")
-        XCTAssertEqual(version.value as? String, "Codex 桌面版")
+        XCTAssertEqual(version.value as? String, "Codex Desktop")
         let draft = app.descendants(matching: .any)["draft-message"].firstMatch
         draft.tap(); draft.typeText("first ")
         // Commit the current Pinyin candidate before exercising editing commands.
@@ -4502,7 +4502,7 @@ final class OrbisUITests: XCTestCase {
         let drawer = launch("drawer")
         let filter = drawer.buttons["筛选会话：全部"]
         XCTAssertTrue(filter.waitForExistence(timeout: 8)); filter.tap()
-        drawer.buttons["Codex 终端"].tap()
+        drawer.buttons["Codex CLI"].tap()
         let codexFilter = drawer.buttons["筛选会话：Codex 终端"]
         XCTAssertTrue(codexFilter.waitForExistence(timeout: 3)); codexFilter.tap()
         drawer.buttons["team"].tap()
@@ -4645,7 +4645,7 @@ final class OrbisUITests: XCTestCase {
         hierarchy.name = "drawer-filter-hierarchy"; hierarchy.lifetime = .keepAlways; add(hierarchy)
         XCTAssertTrue(menu.waitForExistence(timeout: 3))
         XCTAssertFalse(menu.buttons["设置"].exists)
-        app.buttons["Codex 终端"].tap()
+        app.buttons["Codex CLI"].tap()
         XCTAssertTrue(app.buttons["team"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons["Pi"].exists)
         capture("drawer-provider-submenu", app: app)
@@ -5036,8 +5036,8 @@ final class OrbisUITests: XCTestCase {
     }
 
     // Managed Agent dial preview: verifies Kimi Code Web / Desktop coexist cleanly with distinct badges
-    // and Host-supplied "Kimi Code 桌面版" localizes to "Kimi Code Desktop" in English mode.
-    func testManagedAgentDialShowsKimiWebAndDesktopVariantsAndLocalizesLabel() {
+    // and a legacy Host label still appears as "Kimi Code Desktop" in the Chinese UI.
+    func testManagedAgentDialShowsKimiWebAndDesktopVariantsWithConsistentNames() {
         let app = launch("providers", arguments: ["--preview-agent-enablement", "--preview-reduce-motion", "--preview-reset-design"])
         let agent = app.descendants(matching: .any)["provider-agent-keyboard"].firstMatch
         XCTAssertTrue(agent.waitForExistence(timeout: 8))
@@ -5057,7 +5057,7 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Kimi Code Web"].waitForExistence(timeout: 4))
         capture("managed-dial-kimi-web", app: app)
         dragInnerUp() // kimiCodeDesktop
-        XCTAssertTrue(app.staticTexts["Kimi Code 桌面版"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["Kimi Code Desktop"].waitForExistence(timeout: 4))
         capture("managed-dial-kimi-desktop", app: app)
         app.terminate()
     }

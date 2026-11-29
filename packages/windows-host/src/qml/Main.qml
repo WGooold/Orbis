@@ -50,12 +50,12 @@ ApplicationWindow {
         return [
             {kind: "pi", name: "Pi", installed: pi?.installed, broken: pi?.installedButBroken === true, cliIssue: pi?.cliIssue, data: pi},
             {kind: "codex", name: "Codex", installed: codex?.installed, broken: codex?.installedButBroken === true, cliIssue: codex?.cliIssue, data: codex},
-            {kind: "codexDesktop", name: "Codex 桌面版", installed: codex?.desktopInstalled, broken: false},
+            {kind: "codexDesktop", name: "Codex Desktop", installed: codex?.desktopInstalled, broken: false},
             // A version still being read is not a verdict: only a finished probe can mark Claude broken.
             {kind: "claude", name: "Claude Code", installed: host.claudeDetecting ? undefined : host.claudeInstalled, broken: host.claudeInstalled && !host.claudeCompatible && !host.claudeDetecting, cliIssue: host.claudeCliIssue},
             {kind: "dsh", name: "DeepSeek Harness", installed: dsh?.installed, broken: dsh?.installedButBroken === true, cliIssue: dsh?.cliIssue, data: dsh},
             // DSH-DESKTOP-09: only a Desktop Orbis opened can be attached, so its single action is always opening it from here.
-            {kind: "dshDesktop", name: "DeepSeek 桌面版", installed: dsh?.desktopInstalled,
+            {kind: "dshDesktop", name: "DeepSeek Desktop", installed: dsh?.desktopInstalled,
              broken: window.dshDesktopBlocked(), opensToFix: true}
         ].concat(window.agentEnabled("openclaw") ? [{kind: "openclaw", name: "OpenClaw", installed: window.openClawReady, broken: false}] : [])
          .concat(window.agentEnabled("hermes")
@@ -173,7 +173,7 @@ ApplicationWindow {
         if (!host.desiredRunning) return "未连接"
         const state = kind === "kimiCodeDesktop" ? host.kimiCodeDesktopState : host.kimiCodeState
         return ({ connected: "已接入", connecting: "正在连接", starting: "正在启动", not_installed: "未安装",
-            not_running: window.startActionVisible(kind) ? "可启动" : kind === "kimiCodeDesktop" ? "桌面版未连接" : "服务未启动",
+            not_running: window.startActionVisible(kind) ? "可启动" : kind === "kimiCodeDesktop" ? "未连接" : "服务未启动",
             ambiguous: "有多个实例", unauthorized: "认证失败", unsupported: "版本不支持", unsafe: "配置不安全", unavailable: "暂不可用" })[state] || "未连接"
     }
     /** Whether a phone can use this Agent through the running Host right now. */
@@ -286,8 +286,8 @@ ApplicationWindow {
         else if (kind === "pi" || kind === "codex" || kind === "claude") host.openAgentTui(kind)
         else host.openAgent(kind)
     }
-    function agentName(kind) { return ({pi:"Pi", codex:"Codex", claude:"Claude Code", dsh:"DeepSeek", hermes:"Hermes Agent", kimiCode:"Kimi Code Web", kimiCodeDesktop:"Kimi Code 桌面版"})[kind] || kind }
-    // Codex 桌面版接入卡只是把 Host 下发的分档换成人话；文案本身全部来自 Host，
+    function agentName(kind) { return ({pi:"Pi", codex:"Codex", claude:"Claude Code", dsh:"DeepSeek", hermes:"Hermes Agent", kimiCode:"Kimi Code Web", kimiCodeDesktop:"Kimi Code Desktop"})[kind] || kind }
+    // Codex Desktop 接入卡只是把 Host 下发的分档换成人话；文案本身全部来自 Host，
     // 两个客户端不各自拼，免得同一件事在电脑和手机上说法不一。
     function codexDesktopState() { return (host.codexDesktop && host.codexDesktop.state) ? host.codexDesktop.state : "" }
     readonly property bool codexDesktopNeedsAttention: host.bridgeReady && ["error", "closed"].indexOf(window.codexDesktopState()) !== -1
@@ -295,7 +295,7 @@ ApplicationWindow {
     function codexDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.codexDesktopState()] || Theme.inkMuted }
     function piAgent() { return host.agents.find(a => a.kind === "pi") || {} }
     function codexDesktopReason() { return (host.codexDesktop && host.codexDesktop.reason) ? host.codexDesktop.reason : "" }
-    // DeepSeek 桌面版（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
+    // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
     function dshDesktopState() { return (host.dshDesktop && host.dshDesktop.state) ? host.dshDesktop.state : "" }
     function dshDesktopBlocked() { return ["running", "incompatible", "error"].indexOf(window.dshDesktopState()) >= 0 }
     function dshDesktopShortState() { return ({running:"需由 Orbis 打开", incompatible:"版本不兼容", error:"接入失败"})[window.dshDesktopState()] || "" }
@@ -3056,7 +3056,7 @@ ApplicationWindow {
                                             RowLayout {
                                                 visible: window.detailKind === "kimiCodeDesktop" && host.kimiDesktopSupported
                                                 Layout.fillWidth: true; spacing: 8
-                                                Label { text: "桌面版"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { text: "Desktop"; color: Theme.inkMuted; Layout.fillWidth: true }
                                                 Hint { objectName: "kimiCodeDesktopStatus"; text: window.kimiStatusText("kimiCodeDesktop") }
                                             }
                                             RowLayout {

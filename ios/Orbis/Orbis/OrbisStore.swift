@@ -196,7 +196,9 @@ final class HostConnection: ObservableObject {
         let rows = raw.compactMap { row -> AgentEnablementRow? in
             guard let id = row["kind"] as? String, (1...64).contains(id.count),
                   let label = row["label"] as? String, (1...128).contains(label.count), let enabled = row["enabled"] as? Bool else { return nil }
-            return AgentEnablementRow(id: id, label: label, enabled: enabled)
+            // Keep the product name stable when an older Host sends a translated label.
+            let displayLabel = AgentIdentity.desktopTitle(for: id) ?? label
+            return AgentEnablementRow(id: id, label: displayLabel, enabled: enabled)
         }
         guard rows.count == raw.count, Set(rows.map(\.id)).count == rows.count else { return }
         let isResult = message["type"] as? String == "agent.enablement.result"

@@ -291,12 +291,12 @@ class AgentModelConsumerTest {
     private fun reconnectWithHostRead(): RemoteState {
         val attached = RemoteState(hostId = "host", e2eReady = true, agentModelEpoch = "epoch")
             .withModelFixture("backends", """{"agents":["pi","codexDesktop"],"launchableAgents":["pi","codexDesktop"],
-                "codexDesktop":{"state":"attached","reason":"已接入 Codex 桌面版 app-server"}}""", scope = "host")
+                "codexDesktop":{"state":"attached","reason":"已接入 Codex Desktop app-server"}}""", scope = "host")
         val offline = reducer.reduce(attached, """{"type":"host.offline","hostId":"host"}""")
         assertNull(offline.codexDesktop)
         assertNotNull(offline.agentStateSnapshots["host||"]?.domains?.get("backends"))
         val ready = reducer.reduce(offline, """{"type":"device.ready","protocolVersion":$PROTOCOL_VERSION,
-            "deviceId":"device","modelEpoch":"epoch","runtimes":[{"runtimeId":"desktop","name":"Codex 桌面版",
+            "deviceId":"device","modelEpoch":"epoch","runtimes":[{"runtimeId":"desktop","name":"Codex Desktop",
             "cwd":"/repo","status":"idle","sessionId":"session","agentKind":"codexDesktop"}]}""", channel = "ctl")
         return ready.copy(agentStateRequests = setOf("host-read"), agentStateReads = mapOf("host-read" to
             AgentStateRead("host||", "host", setOf("backends"))))
@@ -311,7 +311,7 @@ class AgentModelConsumerTest {
         assertNull(ready.codexDesktop)
         val restored = reducer.reduce(ready, unchangedHost(), channel = "msg")
         assertEquals("attached", restored.codexDesktop?.state)
-        assertEquals("已接入 Codex 桌面版 app-server", restored.codexDesktop?.reason)
+        assertEquals("已接入 Codex Desktop app-server", restored.codexDesktop?.reason)
         assertEquals("已接入", codexDesktopText(restored.codexDesktop))
         assertEquals(setOf("pi", "codexDesktop"), restored.supportedAgents)
         assertEquals(setOf("pi", "codexDesktop"), restored.launchableAgents)
@@ -334,7 +334,7 @@ class AgentModelConsumerTest {
     @Test fun `late unchanged confirmation uses the latest accepted backend version`() {
         val ready = reconnectWithHostRead()
         val closed = ready.withModelFixture("backends", """{"agents":["pi"],"launchableAgents":["pi","codexDesktop"],
-            "codexDesktop":{"state":"closed","reason":"Codex 桌面版已关闭"}}""", revision = 2, scope = "host")
+            "codexDesktop":{"state":"closed","reason":"Codex Desktop 已关闭"}}""", revision = 2, scope = "host")
         val late = reducer.reduce(closed, unchangedHost(), channel = "msg")
         assertEquals("closed", late.codexDesktop?.state)
         assertEquals(setOf("pi"), late.supportedAgents)

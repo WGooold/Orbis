@@ -15,7 +15,7 @@ $packageSucceeded = $false
 $savedPath = $env:Path
 try {
     # 半删比不删更糟：先确认没有进程正从产物目录里跑，再动它。
-    # （Orbis Host 自己、以及任何从该目录启动的 Codex 桌面版都会锁住 exe/dll。）
+    # （Orbis Host 自己、以及任何从该目录启动的 Codex Desktop 都会锁住 exe/dll。）
     $blockers = @()
     foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
         try {
@@ -80,7 +80,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
             node scripts/package-host-runtime.mjs "$stage\runtime"
             if ($LASTEXITCODE -ne 0) { throw 'Runtime packaging failed' }
-            # Codex 桌面版包装器的入口必须是 PE（桌面版不带 shell 启动 CLI），
+            # Codex Desktop 包装器的入口必须是 PE（桌面版不带 shell 启动 CLI），
             # 所以它随运行时一起编译并放进 runtime\bin。
             $launcherBin = Join-Path $stage 'runtime\bin'
             New-Item -ItemType Directory -Path $launcherBin -Force | Out-Null

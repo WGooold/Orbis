@@ -19,7 +19,7 @@ describe("Desktop native startup recovery", () => {
     expect(readDesktopRecoveryPhase(endpoint)).toBe("native");
     markDesktopRecoveryRetry(endpoint);
     expect(readDesktopRecoveryReason(endpoint, true)).toBeUndefined();
-    expect(readDesktopRecoveryReason(endpoint)).toContain("正在等待 Codex 桌面版接入");
+    expect(readDesktopRecoveryReason(endpoint)).toContain("正在等待 Codex Desktop 接入");
     expect(readDesktopRecoveryPhase(endpoint)).toBe("retrying");
     clearDesktopRecovery(endpoint);
     expect(readDesktopRecoveryReason(endpoint)).toBeUndefined();

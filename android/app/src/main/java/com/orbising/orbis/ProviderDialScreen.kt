@@ -71,7 +71,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
     val kind = chosenKind.takeIf { it in kinds } ?: kinds.firstOrNull().orEmpty()
     val row = rows.firstOrNull { it.kind == kind }
     val group = agentDialProviderGroup(kind)
-    val label = row?.label ?: knownAgentBrand(kind)?.title ?: kind
+    val label = row?.label ?: desktopAgentTitle(kind) ?: knownAgentBrand(kind)?.title ?: kind
     val on = !managed || row?.enabled == true
     val sourceStatus = state.dialSourceStatus(kind, row, connected)
     val write = state.agentDial.pending(kind)

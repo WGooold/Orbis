@@ -1440,7 +1440,7 @@ private final class PreviewTransport: OrbisTransport {
                 rows.append(["kind": "opencode", "ready": false, "reason": "unsupported_version"])
             }
             return ["backends": rows, "agents": agents, "launchableAgents": launchable,
-                    "codexDesktop": ["state": "closed", "reason": "Codex 桌面版未打开"]]
+                    "codexDesktop": ["state": "closed", "reason": "Codex Desktop 未打开"]]
         case "management": return ["lifecycle": "running", "platform": "darwin", "nodeVersion": "v24"]
         default: return [:]
         }

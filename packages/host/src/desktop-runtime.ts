@@ -1000,7 +1000,7 @@ export class DesktopRuntime {
           stateDir: this.#stateDir,
           log: line => this.log(line),
           onReady: runtime => {
-            if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle || !this.#agentEnablement.allows("codexDesktop")) throw new Error("Host 正在暂停，已取消 Codex 桌面版接入");
+            if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle || !this.#agentEnablement.allows("codexDesktop")) throw new Error("Host 正在暂停，已取消 Codex Desktop 接入");
             return this.#service?.attachCodexDesktopRuntime(runtime);
           },
           onOffline: runtime => {
@@ -1010,7 +1010,7 @@ export class DesktopRuntime {
           // 一条给已配对的手机，否则手机上只能靠 device.ready 的偶然重播。
           onStatusChange: status => {
             if (this.#desired !== settings || this.#codexDesktopLifecycle !== desktopLifecycle) return;
-            this.log(`Codex 桌面版接入：${status.state} · ${status.reason}`);
+            this.log(`Codex Desktop 接入：${status.state} · ${status.reason}`);
             this.#emit({ event: "codexDesktop", status });
             this.#service?.announceCodexDesktopStatus();
           },
@@ -1126,7 +1126,7 @@ export class DesktopRuntime {
           if (this.#qa) throw new Error("QA Host 不连接正式 Codex 桌面会话");
           const lifecycle = this.#codexDesktopLifecycle;
           const lease = this.#agentEnablement.lease("codexDesktop");
-          if (this.#desired !== settings || this.#service !== service || !lifecycle || !lease) throw new Error("Host 正在暂停，已取消 Codex 桌面版接入");
+          if (this.#desired !== settings || this.#service !== service || !lifecycle || !lease) throw new Error("Host 正在暂停，已取消 Codex Desktop 接入");
           return lifecycle.ensureReady();
         },
         ensureCodexRuntime: () => this.#service === service ? this.#ensureCodex(settings) : Promise.resolve(undefined),
@@ -2068,7 +2068,7 @@ export class DesktopRuntime {
       this.#dshDesktopOpening = undefined;
       if (this.#dshDesktopOpenAbort === abort) this.#dshDesktopOpenAbort = undefined;
       if (abort.signal.aborted) return;
-      if (error !== undefined) this.log(`打开 DeepSeek 桌面版失败：${error}`);
+      if (error !== undefined) this.log(`打开 DeepSeek Desktop 失败：${error}`);
       this.#emit({ event: "dshDesktopOpen", state: "idle", ...(error === undefined ? {} : { error }) });
     });
   }

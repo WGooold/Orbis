@@ -38,10 +38,10 @@ describe("Codex desktop presence", () => {
       platform: "darwin", resolveExecutable: async () => mac, listProcesses: async () => processes,
     });
     await expect(detectMac([desktopProcess({ executable: "/Applications/ChatGPT.app/Contents/Frameworks/ChatGPT Helper (Renderer).app/Contents/MacOS/ChatGPT Helper (Renderer)" })]))
-      .resolves.toMatchObject({ ready: false, executable: mac, reason: "Codex 桌面版未运行" });
+      .resolves.toMatchObject({ ready: false, executable: mac, reason: "Codex Desktop 未运行" });
     await expect(detectMac([desktopProcess({ executable: mac, pid: 7 })])).resolves.toMatchObject({ ready: true, pid: 7 });
     await expect(detectCodexDesktopPresence({ platform: "darwin", resolveExecutable: async () => undefined }))
-      .resolves.toMatchObject({ ready: false, reason: "未找到 Codex 桌面版安装包" });
+      .resolves.toMatchObject({ ready: false, reason: "未找到 Codex Desktop 安装包" });
   });
 
   it("reports unsupported platforms as offline", async () => {

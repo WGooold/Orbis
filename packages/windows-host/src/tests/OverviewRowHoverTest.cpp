@@ -104,12 +104,12 @@ const out = value => process.stdout.write(JSON.stringify(value) + "\n");
 const agents = [
   { kind: "pi", label: "Pi", enabled: true },
   { kind: "codex", label: "Codex", enabled: true },
-  { kind: "codexDesktop", label: "Codex 桌面版", enabled: true },
+  { kind: "codexDesktop", label: "Codex Desktop", enabled: true },
   { kind: "claude", label: "Claude Code", enabled: true },
   { kind: "dsh", label: "DeepSeek CLI", enabled: true },
-  { kind: "dshDesktop", label: "DeepSeek 桌面版", enabled: true },
+  { kind: "dshDesktop", label: "DeepSeek Desktop", enabled: true },
   { kind: "kimiCode", label: "Kimi Code", enabled: true },
-  { kind: "kimiCodeDesktop", label: "Kimi Code 桌面版", enabled: false },
+  { kind: "kimiCodeDesktop", label: "Kimi Code Desktop", enabled: false },
   { kind: "opencode", label: "OpenCode", enabled: true },
   { kind: "agy", label: "Antigravity CLI", enabled: true },
   { kind: "hermes", label: "Hermes Agent", enabled: true },
@@ -165,7 +165,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     out({ event: "state", state: "connected" });
     out({ event: "claudeStatus", installed: true, compatible: true, version: "2.1.300", minimumVersion: "2.1.287" });
     out({ event: "codexDesktop", status: { state: "attached", reason: "" } });
-    out({ event: "dshDesktop", status: { state: "attached", reason: "已接入 DeepSeek 桌面版 0.2.2-rc.2", version: "0.2.2-rc.2" } });
+    out({ event: "dshDesktop", status: { state: "attached", reason: "已接入 DeepSeek Desktop 0.2.2-rc.2", version: "0.2.2-rc.2" } });
     out({ event: "hermesCli", installed: true, version: "0.1.4" });
     out({
       event: "status",
@@ -1261,7 +1261,7 @@ private slots:
         QTRY_VERIFY(dshIntegrationStatus && dshIntegrationStatus->isVisible());
         QCOMPARE(dshIntegrationStatus->property("text").toString(), QString("已接入"));
         QTRY_VERIFY(dshIntegrationReason && dshIntegrationReason->isVisible());
-        QCOMPARE(dshIntegrationReason->property("text").toString(), QString("已接入 DeepSeek 桌面版 0.2.2-rc.2"));
+        QCOMPARE(dshIntegrationReason->property("text").toString(), QString("已接入 DeepSeek Desktop 0.2.2-rc.2"));
 
         QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 4)));
         QVERIFY(!findVisualItem(content, "codexDesktopAttach"));

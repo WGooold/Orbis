@@ -54,10 +54,10 @@ export type CodexDesktopLifecycleOptions = {
  * Host 到 app-server 的那一跳，重试也由每 2s 的探测自己负责。
  */
 function describeAttachFailure(error: unknown): string {
-  return `接入 Codex 桌面版失败：${error instanceof Error ? error.message : String(error)}；Orbis 会自动重试，无需重启 Host`;
+  return `接入 Codex Desktop 失败：${error instanceof Error ? error.message : String(error)}；Orbis 会自动重试，无需重启 Host`;
 }
 
-const NO_ENDPOINT_REASON = "Codex 桌面版正在运行，但没有可接入的 app-server 端点：它是以未接入方式打开的。请完全退出 Codex 后从 Orbis 重新打开；仍未接入时，请检查 Orbis Host 安装。";
+const NO_ENDPOINT_REASON = "Codex Desktop 正在运行，但没有可接入的 app-server 端点：它是以未接入方式打开的。请完全退出 Codex 后从 Orbis 重新打开；仍未接入时，请检查 Orbis Host 安装。";
 
 /** Owns the GUI presence, proxy connection and desktop Codex runtime as one unit. */
 export class CodexDesktopLifecycle {
@@ -72,7 +72,7 @@ export class CodexDesktopLifecycle {
   #stopping = false;
   /** 端点模式下当前接上的端点；端点变了就必须重接。 */
   #endpoint: string | undefined;
-  #status: CodexDesktopAttach = { state: "closed", reason: "正在检测 Codex 桌面版" };
+  #status: CodexDesktopAttach = { state: "closed", reason: "正在检测 Codex Desktop" };
   #reaping: Promise<boolean> | undefined;
   #reapedAt = Number.NEGATIVE_INFINITY;
   readonly #options: CodexDesktopLifecycleOptions;
@@ -102,7 +102,7 @@ export class CodexDesktopLifecycle {
   }
 
   #current(generation: number): boolean { return !this.#stopping && generation === this.#generation; }
-  #assertCurrent(generation: number): void { if (!this.#current(generation)) throw new Error("Codex 桌面版正在关闭"); }
+  #assertCurrent(generation: number): void { if (!this.#current(generation)) throw new Error("Codex Desktop 正在关闭"); }
   #launch(generation: number): Promise<void> {
     this.#assertCurrent(generation);
     if (this.#launching !== undefined) return this.#launching;
@@ -114,7 +114,7 @@ export class CodexDesktopLifecycle {
         this.#assertCurrent(generation);
       } catch (error) {
         if (this.#current(generation)) {
-          this.#launchFailure = `无法打开 Codex 桌面版：${error instanceof Error ? error.message : String(error)}`;
+          this.#launchFailure = `无法打开 Codex Desktop：${error instanceof Error ? error.message : String(error)}`;
           this.#setStatus("error", this.#launchFailure);
         }
         throw error;
@@ -143,7 +143,7 @@ export class CodexDesktopLifecycle {
   async #diagnose(): Promise<{ status: CodexDesktopAttach; pending?: boolean } | undefined> {
     try { return await this.#options.diagnoseNoEndpoint?.(); }
     catch (error) {
-      this.#options.log?.(`诊断 Codex 桌面版接入失败：${error instanceof Error ? error.message : String(error)}`);
+      this.#options.log?.(`诊断 Codex Desktop 接入失败：${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     }
   }
@@ -165,7 +165,7 @@ export class CodexDesktopLifecycle {
   #presenceStatus(presence: CodexDesktopPresence): void {
     // 查询本身坏了不能报成「未打开桌面版」：那会让人去重开一个本来就开着的应用。
     if (presence.scanError !== undefined) {
-      this.#setStatus("error", `无法确认 Codex 桌面版状态：${presence.scanError}`);
+      this.#setStatus("error", `无法确认 Codex Desktop 状态：${presence.scanError}`);
       return;
     }
     if (presence.ready && this.endpointMode) {
@@ -174,7 +174,7 @@ export class CodexDesktopLifecycle {
       return;
     }
     if (presence.executable !== undefined) {
-      this.#setStatus("closed", `${presence.reason}；打开 Codex 桌面版后会自动接入`);
+      this.#setStatus("closed", `${presence.reason}；打开 Codex Desktop 后会自动接入`);
       return;
     }
     const target = this.#options.presence?.platform ?? platform();
@@ -194,7 +194,7 @@ export class CodexDesktopLifecycle {
       return true;
     } catch (error) {
       if (!this.#current(generation)) return false;
-      this.#setStatus("error", `无法确认 Codex 桌面版状态：${error instanceof Error ? error.message : String(error)}`);
+      this.#setStatus("error", `无法确认 Codex Desktop 状态：${error instanceof Error ? error.message : String(error)}`);
       return false;
     }
   }
@@ -260,7 +260,7 @@ export class CodexDesktopLifecycle {
     if (runtime !== undefined) await runtime.stop().catch(error => this.#options.log?.(`关闭 Codex 桌面连接失败：${error instanceof Error ? error.message : String(error)}`));
     if (generation !== this.#generation) return;
     this.#stopping = false;
-    this.#setStatus("closed", "Host 已暂停，Codex 桌面版接入已释放；重新连接后会再次接入");
+    this.#setStatus("closed", "Host 已暂停，Codex Desktop 接入已释放；重新连接后会再次接入");
   }
 
   /** 端点模式下的按需拉起：打开 GUI 只是手段，真正等的是它把端点交出来。 */
@@ -305,7 +305,7 @@ export class CodexDesktopLifecycle {
       try {
         presence = await waitForCodexDesktop(this.#options.presence);
       } catch (error) {
-        if (this.#current(generation)) this.#setStatus("error", `${error instanceof Error ? error.message : String(error)}；请手动打开 Codex 桌面版，Host 会自动接入`);
+        if (this.#current(generation)) this.#setStatus("error", `${error instanceof Error ? error.message : String(error)}；请手动打开 Codex Desktop，Host 会自动接入`);
         throw error;
       }
     }
@@ -318,7 +318,7 @@ export class CodexDesktopLifecycle {
     if (resolve === undefined) return undefined;
     try { return await resolve(); }
     catch (error) {
-      this.#options.log?.(`读取 Codex 桌面版端点失败：${error instanceof Error ? error.message : String(error)}`);
+      this.#options.log?.(`读取 Codex Desktop 端点失败：${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     }
   }
@@ -331,7 +331,7 @@ export class CodexDesktopLifecycle {
     let presence: CodexDesktopPresence;
     try { presence = await detectCodexDesktopPresence(this.#options.presence); }
     catch (error) {
-      this.#options.log?.(`Codex 桌面版探测失败：${error instanceof Error ? error.message : String(error)}`);
+      this.#options.log?.(`Codex Desktop 探测失败：${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     if (!this.#current(generation) || this.ready) return;
@@ -352,7 +352,7 @@ export class CodexDesktopLifecycle {
         this.#options.log === undefined ? { endpoint: url } : { endpoint: url, log: this.#options.log },
       )))(endpoint);
       if (this.#current(generation)) this.#endpoint = endpoint;
-      return this.#mount(server, "已接入 Codex 桌面版 app-server（Orbis 包装器）", generation);
+      return this.#mount(server, "已接入 Codex Desktop app-server（Orbis 包装器）", generation);
     })();
     return attach.catch(error => {
       if (this.#current(generation)) this.#setStatus("error", describeAttachFailure(error));
@@ -372,8 +372,8 @@ export class CodexDesktopLifecycle {
       throw error;
     }
     return this.#mount(server, presence?.title === undefined
-      ? "已接入 Codex 桌面版 app-server"
-      : `已接入 Codex 桌面版 app-server（${presence.title}）`, generation);
+      ? "已接入 Codex Desktop app-server"
+      : `已接入 Codex Desktop app-server（${presence.title}）`, generation);
   }
 
   /** 挂载一条已握手的 app-server 连接：Host 先装事件出口，再标记就绪。 */
@@ -395,7 +395,7 @@ export class CodexDesktopLifecycle {
       this.#launchFailure = undefined;
       this.#startWatcher();
       this.#setStatus("attached", reason);
-      this.#options.log?.(`Codex 桌面版已就绪：${reason}`);
+      this.#options.log?.(`Codex Desktop 已就绪：${reason}`);
       return runtime;
     } catch (error) {
       await runtime.stop().catch(stopError => this.#options.log?.(`关闭未挂载的 Codex 桌面连接失败：${stopError instanceof Error ? stopError.message : String(stopError)}`));
@@ -409,7 +409,7 @@ export class CodexDesktopLifecycle {
   #startWatcher(): void {
     if (this.#stopping || this.#watcher !== undefined) return;
     this.#watcher = setInterval(() => {
-      void this.#checkPresence().catch(error => this.#options.log?.(`Codex 桌面版生命周期检查失败：${error instanceof Error ? error.message : String(error)}`));
+      void this.#checkPresence().catch(error => this.#options.log?.(`Codex Desktop 生命周期检查失败：${error instanceof Error ? error.message : String(error)}`));
     }, this.#options.pollIntervalMs ?? 2_000);
     this.#watcher.unref();
   }
@@ -429,19 +429,19 @@ export class CodexDesktopLifecycle {
       this.#runtime = undefined;
       await this.#options.onOffline?.(runtime);
       await runtime.stop();
-      if (this.#current(generation) && !this.ready) this.#setStatus("error", "Codex 桌面版 app-server 连接已断开；Host 会自动重试接入");
+      if (this.#current(generation) && !this.ready) this.#setStatus("error", "Codex Desktop app-server 连接已断开；Host 会自动重试接入");
       return;
     }
     let presence;
     try {
       presence = await detectCodexDesktopPresence(this.#options.presence);
     } catch (error) {
-      this.#options.log?.(`Codex 桌面版探测失败：${error instanceof Error ? error.message : String(error)}`);
+      this.#options.log?.(`Codex Desktop 探测失败：${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     if (!this.#current(generation) || this.#runtime !== runtime || presence.ready) return;
     this.#runtime = undefined;
-    this.#options.log?.(`Codex 桌面版 GUI 已退出，释放 proxy：${presence.reason}`);
+    this.#options.log?.(`Codex Desktop GUI 已退出，释放 proxy：${presence.reason}`);
     await this.#options.onOffline?.(runtime);
     await runtime.stop();
     if (this.#current(generation) && !this.ready) this.#presenceStatus(presence);
@@ -465,7 +465,7 @@ export class CodexDesktopLifecycle {
       this.#endpoint = undefined;
       await this.#options.onOffline?.(runtime);
       await runtime.stop().catch(() => undefined);
-      if (endpoint !== undefined) this.#options.log?.("Codex 桌面版端点已变化，重新接入");
+      if (endpoint !== undefined) this.#options.log?.("Codex Desktop 端点已变化，重新接入");
     }
     if (!this.#current(generation) || this.#runtime !== undefined) return;
     if (this.#starting !== undefined || this.#probing !== undefined) return;

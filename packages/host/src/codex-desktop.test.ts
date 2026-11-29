@@ -419,7 +419,7 @@ describe("Codex desktop attachment", () => {
       .toEqual([["codex-desktop:desktop-thread", true]]);
     await h.runtime.setArchived("codex-desktop:desktop-thread", false);
     expect((await h.runtime.catalog()).map(entry => entry.sessionId)).toEqual(["codex-desktop:desktop-thread"]);
-    await expect(h.runtime.setArchived("desktop-thread", true)).rejects.toThrow("不属于 Codex 桌面版");
+    await expect(h.runtime.setArchived("desktop-thread", true)).rejects.toThrow("不属于 Codex Desktop");
   });
 
   it("does not let the terminal backend claim an observed desktop thread", async () => {
@@ -442,7 +442,7 @@ describe("Codex desktop attachment", () => {
     await vi.waitFor(() => expect(h.runtime.directoryEntries()).toHaveLength(1));
     expect((await terminal.catalog()).map(entry => entry.sessionId)).toEqual(["terminal-thread"]);
     await expect(terminal.activate({ type: "resume", sessionId: "desktop-thread" })).rejects.toThrow("不属于 Codex");
-    await expect(terminal.setArchived("desktop-thread", true)).rejects.toThrow("属于 Codex 桌面版");
+    await expect(terminal.setArchived("desktop-thread", true)).rejects.toThrow("属于 Codex Desktop");
     expect(terminalRequest).toHaveBeenCalledTimes(1);
   });
 });

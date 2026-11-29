@@ -33,8 +33,8 @@ export function createKimiLauncher(options: { source?: KimiSource; homeDir: stri
       available: async () => await findKimiDesktopBundle() !== undefined,
       start: async ({ signal, shouldStart, waitForConnection }) => {
         const bundle = await findKimiDesktopBundle();
-        if (!bundle) throw new KimiWebError("not_installed", "未找到 Kimi Code 桌面版，请先在电脑上安装");
-        if (!await verifyKimiDesktopBundle(bundle, signal)) throw new KimiWebError("unsupported", "Kimi Code 桌面版的版本或签名不受支持");
+        if (!bundle) throw new KimiWebError("not_installed", "未找到 Kimi Code Desktop，请先在电脑上安装");
+        if (!await verifyKimiDesktopBundle(bundle, signal)) throw new KimiWebError("unsupported", "Kimi Code Desktop 的版本或签名不受支持");
         if (!await shouldStart()) return;
         signal.throwIfAborted();
         // Background open, with no new-instance flag. An already-open app is neither duplicated nor quit.
@@ -45,7 +45,7 @@ export function createKimiLauncher(options: { source?: KimiSource; homeDir: stri
             await new Promise<void>((resolve, reject) => { child.once("spawn", resolve); child.on("error", reject); });
             child.unref();
           } else await run("/usr/bin/open", ["-g", "-a", bundle], { signal, timeout: 5000, maxBuffer: 8192 });
-        } catch { throw new KimiWebError("unavailable", "无法打开 Kimi Code 桌面版"); }
+        } catch { throw new KimiWebError("unavailable", "无法打开 Kimi Code Desktop"); }
         await waitForConnection();
       },
     };

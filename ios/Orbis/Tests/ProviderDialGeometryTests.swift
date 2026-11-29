@@ -95,7 +95,7 @@ struct ProviderDialGeometryTests {
         #expect(ProviderDialGeometry.variant(for: "dshDesktop") == "desktop")
         #expect(ProviderDialGeometry.variant(for: "kimiCodeDesktop") == "desktop")
         #expect(ProviderDialGeometry.variant(for: "claude") == nil)
-        #expect(L10n.format("Kimi Code 桌面版", language: .english) == "Kimi Code Desktop")
+        #expect(AgentIdentity(kind: "kimiCodeDesktop")?.title == "Kimi Code Desktop")
         #expect(L10n.format("Kimi Code Web", language: .english) == "Kimi Code Web")
         #expect(ProviderDialGeometry.infoHint(for: "未安装") == "在电脑上的 Orbis 里安装，完成后自动接入。")
         #expect(ProviderDialGeometry.infoHint(for: "待配置") == "在电脑上的 Orbis 里填写连接配置。")

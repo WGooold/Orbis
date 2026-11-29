@@ -397,7 +397,7 @@ if (process.argv.includes('--login')) {
         piIntegrationEnabled: false, claudeIntegrationEnabled: false });
       const stale = create.mock.calls[0]![0].ensureCodexDesktop!;
       await runtime.stop();
-      await expect(stale()).rejects.toThrow("已取消 Codex 桌面版接入");
+      await expect(stale()).rejects.toThrow("已取消 Codex Desktop 接入");
       expect(ensure).not.toHaveBeenCalled();
     } finally { await runtime.close(); await relay.close(); await rm(root, { recursive: true, force: true }); }
   });
@@ -432,7 +432,7 @@ if (process.argv.includes('--login')) {
       });
       old.onRelayAuthenticationError!(new RelayAuthenticationError("unauthorized", "fixture activation revoked"));
       await vi.waitFor(() => expect(draining).toBe(true));
-      await expect(old.ensureCodexDesktop!()).rejects.toThrow("已取消 Codex 桌面版接入");
+      await expect(old.ensureCodexDesktop!()).rejects.toThrow("已取消 Codex Desktop 接入");
       expect(ensure).not.toHaveBeenCalled();
       release();
       await vi.waitFor(() => expect(events.some(event => event.activationRequired === true)).toBe(true));
@@ -626,9 +626,9 @@ if (process.argv.includes('--login')) {
       release();
       await vi.waitFor(() => expect(states()).toEqual(["opening", "waiting", "opening", "idle"]));
       expect(events.at(-1)).toEqual({ event: "dshDesktopOpen", state: "idle" });
-      open.mockRejectedValueOnce(new Error("未找到 DeepSeek 桌面版安装"));
+      open.mockRejectedValueOnce(new Error("未找到 DeepSeek Desktop 安装"));
       await runtime.openAgent("dshDesktop");
-      await vi.waitFor(() => expect(events.at(-1)).toEqual({ event: "dshDesktopOpen", state: "idle", error: "未找到 DeepSeek 桌面版安装" }));
+      await vi.waitFor(() => expect(events.at(-1)).toEqual({ event: "dshDesktopOpen", state: "idle", error: "未找到 DeepSeek Desktop 安装" }));
     } finally {
       await runtime.close();
       await rm(state, { recursive: true, force: true });

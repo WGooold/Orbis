@@ -604,14 +604,14 @@ private struct DirectoryRowStyle: ButtonStyle {
 
 private func filterTitle(_ kind: String) -> String {
     switch kind {
-    case "codex": return L10n.tr("Codex 终端")
-    case "codexDesktop": return L10n.tr("Codex 桌面版")
+    case "codex": return "Codex CLI"
+    case "codexDesktop": return AgentIdentity.codexDesktopTitle
     case "dsh": return "DeepSeek"
-    case "dshDesktop": return L10n.tr("DeepSeek 桌面版")
+    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
     case "hermes": return "Hermes Agent"
     case "claude": return "Claude Code"
     case kimiCodeKind: return L10n.tr("Kimi Code Web")
-    case kimiCodeDesktopKind: return L10n.tr("Kimi Code 桌面版")
+    case kimiCodeDesktopKind: return agentTitle(kind)
     case "openclaw": return "OpenClaw"
     default: return "Pi"
     }
@@ -626,12 +626,12 @@ private func agentVariants(_ family: String) -> [String] {
 }
 private func agentVariantTitle(_ kind: String) -> String {
     switch kind {
-    case "codex": return L10n.tr("Codex 终端版")
-    case "codexDesktop": return L10n.tr("Codex 桌面版")
-    case "dsh": return L10n.tr("DeepSeek 网页版")
-    case "dshDesktop": return L10n.tr("DeepSeek 桌面版")
+    case "codex": return "Codex CLI"
+    case "codexDesktop": return AgentIdentity.codexDesktopTitle
+    case "dsh": return "DeepSeek Web"
+    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
     case kimiCodeKind: return L10n.tr("Kimi Code Web")
-    case kimiCodeDesktopKind: return L10n.tr("Kimi Code 桌面版")
+    case kimiCodeDesktopKind: return agentTitle(kind)
     default: return agentTitle(kind)
     }
 }

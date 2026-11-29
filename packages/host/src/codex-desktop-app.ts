@@ -49,16 +49,16 @@ export async function launchCodexDesktopApp(env: NodeJS.ProcessEnv = process.env
       // An explicit empty CLI override bypasses Orbis's inherited launchd override for this launch only.
       return value || key === "CODEX_CLI_PATH" && value === "" ? ["--env", `${key}=${value}`] : [];
     });
-    await runOpen(["-b", CODEX_DESKTOP_BUNDLE_ID, ...forwarded], "无法打开 Codex 桌面版", signal);
+    await runOpen(["-b", CODEX_DESKTOP_BUNDLE_ID, ...forwarded], "无法打开 Codex Desktop", signal);
     return;
   }
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
 $package = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1
-if ($null -eq $package) { throw '未找到 Codex 桌面版安装包' }
+if ($null -eq $package) { throw '未找到 Codex Desktop 安装包' }
 $manifest = Get-AppxPackageManifest -Package $package.PackageFullName
 $application = $manifest.Package.Applications.Application | Where-Object { $_.Executable -match '(^|[\\/])ChatGPT\.exe$' } | Select-Object -First 1
-if ($null -eq $application) { throw '未找到 Codex 桌面版应用入口' }
+if ($null -eq $application) { throw '未找到 Codex Desktop 应用入口' }
 $appId = $package.PackageFamilyName + '!' + $application.Id
 Add-Type -TypeDefinition @'
 using System;
@@ -94,6 +94,6 @@ public static class OrbisDesktopActivation {
   child.stderr?.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-2_000); });
   await new Promise<void>((resolve, reject) => {
     child.once("error", reject);
-    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`无法打开 Codex 桌面版${stderr.trim() ? `：${stderr.trim()}` : "，请重试"}`)));
+    child.once("exit", code => code === 0 ? resolve() : reject(new Error(`无法打开 Codex Desktop${stderr.trim() ? `：${stderr.trim()}` : "，请重试"}`)));
   });
 }

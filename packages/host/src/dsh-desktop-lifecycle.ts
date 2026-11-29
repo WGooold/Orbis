@@ -22,7 +22,7 @@ import { DshDesktopProtocolError, prepareDshDesktopProtocol, type DshDesktopProt
 import { DshRuntime } from "./dsh-runtime.js";
 import { DshWebIncompatibleError } from "./dsh-web-client.js";
 
-const PRODUCT = "DeepSeek 桌面版";
+const PRODUCT = "DeepSeek Desktop";
 
 export type DshDesktopLifecycleOptions = {
   stateDir: string;

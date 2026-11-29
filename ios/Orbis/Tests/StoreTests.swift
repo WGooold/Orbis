@@ -85,6 +85,25 @@ private final class SingleCommitGate: @unchecked Sendable {
 
 @Suite("Native app state") @MainActor
 struct StoreTests {
+    // Published Hosts can send translated labels; display names still follow the known wire kinds.
+    @Test func olderHostLabelsDoNotChangeDesktopProductNames() async throws {
+        let (store, transport) = setup()
+        await transport.emit(["type": "device.ready", "runtimes": [], "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.enablement.v1"], "deviceFeatures": ["agent.enablement.v1"]])
+        let read = try #require(transport.sent.last { $0["type"] as? String == "agent.enablement.read" }?["requestId"])
+        let agents: [[String: Any]] = [
+            ["kind": "codexDesktop", "label": "Codex 桌面版", "enabled": true],
+            ["kind": "dshDesktop", "label": "DeepSeek 桌面版", "enabled": false],
+            ["kind": "kimiCodeDesktop", "label": "Kimi Code 桌面版", "enabled": true],
+            ["kind": "futureAgent", "label": "Future Agent", "enabled": false],
+        ]
+        await transport.emit(["type": "agent.enablement.snapshot", "requestId": read,
+            "snapshot": ["revision": 1, "agents": agents]])
+        let rows = store.activeConnection.agentEnablementRows
+        #expect(rows.map(\.label) == ["Codex Desktop", "DeepSeek Desktop", "Kimi Code Desktop", "Future Agent"])
+        #expect(rows.map(\.enabled) == [true, false, true, false])
+    }
+
     @Test func agentEnablementWaitsForHostAndRejectsStaleSettings() async throws {
         let (store, transport) = setup()
         let owner = store.activeConnection

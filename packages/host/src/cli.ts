@@ -213,7 +213,7 @@ async function runHostUntilShutdown(
         const lifecycle = codexDesktop = createCodexDesktopLifecycle({
           stateDir, log,
           onReady: runtime => {
-            if (!lease.isCurrent() || codexDesktop !== lifecycle) throw new Error("Codex 桌面版接入已取消");
+            if (!lease.isCurrent() || codexDesktop !== lifecycle) throw new Error("Codex Desktop 接入已取消");
             service?.attachCodexDesktopRuntime(runtime);
           },
           onOffline: runtime => service?.detachCodexDesktopRuntime(runtime),

@@ -1,5 +1,7 @@
 package com.orbising.orbis
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +15,19 @@ class AgentDialStateTest {
         agentEnablementAvailable = true, agentEnablementRows = rows, agentEnablementRevision = revision,
         agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, rows), synchronized = true, scoped = true),
     )
+
+    // Published Hosts can send translated labels; display names still follow the known wire kinds.
+    @Test fun olderHostLabelsDoNotChangeDesktopProductNames() {
+        val snapshot = Json.parseToJsonElement("""{"revision":1,"agents":[
+            {"kind":"codexDesktop","label":"Codex 桌面版","enabled":true},
+            {"kind":"dshDesktop","label":"DeepSeek 桌面版","enabled":false},
+            {"kind":"kimiCodeDesktop","label":"Kimi Code 桌面版","enabled":true},
+            {"kind":"futureAgent","label":"Future Agent","enabled":false}
+        ]}""").jsonObject
+        val rows = requireNotNull(parseAgentDialSnapshot(snapshot)).rows
+        assertEquals(listOf("Codex Desktop", "DeepSeek Desktop", "Kimi Code Desktop", "Future Agent"), rows.map { it.label })
+        assertEquals(listOf(true, false, true, false), rows.map { it.enabled })
+    }
 
     @Test fun legacyRosterUsesOnlyHostAnnouncedProviderGroupsInStableDialOrder() {
         assertEquals(listOf("codex", "pi", "agy"), legacyAgentDialKinds(setOf("pi", "codexDesktop", "agy"), setOf("codex", "hermes")))

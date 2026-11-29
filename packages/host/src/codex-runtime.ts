@@ -681,7 +681,7 @@ export class CodexRuntime implements AgentBackend {
 
   assertProviderSwitchReady(): void {
     if (isDesktopAppServer(this.#server)) {
-      throw new Error("Codex 桌面版正在使用共享后端；请在桌面版结束连接后切换供应商，避免更改运行中的配置");
+      throw new Error("Codex Desktop 正在使用共享后端；请先结束 Desktop 连接，再切换供应商，避免更改运行中的配置");
     }
     if (this.#activating > 0 || this.#permissionUpdates.size > 0 || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new Error("Codex 正在工作或等待审批，请结束当前任务后切换供应商");
@@ -1620,10 +1620,10 @@ export class CodexRuntime implements AgentBackend {
   async setArchived(sessionId: string, archived: boolean): Promise<void> {
     if (isDesktopAppServer(this.#server)) {
       if (!sessionId.startsWith(`${CODEX_DESKTOP_RUNTIME_ID}:`) || !this.#desktopKnown.has(this.#nativeSessionId(sessionId))) {
-        throw new SessionArchiveError("session_not_found", "不属于 Codex 桌面版的会话");
+        throw new SessionArchiveError("session_not_found", "不属于 Codex Desktop 的会话");
       }
     } else if (this.#desktopKnown.has(sessionId)) {
-      throw new SessionArchiveError("session_not_found", "此会话属于 Codex 桌面版");
+      throw new SessionArchiveError("session_not_found", "此会话属于 Codex Desktop");
     }
     return this.setNativeArchived(this.#nativeSessionId(sessionId), archived);
   }
@@ -1857,7 +1857,7 @@ export class CodexRuntime implements AgentBackend {
    * endpoint 未知（测试桩 / app-server 未就绪）时静默跳过；`ORBIS_CODEX_HEAD=0` 关掉。
    */
   async #openHeadWindow(sessionId: string, cwd: string, spawnMode?: "tui" | "headless", requireCurrent?: () => void): Promise<void> {
-    // 桌面版那条后端自己就是「有头」：Codex 桌面版 GUI 就是它的窗口。再开一个终端 TUI
+    // 桌面版那条后端自己就是「有头」：Codex Desktop GUI 就是它的窗口。再开一个终端 TUI
     // 会在用户那里凭空多出一个客户端，而且存活检测靠轮询 `--remote <端点>` 的 TUI 进程
     // ——GUI 永远不会出现在那份名单里，窗口“消失”后还会把会话误标成离线。
     if (isDesktopAppServer(this.#server)) return;
@@ -3406,9 +3406,9 @@ export class CodexRuntime implements AgentBackend {
       // wait for that response must not tell the phone that the completed rewind failed.
       const awaitingConfirmation = result.status === "awaiting_confirmation";
       const hint = result.reason === "desktop_refresh_wrapper_upgrade_required"
-        ? "请更新 Host，并关闭后重新打开 Codex 桌面版以加载新包装器"
+        ? "请更新 Host，并关闭后重新打开 Codex Desktop 以加载新包装器"
         : result.reason === "desktop_refresh_client_version_unverified"
-          ? "当前 Host 尚未支持此 Codex 桌面版本的自动刷新；请更新 Host，或手动归档、撤销归档并重新打开该会话"
+          ? "当前 Host 尚未支持此 Codex Desktop 版本的自动刷新；请更新 Host，或手动归档、撤销归档并重新打开该会话"
           : "请手动归档、撤销归档并重新打开该会话";
       thread.notifications.upsert({ code: "codex.refresh", occurrenceId: result.operationId,
         scope: { operationId: result.operationId }, severity: awaitingConfirmation ? "info" : "warning", lifecycle: "condition",

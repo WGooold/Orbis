@@ -120,8 +120,8 @@ class SessionProviderFilterInstrumentedTest {
                 onRequestProviders = { providerReads++ })
         } }
         openFilter()
-        compose.onNodeWithContentDescription("Codex 桌面版：按 provider 筛选").performClick()
-        compose.onNodeWithText("Codex 桌面版，provider").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Codex Desktop：按 provider 筛选").performClick()
+        compose.onNodeWithText("Codex Desktop，provider").assertIsDisplayed()
         compose.onNodeWithText("custom（当前使用）").assertIsDisplayed()
         compose.runOnIdle { assertEquals(1, providerReads) }
         compose.onNodeWithText("terminal", useUnmergedTree = true).assertDoesNotExist()
@@ -130,11 +130,11 @@ class SessionProviderFilterInstrumentedTest {
         compose.onNodeWithText("Desktop current").assertIsDisplayed()
         compose.onNodeWithText("Desktop other").assertDoesNotExist()
         compose.onNodeWithText("Terminal session").assertDoesNotExist()
-        compose.onNodeWithText("Codex 桌面版，custom（当前使用）").assertIsDisplayed()
+        compose.onNodeWithText("Codex Desktop，custom（当前使用）").assertIsDisplayed()
         capture("desktop-current-provider")
 
         openFilter()
-        compose.onNodeWithContentDescription("Codex 桌面版：按 provider 筛选").performClick()
+        compose.onNodeWithContentDescription("Codex Desktop：按 provider 筛选").performClick()
         compose.onNodeWithText("全部 provider").performClick()
         compose.onNodeWithText("Desktop current").assertIsDisplayed()
         compose.onNodeWithText("Desktop other").assertIsDisplayed()
@@ -142,7 +142,7 @@ class SessionProviderFilterInstrumentedTest {
         compose.onNodeWithText("Terminal session").assertDoesNotExist()
 
         openFilter()
-        compose.onNodeWithContentDescription("Codex 桌面版：按 provider 筛选").performClick()
+        compose.onNodeWithContentDescription("Codex Desktop：按 provider 筛选").performClick()
         compose.onNodeWithText("custom（当前使用）").performClick()
         compose.runOnIdle { state.value = state.value.copy(currentProviders = mapOf("codex" to "terminal", "codexDesktop" to "openai")) }
         compose.onNodeWithText("Desktop other").assertIsDisplayed()

@@ -60,7 +60,7 @@ export function preserveDshDesktop(stateDir: string, owned: Map<number, ProcessI
     if (stored) {
       const value = stored.value;
       if (!value || value.version !== 1 || value.owner !== "orbis" || !Number.isSafeInteger(value.pid) || Number(value.pid) < 0
-        || typeof value.executable !== "string" || !isAbsolute(value.executable)) throw new Error("无法确认 DeepSeek 桌面版进程归属，请重试");
+        || typeof value.executable !== "string" || !isAbsolute(value.executable)) throw new Error("无法确认 DeepSeek Desktop 进程归属，请重试");
       const wanted = executablePath(value.executable);
       for (const [key, row] of seen) {
         if (bridge && sameProcess(bridge, row)) continue;

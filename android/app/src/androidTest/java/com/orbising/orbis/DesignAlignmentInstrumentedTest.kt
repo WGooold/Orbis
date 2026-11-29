@@ -249,7 +249,7 @@ class DesignAlignmentInstrumentedTest {
         compose.onNodeWithTag("draft-agent-codex").assertIsEnabled().performClick()
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 桌面版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex Desktop"))
         compose.onNode(hasSetTextAction()).performTextInput("首句")
         compose.onNodeWithTag("draft-send").assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals("codexDesktop",submitted) }
@@ -266,13 +266,13 @@ class DesignAlignmentInstrumentedTest {
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-mode-icon", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 终端版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
         compose.onNodeWithTag("draft-codex-version").performClick()
-        compose.onAllNodesWithText("Codex 终端版").onLast().assertIsDisplayed()
-        compose.onNodeWithText("Codex 桌面版").assertIsDisplayed().performClick()
+        compose.onAllNodesWithText("Codex CLI").onLast().assertIsDisplayed()
+        compose.onNodeWithText("Codex Desktop").assertIsDisplayed().performClick()
         compose.onNodeWithText("Codex").assertIsDisplayed()
         compose.onNodeWithTag("draft-codex-version").assert(SemanticsMatcher.expectValue(
-            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex 桌面版"))
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex Desktop"))
         capture("draft-codex-desktop-compact")
         compose.onNode(hasSetTextAction()).performTextInput("首句")
         compose.onNodeWithTag("draft-send").performClick()
