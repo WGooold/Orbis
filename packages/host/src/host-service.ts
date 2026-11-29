@@ -254,13 +254,9 @@ export function channelForDeviceMessage(message: {
 /** 水位告警的节流窗口，与 relay 的 `MUX_WARN_INTERVAL_MS` 同一判据。 */
 const BULK_WARN_INTERVAL_MS = 10_000;
 
-import type { RelayTransportMode, RelayTransportKind, RelaySocketOptions } from "./relay-socket.js";
-
 export type HostServiceOptions = {
   relayUrl: string;
-  relayTransport?: RelayTransportMode;
   relayHistoryMode?: RelayHistoryMode;
-  relaySocketOptions?: RelaySocketOptions;
   credential: string;
   /** 只在 `pair` 时用得到：签发设备管道凭据。 */
   adminToken?: string;
@@ -2330,14 +2326,6 @@ export class HostService {
     return this.#links.get(deviceId)?.active;
   }
 
-  get relayTransportKind(): RelayTransportKind | undefined { return this.#relay?.transportKind; }
-  get relayTransportMode(): RelayTransportMode { return this.#relay?.transportMode ?? this.#options.relayTransport ?? "auto"; }
-
-  async setRelayTransportMode(mode: RelayTransportMode): Promise<void> {
-    if (this.#relay === undefined) throw new Error("Host Relay has not started");
-    await this.#relay.setTransportMode(mode);
-  }
-
   async start(): Promise<void> {
     if (this.#options.agentEnablement) {
       this.#setManagedPolicy(await this.#options.agentEnablement.read());
@@ -2356,8 +2344,6 @@ export class HostService {
     };
     const relay = new HostRelayClient({
       relayUrl: this.#options.relayUrl,
-      ...(this.#options.relayTransport === undefined ? {} : { transportMode: this.#options.relayTransport }),
-      ...(this.#options.relaySocketOptions === undefined ? {} : { socketOptions: this.#options.relaySocketOptions }),
       credential: this.#options.credential,
       runtime,
       onFrame: (envelope) => {

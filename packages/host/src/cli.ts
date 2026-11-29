@@ -187,7 +187,6 @@ async function runHostUntilShutdown(
       kimiCodeDesktopSupported: profile.launchDesktopAgents,
       providers,
       relayUrl: config.relayUrl,
-      relayTransport: config.relayTransport,
       relayHistoryMode: config.relayHistoryMode,
       credential: config.runtimeCredential,
       stateDir,
@@ -324,7 +323,6 @@ async function runPair(stateDirOption: string | undefined, printPayload = false)
 
   const service = await HostService.create({
     relayUrl: config.relayUrl,
-    relayTransport: config.relayTransport,
     credential: config.runtimeCredential,
     stateDir,
     ...(config.lanPort === undefined ? {} : { lanPort: config.lanPort }),

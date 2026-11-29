@@ -334,10 +334,6 @@ internal class HostConnection(
             }
         }
     }
-    private val relayPreferences = application.getSharedPreferences("orbis_relay_transport", android.content.Context.MODE_PRIVATE)
-    private fun savedRelayMode(): RelayTransportMode = runCatching {
-        RelayTransportMode.valueOf(relayPreferences.getString(hostId, RelayTransportMode.AUTO.name)!!)
-    }.getOrDefault(RelayTransportMode.AUTO)
     fun setAgentEnabled(kind: String, enabled: Boolean, confirmation: AgentDialReview? = null, expectedRevision: Long? = null) {
         updateState { state ->
             val revision = state.agentEnablementRevision
@@ -418,12 +414,6 @@ internal class HostConnection(
         updateState { it.withAgentDialRejection(id, structured, code) }
         pumpAgentDial()
     }
-
-    fun setRelayTransportMode(mode: RelayTransportMode) {
-        relayPreferences.edit().putString(hostId, mode.name).apply()
-        relay.setRelayTransportMode(mode)
-        updateState { it.copy(relayTransportMode = mode) }
-    }
     private val reducer = RelayReducer(publishHome = false)
     private val notifier = stores.notifier
     private val replyCompletionObserver = ReplyCompletionObserver()
@@ -451,7 +441,6 @@ internal class HostConnection(
             deviceId = initial.deviceId,
             hostId = initial.hostId,
             hostName = initial.hostName,
-            relayTransportMode = savedRelayMode(),
         ),
     )
     val state: StateFlow<RemoteState> = mutableState.asStateFlow()
@@ -3175,7 +3164,6 @@ internal class HostConnection(
             updateState { RemoteState(
                 connection = RelayConnection.OFFLINE,
                 feedback = FeedbackState().present(AppFeedback(FeedbackCondition.PAIRING.name, L10n.tr("这台手机的配对不完整"), FeedbackLevel.F4, FeedbackCondition.PAIRING, FeedbackAction.REPAIR)),
-                relayTransportMode = savedRelayMode(),
             ) }
             return
         }
@@ -3628,7 +3616,7 @@ internal class HostConnection(
                 // a reducer's older snapshot can overwrite LAN with the previous Relay label.
                 relayStateLock.withLock {
                     if (currentGeneration != generation) return@launch
-                    updateState { it.copy(path = path, pathRttMs = rttMs, relayTransportKind = relay.relayTransportKind) }
+                    updateState { it.copy(path = path, pathRttMs = rttMs) }
                 }
             }
         }
@@ -3645,7 +3633,6 @@ internal class HostConnection(
                     updateState { current ->
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
-                            relayTransportKind = relay.relayTransportKind,
                             connection = if (!ready && current.connection == RelayConnection.ONLINE) RelayConnection.RECONNECTING else current.connection,
                             feedback = if (ready) current.feedback
                                 .resolve(FeedbackCondition.COMPUTER_UNAVAILABLE.name)
@@ -3752,7 +3739,6 @@ internal class HostConnection(
             // 电脑侧永远收不到任何东西。Android 侧从 f822ef9 起一直漏了这一行，表现就是
             // 「每次都显示已连接，却永远无法配对/激活」。
             e2eOptions = options,
-            relayMode = savedRelayMode(),
         )
         // 配对看门狗：配对连接建立后，若电脑迟迟不确认这次配对（pair-accept），必须有人说话。
         // 这段以前是空白——配对帧发出去没人应，APP 就安静地停在「已连接」，用户无从判断该干什么，

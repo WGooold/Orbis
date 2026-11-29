@@ -46,7 +46,7 @@ const features = [AGENT_ENABLEMENT_FEATURE, DEVICE_FEATURE_HERMES, DEVICE_FEATUR
 function run(args, overrides) {
   const child = spawn(cli, args, {
     cwd: dir, stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8", ORBIS_RELAY_TRANSPORT: "ws", ...overrides },
+    env: { PATH: "/usr/bin:/bin", HOME: home, LANG: "C.UTF-8", ...overrides },
   });
   children.add(child);
   let stdout = "", stderr = "";

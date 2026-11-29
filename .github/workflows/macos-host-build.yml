@@ -93,10 +93,6 @@ jobs:
           echo "ORBIS_MACOS_IDENTITY=$identity" >> "$GITHUB_ENV"
           echo "ORBIS_MACOS_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
           rm -f "$RUNNER_TEMP/orbis-signing.p12"
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.27.3'
-          cache-dependency-path: native/relayquic/go.sum
       - uses: actions/setup-node@v5
         with:
           node-version: '22.23.2'

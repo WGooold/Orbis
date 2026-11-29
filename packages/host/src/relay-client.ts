@@ -12,15 +12,11 @@ import {
   type RuntimeMetadata,
 } from "@orbis/protocol";
 import WebSocket from "ws";
-import { NativeQuicSocket, closeRelaySocket, prepareRelaySocket, relayTransportMode,
-  type RelaySocket, type RelaySocketOptions, type RelayTransportMode, type RelayTransportKind } from "./relay-socket.js";
 
 export type HostRelayState = "connecting" | "connected" | "reconnecting" | "closed";
 
 export type HostRelayClientOptions = {
   relayUrl: string;
-  transportMode?: RelayTransportMode;
-  socketOptions?: RelaySocketOptions;
   credential: string;
   runtime: RuntimeMetadata;
   /** 收到对端（手机）发来的 v2 帧。 */
@@ -54,11 +50,48 @@ export class RelayAuthenticationError extends Error {
   }
 }
 
+function closeWebSocket(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
+  return new Promise(resolve => {
+    socket.once("close", () => resolve());
+    socket.terminate();
+  });
+}
+
+function openWebSocket(relayUrl: string, signal: AbortSignal): Promise<WebSocket> {
+  signal.throwIfAborted();
+  const base = relayUrl.replace(/\/$/, "");
+  const socket = new WebSocket(`${base}/v1/runtime`);
+  return new Promise<WebSocket>((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      socket.off("open", onOpen);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      if (error === undefined) {
+        resolve(socket);
+      } else {
+        socket.terminate();
+        reject(error);
+      }
+    };
+    const onOpen = (): void => finish();
+    const onError = (error: Error): void => finish(error);
+    const onClose = (): void => finish(new Error("Relay 连接在打开前关闭"));
+    const onAbort = (): void => finish(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    socket.once("open", onOpen);
+    socket.once("error", onError);
+    socket.once("close", onClose);
+  });
+}
+
 export class HostRelayClient {
   readonly #options: HostRelayClientOptions;
-  #socket: RelaySocket | undefined;
-  #mode: RelayTransportMode;
-  #kind: RelayTransportKind | undefined;
+  #socket: WebSocket | undefined;
   #generation = 0;
   #preparation: AbortController | undefined;
   #tasks = new Set<Promise<void>>();
@@ -73,26 +106,10 @@ export class HostRelayClient {
 
   constructor(options: HostRelayClientOptions) {
     this.#options = options;
-    this.#mode = relayTransportMode(options.transportMode);
   }
 
   get state(): HostRelayState {
     return this.#state;
-  }
-
-  get transportMode(): RelayTransportMode { return this.#mode; }
-  get transportKind(): RelayTransportKind | undefined { return this.#kind; }
-
-  /** Prepare before retiring the incumbent; only the last requested mode authenticates. */
-  setTransportMode(mode: RelayTransportMode): Promise<void> {
-    this.#mode = relayTransportMode(mode);
-    if (this.#stopped) return Promise.resolve();
-    if (this.#state === "connected" && this.#kind === (mode === "quic" ? "quic" : "ws")) {
-      this.#generation++;
-      this.#preparation?.abort(new Error("Relay transport selection superseded"));
-      return Promise.allSettled([...this.#tasks]).then(() => undefined);
-    }
-    return this.#open();
   }
 
   /** 连接并等待 Relay 确认 runtime 身份。首次失败直接抛出，不静默重试。 */
@@ -112,9 +129,8 @@ export class HostRelayClient {
     this.#pendingReady = undefined;
     const socket = this.#socket;
     this.#socket = undefined;
-    this.#kind = undefined;
     this.#setState("closed");
-    if (socket !== undefined) await closeRelaySocket(socket);
+    if (socket !== undefined) await closeWebSocket(socket);
     await Promise.allSettled([...this.#tasks]);
   }
 
@@ -131,14 +147,12 @@ export class HostRelayClient {
   }
 
   get supportsHistoryStreams(): boolean {
-    return this.#socket instanceof NativeQuicSocket ? this.#socket.supportsHistoryStreams : this.#socket?.readyState === WebSocket.OPEN;
+    return this.#socket?.readyState === WebSocket.OPEN;
   }
 
-  /** WS has one shared buffer; QUIC writers account independently per stream. */
   bufferedAmountFor(channel: EnvelopeChannel): number {
-    const socket = this.#socket;
-    if (socket === undefined || socket.readyState !== WebSocket.OPEN) return 0;
-    return socket instanceof NativeQuicSocket ? socket.bufferedAmountFor(channel) : socket.bufferedAmount;
+    void channel;
+    return this.bufferedAmount;
   }
 
   /** 发送一条 v2 帧。连接未就绪时抛错——调用方此刻应当先让设备重试，而不是缓存。 */
@@ -158,45 +172,41 @@ export class HostRelayClient {
   #open(): Promise<void> {
     this.#clearReconnect();
     const generation = ++this.#generation;
-    this.#preparation?.abort(new Error("Relay transport selection superseded"));
+    this.#preparation?.abort(new Error("Relay connection superseded"));
     const controller = new AbortController();
     this.#preparation = controller;
-    const mode = this.#mode;
     if (this.#socket === undefined) this.#setState(this.#attempt === 0 ? "connecting" : "reconnecting");
     const current = (): boolean => !this.#stopped && generation === this.#generation;
     const operation = (async () => {
-      const prepared = await prepareRelaySocket(this.#options.relayUrl, mode, controller.signal, this.#options.socketOptions);
+      const socket = await openWebSocket(this.#options.relayUrl, controller.signal);
       let owned = false;
       try {
         const handoff = this.#handoff.catch(() => undefined).then(async () => {
-          if (!current()) throw new Error("Relay transport selection superseded");
+          if (!current()) throw new Error("Relay connection superseded");
           const old = this.#socket;
           this.#socket = undefined;
-          this.#kind = undefined;
-          this.#pendingReady?.reject(new Error("Relay transport replaced"));
+          this.#pendingReady?.reject(new Error("Relay connection replaced"));
           this.#pendingReady = undefined;
           this.#stopHeartbeat();
           this.#setState("connecting");
-          if (old !== undefined) await closeRelaySocket(old);
-          if (!current()) throw new Error("Relay transport selection superseded");
-          if (prepared.socket.readyState !== WebSocket.OPEN) throw new Error("Prepared Relay transport closed");
-          this.#socket = prepared.socket;
-          this.#kind = prepared.kind;
+          if (old !== undefined) await closeWebSocket(old);
+          if (!current()) throw new Error("Relay connection superseded");
+          if (socket.readyState !== WebSocket.OPEN) throw new Error("Prepared Relay connection closed");
+          this.#socket = socket;
           owned = true;
-          try { await this.#authenticate(prepared.socket, controller.signal); }
+          try { await this.#authenticate(socket, controller.signal); }
           catch (error) {
-            if (this.#socket === prepared.socket) {
+            if (this.#socket === socket) {
               this.#socket = undefined;
-              this.#kind = undefined;
               this.#stopHeartbeat();
             }
-            await closeRelaySocket(prepared.socket);
+            await closeWebSocket(socket);
             throw error;
           }
         });
         this.#handoff = handoff;
         await handoff;
-      } finally { if (!owned) await closeRelaySocket(prepared.socket); }
+      } finally { if (!owned) await closeWebSocket(socket); }
     })().finally(() => {
       if (this.#preparation === controller) {
         this.#preparation = undefined;
@@ -208,7 +218,7 @@ export class HostRelayClient {
     return operation;
   }
 
-  #authenticate(socket: RelaySocket, signal: AbortSignal): Promise<void> {
+  #authenticate(socket: WebSocket, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => pending.reject(new Error("Relay authentication timed out")), 10000);
@@ -235,14 +245,12 @@ export class HostRelayClient {
         pending.reject(new Error("Relay 连接在就绪前关闭"));
         if (this.#socket !== socket) return;
         this.#socket = undefined;
-        this.#kind = undefined;
         this.#stopHeartbeat();
         this.#setState(this.#stopped ? "closed" : "reconnecting");
         if (!this.#stopped && this.#preparation === undefined) this.#scheduleReconnect();
       });
       if (signal.aborted) { abort(); return; }
-      if (socket instanceof NativeQuicSocket) socket.activate();
-      else this.#startHeartbeat(socket);
+      this.#startHeartbeat(socket);
       try {
         socket.send(JSON.stringify({
           type: "runtime.authenticate", protocolVersion: PROTOCOL_VERSION,

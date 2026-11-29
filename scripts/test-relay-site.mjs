@@ -350,17 +350,6 @@ try {
   check("downloads opens an empty page from home",await page.locator('#design-demo').getAttribute('data-page')==='downloads' && (await page.locator('.demo-empty').textContent())==='暂无下载');
   await page.locator('[data-demo-action="back-home"]').click();
   await page.locator('[data-demo-action="tab"][data-page="settings"]').click();
-  await page.locator('[data-demo-action="protocol"]').click();
-  check("protocol explanations are hidden until requested",await page.locator('.demo-info-dialog').count()===0 && !(await page.locator('.demo-protocol-sheet').textContent()).includes('当前网络不支持'));
-  await page.locator('[data-demo-action="protocol-info"]').click();
-  check("QUIC info explains the connection consequence without selecting it",(await page.locator('.demo-info-dialog').textContent()).includes('当前网络不支持 QUIC 时无法连接'));
-  await page.locator('.demo-info-dialog [data-demo-action="protocol-info-close"]').click();
-  check("closing info preserves the draft protocol choice",await page.locator('[data-demo-action="protocol-choice"][data-value="auto"]').getAttribute('aria-checked')==='true');
-  await page.locator('[data-demo-action="protocol-choice"][data-value="ws"]').click();
-  check("protocol browse does not apply before confirmation",(await page.locator('.demo-setting-group').first().textContent()).includes('自动'));
-  await page.locator('[data-demo-action="protocol-apply"]').click();
-  check("protocol applies the explicit choice",(await page.locator('.demo-setting-group').first().textContent()).includes('WebSocket'));
-  await page.locator('[data-demo-action="notice-close"]').click();
   await page.locator('[data-demo-action="appearance-mode"][data-value="dark"]').click();await page.waitForTimeout(250);
   check("in-app appearance selects dark with real light and dark previews",await page.locator('html').getAttribute('data-ob')==='dark' && await page.locator('.demo-theme-preview[data-ob="light"]').evaluate(el=>globalThis.getComputedStyle(el).backgroundColor)!==await page.locator('.demo-theme-preview[data-ob="dark"]').evaluate(el=>globalThis.getComputedStyle(el).backgroundColor));
   await page.locator('[data-demo-action="appearance-material"][data-value="sage"]').click();await page.waitForTimeout(250);

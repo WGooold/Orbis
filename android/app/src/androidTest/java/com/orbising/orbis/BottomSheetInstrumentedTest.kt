@@ -34,30 +34,6 @@ import kotlin.math.roundToInt
 class BottomSheetInstrumentedTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
-    @Test fun protocolFooterFitsThePhysicalWindow() {
-        compose.setContent { OrbisTheme {
-            ProtocolChoiceSheet(RelayTransportMode.AUTO, true, {}, {})
-        } }
-        capture("protocol")
-        assertFullyVisible(compose.onNodeWithTag("relay-mode-WS"))
-        assertFullyVisible(compose.onNodeWithTag("protocol-apply"))
-    }
-
-    /** S67: the child dialog uses its own shell without closing or changing the parent selection. */
-    @Test fun quicInfoDialogKeepsTheProtocolSheetAndSelection() {
-        compose.setContent { OrbisTheme {
-            ProtocolChoiceSheet(RelayTransportMode.AUTO, true, {}, {})
-        } }
-        compose.onNodeWithTag("relay-mode-WS").performClick()
-        compose.onNodeWithTag("inline-info").performClick()
-        compose.onNodeWithText(L10n.tr("当前网络不支持 QUIC 时无法连接")).assertIsDisplayed()
-        capture("modal-lighting-quic-dialog").recycle()
-        compose.onNodeWithText(L10n.tr("知道了")).performClick()
-        compose.onNodeWithText(L10n.tr("当前网络不支持 QUIC 时无法连接")).assertDoesNotExist()
-        compose.onNodeWithTag("relay-mode-WS").assertIsSelected()
-        compose.onNodeWithTag("protocol-apply").assertIsEnabled()
-    }
-
     /** S67: the scrim must never catch a white outer edge; the actual face drives recessed controls. */
     @OptIn(ExperimentalMaterial3Api::class)
     @Test fun modalSheetUsesItsGroundAndCannotBrightenTheScrim() {

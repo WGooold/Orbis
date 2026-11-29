@@ -33,9 +33,8 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
-    onApplyProtocol: (RelayTransportMode) -> Unit, model: RemoteViewModel? = null,
+    model: RemoteViewModel? = null,
     onOpenAgent: () -> Unit = {}) {
-    var protocolOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
@@ -93,8 +92,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                             style = MaterialTheme.typography.labelMedium, color = color)
                     }
                 }
-                SettingsRow(L10n.tr("连接协议"), "", "settings-protocol", value = protocolName(state.relayTransportMode),
-                    minHeight = 56.dp, onClick = { protocolOpen = true })
                 }
             }
             SettingsGroup("Agent", padding = 8.dp, tag = "settings-agent-enablement") {
@@ -156,9 +153,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {
         voiceApiEnabled = it; voiceOpen = false
     }
-    if (protocolOpen) ProtocolChoiceSheet(state.relayTransportMode, state.hostId != null, { protocolOpen = false }) {
-        protocolOpen = false; onApplyProtocol(it)
-    }
     if (languageOpen) OrbisChoiceSheet(title = L10n.tr("语言"), onDismiss = { languageOpen = false }) {
         AppLanguage.entries.forEach { choice ->
             val label = when (choice) { AppLanguage.System -> L10n.tr("跟随手机"); AppLanguage.Chinese -> "简体中文"; AppLanguage.English -> "English" }
@@ -193,29 +187,6 @@ private fun SettingsRow(title: String, sub: String, tag: String, value: String? 
         value?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1, softWrap = false) }
         Icon(OrbisSymbols.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-    }
-}
-
-internal fun protocolName(mode: RelayTransportMode) = when (mode) {
-    RelayTransportMode.AUTO -> L10n.tr("自动")
-    RelayTransportMode.QUIC -> "QUIC"
-    RelayTransportMode.WS -> "WebSocket"
-}
-
-@Composable
-internal fun ProtocolChoiceSheet(current: RelayTransportMode, enabled: Boolean, onDismiss: () -> Unit,
-    onApply: (RelayTransportMode) -> Unit) {
-    var selected by remember(current) { mutableStateOf(current) }
-    OrbisChoiceSheet(L10n.tr("连接协议"), onDismiss) {
-        listOf(RelayTransportMode.AUTO, RelayTransportMode.QUIC, RelayTransportMode.WS).forEach { mode ->
-            ChoiceRow(protocolName(mode), "", selected == mode, "relay-mode-${mode.name}",
-                trailingContent = if (mode == RelayTransportMode.QUIC) {
-                    { InlineInfoButton(L10n.tr("当前网络不支持 QUIC 时无法连接"), "QUIC") }
-                } else null) { selected = mode }
-        }
-        NeumorphActionButton(text = if (selected == current) L10n.tr("当前使用") else L10n.tr("切换到 {0} 并重连", protocolName(selected)),
-            enabled = enabled && selected != current, modifier = Modifier.fillMaxWidth().testTag("protocol-apply"),
-            onClick = { onApply(selected) })
     }
 }
 

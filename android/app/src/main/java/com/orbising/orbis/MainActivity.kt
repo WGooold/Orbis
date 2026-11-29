@@ -3844,7 +3844,7 @@ internal fun StatusScreen(
     root: Boolean = false,
     onOpenAgent: () -> Unit = {},
 ) {
-    DesignSettingsScreen(state, onBack, root, model::setRelayTransportMode, model, onOpenAgent)
+    DesignSettingsScreen(state, onBack, root, model, onOpenAgent)
 }
 
 
@@ -4018,17 +4018,8 @@ internal fun connectionMethodTone(state: RemoteState): StatusTone = when (state.
     else -> StatusTone.Neutral
 }
 
-internal fun connectionProtocolText(state: RemoteState): String = when {
-    !state.e2eReady -> L10n.tr("暂不可用")
-    state.path == "lan" -> "WS"
-    else -> state.relayTransportKind?.name ?: L10n.tr("暂不可用")
-}
-
-internal fun relayTransportModeDescription(mode: RelayTransportMode): String = when (mode) {
-    RelayTransportMode.AUTO -> L10n.tr("自动模式使用 WS")
-    RelayTransportMode.WS -> L10n.tr("强制使用 WS")
-    RelayTransportMode.QUIC -> L10n.tr("强制使用 QUIC；准备失败时保留当前连接并报告错误")
-}
+internal fun connectionProtocolText(state: RemoteState): String =
+    if (state.e2eReady) "WS" else L10n.tr("暂不可用")
 
 internal fun connectionLatencyText(state: RemoteState): String =
     state.pathRttMs?.takeIf { state.e2eReady && it >= 0 }?.let { "$it ms" } ?: L10n.tr("暂不可用")
