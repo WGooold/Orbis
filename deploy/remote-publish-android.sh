@@ -140,13 +140,24 @@ PY
 } < "$scratch/urls"
 
 read_public_apk() {
-  local name="$1" hash="$2" url="$3"
+  local name="$1" hash="$2" advertised="$3" url="$site/downloads/$1"
+  # Read the complete APK on the canonical public host. The production host's
+  # route out to the CDN can be much slower than the public origin route.
   curl -fsSL --connect-timeout 15 --max-time 180 -H 'Cache-Control: no-cache' \
     "$url?sha256=$hash" -o "$scratch/$name"
   curl -fsSL --connect-timeout 15 --max-time 30 -H 'Cache-Control: no-cache' \
     "$url.sha256?sha256=$hash" -o "$scratch/$name.sha256"
   verify_apk "$scratch" "$name" "$hash"
   echo "Verified public Android file: $hash  $name ($url)"
+  if [[ "$advertised" != "$url" ]]; then
+    curl -fsSL --connect-timeout 15 --max-time 30 -H 'Cache-Control: no-cache' \
+      "$advertised.sha256?sha256=$hash" -o "$scratch/cdn-$name.sha256"
+    if ! cmp -s "$scratch/$name.sha256" "$scratch/cdn-$name.sha256"; then
+      echo "Advertised Android checksum differs from the canonical host: $advertised.sha256" >&2
+      return 1
+    fi
+    echo "Verified advertised Android checksum: $advertised.sha256"
+  fi
 }
 read_public_apk orbis.apk "$expected" "$primary_url"
 read_public_apk orbis-universal.apk "$expected_universal" "$universal_url"
