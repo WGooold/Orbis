@@ -138,6 +138,25 @@ export class OpenCodeBackend implements AgentBackend {
     return [...this.#records.values()].flatMap(record => record.runtime ? [record.runtime] : []);
   }
 
+  announce(runtimeId?: string): void {
+    if (!this.#ready || this.#closed) return;
+    const targets = runtimeId === undefined ? [...this.#records.values()]
+      : runtimeId.startsWith(OPENCODE_RUNTIME_PREFIX) && this.#records.has(runtimeId.slice(OPENCODE_RUNTIME_PREFIX.length))
+        ? [this.#records.get(runtimeId.slice(OPENCODE_RUNTIME_PREFIX.length))!] : [];
+    for (const record of targets) {
+      if (!record.runtime || record.closing) continue;
+      const id = record.runtime.runtimeId;
+      if (record.capabilities) this.options.onEvent(id, { type: "runtime.capabilities", capabilities: record.capabilities });
+      if (record.inboxKnown) this.#emitInboxSnapshot(record);
+      if (record.interactionsKnown) {
+        this.options.onEvent(id, { type: "interaction.snapshot", requests: [...record.interactions.values()].map(item => item.request) });
+      } else if (this.#attempt) {
+        record.full = true;
+        this.#schedule(record, this.#attempt);
+      }
+    }
+  }
+
   /** Match native Resume and the exact workspace; try the selected spelling for older App sessions too. */
   async latestSessionInDirectory(cwd: string): Promise<{ sessionId: string; directory: string; workspace: string } | undefined> {
     if (!isAbsolute(cwd)) throw new Error("OpenCode 工作区必须是绝对路径");
@@ -666,6 +685,16 @@ export class OpenCodeBackend implements AgentBackend {
       delivery: item.delivery === "steer" ? "steer" : "followUp", state });
   }
 
+  #emitInboxSnapshot(record: RecordState): void {
+    const items = [...record.inbox.values()].flatMap(item => item.payload.text ? [{
+      queueId: queueIdOf(item),
+      text: item.payload.text,
+      delivery: item.delivery === "steer" ? "steer" as const : "followUp" as const,
+      state: "accepted" as const,
+    }] : []);
+    this.options.onEvent(runtimeIdFor(record.nativeId), { type: "delivery.snapshot", items: items.slice(0, 256), complete: items.length <= 256 });
+  }
+
   #publishInbox(record: RecordState, inbox: Map<string, InboxUser>, delivered: ReadonlySet<string>): void {
     for (const [key, item] of record.inbox) if (!inbox.has(key) || delivered.has(key)) {
       if (delivered.has(key)) this.#finishInbox(record, key, "delivered");
@@ -677,6 +706,7 @@ export class OpenCodeBackend implements AgentBackend {
     }
     record.inbox = inbox;
     record.inboxKnown = true;
+    this.#emitInboxSnapshot(record);
   }
 
   #finishInbox(record: RecordState, inboxId: string, state: "delivered" | "cancelled", item = record.inbox.get(inboxId)): void {

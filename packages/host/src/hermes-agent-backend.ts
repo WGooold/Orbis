@@ -138,6 +138,19 @@ export class HermesAgentBackend implements AgentBackend {
     return [...this.#byRuntime.values()].map(session => this.#metadata(session));
   }
 
+  announce(runtimeId?: string): void {
+    if (!this.isReady()) return;
+    const targets = runtimeId === undefined ? [...this.#byRuntime.values()]
+      : this.#byRuntime.has(runtimeId) ? [this.#byRuntime.get(runtimeId)!] : [];
+    for (const session of targets) {
+      if (session.closing) continue;
+      const commands = session.modelOptions && !session.modelUnconfirmed ? session.modelOptions.commands : [];
+      this.#emit({ type: "runtime.capabilities", capabilities: { commands: this.#viewCommands(session, commands) } }, session.runtimeId);
+      this.#emit({ type: "delivery.snapshot", items: [], complete: true }, session.runtimeId);
+      session.interactions.snapshot();
+    }
+  }
+
   async readRunningSessions(): Promise<NativeRunningSession[]> {
     this.#assertReady();
     const result = await this.#request<{ scope?: unknown; sessions?: unknown }>("session.list", { scope: "live", limit: 200 }, 2_000);
@@ -998,7 +1011,8 @@ export class HermesAgentBackend implements AgentBackend {
     this.#recoverModelFence(session, snapshot, info);
     this.#publishMetadata(session);
     this.#emit({ type: "runtime.capabilities", capabilities: { commands: this.#viewCommands(session, []) } }, session.runtimeId);
-    session.interactions.adopt(snapshot.prompts, session.running ? session.executionGeneration : 0);
+    this.#emit({ type: "delivery.snapshot", items: [], complete: true }, session.runtimeId);
+    session.interactions.adopt(snapshot.prompts ?? [], session.running ? session.executionGeneration : 0);
     session.source.flushPending();
     // Catch notifications that arrived after the snapshot's native sequence but before map registration.
     if (this.#hasCapability("event-replay-v1")) {

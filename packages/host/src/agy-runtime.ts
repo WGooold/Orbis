@@ -222,6 +222,17 @@ export class AgyRuntime implements AgentBackend {
     const session = this.#active.get(runtimeId);
     if (session) this.#send(session, { type: "interaction.snapshot", requests: session.approvals.requests() });
   }
+  announce(runtimeId?: string): void {
+    const client = this.#client;
+    if (!client || this.#stopping) return;
+    const targets = runtimeId === undefined ? [...this.#active.values()]
+      : this.#active.has(runtimeId) ? [this.#active.get(runtimeId)!] : [];
+    for (const session of targets) {
+      this.#capabilities(session, client);
+      this.#send(session, { type: "delivery.snapshot", items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text, delivery, state, ...(error ? { error } : {}) })), complete: session.deliveries.size < 96 });
+      this.#send(session, { type: "interaction.snapshot", requests: session.approvals.requests() });
+    }
+  }
 
   async #checkDirectory(cwd: string): Promise<void> {
     if (!validCwd(cwd) || !await stat(cwd).then(s => s.isDirectory(), () => false)) throw new ActivationError("cwd_missing", "工作目录不可用");
@@ -326,7 +337,7 @@ export class AgyRuntime implements AgentBackend {
     this.#active.set(id, session);
     source.transaction(() => { source.reconcile(entries, entries.at(-1)?.entryId ?? null); source.setAvailability(true, true); });
     this.#publish(session);
-    this.#capabilities(session, client);
+    this.announce(id);
     this.onCatalogChange?.();
     return result;
   }
