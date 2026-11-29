@@ -311,6 +311,17 @@ export class OpenClawBackend implements AgentBackend {
     this.#resume.delete(ref.id); this.callbacks.catalog();
   }
 
+  announce(runtimeId?: string): void {
+    const targets = runtimeId === undefined ? [...this.#sessions.values()]
+      : this.#sessions.has(runtimeId) ? [this.#sessions.get(runtimeId)!] : [];
+    for (const session of targets) {
+      if (!session.announced || !this.#current(session)) continue;
+      this.callbacks.event(session.id, { type: "runtime.capabilities", capabilities: { commands: [exitViewCapability(session.viewGeneration)] } });
+      this.callbacks.event(session.id, { type: "delivery.snapshot", items: [], complete: true });
+      this.callbacks.event(session.id, { type: "interaction.snapshot", requests: [] });
+    }
+  }
+
   async #attach(ref: SessionRef): Promise<void> {
     const previous = this.#byKey.get(ref.key);
     if (previous?.closing) {
@@ -318,7 +329,7 @@ export class OpenClawBackend implements AgentBackend {
       return this.#attach(ref);
     }
     if (previous?.ref.id === ref.id && previous.announced) {
-      this.#resume.delete(ref.id); this.callbacks.online(this.#metadata(previous)); return;
+      this.#resume.delete(ref.id); this.callbacks.online(this.#metadata(previous)); this.announce(previous.id); return;
     }
     if (previous) this.#detach(previous, "OpenClaw session identity changed");
     if (this.#sessions.size >= ACTIVE_LIMIT) throw new Error("OpenClaw active session limit reached");
@@ -339,7 +350,7 @@ export class OpenClawBackend implements AgentBackend {
       session.source.flushPending();
       session.announced = true; this.#resume.delete(ref.id);
       this.callbacks.online(this.#metadata(session));
-      this.callbacks.event(id, { type: "runtime.capabilities", capabilities: { commands: [exitViewCapability(session.viewGeneration)] } });
+      this.announce(id);
       this.#hidden.delete(ref.nativeId);
     } catch (error) { this.#detach(session, "OpenClaw session could not be confirmed"); throw error; }
   }

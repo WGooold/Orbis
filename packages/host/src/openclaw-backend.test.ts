@@ -273,3 +273,30 @@ test("does not revive an OpenClaw view for the old run but adopts a new active r
     expect(f.runtimes[1]?.sessionId).toBe(runtime.sessionId);
   } finally { await f.backend.stop(); }
 });
+
+test("announces authoritative capabilities, delivery, and interaction snapshots on attach and replay", async () => {
+  const f = await fixture((method, args) => {
+    if (method === "sessions.list") return { sessions: args.archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") return page([]);
+    return {};
+  });
+  try {
+    const [entry] = await f.backend.catalog();
+    await f.backend.activate({ type: "resume", sessionId: entry!.sessionId });
+    const runtime = f.runtimes[0]!;
+    expect(f.events).toContainEqual({ type: "delivery.snapshot", items: [], complete: true });
+    expect(f.events).toContainEqual({ type: "interaction.snapshot", requests: [] });
+
+    f.events.length = 0;
+    f.backend.announce(runtime.runtimeId);
+    expect(f.events.map(event => event.type)).toEqual(["runtime.capabilities", "delivery.snapshot", "interaction.snapshot"]);
+
+    f.events.length = 0;
+    f.backend.announce();
+    expect(f.events.map(event => event.type)).toEqual(["runtime.capabilities", "delivery.snapshot", "interaction.snapshot"]);
+
+    f.events.length = 0;
+    f.backend.announce("openclaw:unknown");
+    expect(f.events).toEqual([]);
+  } finally { await f.backend.stop(); }
+});

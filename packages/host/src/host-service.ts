@@ -1858,6 +1858,7 @@ export class HostService {
       for (const kind of DSH_KINDS) if (this.#dsh[kind].runtime?.ownsRuntime(runtimeId)) this.#dsh[kind].runtime!.announce();
       for (const runtime of Object.values(this.#kimi)) if (runtime?.ownsRuntime(runtimeId)) runtime.announce();
       if (this.#claudeBackend.ownsRuntime(runtimeId)) this.#claudeBackend.announce(runtimeId);
+      if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
     }
     if (request.runtimeId && request.domains?.includes("records")) this.#agentFacts.refreshRecords(request.runtimeId);
     const registry = compact ? this.#compactState.ensure(scope) : this.#agentStateRegistry;
@@ -2303,6 +2304,7 @@ export class HostService {
         for (const threadId of backend.activeThreadIds()) backend.announce(threadId);
       for (const kind of DSH_KINDS) this.#dsh[kind].runtime?.announce();
       this.#claudeBackend.announce();
+      this.#openClaw?.announce();
       for (const { runtimeId, event } of this.#loopback?.runtimeCapabilities() ?? []) {
         if (this.#compactStateSubscriptions.owns(deviceId, runtimeId, "capabilities")) continue;
         this.#sendToDeviceOn(deviceId, kind, { type: "runtime.event", protocolVersion: PROTOCOL_VERSION, runtimeId,
@@ -3105,6 +3107,7 @@ export class HostService {
       }
       if (allowsAgent(after, DSH_DESKTOP_KIND)) this.#dsh.dshDesktop.runtime?.announce();
       for (const kind of KIMI_KINDS) if (allowsAgent(after, kind)) this.#kimi[kind]?.announce();
+      if (allowsAgent(after, OPENCLAW_KIND)) this.#openClaw?.announce();
       return;
     }
     if (message.type === "agent.enablement.read" || message.type === "agent.enablement.write") {
