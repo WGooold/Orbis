@@ -12,15 +12,16 @@ const PLATFORM_WORKFLOWS = {
 };
 
 export function buildReleasePlan(options) {
-  const { tag, sha, platforms = ["windows", "macos", "linux"], deployRelay = true, androidReleaseTag, androidApkSha256 } = options;
+  const { tag, sha, platforms = ["windows", "macos", "linux"], deployRelay = true, androidReleaseTag, androidApkSha256, androidUniversalApkSha256 } = options;
   if (!/^v\d+\.\d+\.\d+$/u.test(tag ?? "")) throw new Error("Expected --tag vX.Y.Z");
   if (!/^[a-f0-9]{40}$/iu.test(sha ?? "")) throw new Error("Expected 40-char --sha");
   const selected = [...new Set(platforms)];
   if (!selected.length || selected.some(item => !(item in PLATFORM_WORKFLOWS))) {
     throw new Error("Select at least one valid platform: windows, macos, linux, android");
   }
-  if (Boolean(androidReleaseTag) !== Boolean(androidApkSha256)) {
-    throw new Error("Pass both --android-release-tag and --android-apk-sha256 together");
+  const androidInputs = [Boolean(androidReleaseTag), Boolean(androidApkSha256), Boolean(androidUniversalApkSha256)];
+  if (androidInputs.some(Boolean) && !androidInputs.every(Boolean)) {
+    throw new Error("Pass --android-release-tag, --android-apk-sha256, and --android-universal-apk-sha256 together");
   }
   return {
     tag,
@@ -30,6 +31,7 @@ export function buildReleasePlan(options) {
     deployRelay,
     androidReleaseTag: androidReleaseTag ?? null,
     androidApkSha256: androidApkSha256 ?? null,
+    androidUniversalApkSha256: androidUniversalApkSha256 ?? null,
   };
 }
 
@@ -73,6 +75,7 @@ async function main() {
       "no-relay-deploy": { type: "boolean", default: false },
       "android-release-tag": { type: "string" },
       "android-apk-sha256": { type: "string" },
+      "android-universal-apk-sha256": { type: "string" },
       "dry-run": { type: "boolean", default: false },
     },
   });
@@ -84,6 +87,7 @@ async function main() {
     deployRelay: !values["no-relay-deploy"],
     androidReleaseTag: values["android-release-tag"],
     androidApkSha256: values["android-apk-sha256"],
+    androidUniversalApkSha256: values["android-universal-apk-sha256"],
   });
   if (values["dry-run"]) {
     console.log(JSON.stringify(plan, null, 2));
@@ -118,7 +122,11 @@ async function main() {
     if (runIds.macos) deployArgs.push("-f", `macos_build_run_id=${runIds.macos}`);
     if (runIds.linux) deployArgs.push("-f", `linux_build_run_id=${runIds.linux}`);
     if (plan.androidReleaseTag) {
-      deployArgs.push("-f", `android_release_tag=${plan.androidReleaseTag}`, "-f", `android_apk_sha256=${plan.androidApkSha256}`);
+      deployArgs.push(
+        "-f", `android_release_tag=${plan.androidReleaseTag}`,
+        "-f", `android_apk_sha256=${plan.androidApkSha256}`,
+        "-f", `android_universal_apk_sha256=${plan.androidUniversalApkSha256}`,
+      );
     }
     const deployAt = Date.now();
     gh(deployArgs);

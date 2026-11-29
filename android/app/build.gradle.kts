@@ -90,6 +90,20 @@ android {
         }
     }
 
+    // Release builds emit both an arm64-v8a primary APK (orbis.apk) and a universal
+    // compatibility APK (orbis-universal.apk) with identical versionCode/versionName/signing.
+    // Keep debug builds single-APK so existing local debug/smoke scripts keep app-debug.apk.
+    val enableAbiSplits = providers.gradleProperty("orbisAbiSplits").orNull == "true" ||
+        gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+    splits {
+        abi {
+            isEnable = enableAbiSplits
+            reset()
+            include("arm64-v8a")
+            isUniversalApk = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

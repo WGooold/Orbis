@@ -26,11 +26,15 @@ on:
         required: false
         type: string
       android_release_tag:
-        description: 'Optional GitHub release containing verified orbis.apk and orbis.apk.sha256 assets'
+        description: 'Optional GitHub release containing verified orbis.apk, orbis-universal.apk and .sha256 assets'
         required: false
         type: string
       android_apk_sha256:
-        description: 'Required SHA-256 of the locally verified APK when publishing Android'
+        description: 'Required SHA-256 of the verified arm64-v8a primary APK (orbis.apk) when publishing Android'
+        required: false
+        type: string
+      android_universal_apk_sha256:
+        description: 'Required SHA-256 of the verified universal compatibility APK (orbis-universal.apk) when publishing Android'
         required: false
         type: string
 
@@ -98,6 +102,7 @@ jobs:
       LINUX_BUILD_RUN: ${{ inputs.linux_build_run_id }}
       ANDROID_RELEASE_TAG: ${{ inputs.android_release_tag }}
       ANDROID_APK_SHA256: ${{ inputs.android_apk_sha256 }}
+      ANDROID_UNIVERSAL_APK_SHA256: ${{ inputs.android_universal_apk_sha256 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -225,42 +230,59 @@ jobs:
           PY
 
       - name: Download and verify requested Android release
-        if: inputs.android_release_tag != '' || inputs.android_apk_sha256 != ''
+        if: inputs.android_release_tag != '' || inputs.android_apk_sha256 != '' || inputs.android_universal_apk_sha256 != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$ANDROID_RELEASE_TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]
           [[ "$ANDROID_APK_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$ANDROID_UNIVERSAL_APK_SHA256" =~ ^[a-f0-9]{64}$ ]]
           mkdir -p /tmp/orbis-android-artifact
           gh release download "$ANDROID_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern orbis.apk --pattern orbis.apk.sha256 --dir /tmp/orbis-android-artifact
+            --pattern orbis.apk --pattern orbis.apk.sha256 \
+            --pattern orbis-universal.apk --pattern orbis-universal.apk.sha256 \
+            --dir /tmp/orbis-android-artifact
           python3 - <<'PY'
           from pathlib import Path
-          import hashlib, json, os, zipfile
+          import hashlib, json, os, re, subprocess, zipfile
           root = Path('/tmp/orbis-android-artifact')
-          apk = root / 'orbis.apk'
-          expected = os.environ['ANDROID_APK_SHA256']
-          assert hashlib.sha256(apk.read_bytes()).hexdigest() == expected, 'APK hash mismatch'
-          assert (root / 'orbis.apk.sha256').read_text().split() == [expected, 'orbis.apk'], 'Invalid checksum file'
-          with zipfile.ZipFile(apk) as archive:
-              assert 'AndroidManifest.xml' in archive.namelist(), 'Missing Android manifest'
-              assert 'classes.dex' in archive.namelist(), 'Missing Android code'
-          import re, subprocess
           aapt = Path(os.environ['ANDROID_HOME']) / 'build-tools' / '35.0.0' / 'aapt'
-          badging = subprocess.check_output([str(aapt), 'dump', 'badging', str(apk)], text=True)
-          package = next(line for line in badging.splitlines() if line.startswith('package:'))
-          version = re.search(r"versionName='([^']+)'", package).group(1)
-          version_code = int(re.search(r"versionCode='([0-9]+)'", package).group(1))
-          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), 'Invalid Android versionName'
-          assert version_code > 0, 'Invalid Android versionCode'
+          expected_arm64 = os.environ['ANDROID_APK_SHA256']
+          expected_univ = os.environ['ANDROID_UNIVERSAL_APK_SHA256']
+          def verify(name, expected, expect_arm64_only):
+              apk = root / name
+              assert hashlib.sha256(apk.read_bytes()).hexdigest() == expected, f'{name} hash mismatch'
+              assert (root / f'{name}.sha256').read_text().split() == [expected, name], f'Invalid checksum file: {name}'
+              with zipfile.ZipFile(apk) as archive:
+                  names = archive.namelist()
+                  assert 'AndroidManifest.xml' in names, f'Missing Android manifest in {name}'
+                  assert 'classes.dex' in names, f'Missing Android code in {name}'
+                  abis = sorted({n.split('/')[1] for n in names if n.startswith('lib/') and len(n.split('/')) >= 3})
+              if expect_arm64_only:
+                  assert abis == ['arm64-v8a'], f'{name} must contain only arm64-v8a, got {abis}'
+              else:
+                  assert {'arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'}.issubset(abis), f'{name} missing ABIs: {abis}'
+              badging = subprocess.check_output([str(aapt), 'dump', 'badging', str(apk)], text=True)
+              package = next(line for line in badging.splitlines() if line.startswith('package:'))
+              app_id = re.search(r"name='([^']+)'", package).group(1)
+              version = re.search(r"versionName='([^']+)'", package).group(1)
+              version_code = int(re.search(r"versionCode='([0-9]+)'", package).group(1))
+              assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), f'Invalid Android versionName: {version}'
+              assert version_code > 0, f'Invalid Android versionCode: {version_code}'
+              return (app_id, version, version_code)
+          meta_arm64 = verify('orbis.apk', expected_arm64, True)
+          meta_univ = verify('orbis-universal.apk', expected_univ, False)
+          assert meta_arm64 == meta_univ, f'Dual APK metadata mismatch: {meta_arm64} vs {meta_univ}'
+          _, version, version_code = meta_arm64
           (root / 'orbis.apk.version.json').write_text(json.dumps({
-              'version': version, 'versionCode': version_code, 'sha256': expected,
+              'version': version, 'versionCode': version_code, 'sha256': expected_arm64, 'universalSha256': expected_univ,
           }, separators=(',', ':')) + '\n')
           with open(os.environ['GITHUB_ENV'], 'a') as env:
               env.write(f'ANDROID_APP_VERSION={version}\nANDROID_APP_VERSION_CODE={version_code}\n')
-          print(f'Verified Android APK version: {version} ({version_code})')
-          print('Verified Android APK SHA-256: ' + expected)
+          print(f'Verified dual Android APKs: {version} ({version_code})')
+          print('Verified orbis.apk (arm64-v8a) SHA-256: ' + expected_arm64)
+          print('Verified orbis-universal.apk SHA-256: ' + expected_univ)
           PY
 
       - name: 准备 SSH
@@ -284,7 +306,8 @@ jobs:
           set -euo pipefail
           deployed="$(ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             "$TARGET" "cat $APP_DIR/shared/deployed-commit 2>/dev/null || true" | tr -d '\r\n')"
-          if [[ "$deployed" == "$RELEASE" && -z "$WINDOWS_BUILD_RUN" && -z "$MACOS_BUILD_RUN" && -z "$LINUX_BUILD_RUN" && -z "$ANDROID_RELEASE_TAG" ]]; then
+          # Android is switched independently below; do not restart an already current Relay.
+          if [[ "$deployed" == "$RELEASE" && -z "$WINDOWS_BUILD_RUN" && -z "$MACOS_BUILD_RUN" && -z "$LINUX_BUILD_RUN" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "expected_commit=$RELEASE" >> "$GITHUB_OUTPUT"
             echo "服务器已经是 $RELEASE，跳过构建与切换。"
@@ -394,8 +417,9 @@ jobs:
           scp -P "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             /tmp/orbis-android-artifact/orbis.apk /tmp/orbis-android-artifact/orbis.apk.sha256 \
+            /tmp/orbis-android-artifact/orbis-universal.apk /tmp/orbis-android-artifact/orbis-universal.apk.sha256 \
             /tmp/orbis-android-artifact/orbis.apk.version.json \
             "$TARGET:$remote_dir/"
           ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            "$TARGET" "bash -s -- '$ANDROID_APK_SHA256' '$ANDROID_APP_VERSION' '$ANDROID_APP_VERSION_CODE'" < deploy/remote-publish-android.sh
+            "$TARGET" "bash -s -- '$ANDROID_APK_SHA256' '$ANDROID_APP_VERSION' '$ANDROID_APP_VERSION_CODE' '$ANDROID_UNIVERSAL_APK_SHA256'" < deploy/remote-publish-android.sh

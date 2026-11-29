@@ -192,6 +192,13 @@ function renderApp(platform) {
   link.href = url;
   link.textContent = "下载 Android 版";
   container.append(link);
+  if (typeof siteData.androidUniversal === "string" && /^https:\/\//.test(siteData.androidUniversal)) {
+    const compat = document.createElement("a");
+    compat.className = "button";
+    compat.href = siteData.androidUniversal;
+    compat.textContent = "通用兼容版（其他架构）";
+    container.append(compat);
+  }
 }
 
 async function loadDownloads() {

@@ -283,7 +283,9 @@ describe("Relay web console", () => {
     await writeFile(join(directory, unlistedName), "not released");
     await writeFile(join(directory, `${unlistedName}.sha256`), `${"e".repeat(64)}  ${unlistedName}`);
     await writeFile(join(directory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.48", versionCode: 49, sha256: "c".repeat(64) }));
-    await writeFile(join(androidDirectory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.49", versionCode: 50, sha256: "b".repeat(64) }));
+    const androidMetadataPath = join(androidDirectory, "orbis.apk.version.json");
+    const androidMetadata = { version: "0.1.63", versionCode: 64, sha256: "b".repeat(64) };
+    await writeFile(androidMetadataPath, JSON.stringify({ ...androidMetadata, universalSha256: "2".repeat(64) }));
     await writeFile(join(directory, "secret.env"), "never served");
     relay = await createRelayServer({ downloadsDir: directory, androidDownloadsDir: androidDirectory });
     const base = relay.url.replace("ws:", "http:");
@@ -298,20 +300,38 @@ describe("Relay web console", () => {
         { name: macName, url: `downloads/${macName}`, checksumUrl: `downloads/${macName}.sha256` },
         { name: intelName, url: `downloads/${intelName}`, checksumUrl: `downloads/${intelName}.sha256` },
       ],
-      androidVersion: "0.1.49",
-      androidVersionCode: 50,
+      // SITE-ANDROID-DUAL-01: both package URLs and digests come from the active Android release.
+      android: "https://orbising.com/downloads/orbis.apk",
+      androidUniversal: "https://orbising.com/downloads/orbis-universal.apk",
+      androidVersion: "0.1.63",
+      androidVersionCode: 64,
       androidSha256: "b".repeat(64),
+      androidUniversalSha256: "2".repeat(64),
       // SITE-IOS-01: the public invitation is published through the same site API as other platforms.
       ios: "https://testflight.apple.com/join/9zGP1NZX",
     });
     expect(await fetch(`${base}/downloads/${linuxName}`).then(response => response.text())).toBe("Linux CLI artifact");
     expect((await fetch(`${base}/downloads/${linuxWithoutChecksum}`)).status).toBe(404);
-    await writeFile(join(androidDirectory, "orbis.apk.version.json"), JSON.stringify({ version: "0.1.49", versionCode: 50, sha256: "b".repeat(64), untrusted: true }));
+    // Rolling back to a legacy single-package release must not advertise a compatibility APK.
+    const legacyMetadata = { version: "0.1.62", versionCode: 63, sha256: "3".repeat(64) };
+    await writeFile(androidMetadataPath, JSON.stringify(legacyMetadata));
     await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
-      androidVersion: null,
-      androidVersionCode: null,
-      androidSha256: null,
+      androidVersion: legacyMetadata.version,
+      androidVersionCode: legacyMetadata.versionCode,
+      androidSha256: legacyMetadata.sha256,
+      androidUniversal: null,
+      androidUniversalSha256: null,
     });
+    for (const invalid of [{ universalSha256: "not-a-sha256" }, { untrusted: true }]) {
+      await writeFile(androidMetadataPath, JSON.stringify({ ...androidMetadata, ...invalid }));
+      await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+        androidVersion: null,
+        androidVersionCode: null,
+        androidSha256: null,
+        androidUniversal: null,
+        androidUniversalSha256: null,
+      });
+    }
     expect((await fetch(`${base}/assets/admin.js`)).headers.get("content-type")).toContain("javascript");
     // The cinematic homepage must work under the same strict CSP and finite asset allowlist.
     const homepage = await fetch(base).then(response => response.text());

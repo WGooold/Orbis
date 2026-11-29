@@ -166,6 +166,7 @@ const AndroidReleaseMetadataSchema = z.strictObject({
   version: z.string().regex(/^\d+\.\d+\.\d+$/),
   versionCode: z.number().int().positive(),
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  universalSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
 // Linux assets are installed by the checked release staging path. Do not expose arbitrary files.
@@ -222,10 +223,12 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
         macos,
         linux,
         android: "https://orbising.com/downloads/orbis.apk",
+        androidUniversal: androidRelease?.universalSha256 ? "https://orbising.com/downloads/orbis-universal.apk" : null,
         ios: "https://testflight.apple.com/join/9zGP1NZX",
         androidVersion: androidRelease?.version ?? null,
         androidVersionCode: androidRelease?.versionCode ?? null,
         androidSha256: androidRelease?.sha256 ?? null,
+        androidUniversalSha256: androidRelease?.universalSha256 ?? null,
       });
       return true;
     }

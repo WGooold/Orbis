@@ -126,6 +126,21 @@ describe("public site download cards and device recommendation", () => {
     expect(appLinks[0]!.textContent).toBe("下载 Android 版");
   });
 
+  // SITE-ANDROID-DUAL-01: the primary link stays first; show a compatibility link only when published.
+  it("offers the Android compatibility APK without replacing the primary download", async () => {
+    const nav = { userAgent: "Mozilla/5.0 (Linux; Android 15)", platform: "Linux armv8l" };
+    const androidUniversal = "https://orbising.com/downloads/orbis-universal.apk";
+    const el = await runDownloads(nav, { ...sampleSiteData, androidUniversal });
+    expect(el["app-downloads"]!.children).toMatchObject([
+      { href: sampleSiteData.android, textContent: "下载 Android 版" },
+      { href: androidUniversal, textContent: "通用兼容版（其他架构）" },
+    ]);
+    for (const unavailable of [null, "http://orbising.com/downloads/orbis-universal.apk"]) {
+      const fallback = await runDownloads(nav, { ...sampleSiteData, androidUniversal: unavailable });
+      expect(fallback["app-downloads"]!.children).toMatchObject([{ href: sampleSiteData.android }]);
+    }
+  });
+
   it("recommends and selects the matching platform for Windows, macOS Silicon, Android, and iOS", async () => {
     const macArm = await runDownloads({
       userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",

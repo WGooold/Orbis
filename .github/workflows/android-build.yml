@@ -58,28 +58,57 @@ jobs:
           trap 'rm -f "$keystore"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$keystore"
           ORG_GRADLE_PROJECT_ORBIS_RELEASE_STORE_FILE="$keystore" sh ./gradlew --parallel --max-workers=4 :app:assembleRelease
-      - name: Verify signature and stage artifact
+      - name: Verify signature, ABIs, and stage dual APK artifacts
         run: |
           set -euo pipefail
-          apk=android/app/build/outputs/apk/release/app-release.apk
+          arm64_apk=android/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          universal_apk=android/app/build/outputs/apk/release/app-universal-release.apk
+          test -f "$arm64_apk"
+          test -f "$universal_apk"
           build_tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           echo "apksigner from $build_tools"
-          "$build_tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs.txt"
-          # 行前缀随 build-tools 版本变化（`Signer #1 certificate …` / `V2 Signer: certificate …`），
-          # 只认指纹本身：所有签名者去重后必须恰好是一个、且等于发版证书。
-          digests=$(grep -oE 'certificate SHA-256 digest: [a-f0-9]{64}' "$RUNNER_TEMP/certs.txt" | awk '{print $NF}' | sort -u || true)
-          signers=$(printf '%s' "$digests" | grep -c . || true)
-          digest=$digests
-          if [ "$signers" != 1 ] || [ "$digest" != "$ORBIS_RELEASE_CERT_SHA256" ]; then
-            # 证书指纹是公开信息；打出来才看得出是签错了还是输出格式变了。
-            echo "Unexpected signing certificate: ${digest:-<none>} (signers=$signers)"
-            cat "$RUNNER_TEMP/certs.txt"
-            exit 1
-          fi
+          verify_apk_sig() {
+            local apk="$1"
+            "$build_tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/certs.txt"
+            # 行前缀随 build-tools 版本变化（`Signer #1 certificate …` / `V2 Signer: certificate …`），
+            # 只认指纹本身：所有签名者去重后必须恰好是一个、且等于发版证书。
+            local digests signers
+            digests=$(grep -oE 'certificate SHA-256 digest: [a-f0-9]{64}' "$RUNNER_TEMP/certs.txt" | awk '{print $NF}' | sort -u || true)
+            signers=$(printf '%s' "$digests" | grep -c . || true)
+            if [ "$signers" != 1 ] || [ "$digests" != "$ORBIS_RELEASE_CERT_SHA256" ]; then
+              echo "Unexpected signing certificate for $apk: ${digests:-<none>} (signers=$signers)"
+              cat "$RUNNER_TEMP/certs.txt"
+              exit 1
+            fi
+          }
+          verify_apk_sig "$arm64_apk"
+          verify_apk_sig "$universal_apk"
+          python3 - "$arm64_apk" "$universal_apk" "$build_tools/aapt" <<'PY'
+          import re, subprocess, sys, zipfile
+          arm64_apk, universal_apk, aapt = sys.argv[1:4]
+          def abis(path):
+              with zipfile.ZipFile(path) as z:
+                  return sorted({n.split('/')[1] for n in z.namelist() if n.startswith('lib/') and len(n.split('/')) >= 3})
+          def badging(path):
+              out = subprocess.check_output([aapt, 'dump', 'badging', path], text=True)
+              pkg = next(line for line in out.splitlines() if line.startswith('package:'))
+              name = re.search(r"name='([^']+)'", pkg).group(1)
+              ver = re.search(r"versionName='([^']+)'", pkg).group(1)
+              code = int(re.search(r"versionCode='([0-9]+)'", pkg).group(1))
+              return (name, ver, code)
+          arm64_abis = abis(arm64_apk)
+          universal_abis = abis(universal_apk)
+          assert arm64_abis == ['arm64-v8a'], f'Expected arm64-v8a only, got {arm64_abis}'
+          assert set(['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']).issubset(universal_abis), f'Universal APK missing ABIs: {universal_abis}'
+          b_arm64, b_univ = badging(arm64_apk), badging(universal_apk)
+          assert b_arm64 == b_univ, f'Metadata mismatch: arm64={b_arm64} universal={b_univ}'
+          print(f'Verified dual APKs: {b_arm64}, arm64_abis={arm64_abis}, universal_abis={universal_abis}')
+          PY
           mkdir -p .artifacts/android
-          cp "$apk" .artifacts/android/orbis.apk
-          (cd .artifacts/android && sha256sum orbis.apk > orbis.apk.sha256)
-          cat .artifacts/android/orbis.apk.sha256
+          cp "$arm64_apk" .artifacts/android/orbis.apk
+          cp "$universal_apk" .artifacts/android/orbis-universal.apk
+          (cd .artifacts/android && sha256sum orbis.apk > orbis.apk.sha256 && sha256sum orbis-universal.apk > orbis-universal.apk.sha256)
+          cat .artifacts/android/orbis.apk.sha256 .artifacts/android/orbis-universal.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: Orbis-android
@@ -87,6 +116,8 @@ jobs:
           path: |
             .artifacts/android/orbis.apk
             .artifacts/android/orbis.apk.sha256
+            .artifacts/android/orbis-universal.apk
+            .artifacts/android/orbis-universal.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: Orbis-android-symbols

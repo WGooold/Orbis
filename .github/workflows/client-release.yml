@@ -51,7 +51,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag' }
+          $androidOnly = $env:RELEASE_TAG -cmatch '^android-v([0-9]+\.[0-9]+\.[0-9]+)$'
+          if ($androidOnly) {
+            $androidVersion = $Matches[1]
+            if (!$env:ANDROID_BUILD_RUN -or $env:WINDOWS_BUILD_RUN -or $env:MACOS_BUILD_RUN -or $env:LINUX_BUILD_RUN) {
+              throw 'An Android release tag requires only an Android build run'
+            }
+          } elseif ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Invalid release tag'
+          }
           if (!$env:WINDOWS_BUILD_RUN -and !$env:MACOS_BUILD_RUN -and !$env:LINUX_BUILD_RUN -and !$env:ANDROID_BUILD_RUN) { throw 'At least one platform build run is required' }
           if ($env:WINDOWS_BUILD_RUN -and $env:WINDOWS_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid Windows build run ID' }
           if ($env:MACOS_BUILD_RUN -and $env:MACOS_BUILD_RUN -notmatch '^[0-9]+$') { throw 'Invalid macOS build run ID' }
@@ -89,11 +97,17 @@ jobs:
           }
           $release = gh release view $env:RELEASE_TAG --json isDraft | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or !$release.isDraft) { throw 'Expected an existing draft release' }
-          $cmake = (git show "${env:RELEASE_TAG}:packages/windows-host/CMakeLists.txt") -join "`n"
-          if ($LASTEXITCODE -ne 0 -or $cmake -notmatch 'project\(OrbisHost VERSION ([0-9]+\.[0-9]+\.[0-9]+) ') { throw 'Host version not found in release source' }
-          $version = $Matches[1]
-          if ("v$version" -ne $env:RELEASE_TAG) { throw 'Host version and tag differ' }
-          "HOST_VERSION=$version" >> $env:GITHUB_ENV
+          if ($androidOnly) {
+            $gradle = (git show "${commit}:android/app/build.gradle.kts") -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $gradle -notmatch '(?m)^\s*versionName = "([0-9]+\.[0-9]+\.[0-9]+)"\s*$') { throw 'Android version not found in release source' }
+            if ($Matches[1] -ne $androidVersion) { throw 'Android version and tag differ' }
+          } else {
+            $cmake = (git show "${commit}:packages/windows-host/CMakeLists.txt") -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $cmake -notmatch 'project\(OrbisHost VERSION ([0-9]+\.[0-9]+\.[0-9]+) ') { throw 'Host version not found in release source' }
+            $version = $Matches[1]
+            if ("v$version" -ne $env:RELEASE_TAG) { throw 'Host version and tag differ' }
+            "HOST_VERSION=$version" >> $env:GITHUB_ENV
+          }
           Write-Output "Verified release source: $commit"
       - uses: actions/download-artifact@v4
         if: inputs.windows_build_run_id != ''
@@ -146,10 +160,14 @@ jobs:
           # APK 的签名证书已在 Android build 里按固定指纹核对过；这里核对它没被换掉。
           $uploads = @()
           if ($env:ANDROID_BUILD_RUN) {
-            $apkHash = (Get-FileHash android-release/orbis.apk -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ((Get-Content android-release/orbis.apk.sha256 -Raw).Trim() -ne "$apkHash  orbis.apk") { throw 'Android checksum mismatch' }
-            Write-Output "Verified orbis.apk SHA-256: $apkHash"
-            $uploads += @((Resolve-Path android-release/orbis.apk).Path, (Resolve-Path android-release/orbis.apk.sha256).Path)
+            foreach ($apkName in @('orbis.apk', 'orbis-universal.apk')) {
+              $apkPath = "android-release/$apkName"
+              $sumPath = "android-release/$apkName.sha256"
+              $apkHash = (Get-FileHash $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ((Get-Content $sumPath -Raw).Trim() -ne "$apkHash  $apkName") { throw "Android checksum mismatch: $apkName" }
+              Write-Output "Verified $apkName SHA-256: $apkHash"
+              $uploads += @((Resolve-Path $apkPath).Path, (Resolve-Path $sumPath).Path)
+            }
           }
           $names = @()
           $roots = @()
@@ -189,5 +207,9 @@ jobs:
       - name: Publish verified release
         shell: pwsh
         run: |
-          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($env:RELEASE_TAG.StartsWith('android-v')) {
+            gh release edit $env:RELEASE_TAG --draft=false --latest=false
+          } else {
+            gh release edit $env:RELEASE_TAG --draft=false --latest
+          }
           if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
