@@ -331,6 +331,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
 
         const auto item = [window](const QString &name) { return findVisualItem(window->contentItem(), name); };
+        // The ready reply can be applied before the fixture's initial status batch.
+        // Observe that baseline before injecting the next status, so it cannot overwrite the test input.
+        QTRY_VERIFY_WITH_TIMEOUT(item("overviewAgentRow-codexDesktop")
+                                 && item("overviewAgentRow-codexDesktop")->property("sessions").toInt() == 4, 10000);
         const QPointer<QQuickItem> row = item("overviewAgentRow-codexDesktop");
         const QPointer<QQuickItem> chip = item("overviewDevice-phone-1");
         const QPointer<QQuickItem> card = item("deviceCard-phone-1");
@@ -347,7 +351,9 @@ private slots:
         auto enablement = QJsonObject::fromVariantMap(controller.agentEnablement());
         enablement.insert("revision", enablement.value("revision").toInt() + 1);
         controller.applyAgentEnablement(enablement);
-        QCoreApplication::processEvents();
+        // Wait for the new bindings without relaxing the assertions on delegate identity.
+        QTRY_VERIFY_WITH_TIMEOUT(row && chip && row->property("sessions").toInt() == 5
+                                 && chip->property("path").toString() == QString("lan"), 1500);
         QVERIFY(row && chip && card && rail);
         QCOMPARE(item("overviewAgentRow-codexDesktop"), row.data());
         QCOMPARE(item("overviewDevice-phone-1"), chip.data());
