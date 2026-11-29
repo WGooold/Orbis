@@ -27,6 +27,8 @@ class MockElement {
   };
   constructor(tag = "div") { this.tag = tag; }
   setAttribute(name: string, value: string) { this.attributes[name] = value; }
+  getAttribute(name: string) { return this.attributes[name]; }
+  removeAttribute(name: string) { delete this.attributes[name]; }
   addEventListener(name: string, fn: (event: any) => void) { this.events[name] = fn; }
   append(...items: Array<MockElement | string>) { this.children.push(...items); }
   replaceChildren(...items: Array<MockElement | string>) { this.children = [...items]; }
@@ -57,6 +59,11 @@ const sampleSiteData = {
 
 async function runDownloads(nav: Record<string, any>, apiData: any = sampleSiteData) {
   const elements: Record<string, MockElement> = {
+    "primary-download": new MockElement("a"),
+    "primary-download-label": new MockElement("span"),
+    "download-more-toggle": new MockElement("button"),
+    "download-more-text": new MockElement("span"),
+    "download-drawer": new MockElement("div"),
     "device-recommendation": new MockElement("p"),
     "host-card": new MockElement("article"),
     "app-card": new MockElement("article"),
@@ -71,6 +78,7 @@ async function runDownloads(nav: Record<string, any>, apiData: any = sampleSiteD
     "host-downloads": new MockElement("div"),
     "app-downloads": new MockElement("div"),
   };
+  elements["download-drawer"]!.hidden = true;
   elements["device-recommendation"]!.hidden = true;
   elements["host-recommend"]!.hidden = true;
   elements["app-recommend"]!.hidden = true;
@@ -166,5 +174,39 @@ describe("public site download cards and device recommendation", () => {
     expect(macNoRelease["host-platform"]!.value).toBe("windows");
     expect(macNoRelease["host-version"]!.textContent).toBe("预览版 0.1.25");
     expect(macNoRelease["device-recommendation"]!.allText()).toContain("Orbis Host（macOS）");
+  });
+
+  it("places the recommended download hero at the top beside the GitHub link and toggles all platforms", async () => {
+    const html = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+    expect(html.indexOf('id="download"')).toBeGreaterThan(-1);
+    expect(html.indexOf('id="download"')).toBeLessThan(html.indexOf('class="agent-theatre"'));
+    expect(html).toContain('<span>查看 GitHub 仓库</span>');
+    expect(html).toContain('id="download-drawer" hidden');
+
+    const macArm = await runDownloads({
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      platform: "MacIntel",
+      userAgentData: { getHighEntropyValues: async () => ({ architecture: "arm" }) },
+    });
+    expect(macArm["primary-download"]!.href).toBe("downloads/OrbisHost-0.1.25-macos-arm64.dmg");
+    expect(macArm["primary-download-label"]!.textContent).toBe("下载 macOS 版");
+    expect(macArm["download-more-text"]!.textContent).toBe("也支持 Intel · Windows · Linux CLI · Android · iOS");
+    expect(macArm["download-drawer"]!.hidden).toBe(true);
+
+    macArm["download-more-toggle"]!.events.click!({});
+    expect(macArm["download-drawer"]!.hidden).toBe(false);
+    expect(macArm["download-more-toggle"]!.attributes["aria-expanded"]).toBe("true");
+
+    macArm["download-more-toggle"]!.events.click!({});
+    expect(macArm["download-drawer"]!.hidden).toBe(true);
+    expect(macArm["download-more-toggle"]!.attributes["aria-expanded"]).toBe("false");
+
+    const ios = await runDownloads({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+    });
+    expect(ios["primary-download"]!.href).toBe("https://testflight.apple.com/join/9zGP1NZX");
+    expect(ios["primary-download-label"]!.textContent).toBe("加入 iOS 测试");
   });
 });
