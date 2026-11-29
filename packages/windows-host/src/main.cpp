@@ -5,6 +5,7 @@
 #include <QCommandLineParser>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -276,7 +277,16 @@ int main(int argc, char *argv[]) {
             });
         }
         if (parser.isSet("smoke-compact")) window->resize(window->minimumSize());
-        QTimer::singleShot(8000, Qt::PreciseTimer, &app, [&] {
+        auto *smokeCheck = new QTimer(&app);
+        smokeCheck->setSingleShot(true);
+        smokeCheck->setTimerType(Qt::PreciseTimer);
+        QObject::connect(smokeCheck, &QTimer::timeout, &app, [&, smokeCheck, readyDeadline = QDeadlineTimer(30000, Qt::PreciseTimer)] {
+            // A cold signed runtime (notably Intel CI) can initialize after the first frame settles.
+            // Keep the actual bridge-ready and screenshot gates; retry without blocking the event loop.
+            if (!controller.bridgeReady() && !readyDeadline.hasExpired()) {
+                smokeCheck->start(250);
+                return;
+            }
             bool imageOk = true;
             if (parser.isSet("screenshot") && !parser.isSet("smoke-kimi")) imageOk = window->grabWindow().save(parser.value("screenshot"));
             const auto api = window->rendererInterface()->graphicsApi();
@@ -1041,6 +1051,7 @@ int main(int argc, char *argv[]) {
 #endif
             else QTimer::singleShot(parser.isSet("smoke-motion") ? 2300 : 1800, &app, [&] { app.exit(0); });
         });
+        smokeCheck->start(8000);
     }
     const int result = app.exec();
     // A successful smoke run must reach verified cleanup, not leave via a test-only Quit bypass.

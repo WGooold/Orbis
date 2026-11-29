@@ -114,6 +114,17 @@ describe('external TestFlight release', () => {
     expect(await runExternal(missingInfo.request, { ...preflight, uploadOnly: true })).toMatchObject({ uploadNumberFree: true, reviewMetadataChecked: false });
   });
 
+  it('does not consider a build number free when the upload listing cannot be read', async () => {
+    const { request, writes } = store({ visible: false });
+    await expect(runExternal((method, path, body) => {
+      if (new URL(path, 'https://api.appstoreconnect.apple.com').pathname === `/v1/apps/${app}/buildUploads`) {
+        throw Object.assign(new Error('buildUploads: HTTP 403'), { status: 403 });
+      }
+      return request(method, path, body);
+    }, { ...options, action: 'preflight' })).rejects.toThrow(/buildUploads: HTTP 403/);
+    expect(writes).toEqual([]);
+  });
+
   it('separates review approval from availability and only sends manual notifications with opt-in', async () => {
     const { request, writes } = store({ member: true, externalState: 'BETA_APPROVED', review: 'APPROVED' });
     expect(await runExternal(request, { ...options, action: 'status' })).toMatchObject({ reviewState: 'APPROVED', availableToExternalGroup: false });
@@ -147,11 +158,15 @@ it('signs ES256 JWTs with raw JOSE signatures and does not follow off-origin pag
 
 // Apple accepts scope entries only for GET. A PATCH with a scoped token
 // failed before the external-group and Beta submission writes ran.
-it('scopes read tokens without adding write scopes to mutations', () => {
+it('scopes normal reads and uses role-based auth for the exact build-upload listing and writes', () => {
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const token = makeRequestToken('DEMO123456', 'issuer', privateKey);
   const claims = (method, path) => JSON.parse(Buffer.from(token(method, path).split('.')[1], 'base64url').toString());
   expect(claims('GET', buildPath).scope).toEqual([`GET ${buildPath}`]);
+  const uploadListing = `/v1/apps/${app}/buildUploads?filter%5BcfBundleVersion%5D=15`;
+  expect(claims('GET', uploadListing)).not.toHaveProperty('scope');
+  const uploadDetail = '/v1/buildUploads/id';
+  expect(claims('GET', uploadDetail).scope).toEqual([`GET ${uploadDetail}`]);
   expect(claims('PATCH', '/v1/betaBuildLocalizations/notes-id')).not.toHaveProperty('scope');
   expect(claims('POST', '/v1/betaAppReviewSubmissions')).not.toHaveProperty('scope');
 });
