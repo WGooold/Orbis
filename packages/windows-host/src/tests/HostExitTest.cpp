@@ -85,6 +85,44 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
         QVERIFY(host.exitApproved()); QCOMPARE(host.m_exitWorker.state(), QProcess::NotRunning);
     }
+    // HOST-PERF-04: a helper receipt is not proof that Qt has reaped the bridge
+    // and drained its last frame. The quit/update handoff must remain asynchronous.
+    void exitWaitsForBridgeDrainAfterHelperReceipt() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        helper(root.path(), "const rl=require('node:readline').createInterface({input:process.stdin});rl.on('line',line=>{if(line==='proceed'){console.log('{\"event\":\"done\"}');rl.close()}else console.log('{\"event\":\"ready\"}');});");
+        const QByteArray script = R"JS(
+const fs = require('node:fs');
+const path = require('node:path');
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id, method} = JSON.parse(line);
+  if (method === 'initialize') return console.log(JSON.stringify({id, error:'fixture ready'}));
+  if (method !== 'shutdown') return;
+  const wait = setInterval(() => {
+    if (!fs.existsSync(path.resolve(__dirname, '../../../release-bridge'))) return;
+    clearInterval(wait);
+    process.stdout.write(JSON.stringify({id, result:{}}) + '\n', () => process.exit(0));
+  }, 10);
+});
+)JS";
+        QFile bridge(root.filePath("packages/host/dist/desktop-bridge.js"));
+        QVERIFY(bridge.open(QIODevice::WriteOnly));
+        QCOMPARE(bridge.write(script), script.size());
+        bridge.close();
+        HostController host(root.path(), root.path(), root.path(), root.path(), false);
+        QTRY_COMPARE(host.message(), QString("fixture ready"));
+        QSignalSpy ready(&host, &HostController::exitReady);
+        host.confirmExit();
+        QTRY_VERIFY(host.m_finishExitAfterDrain);
+        QVERIFY(host.exiting() && !host.exitApproved() && ready.isEmpty());
+        QCOMPARE(host.m_bridge.state(), QProcess::Running);
+        QFile marker(root.filePath("release-bridge"));
+        QVERIFY(marker.open(QIODevice::WriteOnly));
+        marker.close();
+        QTRY_COMPARE(ready.size(), 1);
+        QVERIFY(host.exitApproved() && !host.bridgeReady() && !host.m_bridgeExitCode);
+        QCOMPARE(host.m_bridge.state(), QProcess::NotRunning);
+    }
     // HOST-UPDATE-01: incomplete cleanup must never authorize quit or start an installer.
     void cleanupFailureKeepsApplicationOpen() {
         QTemporaryDir root;

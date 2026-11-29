@@ -1,5 +1,6 @@
 #include "HostController.h"
 #include <algorithm>
+#include <memory>
 #include <utility>
 #include "CredentialStore.h"
 #include "QaActivation.h"
@@ -10,6 +11,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFutureWatcher>
@@ -18,12 +20,22 @@
 #include <QNetworkReply>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopedValueRollback>
 #include <QStandardPaths>
 #include <QUrlQuery>
 #include <QVersionNumber>
 #include <QUuid>
 #include <QCryptographicHash>
 #include <QtConcurrentRun>
+
+static QThreadPool *bridgeDecoderPool() {
+    static auto pool = [] {
+        auto worker = std::make_unique<QThreadPool>();
+        worker->setMaxThreadCount(1);
+        return worker;
+    }();
+    return pool.get();
+}
 
 static QString friendlyError(const QString &code) {
     static const QHash<QString, QString> messages{
@@ -82,7 +94,8 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     m_exitDeadline.setSingleShot(true);
     connect(&m_exitDeadline, &QTimer::timeout, this, [this] {
         m_exitError = "后台收尾超时，请重试；尚未安装更新";
-        m_exitWorker.kill();
+        if (m_finishExitAfterDrain) failExit(m_exitError);
+        else m_exitWorker.kill();
     });
     connect(&m_exitWorker, &QProcess::started, this, [this] {
         const QJsonObject request{{"bridgePid", double(m_bridge.processId())}, {"runtimeRoot", m_runtimeRoot},
@@ -91,6 +104,12 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     });
     connect(&m_exitWorker, &QProcess::readyReadStandardOutput, this, [this] {
         m_exitOutput += m_exitWorker.readAllStandardOutput();
+        if (m_exitOutput.size() > HostBridgeOutput::readChunkBytes) {
+            m_exitError = "后台收尾返回了过大的消息";
+            m_exitOutput.clear();
+            m_exitWorker.kill();
+            return;
+        }
         int newline;
         while ((newline = m_exitOutput.indexOf('\n')) >= 0) {
             const auto result = QJsonDocument::fromJson(m_exitOutput.left(newline)).object();
@@ -106,9 +125,17 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         if (error == QProcess::FailedToStart) failExit("无法启动后台收尾程序，请修复 Host 安装后重试");
     });
     connect(&m_exitWorker, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (code != 0 || status != QProcess::NormalExit || !m_exitWorkerDone) {
+            failExit(m_exitError.isEmpty() ? "后台收尾失败，请重试；尚未安装更新" : m_exitError);
+            return;
+        }
+        // The helper may observe process exit before Qt has delivered the last pipe frames.
+        if (m_bridge.state() != QProcess::NotRunning || m_bridgeExitCode) {
+            m_finishExitAfterDrain = true;
+            return;
+        }
         m_exitDeadline.stop();
-        if (code == 0 && status == QProcess::NormalExit && m_exitWorkerDone) finishExit();
-        else failExit(m_exitError.isEmpty() ? "后台收尾失败，请重试；尚未安装更新" : m_exitError);
+        finishExit();
     });
     QDir().mkpath(m_dataDir);
     if (m_credentialDir.isEmpty()) m_credentialDir = m_dataDir;
@@ -167,66 +194,143 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         });
     });
     connect(&m_bridge, &QProcess::readyReadStandardOutput, this, [this] {
-        m_stdout += m_bridge.readAllStandardOutput();
-        if (m_stdout.size() > 4 * 1024 * 1024) { m_stdout.clear(); setMessage("Host 返回了过大的消息"); return; }
-        int newline;
-        while ((newline = m_stdout.indexOf('\n')) >= 0) {
-            const auto line = m_stdout.left(newline); m_stdout.remove(0, newline + 1);
-            const auto document = QJsonDocument::fromJson(line);
-            if (document.isObject()) receiveLine(document.object());
+        if (m_tearingDown) return;
+        // QProcess buffers the pipe itself; contain a broken writer without silently
+        // dropping command replies and leaving callers pending on the old process.
+        if (!m_bridgeOverflow && m_bridge.bytesAvailable() > 8 * HostBridgeOutput::maxFrameBytes) {
+            m_bridgeOverflow = true;
+            m_bridge.kill();
         }
+        scheduleBridgeOutput();
     });
     connect(&m_bridge, &QProcess::readyReadStandardError, this, [this] { appendLog(QString::fromUtf8(m_bridge.readAllStandardError()).trimmed()); });
     connect(&m_bridge, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) { m_state = "error"; setMessage("无法启动内置 Host：" + m_bridge.errorString()); }
+        if (error != QProcess::FailedToStart) return;
+        m_state = "error";
+        setMessage("无法启动内置 Host：" + m_bridge.errorString());
+        if (m_finishExitAfterDrain) { m_bridgeExitCode = -1; scheduleBridgeOutput(); }
     });
     connect(&m_bridge, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
-        m_agentVersionRequirements.clear();
-        ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
-        m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
-        emit agentEnablementChanged();
-        m_kimiCodeSupported = false;
-        m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
-        m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; m_qr.clear();
-        // 在途命令随内核一起没了：进度说明也必须跟着消失，否则会永久停在“正在做什么”。
-        m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
-        // 插件登记也属于这个内核进程；它退出后不再有“正在准备”。
-        m_preparations.clear();
-        // The relaunched core starts paused; a change that was waiting to resume the old one no longer applies.
-        m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
-        // 接入分档说的是「现在接上了吗」：Host 核心没了就没有现在，留着会在诊断页上
-        // 显示一个已经不成立的「已接入」。
-        m_codexDesktop.clear();
-        m_dshDesktopOpen = "idle";
-        m_claudeInstalled = false;
-        m_claudeCompatible = false;
-        m_claudeVersion.clear(); m_claudeMinimumVersion.clear(); m_claudeVersionError.clear();
-        m_claudeLatestVersion.clear(); m_claudeLatestError.clear();
-        m_claudeLatestChecking = false; m_claudeUpdateAvailable = false;
-        if (agentInstalling()) m_agentInstallStage = "error";
-        clearDownload();
-        if (m_shutdown) return;
-        m_state = "error";
-        setMessage(QString("Host 核心已退出（%1）").arg(code));
-        if (++m_crashes <= 3) QTimer::singleShot(3000 * m_crashes, this, [this] { if (!m_shutdown) launchBridge(); });
+        if (m_tearingDown) { finishBridge(code); return; }
+        m_bridgeExitCode = code;
+        scheduleBridgeOutput();
     });
-    connect(&m_tick, &QTimer::timeout, this, [this] {
-        if (m_cooldown > 0) --m_cooldown;
-        if (!m_qr.isEmpty() && pairSeconds() <= 0) { m_qr.clear(); command("cancelPair"); }
-        if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
-        emit changed();
-    });
+    connect(&m_tick, &QTimer::timeout, this, &HostController::tick);
     m_tick.start(1000);
     QTimer::singleShot(0, this, &HostController::launchBridge);
 }
 
 HostController::~HostController() { shutdown(); }
 int HostController::pairSeconds() const { return int(qMax<qint64>(0, (m_pairExpires - QDateTime::currentMSecsSinceEpoch() + 999) / 1000)); }
+void HostController::tick() {
+    // HOST-PERF-02: countdowns don't invalidate the Host's unrelated QML bindings.
+    if (m_cooldown > 0) setCooldown(m_cooldown - 1);
+    if (!m_qr.isEmpty()) {
+        if (pairSeconds() <= 0) cancelPair();
+        else emit pairSecondsChanged();
+    }
+    if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
+}
+void HostController::setCooldown(int seconds) {
+    if (m_cooldown == seconds) return;
+    m_cooldown = seconds;
+    emit cooldownChanged();
+}
+void HostController::setPairing(QString qr, qint64 expiresAt) {
+    if (qr.isEmpty()) expiresAt = 0;
+    if (m_qr == qr && m_pairExpires == expiresAt) return;
+    m_qr = std::move(qr);
+    m_pairExpires = expiresAt;
+    emit pairSecondsChanged();
+}
 void HostController::launchBridge() {
-    if (m_shutdown || m_exiting || m_bridge.state() != QProcess::NotRunning) return;
+    if (m_shutdown || m_exiting || m_bridgeExitCode || m_bridge.state() != QProcess::NotRunning) return;
     if (!configureBridge()) return;
-    m_stdout.clear();
     m_bridge.start();
+}
+void HostController::scheduleBridgeOutput() {
+    if (m_tearingDown || m_bridgeDrainScheduled || m_bridgeDecoding) return;
+    m_bridgeDrainScheduled = true;
+    QMetaObject::invokeMethod(this, &HostController::drainBridgeOutput, Qt::QueuedConnection);
+}
+void HostController::drainBridgeOutput() {
+    m_bridgeDrainScheduled = false;
+    if (m_tearingDown || m_bridgeDraining) return;
+    const QScopedValueRollback draining(m_bridgeDraining, true);
+
+    // HOST-PERF-04: one decode in flight. Apply complete messages in FIFO order,
+    // yielding between bounded UI turns even if the child sent a burst of updates.
+    QElapsedTimer turn;
+    turn.start();
+    if (!m_bridgeOverflow) {
+        while (m_nextBridgeFrame < m_bridgeFrames.size()) {
+            const auto frame = std::move(m_bridgeFrames[m_nextBridgeFrame++]);
+            if (frame.oversized) setMessage("Host 返回了过大的消息");
+            else receiveLine(frame.object, frame.status ? &*frame.status : nullptr);
+            if (turn.hasExpired(2)) { scheduleBridgeOutput(); return; }
+        }
+    }
+    m_bridgeFrames.clear();
+    m_nextBridgeFrame = 0;
+    if (m_bridgeOverflow || (m_bridgeRead.unread.isEmpty() && !m_bridge.bytesAvailable())) {
+        if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
+        return;
+    }
+
+    auto chunk = m_bridgeRead.unread.isEmpty() ? m_bridge.read(HostBridgeOutput::readChunkBytes) : QByteArray{};
+    auto *watcher = new QFutureWatcher<HostBridgeOutput::Batch>(this);
+    m_bridgeDecoding = true;
+    connect(watcher, &QFutureWatcher<HostBridgeOutput::Batch>::finished, this, [this, watcher] {
+        m_bridgeDecoding = false;
+        auto batch = watcher->result(); // The future already finished; this doesn't wait.
+        watcher->deleteLater();
+        if (m_tearingDown) return;
+        m_bridgeRead = std::move(batch.next);
+        m_bridgeFrames = std::move(batch.frames);
+        scheduleBridgeOutput();
+    });
+    watcher->setFuture(QtConcurrent::run(bridgeDecoderPool(), [state = std::exchange(m_bridgeRead, {}), chunk = std::move(chunk)]() mutable {
+        return HostBridgeOutput::decode(std::move(state), std::move(chunk));
+    }));
+}
+void HostController::finishBridge(int code) {
+    // Only retire the old core after its final complete replies. Incomplete EOF
+    // tails never carry over into the next process.
+    const bool overflow = std::exchange(m_bridgeOverflow, false);
+    m_bridgeExitCode.reset();
+    m_bridgeRead = {};
+    m_bridgeFrames.clear();
+    m_nextBridgeFrame = 0;
+    m_agentVersionRequirements.clear();
+    ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
+    m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
+    emit agentEnablementChanged();
+    m_kimiCodeSupported = false;
+    m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
+    m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
+    // 在途命令、插件登记和接入状态都属于已经退出的内核。
+    m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
+    m_preparations.clear();
+    m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
+    m_codexDesktop.clear();
+    m_dshDesktopOpen = "idle";
+    m_claudeInstalled = false;
+    m_claudeCompatible = false;
+    m_claudeVersion.clear(); m_claudeMinimumVersion.clear(); m_claudeVersionError.clear();
+    m_claudeLatestVersion.clear(); m_claudeLatestError.clear();
+    m_claudeLatestChecking = false; m_claudeUpdateAvailable = false;
+    if (agentInstalling()) m_agentInstallStage = "error";
+    clearDownload();
+    if (std::exchange(m_finishExitAfterDrain, false)) {
+        m_exitDeadline.stop();
+        finishExit();
+        return;
+    }
+    if (std::exchange(m_restoreBridgeAfterDrain, false)) { launchBridge(); return; }
+    if (m_shutdown) return;
+    m_state = "error";
+    setMessage(overflow ? QString("Host 输出积压过多，已停止内核") : QString("Host 核心已退出（%1）").arg(code));
+    if (++m_crashes <= 3) QTimer::singleShot(3000 * m_crashes, this, [this] { if (!m_shutdown) launchBridge(); });
 }
 bool HostController::configureBridge() {
     QString node = m_runtimeRoot + "/node/node";
@@ -376,7 +480,7 @@ void HostController::runSettled() {
 }
 bool HostController::pauseForChange() {
     if (!m_desiredRunning) return false;
-    m_desiredRunning = false; m_resumePending = true; m_qr.clear(); m_pairExpires = 0;
+    m_desiredRunning = false; m_resumePending = true; setPairing({});
     command("stop");
     return true;
 }
@@ -399,7 +503,7 @@ void HostController::clearRunningFacts() {
     for (const auto &entry : m_devices) { auto device = entry.toMap(); device.insert("path", "offline"); devices.append(device); }
     m_devices = devices;
 }
-void HostController::receiveLine(const QJsonObject &line) {
+void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput::Status *projectedStatus) {
     if (line.contains("id")) {
         int id = line.value("id").toInt();
         if (!m_pending.contains(id)) return;
@@ -482,16 +586,13 @@ void HostController::receiveLine(const QJsonObject &line) {
         }
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
         else if (event == "status") {
-            m_devices = line.value("devices").toArray().toVariantList(); refreshDeviceUpdateIndicators(); m_runtimeCount = line.value("runtimeCount").toInt();
-            // The running service's own model; offline status events (rename/revoke while paused) carry none.
-            QVariantList backends;
-            for (const auto &domain : line.value("model").toObject().value("domains").toArray()) {
-                if (domain.toObject().value("domain").toString() == "backends")
-                    backends = domain.toObject().value("value").toObject().value("backends").toArray().toVariantList();
-            }
-            m_backends = backends;
-            m_openClawConnection = m_desiredRunning ? line.value("openClawConnection").toObject().toVariantMap() : QVariantMap{};
-            m_activeAgentSessions = m_state == "connected" ? line.value("activeAgentSessions").toObject().toVariantMap() : QVariantMap{};
+            const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
+            m_devices = projected.devices;
+            refreshDeviceUpdateIndicators();
+            m_runtimeCount = line.value("runtimeCount").toInt();
+            m_backends = projected.backends;
+            m_openClawConnection = m_desiredRunning ? projected.openClawConnection : QVariantMap{};
+            m_activeAgentSessions = m_state == "connected" ? projected.activeAgentSessions : QVariantMap{};
             m_kimiCodeState = m_desiredRunning && kimiCodeEnabled() ? line.value("kimiCodeState").toString() : QString();
             m_kimiCodeDesktopState = m_desiredRunning && agentEnabled("kimiCodeDesktop") ? line.value("kimiCodeDesktopState").toString() : QString();
         }
@@ -551,7 +652,7 @@ void HostController::receiveLine(const QJsonObject &line) {
             m_claudeLatestChecking = line.value("latestChecking").toBool();
             m_claudeUpdateAvailable = line.value("updateAvailable").toBool();
         }
-        else if (event == "paired") { m_qr.clear(); m_pairExpires = 0; setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); }
+        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); }
     }
     emit changed();
 }
@@ -616,7 +717,7 @@ void HostController::requestCode(const QString &email) {
     if (!m_bridgeReady || m_cooldown > 0 || busy()) return;
     api("/v1/registration/code", {{"email", normalized}, {"hostId", m_hostId}}, [this, normalized](const QJsonValue &value) {
         m_challenge = value.toObject().value("challengeId").toString(); m_challengeEmail = normalized;
-        m_cooldown = value.toObject().value("retryAfterSeconds").toInt(60);
+        setCooldown(value.toObject().value("retryAfterSeconds").toInt(60));
         setMessage("验证码已发送，请检查 QQ 邮箱和垃圾邮件文件夹");
     });
 }
@@ -707,7 +808,7 @@ void HostController::saveActivation(const QJsonValue &value, const QString &succ
         if (m_shutdown || generation != m_activationGeneration) { emit changed(); return; }
         if (!error.isEmpty()) { setMessage(error); emit changed(); return; }
         m_email = obj.value("email").toString(); m_credential = obj.value("credential").toString();
-        m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0; m_recoverWithEmail = false; m_registrationRefused = false;
+        m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0); m_recoverWithEmail = false; m_registrationRefused = false;
         setMessage(successMessage); if (start) startHost(); emit changed();
     });
     watcher->setFuture(QtConcurrent::run(&m_activationPool, [path, obj] {
@@ -788,7 +889,7 @@ void HostController::restoreActivation(const QString &relay, std::function<void(
         }
         m_settings.setValue("relayUrl", CredentialStore::normalizedRelay(relay)); m_settings.sync();
         m_email = result.first.value("email").toString(); m_credential = result.first.value("credential").toString();
-        m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0; m_qr.clear(); m_pairExpires = 0;
+        m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0); setPairing({});
         m_recoverWithEmail = false; m_verificationRequired = true; m_registrationAvailable = false;
         m_registrationRefused = false; m_keyRecoveryArmed = true;
         refreshRegistrationPolicy(); done(); emit changed();
@@ -801,13 +902,13 @@ void HostController::restoreActivation(const QString &relay, std::function<void(
 void HostController::invalidateActivation() {
     if (m_credential.isEmpty()) return;
     if (m_qaMode) {
-        m_credential.clear(); m_qr.clear(); m_pairExpires = 0;
+        m_credential.clear(); setPairing({});
         m_state = "error";
         setMessage("测试环境激活凭证不匹配，请使用同一套测试包");
         emit changed(); return;
     }
     const QJsonObject recovery{{"email", m_email}, {"hostId", m_hostId}, {"relayUrl", relayUrl()}};
-    m_credential.clear(); m_qr.clear(); m_challenge.clear(); m_challengeEmail.clear(); m_cooldown = 0;
+    m_credential.clear(); setPairing({}); m_challenge.clear(); m_challengeEmail.clear(); setCooldown(0);
     m_verificationRequired = !m_email.isEmpty();
     m_keyRecoveryArmed = true;
     setMessage("激活凭据已失效，请重新激活");
@@ -1342,9 +1443,14 @@ void HostController::reconnectHermesRemote() {
     if (!m_bridgeReady || busy() || m_hermesRemote.isEmpty()) return;
     if (pauseForChange()) afterQueuedCommands([this] { resumeAfterChange(); });
 }
-void HostController::stopHost() { m_desiredRunning = false; m_resumePending = false; m_settings.setValue("runHost", false); m_qr.clear(); command("stop"); }
-void HostController::pair() { command("pair", {}, [this](const QJsonValue &value) { m_qr = value.toObject().value("qr").toString(); m_pairExpires = qint64(value.toObject().value("expiresAt").toDouble()); emit changed(); }); }
-void HostController::cancelPair() { m_qr.clear(); m_pairExpires = 0; command("cancelPair"); }
+void HostController::stopHost() { m_desiredRunning = false; m_resumePending = false; m_settings.setValue("runHost", false); setPairing({}); command("stop"); }
+void HostController::pair() {
+    command("pair", {}, [this](const QJsonValue &value) {
+        const auto result = value.toObject();
+        setPairing(result.value("qr").toString(), qint64(result.value("expiresAt").toDouble()));
+    });
+}
+void HostController::cancelPair() { setPairing({}); command("cancelPair"); }
 void HostController::revoke(const QString &deviceId) { command("revoke", {{"deviceId", deviceId}}, [this](const QJsonValue &) { setMessage("设备已撤销，连接立即失效"); }); }
 void HostController::renameDevice(const QString &deviceId, const QString &label) { command("renameDevice", {{"deviceId", deviceId}, {"label", label}}); }
 void HostController::detectAgents(bool checkLatest) {
@@ -1942,6 +2048,7 @@ void HostController::beginExit(const QString &installer) {
     if (m_exiting || m_exitWorker.state() != QProcess::NotRunning) return;
     m_exiting = true; m_shutdown = true; m_tick.stop();
     m_exitInstaller = installer; m_exitError.clear(); m_exitOutput.clear(); m_exitWorkerDone = false;
+    m_finishExitAfterDrain = false;
     setMessage("正在停止相关后台…");
     m_exitWorker.setProcessEnvironment(m_bridge.processEnvironment());
     m_exitWorker.setProgram(m_bridge.program());
@@ -1951,13 +2058,19 @@ void HostController::beginExit(const QString &installer) {
 }
 void HostController::failExit(const QString &message) {
     m_exitDeadline.stop(); m_exiting = false; m_shutdown = false; m_updating = false;
+    m_finishExitAfterDrain = false;
     m_exitInstaller.clear();
     if (m_installerOnly) {
         m_shutdown = true; setMessage(message); emit exitFailed(); return;
     }
     m_tick.start();
     // Reopen only the bridge after partial cleanup; the user explicitly resumes connections.
-    if (m_bridge.state() == QProcess::NotRunning) { m_deferStartup = true; m_state = "stopped"; launchBridge(); }
+    if (m_bridge.state() == QProcess::NotRunning) {
+        m_deferStartup = true;
+        m_state = "stopped";
+        if (m_bridgeExitCode) m_restoreBridgeAfterDrain = true;
+        else launchBridge();
+    }
     setMessage(message);
     emit exitFailed();
 }
@@ -1993,7 +2106,10 @@ void HostController::appendLog(QString message) {
 }
 void HostController::shutdown() {
     if (m_shutdown) return;
-    m_shutdown = true; m_tick.stop();
+    // Emergency/final teardown only; interactive Exit goes through beginExit()
+    // and keeps its event loop alive until the helper and output drain finish.
+    m_tearingDown = true; m_shutdown = true; m_tick.stop();
+    if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
     if (m_bridge.state() == QProcess::Running) {
         command("shutdown"); m_bridge.closeWriteChannel();
         if (!m_bridge.waitForFinished(45000)) { m_bridge.terminate(); if (!m_bridge.waitForFinished(2000)) { m_bridge.kill(); m_bridge.waitForFinished(1000); } }

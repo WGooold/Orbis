@@ -1,4 +1,5 @@
 #pragma once
+#include "HostBridgeOutput.h"
 #include <QObject>
 #include <optional>
 #include <QJsonObject>
@@ -90,8 +91,8 @@ class HostController : public QObject {
     Q_PROPERTY(QString claudeLatestError READ claudeLatestError NOTIFY changed)
     Q_PROPERTY(bool claudeLatestChecking READ claudeLatestChecking NOTIFY changed)
     Q_PROPERTY(bool claudeUpdateAvailable READ claudeUpdateAvailable NOTIFY changed)
-    Q_PROPERTY(int cooldown READ cooldown NOTIFY changed)
-    Q_PROPERTY(int pairSeconds READ pairSeconds NOTIFY changed)
+    Q_PROPERTY(int cooldown READ cooldown NOTIFY cooldownChanged)
+    Q_PROPERTY(int pairSeconds READ pairSeconds NOTIFY pairSecondsChanged)
     Q_PROPERTY(int runtimeCount READ runtimeCount NOTIFY changed)
     /** HOST-GUIDE-01: per-Agent backend facts of the running Host ({kind, ready, launchable, runtimeCount}); empty while paused. */
     Q_PROPERTY(QVariantList backends READ backends NOTIFY changed)
@@ -317,6 +318,8 @@ public:
 signals:
     void agentEntryFinished(const QString &kind, const QString &error);
     void changed();
+    void cooldownChanged();
+    void pairSecondsChanged();
     void agentEnablementChanged();
     void agentReviewsRequested(const QStringList &kinds, const QVariantList &reviews, double revision);
     void agentWriteFeedback(const QStringList &kinds, const QString &status, double revision);
@@ -352,6 +355,12 @@ private:
     using Callback = std::function<void(const QJsonValue &)>;
     void launchBridge();
     bool configureBridge();
+    void scheduleBridgeOutput();
+    void drainBridgeOutput();
+    void finishBridge(int code);
+    void tick();
+    void setCooldown(int seconds);
+    void setPairing(QString qr, qint64 expiresAt = 0);
     void beginExit(const QString &installer = {});
     void finishExit();
     void failExit(const QString &message);
@@ -388,7 +397,7 @@ private:
     void enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch);
     void pumpAgentChoices();
     void failAgentChoice();
-    void receiveLine(const QJsonObject &line);
+    void receiveLine(const QJsonObject &line, const HostBridgeOutput::Status *projectedStatus = nullptr);
     /** `failed`, when given, replaces the user-facing error handling for a refused or unreachable request. */
     void api(const QString &endpoint, const QJsonObject &body, Callback done, std::function<void()> failed = {});
     QJsonObject withHostKey(QJsonObject body) const;
@@ -438,7 +447,12 @@ private:
     std::function<bool(const QString &)> m_installLauncher;
     QNetworkAccessManager m_network;
     QTimer m_tick;
-    QByteArray m_stdout;
+    HostBridgeOutput::State m_bridgeRead;
+    QList<HostBridgeOutput::Frame> m_bridgeFrames;
+    qsizetype m_nextBridgeFrame = 0;
+    std::optional<int> m_bridgeExitCode;
+    bool m_bridgeDrainScheduled = false, m_bridgeDraining = false, m_bridgeDecoding = false, m_bridgeOverflow = false;
+    bool m_restoreBridgeAfterDrain = false, m_finishExitAfterDrain = false, m_tearingDown = false;
     QHash<int, Callback> m_pending;
     /** afterQueuedCommands continuations: each waits until no request up to its id is pending. */
     QList<QPair<int, std::function<void()>>> m_settled;
