@@ -25,6 +25,7 @@ import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, Agent
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
+import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
@@ -237,6 +238,7 @@ export class DesktopRuntime {
 
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
+  readonly #sharedWorkspaces: SharedWorkspaceManager;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -286,6 +288,7 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
+    this.#sharedWorkspaces = new SharedWorkspaceManager(this.#stateDir);
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     const liveApply = (kind: string, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
@@ -1136,6 +1139,7 @@ export class DesktopRuntime {
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
+        sharedWorkspaceManager: this.#sharedWorkspaces,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
         prepareLocalAgent: async (kind, lease) => {
@@ -1428,6 +1432,22 @@ export class DesktopRuntime {
     return this.#service
       ? await this.#service.readResources(forceFresh)
       : await this.#pausedResources.readSnapshot(forceFresh);
+  }
+
+  async listSharedWorkspaces() {
+    return await this.#sharedWorkspaces.listRoots();
+  }
+
+  async addSharedWorkspace(folderPath: string, name?: string, readOnly = true) {
+    const added = await this.#sharedWorkspaces.addRoot(folderPath, name, readOnly);
+    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots() });
+    return added;
+  }
+
+  async removeSharedWorkspace(rootId: string) {
+    const removed = await this.#sharedWorkspaces.removeRoot(rootId);
+    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots() });
+    return { removed };
   }
 
   async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {

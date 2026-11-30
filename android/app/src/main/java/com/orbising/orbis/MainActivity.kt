@@ -1786,6 +1786,7 @@ internal fun ChatScreen(
             delay(1_000)
         }
     }
+    var sharedWorkspaceOpen by remember { mutableStateOf(false) }
     val presentationIdentity = ChatPresentationIdentity(state.hostId, runtimeId, pageSessionId, state.sessionBranchGenerations[runtimeId] ?: 0)
     val previewConnection = model.filePreviewConnection(state.hostId).takeIf { runtime != null }
     val previewActions = remember(previewConnection, presentationIdentity) {
@@ -2555,6 +2556,14 @@ internal fun ChatScreen(
                     )
                 },
                 actions = {
+                    if (state.supportsSharedWorkspace) {
+                        NeumorphIconButton(
+                            onClick = { sharedWorkspaceOpen = true },
+                            icon = OrbisSymbols.Folder,
+                            contentDescription = L10n.tr("共享工作区"),
+                            size = 40.dp,
+                        )
+                    }
                     // 「历史与分支」入口：与输入 /tree 打开的是同一个整页。用 History（时钟）
                     // 而不是 AccountTree——后者留给输入区的「Git 工作分支」行，两个都画成
                     // 分叉树会让人以为这个按钮是切换分支用的。
@@ -2586,6 +2595,35 @@ internal fun ChatScreen(
                 Column(Modifier.onGloballyPositioned { feedbackGeometry.composerTop = it.boundsInWindow().top }) {
                     runtime?.backgroundTasks?.takeIf { it.visible }?.let { tasks ->
                         androidx.compose.runtime.key(runtimeId, sessionId) { BackgroundTasksPanel(tasks) }
+                    }
+                    if (sharedWorkspaceOpen) {
+                        ModalBottomSheet(
+                            onDismissRequest = {
+                                model.clearSharedWorkspacePreview()
+                                sharedWorkspaceOpen = false
+                            },
+                            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+                        ) {
+                            SharedWorkspaceSheetContent(
+                                roots = state.sharedWorkspaceRoots,
+                                entries = state.sharedWorkspaceEntries,
+                                currentRootId = state.sharedWorkspaceCurrentRootId,
+                                currentRelPath = state.sharedWorkspaceCurrentRelPath,
+                                loading = state.sharedWorkspaceLoading,
+                                error = state.sharedWorkspaceError,
+                                previewFile = state.sharedWorkspacePreviewFile,
+                                previewLoading = state.sharedWorkspacePreviewLoading,
+                                onRefreshRoots = model::refreshSharedWorkspaceRoots,
+                                onListDirectory = model::listSharedWorkspace,
+                                onOpenFile = model::readSharedWorkspaceFile,
+                                onClosePreview = model::clearSharedWorkspacePreview,
+                                onQuickAsk = { text -> model.sendMessage(text) },
+                                onClose = {
+                                    model.clearSharedWorkspacePreview()
+                                    sharedWorkspaceOpen = false
+                                },
+                            )
+                        }
                     }
                     ComposerContextRail(composerStatus(runtime))
                     PendingMessagesPanel(

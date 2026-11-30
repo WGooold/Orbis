@@ -30,6 +30,7 @@ internal fun deviceAgentFeatures(ready: JsonObject): List<String> {
         RUNTIME_VIEW_CLOSE_FEATURE,
         CODEX_UNIFIED_HISTORY,
         HOST_FEATURE_RESOURCES,
+        HOST_FEATURE_SHARED_WORKSPACE,
     ).filter { it in advertised }
 }
 

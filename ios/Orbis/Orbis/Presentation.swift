@@ -396,6 +396,7 @@ func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
         runtimeViewCloseFeature,
         codexUnifiedHistoryFeature,
         hostResourcesFeature,
+        hostSharedWorkspaceFeature,
     ].filter { advertised.contains($0) }
 }
 

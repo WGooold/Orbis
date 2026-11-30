@@ -9,6 +9,15 @@ import {
   HostResourcesActionResultMessageSchema,
 } from "./host-resources.js";
 export * from "./host-resources.js";
+import {
+  SharedWorkspaceRootsReadRequestSchema,
+  SharedWorkspaceListRequestSchema,
+  SharedWorkspaceReadFileRequestSchema,
+  SharedWorkspaceRootsResultMessageSchema,
+  SharedWorkspaceListResultMessageSchema,
+  SharedWorkspaceReadFileResultMessageSchema,
+} from "./shared-workspace.js";
+export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
@@ -1328,6 +1337,9 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentEnablementWriteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesActionRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceRootsReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceListRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceReadFileRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsSkillToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsMcpToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1452,6 +1464,9 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   ...AgentEnablementUpdateSchema.options,
   HostResourcesSnapshotMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesActionResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceRootsResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceListResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  SharedWorkspaceReadFileResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   ...AgentExtensionsUpdateSchema.options,
   SessionConfigurationResultSchema,
   SessionLaunchResultSchema,

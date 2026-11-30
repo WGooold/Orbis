@@ -16,7 +16,7 @@
 export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "agySetup" | "resources" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
-const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get"]);
+const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "sharedWorkspace.listRoots", "sharedWorkspace.addRoot", "sharedWorkspace.removeRoot"]);
 const RESOURCES = new Set(["resources.read", "resources.action"]);
 const PREEMPT = new Set(["stop", "shutdown"]);
 

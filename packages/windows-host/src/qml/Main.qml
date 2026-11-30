@@ -34,8 +34,8 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展"]
-    property var sidebarPageOrder: [0, 1, 2, 5, 6, 3, 4]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区"]
+    property var sidebarPageOrder: [0, 1, 2, 7, 5, 6, 3, 4]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -828,7 +828,7 @@ ApplicationWindow {
     }
     onVisibleChanged: if (visible) { host.refreshRegistrationPolicy(); host.checkUpdatesIfStale() }
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1460,7 +1460,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -1493,7 +1493,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
@@ -3682,6 +3682,11 @@ ApplicationWindow {
                         id: extensionsPane
                         controller: host
                         visible: window.page === 6
+                        Layout.fillWidth: true
+                    }
+                    SharedWorkspacePane {
+                        id: sharedWorkspacePane
+                        visible: window.page === 7
                         Layout.fillWidth: true
                     }
                     Item { Layout.preferredHeight: 30 }

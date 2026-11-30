@@ -979,6 +979,15 @@ final class HostConnection: ObservableObject {
     @Published private(set) var resourceActionBusy = false
     @Published private(set) var resourceError: String?
     private var resourceActionRequestId: String?
+    @Published private(set) var supportsSharedWorkspace = false
+    @Published private(set) var sharedWorkspaceRoots: [SharedWorkspaceRootUi] = []
+    @Published private(set) var sharedWorkspaceEntries: [SharedWorkspaceEntryUi] = []
+    @Published private(set) var sharedWorkspaceCurrentRootId: String?
+    @Published private(set) var sharedWorkspaceCurrentRelPath = ""
+    @Published private(set) var sharedWorkspaceLoading = false
+    @Published private(set) var sharedWorkspaceError: String?
+    @Published private(set) var sharedWorkspacePreviewFile: SharedWorkspaceFileContentUi?
+    @Published private(set) var sharedWorkspacePreviewLoading = false
     private func resetHostResources() {
         supportsHostResources = false
         resourceSnapshot = nil
@@ -986,6 +995,15 @@ final class HostConnection: ObservableObject {
         resourceActionBusy = false
         resourceError = nil
         resourceActionRequestId = nil
+        supportsSharedWorkspace = false
+        sharedWorkspaceRoots = []
+        sharedWorkspaceEntries = []
+        sharedWorkspaceCurrentRootId = nil
+        sharedWorkspaceCurrentRelPath = ""
+        sharedWorkspaceLoading = false
+        sharedWorkspaceError = nil
+        sharedWorkspacePreviewFile = nil
+        sharedWorkspacePreviewLoading = false
     }
     private var importDeliveryActive = false
     private var importWait: (attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
@@ -4266,7 +4284,8 @@ final class HostConnection: ObservableObject {
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
-               features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature))
+               features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
+               features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -4330,6 +4349,7 @@ final class HostConnection: ObservableObject {
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
             supportsHostResources = readyAdmitsHostResources(message)
+            supportsSharedWorkspace = readyAdmitsSharedWorkspace(message)
             homeDirectoryReceived = true
             // Older empty directories cannot retire an APNs alert that arrived
             // during the handshake; the next ready/inventory can reconcile it.
@@ -4580,12 +4600,54 @@ final class HostConnection: ObservableObject {
             }
             let ok = message["ok"] as? Bool ?? true
             resourceError = ok ? nil : ((message["error"] as? String) ?? L10n.tr("操作未完成，请稍后重试"))
+        case "host.shared_workspace.roots.result":
+            guard channel != nil else { return }
+            sharedWorkspaceLoading = false
+            let ok = message["ok"] as? Bool ?? false
+            if ok {
+                let roots = parseSharedWorkspaceRoots(message)
+                sharedWorkspaceRoots = roots
+                sharedWorkspaceError = nil
+                if let current = sharedWorkspaceCurrentRootId, roots.contains(where: { $0.id == current }) {
+                    listSharedWorkspace(rootId: current, relPath: sharedWorkspaceCurrentRelPath)
+                } else if let first = roots.first {
+                    listSharedWorkspace(rootId: first.id, relPath: "")
+                } else {
+                    sharedWorkspaceCurrentRootId = nil
+                    sharedWorkspaceCurrentRelPath = ""
+                    sharedWorkspaceEntries = []
+                }
+            } else {
+                sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("无法读取共享文件夹")
+            }
+        case "host.shared_workspace.list.result":
+            guard channel != nil else { return }
+            sharedWorkspaceLoading = false
+            let ok = message["ok"] as? Bool ?? false
+            if ok {
+                sharedWorkspaceCurrentRootId = message["rootId"] as? String ?? sharedWorkspaceCurrentRootId
+                sharedWorkspaceCurrentRelPath = message["relPath"] as? String ?? ""
+                sharedWorkspaceEntries = parseSharedWorkspaceEntries(message)
+                sharedWorkspaceError = nil
+            } else {
+                sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("目录不可读")
+            }
+        case "host.shared_workspace.read_file.result":
+            guard channel != nil else { return }
+            sharedWorkspacePreviewLoading = false
+            if let parsed = parseSharedWorkspaceFileContent(message) {
+                sharedWorkspacePreviewFile = parsed
+                sharedWorkspaceError = nil
+            } else {
+                sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("文件暂无法预览")
+            }
         default:
             // A known reader may decline a late, disconnected or out-of-scope
             // reply. Its missing owner does not make the wire type unknown.
             if ["session.catalog.capabilities", "session.history.capabilities", "session.history.interest.result", "session.catalog.page", "agent.menu.options.page",
                 "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
-                "host.resources.snapshot", "host.resources.result"].contains(type) {
+                "host.resources.snapshot", "host.resources.result",
+                "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result"].contains(type) {
                 recordConnectionEvent("reply.unowned: " + type)
             } else {
                 recordConnectionEvent("unknown_message: " + type); connectionFeedback(.version)
@@ -5491,6 +5553,46 @@ final class HostConnection: ObservableObject {
         if !transport.send(payload) {
             resourcesLoading = false
         }
+    }
+
+    func refreshSharedWorkspaceRoots() {
+        guard connection == .secured, supportsSharedWorkspace else { return }
+        sharedWorkspaceLoading = true
+        sharedWorkspaceError = nil
+        let requestId = "shared-ws-roots:" + UUID().uuidString
+        let payload = buildSharedWorkspaceRootsReadMessage(protocolVersion: orbisProtocolVersion, requestId: requestId)
+        if !transport.send(payload) {
+            sharedWorkspaceLoading = false
+        }
+    }
+
+    func listSharedWorkspace(rootId: String, relPath: String) {
+        guard connection == .secured, supportsSharedWorkspace else { return }
+        sharedWorkspaceLoading = true
+        sharedWorkspaceError = nil
+        sharedWorkspaceCurrentRootId = rootId
+        sharedWorkspaceCurrentRelPath = relPath
+        let requestId = "shared-ws-list:" + UUID().uuidString
+        let payload = buildSharedWorkspaceListMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, rootId: rootId, relPath: relPath)
+        if !transport.send(payload) {
+            sharedWorkspaceLoading = false
+        }
+    }
+
+    func readSharedWorkspaceFile(rootId: String, relPath: String) {
+        guard connection == .secured, supportsSharedWorkspace else { return }
+        sharedWorkspacePreviewLoading = true
+        sharedWorkspaceError = nil
+        let requestId = "shared-ws-read:" + UUID().uuidString
+        let payload = buildSharedWorkspaceReadFileMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, rootId: rootId, relPath: relPath)
+        if !transport.send(payload) {
+            sharedWorkspacePreviewLoading = false
+        }
+    }
+
+    func clearSharedWorkspacePreview() {
+        sharedWorkspacePreviewFile = nil
+        sharedWorkspacePreviewLoading = false
     }
 
     func performHostResourceAction(_ action: [String: Any]) {

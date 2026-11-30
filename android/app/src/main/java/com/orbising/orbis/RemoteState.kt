@@ -52,6 +52,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "session.history.capabilities", "session.history.interest.result",
     "agent.menu.options.page",
     "host.resources.snapshot", "host.resources.result",
+    "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
 )
 
 @Serializable
@@ -730,6 +731,15 @@ data class RemoteState(
     val hostResourcesLoading: Boolean = false,
     val hostResourceActionBusy: Boolean = false,
     val hostResourceError: String? = null,
+    val supportsSharedWorkspace: Boolean = false,
+    val sharedWorkspaceRoots: List<SharedWorkspaceRootUi> = emptyList(),
+    val sharedWorkspaceEntries: List<SharedWorkspaceEntryUi> = emptyList(),
+    val sharedWorkspaceCurrentRootId: String? = null,
+    val sharedWorkspaceCurrentRelPath: String = "",
+    val sharedWorkspaceLoading: Boolean = false,
+    val sharedWorkspaceError: String? = null,
+    val sharedWorkspacePreviewFile: SharedWorkspaceFileContentUi? = null,
+    val sharedWorkspacePreviewLoading: Boolean = false,
     val feedback: FeedbackState = FeedbackState(),
     val pairingFailure: String? = null,
     val agentProjectionFailure: String? = null,

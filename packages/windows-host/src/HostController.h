@@ -139,6 +139,9 @@ class HostController : public QObject {
     Q_PROPERTY(bool resourcesLoading READ resourcesLoading NOTIFY resourcesChanged)
     Q_PROPERTY(bool resourceActionBusy READ resourceActionBusy NOTIFY resourcesChanged)
     Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
+    Q_PROPERTY(QVariantList sharedWorkspaces READ sharedWorkspaces NOTIFY sharedWorkspacesChanged)
+    Q_PROPERTY(bool sharedWorkspacesLoading READ sharedWorkspacesLoading NOTIFY sharedWorkspacesChanged)
+    Q_PROPERTY(QString sharedWorkspaceError READ sharedWorkspaceError NOTIFY sharedWorkspacesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
@@ -249,6 +252,9 @@ public:
     bool resourcesLoading() const { return m_resourcesReadPending; }
     bool resourceActionBusy() const { return m_resourceActionPending > 0; }
     QString resourceError() const { return m_resourceError; }
+    QVariantList sharedWorkspaces() const { return m_sharedWorkspaces; }
+    bool sharedWorkspacesLoading() const { return m_sharedWorkspacesPending; }
+    QString sharedWorkspaceError() const { return m_sharedWorkspaceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
@@ -345,6 +351,10 @@ public:
     Q_INVOKABLE void refreshResources(bool force = false);
     Q_INVOKABLE void runResourceAction(const QVariantMap &action);
     Q_INVOKABLE void clearResourceError();
+    Q_INVOKABLE void refreshSharedWorkspaces();
+    Q_INVOKABLE void addSharedWorkspace(const QString &path, const QString &name = QString());
+    Q_INVOKABLE void removeSharedWorkspace(const QString &rootId);
+    Q_INVOKABLE void clearSharedWorkspaceError();
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -390,6 +400,7 @@ signals:
     void exitFailed();
     void githubStarChanged();
     void resourcesChanged();
+    void sharedWorkspacesChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -602,4 +613,7 @@ private:
     QString m_resourceError;
     bool m_resourcesReadPending = false;
     int m_resourceActionPending = 0;
+    QVariantList m_sharedWorkspaces;
+    QString m_sharedWorkspaceError;
+    bool m_sharedWorkspacesPending = false;
 };

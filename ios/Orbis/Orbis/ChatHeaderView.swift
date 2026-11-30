@@ -339,6 +339,8 @@ struct ChatHeaderView: View, Equatable {
     let onHistory: () -> Void
     let onDownloads: () -> Void
     @State private var runtimeInfoOpen = false
+    @State private var sharedWorkspaceOpen = false
+    @State private var sharedWorkspaceDetent: PresentationDetent = .medium
     private var facts: ChatHeaderState { model.header }
     private var runtime: RuntimeSummary { facts.runtime ?? fallbackRuntime }
     private var kind: String? { facts.kind }
@@ -393,6 +395,14 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
+            if actions.connection.supportsSharedWorkspace {
+                OrbisIconButton(symbol: "folder", label: L10n.tr("共享工作区")) {
+                    composerFocus.focused = false
+                    sharedWorkspaceDetent = .medium
+                    sharedWorkspaceOpen = true
+                }
+                .accessibilityIdentifier("chat-shared-workspace")
+            }
             OrbisIconButton(symbol: "clock.arrow.circlepath", label: L10n.tr("历史与分支"), action: onHistory)
             OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
                 .downloadFlightTarget(downloadFlight).accessibilityIdentifier("chat-downloads")
@@ -400,6 +410,15 @@ struct ChatHeaderView: View, Equatable {
         .accessibilityElement(children: .contain).accessibilityIdentifier("chat-navigation-bar")
         .orbisBottomSheet(isPresented: $runtimeInfoOpen) {
             SessionModelConfigurationView(target: target, fallbackRuntime: actions.runtime ?? fallbackRuntime).orbisSheet([.medium, .large])
+        }
+        .orbisBottomSheet(isPresented: $sharedWorkspaceOpen) {
+            SharedWorkspaceSheetView(
+                store: actions.connection,
+                selectedDetent: $sharedWorkspaceDetent,
+                onQuickAsk: { text in _ = actions.sendMessage(text) },
+                onClose: { sharedWorkspaceOpen = false }
+            )
+            .orbisSheet([.medium, .large])
         }
     }
 

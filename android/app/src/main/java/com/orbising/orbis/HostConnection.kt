@@ -1115,6 +1115,47 @@ internal class HostConnection(
         }
     }
 
+    fun refreshSharedWorkspaceRoots() {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) return
+        val req = buildSharedWorkspaceRootsReadPayload(PROTOCOL_VERSION, connectionRequestId())
+        updateState { it.copy(sharedWorkspaceLoading = true, sharedWorkspaceError = null) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(sharedWorkspaceLoading = false) }
+        }
+    }
+
+    fun listSharedWorkspace(rootId: String, relPath: String) {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) return
+        val req = buildSharedWorkspaceListPayload(PROTOCOL_VERSION, connectionRequestId(), rootId, relPath)
+        updateState {
+            it.copy(
+                sharedWorkspaceLoading = true,
+                sharedWorkspaceError = null,
+                sharedWorkspaceCurrentRootId = rootId,
+                sharedWorkspaceCurrentRelPath = relPath,
+            )
+        }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(sharedWorkspaceLoading = false) }
+        }
+    }
+
+    fun readSharedWorkspaceFile(rootId: String, relPath: String) {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) return
+        val req = buildSharedWorkspaceReadFilePayload(PROTOCOL_VERSION, connectionRequestId(), rootId, relPath)
+        updateState { it.copy(sharedWorkspacePreviewLoading = true, sharedWorkspaceError = null) }
+        if (!relay.sendDeviceMessage(req)) {
+            updateState { it.copy(sharedWorkspacePreviewLoading = false) }
+        }
+    }
+
+    fun clearSharedWorkspacePreview() {
+        updateState { it.copy(sharedWorkspacePreviewFile = null, sharedWorkspacePreviewLoading = false) }
+    }
+
     fun runHostResourceAction(action: JsonObject) {
         val current = mutableState.value
         if (!current.e2eReady || current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
@@ -3405,6 +3446,68 @@ internal class HostConnection(
                             }
                             continue
                         }
+                        "host.shared_workspace.roots.result" -> {
+                            val ok = (incomingMessage["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
+                            if (ok) {
+                                val roots = parseSharedWorkspaceRoots(incomingMessage)
+                                val previousRoot = mutableState.value.sharedWorkspaceCurrentRootId
+                                val previousRel = mutableState.value.sharedWorkspaceCurrentRelPath
+                                val nextRoot = roots.firstOrNull { it.id == previousRoot }?.id ?: roots.firstOrNull()?.id
+                                val nextRel = if (nextRoot == previousRoot) previousRel else ""
+                                updateState {
+                                    it.copy(
+                                        sharedWorkspaceRoots = roots,
+                                        sharedWorkspaceCurrentRootId = nextRoot,
+                                        sharedWorkspaceCurrentRelPath = nextRel,
+                                        sharedWorkspaceEntries = if (nextRoot == null) emptyList() else it.sharedWorkspaceEntries,
+                                        sharedWorkspaceLoading = false,
+                                        sharedWorkspaceError = null,
+                                    )
+                                }
+                                if (nextRoot != null) listSharedWorkspace(nextRoot, nextRel)
+                            } else {
+                                val err = (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("无法读取共享文件夹")
+                                updateState { it.copy(sharedWorkspaceLoading = false, sharedWorkspaceError = err) }
+                            }
+                            continue
+                        }
+                        "host.shared_workspace.list.result" -> {
+                            val ok = (incomingMessage["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
+                            if (ok) {
+                                val entries = parseSharedWorkspaceEntries(incomingMessage)
+                                val rootId = (incomingMessage["rootId"] as? JsonPrimitive)?.contentOrNull
+                                val relPath = (incomingMessage["relPath"] as? JsonPrimitive)?.contentOrNull ?: ""
+                                updateState {
+                                    it.copy(
+                                        sharedWorkspaceCurrentRootId = rootId ?: it.sharedWorkspaceCurrentRootId,
+                                        sharedWorkspaceCurrentRelPath = relPath,
+                                        sharedWorkspaceEntries = entries,
+                                        sharedWorkspaceLoading = false,
+                                        sharedWorkspaceError = null,
+                                    )
+                                }
+                            } else {
+                                val err = (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("目录不可读")
+                                updateState { it.copy(sharedWorkspaceLoading = false, sharedWorkspaceError = err) }
+                            }
+                            continue
+                        }
+                        "host.shared_workspace.read_file.result" -> {
+                            val parsed = parseSharedWorkspaceFileContent(incomingMessage)
+                            if (parsed != null) {
+                                updateState {
+                                    it.copy(
+                                        sharedWorkspacePreviewFile = parsed,
+                                        sharedWorkspacePreviewLoading = false,
+                                        sharedWorkspaceError = null,
+                                    )
+                                }
+                            } else {
+                                val err = (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("文件暂无法预览")
+                                updateState { it.copy(sharedWorkspacePreviewLoading = false, sharedWorkspaceError = err) }
+                            }
+                            continue
+                        }
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull == "device.ready") {
@@ -3430,7 +3533,8 @@ internal class HostConnection(
                     }
                     filteredReady.set(null)
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
-                    updateState { it.copy(supportsHostResources = supportsResources) }
+                    val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
+                    updateState { it.copy(supportsHostResources = supportsResources, supportsSharedWorkspace = supportsWorkspace) }
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
                         val scoped = readyAdmitsAgentDialReview(incomingMessage)
@@ -3823,6 +3927,7 @@ internal class HostConnection(
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
+                            supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
                             hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
                             hostResourceError = if (ready) current.hostResourceError else null,

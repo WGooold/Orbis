@@ -1,0 +1,101 @@
+import { z } from "zod";
+
+/** ADR-0064 capability token advertising Host Shared File Workspace browse/preview support. */
+export const HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1";
+
+export const SHARED_WORKSPACE_MAX_LIST_ENTRIES = 500;
+export const SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES = 512 * 1024;
+export const SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES = 8 * 1024 * 1024;
+export const SHARED_WORKSPACE_HARD_MAX_BYTES = 16 * 1024 * 1024;
+
+export const SharedWorkspaceEntryKindSchema = z.enum(["directory", "file"]);
+export type SharedWorkspaceEntryKind = z.infer<typeof SharedWorkspaceEntryKindSchema>;
+
+export const SharedWorkspacePreviewKindSchema = z.enum(["image", "text", "pdf", "html", "none"]);
+export type SharedWorkspacePreviewKind = z.infer<typeof SharedWorkspacePreviewKindSchema>;
+
+export const SharedWorkspaceContentEncodingSchema = z.enum(["utf8", "base64"]);
+export type SharedWorkspaceContentEncoding = z.infer<typeof SharedWorkspaceContentEncodingSchema>;
+
+export const SharedWorkspaceRootSchema = z.strictObject({
+  id: z.string().min(1).max(128),
+  name: z.string().min(1).max(256),
+  path: z.string().min(1).max(4096),
+  readOnly: z.boolean(),
+  available: z.boolean(),
+});
+export type SharedWorkspaceRoot = z.infer<typeof SharedWorkspaceRootSchema>;
+
+export const SharedWorkspaceEntrySchema = z.strictObject({
+  name: z.string().min(1).max(512),
+  relPath: z.string().min(1).max(4096),
+  kind: SharedWorkspaceEntryKindSchema,
+  sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  modifiedAtMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  mimeType: z.string().min(1).max(128).optional(),
+  previewKind: SharedWorkspacePreviewKindSchema,
+  itemCount: z.number().int().nonnegative().max(1_000_000).optional(),
+});
+export type SharedWorkspaceEntry = z.infer<typeof SharedWorkspaceEntrySchema>;
+
+export const SharedWorkspaceRootsReadRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.roots.read"),
+  requestId: z.string().min(1).max(128),
+});
+export type SharedWorkspaceRootsReadRequest = z.infer<typeof SharedWorkspaceRootsReadRequestSchema>;
+
+export const SharedWorkspaceListRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.list"),
+  requestId: z.string().min(1).max(128),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().max(4096),
+});
+export type SharedWorkspaceListRequest = z.infer<typeof SharedWorkspaceListRequestSchema>;
+
+export const SharedWorkspaceReadFileRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.read_file"),
+  requestId: z.string().min(1).max(128),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  maxBytes: z.number().int().positive().max(SHARED_WORKSPACE_HARD_MAX_BYTES).optional(),
+});
+export type SharedWorkspaceReadFileRequest = z.infer<typeof SharedWorkspaceReadFileRequestSchema>;
+
+export const SharedWorkspaceRootsResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.roots.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  roots: z.array(SharedWorkspaceRootSchema).max(64),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceRootsResultMessage = z.infer<typeof SharedWorkspaceRootsResultMessageSchema>;
+
+export const SharedWorkspaceListResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.list.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().max(4096),
+  entries: z.array(SharedWorkspaceEntrySchema).max(SHARED_WORKSPACE_MAX_LIST_ENTRIES),
+  truncated: z.boolean().optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceListResultMessage = z.infer<typeof SharedWorkspaceListResultMessageSchema>;
+
+export const SharedWorkspaceReadFileResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.read_file.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  name: z.string().min(1).max(512).optional(),
+  mimeType: z.string().min(1).max(128).optional(),
+  previewKind: SharedWorkspacePreviewKindSchema.optional(),
+  sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  modifiedAtMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  encoding: SharedWorkspaceContentEncodingSchema.optional(),
+  content: z.string().optional(),
+  sha256: z.string().max(128).optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceReadFileResultMessage = z.infer<typeof SharedWorkspaceReadFileResultMessageSchema>;

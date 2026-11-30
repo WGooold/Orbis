@@ -97,6 +97,7 @@
 		A00100010000000000000023 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000023 /* ChatView.swift */; };
 		A00100010000000000000024 /* StatusViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000024 /* StatusViews.swift */; };
 		A00100010000000000000901 /* HostResources.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000901 /* HostResources.swift */; };
+		A00100010000000000000905 /* SharedWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000905 /* SharedWorkspace.swift */; };
 		A00100010000000000000902 /* ResourceManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000902 /* ResourceManagerView.swift */; };
 		E11000010000000000000001 /* RelayTelemetryConsent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E11000010000000000000002 /* RelayTelemetryConsent.swift */; };
 		E12000010000000000000001 /* AppUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E12000010000000000000002 /* AppUpdateManager.swift */; };
@@ -217,6 +218,7 @@
 		A00110010000000000000023 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
 		A00110010000000000000024 /* StatusViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusViews.swift; sourceTree = "<group>"; };
 		A00110010000000000000901 /* HostResources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostResources.swift; sourceTree = "<group>"; };
+		A00110010000000000000905 /* SharedWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedWorkspace.swift; sourceTree = "<group>"; };
 		A00110010000000000000902 /* ResourceManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceManagerView.swift; sourceTree = "<group>"; };
 		E11000010000000000000002 /* RelayTelemetryConsent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayTelemetryConsent.swift; sourceTree = "<group>"; };
 		E12000010000000000000002 /* AppUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateManager.swift; sourceTree = "<group>"; };
@@ -352,6 +354,7 @@
 				A00110010000000000000025 /* HistoryBranchView.swift */,
 				A00110010000000000000024 /* StatusViews.swift */,
 				A00110010000000000000901 /* HostResources.swift */,
+				A00110010000000000000905 /* SharedWorkspace.swift */,
 				A00110010000000000000902 /* ResourceManagerView.swift */,
 				E11000010000000000000002 /* RelayTelemetryConsent.swift */,
 				E12000010000000000000002 /* AppUpdateManager.swift */,
@@ -607,6 +610,7 @@
 				A00100010000000000000025 /* HistoryBranchView.swift in Sources */,
 				A00100010000000000000024 /* StatusViews.swift in Sources */,
 				A00100010000000000000901 /* HostResources.swift in Sources */,
+				A00100010000000000000905 /* SharedWorkspace.swift in Sources */,
 				A00100010000000000000902 /* ResourceManagerView.swift in Sources */,
 				E11000010000000000000001 /* RelayTelemetryConsent.swift in Sources */,
 				E12000010000000000000001 /* AppUpdateManager.swift in Sources */,

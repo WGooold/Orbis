@@ -28,6 +28,7 @@ import { HermesHostConnection, type HermesHostOptions } from "./hermes-host-conn
 import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
+import type { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
@@ -80,6 +81,7 @@ import {
   HOST_FEATURE_NATIVE_FILE_PREVIEW,
   HOST_FEATURE_SESSION_SPAWN_AUTO,
   HOST_FEATURE_RESOURCES,
+  HOST_FEATURE_SHARED_WORKSPACE,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
   AGENT_ENABLEMENT_REVIEW_FEATURE,
@@ -366,6 +368,7 @@ export type HostServiceOptions = {
   /** Staged composition: only sources with a registered lifecycle can be edited by paired clients. */
   agentEnablement?: AgentEnablementController;
   extensionManager?: ExtensionManager;
+  sharedWorkspaceManager?: SharedWorkspaceManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
   hermes?: HermesHostOptions;
   providers?: ProviderManager;
@@ -2293,6 +2296,7 @@ export class HostService {
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
         HOST_FEATURE_RESOURCES,
+        ...(this.#options.sharedWorkspaceManager ? [HOST_FEATURE_SHARED_WORKSPACE] : []),
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2309,7 +2313,7 @@ export class HostService {
         ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE)) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || (this.#options.sharedWorkspaceManager && features.has(HOST_FEATURE_SHARED_WORKSPACE)) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE)) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -3615,6 +3619,45 @@ export class HostService {
           ...result,
           protocolVersion: PROTOCOL_VERSION,
         });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.shared_workspace.roots.read") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      const manager = this.#options.sharedWorkspaceManager;
+      const task = manager
+        ? manager.handleRootsRead(message.requestId)
+        : Promise.resolve({ type: "host.shared_workspace.roots.result" as const, requestId: message.requestId, ok: false, roots: [], error: "共享工作区未启用" });
+      void task.then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.shared_workspace.list") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      const manager = this.#options.sharedWorkspaceManager;
+      const task = manager
+        ? manager.handleList(message.requestId, message.rootId, message.relPath)
+        : Promise.resolve({ type: "host.shared_workspace.list.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, entries: [], error: "共享工作区未启用" });
+      void task.then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.shared_workspace.read_file") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      const manager = this.#options.sharedWorkspaceManager;
+      const task = manager
+        ? manager.handleReadFile(message.requestId, message.rootId, message.relPath, message.maxBytes)
+        : Promise.resolve({ type: "host.shared_workspace.read_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
+      void task.then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
       return;
     }
