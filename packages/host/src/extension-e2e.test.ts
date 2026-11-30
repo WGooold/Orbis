@@ -4,7 +4,6 @@ import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import WebSocket from "ws";
 import {
   DeviceHandshake,
   E2eChannel,
@@ -17,7 +16,6 @@ import {
 } from "@orbis/e2e";
 import {
   AGENT_EXTENSIONS_FEATURE,
-  DEVICE_FEATURE_HERMES,
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
   PROTOCOL_VERSION,
@@ -34,41 +32,55 @@ const hub = vi.hoisted(() => ({
   phones: new Map<string, (env: EnvelopeV2) => void>(),
 }));
 
-vi.mock("./relay-socket.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./relay-socket.js")>();
-  return {
-    ...actual,
-    closeRelaySocket: async (sock: { readyState: number; emit: (e: string) => boolean }) => {
-      sock.readyState = WebSocket.CLOSED;
-      sock.emit("close");
-    },
-    prepareRelaySocket: async () => {
-      const sock = Object.assign(new EventEmitter(), {
-        readyState: WebSocket.OPEN as number,
-        bufferedAmount: 0,
-        ping() { sock.emit("pong"); },
-        close() { sock.readyState = WebSocket.CLOSED; sock.emit("close"); },
-        terminate() { sock.readyState = WebSocket.CLOSED; sock.emit("close"); },
-        send(text: string) {
-          const msg = JSON.parse(text) as { type?: string; runtime?: { runtimeId: string }; envelope?: EnvelopeV2 };
-          if (msg.type === "runtime.authenticate" && msg.runtime) {
-            queueMicrotask(() => {
-              sock.emit("message", Buffer.from(JSON.stringify({
-                type: "runtime.ready",
-                protocolVersion: PROTOCOL_VERSION,
-                runtimeId: msg.runtime!.runtimeId,
-              })), false);
-            });
-          } else if (msg.type === "v2.frame" && msg.envelope) {
-            const env = msg.envelope;
-            queueMicrotask(() => hub.phones.get(env.hdr.to)?.(env));
-          }
-        },
-      });
-      hub.hostSocket = sock;
-      return { socket: sock as unknown as import("./relay-socket.js").RelaySocket, kind: "ws" as const };
-    },
-  };
+vi.mock("ws", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PROTOCOL_VERSION } = await import("@orbis/protocol");
+  const OPEN = 1;
+  const CLOSED = 3;
+  class MockWebSocket extends EventEmitter {
+    static readonly OPEN = OPEN;
+    static readonly CLOSED = CLOSED;
+    readyState = OPEN;
+    bufferedAmount = 0;
+
+    constructor(url: string) {
+      void url;
+      super();
+      hub.hostSocket = this as unknown as EventEmitter & { send: (t: string) => void };
+      queueMicrotask(() => this.emit("open"));
+    }
+
+    ping(): void {
+      this.emit("pong");
+    }
+
+    close(): void {
+      if (this.readyState === CLOSED) return;
+      this.readyState = CLOSED;
+      this.emit("close");
+    }
+
+    terminate(): void {
+      this.close();
+    }
+
+    send(text: string): void {
+      const msg = JSON.parse(text) as { type?: string; runtime?: { runtimeId: string }; envelope?: EnvelopeV2 };
+      if (msg.type === "runtime.authenticate" && msg.runtime) {
+        queueMicrotask(() => {
+          this.emit("message", Buffer.from(JSON.stringify({
+            type: "runtime.ready",
+            protocolVersion: PROTOCOL_VERSION,
+            runtimeId: msg.runtime!.runtimeId,
+          })), false);
+        });
+      } else if (msg.type === "v2.frame" && msg.envelope) {
+        const env = msg.envelope;
+        queueMicrotask(() => hub.phones.get(env.hdr.to)?.(env));
+      }
+    }
+  }
+  return { default: MockWebSocket, WebSocket: MockWebSocket };
 });
 class MemoryPhone {
   readonly #reassembler = new EnvelopeReassembler();

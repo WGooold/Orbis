@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, realpath, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { type Document, isAlias, isMap, isNode, isPair, isScalar, isSeq, parseDocument, stringify as stringifyYaml, visit } from "yaml";
@@ -71,7 +71,7 @@ const KIMI_TRANSPORT_KEYS = new Set(["type", "transport", "command", "args", "cw
 
 export function validateMcpServerId(id: string): string {
   const trimmed = id.trim();
-  if (!trimmed || trimmed.length > 128 || /[\u0000-\u001f\u007f]/gu.test(trimmed)) {
+  if (!trimmed || trimmed.length > 128 || [...trimmed].some(ch => { const c = ch.charCodeAt(0); return c <= 0x1f || c === 0x7f; })) {
     throw new McpValidationError("MCP 服务 ID 必须为 1–128 个有效字符");
   }
   return trimmed;
@@ -995,7 +995,7 @@ async function writeHermesMcp(
         ...preserved,
       };
 
-  let serversNode = doc.get("mcp_servers", true);
+  const serversNode = doc.get("mcp_servers", true);
   if (!isMap(serversNode)) {
     doc.set("mcp_servers", doc.createNode({ [id]: entry }));
   } else {

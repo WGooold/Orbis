@@ -54,7 +54,7 @@ export function validateSkillDirectory(directory: string): string {
   if (trimmed === "." || trimmed === ".." || trimmed.startsWith(".")) {
     throw new SkillValidationError(`技能目录名称不能以点开头或使用保留段：${trimmed}`);
   }
-  if (trimmed.includes("/") || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/gu.test(trimmed)) {
+  if (trimmed.includes("/") || trimmed.includes("\\") || [...trimmed].some(ch => { const c = ch.charCodeAt(0); return c <= 0x1f || c === 0x7f; })) {
     throw new SkillValidationError(`技能目录名称必须是单段目录名：${trimmed}`);
   }
   return trimmed;

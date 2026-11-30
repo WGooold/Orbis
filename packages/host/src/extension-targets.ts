@@ -309,7 +309,7 @@ export function sanitizeEndpointSummary(input: {
     if (!raw) return "stdio";
     const normalized = raw.replaceAll("\\", "/");
     const base = basename(normalized) || raw;
-    return base.replace(/[\u0000-\u001f\u007f]/gu, "").slice(0, 512) || "stdio";
+    return [...base].filter(ch => { const c = ch.charCodeAt(0); return c > 0x1f && c !== 0x7f; }).join("").slice(0, 512) || "stdio";
   }
   const rawUrl = (input.url ?? "").trim();
   if (!rawUrl) return input.transport;

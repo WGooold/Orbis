@@ -1774,7 +1774,8 @@ void HostController::copyProvider(const QString &id) {
 }
 void HostController::applyAgentExtensions(const QJsonObject &snapshot) {
     if (snapshot.isEmpty()) return;
-    if (!m_agentExtensions.isEmpty() && snapshot.value("revision").toDouble(-1) < m_agentExtensions.value("revision").toDouble(-1)) return;
+    const double currentRevision = m_agentExtensions.contains("revision") ? m_agentExtensions.value("revision").toDouble() : -1.0;
+    if (!m_agentExtensions.isEmpty() && snapshot.value("revision").toDouble(-1) < currentRevision) return;
     m_agentExtensions = snapshot.toVariantMap();
     emit agentExtensionsChanged();
 }
