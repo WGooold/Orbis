@@ -229,10 +229,14 @@ if(BUILD_TESTING)
   target_link_libraries(github-star-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME github-star COMMAND github-star-test -o -,txt)
 
+  qt_add_executable(host-update-prompt-test src/tests/HostUpdatePromptTest.cpp)
+  target_link_libraries(host-update-prompt-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
+  add_test(NAME host-update-prompt COMMAND host-update-prompt-test -o -,txt)
+
   # Serialize windowed Quick tests so parallel CTest workers never contend for hover/focus.
   set_tests_properties(
     host-exit installer-update diagnostic-log motion-text action-button
     provider-model registration-input overview-row-hover mobile-download-layout
-    github-star
+    github-star host-update-prompt
     PROPERTIES RESOURCE_LOCK gui_window)
 endif()

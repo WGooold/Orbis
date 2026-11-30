@@ -248,6 +248,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         AppLocalization.refreshSystemLanguage()
+        AppUpdateController.onHostResume(this)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -259,6 +260,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLocalization.configure(this)
         AppAppearance.configure(this)
+        AppUpdateController.configure(this)
+        AppUpdateController.checkAutoIfNeeded(this)
         if (savedInstanceState == null) externalImports.receive(intent)
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
@@ -301,6 +304,7 @@ class MainActivity : ComponentActivity() {
                         model.closeToolDetail()
                         toolExport.launch("tool-${detail.part}.txt")
                     } }
+                    AppUpdateOverlays(suppressPrompt = pairingInProgress)
                 }
             }
         }
@@ -500,7 +504,8 @@ internal fun RemoteApp(
                 }
                 }
             }
-            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = { tab -> cancelLaunchIntro(); homeTab = tab })
+            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = { tab -> cancelLaunchIntro(); homeTab = tab },
+                settingsHasBadge = AppUpdateController.availableUpdate != null)
         }
     }
     val rootHome: @Composable () -> Unit = {
@@ -605,7 +610,7 @@ internal fun RemoteApp(
                     HomeTabBar(homeTab, onSelect = { tab ->
                         cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
                         allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
-                    }, reportFeedbackAnchor = false)
+                    }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null)
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                 val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
@@ -643,7 +648,7 @@ internal fun RemoteApp(
                             FeedbackAction.REPAIR -> addingHost = true
                             FeedbackAction.RECHECK -> model.retryFeedbackConnection()
                             FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
-                                context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://orbising.com/#download")))
+                                AppUpdateController.triggerOneClickOrFallback(context)
                                 else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
                             FeedbackAction.UNDO -> Unit
                         }

@@ -45,6 +45,7 @@ import { readOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { loadHermesRemoteGatewayConfig } from "./hermes-remote-gateway.js";
 import { cliExposesAgent, hostCliProfile } from "./cli-profile.js";
 import { runPairingWindow } from "./cli-pair.js";
+import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-update.js";
 import { SessionSpawner } from "./spawner.js";
 
 const USAGE = `orbis —— 电脑侧的 Host 进程
@@ -53,9 +54,11 @@ const USAGE = `orbis —— 电脑侧的 Host 进程
   orbis host                 常驻运行，等待手机连接
   orbis devices              列出已配对设备
   orbis devices revoke <id>  撤销一台设备
+  orbis update               检查新版本并一键升级 CLI Host
 
 可选参数：
   --state-dir <路径>             覆盖状态目录（默认 ~/.orbis）
+  --check                        update 子命令：仅检查是否有新版本，不执行下载替换
   --codex                        host 子命令：首次沿用 Codex 终端接入；开启时预启动终端后端
   --dsh                          host 子命令：首次沿用 DeepSeek 接入；开启时预启动 Web 后端
   --kimi-code                    host 子命令：首次启用 Kimi Code 接入，按需启动本机服务
@@ -76,15 +79,23 @@ async function main(): Promise<void> {
       "state-dir": { type: "string" },
       "sessions-root": { type: "string" },
       "print-payload": { type: "boolean" },
+      "site-url": { type: "string" },
+      check: { type: "boolean" },
       codex: { type: "boolean" },
       dsh: { type: "boolean" },
       "kimi-code": { type: "boolean" },
+      version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
     },
     allowPositionals: true,
   });
   const [command, ...rest] = parsed.positionals;
   const stateDir = parsed.values["state-dir"];
+
+  if (parsed.values.version === true && command === undefined) {
+    console.log(await readCurrentCliVersion());
+    return;
+  }
 
   if (parsed.values.help === true && command !== undefined) {
     console.log(USAGE);
@@ -100,6 +111,9 @@ async function main(): Promise<void> {
       return;
     case "devices":
       await runDevices(rest[0], rest[1], stateDir);
+      return;
+    case "update":
+      await runUpdate(stateDir, parsed.values.check === true, parsed.values["site-url"]);
       return;
     default:
       console.log(USAGE);
@@ -281,6 +295,15 @@ async function runHostUntilShutdown(
       }
       console.error("[host] Agent 可在配对 App 的 Host 设置中修改；Ctrl+C 退出");
     }
+    if (sessionsRoot === undefined && process.env.ORBIS_DISABLE_UPDATE_CHECK !== "1") {
+      void checkCliUpdate({ timeoutMs: 5_000 }).then(info => {
+        if (!info.updateAvailable || !info.latestVersion) return;
+        const hint = info.packagedBundleDir && process.platform === "linux"
+          ? "运行 `orbis update` 一键升级"
+          : "前往 https://orbising.com 或打开桌面客户端一键升级";
+        console.error(`[host] 发现新版本 v${info.latestVersion}（当前 v${info.currentVersion}），${hint}`);
+      }).catch(() => {});
+    }
 
     await shutdown;
   } finally {
@@ -409,6 +432,20 @@ async function runDevices(
 
   console.log(USAGE);
   process.exitCode = 2;
+}
+
+async function runUpdate(
+  stateDirOption: string | undefined,
+  checkOnly: boolean,
+  siteUrlOption: string | undefined,
+): Promise<void> {
+  const result = await performCliUpdate({
+    checkOnly,
+    ...(siteUrlOption === undefined ? {} : { siteUrl: siteUrlOption }),
+  });
+  if (result.status === "updated" && await isLocalHostAlive(stateDirOption)) {
+    console.log("检测到 `orbis host` 正在后台运行，重启该进程后即可使用新版本。");
+  }
 }
 
 function waitForSignal(): { promise: Promise<void>; dispose: () => void } {

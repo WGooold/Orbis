@@ -171,6 +171,12 @@ const AndroidReleaseMetadataSchema = z.strictObject({
   universalSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
+const IosReleaseMetadataSchema = z.strictObject({
+  version: z.string().regex(/^\d+\.\d+\.\d+$/),
+  build: z.union([z.number().int().positive(), z.string().regex(/^\d+$/)]).transform(value => String(value)).optional(),
+  url: z.string().url().refine(value => value.startsWith("https://")).optional(),
+});
+
 // Linux assets are installed by the checked release staging path. Do not expose arbitrary files.
 const linuxHostName = /^OrbisHost-\d+\.\d+\.\d+-linux-(?:x64|arm64)-cli\.tar\.gz$/u;
 
@@ -179,6 +185,17 @@ async function readAndroidReleaseMetadata(directory?: string): Promise<z.infer<t
   try {
     const parsed: unknown = JSON.parse(await readFile(join(directory, "orbis.apk.version.json"), "utf8"));
     const result = AndroidReleaseMetadataSchema.safeParse(parsed);
+    return result.success ? result.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readIosReleaseMetadata(directory?: string): Promise<z.infer<typeof IosReleaseMetadataSchema> | undefined> {
+  if (!directory) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(join(directory, "orbis-ios.version.json"), "utf8"));
+    const result = IosReleaseMetadataSchema.safeParse(parsed);
     return result.success ? result.data : undefined;
   } catch {
     return undefined;
@@ -213,8 +230,12 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
     if (request.method !== "GET" && request.method !== "HEAD") return false;
     if (path === "/admin") { response.writeHead(308, { location: "admin/", "cache-control": "no-store" }).end(); return true; }
     if (path === "/v1/site") {
-      // 电脑端下载来自 CI 归档，Android 的 APK 和版本元数据由 nginx 从另一个目录服务。
-      const androidRelease = await readAndroidReleaseMetadata(androidDir ?? downloadsDir);
+      // 电脑端下载来自 CI 归档，Android/iOS 的版本元数据由 nginx 从公开下载目录服务。
+      const releaseMetaDir = androidDir ?? downloadsDir;
+      const [androidRelease, iosRelease] = await Promise.all([
+        readAndroidReleaseMetadata(releaseMetaDir),
+        readIosReleaseMetadata(releaseMetaDir),
+      ]);
       const windows = downloads.filter(file => /-windows-/u.test(file.name));
       const macos = downloads.filter(file => /-macos-/u.test(file.name));
       const linux = downloads.filter(file => linuxHostName.test(file.name));
@@ -226,7 +247,9 @@ export async function createWebHandler(downloadsDir?: string, androidDir?: strin
         linux,
         android: "https://orbising.com/downloads/orbis.apk",
         androidUniversal: androidRelease?.universalSha256 ? "https://orbising.com/downloads/orbis-universal.apk" : null,
-        ios: "https://testflight.apple.com/join/9zGP1NZX",
+        ios: iosRelease?.url ?? "https://testflight.apple.com/join/9zGP1NZX",
+        iosVersion: iosRelease?.version ?? null,
+        iosBuild: iosRelease?.build ?? null,
         androidVersion: androidRelease?.version ?? null,
         androidVersionCode: androidRelease?.versionCode ?? null,
         androidSha256: androidRelease?.sha256 ?? null,

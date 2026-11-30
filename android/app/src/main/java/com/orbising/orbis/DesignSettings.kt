@@ -171,6 +171,56 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 SettingsRow(L10n.tr("语言"), if (AppLocalization.language == AppLanguage.Chinese) "简体中文" else "English",
                     "settings-language", onClick = { languageOpen = true })
             }
+            SettingsGroup(L10n.tr("版本"), padding = 16.dp, spacing = 12.dp, tag = "settings-version-group") {
+                val availableUpdate = AppUpdateController.availableUpdate
+                val checking = AppUpdateController.checking
+                val currentVersionText = "v${AppUpdateController.currentVersionName.removePrefix("v")}"
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
+                        val subtitle = when {
+                            availableUpdate != null -> L10n.tr("发现新版本 {0}", availableUpdate.versionTag)
+                            checking -> L10n.tr("正在检查更新…")
+                            AppUpdateController.manualNotice == AppUpdateManualNotice.UpToDate -> L10n.tr("已是最新版本")
+                            AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> L10n.tr("无法检查更新，请稍后重试")
+                            else -> ""
+                        }
+                        if (subtitle.isNotEmpty()) {
+                            val subColor = when {
+                                availableUpdate != null -> LocalOrbisPalette.current.warning
+                                AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = subColor)
+                        }
+                    }
+                    Text(
+                        currentVersionText,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (availableUpdate != null) {
+                    NeumorphActionButton(
+                        onClick = { AppUpdateController.startUpdate(context) },
+                        text = L10n.tr("立即更新"),
+                        icon = Icons.Rounded.Download,
+                        enabled = AppUpdateController.phase == AppUpdateUiPhase.Idle,
+                        modifier = Modifier.fillMaxWidth().testTag("settings-update-app"),
+                    )
+                }
+                NeumorphTextButton(
+                    text = if (checking) L10n.tr("正在检查更新…") else L10n.tr("检查更新"),
+                    onClick = { AppUpdateController.checkManual(context) },
+                    icon = Icons.Rounded.Refresh,
+                    enabled = !checking,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-check-updates"),
+                )
+            }
         }
     }
     if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {

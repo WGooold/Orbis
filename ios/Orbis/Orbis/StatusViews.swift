@@ -123,6 +123,7 @@ struct ConnectionStatusView: View {
                             }.frame(minHeight: 56).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-language")
                     }
+                    SettingsVersionSection()
                 }.padding(.horizontal, 20).padding(.vertical, 16)
             }.accessibilityIdentifier("settings-page")
         }.background(palette.base.ignoresSafeArea())
@@ -1838,5 +1839,73 @@ struct AgentExtensionsSheetView: View {
         .buttonStyle(NeuButtonStyle(selected: checked, radius: 12))
         .disabled(busy)
         .accessibilityAddTraits(checked ? [.isToggle, .isSelected] : [.isToggle])
+    }
+}
+
+private struct SettingsVersionSection: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let palette = OrbisPalette(scheme)
+        StatusSection(title: L10n.tr("版本")) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("当前版本")).font(.orbisBody(.semibold))
+                        let subtitle: String = {
+                            if let candidate = updates.availableUpdate {
+                                return L10n.tr("发现新版本 {0}", candidate.versionTag)
+                            }
+                            if updates.checking {
+                                return L10n.tr("正在检查更新…")
+                            }
+                            switch updates.manualNotice {
+                            case .upToDate: return L10n.tr("已是最新版本")
+                            case .checkFailed: return L10n.tr("无法检查更新，请稍后重试")
+                            case nil: return ""
+                            }
+                        }()
+                        if !subtitle.isEmpty {
+                            let color: Color = {
+                                if updates.availableUpdate != nil { return palette.warning }
+                                if updates.manualNotice == .checkFailed { return palette.error }
+                                return palette.secondary
+                            }()
+                            Text(subtitle).font(.orbisLabel()).foregroundStyle(color)
+                        }
+                    }
+                    Spacer()
+                    Text("v\(updates.currentVersion)")
+                        .font(.orbisLabel(.medium))
+                        .foregroundStyle(palette.secondary)
+                }.frame(minHeight: 48)
+
+                if updates.availableUpdate != nil {
+                    OrbisTextButton(
+                        title: L10n.tr("立即更新"),
+                        symbol: "arrow.down.circle",
+                        fill: true
+                    ) {
+                        updates.performOneClickUpdate { openURL($0) }
+                    }
+                    .accessibilityIdentifier("settings-update-app")
+                }
+
+                OrbisTextButton(
+                    title: updates.checking ? L10n.tr("正在检查更新…") : L10n.tr("检查更新"),
+                    symbol: "arrow.clockwise",
+                    fill: true,
+                    loading: updates.checking
+                ) {
+                    Task { await updates.checkManual() }
+                }
+                .disabled(updates.checking)
+                .accessibilityIdentifier("settings-check-updates")
+            }
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("settings-version-group")
+        }
     }
 }

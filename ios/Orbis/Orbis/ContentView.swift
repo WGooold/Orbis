@@ -206,7 +206,7 @@ private struct NavigationRoot: View, Equatable {
                     case .pair: push(.pairing)
                     case .reconnect: store.reconnectSelectedHost()
                     case .settings: selectRoot(.settings); navigation.replace(with: [])
-                    case .update: if let url = URL(string: "https://orbising.com/#download") { openURL(url) }
+                    case .update: AppUpdateCoordinator.shared.performOneClickUpdate { openURL($0) }
                     case .restoreDraft:
                         LiveActivityCoordinator.shared.cancelQueuedOpen()
                         store.stopFollowingLaunch()
@@ -351,6 +351,7 @@ private struct NavigationRoot: View, Equatable {
         .orbisBottomSheet(isPresented: $externalImports.isOpen) {
             ExternalImportInboxView(model: externalImports, store: store, onOpenSession: openImportedSession).orbisSheet([.large])
         }
+        .background { AppUpdateOverlayBridge(overlay: overlay, suppress: facts.pairing) }
         .orbisOverlayHost(overlay)
         .modifier(OrbisInputModality())
         #if DEBUG
@@ -394,6 +395,9 @@ private struct NavigationRoot: View, Equatable {
                         VStack(spacing: 2) {
                             Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
                                 .font(.system(size: compactHeight ? 20 : 22))
+                                .overlay(alignment: .topTrailing) {
+                                    if tab == .settings { SettingsTabUpdateBadge() }
+                                }
                             Text(tab.title).font(.orbisLabel(rootTab == tab ? .semibold : .regular))
                         }.foregroundStyle(rootTab == tab ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary)
                             .frame(maxWidth: .infinity, minHeight: compactHeight ? 48 : 56)
@@ -1680,5 +1684,66 @@ private struct HomeSystemToolbarModifier: ViewModifier {
             .tint(palette.error)
             .disabled(!canCloseSelected)
             .accessibilityLabel(L10n.tr("关闭选中会话"))
+    }
+}
+
+private struct SettingsTabUpdateBadge: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if updates.availableUpdate != nil {
+            Circle()
+                .fill(OrbisPalette(scheme).warning)
+                .frame(width: 8, height: 8)
+                .offset(x: 3, y: -2)
+                .accessibilityIdentifier("root-tab-settings-update-dot")
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct AppUpdateOverlayBridge: View {
+    @ObservedObject private var updates = AppUpdateCoordinator.shared
+    @ObservedObject var overlay: OrbisOverlay
+    let suppress: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: scenePhase) {
+                guard scenePhase == .active else { return }
+                await updates.checkAutoIfNeeded()
+            }
+            .onAppear { presentIfNeeded() }
+            .onChange(of: updates.promptVisible) { _, _ in presentIfNeeded() }
+            .onChange(of: suppress) { _, _ in presentIfNeeded() }
+            .onChange(of: overlay.isPresenting) { _, _ in presentIfNeeded() }
+    }
+
+    private func presentIfNeeded() {
+        guard updates.promptVisible,
+              !suppress,
+              !overlay.isPresenting,
+              let candidate = updates.availableUpdate else {
+            return
+        }
+        updates.markPromptPresented()
+        overlay.showDialog(
+            L10n.tr("发现新版本 {0}", candidate.versionTag),
+            message: L10n.tr("当前版本 {0}，可升级至 {1}", "v\(updates.currentVersion)", candidate.versionTag),
+            actions: [
+                OrbisDialogAction(title: L10n.tr("稍后提醒"), role: .cancel) {
+                    updates.snoozePrompt()
+                },
+                OrbisDialogAction(title: L10n.tr("立即更新"), role: .normal) {
+                    updates.performOneClickUpdate { openURL($0) }
+                },
+            ]
+        )
     }
 }

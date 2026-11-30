@@ -309,7 +309,24 @@ describe("Relay web console", () => {
       androidUniversalSha256: "2".repeat(64),
       // SITE-IOS-01: the public invitation is published through the same site API as other platforms.
       ios: "https://testflight.apple.com/join/9zGP1NZX",
+      iosVersion: null,
+      iosBuild: null,
     });
+    const iosMetadataPath = join(androidDirectory, "orbis-ios.version.json");
+    await writeFile(iosMetadataPath, JSON.stringify({ version: "0.1.4", build: 15 }));
+    await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+      ios: "https://testflight.apple.com/join/9zGP1NZX",
+      iosVersion: "0.1.4",
+      iosBuild: "15",
+    });
+    for (const invalidIos of [{ version: "bad" }, { version: "0.1.4", url: "http://insecure.example/app" }, { version: "0.1.4", extra: true }]) {
+      await writeFile(iosMetadataPath, JSON.stringify(invalidIos));
+      await expect(fetch(`${base}/v1/site`).then(response => response.json())).resolves.toMatchObject({
+        ios: "https://testflight.apple.com/join/9zGP1NZX",
+        iosVersion: null,
+        iosBuild: null,
+      });
+    }
     expect(await fetch(`${base}/downloads/${linuxName}`).then(response => response.text())).toBe("Linux CLI artifact");
     expect((await fetch(`${base}/downloads/${linuxWithoutChecksum}`)).status).toBe(404);
     // Rolling back to a legacy single-package release must not advertise a compatibility APK.

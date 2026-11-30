@@ -229,14 +229,24 @@ int main(int argc, char *argv[]) {
     QMenu menu;
     menu.addAction("打开 Orbis", &app, show);
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
+    auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
     menu.addSeparator();
     menu.addAction("开始连接", &controller, &HostController::startHost);
     menu.addAction("暂停连接", &controller, &HostController::stopHost);
     menu.addSeparator();
     auto *exitAction = menu.addAction("退出 Orbis", &controller, &HostController::requestExit);
-    tray.setContextMenu(&menu); tray.setToolTip(app.applicationName());
+    tray.setContextMenu(&menu);
+    const auto syncTrayUpdate = [&] {
+        const bool hasUpdate = controller.hostUpdateAvailable();
+        updateAction->setVisible(hasUpdate);
+        if (hasUpdate) updateAction->setText("升级到 v" + controller.hostUpdateVersion());
+        tray.setToolTip(hasUpdate ? app.applicationName() + " · 可升级 v" + controller.hostUpdateVersion() : app.applicationName());
+    };
+    syncTrayUpdate();
+    QObject::connect(&controller, &HostController::changed, &app, syncTrayUpdate);
     if (QSystemTrayIcon::isSystemTrayAvailable()) { app.setQuitOnLastWindowClosed(false); tray.show(); }
     QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show](QSystemTrayIcon::ActivationReason reason) { if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) show(); });
+    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &app, [&controller, show] { show(); if (controller.hostUpdateAvailable()) controller.updateHost(); });
     QObject::connect(&controller, &HostController::notification, &tray, [&tray](const QString &title, const QString &body) { tray.showMessage(title, body, QSystemTrayIcon::Information, 4000); });
     QObject::connect(&app, &QApplication::aboutToQuit, &controller, &HostController::shutdown);
     ExitGuard exitGuard([&] { return controller.exitApproved(); }, [&] { controller.requestExit(); });

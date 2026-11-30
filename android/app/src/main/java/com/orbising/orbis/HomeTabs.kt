@@ -2,6 +2,7 @@ package com.orbising.orbis
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
@@ -44,6 +46,7 @@ internal fun HomeTabBar(
     onSelect: (HomeTab) -> Unit,
     modifier: Modifier = Modifier,
     reportFeedbackAnchor: Boolean = true,
+    settingsHasBadge: Boolean = false,
 ) {
     OrbisMaterialTheme {
         val haptic = rememberActionHaptic()
@@ -83,13 +86,23 @@ internal fun HomeTabBar(
                     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        androidx.compose.animation.Crossfade(active,
-                            animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
-                            Icon(when (tab) {
-                                HomeTab.Chat -> if (filled) OrbisSymbols.ChatBubbleFill else OrbisSymbols.ChatBubble
-                                HomeTab.Providers -> if (filled) OrbisSymbols.TuneFill else OrbisSymbols.Tune
-                                HomeTab.Settings -> if (filled) OrbisSymbols.SettingsFill else OrbisSymbols.Settings
-                            }, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+                        Box {
+                            androidx.compose.animation.Crossfade(active,
+                                animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
+                                Icon(when (tab) {
+                                    HomeTab.Chat -> if (filled) OrbisSymbols.ChatBubbleFill else OrbisSymbols.ChatBubble
+                                    HomeTab.Providers -> if (filled) OrbisSymbols.TuneFill else OrbisSymbols.Tune
+                                    HomeTab.Settings -> if (filled) OrbisSymbols.SettingsFill else OrbisSymbols.Settings
+                                }, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+                            }
+                            if (tab == HomeTab.Settings && settingsHasBadge) {
+                                Box(
+                                    Modifier.align(Alignment.TopEnd)
+                                        .size(8.dp)
+                                        .background(LocalOrbisPalette.current.warning, CircleShape)
+                                        .testTag("home-tab-settings-update-dot"),
+                                )
+                            }
                         }
                         // Give scaled/fallback glyphs the whole slot instead of a rounded natural-width box.
                         Text(label, modifier = Modifier.fillMaxWidth(), color = color,

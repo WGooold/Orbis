@@ -41,6 +41,8 @@ class HostController : public QObject {
     Q_PROPERTY(QString version READ version CONSTANT)
     Q_PROPERTY(bool hostUpdateAvailable READ hostUpdateAvailable NOTIFY changed)
     Q_PROPERTY(QString hostUpdateVersion READ hostUpdateVersion NOTIFY changed)
+    Q_PROPERTY(bool hostUpdatePromptVisible READ hostUpdatePromptVisible NOTIFY changed)
+    Q_PROPERTY(bool hostUpdating READ hostUpdating NOTIFY changed)
     Q_PROPERTY(QString dshWebUrl READ dshWebUrl NOTIFY changed)
     Q_PROPERTY(bool activated READ activated NOTIFY changed)
     Q_PROPERTY(bool verificationRequired READ verificationRequired NOTIFY changed)
@@ -161,6 +163,8 @@ public:
     QString version() const { return ORBIS_VERSION; }
     bool hostUpdateAvailable() const { return !m_updateVersion.isEmpty() && !m_updateInstallerUrl.isEmpty() && !m_updateChecksumUrl.isEmpty(); }
     QString hostUpdateVersion() const { return m_updateVersion; }
+    bool hostUpdatePromptVisible() const { return m_hostUpdatePromptVisible; }
+    bool hostUpdating() const { return m_updating; }
     QVariantMap agentEntryOverrides() const;
     QString claudeCliIssue() const { return m_claudeCliIssue; }
     QVariantMap hermesCli() const { return m_hermesCli; }
@@ -322,8 +326,11 @@ public:
     Q_INVOKABLE void exportDiagnostics();
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void checkUpdates();
+    Q_INVOKABLE void checkUpdatesIfStale();
     Q_INVOKABLE void updateHost();
     Q_INVOKABLE void confirmHostUpdate();
+    Q_INVOKABLE void dismissHostUpdatePrompt();
+    Q_INVOKABLE void deferHostUpdatePrompt();
     Q_INVOKABLE void requestExit();
     Q_INVOKABLE void confirmExit();
     Q_INVOKABLE void cancelExit();
@@ -391,6 +398,7 @@ private:
     friend class OverviewRowHoverTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
+    friend class HostUpdatePromptTest;
 public:
     enum class GitHubStarAction { Check, Star };
     struct GitHubStarCommandResult { bool launched = false; bool normalExit = false; int exitCode = -1; QString output; };
@@ -454,6 +462,8 @@ private:
     void handleRegistrationError(const QJsonObject &result, bool mailboxVerified = false);
     void setMessage(const QString &message);
     void checkUpdatesInternal(bool announce);
+    void applySiteUpdateDocument(const QJsonObject &result, bool announce);
+    void evaluateHostUpdatePrompt();
     void checkGitHubStarred();
     void evaluateGitHubStarPrompt();
     void refreshDeviceUpdateIndicators();
@@ -570,7 +580,13 @@ private:
     QString m_hostPub, m_keyBoundFor;
     bool m_hostKeyRecovery = false, m_registrationRefused = false, m_keyRecoveryArmed = true;
     int m_keyRecoveries = 0;
-    QString m_updateVersion, m_updateInstallerUrl, m_updateChecksumUrl;
+    QString m_siteUrl = QStringLiteral("https://orbising.com/v1/site");
+    QString m_updateVersion, m_updateInstallerUrl, m_updateChecksumUrl, m_notifiedUpdateVersion;
+    qint64 m_lastUpdateCheckAt = 0;
+    int m_updateCheckTicks = 0;
+    bool m_updateCheckPending = false;
+    bool m_hostUpdatePromptVisible = false;
+    bool m_hostUpdatePromptDismissed = false;
     QString m_androidLatestVersion;
     int m_androidLatestVersionCode = 0;
     using GitHubStarRunner = std::function<GitHubStarCommandResult(GitHubStarAction)>;

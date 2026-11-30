@@ -826,7 +826,8 @@ ApplicationWindow {
         window.providerFormError = ""
         return draft
     }
-    onVisibleChanged: if (visible) host.refreshRegistrationPolicy()
+    onVisibleChanged: if (visible) { host.refreshRegistrationPolicy(); host.checkUpdatesIfStale() }
+    onActiveChanged: if (active) host.checkUpdatesIfStale()
     function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 5) host.loadExtensions() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
@@ -3620,7 +3621,27 @@ ApplicationWindow {
                                 }
                             }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            RowLayout { spacing: 10; ActionButton { text: "检查更新"; onClicked: host.checkUpdates() } ActionButton { text: "更新 Host"; visible: host.message.indexOf("点击“更新 Host”") >= 0; onClicked: host.updateHost() } ActionButton { text: "打开下载页"; onClicked: host.openDownloads() } Hint { text: "v" + host.version } }
+                            Heading { text: "版本与更新"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 10
+                                ActionButton { objectName: "settingsCheckUpdateButton"; text: "检查更新"; enabled: !host.hostUpdating && !host.exiting; onClicked: host.checkUpdates() }
+                                ActionButton {
+                                    objectName: "settingsUpdateHostButton"
+                                    visible: host.hostUpdateAvailable
+                                    primary: true
+                                    loading: host.hostUpdating
+                                    enabled: !host.hostUpdating && !host.exiting
+                                    text: host.hostUpdating ? "正在升级…" : "立即升级 v" + host.hostUpdateVersion
+                                    onClicked: host.updateHost()
+                                }
+                                ActionButton { text: "打开下载页"; onClicked: host.openDownloads() }
+                                Hint {
+                                    objectName: "settingsHostVersionHint"
+                                    text: host.hostUpdateAvailable ? "v" + host.version + " → v" + host.hostUpdateVersion : "v" + host.version
+                                    color: host.hostUpdateAvailable ? Theme.warning : Theme.inkMuted
+                                }
+                                Item { Layout.fillWidth: true }
+                            }
                         }
                     }
 
@@ -3668,11 +3689,71 @@ ApplicationWindow {
             }
         }
     }
+    // HOST-UPDATE-PROMPT-01: proactive low-intrusion floating upgrade card across all pages.
+    Item {
+        id: hostUpdatePromptCard
+        objectName: "hostUpdatePromptCard"
+        visible: host.hostUpdatePromptVisible
+        z: 51
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 28
+        width: 344
+        implicitHeight: updatePromptContent.implicitHeight + 36
+        height: implicitHeight
+        Accessible.role: Accessible.Pane
+        Accessible.name: "发现新版本 v" + host.hostUpdateVersion
+        Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; surface: Theme.surfaceBase; shadowScale: 1.0
+        }
+        ColumnLayout {
+            id: updatePromptContent
+            anchors.fill: parent; anchors.margins: 18; spacing: 10
+            RowLayout {
+                Layout.fillWidth: true; spacing: 8
+                SymbolIcon { name: "download"; color: Theme.accent; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                Heading { objectName: "hostUpdatePromptTitle"; text: "发现新版本 v" + host.hostUpdateVersion; Layout.fillWidth: true }
+                SoftToolButton {
+                    objectName: "hostUpdatePromptDismiss"
+                    symbol: "close"
+                    implicitWidth: 32; implicitHeight: 32
+                    enabled: !host.hostUpdating && !host.exiting
+                    Accessible.name: "关闭更新提醒"
+                    onClicked: host.dismissHostUpdatePrompt()
+                }
+            }
+            Hint {
+                objectName: "hostUpdatePromptSummary"
+                Layout.fillWidth: true
+                text: "当前版本 v" + host.version + "，点击升级将自动校验安装包并完成替换。"
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.topMargin: 4; spacing: 8
+                ActionButton {
+                    objectName: "hostUpdatePromptAction"
+                    Layout.fillWidth: true
+                    primary: true
+                    symbol: "download"
+                    loading: host.hostUpdating
+                    enabled: !host.hostUpdating && !host.exiting
+                    text: host.hostUpdating ? "正在升级…" : "立即升级"
+                    onClicked: host.updateHost()
+                }
+                ActionButton {
+                    objectName: "hostUpdatePromptLater"
+                    enabled: !host.hostUpdating && !host.exiting
+                    text: "稍后"
+                    onClicked: host.deferHostUpdatePrompt()
+                }
+            }
+        }
+    }
     // HOST-STAR-02: low-intrusion floating GitHub Star prompt once Host is activated, paired and connected.
     Item {
         id: githubStarPromptCard
         objectName: "githubStarPromptCard"
-        visible: host.githubStarPromptVisible
+        visible: host.githubStarPromptVisible && !host.hostUpdatePromptVisible
         z: 50
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -3756,12 +3837,13 @@ ApplicationWindow {
         onRejected: host.cancelExit()
     }
     SoftDialog {
-        id: hostUpdateDialog; objectName: "hostUpdateDialog"; title: "安装新版 Host？"
+        id: hostUpdateDialog; objectName: "hostUpdateDialog"
+        title: host.hostUpdateVersion.length > 0 ? "升级到 Orbis Host v" + host.hostUpdateVersion + "？" : "安装新版 Host？"
         anchors.centerIn: parent; modal: true; width: 500
         closePolicy: Popup.CloseOnEscape
         ColumnLayout { width: parent.width; spacing: 12
             Hint { text: "下载完成后将断开手机连接，停止 Host 管理的后台并退出。DeepSeek Web 中的任务会中断。"; Layout.fillWidth: true }
-            Hint { visible: Qt.platform.os === "osx"; text: "退出后会打开更新包，请将新版拖入 Applications 替换。"; Layout.fillWidth: true }
+            Hint { visible: Qt.platform.os === "osx"; text: "退出后将自动校验并替换当前应用，完成后重新打开 Orbis；若安装目录无写入权限则打开更新包。"; Layout.fillWidth: true }
         }
         footer: SoftDialogButtons {
             ActionButton { objectName: "cancelHostUpdate"; text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }

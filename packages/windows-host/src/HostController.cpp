@@ -64,6 +64,122 @@ static constexpr auto kGitHubRepo = "WGooold/Orbis";
 static constexpr auto kGitHubRepoUrl = "https://github.com/WGooold/Orbis";
 static constexpr int kGitHubStarTimeoutMs = 15000;
 static constexpr qint64 kGitHubStarNagCooldownMs = 3LL * 24 * 60 * 60 * 1000;
+static constexpr int kHostUpdateAutoCheckIntervalTicks = 4 * 60 * 60;
+static constexpr qint64 kHostUpdateStaleCheckMs = 30LL * 60 * 1000;
+static constexpr qint64 kHostUpdateNagCooldownMs = 24LL * 60 * 60 * 1000;
+
+#ifdef Q_OS_MACOS
+static QString resolveWritableMacBundlePath(const QString &executablePath) {
+    const QFileInfo exeInfo(executablePath);
+    const QString canonicalExe = exeInfo.canonicalFilePath().isEmpty() ? exeInfo.absoluteFilePath() : exeInfo.canonicalFilePath();
+    const int marker = canonicalExe.indexOf(QLatin1StringView("/Contents/MacOS/"));
+    if (marker <= 0) return {};
+    const QString bundlePath = canonicalExe.left(marker);
+    if (!bundlePath.endsWith(QLatin1StringView(".app"))) return {};
+    if (bundlePath.startsWith(QLatin1StringView("/Volumes/")) || bundlePath.contains(QLatin1StringView("/AppTranslocation/"))) return {};
+    const QFileInfo bundleInfo(bundlePath);
+    const QFileInfo parentInfo(bundleInfo.dir().absolutePath());
+    if (!bundleInfo.exists() || !bundleInfo.isWritable() || !parentInfo.exists() || !parentInfo.isWritable()) return {};
+    return bundlePath;
+}
+
+static bool launchMacDmgBundleUpdater(const QString &dmgPath, const QString &bundlePath, qint64 waitPid) {
+    if (bundlePath.isEmpty() || !dmgPath.endsWith(QLatin1StringView(".dmg"), Qt::CaseInsensitive)) {
+        return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+    }
+    const QString scriptPath = QFileInfo(dmgPath).dir().filePath(QStringLiteral("install-macos-update.sh"));
+    static constexpr auto kScript = R"SH(#!/bin/sh
+set -u
+DMG_PATH="$1"
+TARGET_APP="$2"
+WAIT_PID="$3"
+
+fallback_open_dmg() {
+  /usr/bin/open "$DMG_PATH" >/dev/null 2>&1 || true
+  exit 0
+}
+
+if [ ! -f "$DMG_PATH" ] || [ -z "$TARGET_APP" ]; then
+  fallback_open_dmg
+fi
+
+i=0
+while [ "$i" -lt 150 ] && kill -0 "$WAIT_PID" 2>/dev/null; do
+  /bin/sleep 0.2
+  i=$((i + 1))
+done
+
+PARENT_DIR=$(/usr/bin/dirname "$TARGET_APP")
+if [ ! -w "$PARENT_DIR" ] || { [ -e "$TARGET_APP" ] && [ ! -w "$TARGET_APP" ]; }; then
+  fallback_open_dmg
+fi
+
+MOUNT_DIR=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/orbis-dmg-mount.XXXXXX" 2>/dev/null || echo "")
+if [ -z "$MOUNT_DIR" ]; then
+  fallback_open_dmg
+fi
+
+cleanup_mount() {
+  /usr/bin/hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || /usr/bin/hdiutil detach -force "$MOUNT_DIR" >/dev/null 2>&1 || true
+  /bin/rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+}
+
+if ! /usr/bin/hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR" >/dev/null 2>&1; then
+  /bin/rmdir "$MOUNT_DIR" >/dev/null 2>&1 || true
+  fallback_open_dmg
+fi
+
+SRC_APP=$(/usr/bin/find "$MOUNT_DIR" -maxdepth 1 -type d -name '*.app' | /usr/bin/head -n 1)
+if [ -z "$SRC_APP" ] || ! /usr/bin/codesign --verify --deep --strict "$SRC_APP" >/dev/null 2>&1; then
+  cleanup_mount
+  fallback_open_dmg
+fi
+
+STAGE_APP="${TARGET_APP}.orbis-new.$$"
+BACKUP_APP="${TARGET_APP}.orbis-old.$$"
+/bin/rm -rf "$STAGE_APP" "$BACKUP_APP" >/dev/null 2>&1 || true
+
+if ! /usr/bin/ditto "$SRC_APP" "$STAGE_APP" >/dev/null 2>&1 || ! /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1; then
+  /bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+  cleanup_mount
+  fallback_open_dmg
+fi
+/usr/bin/xattr -dr com.apple.quarantine "$STAGE_APP" >/dev/null 2>&1 || true
+
+if [ -e "$TARGET_APP" ]; then
+  if ! /bin/mv "$TARGET_APP" "$BACKUP_APP"; then
+    /bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+    cleanup_mount
+    fallback_open_dmg
+  fi
+fi
+
+if /bin/mv "$STAGE_APP" "$TARGET_APP"; then
+  /bin/rm -rf "$BACKUP_APP" >/dev/null 2>&1 || true
+  cleanup_mount
+  /bin/rm -rf "$(/usr/bin/dirname "$DMG_PATH")" >/dev/null 2>&1 || true
+  /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+  exit 0
+fi
+
+if [ -e "$BACKUP_APP" ]; then
+  /bin/mv "$BACKUP_APP" "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+/bin/rm -rf "$STAGE_APP" >/dev/null 2>&1 || true
+cleanup_mount
+fallback_open_dmg
+)SH";
+    QSaveFile scriptFile(scriptPath);
+    if (!scriptFile.open(QIODevice::WriteOnly) || scriptFile.write(kScript) < 0 || !scriptFile.commit()) {
+        return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+    }
+    QFile::setPermissions(scriptPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    if (QProcess::startDetached(QStringLiteral("/bin/sh"), {scriptPath, dmgPath, bundlePath, QString::number(waitPid)}, QDir::tempPath())) {
+        return true;
+    }
+    return QProcess::startDetached(QStringLiteral("open"), {dmgPath});
+}
+#endif
 
 static QString findGitHubCli() {
 #ifdef Q_OS_WIN
@@ -157,7 +273,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
 #endif
     m_installLauncher = [](const QString &path) {
 #ifdef Q_OS_MACOS
-        return QProcess::startDetached("open", {path});
+        return launchMacDmgBundleUpdater(path, resolveWritableMacBundlePath(QCoreApplication::applicationFilePath()), QCoreApplication::applicationPid());
 #else
         return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
 #endif
@@ -303,6 +419,10 @@ void HostController::tick() {
         else emit pairSecondsChanged();
     }
     if (!activated() && ++m_policyTicks >= 30) { m_policyTicks = 0; refreshRegistrationPolicy(); }
+    if (!m_qaMode && !m_shutdown && !m_exiting && !m_updating && ++m_updateCheckTicks >= kHostUpdateAutoCheckIntervalTicks) {
+        m_updateCheckTicks = 0;
+        checkUpdatesInternal(false);
+    }
 }
 void HostController::setCooldown(int seconds) {
     if (m_cooldown == seconds) return;
@@ -2079,15 +2199,25 @@ void HostController::exportDiagnostics() {
     if (file.open(QIODevice::WriteOnly) && file.write(diagnostics().toUtf8()) >= 0 && file.commit()) setMessage("诊断信息已导出"); else setMessage("无法写入诊断文件");
 }
 void HostController::checkUpdates() { checkUpdatesInternal(true); }
+void HostController::checkUpdatesIfStale() {
+    if (m_qaMode || m_shutdown || m_exiting || m_updating || m_updateCheckPending) return;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastUpdateCheckAt > 0 && now - m_lastUpdateCheckAt < kHostUpdateStaleCheckMs) return;
+    checkUpdatesInternal(false);
+}
 void HostController::checkUpdatesInternal(bool announce) {
     if (m_qaMode) {
         if (announce) setMessage("测试版通过 QA 更新");
         return;
     }
-    const QUrl siteUrl("https://orbising.com/v1/site");
+    if (m_updateCheckPending && !announce) return;
+    m_updateCheckPending = true;
+    m_updateCheckTicks = 0;
+    const QUrl siteUrl(m_siteUrl);
     QNetworkRequest request(siteUrl); request.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION); request.setTransferTimeout(15000);
     auto *reply = m_network.get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, announce] {
+        m_updateCheckPending = false;
         const auto payload = reply->readAll();
         const auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const auto document = QJsonDocument::fromJson(payload);
@@ -2096,51 +2226,67 @@ void HostController::checkUpdatesInternal(bool announce) {
             if (announce) setMessage("暂时无法获取公开版本信息，请在下载页查看发布状态");
         }
         else {
-            m_androidLatestVersion = result.value("androidVersion").toString();
-            m_androidLatestVersionCode = result.value("androidVersionCode").toInt();
-            refreshDeviceUpdateIndicators();
-            auto tag = result.value("version").toString(); if (tag.startsWith('v')) tag.remove(0, 1);
-            QString installerUrl, checksumUrl;
-#ifdef Q_OS_MACOS
-            const auto releaseFiles = result.value("macos").toArray();
-#if defined(Q_PROCESSOR_ARM_64)
-            const QString suffix = "-macos-arm64.dmg";
-#else
-            const QString suffix = "-macos-x64.dmg";
-#endif
-            // macOS versions are independent of the Windows updater's version field.
-            tag.clear();
-            for (const auto &fileValue : releaseFiles) {
-                const auto name = fileValue.toObject().value("name").toString();
-                if (!name.startsWith("OrbisHost-") || !name.endsWith(suffix)) continue;
-                const auto candidate = name.mid(10, name.size() - 10 - suffix.size());
-                if (QVersionNumber::fromString(candidate) > QVersionNumber::fromString(tag)) tag = candidate;
-            }
-            const auto expectedName = QString("OrbisHost-%1%2").arg(tag, suffix);
-#else
-            const auto releaseFiles = result.value("windows").toArray();
-            const auto expectedName = QString("OrbisHost-%1-windows-x64-setup.exe").arg(tag);
-#endif
-            for (const auto &fileValue : releaseFiles) {
-                const auto file = fileValue.toObject();
-                if (file.value("name").toString() != expectedName) continue;
-                const QUrl base("https://orbising.com/");
-                installerUrl = base.resolved(QUrl(file.value("url").toString())).toString();
-                checksumUrl = base.resolved(QUrl(file.value("checksumUrl").toString())).toString();
-                break;
-            }
-            if (QVersionNumber::fromString(tag) > QVersionNumber::fromString(version()) && !installerUrl.isEmpty() && !checksumUrl.isEmpty()) {
-                m_updateVersion = tag; m_updateInstallerUrl = installerUrl; m_updateChecksumUrl = checksumUrl;
-                if (announce) setMessage("发现新版本 " + tag + "，点击“更新 Host”下载安装");
-            }
-            else {
-                m_updateVersion.clear(); m_updateInstallerUrl.clear(); m_updateChecksumUrl.clear();
-                if (announce) setMessage("当前已是最新公开版本");
-            }
-            emit changed();
+            m_lastUpdateCheckAt = QDateTime::currentMSecsSinceEpoch();
+            applySiteUpdateDocument(result, announce);
         }
         reply->deleteLater();
     });
+}
+void HostController::applySiteUpdateDocument(const QJsonObject &result, bool announce) {
+    m_androidLatestVersion = result.value("androidVersion").toString();
+    m_androidLatestVersionCode = result.value("androidVersionCode").toInt();
+    refreshDeviceUpdateIndicators();
+    auto tag = result.value("version").toString(); if (tag.startsWith('v')) tag.remove(0, 1);
+    QString installerUrl, checksumUrl;
+#ifdef Q_OS_MACOS
+    const auto releaseFiles = result.value("macos").toArray();
+#if defined(Q_PROCESSOR_ARM_64)
+    const QString suffix = "-macos-arm64.dmg";
+#else
+    const QString suffix = "-macos-x64.dmg";
+#endif
+    // macOS versions are independent of the Windows updater's version field.
+    tag.clear();
+    for (const auto &fileValue : releaseFiles) {
+        const auto name = fileValue.toObject().value("name").toString();
+        if (!name.startsWith("OrbisHost-") || !name.endsWith(suffix)) continue;
+        const auto candidate = name.mid(10, name.size() - 10 - suffix.size());
+        if (QVersionNumber::fromString(candidate) > QVersionNumber::fromString(tag)) tag = candidate;
+    }
+    const auto expectedName = QString("OrbisHost-%1%2").arg(tag, suffix);
+#else
+    const auto releaseFiles = result.value("windows").toArray();
+    const auto expectedName = QString("OrbisHost-%1-windows-x64-setup.exe").arg(tag);
+#endif
+    const QUrl base = QUrl(m_siteUrl).resolved(QUrl("../"));
+    for (const auto &fileValue : releaseFiles) {
+        const auto file = fileValue.toObject();
+        if (file.value("name").toString() != expectedName) continue;
+        installerUrl = base.resolved(QUrl(file.value("url").toString())).toString();
+        checksumUrl = base.resolved(QUrl(file.value("checksumUrl").toString())).toString();
+        break;
+    }
+    if (QVersionNumber::fromString(tag) > QVersionNumber::fromString(version()) && !installerUrl.isEmpty() && !checksumUrl.isEmpty()) {
+        const bool versionChanged = m_updateVersion != tag;
+        m_updateVersion = tag; m_updateInstallerUrl = installerUrl; m_updateChecksumUrl = checksumUrl;
+        if (versionChanged || announce) m_hostUpdatePromptDismissed = false;
+        if (announce) {
+            setMessage("发现新版本 " + tag + "，点击“立即升级”下载安装");
+        } else if (m_notifiedUpdateVersion != tag) {
+            m_notifiedUpdateVersion = tag;
+            const auto deferredVersion = m_settings.value("updateNagVersion").toString();
+            const auto deferredUntil = m_settings.value("updateNagDeferredUntil", 0).toLongLong();
+            if (deferredVersion != tag || QDateTime::currentMSecsSinceEpoch() >= deferredUntil) {
+                emit notification("Orbis Host 发现新版本", QString("新版本 v%1 已发布，打开 Orbis 即可一键升级").arg(tag));
+            }
+        }
+    }
+    else {
+        m_updateVersion.clear(); m_updateInstallerUrl.clear(); m_updateChecksumUrl.clear();
+        if (announce) setMessage("当前已是最新公开版本");
+    }
+    evaluateHostUpdatePrompt();
+    emit changed();
 }
 void HostController::refreshDeviceUpdateIndicators() {
     const auto latestVersion = QVersionNumber::fromString(m_androidLatestVersion);
@@ -2169,6 +2315,7 @@ void HostController::updateHost() {
 void HostController::confirmHostUpdate() {
     if (m_exiting || m_updating || !hostUpdateAvailable()) return;
     m_updating = true;
+    evaluateHostUpdatePrompt();
     const auto generation = ++m_updateGeneration;
     const auto checksumUrl = m_updateChecksumUrl;
     const auto installerUrl = m_updateInstallerUrl;
@@ -2203,6 +2350,7 @@ void HostController::confirmHostUpdate() {
         installerReply->deleteLater();
         if (error != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300)) || installer.isEmpty()) {
             m_updating = false;
+            evaluateHostUpdatePrompt();
             setMessage("Host 更新下载失败：" + (errorText.isEmpty() ? QString("HTTP %1").arg(status) : errorText)); return;
         }
         setMessage("正在校验 Host 更新 " + updateVersion + "…");
@@ -2220,6 +2368,7 @@ void HostController::confirmHostUpdate() {
             checksumReply->deleteLater();
             if (error != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300))) {
                 m_updating = false;
+                evaluateHostUpdatePrompt();
                 setMessage("Host 更新校验文件下载失败：" + (errorText.isEmpty() ? QString("HTTP %1").arg(status) : errorText)); return;
             }
             const auto expected = checksumText.section(QRegularExpression("\\s+"), 0, 0).toLower();
@@ -2237,7 +2386,7 @@ void HostController::confirmHostUpdate() {
                 const auto error = verified->result(); verified->deleteLater();
                 if (generation != m_updateGeneration) { QFile::remove(path); return; }
                 m_updating = false;
-                if (!error.isEmpty()) { setMessage(error); return; }
+                if (!error.isEmpty()) { evaluateHostUpdatePrompt(); setMessage(error); return; }
                 beginExit(path);
             });
             verified->setFuture(QtConcurrent::run([installer, expected, directory, path]() -> QString {
@@ -2312,8 +2461,34 @@ void HostController::finishExit() {
 }
 void HostController::openDownloads() { QDesktopServices::openUrl(QUrl("https://orbising.com/")); }
 void HostController::openDataDirectory() { QDesktopServices::openUrl(QUrl::fromLocalFile(m_dataDir)); }
+void HostController::evaluateHostUpdatePrompt() {
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const auto deferredVersion = m_settings.value("updateNagVersion").toString();
+    const auto deferredUntil = m_settings.value("updateNagDeferredUntil", 0).toLongLong();
+    const bool snoozed = !m_updateVersion.isEmpty() && deferredVersion == m_updateVersion && now < deferredUntil;
+    const bool allowAutoPrompt = m_automaticIntegrations || m_siteUrl != QLatin1StringView("https://orbising.com/v1/site");
+    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_exiting && !m_updating
+        && allowAutoPrompt && hostUpdateAvailable() && !m_hostUpdatePromptDismissed && !snoozed;
+    if (m_hostUpdatePromptVisible != eligible) {
+        m_hostUpdatePromptVisible = eligible;
+        emit changed();
+    }
+    evaluateGitHubStarPrompt();
+}
+void HostController::dismissHostUpdatePrompt() {
+    deferHostUpdatePrompt();
+}
+void HostController::deferHostUpdatePrompt() {
+    m_hostUpdatePromptDismissed = true;
+    if (!m_updateVersion.isEmpty()) {
+        m_settings.setValue("updateNagVersion", m_updateVersion);
+        m_settings.setValue("updateNagDeferredUntil", QDateTime::currentMSecsSinceEpoch() + kHostUpdateNagCooldownMs);
+        m_settings.sync();
+    }
+    evaluateHostUpdatePrompt();
+}
 void HostController::evaluateGitHubStarPrompt() {
-    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_githubStarPromptDismissed
+    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_hostUpdatePromptVisible && !m_githubStarPromptDismissed
         && (m_githubStarState == "notStarred" || m_githubStarState == "web")
         && !m_settings.value("starNagCompleted", false).toBool()
         && QDateTime::currentMSecsSinceEpoch() >= m_settings.value("starNagDeferredUntil", 0).toLongLong()
