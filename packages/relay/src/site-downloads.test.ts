@@ -205,7 +205,7 @@ describe("public site download cards and device recommendation", () => {
     });
     expect(macArm["primary-download"]!.href).toBe("downloads/OrbisHost-0.1.25-macos-arm64.dmg");
     expect(macArm["primary-download-label"]!.textContent).toBe("下载 macOS 版");
-    expect(macArm["download-more-text"]!.textContent).toBe("也支持 Intel · Windows · Linux CLI · Android · iOS");
+    expect(macArm["download-more-text"]!.textContent).toBe("也支持 Intel / Windows / Linux CLI / Android / iOS");
     expect(macArm["download-drawer"]!.hidden).toBe(true);
 
     macArm["download-more-toggle"]!.events.click!({});

@@ -372,7 +372,7 @@ class DesignAlignmentInstrumentedTest {
         val width = mutableStateOf(358)
         compose.setContent { OrbisTheme {
             density=androidx.compose.ui.platform.LocalDensity.current
-            Box(Modifier.width(width.value.dp).height(812.dp)) { DesignSettingsScreen(visualReady(),{},true,{}) }
+            Box(Modifier.width(width.value.dp).height(812.dp)) { DesignSettingsScreen(visualReady(), {}, true, onOpenAgent = {}) }
         } }
         for (value in listOf(358,320)) {
             compose.runOnIdle { width.value=value }
@@ -391,7 +391,7 @@ class DesignAlignmentInstrumentedTest {
         val oldMode = AppAppearance.mode; val oldMaterial = AppAppearance.material
         try {
             compose.runOnIdle { AppAppearance.selectMode(OrbisAppearanceMode.Light); AppAppearance.selectMaterial(OrbisMaterial.Mist) }
-            compose.setContent { OrbisTheme { DesignSettingsScreen(ready(),{},true,{}) } }
+            compose.setContent { OrbisTheme { DesignSettingsScreen(ready(), {}, true, onOpenAgent = {}) } }
             capture("settings-mist-light")
             compose.onNodeWithTag("appearance-dark").performScrollTo().performClick()
             compose.runOnIdle { assertEquals(OrbisAppearanceMode.Dark,AppAppearance.mode) }

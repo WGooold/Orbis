@@ -75,7 +75,7 @@ class BottomSheetInstrumentedTest {
     /** SC134: the explanation is on demand and remains available when sharing cannot be enabled. */
     @Test fun telemetryInfoWorksWithoutRelayPairing() {
         compose.setContent { OrbisTheme {
-            DesignSettingsScreen(RemoteState(), {}, true, {})
+            DesignSettingsScreen(RemoteState(), {}, true, onOpenAgent = {})
         } }
         val info = compose.onNodeWithTag("settings-device-telemetry-info").performScrollTo()
         val toggle = compose.onNodeWithTag("settings-device-telemetry")
@@ -93,7 +93,7 @@ class BottomSheetInstrumentedTest {
 
     @Test fun languageLastChoiceFitsThePhysicalWindow() {
         compose.setContent { OrbisTheme {
-            DesignSettingsScreen(RemoteState(), {}, true, {})
+            DesignSettingsScreen(RemoteState(), {}, true, onOpenAgent = {})
         } }
         compose.onNodeWithTag("settings-language").performScrollTo().performClick()
         capture("language")

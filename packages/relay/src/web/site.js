@@ -202,19 +202,19 @@ function renderApp(platform) {
 }
 
 const primaryPlatformMeta = {
-  windows: { label: "下载 Windows 版", others: "也支持 macOS · Linux CLI · Android · iOS" },
-  "macos-arm64": { label: "下载 macOS 版", others: "也支持 Intel · Windows · Linux CLI · Android · iOS" },
-  "macos-x64": { label: "下载 macOS（Intel）", others: "也支持 Apple Silicon · Windows · Linux CLI · Android · iOS" },
-  "linux-x64": { label: "下载 Linux CLI（x64）", others: "也支持 Linux ARM64 · Windows · macOS · Android · iOS" },
-  "linux-arm64": { label: "下载 Linux CLI（ARM64）", others: "也支持 Linux x64 · Windows · macOS · Android · iOS" },
-  android: { label: "下载 Android 版", others: "也支持 Windows · macOS · Linux CLI · iOS" },
-  ios: { label: "加入 iOS 测试", others: "也支持 Windows · macOS · Linux CLI · Android" },
+  windows: { label: "下载 Windows 版", others: "也支持 macOS / Linux CLI / Android / iOS" },
+  "macos-arm64": { label: "下载 macOS 版", others: "也支持 Intel / Windows / Linux CLI / Android / iOS" },
+  "macos-x64": { label: "下载 macOS（Intel）", others: "也支持 Apple Silicon / Windows / Linux CLI / Android / iOS" },
+  "linux-x64": { label: "下载 Linux CLI（x64）", others: "也支持 Linux ARM64 / Windows / macOS / Android / iOS" },
+  "linux-arm64": { label: "下载 Linux CLI（ARM64）", others: "也支持 Linux x64 / Windows / macOS / Android / iOS" },
+  android: { label: "下载 Android 版", others: "也支持 Windows / macOS / Linux CLI / iOS" },
+  ios: { label: "加入 iOS 测试", others: "也支持 Windows / macOS / Linux CLI / Android" },
 };
 const releasesFallbackUrl = "https://github.com/WGooold/Orbis/releases";
 
 function resolvePrimaryDownload(hostPlatform) {
   const recommended = deviceRecommendation;
-  const fallbackOthers = "也支持 Windows · macOS · Linux CLI · Android · iOS";
+  const fallbackOthers = "也支持 Windows / macOS / Linux CLI / Android / iOS";
   if (!siteData) {
     const meta = recommended ? primaryPlatformMeta[recommended.platform] : undefined;
     return {
@@ -273,7 +273,7 @@ function resolvePrimaryDownload(hostPlatform) {
     return {
       href: "#download-drawer",
       label: "Linux CLI 预览包准备中",
-      others: "查看全部平台：Windows · macOS · Android · iOS",
+      others: "查看全部平台：Windows / macOS / Android / iOS",
       expandDrawer: true,
     };
   }
