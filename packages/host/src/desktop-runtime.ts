@@ -1435,18 +1435,24 @@ export class DesktopRuntime {
   }
 
   async listSharedWorkspaces() {
-    return await this.#sharedWorkspaces.listRoots();
+    return await this.#sharedWorkspaces.listRoots({ includeDisabled: true });
   }
 
   async addSharedWorkspace(folderPath: string, name?: string, readOnly = true) {
     const added = await this.#sharedWorkspaces.addRoot(folderPath, name, readOnly);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots() });
+    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
     return added;
+  }
+
+  async updateSharedWorkspace(rootId: string, patch: { name?: string; enabled?: boolean; readOnly?: boolean }) {
+    const updated = await this.#sharedWorkspaces.updateRoot(rootId, patch);
+    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
+    return updated;
   }
 
   async removeSharedWorkspace(rootId: string) {
     const removed = await this.#sharedWorkspaces.removeRoot(rootId);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots() });
+    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
     return { removed };
   }
 

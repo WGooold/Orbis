@@ -346,6 +346,11 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshSharedWorkspaceRoots() = active()?.refreshSharedWorkspaceRoots()
     fun listSharedWorkspace(rootId: String, relPath: String) = active()?.listSharedWorkspace(rootId, relPath)
     fun readSharedWorkspaceFile(rootId: String, relPath: String) = active()?.readSharedWorkspaceFile(rootId, relPath)
+    fun requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) { active()?.requestSharedWorkspaceThumbnail(rootId, entry) }
+    fun writeSharedWorkspaceFile(rootId: String, relPath: String, bytes: ByteArray) { active()?.writeSharedWorkspaceFile(rootId, relPath, bytes) }
+    fun renameSharedWorkspaceEntry(rootId: String, relPath: String, newName: String) { active()?.renameSharedWorkspaceEntry(rootId, relPath, newName) }
+    fun clearSharedWorkspaceHighlight() { active()?.clearSharedWorkspaceHighlight() }
+    fun locateInSharedWorkspace(hostPath: String): Boolean = active()?.locateInSharedWorkspace(hostPath) == true
     fun clearSharedWorkspacePreview() = active()?.clearSharedWorkspacePreview()
 
     fun refreshProviderFacts() = active()?.refreshProviderModel()

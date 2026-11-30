@@ -1,5 +1,9 @@
 import SwiftUI
 import UIKit
+import ImageIO
+import PDFKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 let hostSharedWorkspaceFeature = "host.shared-workspace.v1"
 
@@ -7,12 +11,60 @@ func readyAdmitsSharedWorkspace(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature)
 }
 
+@MainActor
+final class SharedWorkspacePresentationState: ObservableObject {
+    @Published var isOpen = false
+    @Published var fullScreen = false
+    @Published var hasUnreadTurnBadge = false
+
+    func openHalf() {
+        fullScreen = false
+        hasUnreadTurnBadge = false
+        isOpen = true
+    }
+
+    func openFull() {
+        fullScreen = true
+        hasUnreadTurnBadge = false
+        isOpen = true
+    }
+
+    func toggle() {
+        if isOpen {
+            isOpen = false
+        } else {
+            openHalf()
+        }
+    }
+}
+
+private struct SharedWorkspaceStateKey: EnvironmentKey {
+    static let defaultValue: SharedWorkspacePresentationState? = nil
+}
+
+extension EnvironmentValues {
+    var sharedWorkspacePresentation: SharedWorkspacePresentationState? {
+        get { self[SharedWorkspaceStateKey.self] }
+        set { self[SharedWorkspaceStateKey.self] = newValue }
+    }
+}
+
 struct SharedWorkspaceRootUi: Identifiable, Equatable {
     let id: String
     let name: String
     let path: String
+    let enabled: Bool
     let readOnly: Bool
     let available: Bool
+
+    func fullHostPath(for relPath: String) -> String {
+        let trimmedRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+        guard !trimmedRel.isEmpty else { return path }
+        let sep = path.contains("\\") && !path.contains("/") ? "\\" : "/"
+        let cleanRoot = path.hasSuffix(sep) ? String(path.dropLast(sep.count)) : path
+        let adaptedRel = sep == "\\" ? trimmedRel.replacingOccurrences(of: "/", with: "\\") : trimmedRel
+        return cleanRoot + sep + adaptedRel
+    }
 }
 
 struct SharedWorkspaceEntryUi: Identifiable, Equatable {
@@ -27,6 +79,10 @@ struct SharedWorkspaceEntryUi: Identifiable, Equatable {
     let itemCount: Int?
 
     var isDirectory: Bool { kind == "directory" }
+
+    func isRecentlyGenerated(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+        !isDirectory && modifiedAtMs > 0 && nowMs >= modifiedAtMs && (nowMs - modifiedAtMs) <= 5 * 60 * 1000
+    }
 }
 
 struct SharedWorkspaceFileContentUi: Equatable {
@@ -47,6 +103,45 @@ struct SharedWorkspaceFileContentUi: Equatable {
         }
         return content.data(using: .utf8)
     }
+
+    var isMarkdown: Bool {
+        let lower = name.lowercased()
+        return lower.hasSuffix(".md") || lower.hasSuffix(".markdown")
+    }
+}
+
+func sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: Int64) -> String {
+    "\(rootId):\(relPath):\(modifiedAtMs)"
+}
+
+func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> UIImage? {
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+        return UIImage(data: data)
+    }
+    let thumbOptions: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceShouldCacheImmediately: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+        return UIImage(data: data)
+    }
+    return UIImage(cgImage: cgImage)
+}
+
+func isTextLikeSharedFileName(_ path: String) -> Bool {
+    let lower = (path as NSString).lastPathComponent.lowercased()
+    if lower == "dockerfile" || lower == "makefile" || lower == ".gitignore" || lower == ".env" { return true }
+    let ext = (lower as NSString).pathExtension
+    let textExts: Set<String> = [
+        "txt", "md", "markdown", "json", "json5", "yaml", "yml", "toml", "ini", "cfg", "conf",
+        "ts", "tsx", "js", "jsx", "mjs", "cjs", "swift", "kt", "kts", "java", "cpp", "cc", "c", "h", "hpp",
+        "py", "rb", "go", "rs", "sh", "bash", "zsh", "css", "scss", "less", "xml", "sql", "csv", "log",
+        "qml", "gradle", "properties", "html", "htm"
+    ]
+    return textExts.contains(ext)
 }
 
 private func swInt64(_ any: Any?, default def: Int64 = 0) -> Int64 {
@@ -81,13 +176,61 @@ func buildSharedWorkspaceListMessage(protocolVersion: Int, requestId: String, ro
     ]
 }
 
-func buildSharedWorkspaceReadFileMessage(protocolVersion: Int, requestId: String, rootId: String, relPath: String) -> [String: Any] {
-    [
+func buildSharedWorkspaceReadFileMessage(
+    protocolVersion: Int,
+    requestId: String,
+    rootId: String,
+    relPath: String,
+    maxBytes: Int? = nil
+) -> [String: Any] {
+    var payload: [String: Any] = [
         "type": "host.shared_workspace.read_file",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
         "rootId": rootId,
         "relPath": relPath,
+    ]
+    if let maxBytes {
+        payload["maxBytes"] = maxBytes
+    }
+    return payload
+}
+
+func buildSharedWorkspaceWriteFileMessage(
+    protocolVersion: Int,
+    requestId: String,
+    rootId: String,
+    relPath: String,
+    encoding: String,
+    content: String,
+    overwrite: Bool = true
+) -> [String: Any] {
+    [
+        "type": "host.shared_workspace.write_file",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "rootId": rootId,
+        "relPath": relPath,
+        "encoding": encoding,
+        "content": content,
+        "overwrite": overwrite,
+    ]
+}
+
+func buildSharedWorkspaceRenameMessage(
+    protocolVersion: Int,
+    requestId: String,
+    rootId: String,
+    relPath: String,
+    newName: String
+) -> [String: Any] {
+    [
+        "type": "host.shared_workspace.rename",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "rootId": rootId,
+        "relPath": relPath,
+        "newName": newName,
     ]
 }
 
@@ -100,6 +243,7 @@ func parseSharedWorkspaceRoots(_ raw: [String: Any]) -> [SharedWorkspaceRootUi] 
             id: id,
             name: name,
             path: path,
+            enabled: item["enabled"] as? Bool ?? true,
             readOnly: item["readOnly"] as? Bool ?? true,
             available: item["available"] as? Bool ?? false
         )
@@ -158,41 +302,142 @@ func formatSharedFileSize(_ bytes: Int64) -> String {
     return "\(bytes) B"
 }
 
-/// Three-state Shared File Workspace Sheet (medium half-screen <-> large full-screen + immersive preview & quick-chat).
+func formatSharedWorkspaceRelativeTime(_ modifiedAtMs: Int64, now: Date = Date()) -> String {
+    guard modifiedAtMs > 0 else { return "" }
+    let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+    let diffSec = max(0, (nowMs - modifiedAtMs) / 1000)
+    if diffSec < 60 { return L10n.tr("刚刚") }
+    if diffSec < 3600 { return L10n.tr("{0} 分钟前", Int(diffSec / 60)) }
+    return sessionTimeTitle(modifiedAtMs, now: now)
+}
+
+private struct SharedWorkspacePDFView: UIViewRepresentable {
+    let data: Data
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.backgroundColor = .clear
+        view.document = PDFDocument(data: data)
+        return view
+    }
+
+    func updateUIView(_ uiView: PDFView, context: Context) {
+        if uiView.document == nil {
+            uiView.document = PDFDocument(data: data)
+        }
+    }
+}
+
+private struct SharedWorkspacePhotoUpload: Transferable {
+    let fileName: String
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let name = received.file.lastPathComponent.isEmpty ? "photo-\(Int(Date().timeIntervalSince1970)).jpg" : received.file.lastPathComponent
+            let data = try Data(contentsOf: received.file)
+            return SharedWorkspacePhotoUpload(fileName: name, data: data)
+        }
+    }
+}
+
+private struct SharedWorkspaceDetentDriver: UIViewControllerRepresentable {
+    let fullScreen: Bool
+
+    final class HostVC: UIViewController {
+        var lastAppliedFullScreen: Bool?
+    }
+
+    func makeUIViewController(context: Context) -> HostVC {
+        let vc = HostVC()
+        vc.view.backgroundColor = .clear
+        vc.view.isUserInteractionEnabled = false
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: HostVC, context: Context) {
+        guard uiViewController.lastAppliedFullScreen != fullScreen else { return }
+        DispatchQueue.main.async {
+            guard let sheet = sequence(first: uiViewController as UIViewController, next: \.parent)
+                .compactMap({ $0.sheetPresentationController })
+                .first else { return }
+            let target: UISheetPresentationController.Detent.Identifier = fullScreen ? .large : .medium
+            uiViewController.lastAppliedFullScreen = fullScreen
+            if sheet.selectedDetentIdentifier != target {
+                sheet.animateChanges {
+                    sheet.selectedDetentIdentifier = target
+                }
+            }
+        }
+    }
+}
+
+/// Three-state Shared File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
 struct SharedWorkspaceSheetView: View {
-    @ObservedObject var store: OrbisStore
-    @Binding var selectedDetent: PresentationDetent
+    @ObservedObject var connection: HostConnection
+    let agentKind: String?
+    let runtimeStatus: String
+    @Binding var fullScreen: Bool
+    var isDockedSplit: Bool = false
     let onQuickAsk: (String) -> Void
+    let onInsertReference: (String) -> Void
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAccent) private var envAccent
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var isGridView = true
     @State private var quickAskExpanded = false
     @State private var quickAskText = ""
+    @FocusState private var quickAskFocused: Bool
     @State private var imageZoom: CGFloat = 1.0
+    @State private var gestureMagnification: CGFloat = 1.0
+    @State private var markdownRendered = true
     @State private var feedbackMessage: String?
+    @State private var hasUnreadReply = false
+    @State private var lastObservedWorking = false
+    @State private var lastObservedMessageCount = 0
+
+    // Upload & Rename states
+    @State private var uploadPhotoOpen = false
+    @State private var uploadPhotoItem: PhotosPickerItem?
+    @State private var uploadFileOpen = false
+    @State private var renamingEntryRelPath: String?
+    @State private var renameDraft = ""
+    @FocusState private var renameFocused: Bool
 
     private var palette: OrbisPalette { OrbisPalette(scheme) }
-    private var accent: Color { envAccent ?? palette.accent }
+    private var accent: Color { envAccent ?? palette.agent(agentKind) }
+    private var agentDisplayTitle: String { agentTitle(agentKind) }
+    private var isAgentWorking: Bool {
+        ["running", "compacting", "starting", "background"].contains(runtimeStatus)
+    }
 
     private var filteredEntries: [SharedWorkspaceEntryUi] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return store.sharedWorkspaceEntries }
-        return store.sharedWorkspaceEntries.filter { $0.name.lowercased().contains(q) }
+        if q.isEmpty { return connection.sharedWorkspaceEntries }
+        return connection.sharedWorkspaceEntries.filter { $0.name.lowercased().contains(q) }
     }
 
     private var activeRoot: SharedWorkspaceRootUi? {
-        store.sharedWorkspaceRoots.first(where: { $0.id == store.sharedWorkspaceCurrentRootId })
-            ?? store.sharedWorkspaceRoots.first
+        connection.sharedWorkspaceRoots.first(where: { $0.id == connection.sharedWorkspaceCurrentRootId })
+            ?? connection.sharedWorkspaceRoots.first
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             palette.base.ignoresSafeArea()
+            if !isDockedSplit {
+                SharedWorkspaceDetentDriver(fullScreen: fullScreen)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+            }
 
-            if let file = store.sharedWorkspacePreviewFile {
+            if let file = connection.sharedWorkspacePreviewFile {
                 previewView(file: file)
             } else {
                 browserView
@@ -200,81 +445,207 @@ struct SharedWorkspaceSheetView: View {
 
             if let msg = feedbackMessage {
                 Text(msg)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.orbisLabel(.semibold))
                     .foregroundStyle(palette.text)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
-                    .background(palette.lift, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .padding(.bottom, 24)
+                    .orbisModalSurface(radius: OrbisRadius.control)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .onAppear {
-            store.refreshSharedWorkspaceRoots()
+            lastObservedWorking = isAgentWorking
+            lastObservedMessageCount = connection.messages.count
+            connection.refreshSharedWorkspaceRoots()
+        }
+        .onChange(of: isAgentWorking) { wasWorking, nowWorking in
+            if nowWorking {
+                hasUnreadReply = false
+            } else if wasWorking && !nowWorking {
+                if !isDockedSplit { hasUnreadReply = true }
+                refreshCurrentFolderSilently()
+            }
+            lastObservedWorking = nowWorking
+        }
+        .onChange(of: connection.messages.count) { oldCount, newCount in
+            if newCount > oldCount, let last = connection.messages.last, last.role == "assistant" {
+                if !isDockedSplit && !isAgentWorking {
+                    hasUnreadReply = true
+                }
+                refreshCurrentFolderSilently()
+            }
+            lastObservedMessageCount = newCount
+        }
+        .photosPicker(isPresented: $uploadPhotoOpen, selection: $uploadPhotoItem, matching: .images)
+        .onChange(of: uploadPhotoItem) { _, item in
+            guard let item, let root = activeRoot, !root.readOnly else { return }
+            uploadPhotoItem = nil
+            Task {
+                if let loaded = try? await item.loadTransferable(type: SharedWorkspacePhotoUpload.self) {
+                    await MainActor.run {
+                        let rel = joinedRelPath(connection.sharedWorkspaceCurrentRelPath, loaded.fileName)
+                        connection.writeSharedWorkspaceFile(rootId: root.id, relPath: rel, data: loaded.data, overwrite: true)
+                        showTransientFeedback(L10n.tr("正在上传 {0}", loaded.fileName))
+                    }
+                } else {
+                    await MainActor.run {
+                        showTransientFeedback(L10n.tr("无法读取所选照片"))
+                    }
+                }
+            }
+        }
+        .fileImporter(isPresented: $uploadFileOpen, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+            guard let root = activeRoot, !root.readOnly else { return }
+            if case .success(let urls) = result, let url = urls.first {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    let fileName = url.lastPathComponent.isEmpty ? "upload.dat" : url.lastPathComponent
+                    let rel = joinedRelPath(connection.sharedWorkspaceCurrentRelPath, fileName)
+                    connection.writeSharedWorkspaceFile(rootId: root.id, relPath: rel, data: data, overwrite: true)
+                    showTransientFeedback(L10n.tr("正在上传 {0}", fileName))
+                } else {
+                    showTransientFeedback(L10n.tr("无法读取所选文件"))
+                }
+            }
         }
     }
 
-    private var browserView: some View {
-        VStack(spacing: 12) {
-            // Header
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("共享工作区"))
-                        .font(.system(size: 18, weight: .semibold))
+    private func refreshCurrentFolderSilently() {
+        guard let root = activeRoot else { return }
+        connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath)
+    }
+
+    private func joinedRelPath(_ dirRel: String, _ name: String) -> String {
+        let cleanDir = dirRel.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return cleanDir.isEmpty ? name : "\(cleanDir)/\(name)"
+    }
+
+    // MARK: - Live Chat Status Banner
+
+    @ViewBuilder
+    private var liveChatStatusBanner: some View {
+        if !isDockedSplit && (isAgentWorking || hasUnreadReply) {
+            Button {
+                hasUnreadReply = false
+                onClose()
+            } label: {
+                HStack(spacing: 10) {
+                    OrbisStatusDot(tone: palette.success, working: isAgentWorking, hollow: false)
+                    Text(isAgentWorking
+                         ? L10n.tr("{0} 正在回复…", agentDisplayTitle)
+                         : L10n.tr("{0} 已回复", agentDisplayTitle))
+                        .font(.orbisLabel(.medium))
                         .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(L10n.tr("回对话查看"))
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(accent)
+                }
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(NeuButtonStyle(radius: OrbisRadius.control))
+            .padding(.horizontal, 16)
+        }
+    }
+
+    // MARK: - Browser View
+
+    private var browserView: some View {
+        VStack(spacing: 10) {
+            // Header
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(L10n.tr("共享工作区"))
+                            .font(.orbisBody(.semibold))
+                            .foregroundStyle(palette.text)
+                        if let root = activeRoot {
+                            Text(L10n.tr(root.readOnly ? "仅查看" : "可读写"))
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(root.readOnly ? palette.secondary : accent)
+                        }
+                    }
                     Text(L10n.tr("电脑已授权的共享文件夹"))
-                        .font(.system(size: 12))
+                        .font(.orbisCaption())
                         .foregroundStyle(palette.secondary)
                 }
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        selectedDetent = selectedDetent == .large ? .medium : .large
-                    }
-                } label: {
-                    Image(systemName: selectedDetent == .large ? "chevron.down" : "chevron.up")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(palette.text)
-                        .frame(width: 48, height: 48)
-                }
-                .accessibilityLabel(selectedDetent == .large ? L10n.tr("收起为半屏") : L10n.tr("展开全屏"))
+                Spacer(minLength: 4)
 
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(palette.text)
-                        .frame(width: 48, height: 48)
+                if let root = activeRoot, !root.readOnly {
+                    Menu {
+                        Button {
+                            uploadPhotoOpen = true
+                        } label: {
+                            Label(L10n.tr("上传照片"), systemImage: "photo")
+                        }
+                        Button {
+                            uploadFileOpen = true
+                        } label: {
+                            Label(L10n.tr("上传文件"), systemImage: "doc.badge.plus")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(accent)
+                            .frame(width: 36, height: 36)
+                            .neuSurface(radius: 18, intensity: 0.4, concentric: false)
+                            .frame(width: 48, height: 48)
+                    }
+                    .disabled(connection.sharedWorkspaceMutating)
+                    .accessibilityLabel(L10n.tr("上传到当前目录"))
                 }
-                .accessibilityLabel(L10n.tr("关闭"))
+
+                if !isDockedSplit {
+                    OrbisIconButton(
+                        symbol: fullScreen ? "chevron.down" : "chevron.up",
+                        label: fullScreen ? L10n.tr("收起为半屏") : L10n.tr("展开全屏"),
+                        compact: true
+                    ) {
+                        withAnimation(.orbisCollapse) {
+                            fullScreen.toggle()
+                        }
+                    }
+                }
+
+                OrbisIconButton(
+                    symbol: "xmark",
+                    label: L10n.tr("关闭"),
+                    compact: true,
+                    action: onClose
+                )
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.top, isDockedSplit ? 10 : 4)
 
-            // Root Switcher
-            if !store.sharedWorkspaceRoots.isEmpty {
+            liveChatStatusBanner
+
+            // Authorized Root Switcher
+            if !connection.sharedWorkspaceRoots.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(store.sharedWorkspaceRoots) { root in
+                        ForEach(connection.sharedWorkspaceRoots) { root in
                             let selected = root.id == activeRoot?.id
                             Button {
-                                store.listSharedWorkspace(rootId: root.id, relPath: "")
+                                connection.clearSharedWorkspaceHighlight()
+                                connection.listSharedWorkspace(rootId: root.id, relPath: "")
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "folder")
-                                        .font(.system(size: 14))
+                                        .font(.system(size: 13, weight: .medium))
                                     Text(root.name)
-                                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                                        .font(.orbisLabel(selected ? .semibold : .regular))
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(selected ? accent : palette.secondary)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 36)
-                                .background(selected ? palette.base : palette.lift, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(selected ? accent.opacity(0.35) : .clear, lineWidth: 1)
-                                )
+                                .frame(minHeight: 38)
                             }
+                            .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
                             .frame(minHeight: 48)
                         }
                     }
@@ -282,94 +653,142 @@ struct SharedWorkspaceSheetView: View {
                 }
             }
 
-            // Breadcrumb + View Mode Toggle
+            // Breadcrumb + View Mode Toggle + Refresh
             if let root = activeRoot {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            Button(root.name) {
-                                store.listSharedWorkspace(rootId: root.id, relPath: "")
+                            Button {
+                                connection.clearSharedWorkspaceHighlight()
+                                connection.listSharedWorkspace(rootId: root.id, relPath: "")
+                            } label: {
+                                Text(root.name)
+                                    .font(.orbisCaption(connection.sharedWorkspaceCurrentRelPath.isEmpty ? .semibold : .regular, mono: true))
+                                    .foregroundStyle(connection.sharedWorkspaceCurrentRelPath.isEmpty ? palette.text : palette.secondary)
+                                    .padding(.horizontal, 6)
+                                    .frame(minHeight: 36)
                             }
-                            .font(.system(size: 12, weight: store.sharedWorkspaceCurrentRelPath.isEmpty ? .semibold : .regular, design: .monospaced))
-                            .foregroundStyle(store.sharedWorkspaceCurrentRelPath.isEmpty ? palette.text : palette.secondary)
+                            .buttonStyle(.plain)
 
-                            let segments = store.sharedWorkspaceCurrentRelPath.split(separator: "/").map(String.init)
+                            let segments = connection.sharedWorkspaceCurrentRelPath.split(separator: "/").map(String.init)
                             ForEach(Array(segments.enumerated()), id: \.offset) { idx, seg in
                                 Text("/")
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.orbisCaption(mono: true))
                                     .foregroundStyle(palette.faint)
                                 let isLast = idx == segments.count - 1
                                 let targetRel = segments.prefix(idx + 1).joined(separator: "/")
-                                Button(seg) {
-                                    store.listSharedWorkspace(rootId: root.id, relPath: targetRel)
+                                Button {
+                                    connection.clearSharedWorkspaceHighlight()
+                                    connection.listSharedWorkspace(rootId: root.id, relPath: targetRel)
+                                } label: {
+                                    Text(seg)
+                                        .font(.orbisCaption(isLast ? .semibold : .regular, mono: true))
+                                        .foregroundStyle(isLast ? palette.text : palette.secondary)
+                                        .padding(.horizontal, 6)
+                                        .frame(minHeight: 36)
                                 }
-                                .font(.system(size: 12, weight: isLast ? .semibold : .regular, design: .monospaced))
-                                .foregroundStyle(isLast ? palette.text : palette.secondary)
+                                .buttonStyle(.plain)
                             }
                         }
                     }
 
-                    Button {
+                    OrbisIconButton(
+                        symbol: isGridView ? "list.bullet" : "square.grid.2x2",
+                        label: isGridView ? L10n.tr("切换为列表") : L10n.tr("切换为网格"),
+                        compact: true
+                    ) {
                         isGridView.toggle()
-                    } label: {
-                        Image(systemName: isGridView ? "list.bullet" : "square.grid.2x2")
-                            .font(.system(size: 16))
-                            .foregroundStyle(palette.secondary)
-                            .frame(width: 48, height: 48)
                     }
-                    .accessibilityLabel(isGridView ? L10n.tr("切换为列表") : L10n.tr("切换为网格"))
                 }
                 .padding(.horizontal, 16)
             }
 
-            if selectedDetent == .large {
+            // Search Bar (visible in full-screen or iPad docked split)
+            if fullScreen || isDockedSplit {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14))
                         .foregroundStyle(palette.secondary)
                     TextField(L10n.tr("搜索当前目录文件"), text: $searchText)
-                        .font(.system(size: 14))
+                        .font(.orbisLabel())
                         .foregroundStyle(palette.text)
+                        .focused($searchFocused)
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(palette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 12)
-                .frame(height: 44)
-                .background(palette.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .frame(minHeight: 44)
+                .orbisField(focused: searchFocused, radius: 14)
                 .padding(.horizontal, 16)
             }
 
-            // Content Area
-            if let err = store.sharedWorkspaceError, !err.isEmpty {
-                VStack(spacing: 8) {
-                    Text(err)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.error)
-                    Button(L10n.tr("重试")) {
-                        store.refreshSharedWorkspaceRoots()
-                    }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .frame(minHeight: 48)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.sharedWorkspaceLoading && store.sharedWorkspaceEntries.isEmpty {
-                ProgressView()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if store.sharedWorkspaceRoots.isEmpty {
-                VStack(spacing: 8) {
-                    Text(L10n.tr("电脑尚未添加共享文件夹"))
-                        .font(.system(size: 15, weight: .semibold))
+            // Inline Rename Bar (when renaming an entry in a writable root)
+            if let renamingRel = renamingEntryRelPath, let root = activeRoot, !root.readOnly {
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("输入新名称"), text: $renameDraft)
+                        .font(.orbisLabel(mono: true))
                         .foregroundStyle(palette.text)
-                    Text(L10n.tr("请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹"))
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.secondary)
+                        .focused($renameFocused)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .orbisField(focused: renameFocused, radius: 12)
+                    OrbisTextButton(title: L10n.tr("保存")) {
+                        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            connection.renameSharedWorkspaceEntry(rootId: root.id, relPath: renamingRel, newName: trimmed)
+                        }
+                        renamingEntryRelPath = nil
+                    }
+                    OrbisTextButton(title: L10n.tr("取消"), tint: palette.secondary) {
+                        renamingEntryRelPath = nil
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            // Main File Area
+            if let err = connection.sharedWorkspaceError, !err.isEmpty {
+                VStack(spacing: 12) {
+                    Text(err)
+                        .font(.orbisLabel())
+                        .foregroundStyle(palette.error)
                         .multilineTextAlignment(.center)
+                    OrbisTextButton(title: L10n.tr("重试"), symbol: "arrow.clockwise") {
+                        if let root = activeRoot {
+                            connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath)
+                        } else {
+                            connection.refreshSharedWorkspaceRoots()
+                        }
+                    }
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if connection.sharedWorkspaceLoading && connection.sharedWorkspaceEntries.isEmpty {
+                VStack(spacing: 12) {
+                    OrbisSkeleton(height: 88, radius: 16)
+                    OrbisSkeleton(height: 88, radius: 16)
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else if connection.sharedWorkspaceRoots.isEmpty {
+                VStack(spacing: 10) {
+                    OrbisEmptyState(symbol: "folder", title: L10n.tr("电脑尚未添加共享文件夹"))
+                    Text(L10n.tr("请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹"))
+                        .font(.orbisLabel())
+                        .foregroundStyle(palette.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 24)
+                }
             } else if filteredEntries.isEmpty {
-                Text(L10n.tr("当前目录没有文件"))
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                OrbisEmptyState(symbol: "doc.text.magnifyingglass", title: L10n.tr("当前目录没有文件"))
             } else {
                 ScrollView {
                     if isGridView {
@@ -379,14 +798,16 @@ struct SharedWorkspaceSheetView: View {
                             }
                         }
                         .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
                         .padding(.bottom, 20)
                     } else {
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(spacing: 10) {
                             ForEach(filteredEntries) { entry in
                                 listRow(entry: entry)
                             }
                         }
                         .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
                         .padding(.bottom, 20)
                     }
                 }
@@ -400,296 +821,473 @@ struct SharedWorkspaceSheetView: View {
         case "image": return "photo"
         case "pdf": return "doc.richtext"
         case "html": return "globe"
-        case "text": return "doc.text"
+        case "text": return "chevron.left.forwardslash.chevron.right"
         default: return "doc"
         }
     }
 
+    private func entrySubtitle(_ entry: SharedWorkspaceEntryUi) -> String {
+        let relTime = formatSharedWorkspaceRelativeTime(entry.modifiedAtMs)
+        if entry.isDirectory {
+            let countPart = entry.itemCount.map { L10n.tr("{0} 项", $0) } ?? L10n.tr("文件夹")
+            return relTime.isEmpty ? countPart : "\(countPart)  \(relTime)"
+        }
+        let sizePart = formatSharedFileSize(entry.sizeBytes)
+        return relTime.isEmpty ? sizePart : "\(sizePart)  \(relTime)"
+    }
+
+    @ViewBuilder
+    private func entryContextMenu(entry: SharedWorkspaceEntryUi) -> some View {
+        if let root = activeRoot {
+            if !entry.isDirectory {
+                Button {
+                    handleEntryTap(entry)
+                } label: {
+                    Label(L10n.tr("直接预览"), systemImage: "eye")
+                }
+            }
+            Button {
+                let hostPath = root.fullHostPath(for: entry.relPath)
+                onInsertReference(hostPath)
+                showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+            } label: {
+                Label(L10n.tr("引用到输入框"), systemImage: "at")
+            }
+            if !root.readOnly {
+                Button {
+                    renamingEntryRelPath = entry.relPath
+                    renameDraft = entry.name
+                    renameFocused = true
+                } label: {
+                    Label(L10n.tr("重命名"), systemImage: "pencil")
+                }
+            }
+        }
+    }
+
     private func gridCard(entry: SharedWorkspaceEntryUi) -> some View {
-        Button {
+        let rootId = activeRoot?.id ?? ""
+        let thumbKey = sharedWorkspaceThumbnailKey(rootId: rootId, relPath: entry.relPath, modifiedAtMs: entry.modifiedAtMs)
+        let thumbnail = connection.sharedWorkspaceThumbnails[thumbKey]
+        let highlighted = connection.sharedWorkspaceHighlightedRelPath == entry.relPath
+
+        return Button {
             handleEntryTap(entry)
         } label: {
             VStack(alignment: .leading, spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(palette.base)
-                        .frame(height: 76)
-                    Image(systemName: entryIconName(entry))
-                        .font(.system(size: 26))
-                        .foregroundStyle(entry.isDirectory ? accent : palette.secondary)
+                ZStack(alignment: .topTrailing) {
+                    ZStack {
+                        if let thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(height: 92)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                        } else {
+                            Image(systemName: entryIconName(entry))
+                                .font(.system(size: 26))
+                                .foregroundStyle(entry.isDirectory ? accent : palette.secondary)
+                                .frame(height: 92)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .neuSurface(inset: true, radius: 10, intensity: 0.4, concentric: false)
+
+                    if entry.isRecentlyGenerated() {
+                        Text(L10n.tr("新生成"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.top, in: Capsule())
+                            .padding(6)
+                    }
                 }
+
                 Text(entry.name)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.orbisLabel(.semibold))
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(entry.isDirectory ? L10n.tr("文件夹") : formatSharedFileSize(entry.sizeBytes))
-                    .font(.system(size: 12))
-                    .monospacedDigit()
+
+                Text(entrySubtitle(entry))
+                    .font(.orbisCaption())
                     .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.lift, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NeuButtonStyle(selected: highlighted, radius: OrbisRadius.control))
+        .overlay {
+            if highlighted {
+                RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
+                    .strokeBorder(accent, lineWidth: 1.5)
+            }
+        }
+        .contextMenu { entryContextMenu(entry: entry) }
+        .onAppear {
+            if !rootId.isEmpty && entry.previewKind == "image" {
+                connection.requestSharedWorkspaceThumbnail(rootId: rootId, entry: entry)
+            }
+        }
     }
 
     private func listRow(entry: SharedWorkspaceEntryUi) -> some View {
-        Button {
-            handleEntryTap(entry)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: entryIconName(entry))
-                    .font(.system(size: 18))
-                    .foregroundStyle(entry.isDirectory ? accent : palette.secondary)
-                    .frame(width: 36, height: 36)
-                    .background(palette.base, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.name)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(entry.isDirectory ? L10n.tr("文件夹") : formatSharedFileSize(entry.sizeBytes))
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.secondary)
+        let rootId = activeRoot?.id ?? ""
+        let thumbKey = sharedWorkspaceThumbnailKey(rootId: rootId, relPath: entry.relPath, modifiedAtMs: entry.modifiedAtMs)
+        let thumbnail = connection.sharedWorkspaceThumbnails[thumbKey]
+        let highlighted = connection.sharedWorkspaceHighlightedRelPath == entry.relPath
+
+        return HStack(spacing: 8) {
+            Button {
+                handleEntryTap(entry)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        if let thumbnail {
+                            Image(uiImage: thumbnail)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 40, height: 40)
+                                .clipped()
+                        } else {
+                            Image(systemName: entryIconName(entry))
+                                .font(.system(size: 18))
+                                .foregroundStyle(entry.isDirectory ? accent : palette.secondary)
+                                .frame(width: 40, height: 40)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .neuSurface(inset: true, radius: 10, intensity: 0.4, concentric: false)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(entry.name)
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(palette.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if entry.isRecentlyGenerated() {
+                                Text(L10n.tr("新生成"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(accent)
+                            }
+                        }
+                        Text(entrySubtitle(entry))
+                            .font(.orbisCaption())
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if entry.isDirectory {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.secondary)
+                    }
                 }
-                Spacer()
-                if entry.isDirectory {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.secondary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 56)
+            }
+            .buttonStyle(NeuButtonStyle(selected: highlighted, radius: OrbisRadius.control))
+            .overlay {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
+                        .strokeBorder(accent, lineWidth: 1.5)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 56)
-            .background(palette.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            if !entry.isDirectory, let root = activeRoot {
+                OrbisTextButton(title: L10n.tr("引用")) {
+                    let hostPath = root.fullHostPath(for: entry.relPath)
+                    onInsertReference(hostPath)
+                    showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+                }
+            }
         }
-        .buttonStyle(.plain)
+        .contextMenu { entryContextMenu(entry: entry) }
+        .onAppear {
+            if !rootId.isEmpty && entry.previewKind == "image" {
+                connection.requestSharedWorkspaceThumbnail(rootId: rootId, entry: entry)
+            }
+        }
     }
 
     private func handleEntryTap(_ entry: SharedWorkspaceEntryUi) {
         guard let root = activeRoot else { return }
+        connection.clearSharedWorkspaceHighlight()
         if entry.isDirectory {
-            store.listSharedWorkspace(rootId: root.id, relPath: entry.relPath)
+            connection.listSharedWorkspace(rootId: root.id, relPath: entry.relPath)
         } else {
-            selectedDetent = .large
+            if !isDockedSplit { fullScreen = true }
             imageZoom = 1.0
-            store.readSharedWorkspaceFile(rootId: root.id, relPath: entry.relPath)
+            gestureMagnification = 1.0
+            markdownRendered = true
+            connection.readSharedWorkspaceFile(rootId: root.id, relPath: entry.relPath)
         }
     }
 
-    private func previewView(file: SharedWorkspaceFileContentUi) -> some View {
-        let siblingImages = store.sharedWorkspaceEntries.filter { !$0.isDirectory && $0.previewKind == "image" }
-        let currentIdx = siblingImages.firstIndex(where: { $0.relPath == file.relPath })
+    // MARK: - Immersive Preview + Quick-Chat Dock
 
-        return VStack(spacing: 0) {
+    private func quickPrompts(for file: SharedWorkspaceFileContentUi) -> [(label: String, prompt: String)] {
+        if file.previewKind == "image" {
+            return [
+                (L10n.tr("检查圆角与阴影"), L10n.tr("检查这张图的圆角、留白与阴影细节是否符合设计规范")),
+                (L10n.tr("生成深色版对比"), L10n.tr("基于这张图的效果生成对应的深色模式版本")),
+                (L10n.tr("总结画面要点"), L10n.tr("总结这张图片展示的核心界面结构与要点")),
+            ]
+        }
+        return [
+            (L10n.tr("总结核心改动"), L10n.tr("总结这份文件的核心职责与近期改动")),
+            (L10n.tr("检查边界问题"), L10n.tr("检查这份文件是否存在边界条件或并发隐患")),
+            (L10n.tr("解释实现逻辑"), L10n.tr("简明解释这份文件的关键实现逻辑")),
+        ]
+    }
+
+    private func previewView(file: SharedWorkspaceFileContentUi) -> some View {
+        let siblingImages = connection.sharedWorkspaceEntries.filter { !$0.isDirectory && $0.previewKind == "image" }
+        let currentIdx = siblingImages.firstIndex(where: { $0.relPath == file.relPath })
+        let relTime = formatSharedWorkspaceRelativeTime(file.modifiedAtMs)
+        let metaLine = relTime.isEmpty ? formatSharedFileSize(file.sizeBytes) : "\(formatSharedFileSize(file.sizeBytes))  \(relTime)"
+
+        return VStack(spacing: 8) {
             // Top bar
-            HStack(spacing: 8) {
-                Button {
-                    store.clearSharedWorkspacePreview()
+            HStack(spacing: 6) {
+                OrbisIconButton(symbol: "arrow.left", label: L10n.tr("返回目录"), compact: true) {
+                    connection.clearSharedWorkspacePreview()
                     quickAskExpanded = false
-                } label: {
-                    Image(systemName: "arrow.left")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(palette.text)
-                        .frame(width: 48, height: 48)
                 }
-                .accessibilityLabel(L10n.tr("返回目录"))
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(file.name)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(formatSharedFileSize(file.sizeBytes))
-                        .font(.system(size: 12, design: .monospaced))
-                        .monospacedDigit()
+                    Text(metaLine)
+                        .font(.orbisCaption(mono: true))
                         .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
                 }
-                Spacer()
+                Spacer(minLength: 4)
+
+                if file.isMarkdown && file.encoding == "utf8" {
+                    OrbisIconButton(
+                        symbol: markdownRendered ? "chevron.left.forwardslash.chevron.right" : "doc.richtext",
+                        label: markdownRendered ? L10n.tr("查看源码") : L10n.tr("渲染预览"),
+                        tint: accent,
+                        compact: true
+                    ) {
+                        markdownRendered.toggle()
+                    }
+                }
 
                 if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
-                    Button {
+                    OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("保存到相册"), tint: accent, compact: true) {
                         UIImageWriteToSavedPhotosAlbum(uiImg, nil, nil, nil)
                         showTransientFeedback(L10n.tr("已保存到相册"))
-                    } label: {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.system(size: 17))
-                            .foregroundStyle(accent)
-                            .frame(width: 48, height: 48)
                     }
-                    .accessibilityLabel(L10n.tr("保存到相册"))
                 } else if file.encoding == "utf8" {
-                    Button {
-                        UIPasteboard.general.string = file.content
-                        showTransientFeedback(L10n.tr("已复制内容"))
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 16))
-                            .foregroundStyle(accent)
-                            .frame(width: 48, height: 48)
+                    OrbisCopyButton(label: L10n.tr("复制"), size: 36) {
+                        file.content
                     }
-                    .accessibilityLabel(L10n.tr("复制"))
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
+            .padding(.horizontal, 12)
+            .padding(.top, isDockedSplit ? 10 : 4)
 
-            // Preview Body
+            liveChatStatusBanner
+
+            // Preview Stage
             Group {
-                if store.sharedWorkspacePreviewLoading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
+                if connection.sharedWorkspacePreviewLoading {
                     VStack(spacing: 12) {
+                        OrbisSkeleton(height: 220, radius: 20)
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
+                    VStack(spacing: 10) {
                         ScrollView([.horizontal, .vertical]) {
                             Image(uiImage: uiImg)
                                 .resizable()
                                 .scaledToFit()
-                                .scaleEffect(imageZoom)
+                                .scaleEffect(max(1.0, min(4.0, imageZoom * gestureMagnification)))
                                 .frame(maxWidth: .infinity)
+                                .gesture(
+                                    MagnificationGesture()
+                                        .onChanged { value in
+                                            gestureMagnification = value
+                                        }
+                                        .onEnded { value in
+                                            imageZoom = max(1.0, min(4.0, imageZoom * value))
+                                            gestureMagnification = 1.0
+                                        }
+                                )
                                 .onTapGesture {
                                     withAnimation(.easeInOut(duration: 0.2)) {
-                                        imageZoom = imageZoom > 1.0 ? 1.0 : 1.75
+                                        imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
                                     }
                                 }
                         }
                         .padding(12)
-                        .background(palette.lift, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
 
-                        if let idx = currentIdx, siblingImages.count > 1 {
-                            HStack(spacing: 12) {
-                                Button(L10n.tr("上一张")) {
+                        HStack(spacing: 10) {
+                            if let idx = currentIdx, siblingImages.count > 1 {
+                                OrbisTextButton(title: L10n.tr("上一张")) {
                                     let prev = siblingImages[idx - 1]
                                     imageZoom = 1.0
-                                    store.readSharedWorkspaceFile(rootId: file.rootId, relPath: prev.relPath)
+                                    connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: prev.relPath)
                                 }
                                 .disabled(idx <= 0)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(idx > 0 ? palette.text : palette.faint)
-                                .frame(minHeight: 44)
 
                                 Text("\(idx + 1) / \(siblingImages.count)")
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .monospacedDigit()
+                                    .font(.orbisCaption(mono: true))
                                     .foregroundStyle(palette.secondary)
 
-                                Button(L10n.tr("下一张")) {
+                                OrbisTextButton(title: L10n.tr("下一张")) {
                                     let next = siblingImages[idx + 1]
                                     imageZoom = 1.0
-                                    store.readSharedWorkspaceFile(rootId: file.rootId, relPath: next.relPath)
+                                    connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: next.relPath)
                                 }
                                 .disabled(idx >= siblingImages.count - 1)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(idx < siblingImages.count - 1 ? palette.text : palette.faint)
-                                .frame(minHeight: 44)
+                            } else {
+                                OrbisTextButton(title: imageZoom > 1.05 ? L10n.tr("还原 1x") : L10n.tr("放大 1.75x")) {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
+                                    }
+                                }
                             }
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                } else if file.previewKind == "pdf", let data = file.decodedData {
+                    SharedWorkspacePDFView(data: data)
+                        .padding(8)
+                        .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
+                        .padding(.horizontal, 16)
                 } else if file.encoding == "utf8" {
                     ScrollView {
-                        Text(file.content)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundStyle(palette.text)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+                        if file.isMarkdown && markdownRendered,
+                           let attr = try? AttributedString(markdown: file.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                            Text(attr)
+                                .font(.orbisBody())
+                                .foregroundStyle(palette.text)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(16)
+                        } else {
+                            Text(file.content)
+                                .font(.orbisLabel(mono: true))
+                                .foregroundStyle(palette.text)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        }
                     }
-                    .background(palette.lift, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
                 } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "doc")
-                            .font(.system(size: 32))
-                            .foregroundStyle(palette.secondary)
-                        Text(L10n.tr("暂不支持直接预览此文件类型"))
-                            .font(.system(size: 14))
-                            .foregroundStyle(palette.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    OrbisEmptyState(symbol: "doc", title: L10n.tr("暂不支持直接预览此文件类型"))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Bottom Lightweight Quick-Chat Bar ("围绕此文件提问")
+            // Bottom Lightweight Quick-Chat Dock ("围绕此文件提问")
             VStack(spacing: 10) {
                 if quickAskExpanded {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("@\(file.relPath)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .font(.orbisCaption(.semibold, mono: true))
                                 .foregroundStyle(accent)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
                             Button(L10n.tr("收起")) {
-                                withAnimation(.easeOut(duration: 0.18)) { quickAskExpanded = false }
+                                withAnimation(.orbisFade) {
+                                    quickAskFocused = false
+                                    quickAskExpanded = false
+                                }
                             }
-                            .font(.system(size: 12))
+                            .font(.orbisCaption(.medium))
                             .foregroundStyle(palette.secondary)
                         }
 
-                        HStack(spacing: 8) {
-                            TextField(L10n.tr("围绕此文件提问，直接发回当前对话"), text: $quickAskText)
-                                .font(.system(size: 14))
-                                .foregroundStyle(palette.text)
-                                .padding(.horizontal, 12)
-                                .frame(height: 46)
-                                .background(palette.base, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                            Button {
-                                let trimmed = quickAskText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !trimmed.isEmpty else { return }
-                                let rootName = activeRoot?.name ?? ""
-                                let fullRef = rootName.isEmpty ? file.relPath : "\(rootName)/\(file.relPath)"
-                                onQuickAsk("[\(fullRef)] \(trimmed)")
-                                quickAskText = ""
-                                quickAskExpanded = false
-                                showTransientFeedback(L10n.tr("已发送到当前对话"))
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(accent)
-                                    .frame(width: 48, height: 48)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(quickPrompts(for: file).enumerated()), id: \.offset) { _, item in
+                                    Button {
+                                        quickAskText = item.prompt
+                                        quickAskFocused = true
+                                    } label: {
+                                        Text(item.label)
+                                            .font(.orbisCaption(.medium))
+                                            .foregroundStyle(palette.secondary)
+                                            .padding(.horizontal, 10)
+                                            .frame(minHeight: 30)
+                                            .background(palette.lift, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                            .accessibilityLabel(L10n.tr("发送"))
+                        }
+
+                        HStack(spacing: 8) {
+                            TextField(L10n.tr("直接发给 {0}，无需切回聊天", agentDisplayTitle), text: $quickAskText)
+                                .font(.orbisLabel())
+                                .foregroundStyle(palette.text)
+                                .focused($quickAskFocused)
+                                .onSubmit { submitQuickAsk(file: file) }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 46)
+                                .orbisField(focused: quickAskFocused, radius: 14)
+
+                            OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送"), tint: accent, compact: true) {
+                                submitQuickAsk(file: file)
+                            }
+                            .disabled(quickAskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                     .padding(14)
-                    .background(palette.lift, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .neuSurface(radius: OrbisRadius.card, intensity: 0.65, concentric: false)
                 } else {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button {
-                            withAnimation(.easeOut(duration: 0.2)) { quickAskExpanded = true }
+                            withAnimation(.orbisFade) {
+                                quickAskExpanded = true
+                                quickAskFocused = true
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 Text("@\(file.name)")
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .font(.orbisCaption(.semibold, mono: true))
                                     .foregroundStyle(accent)
                                     .lineLimit(1)
                                 Text(L10n.tr("围绕此文件提问"))
-                                    .font(.system(size: 13))
+                                    .font(.orbisLabel())
                                     .foregroundStyle(palette.secondary)
-                                Spacer()
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
                             }
                             .padding(.horizontal, 14)
-                            .frame(height: 48)
-                            .background(palette.lift, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button(L10n.tr("回对话"), action: onClose)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 14)
                             .frame(minHeight: 48)
-                            .background(palette.lift, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(NeuButtonStyle(selected: true, radius: OrbisRadius.control))
+
+                        if let root = activeRoot {
+                            OrbisTextButton(title: L10n.tr("引用")) {
+                                onInsertReference(root.fullHostPath(for: file.relPath))
+                                showTransientFeedback(L10n.tr("已引用 {0}", file.name))
+                            }
+                        }
+
+                        if !isDockedSplit {
+                            OrbisTextButton(title: L10n.tr("回对话"), tint: accent, action: onClose)
+                        }
                     }
                 }
             }
@@ -698,10 +1296,22 @@ struct SharedWorkspaceSheetView: View {
         }
     }
 
+    private func submitQuickAsk(file: SharedWorkspaceFileContentUi) {
+        let trimmed = quickAskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let fullHostPath = activeRoot?.fullHostPath(for: file.relPath) ?? file.relPath
+        let mention = ComputerPathMention.referenceText(fullHostPath)
+        onQuickAsk("\(mention) \(trimmed)")
+        quickAskText = ""
+        quickAskFocused = false
+        quickAskExpanded = false
+        showTransientFeedback(L10n.tr("已发给 {0}，可继续浏览文件", agentDisplayTitle))
+    }
+
     private func showTransientFeedback(_ text: String) {
-        withAnimation(.easeOut(duration: 0.2)) { feedbackMessage = text }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
-            withAnimation(.easeIn(duration: 0.16)) {
+        withAnimation(.orbisFade) { feedbackMessage = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation(.orbisFade) {
                 if feedbackMessage == text { feedbackMessage = nil }
             }
         }

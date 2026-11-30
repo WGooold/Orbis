@@ -333,14 +333,13 @@ struct ChatHeaderView: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisFoldReading) private var foldReading
     @Environment(\.orbisOpenSessionDirectory) private var openDirectory
+    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
     let composerFocus: ChatComposerFocus
     let downloadFlight: DownloadFlight
     let onBack: () -> Void
     let onHistory: () -> Void
     let onDownloads: () -> Void
     @State private var runtimeInfoOpen = false
-    @State private var sharedWorkspaceOpen = false
-    @State private var sharedWorkspaceDetent: PresentationDetent = .medium
     private var facts: ChatHeaderState { model.header }
     private var runtime: RuntimeSummary { facts.runtime ?? fallbackRuntime }
     private var kind: String? { facts.kind }
@@ -395,13 +394,11 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
-            if actions.connection.supportsSharedWorkspace {
-                OrbisIconButton(symbol: "folder", label: L10n.tr("共享工作区")) {
+            if actions.connection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                SharedWorkspaceHeaderButton(state: wsState, accent: p.agent(kind)) {
                     composerFocus.focused = false
-                    sharedWorkspaceDetent = .medium
-                    sharedWorkspaceOpen = true
+                    wsState.toggle()
                 }
-                .accessibilityIdentifier("chat-shared-workspace")
             }
             OrbisIconButton(symbol: "clock.arrow.circlepath", label: L10n.tr("历史与分支"), action: onHistory)
             OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
@@ -411,18 +408,27 @@ struct ChatHeaderView: View, Equatable {
         .orbisBottomSheet(isPresented: $runtimeInfoOpen) {
             SessionModelConfigurationView(target: target, fallbackRuntime: actions.runtime ?? fallbackRuntime).orbisSheet([.medium, .large])
         }
-        .orbisBottomSheet(isPresented: $sharedWorkspaceOpen) {
-            SharedWorkspaceSheetView(
-                store: actions.connection,
-                selectedDetent: $sharedWorkspaceDetent,
-                onQuickAsk: { text in _ = actions.sendMessage(text) },
-                onClose: { sharedWorkspaceOpen = false }
-            )
-            .orbisSheet([.medium, .large])
-        }
     }
+}
 
+private struct SharedWorkspaceHeaderButton: View {
+    @ObservedObject var state: SharedWorkspacePresentationState
+    let accent: Color
+    let action: () -> Void
 
+    var body: some View {
+        OrbisIconButton(symbol: state.isOpen ? "folder.fill" : "folder", label: L10n.tr("共享工作区"), tint: state.isOpen ? accent : nil, action: action)
+            .overlay(alignment: .topTrailing) {
+                if state.hasUnreadTurnBadge && !state.isOpen {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 8, height: 8)
+                        .offset(x: -8, y: 8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityIdentifier("chat-shared-workspace")
+    }
 }
 
 /// Notices float over the top of the transcript. Each one is a single opaque banner that

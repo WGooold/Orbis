@@ -2692,6 +2692,23 @@ void HostController::addSharedWorkspace(const QString &path, const QString &name
         emit sharedWorkspacesChanged();
     }
 }
+void HostController::updateSharedWorkspace(const QString &rootId, const QVariantMap &patch) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    if (rootId.trimmed().isEmpty()) return;
+    m_sharedWorkspacesPending = true;
+    m_sharedWorkspaceError.clear();
+    emit sharedWorkspacesChanged();
+    QJsonObject params = QJsonObject::fromVariantMap(patch);
+    params.insert("rootId", rootId.trimmed());
+    const int id = command("sharedWorkspace.updateRoot", params, [this](const QJsonValue &) {
+        m_sharedWorkspacesPending = false;
+        refreshSharedWorkspaces();
+    });
+    if (id < 0) {
+        m_sharedWorkspacesPending = false;
+        emit sharedWorkspacesChanged();
+    }
+}
 void HostController::removeSharedWorkspace(const QString &rootId) {
     if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
     if (rootId.trimmed().isEmpty()) return;

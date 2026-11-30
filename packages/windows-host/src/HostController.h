@@ -353,6 +353,7 @@ public:
     Q_INVOKABLE void clearResourceError();
     Q_INVOKABLE void refreshSharedWorkspaces();
     Q_INVOKABLE void addSharedWorkspace(const QString &path, const QString &name = QString());
+    Q_INVOKABLE void updateSharedWorkspace(const QString &rootId, const QVariantMap &patch);
     Q_INVOKABLE void removeSharedWorkspace(const QString &rootId);
     Q_INVOKABLE void clearSharedWorkspaceError();
     Q_INVOKABLE void clearMessage();

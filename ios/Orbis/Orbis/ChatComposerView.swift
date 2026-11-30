@@ -173,6 +173,7 @@ struct ChatComposerView: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisFoldReading) private var foldReading
+    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
     let composerFocus: ChatComposerFocus
     let sendFlight: MessageSendFlight
     let onHistory: () -> Void
@@ -386,6 +387,15 @@ struct ChatComposerView: View, Equatable {
                             filePickerOpen = true
                         } label: {
                             Label(L10n.tr("文件"), systemImage: "folder")
+                        }
+                        if actions.connection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                            Button {
+                                guard actions.isCurrent else { return }
+                                composerFocus.focused = false
+                                wsState.openHalf()
+                            } label: {
+                                Label(L10n.tr("共享工作区"), systemImage: "folder.badge.person.crop")
+                            }
                         }
                     } label: {
                         OrbisMotionGlyph(symbol: "paperclip", size: 22, activation: 0)

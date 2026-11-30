@@ -76,6 +76,8 @@ struct ChatView: View {
     @State private var interest: ChatInterestOwnership?
     @State private var mountToken = UUID()
     @State private var composerFocus = ChatComposerFocus()
+    @StateObject private var sharedWorkspaceState = SharedWorkspacePresentationState()
+    @State private var outerWidth: CGFloat = 390
     private var accent: Color { OrbisPalette(scheme).agent(model.shell.kind) }
 
     init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void,
@@ -91,39 +93,83 @@ struct ChatView: View {
         let _ = ChatSchedulingTrace.pageBodyRendered(target: String(describing: target.pageIdentity), mountToken: mountToken)
         #endif
         let _ = ChatDebugProbes.rendered(.page)
-        GeometryReader { geometry in
-            let division = readingDivision(geometry)
-            let reading = foldReading && division != nil
-            let editing = reading && composerFocus.focused
-            let headerVisible = !editing
-            let surfaceVisible = reading && !editing
-            let pageLayout = reading
-                ? AnyLayout(ChatPageLayout(division: division, editing: editing))
-                : AnyLayout(VStackLayout(spacing: 0))
-            pageLayout {
-                ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
-                               composerFocus: composerFocus, downloadFlight: downloadFlight,
-                               onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
-                    .opacity(headerVisible ? 1 : 0)
-                    .allowsHitTesting(headerVisible)
-                    .accessibilityHidden(!headerVisible)
-                ChatTranscriptRegion(model: model, actions: actions, mountToken: mountToken,
-                                     setComposerFocused: { composerFocus.focused = $0 }, sendFlight: sendFlight,
-                                     acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession).id(mountToken)
-                ChatComposerView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
-                                 composerFocus: composerFocus, sendFlight: sendFlight, onHistory: onHistory,
-                                 onAcceptedSend: { acceptedSends.send($0) }).equatable()
-                    .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .chat, bounds: $0)] }
-                FoldReadingSurface(model: model, actions: actions, mountToken: mountToken,
-                                    enabled: surfaceVisible && visualActive && scenePhase == .active,
-                                    viewportHeight: max(1, (division?.minY ?? 0) - 12))
-                    .frame(height: reading ? nil : 0)
-                    .opacity(surfaceVisible ? 1 : 0)
-                    .allowsHitTesting(surfaceVisible)
-                    .accessibilityHidden(!surfaceVisible)
+        let isPadSplit = outerWidth >= 780 && sharedWorkspaceState.isOpen && actions.connection.supportsSharedWorkspace
+        let phoneSheetPresented = Binding<Bool>(
+            get: { sharedWorkspaceState.isOpen && outerWidth < 780 && actions.connection.supportsSharedWorkspace },
+            set: { if !$0 { sharedWorkspaceState.isOpen = false } }
+        )
+        HStack(spacing: 0) {
+            GeometryReader { geometry in
+                let division = readingDivision(geometry)
+                let reading = foldReading && division != nil
+                let editing = reading && composerFocus.focused
+                let headerVisible = !editing
+                let surfaceVisible = reading && !editing
+                let pageLayout = reading
+                    ? AnyLayout(ChatPageLayout(division: division, editing: editing))
+                    : AnyLayout(VStackLayout(spacing: 0))
+                pageLayout {
+                    ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
+                                   composerFocus: composerFocus, downloadFlight: downloadFlight,
+                                   onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
+                        .opacity(headerVisible ? 1 : 0)
+                        .allowsHitTesting(headerVisible)
+                        .accessibilityHidden(!headerVisible)
+                    ChatTranscriptRegion(model: model, actions: actions, mountToken: mountToken,
+                                         setComposerFocused: { composerFocus.focused = $0 }, sendFlight: sendFlight,
+                                         acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession).id(mountToken)
+                    ChatComposerView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
+                                     composerFocus: composerFocus, sendFlight: sendFlight, onHistory: onHistory,
+                                     onAcceptedSend: { acceptedSends.send($0) }).equatable()
+                        .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .chat, bounds: $0)] }
+                    FoldReadingSurface(model: model, actions: actions, mountToken: mountToken,
+                                        enabled: surfaceVisible && visualActive && scenePhase == .active,
+                                        viewportHeight: max(1, (division?.minY ?? 0) - 12))
+                        .frame(height: reading ? nil : 0)
+                        .opacity(surfaceVisible ? 1 : 0)
+                        .allowsHitTesting(surfaceVisible)
+                        .accessibilityHidden(!surfaceVisible)
+                }
+                .clipped()
             }
-            .clipped()
-        }.frame(maxWidth: 720).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: 720, maxHeight: .infinity)
+
+            if isPadSplit {
+                Rectangle()
+                    .fill(OrbisPalette(scheme).outline)
+                    .frame(width: 1)
+                SharedWorkspaceSheetView(
+                    connection: actions.connection,
+                    agentKind: model.shell.kind,
+                    runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
+                    fullScreen: $sharedWorkspaceState.fullScreen,
+                    isDockedSplit: true,
+                    onQuickAsk: { text in _ = actions.sendMessage(text) },
+                    onInsertReference: { path in insertWorkspaceReference(path) },
+                    onClose: { sharedWorkspaceState.isOpen = false }
+                )
+                .frame(width: min(390, max(320, outerWidth * 0.36)))
+                .frame(maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: isPadSplit ? 1120 : 720)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { outerWidth = $0 }
+        .environment(\.sharedWorkspacePresentation, sharedWorkspaceState)
+        .modifier(SharedWorkspaceTurnBadgeObserver(connection: actions.connection, runtimeId: actions.runtimeId, state: sharedWorkspaceState))
+        .orbisBottomSheet(isPresented: phoneSheetPresented) {
+            SharedWorkspaceSheetView(
+                connection: actions.connection,
+                agentKind: model.shell.kind,
+                runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
+                fullScreen: $sharedWorkspaceState.fullScreen,
+                isDockedSplit: false,
+                onQuickAsk: { text in _ = actions.sendMessage(text) },
+                onInsertReference: { path in insertWorkspaceReference(path) },
+                onClose: { sharedWorkspaceState.isOpen = false }
+            )
+            .orbisSheet([.medium, .large])
+        }
             .modifier(ChatComposerFocusRegion(focus: composerFocus, actions: actions))
             .background(OrbisPalette(scheme).base.ignoresSafeArea()).tint(accent).environment(\.orbisAccent, accent)
             .downloadFlightHost(downloadFlight).messageSendFlightHost(sendFlight)
@@ -192,6 +238,16 @@ struct ChatView: View {
         held.actions.releaseInterest(held.lease)
         interest = nil
         ChatDebugProbes.interestReleased()
+    }
+
+    private func insertWorkspaceReference(_ hostPath: String) {
+        guard actions.isCurrent else { return }
+        let mention = ComputerPathMention.referenceText(hostPath)
+        let existing = actions.draft
+        let needsLeadingSpace = !existing.isEmpty && !(existing.last?.isWhitespace ?? true)
+        let updated = existing + (needsLeadingSpace ? " " : "") + mention + " "
+        actions.saveDraft(updated)
+        composerFocus.focused = true
     }
 }
 
@@ -404,5 +460,28 @@ private struct ChatTurnReviewRegion: ViewModifier {
     func body(content: Content) -> some View {
         content.modifier(TurnFileReviewPresenter(changes: actions.connection.turnFileChanges,
             context: actions.reading(model.canReadTranscript)))
+    }
+}
+
+private struct SharedWorkspaceTurnBadgeObserver: ViewModifier {
+    @ObservedObject var connection: HostConnection
+    let runtimeId: String
+    @ObservedObject var state: SharedWorkspacePresentationState
+    @State private var wasWorking = false
+
+    private var isWorking: Bool {
+        guard let rt = connection.runtimes.first(where: { $0.runtimeId == runtimeId }) ?? connection.selectedRuntime else { return false }
+        return ["running", "compacting", "starting", "background"].contains(rt.status)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { wasWorking = isWorking }
+            .onChange(of: isWorking) { old, now in
+                if old && !now && !state.isOpen && !connection.sharedWorkspaceRoots.isEmpty {
+                    state.hasUnreadTurnBadge = true
+                }
+                wasWorking = now
+            }
     }
 }

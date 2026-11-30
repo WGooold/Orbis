@@ -1,12 +1,13 @@
 import { z } from "zod";
 
-/** ADR-0064 capability token advertising Host Shared File Workspace browse/preview support. */
+/** ADR-0064 capability token advertising Host Shared File Workspace browse/preview/write support. */
 export const HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1";
 
 export const SHARED_WORKSPACE_MAX_LIST_ENTRIES = 500;
 export const SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES = 512 * 1024;
 export const SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES = 8 * 1024 * 1024;
 export const SHARED_WORKSPACE_HARD_MAX_BYTES = 16 * 1024 * 1024;
+export const SHARED_WORKSPACE_MAX_WRITE_BASE64_CHARS = 12 * 1024 * 1024;
 
 export const SharedWorkspaceEntryKindSchema = z.enum(["directory", "file"]);
 export type SharedWorkspaceEntryKind = z.infer<typeof SharedWorkspaceEntryKindSchema>;
@@ -21,6 +22,7 @@ export const SharedWorkspaceRootSchema = z.strictObject({
   id: z.string().min(1).max(128),
   name: z.string().min(1).max(256),
   path: z.string().min(1).max(4096),
+  enabled: z.boolean().optional(),
   readOnly: z.boolean(),
   available: z.boolean(),
 });
@@ -61,6 +63,26 @@ export const SharedWorkspaceReadFileRequestSchema = z.strictObject({
 });
 export type SharedWorkspaceReadFileRequest = z.infer<typeof SharedWorkspaceReadFileRequestSchema>;
 
+export const SharedWorkspaceWriteFileRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.write_file"),
+  requestId: z.string().min(1).max(128),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  encoding: SharedWorkspaceContentEncodingSchema,
+  content: z.string().max(SHARED_WORKSPACE_MAX_WRITE_BASE64_CHARS),
+  overwrite: z.boolean().optional(),
+});
+export type SharedWorkspaceWriteFileRequest = z.infer<typeof SharedWorkspaceWriteFileRequestSchema>;
+
+export const SharedWorkspaceRenameRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.rename"),
+  requestId: z.string().min(1).max(128),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  newName: z.string().min(1).max(255),
+});
+export type SharedWorkspaceRenameRequest = z.infer<typeof SharedWorkspaceRenameRequestSchema>;
+
 export const SharedWorkspaceRootsResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.roots.result"),
   requestId: z.string().min(1).max(128),
@@ -99,3 +121,26 @@ export const SharedWorkspaceReadFileResultMessageSchema = z.strictObject({
   error: z.string().max(512).optional(),
 });
 export type SharedWorkspaceReadFileResultMessage = z.infer<typeof SharedWorkspaceReadFileResultMessageSchema>;
+
+export const SharedWorkspaceWriteFileResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.write_file.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  entry: SharedWorkspaceEntrySchema.optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceWriteFileResultMessage = z.infer<typeof SharedWorkspaceWriteFileResultMessageSchema>;
+
+export const SharedWorkspaceRenameResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.rename.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  rootId: z.string().min(1).max(128),
+  relPath: z.string().min(1).max(4096),
+  newRelPath: z.string().min(1).max(4096).optional(),
+  entry: SharedWorkspaceEntrySchema.optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceRenameResultMessage = z.infer<typeof SharedWorkspaceRenameResultMessageSchema>;

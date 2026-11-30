@@ -638,7 +638,8 @@ internal fun RemoteApp(
                 val visibleToast = toast?.takeIf {
                     !(page == null && !permanentDirectory && compactDrawerState.isOpen)
                 }
-                Column(Modifier.widthIn(max = 720.dp).fillMaxSize()) {
+                val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
+                Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
                     FeedbackBannerSlot(
                         notice = visibleBanner,
                         visibleState = bannerTransition,
@@ -1787,6 +1788,8 @@ internal fun ChatScreen(
         }
     }
     var sharedWorkspaceOpen by remember { mutableStateOf(false) }
+    var sharedWorkspaceFullScreen by remember { mutableStateOf(false) }
+    var sharedWorkspaceUnreadBadge by remember { mutableStateOf(false) }
     val presentationIdentity = ChatPresentationIdentity(state.hostId, runtimeId, pageSessionId, state.sessionBranchGenerations[runtimeId] ?: 0)
     val previewConnection = model.filePreviewConnection(state.hostId).takeIf { runtime != null }
     val previewActions = remember(previewConnection, presentationIdentity) {
@@ -1944,6 +1947,24 @@ internal fun ChatScreen(
     val input = composerValue.text
     fun setComposerInput(text: String, selectionUtf16: Int = text.length) {
         composerValue = TextFieldValue(text, selection = TextRange(selectionUtf16.coerceIn(0, text.length)))
+    }
+    fun insertWorkspaceReference(hostPath: String) {
+        val mention = computerPathReferenceText(hostPath)
+        val current = composerValue.text
+        val leading = if (current.isNotEmpty() && !current.last().isWhitespace()) " " else ""
+        val next = "$current$leading$mention "
+        setComposerInput(next, next.length)
+        model.saveDraft(runtimeId, next)
+    }
+    val chatScreenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val isTabletWorkspaceSplit = chatScreenWidthDp >= 840 && sharedWorkspaceOpen && state.supportsSharedWorkspace
+    val workspaceRuntimeWorking = runtime?.status in setOf("running", "compacting", "starting", "background")
+    var prevWorkspaceRuntimeWorking by remember(runtimeId) { mutableStateOf(workspaceRuntimeWorking) }
+    LaunchedEffect(workspaceRuntimeWorking) {
+        if (prevWorkspaceRuntimeWorking && !workspaceRuntimeWorking && !sharedWorkspaceOpen && state.sharedWorkspaceRoots.isNotEmpty()) {
+            sharedWorkspaceUnreadBadge = true
+        }
+        prevWorkspaceRuntimeWorking = workspaceRuntimeWorking
     }
     var computerPathPickerOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var pendingPathTriggerIndex by remember(runtimeId, sessionId) { mutableStateOf<Int?>(null) }
@@ -2507,7 +2528,9 @@ internal fun ChatScreen(
         underlay = { DownloadFlightHost(chatFlight) { MessageSendFlightHost(sendFlight,
             active = !historyOpen && !downloadManagerOpen && LocalPageActive.current) {
     ChatFilePreviewHost(previewActions) {
+    Row(Modifier.fillMaxSize()) {
     Scaffold(
+        modifier = Modifier.weight(1f).widthIn(max = 720.dp),
         topBar = {
             Column {
             TopAppBar(
@@ -2557,12 +2580,28 @@ internal fun ChatScreen(
                 },
                 actions = {
                     if (state.supportsSharedWorkspace) {
-                        NeumorphIconButton(
-                            onClick = { sharedWorkspaceOpen = true },
-                            icon = OrbisSymbols.Folder,
-                            contentDescription = L10n.tr("共享工作区"),
-                            size = 40.dp,
-                        )
+                        Box {
+                            NeumorphIconButton(
+                                onClick = {
+                                    sharedWorkspaceUnreadBadge = false
+                                    if (!sharedWorkspaceOpen) sharedWorkspaceFullScreen = false
+                                    sharedWorkspaceOpen = !sharedWorkspaceOpen
+                                },
+                                icon = if (sharedWorkspaceOpen) OrbisSymbols.FolderFill else OrbisSymbols.Folder,
+                                contentDescription = L10n.tr("共享工作区"),
+                                tint = if (sharedWorkspaceOpen) MaterialTheme.colorScheme.primary else null,
+                                size = 40.dp,
+                            )
+                            if (sharedWorkspaceUnreadBadge && !sharedWorkspaceOpen) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 8.dp, end = 8.dp)
+                                        .size(8.dp)
+                                        .background(MaterialTheme.colorScheme.primary, androidx.compose.foundation.shape.CircleShape),
+                                )
+                            }
+                        }
                     }
                     // 「历史与分支」入口：与输入 /tree 打开的是同一个整页。用 History（时钟）
                     // 而不是 AccountTree——后者留给输入区的「Git 工作分支」行，两个都画成
@@ -2595,35 +2634,6 @@ internal fun ChatScreen(
                 Column(Modifier.onGloballyPositioned { feedbackGeometry.composerTop = it.boundsInWindow().top }) {
                     runtime?.backgroundTasks?.takeIf { it.visible }?.let { tasks ->
                         androidx.compose.runtime.key(runtimeId, sessionId) { BackgroundTasksPanel(tasks) }
-                    }
-                    if (sharedWorkspaceOpen) {
-                        ModalBottomSheet(
-                            onDismissRequest = {
-                                model.clearSharedWorkspacePreview()
-                                sharedWorkspaceOpen = false
-                            },
-                            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
-                        ) {
-                            SharedWorkspaceSheetContent(
-                                roots = state.sharedWorkspaceRoots,
-                                entries = state.sharedWorkspaceEntries,
-                                currentRootId = state.sharedWorkspaceCurrentRootId,
-                                currentRelPath = state.sharedWorkspaceCurrentRelPath,
-                                loading = state.sharedWorkspaceLoading,
-                                error = state.sharedWorkspaceError,
-                                previewFile = state.sharedWorkspacePreviewFile,
-                                previewLoading = state.sharedWorkspacePreviewLoading,
-                                onRefreshRoots = model::refreshSharedWorkspaceRoots,
-                                onListDirectory = model::listSharedWorkspace,
-                                onOpenFile = model::readSharedWorkspaceFile,
-                                onClosePreview = model::clearSharedWorkspacePreview,
-                                onQuickAsk = { text -> model.sendMessage(text) },
-                                onClose = {
-                                    model.clearSharedWorkspacePreview()
-                                    sharedWorkspaceOpen = false
-                                },
-                            )
-                        }
                     }
                     ComposerContextRail(composerStatus(runtime))
                     PendingMessagesPanel(
@@ -2812,6 +2822,17 @@ internal fun ChatScreen(
                                         filePicker.launch(arrayOf("*/*"))
                                     },
                                 )
+                                if (state.supportsSharedWorkspace) {
+                                    DropdownMenuItem(
+                                        text = { Text(L10n.tr("共享工作区")) },
+                                        onClick = {
+                                            attachmentMenuExpanded = false
+                                            sharedWorkspaceUnreadBadge = false
+                                            sharedWorkspaceFullScreen = false
+                                            sharedWorkspaceOpen = true
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -3239,11 +3260,108 @@ internal fun ChatScreen(
         }
         }
     }
+    if (isTabletWorkspaceSplit) {
+        Box(
+            Modifier
+                .width(1.dp)
+                .fillMaxHeight()
+                .background(LocalOrbisPalette.current.outline),
+        )
+        Box(
+            Modifier
+                .width(380.dp)
+                .fillMaxHeight(),
+        ) {
+            SharedWorkspaceSheetContent(
+                roots = state.sharedWorkspaceRoots,
+                entries = state.sharedWorkspaceEntries,
+                currentRootId = state.sharedWorkspaceCurrentRootId,
+                currentRelPath = state.sharedWorkspaceCurrentRelPath,
+                loading = state.sharedWorkspaceLoading,
+                mutating = state.sharedWorkspaceMutating,
+                highlightedRelPath = state.sharedWorkspaceHighlightedRelPath,
+                thumbnails = state.sharedWorkspaceThumbnails,
+                error = state.sharedWorkspaceError,
+                previewFile = state.sharedWorkspacePreviewFile,
+                previewLoading = state.sharedWorkspacePreviewLoading,
+                agentDisplayTitle = LocalAgentBrand.current.title,
+                runtimeStatus = runtime?.status,
+                messageCount = conversation.messages.size,
+                fullScreen = true,
+                isDockedSplit = true,
+                onToggleFullScreen = {},
+                onRefreshRoots = model::refreshSharedWorkspaceRoots,
+                onListDirectory = model::listSharedWorkspace,
+                onOpenFile = model::readSharedWorkspaceFile,
+                onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
+                onWriteFile = model::writeSharedWorkspaceFile,
+                onRenameEntry = model::renameSharedWorkspaceEntry,
+                onClearHighlight = model::clearSharedWorkspaceHighlight,
+                onClosePreview = model::clearSharedWorkspacePreview,
+                onQuickAsk = { text -> model.sendMessage(text) },
+                onInsertReference = ::insertWorkspaceReference,
+                onClose = {
+                    model.clearSharedWorkspacePreview()
+                    sharedWorkspaceOpen = false
+                },
+            )
+        }
+    }
+    }
         } } } },
     ) { HostDownloadsScreen(state, model, onBack = { downloadManagerOpen = false }) }
         },
         content = historyPage,
     )
+    if (sharedWorkspaceOpen && !isTabletWorkspaceSplit) {
+        val sheetHeightFraction by animateFloatAsState(
+            targetValue = if (sharedWorkspaceFullScreen) 0.94f else 0.56f,
+            animationSpec = tween(InteractionMotion.duration(InteractionMotion.Panel)),
+            label = "shared-workspace-sheet-height",
+        )
+        ModalBottomSheet(
+            onDismissRequest = {
+                model.clearSharedWorkspacePreview()
+                sharedWorkspaceOpen = false
+            },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            maxHeightFraction = sheetHeightFraction,
+        ) {
+            SharedWorkspaceSheetContent(
+                roots = state.sharedWorkspaceRoots,
+                entries = state.sharedWorkspaceEntries,
+                currentRootId = state.sharedWorkspaceCurrentRootId,
+                currentRelPath = state.sharedWorkspaceCurrentRelPath,
+                loading = state.sharedWorkspaceLoading,
+                mutating = state.sharedWorkspaceMutating,
+                highlightedRelPath = state.sharedWorkspaceHighlightedRelPath,
+                thumbnails = state.sharedWorkspaceThumbnails,
+                error = state.sharedWorkspaceError,
+                previewFile = state.sharedWorkspacePreviewFile,
+                previewLoading = state.sharedWorkspacePreviewLoading,
+                agentDisplayTitle = LocalAgentBrand.current.title,
+                runtimeStatus = runtime?.status,
+                messageCount = conversation.messages.size,
+                fullScreen = sharedWorkspaceFullScreen,
+                isDockedSplit = false,
+                onToggleFullScreen = { sharedWorkspaceFullScreen = it },
+                onRefreshRoots = model::refreshSharedWorkspaceRoots,
+                onListDirectory = model::listSharedWorkspace,
+                onOpenFile = model::readSharedWorkspaceFile,
+                onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
+                onWriteFile = model::writeSharedWorkspaceFile,
+                onRenameEntry = model::renameSharedWorkspaceEntry,
+                onClearHighlight = model::clearSharedWorkspaceHighlight,
+                onClosePreview = model::clearSharedWorkspacePreview,
+                onQuickAsk = { text -> model.sendMessage(text) },
+                onInsertReference = ::insertWorkspaceReference,
+                onClose = {
+                    model.clearSharedWorkspacePreview()
+                    sharedWorkspaceOpen = false
+                },
+            )
+        }
+    }
     if (computerPathPickerOpen) {
         val owner = state.hostId?.let(model::connectionFor)
         DownloadFileSheet(
