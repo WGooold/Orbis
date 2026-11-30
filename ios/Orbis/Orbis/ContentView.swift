@@ -71,7 +71,7 @@ private struct NavigationRoot: View, Equatable {
         case .chat: return .chat
         case .history: return .history
         case nil: return .root
-        case .downloads, .pairing, .status, .providers, .filePreview, .downloadedFile: return nil
+        case .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
         }
     }
 
