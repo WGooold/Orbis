@@ -114,9 +114,17 @@ func sessionMessagePreview(_ raw: String?) -> String? {
 func sessionTitle(runtime: RuntimeSummary?, session: SessionSummary?, messages: [ChatMessage] = []) -> String {
     let explicitTitleClear = runtime?.sessionName == "" || session?.name == ""
     if !explicitTitleClear {
-        for (candidate, identity) in [(runtime?.sessionName, runtime?.sessionId), (session?.name, session?.sessionId)] {
-            if let title = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != identity { return title }
+        for candidate in [runtime?.sessionName, session?.name] {
+            if let title = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty, title != session?.sessionId, title != runtime?.sessionId, title != runtime?.directorySessionId {
+                return title
+            }
         }
+    }
+    let unreconciledRuntimeClear = runtime?.sessionName == "" && session?.name != ""
+    if !unreconciledRuntimeClear,
+       let cached = session?.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !cached.isEmpty {
+        return cached
     }
     if let preview = sessionMessagePreview(session?.firstMessage) { return preview }
     for message in messages where message.role == "user" {
@@ -1311,32 +1319,56 @@ actor HomeCardWorker {
         self.beforeResolve = beforeResolve; self.beforeSort = beforeSort
     }
     func resolve(runtimes: [RuntimeSummary], sessions: [String: SessionSummary],
-                 messages: [String: [ChatMessage]], pending: [String: [InteractionRequest]]) -> (cards: [HomeRuntimeCard], fallback: Set<String>) {
+                 messages: [String: [ChatMessage]], pending: [String: [InteractionRequest]]) -> (cards: [HomeRuntimeCard], fallback: Set<String>, capturedPreviews: [String: String]) {
         beforeResolve?()
         var fallback = Set<String>()
+        var capturedPreviews: [String: String] = [:]
+        func modifiedAt(_ runtime: RuntimeSummary) -> Int64 {
+            runtime.directorySessionId.flatMap { sessions[$0]?.modifiedAt }
+                ?? runtime.sessionId.flatMap { sessions[$0]?.modifiedAt }
+                ?? 0
+        }
         let cards = runtimes.map { runtime in
-            let session = runtime.sessionId.flatMap { sessions[$0] }
-            if [runtime.sessionName, session?.name, session?.firstMessage].allSatisfy({ $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true }) {
+            let catalogId = runtime.directorySessionId ?? runtime.sessionId
+            let session = catalogId.flatMap { sessions[$0] } ?? runtime.sessionId.flatMap { sessions[$0] }
+            let hasCachedTitle = !(session?.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let noAuthoritativeMeta = [runtime.sessionName, session?.name, session?.firstMessage].allSatisfy {
+                $0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            }
+            let runtimeMessages = messages[runtime.runtimeId] ?? []
+            if !hasCachedTitle && noAuthoritativeMeta {
                 fallback.insert(runtime.runtimeId)
+                let targetId = session?.sessionId ?? catalogId
+                if let targetId, !targetId.isEmpty {
+                    for message in runtimeMessages where message.role == "user" {
+                        if let preview = sessionMessagePreview(message.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")) {
+                            capturedPreviews[targetId] = preview
+                            if let wireId = runtime.sessionId, wireId != targetId, sessions[wireId] != nil {
+                                capturedPreviews[wireId] = preview
+                            }
+                            break
+                        }
+                    }
+                }
             }
             return HomeRuntimeCard(runtime: runtime,
-                title: sessionTitle(runtime: runtime, session: session, messages: messages[runtime.runtimeId] ?? []),
+                title: sessionTitle(runtime: runtime, session: session, messages: runtimeMessages),
                 agentKind: runtime.agentKind ?? session?.agentKind ?? "",
                 hasPendingInteraction: !(pending[runtime.runtimeId] ?? []).isEmpty)
         }
-        let times = cards.map { $0.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0 }
-        if cards == previousFacts, times == previousTimes { return (previous, fallback) }
+        let times = cards.map { modifiedAt($0.runtime) }
+        if cards == previousFacts, times == previousTimes { return (previous, fallback, capturedPreviews) }
         previousFacts = cards; previousTimes = times
         beforeSort?()
         let sorted = cards.sorted { lhs, rhs in
-            let left = lhs.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0
-            let right = rhs.runtime.sessionId.flatMap { sessions[$0]?.modifiedAt } ?? 0
+            let left = modifiedAt(lhs.runtime)
+            let right = modifiedAt(rhs.runtime)
             if left != right { return left > right }
             let order = lhs.title.localizedStandardCompare(rhs.title)
             return order == .orderedSame ? lhs.id < rhs.id : order == .orderedAscending
         }
         if previous != sorted { previous = sorted }
-        return (previous, fallback)
+        return (previous, fallback, capturedPreviews)
     }
 }
 

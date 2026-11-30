@@ -8,4 +8,4 @@ import kotlinx.coroutines.withContext
 internal suspend fun loadHostCache(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     load: () -> RemoteState,
-): RemoteState = withContext(dispatcher) { load().cachePiSessionNames() }
+): RemoteState = withContext(dispatcher) { load().reconcileSessionTitleCache() }

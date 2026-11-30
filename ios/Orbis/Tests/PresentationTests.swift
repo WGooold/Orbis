@@ -98,6 +98,67 @@ struct PresentationTests {
         let assistant = ChatMessage(messageId: "a", role: "assistant", content: [ChatContent(type: "text", text: "不要用助手开场命名", toolName: nil, artifact: nil)], timestamp: 0, isError: nil)
         #expect(sessionTitle(runtime: runtimeWithoutTitle, session: nil, messages: [assistant]) == "session")
     }
+    /// ADR-0098 TITLE-03 / TITLE-06: single-field local cache across all agents, unified Codex directory routing, and explicit clear persistence.
+    @Test func localTitleCacheAcrossAgentsUnifiedCodexAndExplicitClear() async throws {
+        let worker = SessionCatalogPreparationWorker()
+        // Remote payload with injected cachedDisplayName must be stripped and rebuilt from authoritative metadata.
+        var remote = session("s", kind: "codex", name: "Codex 原生标题", firstMessage: "首条消息。")
+        remote.cachedDisplayName = "远程伪造缓存"
+        let initial = await worker.merge(current: [], incoming: [remote], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let saved = try #require(initial.index["s"])
+        #expect(saved.cachedDisplayName == "Codex 原生标题")
+
+        // Sparse update preserves native name and cached title; later user messages never override cached title.
+        let sparseIncoming = session("s", kind: "codex", name: nil, firstMessage: nil)
+        let sparse = await worker.merge(current: initial.sessions, incoming: [sparseIncoming], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let sparseRow = try #require(sparse.index["s"])
+        #expect(sparseRow.name == "Codex 原生标题")
+        #expect(sparseRow.cachedDisplayName == "Codex 原生标题")
+        let laterUser = ChatMessage(messageId: "u", role: "user", content: [ChatContent(type: "text", text: "后续消息不得覆盖缓存", toolName: nil, artifact: nil)], timestamp: 2, isError: nil)
+        #expect(sessionTitle(runtime: nil, session: sparseRow, messages: [laterUser]) == "Codex 原生标题")
+
+        // Legacy persisted row without cachedDisplayName hydrates on cold load without reading transcripts.
+        let legacyRow = session("legacy", kind: "claude", name: nil, firstMessage: "旧版缓存首句。第二句")
+        let hydrated = await worker.merge(current: [], incoming: [legacyRow], completeKinds: [], retained: [], cacheLoaded: true, replacing: true, fromLocalCache: true)
+        #expect(hydrated.index["legacy"]?.cachedDisplayName == "旧版缓存首句。")
+        #expect(sessionTitle(runtime: nil, session: hydrated.index["legacy"], messages: [laterUser]) == "旧版缓存首句。")
+
+        // Unified Codex HomeCardWorker routes preview capture and cached lookup via directorySessionId.
+        let catalogId = "codex-history:" + String(repeating: "b", count: 64)
+        let codexRow = session(catalogId, kind: "codex", name: nil, firstMessage: nil)
+        let codexRuntime = RuntimeSummary(runtimeId: "codex:thread-1", name: "Codex", cwd: "/project", status: "idle",
+                                          sessionId: "thread-1", agentKind: "codex", codexCatalogId: catalogId)
+        let firstQuestion = ChatMessage(messageId: "q1", role: "user",
+                                        content: [ChatContent(type: "text", text: "统一目录首句提问。后续", toolName: nil, artifact: nil)],
+                                        timestamp: 1, isError: nil)
+        let homeWorker = HomeCardWorker()
+        let firstHome = await homeWorker.resolve(runtimes: [codexRuntime], sessions: [catalogId: codexRow],
+                                                 messages: [codexRuntime.runtimeId: [firstQuestion]], pending: [:])
+        #expect(firstHome.cards.first?.title == "统一目录首句提问。")
+        #expect(firstHome.capturedPreviews == [catalogId: "统一目录首句提问。"])
+        let codexCached = await worker.merge(current: [codexRow], incoming: [], completeKinds: [], retained: [], cacheLoaded: true, previewTitles: firstHome.capturedPreviews)
+        let codexCachedRow = try #require(codexCached.index[catalogId])
+        #expect(codexCachedRow.cachedDisplayName == "统一目录首句提问。")
+        let secondHome = await homeWorker.resolve(runtimes: [codexRuntime], sessions: [catalogId: codexCachedRow],
+                                                  messages: [codexRuntime.runtimeId: [laterUser]], pending: [:])
+        #expect(secondHome.cards.first?.title == "统一目录首句提问。")
+        #expect(secondHome.capturedPreviews.isEmpty)
+
+        // Explicit clear without firstMessage clears both native and stale cached title, never resurrects offline, and accepts later history preview.
+        let noPreview = session("clear-s", kind: "codex", name: "旧原生名", firstMessage: nil)
+        let seeded = await worker.merge(current: [], incoming: [noPreview], completeKinds: ["codex"], retained: [], cacheLoaded: true)
+        let clearedRuntime = RuntimeSummary(runtimeId: "r-clear", name: "Codex", cwd: "/project", status: "idle",
+                                            sessionId: "clear-s", sessionName: "", agentKind: "codex")
+        let cleared = await worker.merge(current: seeded.sessions, incoming: [], completeKinds: [], retained: [], cacheLoaded: true, identity: clearedRuntime)
+        let clearedRow = try #require(cleared.index["clear-s"])
+        #expect(clearedRow.name == "")
+        #expect(clearedRow.cachedDisplayName == nil)
+        #expect(sessionTitle(runtime: nil, session: clearedRow) == "clear-s")
+        let previewApplied = await worker.merge(current: cleared.sessions, incoming: [], completeKinds: [], retained: [], cacheLoaded: true, previewTitles: ["clear-s": "清除后读到的首句。"])
+        let previewRow = try #require(previewApplied.index["clear-s"])
+        #expect(previewRow.cachedDisplayName == "清除后读到的首句。")
+        #expect(sessionTitle(runtime: nil, session: previewRow, messages: [laterUser]) == "清除后读到的首句。")
+    }
     @Test func liveToolsAreMaterializedIntoTheAssistantTurnByOrder() {
         func tool(_ id: String, order: Int64) -> ToolSummary {
             ToolSummary(tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "codex", sessionId: "s"), toolCallId: id), order: order,

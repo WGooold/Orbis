@@ -4,14 +4,21 @@ private const val SESSION_FALLBACK_NAME_MAX_LENGTH = 40
 private val sessionFallbackWhitespace = Regex("\\s+")
 
 internal fun RemoteState.runtimeDisplayName(runtime: RuntimeSummary): String =
-    sessionDisplayName(runtime.sessionId, runtime)
+    sessionDisplayName(runtime.directorySessionId ?: runtime.sessionId, runtime)
 
 /** Shared by runtime cards, the session drawer, chat headers and offline history. */
 internal fun RemoteState.sessionDisplayName(
     sessionId: String?,
-    runtime: RuntimeSummary? = runtimes.values.firstOrNull { sessionId != null && it.sessionId == sessionId },
-): String = resolveSessionDisplayName(sessionId, runtime, SessionGraph::firstUserMessageTitle, ::firstUserMessageTitle,
-    L10n.tr("Session 已离线"))
+    runtime: RuntimeSummary? = runtimes.values.firstOrNull {
+        sessionId != null && (it.directorySessionId == sessionId || it.sessionId == sessionId)
+    },
+): String = resolveSessionDisplayName(
+    sessionId,
+    runtime,
+    SessionGraph::firstUserMessageTitle,
+    ::firstUserMessageTitle,
+    L10n.tr("Session 已离线"),
+)
 
 private fun RemoteState.resolveSessionDisplayName(
     sessionId: String?,
@@ -20,21 +27,41 @@ private fun RemoteState.resolveSessionDisplayName(
     liveTitle: (List<ChatMessage>) -> String?,
     unavailable: String,
 ): String {
-    val session = sessions[sessionId]
+    val catalogKey = runtime?.directorySessionId ?: sessionId
+    val session = catalogKey?.let(sessions::get) ?: sessionId?.let(sessions::get)
     val explicitTitleClear = runtime?.sessionName == "" || session?.name == ""
     val nativeTitle = if (explicitTitleClear) null else {
-        runtime?.sessionName?.trim()?.takeIf { it.isNotEmpty() && it != sessionId }
-            ?: session?.name?.trim()?.takeIf { it.isNotEmpty() && it != sessionId }
+        runtime?.sessionName?.trim()?.takeIf {
+            it.isNotEmpty() && it != sessionId && it != runtime.sessionId &&
+                it != runtime.directorySessionId && it != session?.sessionId
+        } ?: session?.name?.trim()?.takeIf {
+            it.isNotEmpty() && it != sessionId && it != session.sessionId &&
+                it != runtime?.sessionId && it != runtime?.directorySessionId
+        }
     }
     if (nativeTitle != null) return nativeTitle
-    if (!explicitTitleClear && (runtime?.agentKind ?: session?.agentKind) == "pi") {
+    val unreconciledRuntimeClear = runtime?.sessionName == "" && session?.name != ""
+    if (!unreconciledRuntimeClear) {
         session?.cachedDisplayName?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
     }
     return session?.firstMessage?.let(::sessionMessagePreview)
-        ?: sessionId?.let { id ->
-            if (runtime?.sessionId == id) sessionGraphForRuntime(runtime.runtimeId) else sessionGraphForSession(id)
+        ?: catalogKey?.let { key ->
+            if (runtime != null && (sessionId == runtime.sessionId || sessionId == runtime.directorySessionId)) {
+                sessionGraphForRuntime(runtime.runtimeId)
+            } else {
+                sessionGraphForSession(key)
+            }
         }?.let(graphTitle)
-        ?: runtime?.let { liveTitle(conversations[it.runtimeId]?.messages.orEmpty()) }
+        ?: runtime?.let { active ->
+            conversations[active.runtimeId]
+                ?.takeIf { conv ->
+                    conv.streamingSessionId == null ||
+                        conv.streamingSessionId == active.sessionId ||
+                        conv.streamingSessionId == active.directorySessionId
+                }
+                ?.let { conv -> liveTitle(conv.messages) }
+        }
+        ?: session?.sessionId?.trim()?.takeIf(String::isNotEmpty)
         ?: sessionId?.trim()?.takeIf(String::isNotEmpty)
         ?: runtime?.runtimeId
         ?: unavailable
@@ -52,7 +79,7 @@ internal class SessionTitleCache(
     fun resolve(state: RemoteState, sessionId: String?, runtime: RuntimeSummary?, language: AppLanguage = AppLocalization.language): String {
         var usedGraph = false
         var usedLive = false
-        val graphKey = sessionId?.let { state.sessionGraphKey(runtime?.runtimeId, it) }
+        val graphKey = runtime?.directorySessionId ?: sessionId?.let { state.sessionGraphKey(runtime?.runtimeId, it) }
         val result = state.resolveSessionDisplayName(sessionId, runtime, { graph ->
             usedGraph = true
             val key = graphKey ?: graph.sessionId
@@ -70,7 +97,7 @@ internal class SessionTitleCache(
             if (old != null && old.messages === messages) old.title
             else firstUserMessageTitle(messages).also { live[key] = LiveTitle(messages, it) }
         }, L10n.format("Session 已离线", language = language))
-        if (!usedGraph) sessionId?.let(graphs::remove)
+        if (!usedGraph) graphKey?.let(graphs::remove)
         if (!usedLive) runtime?.runtimeId?.let(live::remove)
         return result
     }
@@ -92,11 +119,12 @@ internal fun catalogTranscriptChanged(previous: RemoteState, current: RemoteStat
         val next = current.conversations[runtime.runtimeId]
         if (old !== next) {
             if (counts && old?.messages?.size != next?.messages?.size) return true
-            if (titles.resolve(previous, runtime.sessionId, runtime) != titles.resolve(current, runtime.sessionId, runtime)) return true
+            val key = runtime.directorySessionId ?: runtime.sessionId
+            if (titles.resolve(previous, key, runtime) != titles.resolve(current, key, runtime)) return true
         }
     }
     if (previous.sessionGraphs !== current.sessionGraphs) {
-        val runtimes = current.runtimes.values.groupBy { it.sessionId }
+        val runtimes = current.runtimes.values.groupBy { it.directorySessionId ?: it.sessionId }
         (previous.sessionGraphs.keys + current.sessionGraphs.keys).forEach { id ->
             if (previous.sessionGraphs[id] !== current.sessionGraphs[id]) {
                 val candidates = runtimes[id].orEmpty()
@@ -111,48 +139,87 @@ internal fun catalogTranscriptChanged(previous: RemoteState, current: RemoteStat
     return false
 }
 
-/** Capture only newly available Pi names. Existing labels never follow later history or renames. */
-internal fun RemoteState.cachePiSessionNames(previous: RemoteState? = null): RemoteState {
+/**
+ * Populate missing client-local fallback titles across all agents and synchronize explicit
+ * runtime title clears onto the catalog entry so cleared titles never resurrect offline.
+ * Authoritative native titles always take precedence directly on read without scanning history.
+ */
+internal fun RemoteState.reconcileSessionTitleCache(previous: RemoteState? = null): RemoteState {
     val candidates = mutableSetOf<String>()
-    if (sessions !== previous?.sessions) {
-        sessions.forEach { (id, entry) -> if (entry !== previous?.sessions?.get(id)) candidates += id }
-    }
-    if (runtimes !== previous?.runtimes || conversations !== previous?.conversations) {
-        runtimes.values.forEach { runtime ->
-            if (runtime !== previous?.runtimes?.get(runtime.runtimeId) ||
-                conversations[runtime.runtimeId] !== previous?.conversations?.get(runtime.runtimeId)) {
-                runtime.sessionId?.let(candidates::add)
+    if (previous == null) {
+        candidates += sessions.keys
+        runtimes.values.mapNotNullTo(candidates, RuntimeSummary::directorySessionId)
+        candidates += sessionGraphs.keys
+    } else {
+        if (sessions !== previous.sessions) {
+            sessions.forEach { (id, entry) -> if (entry !== previous.sessions[id]) candidates += id }
+        }
+        if (runtimes !== previous.runtimes || conversations !== previous.conversations) {
+            runtimes.values.forEach { runtime ->
+                if (runtime !== previous.runtimes[runtime.runtimeId] ||
+                    conversations[runtime.runtimeId] !== previous.conversations[runtime.runtimeId]) {
+                    runtime.directorySessionId?.let(candidates::add)
+                    runtime.sessionId?.takeIf(sessions::containsKey)?.let(candidates::add)
+                }
             }
         }
-    }
-    if (sessionGraphs !== previous?.sessionGraphs) {
-        sessionGraphs.forEach { (id, graph) -> if (graph !== previous?.sessionGraphs?.get(id)) candidates += id }
+        if (sessionGraphs !== previous.sessionGraphs) {
+            sessionGraphs.forEach { (id, graph) -> if (graph !== previous.sessionGraphs[id]) candidates += id }
+        }
     }
     if (candidates.isEmpty()) return this
-    val runtimeBySession = runtimes.values.groupBy(RuntimeSummary::sessionId)
+    val runtimeByKey = mutableMapOf<String, MutableList<RuntimeSummary>>()
+    for (runtime in runtimes.values) {
+        runtime.directorySessionId?.let { runtimeByKey.getOrPut(it, ::mutableListOf).add(runtime) }
+        val wireId = runtime.sessionId
+        if (wireId != null && wireId != runtime.directorySessionId && wireId in sessions) {
+            runtimeByKey.getOrPut(wireId, ::mutableListOf).add(runtime)
+        }
+    }
     var updated: MutableMap<String, SessionCatalogEntry>? = null
     for (id in candidates) {
         if (id.isBlank()) continue
-        val windows = runtimeBySession[id].orEmpty()
-        val entry = sessions[id] ?: windows.firstOrNull()?.catalogEntry() ?: continue
-        if ((windows.firstNotNullOfOrNull(RuntimeSummary::agentKind) ?: entry.agentKind) != "pi" ||
-            !entry.cachedDisplayName.isNullOrBlank()) continue
-        // Catalog metadata is enough on launch. Only inspect already loaded messages when
-        // unnamed; neither the Session ID nor the generic runtime name is a cacheable title.
-        val name = windows.firstNotNullOfOrNull { it.sessionName?.trim()?.takeIf { name -> name.isNotEmpty() && name != id } }
-            ?: entry.name?.trim()?.takeIf { it.isNotEmpty() && it != id }
+        val windows = runtimeByKey[id].orEmpty()
+        val existing = sessions[id]
+        val entry = existing ?: windows.firstOrNull()?.catalogEntry()?.takeIf { it.sessionId == id } ?: continue
+        val runtimeClearedNative = windows.any { it.sessionName == "" } && entry.name != ""
+        if (!runtimeClearedNative && !entry.cachedDisplayName.isNullOrBlank()) continue
+
+        val explicitTitleClear = runtimeClearedNative || entry.name == "" || windows.any { it.sessionName == "" }
+        val nativeTitle = if (explicitTitleClear) null else {
+            windows.firstNotNullOfOrNull { runtime ->
+                runtime.sessionName?.trim()?.takeIf { name ->
+                    name.isNotEmpty() && name != id && name != runtime.sessionId && name != runtime.directorySessionId
+                }
+            } ?: entry.name?.trim()?.takeIf { it.isNotEmpty() && it != id }
+        }
+        val resolved = nativeTitle
             ?: entry.firstMessage?.let(::sessionMessagePreview)
             ?: sessionGraphs[id]?.firstUserMessageTitle()
             ?: windows.firstNotNullOfOrNull { runtime ->
-                conversations[runtime.runtimeId]?.takeIf { it.streamingSessionId == null || it.streamingSessionId == id }
-                    ?.let { firstUserMessageTitle(it.messages) }
+                conversations[runtime.runtimeId]
+                    ?.takeIf { conv ->
+                        conv.streamingSessionId == null ||
+                            conv.streamingSessionId == runtime.sessionId ||
+                            conv.streamingSessionId == id
+                    }
+                    ?.let { conv -> firstUserMessageTitle(conv.messages) }
             }
-            ?: continue
-        if (updated == null) updated = sessions.toMutableMap()
-        updated[id] = entry.copy(cachedDisplayName = name, agentKind = "pi")
+        val nextEntry = when {
+            runtimeClearedNative -> entry.copy(name = "", cachedDisplayName = resolved)
+            resolved != null -> entry.copy(cachedDisplayName = resolved)
+            else -> continue
+        }
+        if (nextEntry != existing) {
+            if (updated == null) updated = sessions.toMutableMap()
+            updated[entry.sessionId] = nextEntry
+        }
     }
     return updated?.let { copy(sessions = it) } ?: this
 }
+
+internal fun RemoteState.cachePiSessionNames(previous: RemoteState? = null): RemoteState =
+    reconcileSessionTitleCache(previous)
 
 internal fun RuntimeSummary.runtimeDisplayPath(): String {
     // Older Relay versions strip the hostname field, in which case only the directory is known.
@@ -169,7 +236,7 @@ internal fun firstUserMessageTitle(messages: List<ChatMessage>): String? =
         .mapNotNull(::sessionMessagePreview)
         .firstOrNull()
 
-private fun sessionMessagePreview(value: String): String? {
+internal fun sessionMessagePreview(value: String): String? {
     val text = value.trim().takeIf(String::isNotEmpty) ?: return null
     val firstSentence = text.split(Regex("(?<=[。！？.!?])|\\r?\\n"), limit = 2)
         .first()

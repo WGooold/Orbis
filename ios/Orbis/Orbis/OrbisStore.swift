@@ -1265,6 +1265,9 @@ final class HostConnection: ObservableObject {
                 guard !Task.isCancelled, host == self.selectedHostId, self.connection == .secured else { break }
                 guard revision == self.homeInputRevision else { continue }
                 self.homeFallbackRuntimes = next.fallback
+                if !next.capturedPreviews.isEmpty {
+                    _ = self.queueSessionCatalog([], previewTitles: next.capturedPreviews)
+                }
                 let presentation = HomePresentation.ready(next.cards)
                 if self.homePresentation != presentation { self.homePresentation = presentation }
                 break
@@ -2548,6 +2551,20 @@ final class HostConnection: ObservableObject {
             oldestEntries[runtimeId] = page.entries.first?.entryId ?? oldestEntries[runtimeId]
             if replacing || sessionLeaves[runtimeId] == nil { sessionLeaves[runtimeId] = page.graph.leafId }
             hasOlderHistory[runtimeId] = page.hasOlder
+            if !page.hasOlder {
+                let targetId = sessionIndex[storageId] != nil ? storageId : sessionId
+                if let entry = sessionIndex[targetId],
+                   (entry.cachedDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   (entry.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                   (entry.firstMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    for message in next.messages where message.role == "user" {
+                        if let preview = sessionMessagePreview(message.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")) {
+                            _ = queueSessionCatalog([], previewTitles: [targetId: preview])
+                            break
+                        }
+                    }
+                }
+            }
             historyPageRevision += 1; publishMessages()
             return true
         }
@@ -3983,7 +4000,7 @@ final class HostConnection: ObservableObject {
     private var loadedSessionCacheKey: String?
     private func queueSessionCatalog(_ incoming: [SessionSummary], completeKinds: Set<String> = [],
                                      identity: RuntimeSummary? = nil, loadKey: String? = nil,
-                                     replacing: Bool = false) -> Task<Void, Never> {
+                                     replacing: Bool = false, previewTitles: [String: String] = [:]) -> Task<Void, Never> {
         let prior = sessionCatalogTask, id = UUID(), generation = connectionGeneration
         sessionCatalogTaskID = id
         let task = Task { [weak self] in
@@ -3999,7 +4016,8 @@ final class HostConnection: ObservableObject {
             let prepared = await self.sessionCatalogWorker.merge(current: self.sessions, incoming: rows,
                 completeKinds: completeKinds, retained: retained, cacheLoaded: self.cachedIndexLoaded,
                 identity: identity, replacing: replacing || loadKey != nil,
-                unifiedCodex: self.unifiedCodexHistory, keepOtherCodexView: loadKey == nil)
+                unifiedCodex: self.unifiedCodexHistory, keepOtherCodexView: loadKey == nil,
+                fromLocalCache: loadKey != nil, previewTitles: previewTitles)
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
             if let loadKey { self.loadedSessionCacheKey = loadKey }
             if prepared.changed {

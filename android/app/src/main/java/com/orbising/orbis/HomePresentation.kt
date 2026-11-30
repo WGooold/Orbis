@@ -80,13 +80,14 @@ internal fun RemoteState.commitHomePresentation(titles: SessionTitleCache? = nul
 }
 
 private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) = runtimes.values.map {
-        HomeRuntimeCard(it, titles?.resolve(this, it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
+        HomeRuntimeCard(it, titles?.resolve(this, it.directorySessionId ?: it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
     }
 
 private fun RemoteState.orderHomeCards(cards: List<HomeRuntimeCard>): List<HomeRuntimeCard> {
     val collator = java.text.Collator.getInstance(java.util.Locale.CHINA)
-    return cards.sortedWith(compareByDescending<HomeRuntimeCard> { sessions[it.runtime.sessionId]?.modifiedAt ?: 0L }
-        .thenBy(collator) { it.title }.thenBy { it.runtime.runtimeId })
+    return cards.sortedWith(compareByDescending<HomeRuntimeCard> {
+        sessions[it.runtime.directorySessionId]?.modifiedAt ?: sessions[it.runtime.sessionId]?.modifiedAt ?: 0L
+    }.thenBy(collator) { it.title }.thenBy { it.runtime.runtimeId })
 }
 
 /** Constant-time admission/ownership checks; immutable state is only traversed by the worker. */
@@ -125,7 +126,9 @@ internal class HomePresentationWorker(private val beforeFacts: (() -> Unit)? = n
         if (state.homeRuntimesUpdating) return@withContext state.homeSnapshot
         beforeFacts?.invoke()
         val facts = state.prepareHomeCards(titles, request.language)
-        val times = facts.map { state.sessions[it.runtime.sessionId]?.modifiedAt ?: 0L }
+        val times = facts.map {
+            state.sessions[it.runtime.directorySessionId]?.modifiedAt ?: state.sessions[it.runtime.sessionId]?.modifiedAt ?: 0L
+        }
         if (facts == previousFacts && times == previousTimes) return@withContext previous
         beforeSort?.invoke()
         val next = state.orderHomeCards(facts)

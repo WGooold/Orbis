@@ -164,15 +164,43 @@ actor SessionCatalogPreparationWorker {
     init(beforeWork: (@Sendable () -> Void)? = nil) { self.beforeWork = beforeWork }
     func merge(current: [SessionSummary], incoming: [SessionSummary], completeKinds: Set<String>,
                retained: Set<String>, cacheLoaded: Bool, identity: RuntimeSummary? = nil, replacing: Bool = false,
-               unifiedCodex: Bool = false, keepOtherCodexView: Bool = false) -> PreparedSessionCatalog {
+               unifiedCodex: Bool = false, keepOtherCodexView: Bool = false,
+               fromLocalCache: Bool = false, previewTitles: [String: String] = [:]) -> PreparedSessionCatalog {
         beforeWork?()
-        func retainingSparseTitle(_ incoming: SessionSummary, from old: SessionSummary?) -> SessionSummary {
-            guard let old else { return incoming }
-            var result = incoming
-            if result.name == nil || result.name != "" && result.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-                result.name = old.name
+        func trimmedNonEmpty(_ value: String?) -> String? {
+            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return text
+        }
+        func hydrateLocalCache(_ entry: SessionSummary) -> SessionSummary {
+            var result = entry
+            if trimmedNonEmpty(result.cachedDisplayName) != nil { return result }
+            if result.name != "", let native = trimmedNonEmpty(result.name), native != result.sessionId {
+                result.cachedDisplayName = native
+            } else if let preview = sessionMessagePreview(result.firstMessage) {
+                result.cachedDisplayName = preview
             }
-            if result.firstMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { result.firstMessage = old.firstMessage }
+            return result
+        }
+        func retainingSparseTitle(_ incoming: SessionSummary, from old: SessionSummary?) -> SessionSummary {
+            var result = incoming
+            // Never accept client-local title cache fields from remote payloads.
+            result.cachedDisplayName = old?.cachedDisplayName
+            if let old {
+                if result.name == nil || (result.name != "" && trimmedNonEmpty(result.name) == nil) {
+                    result.name = old.name
+                }
+                if trimmedNonEmpty(result.firstMessage) == nil { result.firstMessage = old.firstMessage }
+            }
+            if incoming.name == "" && old?.name != "" {
+                result.name = ""
+                result.cachedDisplayName = sessionMessagePreview(result.firstMessage)
+            } else if trimmedNonEmpty(result.cachedDisplayName) == nil {
+                if result.name != "", let native = trimmedNonEmpty(result.name), native != result.sessionId {
+                    result.cachedDisplayName = native
+                } else if let preview = sessionMessagePreview(result.firstMessage) {
+                    result.cachedDisplayName = preview
+                }
+            }
             return result
         }
         func prepare(_ sessions: [SessionSummary]) -> PreparedSessionCatalog {
@@ -184,33 +212,62 @@ actor SessionCatalogPreparationWorker {
             let canonical = row.sessionId.hasPrefix("codex-history:")
             return keepOtherCodexView && (canonical || ["codex", "codexDesktop"].contains(row.agentKind ?? "")) && canonical != unifiedCodex
         }
+        if !previewTitles.isEmpty {
+            var sessions = current
+            for idx in sessions.indices {
+                let row = sessions[idx]
+                guard let preview = trimmedNonEmpty(previewTitles[row.sessionId]),
+                      trimmedNonEmpty(row.cachedDisplayName) == nil else { continue }
+                if let native = trimmedNonEmpty(row.name), row.name != "", native != row.sessionId { continue }
+                var updated = row
+                updated.cachedDisplayName = preview
+                sessions[idx] = updated
+            }
+            return prepare(sessions)
+        }
         if replacing {
             // Keep rollback data; the directory worker will present only the negotiated view.
             let old = Dictionary(current.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, last in last })
-            let rows = current.filter(otherCodexView) + incoming.map { retainingSparseTitle($0, from: old[$0.sessionId]) }
+            let rows = current.filter(otherCodexView) + incoming.map { row in
+                fromLocalCache ? hydrateLocalCache(row) : retainingSparseTitle(row, from: old[row.sessionId])
+            }
             return prepare(Array(Dictionary(rows.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, new in new }).values)
                 .sorted { $0.modifiedAt > $1.modifiedAt })
         }
         if let runtime = identity, let id = runtime.sessionId {
             var sessions = current
             let index = sessions.firstIndex { $0.sessionId == id }
-            var entry = index.map { sessions[$0] } ?? SessionSummary(sessionId: id, cwd: runtime.cwd, createdAt: 0, modifiedAt: 0, messageCount: 0)
+            let old = index.map { sessions[$0] }
+            var incomingEntry = SessionSummary(sessionId: id, name: nil, cwd: runtime.cwd, createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: runtime.agentKind, hostname: runtime.hostname)
             if let rawTitle = runtime.sessionName {
                 let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                if rawTitle.isEmpty || !title.isEmpty { entry.name = title }
+                incomingEntry.name = rawTitle.isEmpty ? "" : (title.isEmpty ? nil : title)
             }
-            if !runtime.cwd.isEmpty { entry.cwd = runtime.cwd }
-            entry.agentKind = runtime.agentKind; entry.hostname = runtime.hostname ?? entry.hostname
+            var entry = retainingSparseTitle(incomingEntry, from: old)
+            if let old {
+                if runtime.cwd.isEmpty { entry.cwd = old.cwd }
+                entry.createdAt = old.createdAt; entry.modifiedAt = old.modifiedAt; entry.messageCount = old.messageCount
+                entry.archived = old.archived; entry.modelProvider = old.modelProvider; entry.codexLaunchModes = old.codexLaunchModes
+                if trimmedNonEmpty(runtime.hostname) == nil { entry.hostname = old.hostname }
+            }
             if let index { sessions[index] = entry } else { sessions.append(entry) }
-            if let catalogId = runtime.codexCatalogId, !sessions.contains(where: { $0.sessionId == catalogId }) {
-                sessions.append(SessionSummary(sessionId: catalogId, name: entry.name, cwd: entry.cwd, createdAt: 0, modifiedAt: 0,
-                    messageCount: 0, agentKind: "codex", hostname: entry.hostname, codexLaunchModes: []))
+            if let catalogId = runtime.codexCatalogId {
+                if let catalogIndex = sessions.firstIndex(where: { $0.sessionId == catalogId }) {
+                    var catalogIncoming = sessions[catalogIndex]
+                    catalogIncoming.name = incomingEntry.name
+                    sessions[catalogIndex] = retainingSparseTitle(catalogIncoming, from: sessions[catalogIndex])
+                } else {
+                    let created = retainingSparseTitle(SessionSummary(sessionId: catalogId, name: incomingEntry.name, cwd: entry.cwd, createdAt: 0, modifiedAt: 0,
+                        messageCount: 0, agentKind: "codex", hostname: entry.hostname, codexLaunchModes: []), from: nil)
+                    sessions.append(created)
+                }
             }
             return prepare(sessions)
         }
+        let previousById = Dictionary(current.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, last in last })
         var merged = Dictionary(current.filter { otherCodexView($0) || !completeKinds.contains($0.agentKind ?? "") || retained.contains($0.sessionId) || !cacheLoaded }
             .map { ($0.sessionId, $0) }, uniquingKeysWith: { _, last in last })
-        for item in incoming { merged[item.sessionId] = retainingSparseTitle(item, from: merged[item.sessionId]) }
+        for item in incoming { merged[item.sessionId] = retainingSparseTitle(item, from: previousById[item.sessionId]) }
         let sessions = merged.values.sorted { $0.modifiedAt > $1.modifiedAt }
         return PreparedSessionCatalog(sessions: sessions, index: merged, changed: sessions != current)
     }

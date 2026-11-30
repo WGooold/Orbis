@@ -31,7 +31,7 @@ data class SessionCatalogEntry(
     val archived: Boolean? = null,
     /** Provider ownership from the Host catalog; null means unknown, never the current provider. */
     val modelProvider: String? = null,
-    /** Client-local Pi label: captured once, persisted without loading the transcript again. */
+    /** Client-local display title cache across all agents; never accepted from remote payloads. */
     val cachedDisplayName: String? = null,
     val codexLaunchModes: List<String>? = null,
 )

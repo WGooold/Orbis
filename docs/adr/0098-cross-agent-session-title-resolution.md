@@ -1,6 +1,6 @@
 # ADR-0098：跨 Agent 会话标题的获取、保留与兜底
 
-日期：2026-11-25
+日期：2026-11-25（2026-11-30 补充 TITLE-06 全 Agent 单字段本地标题缓存）
 
 状态：代码实现及本轮定向自动验证已完成；最近发布版本兼容核验与用户验收待完成。
 
@@ -32,19 +32,23 @@
 - 目录响应缺字段、读取失败、覆盖不完整、旧 Host／旧 Agent 不支持标题，均表示“本次未知”，不得删除先前已确认的标题或消息预览。
 - `sessionName`／`name` 缺省或读取失败表示“未提供／未知”；接收端保留同一 Host、同一 sessionId 最近一次非空确认标题。
 - 原生更新协议若对标题字段提供了明确的 `null` 清除（例如 Codex `thread/name/updated`、DeepSeek Web 已排序 title projection），Host 将其归一成对应可选字符串字段的空串标记。此标记只清除原生标题候选，不清除首条用户消息；显示立即回落到首条用户消息／预览，再到 sessionId。源快照中**字段缺失**仍是未知，不能清除。无明确清除语义的 list 空值按未知处理。
-- 标题合并必须绑定同一 Host 与同一 sessionId；不得跨 Host、同名会话或仅 cwd 相同的会话借用标题。
+- 标题合并必须绑定同一 Host 与同一目录会话身份（`directorySessionId`，即统一 Codex 目录下的 `codexCatalogId` 或常规 `sessionId`）；不得跨 Host、同名会话或仅 cwd 相同的会话借用标题。
 
 ### TITLE-03｜所有 Agent 共用的显示优先级
 
-对同一 sessionId，iOS、Android、Host 目录及运行卡片按以下顺序解析：
+对同一会话，iOS 与 Android 展示会话卡片、侧栏目录及聊天页顶栏名称时采用同一 **O(1) 权威优先 + 本地缓存直读** 顺序：
 
-1. **当前 runtime 最近确认的原生标题状态**（非空 `sessionName` 为标题；显式空串表示跳过任何旧原生标题并进入内容兜底）。在线且状态属于同一会话时优先。
-2. **Host 原生会话目录标题**（`AgentSessionSummary.name`），优先使用本次完整目录读到的值；暂时缺失时保留本机最近一次确认的值。显式空串清除标记优先于所有旧标题缓存。
-3. **本机保存的已确认原生标题**，只作为 Host 暂时离线或返回不完整数据时的保留值；永不覆盖较新的在线／目录原生标题。
-4. **首条用户消息**，绝不取最近一条消息：先用目录提供的 `firstMessage` 预览；没有预览时，从已验证历史取首条非空用户文本；再没有时从当前 runtime 已收到的对话取首条用户文本。
-5. **sessionId**，作为最后一个稳定、可复制和可区分的占位显示。
+1. **权威原生标题（未显式清除时）**：在线 `runtime.sessionName` 优先，其次本地持久目录 `session.name`（非空且不等于 `sessionId`／`directorySessionId`）。稀疏缺省保留旧值；因此已确认原生标题始终 O(1) 命中，改名即时生效。
+2. **本地持久化展示缓存（`cachedDisplayName`）**：无原生标题（或显式清除已同步落盘为 `name == ""`）且 `cachedDisplayName` 非空时，直接 O(1) 返回该缓存值，覆盖全部 Agent，不再扫描历史图 `SessionGraph` 或实时消息列表。
+3. **首条用户消息兜底**（绝不取最近一条消息）：仅在本地尚无 `cachedDisplayName`（或刚收到未合并到目录行的在线 `runtime.sessionName == ""`）时，依次读取目录 `firstMessage`、完整起点历史的首条用户文本、当前会话实时对话的首条用户文本（单句最多 40 字符），并在首次获得后持久化回写 `cachedDisplayName`。
+4. **sessionId**（再无则为 `runtimeId` 或离线占位），作为稳定、可复制和可区分的占位显示，不写入标题缓存。
 
-本机可以缓存标题或派生显示结果作为性能优化，但缓存不得改变上述来源优先级。会话标题解析不等待用户再次输入；聊天历史只在原生标题与其缓存均不可用时提供兜底。
+### TITLE-06｜App 端单字段本地标题缓存生命周期
+
+- **单字段结构与隔离**：Android（`SessionCatalogEntry.cachedDisplayName`）与 iOS（`SessionSummary.cachedDisplayName`）在同一本地目录缓存中仅维护单一客户端私有字段 `cachedDisplayName`，严格绑定 `(relayUrl, deviceId, hostId, directorySessionId)`。远端目录或 runtime JSON 中的同名字段在合并入口一律剥离忽略。
+- **首次捕获与零重复扫描**：当 `cachedDisplayName` 为空时，从已知权威元数据或首次加载的完整起点历史／实时对话捕获标题并落盘；一旦非空，后续消息流式更新、分支切换、断线重连与冷启动均直接命中，不引入额外 `cachedTitleSource`／`cachedTitleDirty` 状态或远端轮询。
+- **显式清除同步防复活**：收到 `incoming.name == ""` 或在线 `runtime.sessionName == ""`（且原目录行 `name != ""`）时，同步将目录行 `name` 置为 `""` 并仅以 `firstMessage`／已加载首句重置 `cachedDisplayName`（无预览则置空待后续历史补齐），确保会话离线后旧原生标题不会复活。
+- **离线完整起点历史回写**：iOS 在 `installCachedPage` 加载到达会话起点（`!page.hasOlder`）的本地历史页时，若目录行尚无原生标题、`firstMessage` 与 `cachedDisplayName`，自动提取首条用户消息回写落盘，避免将截断尾页消息误存为标题。
 
 ### TITLE-04｜原生读取优先级与读取时机
 
@@ -80,15 +84,14 @@ Codex Desktop 的既有 `thread/list`、`thread/read`、`thread/resume` 和 `thr
 
 - 对每个 Adapter 覆盖：原生标题可读、标题缺失、暂时读取失败、标题更新、runtime 与目录标题合并、sessionId 最后兜底。
 - 对 Codex Desktop 覆盖：`thread/list` 名称、恢复响应不带名称但保留旧值、按需 `thread/read` 补齐、通知字段缺失不改名、显式 null 清除、不同 thread 不串名。
-- 对 iOS 与 Android 使用相同的候选来源顺序和同一组矩阵：runtime 标题 > 目录标题 > 缓存原生标题 > 首条用户消息预览／历史 > sessionId；缺失不擦除，显式清除只清原生标题并落到内容兜底。
-- 验证手机重启／重新握手、Host 暂时离线、旧版 Host 省略字段、目录读取部分失败时，本机缓存标题仍可用；新的非空原生标题到达后能覆盖缓存。
+- 对 iOS 与 Android 使用同一套单字段缓存矩阵：全 Agent 持久化 `cachedDisplayName` 命中时不扫描历史；权威原生标题即时覆盖预览缓存；统一 Codex 目录按 `directorySessionId` 对齐目录行且不污染键空间；显式清除 `""` 同步落盘至目录行防止离线复活，并在后续历史就绪后回写首条用户消息。
+- 验证手机重启／重新握手、Host 暂时离线、旧版 Host 省略字段、目录读取部分失败时，本机缓存标题仍可用；新的非空原生标题到达后立即生效。
 - 兼容性按 ADR-0064 使用最近发布 Host／Relay／App 对照；测试自动化通过不代替用户安装验收。
 
 ## 实现索引
 
-- Host 采集与持久目录：[`codex-runtime.ts`](../../packages/host/src/codex-runtime.ts)（`thread/list` 更新已附着 runtime；resume 缺名时按目标 thread 补读 `thread/read`；缺字段保留，明确 null 清除）、[`host-state-facts.ts`](../../packages/host/src/host-state-facts.ts)（目录缺标题保留同 Host／同 Agent／同 sessionId 的既知标题）、[`dsh-runtime.ts`](../../packages/host/src/dsh-runtime.ts)（活动 ACP 行保留 list 标题）、[`dsh-web-runtime.ts`](../../packages/host/src/dsh-web-runtime.ts) 与 [`dsh-session-titles.ts`](../../packages/host/src/dsh-session-titles.ts)（按原生序号应用标题、区分缺失与显式清除）。其它适配器继续由各自 catalog/runtime 原生标题字段供数；无标题时不制造 Agent 标题。
-- 兼容协议：[`protocol/src/index.ts`](../../packages/protocol/src/index.ts) 接受现有可选 runtime title 的显式空清除标记；[`protocol/src/agent-state.ts`](../../packages/protocol/src/agent-state.ts) 说明目录同一语义，不新增字段或版本。
-- Android：[`AgentModelProjection.kt`](../../android/app/src/main/java/com/orbising/orbis/AgentModelProjection.kt)、[`RemoteState.kt`](../../android/app/src/main/java/com/orbising/orbis/RemoteState.kt)、[`SessionDisplayName.kt`](../../android/app/src/main/java/com/orbising/orbis/SessionDisplayName.kt)。标题优先级对齐 runtime > Host catalog > 已存目录标题 > 首条用户消息／历史 > ID；空清除标记跳过旧原生标题。
-- iOS：[`AgentState.swift`](../../ios/Orbis/Orbis/AgentState.swift)、[`HostCatalog.swift`](../../ios/Orbis/Orbis/HostCatalog.swift)、[`Presentation.swift`](../../ios/Orbis/Orbis/Presentation.swift)，采用同一缺失保留、明确清除及显示优先级。
-- 回归用例：[`codex-runtime.test.ts`](../../packages/host/src/codex-runtime.test.ts)、[`dsh-runtime.test.ts`](../../packages/host/src/dsh-runtime.test.ts)、[`dsh-web-runtime.test.ts`](../../packages/host/src/dsh-web-runtime.test.ts)、[`host-state-facts.test.ts`](../../packages/host/src/host-state-facts.test.ts)、[`protocol/src/index.test.ts`](../../packages/protocol/src/index.test.ts)、[`SessionDisplayNameCacheTest.kt`](../../android/app/src/test/java/com/orbising/orbis/SessionDisplayNameCacheTest.kt)、[`PresentationTests.swift`](../../ios/Orbis/Tests/PresentationTests.swift)、[`MainThreadWorkTests.swift`](../../ios/Orbis/Tests/MainThreadWorkTests.swift)。
-- 本轮自动证据：Host／协议 357 个定向 Vitest 用例通过，`npm run typecheck`、定向 ESLint 通过；Android `SessionDisplayNameCacheTest` 12 项通过；iOS `PresentationTests|MainThreadWorkTests` 46 项通过。最近发布 Host／Relay／App 互通核验与手动安装验收尚未完成。
+- Host 采集与持久目录：[`codex-runtime.ts`](../../packages/host/src/codex-runtime.ts)、[`host-state-facts.ts`](../../packages/host/src/host-state-facts.ts)、[`dsh-runtime.ts`](../../packages/host/src/dsh-runtime.ts)、[`dsh-web-runtime.ts`](../../packages/host/src/dsh-web-runtime.ts) 与 [`dsh-session-titles.ts`](../../packages/host/src/dsh-session-titles.ts)。
+- 兼容协议：[`protocol/src/index.ts`](../../packages/protocol/src/index.ts)、[`protocol/src/agent-state.ts`](../../packages/protocol/src/agent-state.ts)。
+- Android：[`SessionCatalog.kt`](../../android/app/src/main/java/com/orbising/orbis/SessionCatalog.kt)（跨全部 Agent 维护单字段 `cachedDisplayName`）、[`AgentModelProjection.kt`](../../android/app/src/main/java/com/orbising/orbis/AgentModelProjection.kt)、[`RemoteState.kt`](../../android/app/src/main/java/com/orbising/orbis/RemoteState.kt)（目录／查询合并忽略远端 `cachedDisplayName`、稀疏保留、显式清除同步重置缓存）、[`SessionDisplayName.kt`](../../android/app/src/main/java/com/orbising/orbis/SessionDisplayName.kt)（按 `directorySessionId` 统一路由，`reconcileSessionTitleCache` 捕获缺失标题并把在线显式清除落盘）、[`HomePresentation.kt`](../../android/app/src/main/java/com/orbising/orbis/HomePresentation.kt)、[`HostCacheStartup.kt`](../../android/app/src/main/java/com/orbising/orbis/HostCacheStartup.kt) 与 [`HostConnection.kt`](../../android/app/src/main/java/com/orbising/orbis/HostConnection.kt)。
+- iOS：[`Models.swift`](../../ios/Orbis/Orbis/Models.swift)（`SessionSummary.cachedDisplayName`）、[`HostCatalog.swift`](../../ios/Orbis/Orbis/HostCatalog.swift)（本地缓存水合、远端私有字段剥离、稀疏保留与显式清除重置、预览回写）、[`Presentation.swift`](../../ios/Orbis/Orbis/Presentation.swift)（`sessionTitle` O(1) 优先级与 `HomeCardWorker` 统一 `directorySessionId` 路由）、[`OrbisStore.swift`](../../ios/Orbis/Orbis/OrbisStore.swift)（`installCachedPage` 完整起点历史首句回写与目录持久化）。
+- 回归用例：[`SessionDisplayNameCacheTest.kt`](../../android/app/src/test/java/com/orbising/orbis/SessionDisplayNameCacheTest.kt)、[`HomePresentationTest.kt`](../../android/app/src/test/java/com/orbising/orbis/HomePresentationTest.kt)、[`HomePresentationWorkerTest.kt`](../../android/app/src/test/java/com/orbising/orbis/HomePresentationWorkerTest.kt)、[`PresentationTests.swift`](../../ios/Orbis/Tests/PresentationTests.swift)、[`MainThreadWorkTests.swift`](../../ios/Orbis/Tests/MainThreadWorkTests.swift)、[`ScreenPublicationTests.swift`](../../ios/Orbis/Tests/ScreenPublicationTests.swift)、[`HomeHistoryPublicationTests.swift`](../../ios/Orbis/Tests/HomeHistoryPublicationTests.swift)。

@@ -62,7 +62,7 @@ private fun extensionSyncLabel(state: String): String = when (state) {
     else -> state
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentExtensionsSheet(
     state: RemoteState,

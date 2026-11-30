@@ -1023,7 +1023,7 @@ internal class HostConnection(
             updateState { state ->
                 val merged = if (rows.isEmpty()) state.sessions else state.sessions + rows.associate { entry ->
                     val prior = state.sessions[entry.sessionId]
-                    entry.sessionId to entry.copy(hasHistoryCache = prior?.hasHistoryCache == true, cachedDisplayName = prior?.cachedDisplayName)
+                    entry.sessionId to mergeSessionCatalogEntry(prior, entry)
                 }
                 state.copy(catalogQuery = result, sessions = merged)
             }
@@ -4326,7 +4326,7 @@ internal class HostConnection(
             val current = mutableState.value
             var next = transform(current).openAcknowledgedSession().trackSessionReadDemands(current).reconcileHistoryReads(current)
             if (!next.feedback.foreground && next.sessionActivation != null) next = next.copy(sessionActivation = null)
-            val named = next.cachePiSessionNames(current)
+            val named = next.reconcileSessionTitleCache(current)
             capturedName = named !== next
             next = named
             if ((!next.e2eReady || next.connection != RelayConnection.ONLINE) &&

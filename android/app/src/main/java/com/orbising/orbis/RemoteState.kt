@@ -934,16 +934,19 @@ internal fun mergeSessionCatalogEntry(
     existing: SessionCatalogEntry?,
     incoming: SessionCatalogEntry,
 ): SessionCatalogEntry {
-    // The Host may replace its own metadata, but cannot supply the phone's frozen label.
+    // Client-local title cache never comes from remote payloads.
     if (existing == null) return incoming.copy(cachedDisplayName = null)
+    val mergedName = when {
+        incoming.name == "" -> ""
+        incoming.name?.trim()?.isNotEmpty() == true -> incoming.name.trim()
+        else -> existing.name
+    }
+    val mergedFirstMessage = incoming.firstMessage?.takeIf(String::isNotBlank) ?: existing.firstMessage
+    val clearedNative = incoming.name == "" && existing.name != ""
     return existing.copy(
-        name = when {
-            incoming.name == "" -> ""
-            incoming.name?.trim()?.isNotEmpty() == true -> incoming.name.trim()
-            else -> existing.name
-        },
+        name = mergedName,
         cwd = incoming.cwd.ifBlank { existing.cwd },
-        firstMessage = incoming.firstMessage?.takeIf(String::isNotBlank) ?: existing.firstMessage,
+        firstMessage = mergedFirstMessage,
         createdAt = if (incoming.createdAt > 0) incoming.createdAt else existing.createdAt,
         modifiedAt = maxOf(existing.modifiedAt, incoming.modifiedAt),
         messageCount = maxOf(existing.messageCount, incoming.messageCount),
@@ -952,6 +955,7 @@ internal fun mergeSessionCatalogEntry(
         agentKind = incoming.agentKind ?: existing.agentKind,
         archived = incoming.archived ?: existing.archived,
         modelProvider = incoming.modelProvider?.takeIf(String::isNotBlank) ?: existing.modelProvider,
+        cachedDisplayName = if (clearedNative) mergedFirstMessage?.let(::sessionMessagePreview) else existing.cachedDisplayName,
         codexLaunchModes = incoming.codexLaunchModes ?: existing.codexLaunchModes,
     )
 }

@@ -186,10 +186,7 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
             (entry.agentKind in setOf("codex", "codexDesktop") && isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory) }.toMutableMap()
         for (entry in entries) {
             val previous = merged[entry.sessionId]
-            merged[entry.sessionId] = entry.copy(
-                hasHistoryCache = previous?.hasHistoryCache == true || entry.hasHistoryCache,
-                cachedDisplayName = previous?.cachedDisplayName,
-            )
+            merged[entry.sessionId] = mergeSessionCatalogEntry(previous, entry)
         }
         // ADR-0049 §7.5：完整目录是归档的权威状态。
         state = state.copy(sessions = merged).ledgerAuthority(OperationKinds.CATALOG_DOMAIN, null, true)

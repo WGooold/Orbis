@@ -15,7 +15,7 @@ class SessionDisplayNameCacheTest {
     private fun state(entry: SessionCatalogEntry = SessionCatalogEntry("s", cwd = "/repo", agentKind = "pi")) =
         RemoteState(hostId = "host", deviceId = device.deviceId, runtimes = mapOf("r" to runtime), sessions = mapOf("s" to entry))
 
-    private fun graph(text: String, role: String = "user"): SessionGraph = fixtureGraph("s", listOf(
+    private fun graph(text: String, role: String = "user", id: String = "s"): SessionGraph = fixtureGraph(id, listOf(
         SessionGraphEntry("message", type = "message", timestamp = "2026-01-01T00:00:00.000Z", data = buildJsonObject {
             put("message", buildJsonObject { put("role", role); put("content", text) })
         }),
@@ -38,7 +38,8 @@ class SessionDisplayNameCacheTest {
     }
 
     @Test fun `native names outrank cached previews and history never replaces them`() {
-        val cached = state().copy(sessionGraphs = mapOf("s" to graph("首次名称"))).cachePiSessionNames()
+        val cached = state().copy(sessionGraphs = mapOf("s" to graph("首次名称"))).reconcileSessionTitleCache()
+        assertEquals("首次名称", cached.sessions["s"]?.cachedDisplayName)
         val catalog = cached.withModelFixture("catalog", """{"sessions":[
             {"sessionId":"s","cwd":"/repo","agentKind":"pi","name":"电脑上的新名字",
              "firstMessage":"新的摘要","cachedDisplayName":"不接受的远程缓存名"}],"backends":[]}""", scope = "host")
@@ -46,7 +47,7 @@ class SessionDisplayNameCacheTest {
         assertEquals("首次名称", catalog.sessions["s"]?.cachedDisplayName)
         val identity = catalog.withModelFixture("identity", """{"runtimeId":"r","sessionId":"s",
             "name":"Pi runtime","sessionName":"又一个名字","cwd":"/repo","status":"idle","agentKind":"pi"}""")
-        val changed = identity.copy(sessionGraphs = mapOf("s" to graph("换了分支后的消息"))).cachePiSessionNames(cached)
+        val changed = identity.copy(sessionGraphs = mapOf("s" to graph("换了分支后的消息"))).reconcileSessionTitleCache(cached)
         assertEquals("又一个名字", changed.runtimes["r"]?.sessionName)
         assertEquals("又一个名字", changed.runtimeDisplayName(changed.runtimes.getValue("r")))
         assertEquals("又一个名字", changed.copy(runtimes = emptyMap(), sessionGraphs = emptyMap()).sessionDisplayName("s"))
@@ -70,6 +71,7 @@ class SessionDisplayNameCacheTest {
         assertEquals("首条用户消息。", state.sessionDisplayName("s"))
         val marked = mergeSessionCatalogEntry(old, cleared.catalogEntry()!!)
         assertEquals("", marked.name)
+        assertEquals("首条用户消息。", marked.cachedDisplayName)
         assertEquals("首条用户消息。", state.copy(runtimes = emptyMap(), sessions = mapOf("s" to marked)).sessionDisplayName("s"))
     }
 
@@ -157,16 +159,82 @@ class SessionDisplayNameCacheTest {
         assertEquals("电脑二", SessionCatalogStore(second).load(device, "other-host").single().cachedDisplayName)
     }
 
-    @Test fun `other agents keep following authoritative names and cannot import a local label`() {
-        val codex = runtime.copy(agentKind = "codex", sessionName = "Codex 新名字")
-        val current = state(SessionCatalogEntry("s", agentKind = "codex", cachedDisplayName = "旧缓存"))
-            .copy(runtimes = mapOf("r" to codex))
-        assertSame(current, current.cachePiSessionNames())
-        assertEquals("Codex 新名字", current.sessionDisplayName("s"))
-        val incoming = SessionCatalogEntry("new", agentKind = "pi", cachedDisplayName = "远程字段")
+    @Test fun `all agents cache fallback titles without scanning transcripts and reject remote cache fields`() {
+        val claudeRuntime = runtime.copy(agentKind = "claude")
+        val initial = RemoteState(
+            hostId = "host",
+            deviceId = device.deviceId,
+            runtimes = mapOf("r" to claudeRuntime),
+            sessions = mapOf("s" to SessionCatalogEntry("s", cwd = "/repo", agentKind = "claude")),
+            sessionGraphs = mapOf("s" to graph("Claude 首句缓存。后续内容")),
+        )
+        val cached = initial.reconcileSessionTitleCache()
+        assertEquals("Claude 首句缓存。", cached.sessions["s"]?.cachedDisplayName)
+
+        val unavailableEntries = object : Map<String, SessionGraphEntry> by emptyMap() {
+            override fun isEmpty(): Boolean = error("Clean Claude cache must not inspect history")
+        }
+        val sparse = cached.withModelFixture("catalog", """{"sessions":[
+            {"sessionId":"s","cwd":"/repo","agentKind":"claude","cachedDisplayName":"伪造远程缓存"}],"backends":[]}""", scope = "host")
+            .copy(sessionGraphs = mapOf("s" to SessionGraph("s", entries = unavailableEntries, cursor = SessionBranchCursor("leaf"))))
+        assertEquals("Claude 首句缓存。", sparse.sessions["s"]?.cachedDisplayName)
+        assertEquals("Claude 首句缓存。", sparse.runtimeDisplayName(claudeRuntime))
+        assertSame(sparse, sparse.reconcileSessionTitleCache(cached))
+
+        val incoming = SessionCatalogEntry("new", agentKind = "codex", cachedDisplayName = "远程字段")
         assertNull(mergeSessionCatalogEntry(null, incoming).cachedDisplayName)
         val projected = RemoteState(hostId = "host").withModelFixture("catalog", """{"sessions":[
-            {"sessionId":"new","agentKind":"pi","cachedDisplayName":"远程字段"}],"backends":[]}""", scope = "host")
+            {"sessionId":"new","agentKind":"codex","cachedDisplayName":"远程字段"}],"backends":[]}""", scope = "host")
         assertNull(projected.sessions["new"]?.cachedDisplayName)
+    }
+
+    @Test fun `unified codex directorySessionId routes title cache to canonical catalog entry without map corruption`() {
+        val catalogId = "codex-history:" + "a".repeat(64)
+        val codexRuntime = RuntimeSummary(
+            runtimeId = "codex:thread-1",
+            name = "Codex",
+            cwd = "/repo",
+            status = "idle",
+            sessionId = "thread-1",
+            agentKind = "codex",
+            codexCatalogId = catalogId,
+        )
+        val base = RemoteState(
+            hostId = "host",
+            deviceId = device.deviceId,
+            unifiedCodexHistory = true,
+            runtimes = mapOf(codexRuntime.runtimeId to codexRuntime),
+            sessions = mapOf(catalogId to SessionCatalogEntry(catalogId, cwd = "/repo", agentKind = "codex")),
+            sessionGraphs = mapOf(catalogId to graph("统一目录首条提问。后续", id = catalogId)),
+        )
+        val reconciled = base.reconcileSessionTitleCache()
+        assertEquals(setOf(catalogId), reconciled.sessions.keys)
+        assertEquals("统一目录首条提问。", reconciled.sessions[catalogId]?.cachedDisplayName)
+        assertEquals("统一目录首条提问。", reconciled.runtimeDisplayName(codexRuntime))
+        assertEquals("统一目录首条提问。", reconciled.sessionDisplayName("thread-1", codexRuntime))
+        assertEquals("统一目录首条提问。", reconciled.copy(runtimes = emptyMap(), sessionGraphs = emptyMap()).sessionDisplayName(catalogId))
+    }
+
+    @Test fun `explicit runtime clear persists offline without resurrecting old native name then caches later history`() {
+        val initial = state(SessionCatalogEntry("s", name = "旧原生名", agentKind = "codex", cachedDisplayName = "旧原生名"))
+            .copy(runtimes = mapOf("r" to runtime.copy(agentKind = "codex", sessionName = "")))
+        val cleared = initial.reconcileSessionTitleCache()
+        assertEquals("", cleared.sessions["s"]?.name)
+        assertNull(cleared.sessions["s"]?.cachedDisplayName)
+        assertEquals("s", cleared.sessionDisplayName("s"))
+        // Going offline must never resurrect the cleared native title.
+        assertEquals("s", cleared.copy(runtimes = emptyMap()).sessionDisplayName("s"))
+
+        val hydrated = cleared.copy(sessionGraphs = mapOf("s" to graph("清除后加载的首条消息。后续")))
+            .reconcileSessionTitleCache(cleared)
+        assertEquals("清除后加载的首条消息。", hydrated.sessions["s"]?.cachedDisplayName)
+        val unavailableEntries = object : Map<String, SessionGraphEntry> by emptyMap() {
+            override fun isEmpty(): Boolean = error("Hydrated preview cache must not rescan history")
+        }
+        val cleanAfterClear = hydrated.copy(
+            sessionGraphs = mapOf("s" to SessionGraph("s", entries = unavailableEntries, cursor = SessionBranchCursor("leaf"))),
+        )
+        assertEquals("清除后加载的首条消息。", cleanAfterClear.sessionDisplayName("s"))
+        assertEquals("清除后加载的首条消息。", cleanAfterClear.copy(runtimes = emptyMap()).sessionDisplayName("s"))
     }
 }
