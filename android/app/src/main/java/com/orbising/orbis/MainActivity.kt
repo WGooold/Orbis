@@ -3269,8 +3269,11 @@ internal fun ChatScreen(
         )
         Box(
             Modifier
-                .width(380.dp)
-                .fillMaxHeight(),
+                .fillMaxHeight()
+                .background(MaterialTheme.colorScheme.surface)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .width(360.dp),
         ) {
             SharedWorkspaceSheetContent(
                 roots = state.sharedWorkspaceRoots,
@@ -4026,7 +4029,7 @@ internal fun StatusScreen(
     onOpenAgent: () -> Unit = {},
     onOpenResources: (() -> Unit)? = null,
 ) {
-    DesignSettingsScreen(state, onBack, root, model, onOpenAgent, onOpenResources)
+    DesignSettingsScreen(state, onBack, root, onOpenAgent, model, onOpenResources)
 }
 
 

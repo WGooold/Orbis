@@ -33,8 +33,8 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
-    model: RemoteViewModel? = null,
     onOpenAgent: () -> Unit = {},
+    model: RemoteViewModel? = null,
     onOpenResources: (() -> Unit)? = null) {
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }

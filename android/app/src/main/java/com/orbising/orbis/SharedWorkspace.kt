@@ -487,7 +487,7 @@ private fun SharedWorkspacePdfPreview(
                     items(pages.orEmpty()) { pageBitmap ->
                         Image(
                             bitmap = pageBitmap,
-                            contentDescription = null,
+                            contentDescription = "PDF Page",
                             contentScale = ContentScale.FillWidth,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -535,6 +535,7 @@ fun SharedWorkspaceSheetContent(
     val scope = rememberCoroutineScope()
     val palette = LocalOrbisPalette.current
     val accent = MaterialTheme.colorScheme.primary
+    val closeAction = sheetCloseAction(onClose)
 
     var isGridView by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
@@ -649,7 +650,7 @@ fun SharedWorkspaceSheetContent(
                 shadowScale = 0.5f,
                 onClick = {
                     hasUnreadReply = false
-                    onClose()
+                    closeAction()
                 },
             ) {
                 Row(
@@ -734,6 +735,7 @@ fun SharedWorkspaceSheetContent(
                 ) {
                     NeumorphIconButton(
                         onClick = {
+                            feedbackToast = null
                             quickAskExpanded = false
                             imageScale = 1f
                             imageOffset = Offset.Zero
@@ -1002,6 +1004,7 @@ fun SharedWorkspaceSheetContent(
                             shape = RemoteUi.CardShape,
                             shadowScale = 0.65f,
                             contentPadding = 14.dp,
+                            contentInset = 2.dp,
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Row(
@@ -1140,7 +1143,7 @@ fun SharedWorkspaceSheetContent(
                                     text = L10n.tr("回对话"),
                                     filled = true,
                                     dismissOnClick = false,
-                                    onClick = onClose,
+                                    onClick = closeAction,
                                 )
                             }
                         }
@@ -1231,7 +1234,7 @@ fun SharedWorkspaceSheetContent(
                     }
 
                     NeumorphIconButton(
-                        onClick = onClose,
+                        onClick = closeAction,
                         icon = OrbisSymbols.Close,
                         contentDescription = L10n.tr("关闭"),
                         compact = true,
@@ -1609,7 +1612,7 @@ fun SharedWorkspaceSheetContent(
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(horizontal = 20.dp, vertical = 20.dp),
+                .padding(start = 20.dp, end = 20.dp, bottom = if (previewFile != null) 82.dp else 20.dp),
         ) {
             val msg = feedbackToast ?: ""
             OrbisModalSurface(

@@ -48,6 +48,18 @@ data class HostSnapshot(
             ?: L10n.tr("已配对电脑")
 }
 
+internal interface SharedWorkspaceTestHarness {
+    fun onRefreshRoots() {}
+    fun onListDirectory(rootId: String, relPath: String) {}
+    fun onReadFile(rootId: String, relPath: String) {}
+    fun onRequestThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) {}
+    fun onWriteFile(rootId: String, relPath: String, bytes: ByteArray) {}
+    fun onRenameEntry(rootId: String, relPath: String, newName: String) {}
+    fun onClearHighlight() {}
+    fun onClearPreview() {}
+    fun onSendMessage(text: String): String? = null
+}
+
 /**
  * The multi-Host hub.
  *
@@ -343,15 +355,17 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshHostResources() = active()?.refreshHostResources()
     fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
     fun clearHostResourceError() = active()?.clearHostResourceError()
-    fun refreshSharedWorkspaceRoots() = active()?.refreshSharedWorkspaceRoots()
-    fun listSharedWorkspace(rootId: String, relPath: String) = active()?.listSharedWorkspace(rootId, relPath)
-    fun readSharedWorkspaceFile(rootId: String, relPath: String) = active()?.readSharedWorkspaceFile(rootId, relPath)
-    fun requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) { active()?.requestSharedWorkspaceThumbnail(rootId, entry) }
-    fun writeSharedWorkspaceFile(rootId: String, relPath: String, bytes: ByteArray) { active()?.writeSharedWorkspaceFile(rootId, relPath, bytes) }
-    fun renameSharedWorkspaceEntry(rootId: String, relPath: String, newName: String) { active()?.renameSharedWorkspaceEntry(rootId, relPath, newName) }
-    fun clearSharedWorkspaceHighlight() { active()?.clearSharedWorkspaceHighlight() }
+    internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null
+
+    fun refreshSharedWorkspaceRoots() { sharedWorkspaceTestHarness?.onRefreshRoots() ?: active()?.refreshSharedWorkspaceRoots() }
+    fun listSharedWorkspace(rootId: String, relPath: String) { sharedWorkspaceTestHarness?.onListDirectory(rootId, relPath) ?: active()?.listSharedWorkspace(rootId, relPath) }
+    fun readSharedWorkspaceFile(rootId: String, relPath: String) { sharedWorkspaceTestHarness?.onReadFile(rootId, relPath) ?: active()?.readSharedWorkspaceFile(rootId, relPath) }
+    fun requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(rootId, entry) ?: active()?.requestSharedWorkspaceThumbnail(rootId, entry) }
+    fun writeSharedWorkspaceFile(rootId: String, relPath: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(rootId, relPath, bytes) ?: active()?.writeSharedWorkspaceFile(rootId, relPath, bytes) }
+    fun renameSharedWorkspaceEntry(rootId: String, relPath: String, newName: String) { sharedWorkspaceTestHarness?.onRenameEntry(rootId, relPath, newName) ?: active()?.renameSharedWorkspaceEntry(rootId, relPath, newName) }
+    fun clearSharedWorkspaceHighlight() { sharedWorkspaceTestHarness?.onClearHighlight() ?: active()?.clearSharedWorkspaceHighlight() }
     fun locateInSharedWorkspace(hostPath: String): Boolean = active()?.locateInSharedWorkspace(hostPath) == true
-    fun clearSharedWorkspacePreview() = active()?.clearSharedWorkspacePreview()
+    fun clearSharedWorkspacePreview() { sharedWorkspaceTestHarness?.onClearPreview() ?: active()?.clearSharedWorkspacePreview() }
 
     fun refreshProviderFacts() = active()?.refreshProviderModel()
     fun refreshHostModel(domains: List<String> = HOME_HOST_MODEL_DOMAINS, force: Boolean = false) = active()?.refreshHostModel(domains, force)
@@ -547,7 +561,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         delivery: String? = null,
         attachments: List<String> = emptyList(),
         uploadTaskIds: List<String> = emptyList(),
-    ): String? = active()?.sendMessage(text, delivery, attachments, uploadTaskIds)
+    ): String? = sharedWorkspaceTestHarness?.onSendMessage(text) ?: active()?.sendMessage(text, delivery, attachments, uploadTaskIds)
 
     fun uploadsOf(messageId: String): List<String> = active()?.uploadsOf(messageId).orEmpty()
 
