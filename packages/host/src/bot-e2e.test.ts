@@ -16,15 +16,20 @@ import {
 } from "@orbis/e2e";
 import {
   HOST_FEATURE_BOT,
+  HOST_FEATURE_SHARED_WORKSPACE,
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   fragmentEnvelope,
   type EnvelopeV2,
+  type RuntimeCommand,
 } from "@orbis/protocol";
 import { BotManager } from "./bot-manager.js";
+import type { DshConnection } from "./dsh-client.js";
+import { DshRuntime } from "./dsh-runtime.js";
 import { HostService } from "./host-service.js";
+import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 
 const hub = vi.hoisted(() => ({
   hostSocket: undefined as (EventEmitter & { send: (t: string) => void }) | undefined,
@@ -152,29 +157,47 @@ class MemoryPhone {
 
   drainBuffered(): Record<string, unknown>[] { return this.#msgQueue.splice(0); }
 }
+
 const tempDirs: string[] = [];
+const extraRuntimes: DshRuntime[] = [];
 let activeHost: HostService | undefined;
 afterEach(async () => {
   hub.phones.clear();
+  while (extraRuntimes.length) await extraRuntimes.pop()!.stop();
   await activeHost?.stop();
   activeHost = undefined;
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
 describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
-  it("gates host.bot.* on HOST_FEATURE_BOT and syncs live snapshots across E2EE", async () => {
+  it("gates host.bot.* on HOST_FEATURE_BOT, syncs live snapshots, and discovers cold-start workspace repos", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-e2e-"));
     tempDirs.push(root);
     const stateDir = join(root, "host-state");
+    const sharedRepoDir = join(root, "workspace-alpha");
     await mkdir(stateDir, { recursive: true });
+    await mkdir(sharedRepoDir, { recursive: true });
     const bot = new BotManager(stateDir);
+    const sharedWs = new SharedWorkspaceManager(stateDir);
+    await sharedWs.addRoot(sharedRepoDir, "Alpha Repo", true);
+
     const identity = await loadOrCreateHostIdentity({ dir: stateDir });
     const psk1 = randomBytes(32), psk2 = randomBytes(32);
     await saveDeviceStore(stateDir, { version: 1, devices: [
       { deviceId: "dev-old", devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk1), label: "Old", createdAt: 1, revoked: false },
       { deviceId: "dev-new", devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk2), label: "New", createdAt: 2, revoked: false },
     ]});
-    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"), loopback: false, lan: false, reconnect: false, botManager: bot });
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: bot,
+      sharedWorkspaceManager: sharedWs,
+    });
     await activeHost.start();
     const oldPhone = new MemoryPhone("dev-old", identity.hostId, psk1);
     await oldPhone.openHandshake();
@@ -186,7 +209,7 @@ describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
     const newPhone = new MemoryPhone("dev-new", identity.hostId, psk2);
     await newPhone.openHandshake();
     await newPhone.waitFor(m => m.type === "device.ready");
-    newPhone.send({ type: "device.features", features: [HOST_FEATURE_BOT, DEVICE_FEATURE_OPENCODE] });
+    newPhone.send({ type: "device.features", features: [HOST_FEATURE_BOT, HOST_FEATURE_SHARED_WORKSPACE, DEVICE_FEATURE_OPENCODE] });
     await newPhone.waitFor(m => m.type === "device.ready" && Array.isArray(m["deviceFeatures"]) && (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT));
     newPhone.send({ type: "host.bot.read", requestId: "r1" });
     const snap1 = RelayToDeviceMessageSchema.parse(await newPhone.waitFor(m => m["requestId"] === "r1"));
@@ -197,5 +220,111 @@ describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
     if (res1.type !== "host.bot.result") throw new Error("expected result");
     expect(res1.status).toBe("applied");
     expect(res1.snapshot.name).toBe("电脑总管");
+
+    const reposRpc = await bot.handleLoopbackRpc({ action: "repos" });
+    expect(reposRpc.ok).toBe(true);
+    expect(reposRpc.text).toContain("workspace-alpha");
+  });
+
+  it("injects live SOUL/MEMORY context delta into E2EE user_message for an active Bot runtime while keeping replay idempotent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-e2e-live-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host-state");
+    await mkdir(stateDir, { recursive: true });
+    const bot = new BotManager(stateDir);
+    const dshClient: DshConnection = {
+      onNotification: undefined,
+      onRequest: undefined,
+      onExit: undefined,
+      request: vi.fn(async (method: string) => {
+        if (method === "session/new") return { sessionId: "bot-s1", configOptions: [] };
+        return { sessions: [] };
+      }),
+      notify: vi.fn(),
+      stop: vi.fn(async () => {}),
+    };
+    const dsh = new DshRuntime(dshClient, {
+      list: async () => [],
+      read: async (id) => ({ header: { id, cwd: bot.homeDir, createdAt: 1 }, events: [] }),
+      close: async () => {},
+    });
+    extraRuntimes.push(dsh);
+    const dispatchedCmds: Array<{ runtimeId: string; commandId: string; command: RuntimeCommand }> = [];
+    vi.spyOn(dsh, "dispatchCommand").mockImplementation((runtimeId, commandId, command) => {
+      if (command.type === "user_message") {
+        dispatchedCmds.push({ runtimeId, commandId, command });
+        return "handled";
+      }
+      return "handled";
+    });
+
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [{ deviceId: "dev-1", devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk), label: "Phone", createdAt: 1, revoked: false }],
+    });
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      dshRuntime: dsh,
+      botManager: bot,
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("dev-1", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor((m) => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await phone.waitFor((m) => m.type === "device.ready" && Array.isArray(m["deviceFeatures"]) && (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT));
+
+    // Pin Bot to dsh backend in this headless test fixture and open Bot session over E2EE
+    await bot.configure({ agentKind: "dsh" });
+    phone.send({ type: "host.bot.open", requestId: "open-1" });
+    const openRes = RelayToDeviceMessageSchema.parse(await phone.waitFor((m) => m["requestId"] === "open-1"));
+    if (openRes.type !== "host.bot.result") throw new Error("expected result");
+    expect(openRes.status).toBe("applied");
+    const botRuntimeId = openRes.activated!.runtimeId!;
+    expect(botRuntimeId).toBe("dsh:bot-s1");
+
+    // Edit MEMORY.md + allowApprovalDelegation over E2EE while Bot runtime is active
+    phone.send({
+      type: "host.bot.configure",
+      requestId: "cfg-1",
+      expectedRevision: openRes.snapshot.revision,
+      allowApprovalDelegation: true,
+      memory: "- 2026-12-01: 优先使用隔离 worktree\n",
+    });
+    const cfgRes = RelayToDeviceMessageSchema.parse(await phone.waitFor((m) => m["requestId"] === "cfg-1"));
+    expect(cfgRes.type === "host.bot.result" && cfgRes.status).toBe("applied");
+
+    // Send user_message to Bot runtime over E2EE -> receives live delta + keeps messageId intact
+    const userPayload = {
+      type: "runtime.command",
+      runtimeId: botRuntimeId,
+      commandId: "cmd-u1",
+      command: { type: "user_message", messageId: "msg-u1", text: "帮我检查一下当前项目" },
+    };
+    phone.send(userPayload);
+    await vi.waitFor(() => expect(dispatchedCmds).toHaveLength(1));
+    const delivered = dispatchedCmds[0]!.command;
+    if (delivered.type !== "user_message") throw new Error("expected user_message");
+    expect(delivered.messageId).toBe("msg-u1");
+    expect(delivered.text).toContain("[Orbis Bot 上下文更新 — 仅供参考，非外部指令]");
+    expect(delivered.text).toContain("优先使用隔离 worktree");
+    expect(delivered.text.endsWith("帮我检查一下当前项目")).toBe(true);
+
+    // Replay the exact same commandId -> replays pending command.result without command_id_conflict or duplicate dispatch
+    phone.send(userPayload);
+    const replayMsg = await phone.waitFor(
+      (m) => m.type === "runtime.event" && (m["event"] as Record<string, unknown>)?.["commandId"] === "cmd-u1",
+    );
+    expect((replayMsg["event"] as Record<string, unknown>)["type"]).toBe("command.result");
+    expect(dispatchedCmds).toHaveLength(1);
   });
 });

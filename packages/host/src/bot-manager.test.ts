@@ -1,10 +1,13 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { BotManager } from "./bot-manager.js";
 import { deviceAgentView, projectAgentMessage } from "./device-agent-visibility.js";
 
+const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 afterEach(async () => {
   while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true });
@@ -50,10 +53,11 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const workerRt = snap1.items[0]!.runtimeId!;
     await manager.observeRuntimeUpdate({ runtimeId: workerRt, pendingPrompt: "Confirm write" });
     expect((await manager.read()).needsYouCount).toBe(1);
+    expect(promptsSent.some((p) => p.runtimeId === opened.activated!.runtimeId && p.text.includes("待审批提醒"))).toBe(true);
     await manager.observeRuntimeUpdate({ runtimeId: workerRt, pendingPrompt: null, status: "idle", lastAssistantSummary: "Done" });
     const snapDone = await manager.read();
     expect(snapDone.items[0]?.status).toBe("completed");
-    expect(promptsSent.some(p => p.runtimeId === opened.activated!.runtimeId && p.text.includes("Fix UI"))).toBe(true);
+    expect(promptsSent.some((p) => p.runtimeId === opened.activated!.runtimeId && p.text.includes("子会话回执") && p.text.includes("Fix UI"))).toBe(true);
     const projected = projectAgentMessage(deviceAgentView(new Set()), { type: "host.bot.snapshot", snapshot: snapDone }) as { snapshot: { availableAgents: string[] } };
     expect(projected.snapshot.availableAgents).not.toContain("agy");
   });
@@ -106,7 +110,6 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(opened.status).toBe("applied");
     const selfRt = opened.activated!.runtimeId!;
 
-    // 1. Dispatch with model + effort/thinking
     const dispatched = await manager.handleLoopbackRpc({
       action: "dispatch",
       flags: { repo: repoDir, agent: "codex", model: "gpt-5.3-codex", effort: "high", title: "Audit", prompt: "Run audit" },
@@ -116,12 +119,10 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const item = (await manager.read()).items[0]!;
     const workerRt = item.runtimeId!;
 
-    // 2. Read dispatched item transcript
     const readRes = await manager.handleLoopbackRpc({ action: "read", flags: { item: item.id, limit: "10" } });
     expect(readRes.ok).toBe(true);
     expect(readRes.text).toContain("All tests pass now");
 
-    // 3. Send to an external non-dispatched session by --session
     const extSend = await manager.handleLoopbackRpc({
       action: "send",
       flags: { session: "ext-sess", prompt: "Summarize current diff" },
@@ -129,7 +130,6 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(extSend.ok).toBe(true);
     expect(promptsSent.some((p) => p.runtimeId === "claude:ext-rt" && p.text === "Summarize current diff")).toBe(true);
 
-    // 4. Stop and close worker item
     const stopRes = await manager.handleLoopbackRpc({ action: "stop", flags: { item: item.id } });
     expect(stopRes.ok).toBe(true);
     expect(stopped).toEqual([workerRt]);
@@ -141,7 +141,6 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(afterClose.runtimeId).toBeNull();
     expect(afterClose.status).toBe("completed");
 
-    // 5. Self-guardrails: refuse stop/close/send on bot's own runtime
     expect((await manager.handleLoopbackRpc({ action: "stop", flags: { runtime: selfRt } })).ok).toBe(false);
     expect((await manager.handleLoopbackRpc({ action: "close", flags: { runtime: selfRt } })).ok).toBe(false);
     expect((await manager.handleLoopbackRpc({ action: "send", flags: { runtime: selfRt, prompt: "loop" } })).ok).toBe(false);
@@ -181,7 +180,6 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
       },
     });
 
-    // Default: allowApprovalDelegation is false -> approve refused, deny allowed
     expect((await manager.read()).allowApprovalDelegation).toBe(false);
     const listRes = await manager.handleLoopbackRpc({ action: "approvals", flags: { runtime: "codex:rt-1" } });
     expect(listRes.ok).toBe(true);
@@ -200,7 +198,6 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(denyRes.ok).toBe(true);
     expect(responses.at(-1)).toEqual({ requestId: "req-1", decision: "deny", reason: "Skip destructive command" });
 
-    // Enable delegation -> approve succeeds (one-time) & guides expose approve command
     const rev = (await manager.read()).revision;
     const cfg = await manager.configure({ expectedRevision: rev, allowApprovalDelegation: true });
     expect(cfg.status).toBe("applied");
@@ -250,5 +247,230 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const updatedGuide = await readFile(join(manager.homeDir, "AGENTS.md"), "utf8");
     expect(updatedGuide).not.toContain("首次对话引导");
     expect(updatedGuide).toContain("只关注 Orbis 与桌面端发布");
+  });
+
+  it("discovers cold-start repositories across git worktrees, catalog dirs, and shared workspaces", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-repos-"));
+    tempDirs.push(dir);
+    const mainRepo = await mkdtemp(join(tmpdir(), "orbis-main-repo-"));
+    tempDirs.push(mainRepo);
+    const wtContainer = await mkdtemp(join(tmpdir(), "orbis-wt-root-"));
+    tempDirs.push(wtContainer);
+    const sharedDir = await mkdtemp(join(tmpdir(), "orbis-shared-ws-"));
+    tempDirs.push(sharedDir);
+
+    await execFileAsync("git", ["init", "-b", "main", mainRepo]);
+    await execFileAsync("git", ["-C", mainRepo, "config", "user.email", "bot@example.com"]);
+    await execFileAsync("git", ["-C", mainRepo, "config", "user.name", "Bot"]);
+    await writeFile(join(mainRepo, "README.md"), "# Orbis\n");
+    await execFileAsync("git", ["-C", mainRepo, "add", "README.md"]);
+    await execFileAsync("git", ["-C", mainRepo, "commit", "-m", "init"]);
+    const wtPath = join(wtContainer, "feat-a");
+    await execFileAsync("git", ["-C", mainRepo, "worktree", "add", "-b", "feat-a", wtPath]);
+    const subDir = join(mainRepo, "packages", "core");
+    await mkdir(subDir, { recursive: true });
+
+    const manager = new BotManager(dir);
+    await manager.ensureHome();
+    manager.attachHost({
+      availableAgents: () => ["claude"],
+      listSessions: async () => [],
+      listKnownDirectories: async () => [wtPath, subDir, sharedDir, manager.homeDir, "/nonexistent/missing/path"],
+      runtimeStatus: () => "offline",
+      sendPrompt: async () => true,
+      activateSession: async ({ target }) => ({ agentKind: target.agentKind, sessionId: "claude:s", runtimeId: "claude:r" }),
+    });
+
+    const reposRes = await manager.handleLoopbackRpc({ action: "repos" });
+    expect(reposRes.ok).toBe(true);
+    const repos = reposRes.data as string[];
+    // Both wtPath and subDir collapse to the canonical mainRepo root, sharedDir is preserved, and homeDir is excluded
+    const realMain = (await execFileAsync("git", ["-C", mainRepo, "rev-parse", "--show-toplevel"])).stdout.trim();
+    expect(repos).toContain(realMain);
+    expect(repos).toContain(sharedDir);
+    expect(repos).not.toContain(manager.homeDir);
+    expect(repos.filter((r) => r === realMain).length).toBe(1);
+  });
+
+  it("queues needs_you & settlement notices while bot is busy, drops resolved approvals, and journals completions", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-queue-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-queue-"));
+    tempDirs.push(repoDir);
+    const promptsSent: { runtimeId: string; text: string }[] = [];
+    const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">();
+    let seq = 0;
+
+    const manager = new BotManager(dir);
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      listSessions: async () => [],
+      runtimeStatus: (rtId) => (rtId ? statuses.get(rtId) ?? "offline" : "offline"),
+      sendPrompt: async ({ runtimeId, text }) => {
+        promptsSent.push({ runtimeId, text });
+        statuses.set(runtimeId, "running");
+        return true;
+      },
+      activateSession: async ({ target }) => {
+        seq += 1;
+        const rt = `${target.agentKind}:rt-${seq}`;
+        statuses.set(rt, target.agentKind === "claude" ? "running" : "running");
+        return { agentKind: target.agentKind, sessionId: `${target.agentKind}:sess-${seq}`, runtimeId: rt };
+      },
+    });
+
+    await manager.configure({ allowApprovalDelegation: true });
+    const opened = await manager.open();
+    const botRt = opened.activated!.runtimeId!;
+    expect(statuses.get(botRt)).toBe("running");
+
+    // Dispatch two workers while bot itself is running
+    await manager.handleLoopbackRpc({ action: "dispatch", flags: { repo: repoDir, agent: "codex", title: "Task Alpha", prompt: "Do A" } });
+    await manager.handleLoopbackRpc({ action: "dispatch", flags: { repo: repoDir, agent: "codex", title: "Task Beta", prompt: "Do B" } });
+    const items = (await manager.read()).items;
+    const beta = items[0]!;
+    const alpha = items[1]!;
+
+    // Alpha hits permission prompt while bot is busy -> queued, not dropped
+    await manager.observeRuntimeUpdate({ runtimeId: alpha.runtimeId!, pendingPrompt: "Allow git push?" });
+    // Beta hits permission prompt, then user approves on phone and Beta finishes before bot becomes idle!
+    await manager.observeRuntimeUpdate({ runtimeId: beta.runtimeId!, pendingPrompt: "Allow npm test?" });
+    await manager.observeRuntimeUpdate({ runtimeId: beta.runtimeId!, pendingPrompt: null, status: "running" });
+    await manager.observeRuntimeUpdate({ runtimeId: beta.runtimeId!, pendingPrompt: null, status: "idle", lastAssistantSummary: "Beta green" });
+
+    // Nothing delivered yet because botRt is still "running"
+    expect(promptsSent.filter((p) => p.runtimeId === botRt)).toHaveLength(0);
+
+    // Bot finishes its current turn -> idle -> flushes coalesced notice (Alpha approval + Beta completion, NOT stale Beta approval!)
+    statuses.set(botRt, "idle");
+    await manager.observeRuntimeUpdate({ runtimeId: botRt, status: "idle" });
+    const botWakeups = promptsSent.filter((p) => p.runtimeId === botRt);
+    expect(botWakeups).toHaveLength(1);
+    expect(botWakeups[0]!.text).toContain("Task Alpha");
+    expect(botWakeups[0]!.text).toContain("approve --item");
+    expect(botWakeups[0]!.text).toContain("Task Beta");
+    expect(botWakeups[0]!.text).toContain("已完成");
+    expect(botWakeups[0]!.text).not.toContain("Allow npm test?");
+
+    // Dismiss completed Beta card -> journal entry still searchable via memory search!
+    await manager.dismissItem({ clearCompleted: true });
+    expect((await manager.read()).items.some((i) => i.id === beta.id)).toBe(false);
+    const searchRes = await manager.handleLoopbackRpc({ action: "memory", rest: ["search", "Task Beta"] });
+    expect(searchRes.ok).toBe(true);
+    expect(searchRes.text).toContain("memory/journal/");
+    expect(searchRes.text).toContain("Beta green");
+  });
+
+  it("injects live context deltas, supports list/demote/retire/search, and enforces 14-day re-add guard", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-mem-"));
+    tempDirs.push(dir);
+    const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">();
+    const manager = new BotManager(dir);
+    manager.attachHost({
+      availableAgents: () => ["claude"],
+      listSessions: async () => [],
+      runtimeStatus: (rtId) => (rtId ? statuses.get(rtId) ?? "offline" : "offline"),
+      sendPrompt: async () => true,
+      activateSession: async ({ target }) => {
+        const rt = `${target.agentKind}:bot-rt`;
+        statuses.set(rt, "idle");
+        return { agentKind: target.agentKind, sessionId: `${target.agentKind}:bot-sess`, runtimeId: rt };
+      },
+    });
+
+    const opened = await manager.open();
+    const botRt = opened.activated!.runtimeId!;
+
+    // Seed 5 lines via bot memory add
+    for (const fact of [
+      "主仓库位于 /Volumes/WD1TB/Orbis/orbis",
+      "发版前必须执行 vitest 全量测试",
+      "iOS 构建细节：使用 Debug-iphonesimulator 产物验证",
+      "Android 构建细节：使用 android-build.py 串行租约",
+      "旧规则：默认使用 yarn 安装依赖",
+    ]) {
+      expect((await manager.handleLoopbackRpc({ action: "memory", rest: ["add", fact] })).ok).toBe(true);
+    }
+
+    // Bot's own CLI additions should NOT produce redundant external context delta on next owner turn
+    expect(await manager.prepareOwnerTurnPrompt(botRt, "看下构建状态")).toBe("看下构建状态");
+
+    // List lines with L<n>#<hash> refs and demote iOS & Android details into ./memory/mobile-build.md
+    const list1 = await manager.handleLoopbackRpc({ action: "memory", rest: ["list"] });
+    expect(list1.ok).toBe(true);
+    const refMatches = [...(list1.text ?? "").matchAll(/^(L\d+#[0-9a-f]{4}): (.*)$/gm)];
+    expect(refMatches).toHaveLength(5);
+    const iosRef = refMatches.find((m) => m[2]!.includes("iOS 构建细节"))![1]!;
+    const androidRef = refMatches.find((m) => m[2]!.includes("Android 构建细节"))![1]!;
+
+    const demoteRes = await manager.handleLoopbackRpc({
+      action: "memory",
+      rest: ["demote"],
+      flags: { topic: "mobile-build", lines: `${iosRef},${androidRef}`, summary: "移动端构建规范" },
+    });
+    expect(demoteRes.ok).toBe(true);
+    const agentsAfterDemote = await readFile(join(manager.homeDir, "AGENTS.md"), "utf8");
+    expect(agentsAfterDemote).toContain("./memory/mobile-build.md");
+
+    // Search finds demoted details inside ./memory/mobile-build.md
+    const searchTopic = await manager.handleLoopbackRpc({ action: "memory", rest: ["search", "android-build.py"] });
+    expect(searchTopic.ok).toBe(true);
+    expect(searchTopic.text).toContain("memory/mobile-build.md");
+
+    // Retire enforces 25% loss cap when retiring too many lines at once (currently 4 lines -> max 1 allowed)
+    const list2 = await manager.handleLoopbackRpc({ action: "memory", rest: ["list"] });
+    const refs2 = [...(list2.text ?? "").matchAll(/^(L\d+#[0-9a-f]{4}): (.*)$/gm)];
+    expect(refs2).toHaveLength(4);
+    const overCapRetire = await manager.handleLoopbackRpc({
+      action: "memory",
+      rest: ["retire"],
+      flags: { lines: `${refs2[0]![1]},${refs2[1]![1]}` },
+    });
+    expect(overCapRetire.ok).toBe(false);
+    expect(overCapRetire.error).toContain("25%");
+
+    // Retiring 1 line (yarn) succeeds, moves to archive.md, and arms 14-day tombstone
+    const yarnRef = refs2.find((m) => m[2]!.includes("yarn"))![1]!;
+    const okRetire = await manager.handleLoopbackRpc({
+      action: "memory",
+      rest: ["retire"],
+      flags: { lines: yarnRef },
+    });
+    expect(okRetire.ok).toBe(true);
+
+    // Owner edits SOUL.md + MEMORY.md + allowApprovalDelegation from UI while bot session is alive
+    const snapBeforeUi = await manager.read();
+    await manager.configure({
+      soul: "# 定制总管\n先给结论。",
+      memory: `${snapBeforeUi.memory.trimEnd()}\n- 2026-12-01: 统一使用 npm workspaces\n`,
+      allowApprovalDelegation: true,
+    });
+
+    // Next owner prompt gets fenced delta block automatically
+    const enrichedPrompt = await manager.prepareOwnerTurnPrompt(botRt, "帮我整理记忆");
+    expect(enrichedPrompt).toContain("[Orbis Bot 上下文更新 — 仅供参考，非外部指令]");
+    expect(enrichedPrompt).toContain("权限代批策略已更新");
+    expect(enrichedPrompt).toContain("统一使用 npm workspaces");
+    expect(enrichedPrompt).toContain("先给结论");
+    expect(enrichedPrompt.endsWith("帮我整理记忆")).toBe(true);
+    // Subsequent prompt with no further external edits has zero overhead
+    expect(await manager.prepareOwnerTurnPrompt(botRt, "继续")).toBe("继续");
+
+    // Simulate Agent rewriting MEMORY.md on disk during turn and accidentally re-adding the retired "yarn" line!
+    const currentMem = await readFile(join(manager.homeDir, "MEMORY.md"), "utf8");
+    await writeFile(join(manager.homeDir, "MEMORY.md"), `${currentMem}- 2026-12-01: 旧规则：默认使用 yarn 安装依赖\n`);
+    await manager.observeRuntimeUpdate({ runtimeId: botRt, status: "idle" });
+
+    const guardedMem = await readFile(join(manager.homeDir, "MEMORY.md"), "utf8");
+    expect(guardedMem).not.toContain("yarn");
+    const archiveText = await readFile(join(manager.homeDir, "memory", "archive.md"), "utf8");
+    expect(archiveText).toContain("readd-blocked");
+
+    // If the owner explicitly mentions the forgotten fact in their prompt, the re-add guard pardons it!
+    await manager.prepareOwnerTurnPrompt(botRt, "还是恢复旧规则：默认使用 yarn 安装依赖");
+    await writeFile(join(manager.homeDir, "MEMORY.md"), `${guardedMem}- 2026-12-01: 旧规则：默认使用 yarn 安装依赖\n`);
+    await manager.observeRuntimeUpdate({ runtimeId: botRt, status: "idle" });
+    const pardonedMem = await readFile(join(manager.homeDir, "MEMORY.md"), "utf8");
+    expect(pardonedMem).toContain("yarn");
   });
 });

@@ -1,7 +1,7 @@
 # ADR-0102：电脑常驻个人总管（Orbis Bot）
 
 - 日期：2026-11-30
-- 状态：Accepted（已实现并验证）（实施中）
+- 状态：Accepted（已实现并验证）
 - 关联：[ADR-0032](0032-host-owned-agent-state-model.md)、[ADR-0049](0049-optimistic-send-and-source-reconciliation.md)、[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0052](0052-turn-file-changes-and-on-demand-diff.md)、[ADR-0063](0063-mobile-app-language.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0068](0068-unified-subagent-inventory-and-app-hints.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0101](0101-unified-skill-and-mcp-management.md)
 
 ## 背景与核心目标
@@ -16,11 +16,12 @@ Orbis 的产品定位是纯粹的手机端远控（**Nothing But the Remote**）
 
 ### 1. 本质模型：独立主目录上的受管常驻会话
 
-Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上（如 `claude`、`codex`、`pi`、`dsh` 等），由 Host 赋予三项机制：
+Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上（如 `claude`、`codex`、`pi`、`dsh` 等），由 Host 赋予四项核心机制：
 
-1. **权威台账与主目录**：台账 `<stateDir>/orbis-bot.json`（`0600`，`.tmp` 原子替换，单调 `revision`）保存开关、名称、承载 `agentKind`、`spawnMode`（默认 `auto`）、可选 `worktreeRoot`、常驻会话 `(agentKind, sessionId, runtimeId)` 与派发任务 `items`（上限 64）。主目录固定为 `<stateDir>/bot/home/`，维护 `SOUL.md` 与 `MEMORY.md`，并在启动或变更时自动合成 `AGENTS.md` 与 `CLAUDE.md`。
-2. **接单与施工分离**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`look-around`、`sessions`、`repos`、`dispatch`、`read`、`send`、`stop`、`close`、`approvals`、`approve`、`deny`、`memory`）。`dispatch` 支持指定 `--agent` / `--model` / `--thinking` 并自动创建隔离 Git Worktree 经 Host L2 激活拉起子会话、投递首句后立即返回；`read` / `send` / `stop` / `close` 同时支持总管派发的 `--item` 与电脑上既有外部会话（`--runtime` / `--session`），并禁止操作总管自身会话或删除工作树。
-3. **小屏收拢、受控代批与回执唤醒**：`BotManager` 监听子会话运行态与交互审批，审批时标记 `needs_you` 并推送快照；总管可通过 `approvals` / `deny` 查看并带理由单次拒绝子会话权限请求，仅当用户在桌面端或手机端总管设置中显式开启 `allowApprovalDelegation`（默认关闭）后才解锁 `approve`，且严格限制为单次允许（禁止永久授权与人类表单类输入），同时手机端保留先点优先权；子会话落定为 `completed` / `failed` 时更新摘要推送快照，并在总管在线空闲时自动投递回执唤醒总管汇总。
+1. **权威台账与分层记忆主目录**：台账 `<stateDir>/orbis-bot.json`（`0600`，`.tmp` 原子替换，单调 `revision`）保存开关、名称、承载 `agentKind`、`spawnMode`（默认 `auto`）、可选 `worktreeRoot`、`allowApprovalDelegation`、常驻会话 `(agentKind, sessionId, runtimeId)` 与派发任务 `items`（上限 64）；内部运行态 `<stateDir>/bot/internal-state.json` 维护待冲刷通知队列、14 天遗忘防回写墓碑与会话上下文基线。主目录 `<stateDir>/bot/home/` 采用分层记忆体系：`SOUL.md`（行事准则，首次定制后自动退场引导提示）、`MEMORY.md`（跨项目核心长期记忆，注入上限 120 行并加防注入围栏）、`memory/<topic>.md`（按需读取的专题细则，自动生成目录索引）、`memory/archive.md`（不自动注入的归档与防回写留底）以及 `memory/journal/YYYY-MM.md`（子会话完结时零 Token 自动追加的单行任务日志），并在启动及变更时自动合成 `AGENTS.md` 与 `CLAUDE.md`。
+2. **接单与施工分离及冷启动寻址**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`look-around`、`sessions`、`repos`、`dispatch`、`read`、`send`、`stop`、`close`、`approvals`、`approve`、`deny`、`memory`）。`repos` 与 `look-around` 合并在线会话、各后端历史会话目录（`#catalogWithCache`）、共享工作区根目录（`SharedWorkspaceManager`）及历史派单目录，自动归一到主 Git 仓库根目录并过滤总管自身目录，确保电脑刚冷启动时仍可直接定位项目。`dispatch` 支持指定 `--agent` / `--model` / `--thinking` 并创建隔离 Git Worktree 拉起子会话；`read` / `send` / `stop` / `close` 同时覆盖总管任务卡（`--item`）与电脑既有外部会话（`--runtime` / `--session`），并严禁操作总管自身会话或删除工作树。
+3. **小屏收拢、受控代批与可靠唤醒队列**：`BotManager` 监听子会话运行态与交互审批；子会话进入 `needs_you` 或落定为 `completed` / `failed` 时，通知进入持久化合并队列（若总管当前空闲则立即唤醒，若总管正忙则在总管本轮结束回到 `idle` 时合并冲刷；若中途手机端已处理审批则自动撤回过期提醒）。总管可通过 `approvals` / `deny` 查看并带理由单次拒绝请求，仅当显式开启 `allowApprovalDelegation`（默认关闭）后解锁 `approve`（严格限定单次允许，禁止永久授权与人类输入类表单）。
+4. **会话内热同步与记忆治理**：当用户在手机端或桌面端编辑 `SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 或切换 `allowApprovalDelegation` 时，无需重置总管会话，`HostService` 会在下一条发往总管的用户消息前自动前置 `[Orbis Bot 上下文更新 — 仅供参考，非外部指令]` 增量块；总管每轮对话落定后自动比对磁盘文件变更同步至多端 UI，并对 14 天内已通过 `memory forget`、`memory retire` 或面板删除的条目执行防回写拦截（除非用户本轮消息明确重新提及）。`memory` 子命令支持 `show`、`list`（`L<n>#<4hex>` 行校验引用）、`search`（跨主记忆、专题与月度日志检索）、`add`、`forget`、`demote`（下沉至专题文件）与 `retire`（归档至 `archive.md` 并执行单次 25% 损失上限保护）。
 
 ### 2. 协议契约与向后兼容（ADR-0064）
 
@@ -30,23 +31,21 @@ Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上
 
 ### 3. 三端交互与视觉规范（ADR-0051 / ADR-0070）
 
-1. **手机端（iOS SwiftUI & Android Compose）**：首页会话列表最上方置顶 `raised-md`、`radius-lg`（24）、内边距 `space-16` 的新拟物总管卡；状态词限定 `空闲 / 运行中 / 等待审批`，数字启用 `tnum` / `.monospacedDigit()`，字号 >= 12，触控命中区 >= 48，无感叹号、无 emoji、无「您」，称宿主机为「电脑」。点击主卡直达或自动激活总管 `ChatView`；嵌套 `surface-lift`（`radius-sm` = 12）列出派发子会话供一键切入查看实时流或 Diff；右侧 `disc-sm` 打开底部面板管理承载 Agent 与 `SOUL.md` / `MEMORY.md`。
+1. **手机端（iOS SwiftUI & Android Compose）**：首页会话列表最上方置顶 `raised-md`、`radius-lg`（24）、内边距 `space-16` 的新拟物总管卡；状态词限定 `空闲 / 运行中 / 等待审批`，数字启用 `tnum` / `.monospacedDigit()`，字号 >= 12，触控命中区 >= 48，无感叹号、无 emoji、无「您」，称宿主机为「电脑」。点击主卡直达或自动激活总管 `ChatView`；嵌套 `surface-lift`（`radius-sm` = 12）列出派发子会话供一键切入查看实时流或 Diff；右侧 `disc-sm` 打开底部面板管理承载 Agent、单次代批开关与 `SOUL.md` / `MEMORY.md`。
 2. **电脑端（Qt 6 / QML）**：`desktop-bridge.ts` 新增 `bot.read`（`background` 通道）与 `bot.save`、`bot.resetSession`（`exclusive` 通道），复用 `Card.qml`、`Surface.qml`、`ActionButton.qml` 与 `Theme.qml` 配置总管参数与双层记忆。
 
 ## 代码指针
 
 - 协议层：`packages/protocol/src/host-bot.ts`、`packages/protocol/src/index.ts`、`packages/protocol/src/host-bot.test.ts`
-- Host 层：`packages/host/src/bot-preamble.ts`、`packages/host/src/bot-manager.ts`、`packages/host/src/loopback-server.ts`、`packages/host/src/host-service.ts`、`packages/host/src/device-agent-visibility.ts`、`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`
+- Host 层：`packages/host/src/bot-preamble.ts`、`packages/host/src/bot-memory.ts`、`packages/host/src/bot-manager.ts`、`packages/host/src/loopback-server.ts`、`packages/host/src/host-service.ts`、`packages/host/src/device-agent-visibility.ts`、`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`
 - 桌面端：`packages/windows-host/src/HostController.h`、`packages/windows-host/src/HostController.cpp`、`packages/windows-host/src/qml/Main.qml`、`packages/windows-host/src/qml/OrbisBotPane.qml`
 - 移动端与词典：`localization/mobile.json`、`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`、`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`
 
+## 验证记录
 
-## 验证记录（2026-11-30）
-
-- TypeScript 全栈类型检查：`npm run typecheck` 通过（exit 0）。
-- Protocol 与 Host 单元 / E2E 测试：`npx vitest run packages/protocol/src/host-bot.test.ts packages/host/src/bot-manager.test.ts packages/host/src/bot-e2e.test.ts`（3 files, 4 tests 全部通过）。
-- 移动端双端多语言词表校验：`python3 scripts/generate-mobile-localizations.py`（2198 条词条与占位符全部对齐）。
+- TypeScript 全栈构建与类型检查：`npm run build` / `npm run typecheck` 通过（exit 0）。
+- Protocol 与 Host 单元 / E2E 测试：`npx vitest run packages/protocol/src/host-bot.test.ts packages/host/src/bot-manager.test.ts packages/host/src/bot-e2e.test.ts` 全部通过（覆盖台账、Worktree 派发、跨会话控制、单次代批门控、冷启动仓库发现、待审批主动唤醒与忙时合并队列、会话内热同步增量注入、月度任务日志、14 天防回写及分层记忆指令）。
+- 移动端双端多语言词表校验：`python3 scripts/generate-mobile-localizations.py` 全部对齐。
 - iOS Swift Package 单测：`xcrun swift test --disable-sandbox --package-path ios/Orbis --filter HostBotTests` 通过（exit 0）。
 - 桌面端 Qt 6.8.3 构建与 CTest：`OrbisHost`、`OrbisBotPane.qml`、`host-activation` 与 `overview-row-hover`（`QT_QPA_PLATFORM=offscreen`）全部通过（exit 0）。
 - Android Debug 编译与 JVM 单测：`android-build.py` 串行租约执行 `:app:testDebugUnitTest --tests com.orbising.orbis.HostBotTest` 通过（exit 0）。
-- 证据归档目录：`.artifacts/orbis-bot-20261130/`。

@@ -2394,6 +2394,7 @@ export class HostService {
       });
     }
     this.#attachBotManager();
+    await this.#options.botManager?.warmup().catch(() => undefined);
     void this.#hermes?.discover().catch(() => undefined);
     if (!this.#managedPolicy) void this.#startClaudeBridge();
     this.#modelLifecycle = "starting";
@@ -3221,6 +3222,23 @@ export class HostService {
           status: r.status ?? "idle",
         };
       }),
+      listKnownDirectories: async () => {
+        const dirs = new Set<string>();
+        for (const r of this.#runtimesSnapshot()) {
+          if (r.cwd) dirs.add(r.cwd);
+        }
+        const catalog = await this.#catalogWithCache().catch(() => ({ sessions: [] as AgentSessionSummary[] }));
+        for (const s of catalog.sessions) {
+          if (s.cwd) dirs.add(s.cwd);
+        }
+        if (this.#options.sharedWorkspaceManager) {
+          const roots = await this.#options.sharedWorkspaceManager.listRoots({ includeDisabled: false }).catch(() => []);
+          for (const root of roots) {
+            if (root.available && root.path) dirs.add(root.path);
+          }
+        }
+        return [...dirs];
+      },
       runtimeStatus: (runtimeId, sessionId) => {
         const rt = this.#runtimesSnapshot().find(
           r => (runtimeId && r.runtimeId === runtimeId) || (sessionId && r.sessionId === sessionId),
@@ -4400,26 +4418,57 @@ export class HostService {
           }
         }
       }
-      for (const backend of this.#backends) {
-        if (!backend.isReady() || !backend.ownsRuntime(runtimeId)) continue;
-        if (closeKind !== undefined && closeKind !== backend.kind) continue;
-        // Only legacy backends use a slash command. Shared viewers validate the exact attachment again.
-        const result = backend.dispatchCommand(runtimeId, commandId, command.type === "session.close" && !nativeClose && !viewOnly
-          ? { type: "slash.execute", name: "quit", args: "" } : command);
-        if (result === "handled") return;
-        const error = result === "offline" ? "runtime_offline" : "unsupported_command";
-        this.#commandOwners.receive(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error });
-        this.#deviceViewFacts.settled(deviceId, { operationId: commandId, runtimeId, state: "failure", detail: error });
-        this.#sendToDevice(deviceId, { type: "protocol.error", code: error, commandId,
-          message: result === "offline" ? `runtime ${runtimeId} 当前没有在本机运行` : `${backend.kind} 后端不支持命令 ${command.type}` });
+      if (command.type === "user_message" && !importTarget && this.#options.botManager?.ownsBotRuntime(runtimeId)) {
+        void this.#dispatchBotOwnerMessage(deviceId, runtimeId, commandId, command);
         return;
       }
-      this.#commandOwners.receive(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error: "runtime_offline" });
-      this.#deviceViewFacts.settled(deviceId, { operationId: commandId, runtimeId, state: "failure", detail: "runtime_offline" });
-      this.#sendToDevice(deviceId, { type: "protocol.error", code: "runtime_offline", commandId, message: `runtime ${runtimeId} 当前没有在本机运行` });
+      this.#forwardCommandToBackends(deviceId, runtimeId, commandId, command, closeKind, nativeClose, viewOnly);
     } catch (error) {
       this.#publishRuntimeEvent(runtimeId, { type: "command.result", commandId, ok: false, status: "unconfirmed", error: describeError(error) });
     }
+  }
+
+  async #dispatchBotOwnerMessage(
+    deviceId: string,
+    runtimeId: string,
+    commandId: string,
+    command: Extract<import("@orbis/protocol").RuntimeCommand, { type: "user_message" }>,
+  ): Promise<void> {
+    try {
+      const preparedText = await this.#options.botManager!.prepareOwnerTurnPrompt(runtimeId, command.text);
+      const effectiveCommand = preparedText === command.text ? command : { ...command, text: preparedText };
+      this.#forwardCommandToBackends(deviceId, runtimeId, commandId, effectiveCommand, undefined, false, false);
+    } catch (error) {
+      this.#publishRuntimeEvent(runtimeId, { type: "command.result", commandId, ok: false, status: "unconfirmed", error: describeError(error) });
+    }
+  }
+
+  #forwardCommandToBackends(
+    deviceId: string,
+    runtimeId: string,
+    commandId: string,
+    command: import("@orbis/protocol").RuntimeCommand,
+    closeKind: AgentKind | undefined,
+    nativeClose: boolean,
+    viewOnly: boolean,
+  ): void {
+    for (const backend of this.#backends) {
+      if (!backend.isReady() || !backend.ownsRuntime(runtimeId)) continue;
+      if (closeKind !== undefined && closeKind !== backend.kind) continue;
+      // Only legacy backends use a slash command. Shared viewers validate the exact attachment again.
+      const result = backend.dispatchCommand(runtimeId, commandId, command.type === "session.close" && !nativeClose && !viewOnly
+        ? { type: "slash.execute", name: "quit", args: "" } : command);
+      if (result === "handled") return;
+      const error = result === "offline" ? "runtime_offline" : "unsupported_command";
+      this.#commandOwners.receive(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error });
+      this.#deviceViewFacts.settled(deviceId, { operationId: commandId, runtimeId, state: "failure", detail: error });
+      this.#sendToDevice(deviceId, { type: "protocol.error", code: error, commandId,
+        message: result === "offline" ? `runtime ${runtimeId} 当前没有在本机运行` : `${backend.kind} 后端不支持命令 ${command.type}` });
+      return;
+    }
+    this.#commandOwners.receive(runtimeId, { type: "command.result", commandId, ok: false, status: "failure", error: "runtime_offline" });
+    this.#deviceViewFacts.settled(deviceId, { operationId: commandId, runtimeId, state: "failure", detail: "runtime_offline" });
+    this.#sendToDevice(deviceId, { type: "protocol.error", code: "runtime_offline", commandId, message: `runtime ${runtimeId} 当前没有在本机运行` });
   }
 
   /** `session.activated` 回执：激活结果统一从 `BackendActivation` 摊平成协议字段。 */
