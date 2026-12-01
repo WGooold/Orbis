@@ -154,3 +154,9 @@ Hermes 与 OpenClaw 共用单选控件，各自只选择一个连接目标。点
 ### HOST-AGENT-START-01｜本机启动入口
 
 本机 Hermes 在 Host Agent 卡提供「启动」，与手机新建、恢复共用既有的 `gateway ensure`、profile 和单次连接。目录与历史启动回执回读只尝试附着已有 Gateway；停用或请求失效不再授权迟到的启动。SSH 仍按已配置目标只接入既有 Gateway，不显示本机启动动作、不回退到本机 profile。验证见 [`hermes-host-connection.test.ts`](../../packages/host/src/hermes-host-connection.test.ts) 与 [证据索引](../../.artifacts/agent-demand-launch-20261124/verification.json)。加密互通对照使用独立构建的 `v0.1.24`，根目录以 `ORBIS_AGENT_START_COMPAT_RELEASE_ROOT` 传给 `host-service.test.ts`。未发布，未安装至用户设备。
+
+### HERMES-LOCAL-ATTACH-01｜本机被动接入兼容
+
+- Hermes `v0.22.4`、`v0.22.5`、`v0.23.0` 有 `gateway ensure`，但没有 `gateway attach`。`v0.23.1` 起提供 `gateway attach --json`，未传 `--start` 或 `--recover` 时只接入已有 owner。见 [发版源码对照](../../.artifacts/hermes-local-attach-20261130/upstream-release-matrix.log)。
+- 本机按命令和协议能力接入，不比较版本字符串。仅当 CLI 明确拒绝未知 `attach` 子命令时，POSIX Host 才用该 CLI 的 `config path` 定位当前 profile，在私有控制 socket 上执行 control v1 `identify`。仅当该 profile 没有自己的控制通道时，才查询默认多路复用 owner；该 owner 必须明确且唯一地宣告服务于所选 profile。通过 runtime protocol 1、会话能力和本机回环校验后，才申请单次 `session-ticket` 并核对 `runtime.describe` 身份。被动读取不调用 `ensure`；Windows 保留 CLI 对命名管道 owner 的认证，SSH 仍要求远端 CLI 支持 `attach`。实现见 [`hermes-gateway-bootstrap.ts`](../../packages/host/src/hermes-gateway-bootstrap.ts)。
+- 验证：已安装 Orbis Host `v0.1.30` 在本机 Hermes `v0.22.5` 上复现失败；候选代码重连同一 owner 两次通过，未重启 Gateway 或操作会话。[本机证据](../../.artifacts/hermes-local-attach-20261130/local-v0.22.5-readonly.log)；隔离运行 Hermes `v0.23.5` 发版源码，无 owner 不启动、启动测试 owner 后走官方 `attach` 连续接入两次通过，[隔离证据](../../.artifacts/hermes-local-attach-20261130/isolated-v0.23.5.log)。本轮未安装、未发布，用户验收待完成。

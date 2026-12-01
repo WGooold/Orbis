@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { constants as fsConstants, type Stats } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { dirname, isAbsolute, join, normalize, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { agentCommandForEntry, agentInvocation, findExternalAgentEntries, type AgentCommand } from "./agent-command.js";
 import { HERMES_GATEWAY_WS_PROTOCOL, HermesGatewayRpcClient, type HermesGatewayEvent, type HermesJsonObject, type HermesServerRequestHandler } from "./hermes-gateway-rpc.js";
@@ -102,7 +102,7 @@ export async function connectHermesGateway(options: HermesGatewayBootstrapOption
   } else if (options.existingOnly) {
     const command = options.command ?? await resolveHermesGatewayCommand(env, platform);
     options.requireCurrent?.();
-    const attached = parseHermesRemoteAttachResult(await (options.runAttach ?? runHermesGatewayAttach)(command, env, platform));
+    const attached = await attachExistingLocal(command, env, platform, options);
     ({ endpoint, url, protocols } = attached);
   } else {
     const command = options.command ?? await resolveHermesGatewayCommand(env, platform);
@@ -160,6 +160,66 @@ export async function connectHermesGateway(options: HermesGatewayBootstrapOption
   } finally {
     if (readyTimer) clearTimeout(readyTimer);
   }
+}
+
+async function attachExistingLocal(command: HermesGatewayCliCommand, env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform, options: HermesGatewayBootstrapOptions) {
+  try {
+    return parseHermesRemoteAttachResult(await (options.runAttach ?? runHermesGatewayAttach)(command, env, platform));
+  } catch (error) {
+    // On Windows the Hermes CLI authenticates the named-pipe owner. Never discover through an unverified pipe.
+    if (platform === "win32" || !(error instanceof HermesGatewayBootstrapError) || error.code !== "gateway_attach_unsupported") throw error;
+  }
+  options.requireCurrent?.();
+  const endpoint = await discoverLegacyLocalHermesGateway(command, env, platform);
+  if (options.expectedProfileId !== undefined && endpoint.profile_id !== options.expectedProfileId)
+    throw new HermesGatewayBootstrapError("gateway_identity_changed", "Hermes Gateway profile 已变化");
+  options.requireCurrent?.();
+  const ticket = await (options.requestTicket ?? requestHermesGatewayTicket)(endpoint, { platform, timeoutMs: CONTROL_TIMEOUT_MS });
+  return { endpoint, ...hermesGatewayWebSocketTarget(endpoint, ticket) };
+}
+
+/** Hermes before gateway attach exposes the resolved profile via config path and its live owner via control v1. */
+async function discoverLegacyLocalHermesGateway(command: HermesGatewayCliCommand, env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform): Promise<HermesGatewayEndpoint> {
+  const invocation = agentInvocation(command, ["config", "path"], env, platform);
+  let configPath: string;
+  let profileHome: string;
+  try {
+    const { stdout } = await execFileAsync(invocation.command, invocation.args, { env, timeout: CONTROL_TIMEOUT_MS,
+      maxBuffer: MAX_CONTROL_BYTES, windowsHide: true });
+    configPath = stdout.replace(/\r?\n$/u, "");
+    if (!isAbsolute(configPath) || basename(configPath) !== "config.yaml" || /[\r\n]/u.test(configPath) || configPath.includes("\0"))
+      throw new Error("invalid config path");
+    profileHome = await realpath(dirname(configPath));
+  } catch {
+    throw new HermesGatewayBootstrapError("gateway_profile_unavailable", "无法确定 Hermes CLI 的本机 profile");
+  }
+
+  const request = JSON.stringify({ protocol: 1, id: 1, verb: "identify" }) + "\n";
+  let controlHome = profileHome;
+  let identity: unknown;
+  try {
+    identity = await queryUnixControlSocket(controlHome, request, CONTROL_TIMEOUT_MS);
+  } catch (error) {
+    const profilesDir = dirname(dirname(configPath));
+    // A named profile with no owner of its own may be served by the root multiplexer.
+    // Never back off from an unsafe, unresponsive or explicitly refusing owner to a different socket.
+    if (!(error instanceof HermesGatewayBootstrapError) || error.code !== "gateway_control_absent" || basename(profilesDir) !== "profiles") throw error;
+    controlHome = await realpath(dirname(profilesDir));
+    identity = await queryUnixControlSocket(controlHome, request, CONTROL_TIMEOUT_MS);
+  }
+  const frame = asRecord(identity);
+  const owner = asRecord(frame.result);
+  if (frame.ok !== true || frame.protocol !== 1 || frame.id !== 1 || owner.state !== "ready")
+    throw new HermesGatewayBootstrapError("gateway_identify_unavailable", "Hermes Gateway 本机 owner 未就绪");
+  const profiles = Array.isArray(owner.served_profiles) ? owner.served_profiles.map(asRecord) : [];
+  const served = profiles.filter(profile => profile.home === profileHome);
+  if (served.length !== 1)
+    throw new HermesGatewayBootstrapError("gateway_profile_mismatch", "当前 profile 不属于该 Hermes Gateway");
+  return parseHermesGatewayEndpoint({ profile_id: served[0]!.profile_id, instance_id: owner.instance_id,
+    authority_epoch: owner.authority_epoch, runtime_protocol: owner.runtime_protocol, api_origin: owner.api_origin,
+    supervisor: owner.supervisor, capabilities: owner.capabilities, code_sha: owner.code_sha, control_home: controlHome });
 }
 
 export function parseHermesGatewayEnsureResult(stdout: string, stderr: string, exitCode: number): {
@@ -265,7 +325,10 @@ export async function hermesGatewayUnixControlPath(controlHome: string): Promise
   const pointer = join(home, "gateway.sock.path");
   let handle;
   try { handle = await open(pointer, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK); }
-  catch { throw new HermesGatewayBootstrapError("gateway_control_unavailable", "Hermes Gateway 本机控制通道不可用"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw controlAbsent();
+    throw new HermesGatewayBootstrapError("gateway_control_unavailable", "Hermes Gateway 本机控制通道不可用");
+  }
   let data: Buffer;
   try {
     const info = await handle.stat();
@@ -293,6 +356,9 @@ async function queryUnixControlSocket(home: string, request: string, timeoutMs: 
 async function queryControlPipe(pipePath: string, request: string, timeoutMs: number): Promise<unknown> {
   return queryControlStream(pipePath, request, timeoutMs);
 }
+function controlAbsent(): HermesGatewayBootstrapError {
+  return new HermesGatewayBootstrapError("gateway_control_absent", "未找到运行中的 Hermes Gateway 本机控制通道");
+}
 async function queryControlStream(path: string, request: string, timeoutMs: number): Promise<unknown> {
   const socket = createConnection(path);
   return new Promise((resolvePromise, rejectPromise) => {
@@ -317,7 +383,8 @@ async function queryControlStream(path: string, request: string, timeoutMs: numb
       try { finish(undefined, JSON.parse(buffer.subarray(0, newline).toString("utf8")) as unknown); }
       catch { finish(new HermesGatewayBootstrapError("gateway_control_invalid", "Hermes Gateway 本机授权响应无效")); }
     });
-    socket.once("error", () => finish(new HermesGatewayBootstrapError("gateway_control_unavailable", "Hermes Gateway 本机控制通道不可用")));
+    socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code === "ENOENT" || error.code === "ECONNREFUSED"
+      ? controlAbsent() : new HermesGatewayBootstrapError("gateway_control_unavailable", "Hermes Gateway 本机控制通道不可用")));
     socket.once("end", () => { if (!settled) finish(new HermesGatewayBootstrapError("gateway_control_incomplete", "Hermes Gateway 本机授权响应不完整")); });
     socket.once("close", () => { if (!settled) finish(new HermesGatewayBootstrapError("gateway_control_incomplete", "Hermes Gateway 本机授权响应不完整")); });
   });
@@ -358,7 +425,11 @@ async function runHermesGatewayAttach(command: HermesGatewayCliCommand, env: Nod
     return (await execFileAsync(invocation.command, invocation.args, { env, timeout: CONTROL_TIMEOUT_MS,
       maxBuffer: MAX_CONTROL_BYTES, windowsHide: true,
       ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}) })).stdout;
-  } catch {
+  } catch (error) {
+    const item = error as { code?: number; stderr?: string; stdout?: string };
+    if (item.code === 2 && [item.stderr, item.stdout].some(text => text?.split(/\r?\n/u)
+      .includes("hermes gateway: 'attach' is not a `hermes gateway` command.")))
+      throw new HermesGatewayBootstrapError("gateway_attach_unsupported", "当前 Hermes CLI 未提供 gateway attach");
     throw new HermesGatewayBootstrapError("gateway_attach_failed", "未连接到现有 Hermes Gateway");
   }
 }

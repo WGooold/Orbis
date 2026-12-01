@@ -29,7 +29,8 @@ async function temporaryDirectory(): Promise<string> {
   await chmod(path, 0o700);
   return path;
 }
-async function controlSocket(path: string, ticket: string, onRequest?: (frame: Record<string, unknown>) => void): Promise<void> {
+async function controlSocket(path: string, ticket: string, onRequest?: (frame: Record<string, unknown>) => void,
+  identity?: Record<string, unknown>): Promise<void> {
   const server = createServer(socket => {
     let data = "";
     socket.on("data", chunk => {
@@ -39,9 +40,10 @@ async function controlSocket(path: string, ticket: string, onRequest?: (frame: R
       const frame = JSON.parse(data.slice(0, newline)) as Record<string, unknown>;
       onRequest?.(frame);
       const params = frame.params as Record<string, unknown>;
-      socket.end(JSON.stringify({ ok: true, protocol: 1, id: frame.id, result: {
+      const result = frame.verb === "identify" ? identity : {
         ticket, profile_id: params.profile_id, instance_id: params.instance_id, runtime_protocol: 1,
-      } }) + "\n");
+      };
+      socket.end(JSON.stringify({ ok: true, protocol: 1, id: frame.id, result }) + "\n");
     });
   });
   controlServers.push(server);
@@ -65,6 +67,30 @@ function endpoint(home: string, apiOrigin = "http://127.0.0.1:43121"): HermesGat
   return { profile_id: home, instance_id: "instance-1", authority_epoch: 7, runtime_protocol: 1,
     api_origin: apiOrigin, supervisor: "none", capabilities: ["session-authority-v1"], control_home: home,
     code_sha: "code-1" };
+}
+
+// HERMES-LOCAL-ATTACH-01: reproduce the released pre-attach launcher, including its exact CLI refusal.
+async function legacyHermesCommand(directory: string, profileHome: string, attachExit = "2") {
+  const command = join(directory, "hermes");
+  const calls = join(directory, "cli-calls.txt");
+  await writeFile(command, `#!/bin/sh
+printf '%s\\n' "$*" >> "$CALLS"
+case "$*" in
+  'gateway attach --json')
+    if [ "$ATTACH_EXIT" = 2 ]; then
+      printf '%s\\n' "$UNSUPPORTED_ATTACH" >&2
+    fi
+    exit "$ATTACH_EXIT" ;;
+  'config path') printf '%s/config.yaml\\n' "$PROFILE_HOME" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  return { command: { command, prefixArgs: [] }, calls, env: { CALLS: calls, PROFILE_HOME: profileHome, ATTACH_EXIT: attachExit,
+    UNSUPPORTED_ATTACH: "hermes gateway: 'attach' is not a `hermes gateway` command." } };
+}
+
+function identify(home: string, apiOrigin?: string) {
+  return { ...endpoint(home, apiOrigin), state: "ready", served_profiles: [{ home, profile_id: home }] };
 }
 
 describe("Hermes Gateway bootstrap", () => {
@@ -139,11 +165,13 @@ describe("Hermes Gateway bootstrap", () => {
     expect(hermesGatewayPipeName("C:\\Users\\Example\\.hermes")).toMatch(/^\\\\\.\\pipe\\hermes-gateway-[a-f0-9]{16}$/u);
   });
 
-  it("ensures, authenticates, capability-checks, and verifies one Gateway before returning", async () => {
+  // Both explicit start and passive attach authenticate the same live owner. Passive reads never ensure.
+  it.each(["ensure", "legacy attach", "legacy multiplex attach"])("authenticates and verifies a Gateway via %s", async mode => {
     if (process.platform === "win32") return;
-    const home = await temporaryDirectory();
-    const controlPath = join(home, "gateway.sock");
-    await controlSocket(controlPath, "ticket-3");
+    const controlHome = await realpath(await temporaryDirectory());
+    const home = mode === "legacy multiplex attach" ? join(controlHome, "profiles", "demo") : controlHome;
+    if (home !== controlHome) await mkdir(home, { recursive: true, mode: 0o700 });
+    const frames: Record<string, unknown>[] = [];
     const ws = new WebSocketServer({
       port: 0,
       handleProtocols: protocols => protocols.has(HERMES_GATEWAY_WS_PROTOCOL) ? HERMES_GATEWAY_WS_PROTOCOL : false,
@@ -153,6 +181,7 @@ describe("Hermes Gateway bootstrap", () => {
     const address = ws.address();
     if (!address || typeof address === "string") throw new Error("expected TCP test listener");
     const apiOrigin = `http://127.0.0.1:${address.port}`;
+    await controlSocket(join(controlHome, "gateway.sock"), "ticket-3", frame => frames.push(frame), identify(home, apiOrigin));
     ws.on("connection", socket => {
       socket.send(JSON.stringify({ jsonrpc: "2.0", method: "event", params: { type: "gateway.ready", payload: {} } }));
       socket.on("message", raw => {
@@ -165,16 +194,61 @@ describe("Hermes Gateway bootstrap", () => {
       });
     });
 
-    const attachment = await connectHermesGateway({
-      command: { command: "hermes", prefixArgs: [] },
-      runEnsure: async () => ({ exitCode: 0, stderr: "", stdout: JSON.stringify({ state: "ready", client_code_sha: "code-1",
-        endpoint: endpoint(home, apiOrigin) }) }),
+    const fixture = await legacyHermesCommand(controlHome, home);
+    const runEnsure = vi.fn(async () => ({ exitCode: 0, stderr: "", stdout: JSON.stringify({ state: "ready", client_code_sha: "code-1",
+      endpoint: endpoint(home, apiOrigin) }) }));
+    const attachment = await connectHermesGateway({ ...fixture, runEnsure, existingOnly: mode !== "ensure",
       onServerRequest: request => request.method === "approval" ? { choice: "deny" } : {},
     });
     clients.push(attachment.client);
     expect(attachment.runtime.instance_id).toBe("instance-1");
     expect(attachment.serverRequests).toEqual(["approval", "clarify"]);
     expect(attachment.runtime.session_create.sources).toEqual(["tui"]);
+    expect(attachment.endpoint).toMatchObject({ profile_id: home, control_home: controlHome });
+    expect(frames.at(-1)).toMatchObject({ verb: "session-ticket", params: { profile_id: home, instance_id: "instance-1" } });
+    if (mode === "ensure") expect(runEnsure).toHaveBeenCalledOnce();
+    else {
+      expect(frames.map(frame => frame.verb)).toEqual(["identify", "session-ticket"]);
+      expect(runEnsure).not.toHaveBeenCalled();
+      expect(await readFile(fixture.calls, "utf8")).toBe("gateway attach --json\nconfig path\n");
+    }
+  });
+
+  // A missing owner, unsafe socket or unfamiliar identity must not authorize a ticket, a start, or a connection.
+  it.each([
+    ["absent", "gateway_control_absent"], ["unsafe socket", "gateway_control_path_unsafe"],
+    ["wrong profile", "gateway_profile_mismatch"], ["duplicate profile", "gateway_profile_mismatch"],
+    ["starting", "gateway_identify_unavailable"], ["wrong protocol", "gateway_endpoint_invalid"], ["wrong origin", "gateway_origin_not_local"],
+  ])("fails closed for a legacy Gateway with %s", async (problem, code) => {
+    if (process.platform === "win32") return;
+    const home = await realpath(await temporaryDirectory());
+    const fixture = await legacyHermesCommand(home, home);
+    const advertised = identify(home);
+    const path = join(home, "gateway.sock");
+    if (problem === "wrong profile") advertised.served_profiles = [{ home: "/different", profile_id: "/different" }];
+    if (problem === "duplicate profile") advertised.served_profiles.push(advertised.served_profiles[0]!);
+    if (problem === "starting") advertised.state = "starting";
+    if (problem === "wrong protocol") advertised.runtime_protocol = 2;
+    if (problem === "wrong origin") advertised.api_origin = "http://192.0.2.1:43121";
+    if (problem !== "absent") await controlSocket(path, "ticket", undefined, advertised);
+    if (problem === "unsafe socket") await chmod(path, 0o666);
+    const connect = vi.fn(), runEnsure = vi.fn(), requestTicket = vi.fn();
+    await expect(connectHermesGateway({ ...fixture, existingOnly: true, runEnsure, requestTicket, connect })).rejects.toMatchObject({ code });
+    expect(runEnsure).not.toHaveBeenCalled();
+    expect(requestTicket).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  // Only a confirmed unknown subcommand allows POSIX fallback; a CLI denial and legacy Windows still fail closed.
+  it.each([
+    { platform: "darwin", exit: "4", code: "gateway_attach_failed" },
+    { platform: "win32", exit: "2", code: "gateway_attach_unsupported" },
+  ] as const)("keeps $platform attach exit $exit isolated from the fallback", async ({ platform, exit, code }) => {
+    if (process.platform === "win32") return;
+    const home = await temporaryDirectory();
+    const fixture = await legacyHermesCommand(home, home, exit);
+    await expect(connectHermesGateway({ ...fixture, platform, existingOnly: true })).rejects.toMatchObject({ code });
+    expect(await readFile(fixture.calls, "utf8")).toBe("gateway attach --json\n");
   });
 
   // HOST-RUNNING-01: a background read may attach only to an existing Gateway.
