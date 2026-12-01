@@ -148,6 +148,144 @@ final class OrbisUITests: XCTestCase {
         capture("sw-12-ipad-split-preview", app: app)
     }
 
+    func testOrbisBotCardAndSettingsSheetInBothAppearances() {
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let app = launch("home", dark: dark, arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])
+            defer { app.terminate() }
+
+            let card = app.descendants(matching: .any)["orbis-bot-card"].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 8), "电脑总管卡片应出现在首页")
+            let openBtn = app.buttons["orbis-bot-open"]
+            XCTAssertTrue(openBtn.waitForExistence(timeout: 5))
+            XCTAssertGreaterThanOrEqual(openBtn.frame.height, 47.5)
+            XCTAssertTrue(app.staticTexts["电脑总管"].exists)
+            XCTAssertTrue(app.staticTexts["1 个等待审批"].exists)
+
+            let item1 = app.buttons["orbis-bot-item-dispatch-1"]
+            let item2 = app.buttons["orbis-bot-item-dispatch-2"]
+            XCTAssertTrue(item1.waitForExistence(timeout: 4))
+            XCTAssertTrue(item2.exists)
+            XCTAssertGreaterThanOrEqual(item1.frame.height, 47.5)
+            settle()
+            capture("orbis-bot-home-\(suffix)", app: app)
+
+            let settingsBtn = app.buttons["orbis-bot-settings"]
+            XCTAssertTrue(settingsBtn.exists)
+            settingsBtn.tap()
+
+            let sheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
+            XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+            let codexChip = app.buttons["orbis-bot-agent-codex"]
+            XCTAssertTrue(codexChip.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(codexChip.frame.height, 47.5)
+            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-soul-editor"].firstMatch.exists)
+            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-memory-editor"].firstMatch.exists)
+            settle()
+            capture("orbis-bot-settings-\(suffix)", app: app)
+
+            codexChip.tap()
+            let resetBtn = app.buttons["orbis-bot-reset"]
+            XCTAssertTrue(resetBtn.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(resetBtn.frame.height, 47.5)
+            resetBtn.tap()
+            XCTAssertTrue(app.staticTexts["要开启新的总管对话吗？当前对话仍保留在会话目录中。"].waitForExistence(timeout: 4))
+            let cancelReset = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+            if cancelReset.waitForExistence(timeout: 2) && cancelReset.isHittable {
+                cancelReset.tap()
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
+
+            let saveBtn = app.buttons["orbis-bot-save"]
+            XCTAssertTrue(saveBtn.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(saveBtn.frame.height, 47.5)
+            saveBtn.tap()
+            XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), "保存设置后表单应自动关闭")
+
+            openBtn.tap()
+            XCTAssertTrue(app.descendants(matching: .any)["chat-composer"].firstMatch.waitForExistence(timeout: 6), "点击总管卡片应进入对话页")
+        }
+    }
+
+    func testResourceManagerTabsSortingAndConfirmationsInBothAppearances() {
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let app = launch("status", dark: dark, arguments: ["--preview-reset-design", "--preview-host-resources", "--preview-reduce-motion"])
+            defer { app.terminate() }
+
+            let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+            XCTAssertTrue(settings.waitForExistence(timeout: 8))
+            let entry = app.buttons["settings-resources"]
+            for _ in 0..<6 where !entry.isHittable { settings.swipeUp() }
+            XCTAssertTrue(entry.waitForExistence(timeout: 5))
+            XCTAssertGreaterThanOrEqual(entry.frame.height, 47.5)
+            entry.tap()
+
+            XCTAssertTrue(app.staticTexts["内存与 CPU (Footprint)"].waitForExistence(timeout: 6))
+            XCTAssertTrue(app.staticTexts["电脑服务核心"].exists)
+            let scroll = app.scrollViews.firstMatch
+            XCTAssertTrue(scroll.waitForExistence(timeout: 4))
+            let orbisRow = app.staticTexts["orbis"].firstMatch
+            let websiteRow = app.staticTexts["website"].firstMatch
+            XCTAssertTrue(orbisRow.waitForExistence(timeout: 5))
+            XCTAssertTrue(websiteRow.exists)
+            XCTAssertLessThan(orbisRow.frame.minY, websiteRow.frame.minY, "按内存排序时 orbis 应在 website 之上")
+            settle()
+            capture("resources-overview-\(suffix)", app: app)
+
+            let cpuSort = app.buttons["CPU"].firstMatch
+            XCTAssertTrue(cpuSort.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(cpuSort.frame.height, 47.5)
+            cpuSort.tap()
+            settle()
+            XCTAssertLessThan(websiteRow.frame.minY, orbisRow.frame.minY, "按 CPU 排序时 website 应在 orbis 之上")
+
+            app.buttons["名称"].firstMatch.tap()
+            settle()
+            XCTAssertLessThan(orbisRow.frame.minY, websiteRow.frame.minY, "按名称排序时 orbis 应在 website 之上")
+
+            let hostSelfBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "电脑端服务")).firstMatch
+            for _ in 0..<6 where !hostSelfBtn.isHittable { scroll.swipeUp() }
+            XCTAssertTrue(hostSelfBtn.exists)
+            hostSelfBtn.tap()
+            let uiSlice = app.staticTexts["桌面界面 (PID 1001)"].firstMatch
+            for _ in 0..<3 where !uiSlice.isHittable { scroll.swipeUp() }
+            XCTAssertTrue(uiSlice.waitForExistence(timeout: 4))
+            XCTAssertTrue(app.staticTexts["服务核心 (PID 1002)"].exists)
+
+            let procTab = app.buttons["进程 2"].firstMatch
+            for _ in 0..<6 where !procTab.isHittable { scroll.swipeDown() }
+            XCTAssertTrue(procTab.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(procTab.frame.height, 47.5)
+            procTab.tap()
+            XCTAssertTrue(app.staticTexts["受管进程 (2)"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "vite dev", "3101")).firstMatch.waitForExistence(timeout: 3))
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "orphan worker", "3102")).firstMatch.exists)
+            settle()
+            capture("resources-processes-\(suffix)", app: app)
+
+            app.buttons["全选"].firstMatch.tap()
+            let batchBtn = app.buttons["结束已选 (2)"].firstMatch
+            XCTAssertTrue(batchBtn.waitForExistence(timeout: 4))
+            batchBtn.tap()
+            let batchAlert = app.alerts["结束已选的 2 个进程？"]
+            XCTAssertTrue(batchAlert.waitForExistence(timeout: 4))
+            batchAlert.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch.tap()
+            XCTAssertTrue(batchAlert.waitForNonExistence(timeout: 4))
+
+            let orphanBtn = app.buttons["清理孤儿 (1)"].firstMatch
+            XCTAssertTrue(orphanBtn.waitForExistence(timeout: 4))
+            orphanBtn.tap()
+            let orphanAlert = app.alerts["清理 1 个孤儿进程？"]
+            XCTAssertTrue(orphanAlert.waitForExistence(timeout: 4))
+            orphanAlert.buttons["确认结束"].firstMatch.tap()
+            XCTAssertTrue(orphanAlert.waitForNonExistence(timeout: 4))
+            XCTAssertTrue(orphanBtn.waitForNonExistence(timeout: 5), "确认清理孤儿后按钮应消失")
+            XCTAssertTrue(app.buttons["进程 1"].waitForExistence(timeout: 5))
+        }
+    }
+
     func testAgentExtensionsSheetOpensTogglesAndResyncsInBothAppearances() {
         let legacy = launch("status", arguments: ["--preview-reduce-motion"])
         let legacyEntry = legacy.buttons["settings-open-extensions"]

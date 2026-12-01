@@ -759,6 +759,203 @@ private final class PreviewTransport: OrbisTransport {
         "orbis-release": ["claude", "codex", "pi"]
     ]
     private var extensionDrifted = true
+    private var botRevision = 1
+    private var botAgentKind = "claude"
+    private var botSoul = "优先在隔离分支完成改动并验证。"
+    private var botMemory = "仓库根目录位于 /Projects/orbis。"
+    private var botSessionId = "bot-session-1"
+    private var resourceOrphanCleaned = false
+    private var resourceTerminatedIds: Set<String> = []
+    private func previewBotSnapshot() -> [String: Any] {
+        [
+            "revision": botRevision,
+            "enabled": true,
+            "name": "电脑总管",
+            "agentKind": botAgentKind,
+            "availableAgents": ["claude", "codex", "pi"],
+            "spawnMode": "worktree",
+            "homeDir": "/Projects",
+            "worktreeRoot": "/Projects/worktrees",
+            "sessionId": botSessionId,
+            "runtimeId": "preview-codex",
+            "status": "running",
+            "soul": botSoul,
+            "memory": botMemory,
+            "runningCount": 1,
+            "needsYouCount": 1,
+            "items": [
+                [
+                    "id": "dispatch-1",
+                    "title": "修复资源管理内存采样",
+                    "repoPath": "/Projects/orbis",
+                    "cwd": "/Projects/orbis",
+                    "branch": "fix/resources",
+                    "agentKind": "codex",
+                    "sessionId": "session-1",
+                    "runtimeId": "preview-codex",
+                    "status": "needs_you",
+                    "summary": "等待确认执行清理脚本",
+                    "pendingPrompt": "是否继续？",
+                    "createdAt": 1793232000000,
+                    "updatedAt": 1793232050000,
+                ],
+                [
+                    "id": "dispatch-2",
+                    "title": "补齐移动端回归用例",
+                    "repoPath": "/Projects/website",
+                    "cwd": "/Projects/website",
+                    "branch": "feat/ui-tests",
+                    "agentKind": "pi",
+                    "sessionId": "session-2",
+                    "runtimeId": "preview-pi",
+                    "status": "running",
+                    "summary": "正在编译 iOS 测试包",
+                    "createdAt": 1793231900000,
+                    "updatedAt": 1793232020000,
+                ],
+            ],
+        ]
+    }
+    private func previewResourcesSnapshot() -> [String: Any] {
+        var processes: [[String: Any]] = [
+            [
+                "id": "proc-1",
+                "pid": 3101,
+                "ppid": 1002,
+                "label": "vite dev",
+                "command": "node vite --port 5173",
+                "cwd": "/Projects/orbis",
+                "agentKind": "codex",
+                "sessionId": "session-1",
+                "sessionTitle": "对齐移动端的使用体验",
+                "kind": "terminal",
+                "isOrphan": false,
+                "pidCount": 2,
+                "cpuPercent": 3.1,
+                "memoryBytes": Int64(210_000_000),
+                "canTerminate": true,
+            ],
+            [
+                "id": "proc-2",
+                "pid": 3102,
+                "ppid": 1,
+                "label": "orphan worker",
+                "command": "python3 worker.py",
+                "cwd": "/Projects/website",
+                "kind": "terminal",
+                "isOrphan": true,
+                "pidCount": 1,
+                "cpuPercent": 0.8,
+                "memoryBytes": Int64(140_000_000),
+                "canTerminate": true,
+            ],
+        ]
+        processes.removeAll { row in
+            let id = row["id"] as? String ?? ""
+            let orphan = row["isOrphan"] as? Bool ?? false
+            return resourceTerminatedIds.contains(id) || (resourceOrphanCleaned && orphan)
+        }
+        let orphanCount = processes.filter { ($0["isOrphan"] as? Bool) == true }.count
+        return [
+            "timestamp": Int64(1793232060000),
+            "platform": "darwin",
+            "summary": [
+                "metricKind": "footprint",
+                "trackedBytes": Int64(2_420_000_000),
+                "totalBytes": Int64(34_359_738_368),
+                "availableBytes": Int64(14_200_000_000),
+                "usedBytes": Int64(20_159_738_368),
+                "usedRatio": 0.586,
+                "cpuCores": 12,
+                "totalCpuPercent": 18.4,
+                "loadAvg1m": 2.35,
+                "ownerSplit": [
+                    "hostBytes": Int64(420_000_000),
+                    "agentBytes": Int64(1_650_000_000),
+                    "terminalBytes": Int64(350_000_000),
+                ],
+            ],
+            "hostSelf": [
+                "total": ["pid": 1001, "pidCount": 4, "cpuPercent": 2.4, "memoryBytes": Int64(420_000_000)],
+                "history": [Int64(380_000_000), Int64(400_000_000), Int64(410_000_000), Int64(420_000_000)],
+                "ui": ["pid": 1001, "pidCount": 1, "cpuPercent": 1.2, "memoryBytes": Int64(220_000_000)],
+                "core": ["pid": 1002, "pidCount": 1, "cpuPercent": 0.9, "memoryBytes": Int64(160_000_000)],
+                "helpers": ["pid": NSNull(), "pidCount": 2, "cpuPercent": 0.3, "memoryBytes": Int64(40_000_000)],
+            ],
+            "workspaces": [
+                [
+                    "id": "ws-orbis",
+                    "cwd": "/Projects/orbis",
+                    "name": "orbis",
+                    "isUnattributed": false,
+                    "cpuPercent": 9.2,
+                    "memoryBytes": Int64(1_120_000_000),
+                    "history": [Int64(980_000_000), Int64(1_050_000_000), Int64(1_120_000_000)],
+                    "sessions": [
+                        [
+                            "id": "sess-1",
+                            "runtimeId": "preview-codex",
+                            "sessionId": "session-1",
+                            "agentKind": "codex",
+                            "title": "对齐移动端的使用体验",
+                            "cwd": "/Projects/orbis",
+                            "status": "running",
+                            "pid": 2101,
+                            "pidCount": 2,
+                            "cpuPercent": 6.1,
+                            "memoryBytes": Int64(910_000_000),
+                            "canTerminate": true,
+                            "terminateMode": "process",
+                        ],
+                    ],
+                    "processes": processes.filter { ($0["cwd"] as? String) == "/Projects/orbis" },
+                ],
+                [
+                    "id": "ws-website",
+                    "cwd": "/Projects/website",
+                    "name": "website",
+                    "isUnattributed": false,
+                    "cpuPercent": 14.8,
+                    "memoryBytes": Int64(640_000_000),
+                    "history": [Int64(520_000_000), Int64(590_000_000), Int64(640_000_000)],
+                    "sessions": [
+                        [
+                            "id": "sess-2",
+                            "runtimeId": "preview-pi",
+                            "sessionId": "session-2",
+                            "agentKind": "pi",
+                            "title": "梳理项目中的页面结构",
+                            "cwd": "/Projects/website",
+                            "status": "idle",
+                            "pid": 2201,
+                            "pidCount": 1,
+                            "cpuPercent": 14.0,
+                            "memoryBytes": Int64(500_000_000),
+                            "canTerminate": true,
+                            "terminateMode": "process",
+                        ],
+                    ],
+                    "processes": processes.filter { ($0["cwd"] as? String) == "/Projects/website" },
+                ],
+            ],
+            "sharedServices": [
+                [
+                    "id": "svc-codex",
+                    "agentKind": "codex",
+                    "label": "Codex 共享服务",
+                    "pid": 1500,
+                    "pidCount": 1,
+                    "status": "running",
+                    "cpuPercent": 1.1,
+                    "memoryBytes": Int64(180_000_000),
+                    "canTerminate": true,
+                    "canRestart": true,
+                ],
+            ],
+            "processes": processes,
+            "orphanCount": orphanCount,
+        ]
+    }
     private func previewExtensionsSnapshot() -> [String: Any] {
         let allTargets = ["claude", "codex", "dsh", "pi", "opencode", "kimiCode", "hermes", "agy"]
         let targetsMeta: [[String: Any]] = allTargets.map { target in
@@ -883,6 +1080,12 @@ private final class PreviewTransport: OrbisTransport {
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
                 negotiatedFeatures.append(hostSharedWorkspaceFeature)
+            }
+            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot") {
+                negotiatedFeatures.append(hostBotFeature)
+            }
+            if ProcessInfo.processInfo.arguments.contains("--preview-host-resources") {
+                negotiatedFeatures.append(hostResourcesFeature)
             }
             if !negotiatedFeatures.isEmpty {
                 ready["hostFeatures"] = negotiatedFeatures
@@ -1327,6 +1530,40 @@ private final class PreviewTransport: OrbisTransport {
             receive?(["type": "agent.extensions.result", "requestId": object["requestId"]!,
                       "status": "applied", "message": "已重新同步 2 项扩展配置",
                       "snapshot": previewExtensionsSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.read" {
+            receive?(["type": "host.bot.snapshot", "requestId": object["requestId"]!,
+                      "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.open" {
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
+                      "snapshot": previewBotSnapshot(),
+                      "activated": ["agentKind": botAgentKind, "sessionId": botSessionId, "runtimeId": "preview-codex"]], "ctl")
+        } else if object["type"] as? String == "host.bot.configure" {
+            if let kind = object["agentKind"] as? String, !kind.isEmpty { botAgentKind = kind }
+            if let soul = object["soul"] as? String { botSoul = soul }
+            if let memory = object["memory"] as? String { botMemory = memory }
+            botRevision += 1
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
+                      "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.reset" {
+            botRevision += 1
+            botSessionId = "bot-session-\(botRevision)"
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
+                      "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.resources.read" {
+            receive?(["type": "host.resources.snapshot", "requestId": object["requestId"]!,
+                      "snapshot": previewResourcesSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.resources.action" {
+            if let action = object["action"] as? [String: Any], let kind = action["kind"] as? String {
+                if kind == "cleanup_orphans" {
+                    resourceOrphanCleaned = true
+                } else if kind == "terminate_process", let tid = action["targetId"] as? String {
+                    resourceTerminatedIds.insert(tid)
+                } else if kind == "terminate_processes", let targets = action["targets"] as? [[String: Any]] {
+                    for item in targets { if let tid = item["targetId"] as? String { resourceTerminatedIds.insert(tid) } }
+                }
+            }
+            receive?(["type": "host.resources.result", "requestId": object["requestId"]!,
+                      "ok": true, "snapshot": previewResourcesSnapshot()], "ctl")
         } else if object["type"] as? String == "provider.switch", let kind = object["kind"] as? String, let id = object["id"] as? String {
             if kind == "pi" {
                 if object["enabled"] as? Bool == true { enabledProviders[kind, default: []].insert(id) }

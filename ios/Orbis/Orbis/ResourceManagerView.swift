@@ -381,7 +381,7 @@ struct ResourceManagerView: View {
                                         .fill(proc.isOrphan ? palette.warning : palette.success)
                                         .frame(width: 8, height: 8)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(proc.label) (PID \(proc.pid))").font(.orbisLabel()).foregroundStyle(palette.text).lineLimit(1)
+                                        Text(verbatim: "\(proc.label) (PID \(proc.pid))").font(.orbisLabel()).foregroundStyle(palette.text).lineLimit(1)
                                         Text(proc.command).font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(1)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -579,7 +579,7 @@ struct ResourceManagerView: View {
                         .buttonStyle(.plain)
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(proc.label)  PID \(proc.pid)").font(.orbisBody(.semibold)).foregroundStyle(palette.text).lineLimit(1)
+                        Text(verbatim: "\(proc.label)  PID \(proc.pid)").font(.orbisBody(.semibold)).foregroundStyle(palette.text).lineLimit(1)
                         Text((proc.isOrphan ? "\(L10n.tr("未关联会话"))  " : "") + (proc.cwd ?? proc.command))
                             .font(.orbisCaption())
                             .foregroundStyle(proc.isOrphan ? palette.warning : palette.secondary)
