@@ -146,4 +146,73 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect((await manager.handleLoopbackRpc({ action: "close", flags: { runtime: selfRt } })).ok).toBe(false);
     expect((await manager.handleLoopbackRpc({ action: "send", flags: { runtime: selfRt, prompt: "loop" } })).ok).toBe(false);
   });
+
+  it("gates approve behind allowApprovalDelegation while allowing deny by default", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-approve-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-approve-"));
+    tempDirs.push(repoDir);
+    const responses: Array<{ requestId: string; decision: string; reason: string }> = [];
+    const pending = [
+      {
+        runtimeId: "codex:rt-1",
+        sessionId: "codex:sess-1",
+        agentKind: "codex" as const,
+        requestId: "req-1",
+        extensionId: "ext-1",
+        kind: "confirm" as const,
+        title: "Run npm test?",
+        toolName: "bash",
+      },
+    ];
+    const manager = new BotManager(dir);
+    manager.attachHost({
+      availableAgents: () => ["codex"],
+      listSessions: async () => [
+        { agentKind: "codex", sessionId: "codex:sess-1", runtimeId: "codex:rt-1", title: "Worker", cwd: repoDir, status: "running" },
+      ],
+      runtimeStatus: () => "needs_you",
+      sendPrompt: async () => true,
+      activateSession: async ({ target }) => ({ agentKind: target.agentKind, sessionId: "codex:sess-1", runtimeId: "codex:rt-1" }),
+      listApprovals: async ({ runtimeId }) => pending.filter((p) => !runtimeId || p.runtimeId === runtimeId),
+      respondApproval: async ({ requestId, decision, reason }) => {
+        responses.push({ requestId, decision, reason });
+        return { ok: true, chosenLabel: decision === "approve" ? "confirm:true" : "confirm:false" };
+      },
+    });
+
+    // Default: allowApprovalDelegation is false -> approve refused, deny allowed
+    expect((await manager.read()).allowApprovalDelegation).toBe(false);
+    const listRes = await manager.handleLoopbackRpc({ action: "approvals", flags: { runtime: "codex:rt-1" } });
+    expect(listRes.ok).toBe(true);
+    expect(listRes.text).toContain("req-1");
+
+    const blockedApprove = await manager.handleLoopbackRpc({
+      action: "approve",
+      flags: { runtime: "codex:rt-1", reason: "Safe read-only test" },
+    });
+    expect(blockedApprove.ok).toBe(false);
+
+    const denyRes = await manager.handleLoopbackRpc({
+      action: "deny",
+      flags: { runtime: "codex:rt-1", reason: "Skip destructive command" },
+    });
+    expect(denyRes.ok).toBe(true);
+    expect(responses.at(-1)).toEqual({ requestId: "req-1", decision: "deny", reason: "Skip destructive command" });
+
+    // Enable delegation -> approve succeeds (one-time) & guides expose approve command
+    const rev = (await manager.read()).revision;
+    const cfg = await manager.configure({ expectedRevision: rev, allowApprovalDelegation: true });
+    expect(cfg.status).toBe("applied");
+    expect(cfg.snapshot.allowApprovalDelegation).toBe(true);
+    const guides = await readFile(join(manager.homeDir, "AGENTS.md"), "utf8");
+    expect(guides).toContain("./bin/orbis-bot approve");
+
+    const approveRes = await manager.handleLoopbackRpc({
+      action: "approve",
+      flags: { runtime: "codex:rt-1", reason: "Safe read-only test" },
+    });
+    expect(approveRes.ok).toBe(true);
+    expect(responses.at(-1)).toEqual({ requestId: "req-1", decision: "approve", reason: "Safe read-only test" });
+  });
 });

@@ -34,6 +34,7 @@ type PersistedBotLedger = {
   version: 1;
   revision: number;
   enabled: boolean;
+  allowApprovalDelegation: boolean;
   name: string;
   agentKind: AgentKind | null;
   spawnMode: BotSpawnMode;
@@ -65,6 +66,19 @@ export type BotSessionOutput = {
   status: BotStatus;
   pendingPrompt: string | null;
   entries: BotTranscriptEntry[];
+};
+
+export type BotPendingApproval = {
+  runtimeId: string;
+  sessionId: string | null;
+  agentKind: AgentKind | null;
+  requestId: string;
+  extensionId: string;
+  kind: "confirm" | "select" | "multi-select" | "input" | "questionnaire";
+  title: string;
+  description?: string;
+  toolName?: string;
+  options?: Array<{ value: string; label: string; description?: string }>;
 };
 
 export type BotHostCallbacks = {
@@ -99,6 +113,17 @@ export type BotHostCallbacks = {
     sessionId: string | null;
     limit?: number;
   }) => Promise<BotSessionOutput | null>;
+  listApprovals?: (params: {
+    runtimeId?: string | null;
+    sessionId?: string | null;
+  }) => Promise<readonly BotPendingApproval[]>;
+  respondApproval?: (params: {
+    runtimeId: string;
+    requestId: string;
+    extensionId: string;
+    decision: "approve" | "deny";
+    reason: string;
+  }) => Promise<{ ok: boolean; error?: string; chosenLabel?: string }>;
   runtimeStatus: (runtimeId: string | null, sessionId: string | null) => BotStatus;
   onChanged?: (snapshot: HostBotSnapshot) => void;
 };
@@ -149,6 +174,7 @@ export class BotManager {
         version: 1,
         revision: Number.isSafeInteger(raw.revision) && raw.revision! >= 0 ? raw.revision! : 0,
         enabled: raw.enabled !== false,
+        allowApprovalDelegation: raw.allowApprovalDelegation === true,
         name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 128) : "Orbis Bot",
         agentKind: typeof raw.agentKind === "string" ? (raw.agentKind as AgentKind) : null,
         spawnMode: raw.spawnMode === "tui" || raw.spawnMode === "headless" ? raw.spawnMode : "auto",
@@ -162,6 +188,7 @@ export class BotManager {
         version: 1,
         revision: 0,
         enabled: true,
+        allowApprovalDelegation: false,
         name: "Orbis Bot",
         agentKind: null,
         spawnMode: "auto",
@@ -209,6 +236,7 @@ export class BotManager {
       name: ledger.name,
       agentKind,
       worktreeRoot: ledger.worktreeRoot,
+      allowApprovalDelegation: ledger.allowApprovalDelegation,
       soul: files.soul,
       memory: files.memory,
     })}\n`;
@@ -235,6 +263,7 @@ export class BotManager {
     return {
       revision: ledger.revision,
       enabled: ledger.enabled,
+      allowApprovalDelegation: ledger.allowApprovalDelegation,
       name: ledger.name,
       agentKind,
       availableAgents,
@@ -255,6 +284,7 @@ export class BotManager {
   async configure(patch: {
     expectedRevision?: number;
     enabled?: boolean;
+    allowApprovalDelegation?: boolean;
     name?: string;
     agentKind?: AgentKind;
     spawnMode?: BotSpawnMode;
@@ -270,6 +300,10 @@ export class BotManager {
     const currentFiles = await this.#readHomeFiles();
     let changed = false;
     if (patch.enabled !== undefined && patch.enabled !== ledger.enabled) { ledger.enabled = patch.enabled; changed = true; }
+    if (patch.allowApprovalDelegation !== undefined && patch.allowApprovalDelegation !== ledger.allowApprovalDelegation) {
+      ledger.allowApprovalDelegation = patch.allowApprovalDelegation;
+      changed = true;
+    }
     if (patch.name !== undefined && patch.name.trim() && patch.name.trim() !== ledger.name) {
       ledger.name = patch.name.trim().slice(0, 128);
       changed = true;
@@ -531,6 +565,94 @@ export class BotManager {
     const isSelfTarget = (ledger: PersistedBotLedger, runtimeId: string | null, sessionId: string | null): boolean =>
       Boolean((runtimeId && ledger.runtimeId && runtimeId === ledger.runtimeId)
         || (sessionId && ledger.sessionId && sessionId === ledger.sessionId));
+
+    if (action === "approvals") {
+      const ledger = await this.#loadLedger();
+      if (!cb.listApprovals) return { ok: false, error: "Approvals listing unavailable" };
+      const hasTarget = Boolean(flags.item || flags.runtime || flags.session || rest[0]);
+      let filterRuntime: string | null = null;
+      let filterSession: string | null = null;
+      if (hasTarget) {
+        const resolved = await resolveTarget(ledger, rest[0] ?? "");
+        if ("error" in resolved) return { ok: false, error: resolved.error };
+        filterRuntime = resolved.runtimeId;
+        filterSession = resolved.sessionId;
+      }
+      const all = await cb.listApprovals({ runtimeId: filterRuntime, sessionId: filterSession });
+      const rows = all.filter((a) => !isSelfTarget(ledger, a.runtimeId, a.sessionId));
+      const lines = rows.length === 0
+        ? ["No pending approvals"]
+        : rows.map((a) => {
+            const opts = a.options?.length ? ` | options=[${a.options.map((o) => `${o.value}:${o.label}`).join(", ")}]` : "";
+            const tool = a.toolName ? ` (${a.toolName})` : "";
+            return `- [${a.requestId}] ${a.runtimeId}${tool} | ${a.kind} | ${a.title}${opts}`;
+          });
+      return { ok: true, text: lines.join("\n"), data: rows };
+    }
+
+    if (action === "approve" || action === "deny") {
+      const ledger = await this.#loadLedger();
+      if (action === "approve" && !ledger.allowApprovalDelegation) {
+        return {
+          ok: false,
+          error: "Approval delegation is disabled. Enable '允许总管代批权限' in Orbis Bot settings first.",
+        };
+      }
+      const reason = (flags.reason ?? "").trim();
+      if (!reason) {
+        return { ok: false, error: `Usage: ${action} (--item <id> | --runtime <id> | --session <id>) [--request <requestId>] --reason "<text>"` };
+      }
+      const resolved = await resolveTarget(ledger, rest[0] ?? "");
+      if ("error" in resolved) return { ok: false, error: resolved.error };
+      if (isSelfTarget(ledger, resolved.runtimeId, resolved.sessionId)) {
+        return { ok: false, error: `Cannot ${action} prompts for the Orbis Bot session itself` };
+      }
+      if (!resolved.runtimeId) return { ok: false, error: "Target session is not running" };
+      if (!cb.listApprovals || !cb.respondApproval) return { ok: false, error: "Approval control unavailable" };
+      const pending = await cb.listApprovals({ runtimeId: resolved.runtimeId, sessionId: resolved.sessionId });
+      if (pending.length === 0) return { ok: false, error: `No pending approval on ${resolved.label}` };
+      const reqId = (flags.request ?? flags.prompt ?? "").trim();
+      const targetReq = reqId
+        ? pending.find((p) => p.requestId === reqId)
+        : pending.length === 1
+          ? pending[0]
+          : undefined;
+      if (!targetReq) {
+        const ids = pending.map((p) => p.requestId).join(", ");
+        return {
+          ok: false,
+          error: reqId
+            ? `Pending approval not found: ${reqId} (available: ${ids})`
+            : `Multiple pending approvals on ${resolved.label}; pass --request <id> (${ids})`,
+        };
+      }
+      const outcome = await cb.respondApproval({
+        runtimeId: resolved.runtimeId,
+        requestId: targetReq.requestId,
+        extensionId: targetReq.extensionId,
+        decision: action,
+        reason,
+      });
+      if (!outcome.ok) return { ok: false, error: outcome.error ?? `Failed to ${action} approval` };
+      if (resolved.item) {
+        const remaining = pending.filter((p) => p.requestId !== targetReq.requestId);
+        resolved.item.pendingPrompt = remaining[0]?.title ?? null;
+        if (remaining.length === 0 && resolved.item.status === "needs_you") {
+          resolved.item.status = "running";
+        }
+        resolved.item.updatedAt = Date.now();
+        ledger.revision += 1;
+        await this.#saveLedger(ledger);
+        this.#notify(await this.read());
+      }
+      const verb = action === "approve" ? "Approved (once)" : "Denied";
+      const labelSuffix = outcome.chosenLabel ? ` [${outcome.chosenLabel}]` : "";
+      return {
+        ok: true,
+        text: `${verb} ${targetReq.requestId} on ${resolved.label}${labelSuffix}: ${reason}`,
+        data: { requestId: targetReq.requestId, runtimeId: resolved.runtimeId, decision: action, reason, chosenLabel: outcome.chosenLabel ?? null },
+      };
+    }
 
     if (action === "read") {
       const ledger = await this.#loadLedger();

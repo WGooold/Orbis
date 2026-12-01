@@ -1255,7 +1255,7 @@ internal class HostConnection(
     fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
     fun refreshHostBot() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, connectionRequestId())) }
     fun openHostBot(prompt: String? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, connectionRequestId(), prompt))) updateState { it.copy(botBusy = false) } }
-    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, connectionRequestId(), agent, soul, mem))) updateState { it.copy(botBusy = false) } }
+    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, connectionRequestId(), agent, soul, mem, allowApprovalDelegation))) updateState { it.copy(botBusy = false) } }
     fun resetHostBotSession() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, connectionRequestId())) }
 
     fun refreshDiagnostics(cursor: String? = null) {

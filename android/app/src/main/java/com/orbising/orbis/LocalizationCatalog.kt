@@ -494,6 +494,7 @@ internal object LocalizationCatalog {
         "允许修改当前工作目录及临时目录。切换范围会清除额外可写目录。" to "Allows editing the current working directory and temporary directories. Changing the scope clears additional writable directories.",
         "允许在工作区中编辑文件，需要时请求确认。" to "Allows file edits in the workspace and asks for approval when needed.",
         "允许并自动接受本会话的后续编辑" to "Allow and accept future edits in this session",
+        "允许总管代批权限" to "Allow Bot to approve permissions",
         "允许手机端上传与重命名" to "Allow uploads & renaming from phone",
         "允许相机权限" to "Allow camera access",
         "允许联网" to "Allow network access",
@@ -626,9 +627,9 @@ internal object LocalizationCatalog {
         "历史数据库操作失败：" to "History database operation failed: ",
         "历史数据库无法打开" to "Could not open history database",
         "历史显示投影版本不兼容" to "Incompatible history presentation version",
-        "历史显示条目重复" to "Duplicate history presentation entries",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "历史显示条目重复" to "Duplicate history presentation entries",
         "历史条目与请求边界不连续，请重试。" to "History entries are not contiguous with the request boundary. Try again.",
         "历史条目格式无效" to "Invalid history entry format",
         "历史条目缺少类型或时间" to "History entry is missing type or timestamp",
@@ -778,9 +779,9 @@ internal object LocalizationCatalog {
         "命令 /{0} 需要参数" to "Command /{0} requires arguments",
         "命令发送到了错误的会话" to "The command was sent to a different session",
         "命令发送到了错误的运行实例" to "Command was sent to the wrong runtime",
-        "命令已取消" to "Command cancelled",
     )
     private fun part5(): Map<String, String> = mapOf(
+        "命令已取消" to "Command cancelled",
         "命令执行失败" to "Command failed",
         "命令执行失败：{0}" to "Command failed: {0}",
         "命令未发送：中继服务器当前离线" to "Command not sent: relay is offline",
@@ -930,9 +931,9 @@ internal object LocalizationCatalog {
         "工具清单更新需要重新读取。" to "Tool inventory update requires a reload.",
         "工具清单未完整接收" to "Tool inventory was not fully received",
         "工具清单未完整接收。" to "Tool inventory was not fully received.",
-        "工具清单版本不连续。" to "Tool inventory versions are not contiguous.",
     )
     private fun part6(): Map<String, String> = mapOf(
+        "工具清单版本不连续。" to "Tool inventory versions are not contiguous.",
         "工具清单版本或大小无效" to "Invalid tool inventory version or size",
         "工具清单版本或大小无效。" to "Invalid tool inventory version or size.",
         "工具清单等待任务已满。" to "Tool inventory waiting task limit reached.",
@@ -1044,6 +1045,7 @@ internal object LocalizationCatalog {
         "应用已重新启动，可继续下载" to "App restarted. You can resume the download.",
         "应用已重新启动，可继续发送" to "App restarted. You can resume sending.",
         "开" to "On",
+        "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。" to "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone.",
         "开启新对话" to "Start fresh chat",
         "开始 {0}" to "Start {0}",
         "开始新的 Codex 会话" to "Start a new Codex session",
@@ -1081,10 +1083,10 @@ internal object LocalizationCatalog {
         "当前位置" to "Current position",
         "当前位置就是这条记录" to "You are already at this record",
         "当前使用" to "In use",
-        "当前使用中" to "Currently active",
-        "当前供应商无需切换" to "No switch is needed for this provider",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "当前使用中" to "Currently active",
+        "当前供应商无需切换" to "No switch is needed for this provider",
         "当前回合正在运行。" to "A turn is running.",
         "当前回合状态未确认。" to "The current turn status is unconfirmed.",
         "当前所选" to "Selected configuration",
@@ -1233,10 +1235,10 @@ internal object LocalizationCatalog {
         "收到 hs2 但没有进行中的握手" to "Received hs2 with no active handshake",
         "收到不支持的中继服务器消息，请在电脑端检查协议版本" to "Unsupported relay message. Check the protocol version on the computer.",
         "收到无效的 Session graph 快照" to "Invalid session graph snapshot received",
-        "收到无效的 Session 历史快照" to "Invalid session history snapshot received",
-        "收到无效的 Session 状态 patch" to "Invalid session state patch received",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "收到无效的 Session 历史快照" to "Invalid session history snapshot received",
+        "收到无效的 Session 状态 patch" to "Invalid session state patch received",
         "收到无效的中继服务器消息" to "Invalid relay message received",
         "收到无效的会话历史快照" to "Received an invalid session history snapshot",
         "收起" to "Collapse",
@@ -1385,10 +1387,10 @@ internal object LocalizationCatalog {
         "期望 hs2，收到 {0}" to "Expected hs2, received {0}",
         "期望 pair-accept，收到 {0}" to "Expected pair-accept, received {0}",
         "期望 {0} 帧，收到 {1}" to "Expected {0} frame, received {1}",
-        "未保存" to "Not saved",
-        "未关联会话" to "Unattributed",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "未保存" to "Not saved",
+        "未关联会话" to "Unattributed",
         "未关联会话的终端进程" to "Unattributed Terminal Processes",
         "未发现文件变化" to "No file changes found",
         "未发送" to "Not sent",
@@ -1537,10 +1539,10 @@ internal object LocalizationCatalog {
         "模型和思考深度用于后续轮次；权限以电脑端确认生效" to "Model and reasoning changes apply to later turns. Permission changes take effect when confirmed by the computer.",
         "模型快照缺少代次" to "Model snapshot is missing generation",
         "模型快照缺少领域清单" to "Model snapshot is missing domain list",
-        "模型快照里的领域不是对象" to "Model snapshot domain is not an object",
-        "模型快照里的领域缺少 envelope 字段" to "Model snapshot domain is missing envelope fields",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "模型快照里的领域不是对象" to "Model snapshot domain is not an object",
+        "模型快照里的领域缺少 envelope 字段" to "Model snapshot domain is missing envelope fields",
         "模型未确认" to "Model unconfirmed",
         "模板" to "Template",
         "正在上传 {0}" to "Uploading {0}",
@@ -1689,10 +1691,10 @@ internal object LocalizationCatalog {
         "清单未读到" to "List not loaded",
         "清单被截断" to "List truncated",
         "清单里没有这个领域" to "This domain is absent from the list",
-        "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
-        "清理孤儿" to "Clean Orphans",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
+        "清理孤儿" to "Clean Orphans",
         "清理已完成任务" to "Clear finished tasks",
         "清空已读并继续" to "Clear loaded content and continue",
         "清除搜索" to "Clear search",
@@ -1841,10 +1843,10 @@ internal object LocalizationCatalog {
         "移除附件 {0}" to "Remove attachment {0}",
         "稍后提醒" to "Later",
         "空闲" to "Idle",
-        "空闲 · {0}" to "Idle · {0}",
-        "窗口 {0}" to "Window {0}",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "空闲 · {0}" to "Idle · {0}",
+        "窗口 {0}" to "Window {0}",
         "立即更新" to "Update now",
         "端到端加密" to "End-to-end encryption",
         "端到端加密已连接" to "Connected with end-to-end encryption",
@@ -1993,10 +1995,10 @@ internal object LocalizationCatalog {
         "语音" to "Voice",
         "语音清理" to "Voice cleanup",
         "语音识别暂不可用" to "Speech recognition is unavailable",
-        "语音识别说明" to "Speech recognition info",
-        "语音输入失败，请重试" to "Voice input failed. Please try again.",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "语音识别说明" to "Speech recognition info",
+        "语音输入失败，请重试" to "Voice input failed. Please try again.",
         "说明" to "Information",
         "请从命令菜单选择斜杠命令。" to "Choose slash commands from the command menu.",
         "请允许麦克风权限" to "Allow microphone access",
@@ -2145,10 +2147,10 @@ internal object LocalizationCatalog {
         "远程交互" to "Remote interaction",
         "远程跳过" to "Skipped (remote)",
         "连接" to "Connect",
-        "连接中" to "Connecting",
-        "连接你的电脑" to "Connect your computer",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "连接中" to "Connecting",
+        "连接你的电脑" to "Connect your computer",
         "连接协议" to "Connection protocol",
         "连接后可提交" to "Connect to submit",
         "连接已关闭" to "Connection closed",
@@ -2297,10 +2299,10 @@ internal object LocalizationCatalog {
         "预览 {0}" to "Preview {0}",
         "预览不可用" to "Preview unavailable",
         "预览已中断" to "Preview interrupted",
-        "预览请求未送达。" to "Preview request was not delivered.",
-        "预览读取超时，请重试。" to "Preview read timed out. Try again.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "预览请求未送达。" to "Preview request was not delivered.",
+        "预览读取超时，请重试。" to "Preview read timed out. Try again.",
         "高级设置" to "Advanced settings",
         "默认" to "Default",
         "默认在手机上去除明显口癖。开启 API 后只发送本次转写，Key 仅存此设备。关闭并保存会删除 API 配置和 Key。" to "Obvious filler words are removed on this device by default. When the API is enabled, only the current transcript is sent and the key stays on this device. Turning it off and saving removes the API settings and key.",

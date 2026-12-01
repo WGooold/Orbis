@@ -446,8 +446,8 @@ final class OrbisStore: ObservableObject {
     var botBusy: Bool { activeConnection.botBusy }
     func refreshHostBot() { activeConnection.refreshHostBot() }
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) { activeConnection.openHostBot(prompt: prompt, completion: completion) }
-    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil) {
-        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory)
+    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil) {
+        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }

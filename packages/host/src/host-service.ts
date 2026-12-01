@@ -29,7 +29,7 @@ import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import type { SharedWorkspaceManager } from "./shared-workspace-manager.js";
-import { BotError, type BotManager } from "./bot-manager.js";
+import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
@@ -115,6 +115,7 @@ import {
   type HostSharedOperation,
   type RelayToDeviceMessage,
   type RuntimeMetadata,
+  type InteractionResponse,
   type RuntimeCommand,
   type RuntimeEvent,
   type SessionLaunchResult,
@@ -3105,6 +3106,103 @@ export class HostService {
     };
   }
 
+  #botListApprovals(runtimeId: string | null, sessionId: string | null): BotPendingApproval[] {
+    const runtimes = this.#runtimesSnapshot().filter(
+      r => (!runtimeId && !sessionId)
+        || (runtimeId !== null && r.runtimeId === runtimeId)
+        || (sessionId !== null && r.sessionId === sessionId),
+    );
+    const out: BotPendingApproval[] = [];
+    for (const rt of runtimes) {
+      const scope = this.#agentFacts.scopeOf(rt.runtimeId);
+      if (!scope || scope.kind !== "agent") continue;
+      const interactions = this.#agentStateRegistry.read<Record<string, Record<string, unknown>>>(scope, "interactions")?.value;
+      if (!interactions) continue;
+      for (const req of Object.values(interactions)) {
+        if (!req || typeof req.requestId !== "string" || typeof req.extensionId !== "string" || typeof req.kind !== "string") continue;
+        const kind = req.kind as BotPendingApproval["kind"];
+        const title = typeof req.title === "string" && req.title.trim() ? req.title.trim() : "等待确认";
+        const options = Array.isArray(req.options)
+          ? req.options
+              .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+              .map(o => ({
+                value: String(o.value ?? ""),
+                label: String(o.label ?? o.value ?? ""),
+                ...(typeof o.description === "string" ? { description: o.description } : {}),
+              }))
+              .filter(o => o.value.length > 0)
+          : undefined;
+        out.push({
+          runtimeId: rt.runtimeId,
+          sessionId: rt.sessionId ?? scope.key.sessionId,
+          agentKind: scope.key.agentKind,
+          requestId: req.requestId,
+          extensionId: req.extensionId,
+          kind,
+          title,
+          ...(typeof req.description === "string" ? { description: req.description } : {}),
+          ...(typeof req.toolName === "string" ? { toolName: req.toolName } : {}),
+          ...(options && options.length > 0 ? { options } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
+  #botRespondApproval(
+    runtimeId: string,
+    requestId: string,
+    extensionId: string,
+    decision: "approve" | "deny",
+  ): { ok: boolean; error?: string; chosenLabel?: string } {
+    const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId);
+    if (!target) return { ok: false, error: "Approval request is no longer pending" };
+    let response: InteractionResponse | undefined;
+    let chosenLabel: string | undefined;
+    if (target.kind === "confirm") {
+      response = { kind: "confirm", value: decision === "approve" };
+      chosenLabel = decision === "approve" ? "confirm:true" : "confirm:false";
+    } else if (target.kind === "select") {
+      const options = target.options ?? [];
+      const standingPattern = /\b(always|permanent|forever|session|standing|remember|all)\b|始终|永久|总是|记住|本会话/i;
+      if (decision === "approve") {
+        const allowOncePattern = /\b(allow[_ -]?once|once|allow|approve|yes|accept|permit)\b|允许一次|单次允许|仅本次|允许|同意/i;
+        const candidate = options.find(o => !standingPattern.test(`${o.value} ${o.label}`) && allowOncePattern.test(`${o.value} ${o.label}`));
+        if (!candidate) {
+          return { ok: false, error: "This prompt has no safe one-time allow option; please approve it manually on your phone." };
+        }
+        response = { kind: "select", value: candidate.value };
+        chosenLabel = candidate.label;
+      } else {
+        const denyOncePattern = /\b(deny|reject|decline|refuse|no|cancel|block)\b|拒绝|不同意|取消/i;
+        const candidate = options.find(o => !standingPattern.test(`${o.value} ${o.label}`) && denyOncePattern.test(`${o.value} ${o.label}`));
+        if (candidate) {
+          response = { kind: "select", value: candidate.value };
+          chosenLabel = candidate.label;
+        } else {
+          response = { kind: "cancel" };
+          chosenLabel = "cancel";
+        }
+      }
+    } else {
+      if (decision === "approve") {
+        return { ok: false, error: `Prompt kind '${target.kind}' requires human input and cannot be auto-approved.` };
+      }
+      response = { kind: "cancel" };
+      chosenLabel = "cancel";
+    }
+    const cid = `bot:approval:${randomUUID()}`;
+    const cmd: RuntimeCommand = { type: "interaction.respond", requestId, extensionId, response };
+    for (const b of this.#backends) {
+      if (b.isReady() && b.ownsRuntime(runtimeId)) {
+        const res = b.dispatchCommand(runtimeId, cid, cmd);
+        if (res === "handled") return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
+        return { ok: false, error: res === "offline" ? "Target session offline" : "Backend does not support approval response" };
+      }
+    }
+    return { ok: false, error: "Target session offline" };
+  }
+
   #attachBotManager(): void {
     const manager = this.#options.botManager;
     if (!manager) return;
@@ -3135,6 +3233,9 @@ export class HostService {
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
       closeRuntime: async ({ runtimeId, sessionId }) => this.#botCloseRuntime(runtimeId, sessionId),
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
+      listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
+      respondApproval: async ({ runtimeId, requestId, extensionId, decision }) =>
+        this.#botRespondApproval(runtimeId, requestId, extensionId, decision),
       activateSession: async ({ target, spawnMode, prompt, configuration }) => {
         const kind = target.agentKind;
         let backend = this.#backends.find(b => b.kind === kind && b.isReady());
@@ -3268,6 +3369,7 @@ export class HostService {
         const res = await manager.configure({
           expectedRevision: message.expectedRevision,
           ...(message.enabled !== undefined ? { enabled: message.enabled } : {}),
+          ...(message.allowApprovalDelegation !== undefined ? { allowApprovalDelegation: message.allowApprovalDelegation } : {}),
           ...(message.name !== undefined ? { name: message.name } : {}),
           ...(message.agentKind !== undefined ? { agentKind: message.agentKind } : {}),
           ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode } : {}),

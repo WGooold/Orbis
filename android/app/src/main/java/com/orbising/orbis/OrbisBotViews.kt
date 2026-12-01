@@ -121,6 +121,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
     var selectedAgent by rememberSaveable { mutableStateOf("") }
+    var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
     var soulText by rememberSaveable { mutableStateOf("") }
     var memoryText by rememberSaveable { mutableStateOf("") }
     var loadedRevision by rememberSaveable { mutableIntStateOf(-1) }
@@ -139,6 +140,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
             }
             if (snap.revision != loadedRevision) {
                 selectedAgent = snap.agentKind ?: snap.availableAgents.firstOrNull().orEmpty()
+                allowApprovalDelegation = snap.allowApprovalDelegation
                 soulText = snap.soul; memoryText = snap.memory; loadedRevision = snap.revision
             }
         }
@@ -186,6 +188,23 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         }
                     }
                 }
+                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(L10n.tr("允许总管代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink)
+                            Text(L10n.tr("开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = allowApprovalDelegation,
+                            onCheckedChange = { allowApprovalDelegation = it },
+                            modifier = Modifier.testTag("orbis-bot-approval-delegation"),
+                        )
+                    }
+                }
                 NeumorphTextField(soulText, { soulText = it }, modifier = Modifier.testTag("orbis-bot-soul-input"), label = { Text(L10n.tr("行事准则")) }, minLines = 4, maxLines = 8, enabled = state.e2eReady && !state.botBusy)
                 NeumorphTextField(memoryText, { memoryText = it }, modifier = Modifier.testTag("orbis-bot-memory-input"), label = { Text(L10n.tr("长期记忆")) }, minLines = 4, maxLines = 8, enabled = state.e2eReady && !state.botBusy)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
@@ -201,7 +220,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         {
                             snap?.let {
                                 pendingSaveFromRevision = it.revision
-                                model.configureHostBot(it.revision, selectedAgent.ifBlank { null }, soulText, memoryText)
+                                model.configureHostBot(it.revision, selectedAgent.ifBlank { null }, soulText, memoryText, allowApprovalDelegation)
                             }
                         },
                         modifier = Modifier.testTag("orbis-bot-save"),

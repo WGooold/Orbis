@@ -39,6 +39,7 @@ export type BotDispatchItem = z.infer<typeof BotDispatchItemSchema>;
 export const HostBotSnapshotSchema = z.strictObject({
   revision: BotRevisionSchema,
   enabled: z.boolean(),
+  allowApprovalDelegation: z.boolean().optional(),
   name: z.string().min(1).max(128),
   agentKind: AgentKindSchema.nullable(),
   availableAgents: z.array(AgentKindSchema).max(16),
@@ -75,6 +76,7 @@ export const HostBotConfigureSchema = z.strictObject({
   requestId: RequestIdSchema,
   expectedRevision: BotRevisionSchema,
   enabled: z.boolean().optional(),
+  allowApprovalDelegation: z.boolean().optional(),
   name: z.string().min(1).max(128).optional(),
   agentKind: AgentKindSchema.optional(),
   spawnMode: BotSpawnModeSchema.optional(),

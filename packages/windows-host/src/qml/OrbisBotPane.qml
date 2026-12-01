@@ -15,6 +15,7 @@ ColumnLayout {
     readonly property bool reading: activityKinds.indexOf("botRead") >= 0
 
     property bool draftEnabled: true
+    property bool draftAllowApprovalDelegation: false
     property string draftName: "Orbis Bot"
     property string draftAgent: ""
     property string draftSpawnMode: "auto"
@@ -29,6 +30,7 @@ ColumnLayout {
         const rev = snapshot.revision !== undefined ? Number(snapshot.revision) : -1
         if (rev < 0 || rev === loadedRevision) return
         draftEnabled = snapshot.enabled !== false
+        draftAllowApprovalDelegation = snapshot.allowApprovalDelegation === true
         draftName = snapshot.name || "Orbis Bot"
         draftAgent = snapshot.agentKind || (availableAgents.length > 0 ? availableAgents[0] : "codex")
         draftSpawnMode = snapshot.spawnMode || "auto"
@@ -209,6 +211,35 @@ ColumnLayout {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    Label {
+                        text: "允许总管代批权限"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        text: "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                }
+                ActionButton {
+                    objectName: "toggleBotApprovalDelegationBtn"
+                    text: root.draftAllowApprovalDelegation ? "已开启" : "未开启"
+                    primary: root.draftAllowApprovalDelegation
+                    enabled: !root.busyWrite
+                    onClicked: root.draftAllowApprovalDelegation = !root.draftAllowApprovalDelegation
+                }
+            }
+
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 8
@@ -292,6 +323,7 @@ ColumnLayout {
                         root.controller.saveBot({
                             expectedRevision: root.loadedRevision,
                             enabled: root.draftEnabled,
+                            allowApprovalDelegation: root.draftAllowApprovalDelegation,
                             name: root.draftName,
                             agentKind: root.draftAgent,
                             spawnMode: root.draftSpawnMode,

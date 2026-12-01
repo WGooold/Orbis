@@ -22,6 +22,7 @@ data class BotDispatchItemUi(
 data class HostBotSnapshotUi(
     val revision: Int = 0,
     val enabled: Boolean = true,
+    val allowApprovalDelegation: Boolean = false,
     val name: String = "Orbis Bot",
     val agentKind: String? = null,
     val availableAgents: List<String> = emptyList(),
@@ -67,7 +68,9 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         )
     }
     return HostBotSnapshotUi(
-        revision = revision, enabled = enabled, name = name,
+        revision = revision, enabled = enabled,
+        allowApprovalDelegation = obj["allowApprovalDelegation"]?.jsonPrimitive?.booleanOrNull ?: false,
+        name = name,
         agentKind = obj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         availableAgents = (obj["availableAgents"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
         spawnMode = spawnMode, homeDir = homeDir,
@@ -84,7 +87,7 @@ internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomU
     buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId) }
 internal fun buildHostBotOpenPayload(v: Int, reqId: String = "bot-open-${UUID.randomUUID()}", prompt: String? = null): JsonObject =
     buildJsonObject { put("type", "host.bot.open"); put("protocolVersion", v); put("requestId", reqId); if (!prompt.isNullOrBlank()) put("prompt", prompt) }
-internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agentKind: String?, soul: String?, memory: String?): JsonObject =
-    buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory) }
+internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agentKind: String?, soul: String?, memory: String?, allowApprovalDelegation: Boolean? = null): JsonObject =
+    buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory); if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation) }
 internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}"): JsonObject =
     buildJsonObject { put("type", "host.bot.reset"); put("protocolVersion", v); put("requestId", reqId) }

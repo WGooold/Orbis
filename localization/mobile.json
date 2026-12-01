@@ -2111,5 +2111,7 @@
   "已开启新的总管对话": "Started a fresh bot chat",
   "进入总管对话": "Open bot chat",
   "等待审批": "Needs approval",
-  "要开启新的总管对话吗？当前对话仍保留在会话目录中。": "Start a new Orbis Bot conversation? The current conversation stays in your session catalog."
+  "要开启新的总管对话吗？当前对话仍保留在会话目录中。": "Start a new Orbis Bot conversation? The current conversation stays in your session catalog.",
+  "允许总管代批权限": "Allow Bot to approve permissions",
+  "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。": "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone."
 }

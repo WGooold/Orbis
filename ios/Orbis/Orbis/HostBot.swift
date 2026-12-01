@@ -26,6 +26,7 @@ struct BotDispatchItemUi: Equatable, Identifiable {
 struct HostBotSnapshotUi: Equatable {
     let revision: Int
     let enabled: Bool
+    var allowApprovalDelegation: Bool = false
     let name: String
     let agentKind: String?
     let availableAgents: [String]
@@ -74,7 +75,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         )
     }
     return HostBotSnapshotUi(
-        revision: revision, enabled: enabled, name: name, agentKind: raw["agentKind"] as? String,
+        revision: revision, enabled: enabled, allowApprovalDelegation: raw["allowApprovalDelegation"] as? Bool ?? false, name: name, agentKind: raw["agentKind"] as? String,
         availableAgents: raw["availableAgents"] as? [String] ?? [], spawnMode: spawnMode, homeDir: homeDir,
         worktreeRoot: raw["worktreeRoot"] as? String, sessionId: raw["sessionId"] as? String,
         runtimeId: raw["runtimeId"] as? String, status: status, soul: raw["soul"] as? String ?? "",
@@ -98,12 +99,14 @@ func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: St
 }
 func buildHostBotConfigureMessage(
     protocolVersion: Int, requestId: String, expectedRevision: Int,
-    agentKind: String? = nil, soul: String? = nil, memory: String? = nil
+    agentKind: String? = nil, soul: String? = nil, memory: String? = nil,
+    allowApprovalDelegation: Bool? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
     if let agentKind { m["agentKind"] = agentKind }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
+    if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }
     return m
 }
 func buildHostBotResetMessage(protocolVersion: Int, requestId: String) -> [String: Any] {

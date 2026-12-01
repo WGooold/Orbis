@@ -134,6 +134,7 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @State private var selectedAgent: String = ""
+    @State private var allowApprovalDelegation: Bool = false
     @State private var soulText: String = ""
     @State private var memoryText: String = ""
     @State private var loadedRevision: Int = -1
@@ -171,6 +172,17 @@ struct OrbisBotSettingsSheet: View {
                             }
                         }
                     }
+                    Toggle(isOn: $allowApprovalDelegation) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.tr("允许总管代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
+                            Text(L10n.tr("开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"))
+                                .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                        }
+                    }
+                    .tint(palette.accent)
+                    .padding(14)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+                    .accessibilityIdentifier("orbis-bot-approval-delegation")
                     Text(L10n.tr("行事准则")).font(.orbisLabel()).foregroundStyle(palette.secondary)
                     TextEditor(text: $soulText)
                         .font(.orbisBody())
@@ -199,7 +211,7 @@ struct OrbisBotSettingsSheet: View {
                         Button {
                             guard let rev = snap?.revision else { return }
                             pendingSaveFromRevision = rev
-                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText)
+                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText, allowApprovalDelegation: allowApprovalDelegation)
                         } label: {
                             Text(L10n.tr("保存总管设置")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
@@ -238,7 +250,7 @@ struct OrbisBotSettingsSheet: View {
         guard let snap, snap.revision != loadedRevision else { return }
         loadedRevision = snap.revision
         selectedAgent = snap.agentKind ?? snap.availableAgents.first ?? ""
-        soulText = snap.soul
+        allowApprovalDelegation = snap.allowApprovalDelegation; soulText = snap.soul
         memoryText = snap.memory
     }
 }

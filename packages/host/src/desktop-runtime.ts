@@ -2420,6 +2420,7 @@ export class DesktopRuntime {
     return this.#bot.configure({
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
       ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(typeof input.name === "string" ? { name: input.name } : {}),
       ...(ak?.success ? { agentKind: ak.data } : {}),
       ...(sm?.success ? { spawnMode: sm.data } : {}),

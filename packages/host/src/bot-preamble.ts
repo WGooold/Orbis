@@ -27,6 +27,7 @@ export function renderBotAgentGuides(input: {
   name: string;
   agentKind: string | null;
   worktreeRoot: string | null;
+  allowApprovalDelegation?: boolean;
   soul: string;
   memory: string;
 }): string {
@@ -48,6 +49,11 @@ export function renderBotAgentGuides(input: {
     "- 向任务卡或电脑上任意在线会话发指令：`./bin/orbis-bot send (--item <itemId> | --runtime <runtimeId> | --session <sessionId>) --prompt \"<补充说明>\"`",
     "- 中止正在执行的会话（不关闭进程、不删工作树）：`./bin/orbis-bot stop (--item <itemId> | --runtime <runtimeId> | --session <sessionId>)`",
     "- 关闭已结束或不再需要的会话（不删工作树）：`./bin/orbis-bot close (--item <itemId> | --runtime <runtimeId> | --session <sessionId>)`",
+    "- 查看等待审批的权限请求：`./bin/orbis-bot approvals [--item <itemId> | --runtime <runtimeId> | --session <sessionId>]`",
+    "- 拒绝子会话单次权限请求（不中止会话）：`./bin/orbis-bot deny (--item <itemId> | --runtime <runtimeId> | --session <sessionId>) [--request <requestId>] --reason \"<拒绝理由>\"`",
+    ...(input.allowApprovalDelegation
+      ? ["- 单次批准子会话权限请求（仅限单次允许，严禁永久授权）：`./bin/orbis-bot approve (--item <itemId> | --runtime <runtimeId> | --session <sessionId>) [--request <requestId>] --reason \"<批准理由>\"`"]
+      : []),
     "- 记录跨项目长期记忆：`./bin/orbis-bot memory add \"<简洁事实或偏好>\"`",
     "- 移除过期记忆：`./bin/orbis-bot memory forget \"<匹配关键词>\"`",
     `- ${wtHint}`,
