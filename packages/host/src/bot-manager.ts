@@ -474,7 +474,7 @@ export class BotManager {
     if (cb.runtimeStatus(ledger.runtimeId, ledger.sessionId) !== "idle") return;
     const outcome = item.status === "completed" ? "已完成" : "执行异常";
     const summaryLine = item.summary ? `\n结果摘要：${item.summary}` : "";
-    const text = `[Orbis Bot 子会话回执] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）${outcome}。${summaryLine}\n请用一两句简洁的话向用户汇报结论。`;
+    const text = `[Orbis Bot 子会话回执] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）${outcome}。${summaryLine}\n如需核对细节可先运行 \`./bin/orbis-bot read --item ${item.id}\`，然后用一两句简洁的话向用户汇报结论（若有阻塞或待拍板项请一并给出简短选项）。`;
     await cb.sendPrompt({ runtimeId: ledger.runtimeId, agentKind: ledger.agentKind, sessionId: ledger.sessionId, text }).catch(() => false);
   }
 
@@ -500,6 +500,57 @@ export class BotManager {
         ? ["No sessions"]
         : sessions.slice(0, 30).map((s) => `- ${s.agentKind} | ${s.status} | ${s.cwd} | ${s.title} (${s.sessionId})`);
       return { ok: true, text: lines.join("\n"), data: sessions };
+    }
+    if (action === "look-around") {
+      const ledger = await this.#loadLedger();
+      const snap = await this.read();
+      const sessions = await cb.listSessions();
+      const externalSessions = sessions.filter(
+        (s) => s.cwd !== this.#homeDir && (!ledger.runtimeId || s.runtimeId !== ledger.runtimeId),
+      );
+      const approvals = cb.listApprovals
+        ? (await cb.listApprovals({})).filter((a) => !ledger.runtimeId || a.runtimeId !== ledger.runtimeId)
+        : [];
+      const needsYouItems = snap.items.filter((i) => i.status === "needs_you");
+      const runningItems = snap.items.filter((i) => i.status === "running");
+      const failedItems = snap.items.filter((i) => i.status === "failed");
+      const trackedRuntimes = new Set(snap.items.map((i) => i.runtimeId).filter(Boolean));
+      const untrackedSessions = externalSessions.filter((s) => !s.runtimeId || !trackedRuntimes.has(s.runtimeId));
+      const lines: string[] = [
+        `[Look Around - 只读巡检] 待审批=${approvals.length}，运行中任务=${runningItems.length}，异常任务=${failedItems.length}，外部未纳管会话=${untrackedSessions.length}`,
+      ];
+      if (approvals.length > 0) {
+        lines.push("## 等待审批");
+        for (const a of approvals.slice(0, 10)) {
+          lines.push(`- [${a.requestId}] ${a.runtimeId}${a.toolName ? ` (${a.toolName})` : ""}: ${a.title}`);
+        }
+      }
+      if (needsYouItems.length > 0 || failedItems.length > 0) {
+        lines.push("## 需关注的任务卡");
+        for (const i of [...needsYouItems, ...failedItems].slice(0, 10)) {
+          lines.push(`- [${i.id}] ${i.title} | ${i.status} | ${i.pendingPrompt ?? i.summary ?? i.cwd}`);
+        }
+      }
+      if (runningItems.length > 0) {
+        lines.push("## 运行中的任务卡");
+        for (const i of runningItems.slice(0, 10)) {
+          lines.push(`- [${i.id}] ${i.title} | ${i.agentKind} | ${i.cwd}`);
+        }
+      }
+      if (untrackedSessions.length > 0) {
+        lines.push("## 电脑上其他活跃会话");
+        for (const s of untrackedSessions.slice(0, 10)) {
+          lines.push(`- ${s.runtimeId ?? s.sessionId} | ${s.agentKind} | ${s.status} | ${s.cwd} | ${s.title}`);
+        }
+      }
+      if (approvals.length === 0 && needsYouItems.length === 0 && failedItems.length === 0 && runningItems.length === 0 && untrackedSessions.length === 0) {
+        lines.push("当前没有待审批、异常或活跃任务。");
+      }
+      return {
+        ok: true,
+        text: lines.join("\n"),
+        data: { approvals, needsYouItems, runningItems, failedItems, untrackedSessions },
+      };
     }
     if (action === "repos") {
       const sessions = await cb.listSessions();

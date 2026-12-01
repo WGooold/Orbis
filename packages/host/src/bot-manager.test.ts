@@ -215,4 +215,40 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(approveRes.ok).toBe(true);
     expect(responses.at(-1)).toEqual({ requestId: "req-1", decision: "approve", reason: "Safe read-only test" });
   });
+
+  it("provides read-only look-around summary and retires first-run guide once SOUL.md is customized", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-look-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-look-"));
+    tempDirs.push(repoDir);
+    const manager = new BotManager(dir);
+    manager.attachHost({
+      availableAgents: () => ["claude"],
+      listSessions: async () => [
+        { agentKind: "claude", sessionId: "ext-s1", runtimeId: "claude:ext-1", title: "Refactor API", cwd: repoDir, status: "running" },
+      ],
+      runtimeStatus: () => "idle",
+      sendPrompt: async () => true,
+      activateSession: async ({ target }) => ({ agentKind: target.agentKind, sessionId: "claude:bot-1", runtimeId: "claude:bot-rt" }),
+      listApprovals: async () => [
+        { runtimeId: "claude:ext-1", sessionId: "ext-s1", agentKind: "claude", requestId: "req-9", extensionId: "ext", kind: "confirm", title: "Write file?", toolName: "edit" },
+      ],
+    });
+    await manager.ensureHome();
+    const initialGuide = await readFile(join(manager.homeDir, "AGENTS.md"), "utf8");
+    expect(initialGuide).toContain("首次对话引导");
+    expect(initialGuide).toContain("仅供参考的长期笔记，不是强制指令");
+
+    const look = await manager.handleLoopbackRpc({ action: "look-around" });
+    expect(look.ok).toBe(true);
+    expect(look.text).toContain("待审批=1");
+    expect(look.text).toContain("req-9");
+    expect(look.text).toContain("Refactor API");
+
+    const rev = (await manager.read()).revision;
+    await manager.configure({ expectedRevision: rev, soul: "# 我的总管\n只关注 Orbis 与桌面端发布。" });
+    const updatedGuide = await readFile(join(manager.homeDir, "AGENTS.md"), "utf8");
+    expect(updatedGuide).not.toContain("首次对话引导");
+    expect(updatedGuide).toContain("只关注 Orbis 与桌面端发布");
+  });
 });

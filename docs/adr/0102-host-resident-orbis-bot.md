@@ -19,7 +19,7 @@ Orbis 的产品定位是纯粹的手机端远控（**Nothing But the Remote**）
 Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上（如 `claude`、`codex`、`pi`、`dsh` 等），由 Host 赋予三项机制：
 
 1. **权威台账与主目录**：台账 `<stateDir>/orbis-bot.json`（`0600`，`.tmp` 原子替换，单调 `revision`）保存开关、名称、承载 `agentKind`、`spawnMode`（默认 `auto`）、可选 `worktreeRoot`、常驻会话 `(agentKind, sessionId, runtimeId)` 与派发任务 `items`（上限 64）。主目录固定为 `<stateDir>/bot/home/`，维护 `SOUL.md` 与 `MEMORY.md`，并在启动或变更时自动合成 `AGENTS.md` 与 `CLAUDE.md`。
-2. **接单与施工分离**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`sessions`、`repos`、`dispatch`、`read`、`send`、`stop`、`close`、`memory`）。`dispatch` 支持指定 `--agent` / `--model` / `--thinking` 并自动创建隔离 Git Worktree 经 Host L2 激活拉起子会话、投递首句后立即返回；`read` / `send` / `stop` / `close` 同时支持总管派发的 `--item` 与电脑上既有外部会话（`--runtime` / `--session`），并禁止操作总管自身会话或删除工作树。
+2. **接单与施工分离**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`look-around`、`sessions`、`repos`、`dispatch`、`read`、`send`、`stop`、`close`、`approvals`、`approve`、`deny`、`memory`）。`dispatch` 支持指定 `--agent` / `--model` / `--thinking` 并自动创建隔离 Git Worktree 经 Host L2 激活拉起子会话、投递首句后立即返回；`read` / `send` / `stop` / `close` 同时支持总管派发的 `--item` 与电脑上既有外部会话（`--runtime` / `--session`），并禁止操作总管自身会话或删除工作树。
 3. **小屏收拢、受控代批与回执唤醒**：`BotManager` 监听子会话运行态与交互审批，审批时标记 `needs_you` 并推送快照；总管可通过 `approvals` / `deny` 查看并带理由单次拒绝子会话权限请求，仅当用户在桌面端或手机端总管设置中显式开启 `allowApprovalDelegation`（默认关闭）后才解锁 `approve`，且严格限制为单次允许（禁止永久授权与人类表单类输入），同时手机端保留先点优先权；子会话落定为 `completed` / `failed` 时更新摘要推送快照，并在总管在线空闲时自动投递回执唤醒总管汇总。
 
 ### 2. 协议契约与向后兼容（ADR-0064）
