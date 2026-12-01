@@ -16,6 +16,138 @@ import UIKit
 final class OrbisUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
+    func testSharedWorkspaceManualRegression() {
+        let app = launch("chat", arguments: ["--preview-shared-workspace", "--preview-reduce-motion"])
+        defer { app.terminate() }
+
+        let entryBtn = app.buttons["chat-shared-workspace"]
+        XCTAssertTrue(entryBtn.waitForExistence(timeout: 8), "共享工作区入口按钮应显示在聊天顶栏")
+        capture("sw-01-chat-entry", app: app)
+
+        // 1. 打开半屏共享工作区（网格视图）
+        entryBtn.tap()
+        XCTAssertTrue(app.staticTexts["共享工作区"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["设计稿"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["orbis"].exists)
+        let imgCard = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "home-preview.png")).firstMatch
+        XCTAssertTrue(imgCard.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["新生成"].exists, "近期文件应展示新生成角标")
+        settle()
+        capture("sw-02-half-grid", app: app)
+
+        // 2. 切换列表视图
+        let listToggle = app.buttons["切换为列表"]
+        XCTAssertTrue(listToggle.waitForExistence(timeout: 3))
+        listToggle.tap()
+        settle()
+        capture("sw-03-list-view", app: app)
+
+        // 3. 展开全屏并测试搜索过滤
+        let expandBtn = app.buttons["展开全屏"]
+        XCTAssertTrue(expandBtn.waitForExistence(timeout: 3))
+        expandBtn.tap()
+        let searchField = app.textFields["搜索当前目录文件"]
+        XCTAssertTrue(searchField.waitForExistence(timeout: 4), "全屏模式应显示目录搜索栏")
+        searchField.tap()
+        searchField.typeText("spec")
+        settle()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "spec.md")).firstMatch.exists)
+        capture("sw-04-fullscreen-search", app: app)
+        // 清空搜索
+        let clearBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "xmark")).firstMatch
+        if clearBtn.exists && clearBtn.isHittable { clearBtn.tap() } else {
+            searchField.tap()
+            searchField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6))
+        }
+        settle()
+
+        // 4. 沉浸式图片预览 + 围绕此文件提问
+        let imgRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "home-preview.png")).firstMatch
+        XCTAssertTrue(imgRow.waitForExistence(timeout: 4))
+        imgRow.tap()
+        let quickAskTrigger = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "围绕此文件提问")).firstMatch
+        XCTAssertTrue(quickAskTrigger.waitForExistence(timeout: 6), "图片预览底部应显示围绕此文件提问快捷栏")
+        settle()
+        capture("sw-05-image-preview", app: app)
+
+        // 5. 展开快捷提问、点选快捷提示词并发送，验证背景回复横幅
+        quickAskTrigger.tap()
+        let chip = app.buttons["检查圆角与阴影"]
+        XCTAssertTrue(chip.waitForExistence(timeout: 4))
+        chip.tap()
+        settle()
+        capture("sw-06-quick-ask", app: app)
+        app.buttons["发送"].tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已发给")).firstMatch.waitForExistence(timeout: 4))
+        // 等待 1.2s 触发模拟后台回复横幅
+        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "wait reply")], timeout: 1.4)
+        capture("sw-07-quick-ask-sent-and-banner", app: app)
+
+        // 6. 返回目录 → Markdown 预览
+        app.buttons["返回目录"].tap()
+        let specRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "spec.md")).firstMatch
+        XCTAssertTrue(specRow.waitForExistence(timeout: 4))
+        specRow.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "半屏轻扫")).firstMatch.waitForExistence(timeout: 5))
+        settle()
+        capture("sw-08-markdown-preview", app: app)
+
+        // 7. 返回目录 → PDF 预览
+        app.buttons["返回目录"].tap()
+        let pdfRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "report.pdf")).firstMatch
+        XCTAssertTrue(pdfRow.waitForExistence(timeout: 4))
+        pdfRow.tap()
+        XCTAssertTrue(app.buttons["返回目录"].waitForExistence(timeout: 4))
+        settle()
+        capture("sw-09-pdf-preview", app: app)
+
+        // 8. 引用当前文件到聊天输入框并返回对话核对 @path
+        let quoteBtn = app.buttons["引用"].firstMatch
+        XCTAssertTrue(quoteBtn.waitForExistence(timeout: 4))
+        quoteBtn.tap()
+        settle()
+        app.buttons["回对话"].tap()
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        let composerText = composer.value as? String ?? ""
+        XCTAssertTrue(composerText.contains("/Projects/design/report.pdf"), "输入框应包含 @ 引用路径，实际: \(composerText)")
+        settle()
+        capture("sw-10-quoted-in-composer", app: app)
+    }
+
+    func testSharedWorkspaceIPadSplitView() {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = launch("chat", arguments: ["--preview-shared-workspace", "--preview-reduce-motion"])
+        defer { app.terminate() }
+
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter().wait(for: [landscape], timeout: 5), .completed)
+
+        let entryBtn = app.buttons["chat-shared-workspace"]
+        XCTAssertTrue(entryBtn.waitForExistence(timeout: 8))
+        entryBtn.tap()
+
+        let wsTitle = app.staticTexts["共享工作区"]
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(wsTitle.waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.exists && composer.isHittable, "iPad 横屏分栏时聊天输入框应与工作区同时可见且可点击")
+        XCTAssertLessThan(composer.frame.maxX, wsTitle.frame.minX + 40, "共享工作区应停靠在右侧分栏")
+        settle()
+        capture("sw-11-ipad-split-view", app: app)
+
+        // 在右侧分栏打开图片预览，验证左侧对话与右侧预览并行工作
+        let imgCard = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "home-preview.png")).firstMatch
+        XCTAssertTrue(imgCard.waitForExistence(timeout: 5))
+        imgCard.tap()
+        XCTAssertTrue(app.buttons["返回目录"].waitForExistence(timeout: 5))
+        XCTAssertTrue(composer.isHittable)
+        settle()
+        capture("sw-12-ipad-split-preview", app: app)
+    }
+
     func testActionFeedbackKeepsTargetsAndCancelsWithoutDispatchInAllAppearances() {
         for dark in [false, true] {
             for reduced in [false, true] {

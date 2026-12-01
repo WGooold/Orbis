@@ -1110,27 +1110,32 @@ struct SharedWorkspaceSheetView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
                     VStack(spacing: 10) {
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(uiImage: uiImg)
-                                .resizable()
-                                .scaledToFit()
-                                .scaleEffect(max(1.0, min(4.0, imageZoom * gestureMagnification)))
-                                .frame(maxWidth: .infinity)
-                                .gesture(
-                                    MagnificationGesture()
-                                        .onChanged { value in
-                                            gestureMagnification = value
+                        GeometryReader { proxy in
+                            let effectiveZoom = max(1.0, min(4.0, imageZoom * gestureMagnification))
+                            ScrollView([.horizontal, .vertical], showsIndicators: effectiveZoom > 1.05) {
+                                Image(uiImage: uiImg)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(
+                                        width: max(1, proxy.size.width * effectiveZoom),
+                                        height: max(1, proxy.size.height * effectiveZoom)
+                                    )
+                                    .gesture(
+                                        MagnificationGesture()
+                                            .onChanged { value in
+                                                gestureMagnification = value
+                                            }
+                                            .onEnded { value in
+                                                imageZoom = max(1.0, min(4.0, imageZoom * value))
+                                                gestureMagnification = 1.0
+                                            }
+                                    )
+                                    .onTapGesture {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
                                         }
-                                        .onEnded { value in
-                                            imageZoom = max(1.0, min(4.0, imageZoom * value))
-                                            gestureMagnification = 1.0
-                                        }
-                                )
-                                .onTapGesture {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
                                     }
-                                }
+                            }
                         }
                         .padding(12)
                         .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
@@ -1171,12 +1176,8 @@ struct SharedWorkspaceSheetView: View {
                         .padding(.horizontal, 16)
                 } else if file.encoding == "utf8" {
                     ScrollView {
-                        if file.isMarkdown && markdownRendered,
-                           let attr = try? AttributedString(markdown: file.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-                            Text(attr)
-                                .font(.orbisBody())
-                                .foregroundStyle(palette.text)
-                                .textSelection(.enabled)
+                        if file.isMarkdown && markdownRendered {
+                            MarkdownMessage(text: file.content, streaming: false)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(16)
                         } else {

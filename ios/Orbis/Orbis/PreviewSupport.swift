@@ -795,10 +795,16 @@ private final class PreviewTransport: OrbisTransport {
                      "sessionConfiguration": ProcessInfo.processInfo.arguments.contains("--preview-permission-options") ? 1 : 0,
                      "agents": launchableDshOnly ? ["pi"] : providerAgents,
                      "launchableAgents": launchableDshOnly ? ["pi", "dsh"] : managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "pi"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"]]
+            var negotiatedFeatures: [String] = []
             if managedDial {
-                let features = ["agent.enablement.v1", "agent.kimiCode", "agent.kimiCodeDesktop"]
-                ready["hostFeatures"] = features
-                ready["deviceFeatures"] = features
+                negotiatedFeatures += ["agent.enablement.v1", "agent.kimiCode", "agent.kimiCodeDesktop"]
+            }
+            if ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+                negotiatedFeatures.append(hostSharedWorkspaceFeature)
+            }
+            if !negotiatedFeatures.isEmpty {
+                ready["hostFeatures"] = negotiatedFeatures
+                ready["deviceFeatures"] = negotiatedFeatures
             }
             receive(ready, "ctl")
             var path: [String: Any] = ["type": "device.path", "path": "relay"]
@@ -1228,6 +1234,82 @@ private final class PreviewTransport: OrbisTransport {
             ] : [["recordId": "preview-log-3", "hostId": "preview-host", "category": "供应商", "severity": "info", "message": "供应商配置读取完成", "at": 1793232000200]]
             receive?(["type": "diagnostics.page", "requestId": object["requestId"]!,
                       "page": ["records": records, "nextCursor": next ? "preview-next" as Any : NSNull(), "truncated": false]], "ctl")
+        } else if object["type"] as? String == "host.shared_workspace.roots.read", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            receive?(["type": "host.shared_workspace.roots.result", "requestId": object["requestId"]!, "ok": true,
+                      "roots": [
+                        ["id": "root-design", "name": "设计稿", "path": "/Projects/design", "enabled": true, "readOnly": false, "available": true],
+                        ["id": "root-orbis", "name": "orbis", "path": "/Projects/orbis", "enabled": true, "readOnly": true, "available": true]
+                      ]], "ctl")
+        } else if object["type"] as? String == "host.shared_workspace.list", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            let rootId = object["rootId"] as? String ?? "root-design"
+            let relPath = object["relPath"] as? String ?? ""
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let entries: [[String: Any]]
+            if rootId == "root-orbis" {
+                entries = [
+                    ["name": "README.md", "relPath": "README.md", "kind": "file", "sizeBytes": 2480, "modifiedAtMs": nowMs - 86_400_000, "mimeType": "text/markdown", "previewKind": "text"]
+                ]
+            } else if relPath == "outputs" {
+                entries = [
+                    ["name": "dark-mode.png", "relPath": "outputs/dark-mode.png", "kind": "file", "sizeBytes": 142_800, "modifiedAtMs": nowMs - 120_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "notes.md", "relPath": "outputs/notes.md", "kind": "file", "sizeBytes": 1260, "modifiedAtMs": nowMs - 300_000, "mimeType": "text/markdown", "previewKind": "text"]
+                ]
+            } else {
+                entries = [
+                    ["name": "outputs", "relPath": "outputs", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 180_000, "previewKind": "none", "itemCount": 2],
+                    ["name": "home-preview.png", "relPath": "home-preview.png", "kind": "file", "sizeBytes": 184_320, "modifiedAtMs": nowMs - 60_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "spec.md", "relPath": "spec.md", "kind": "file", "sizeBytes": 3420, "modifiedAtMs": nowMs - 720_000, "mimeType": "text/markdown", "previewKind": "text"],
+                    ["name": "report.pdf", "relPath": "report.pdf", "kind": "file", "sizeBytes": 48_120, "modifiedAtMs": nowMs - 2_100_000, "mimeType": "application/pdf", "previewKind": "pdf"],
+                    ["name": "SharedWorkspace.swift", "relPath": "SharedWorkspace.swift", "kind": "file", "sizeBytes": 6120, "modifiedAtMs": nowMs - 7_200_000, "mimeType": "text/x-swift", "previewKind": "text"]
+                ]
+            }
+            receive?(["type": "host.shared_workspace.list.result", "requestId": object["requestId"]!, "ok": true, "rootId": rootId, "relPath": relPath, "entries": entries], "ctl")
+        } else if object["type"] as? String == "host.shared_workspace.read_file", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            let rootId = object["rootId"] as? String ?? "root-design"
+            let relPath = object["relPath"] as? String ?? ""
+            let name = (relPath as NSString).lastPathComponent
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if relPath.hasSuffix(".png") {
+                let isDark = relPath.contains("dark")
+                let pngData = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320)).pngData { ctx in
+                    (isDark ? UIColor(red: 0.14, green: 0.15, blue: 0.17, alpha: 1) : UIColor(red: 0.90, green: 0.92, blue: 0.95, alpha: 1)).setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 320))
+                    let cardRect = CGRect(x: 40, y: 40, width: 400, height: 240)
+                    let path = UIBezierPath(roundedRect: cardRect, cornerRadius: 24)
+                    (isDark ? UIColor(red: 0.20, green: 0.22, blue: 0.26, alpha: 1) : UIColor(red: 0.94, green: 0.95, blue: 0.97, alpha: 1)).setFill()
+                    path.fill()
+                    UIColor(red: 0.24, green: 0.48, blue: 0.88, alpha: 1).setFill()
+                    UIBezierPath(roundedRect: CGRect(x: 72, y: 76, width: 120, height: 24), cornerRadius: 12).fill()
+                    UIColor(red: 0.36, green: 0.68, blue: 0.52, alpha: 1).setFill()
+                    UIBezierPath(roundedRect: CGRect(x: 72, y: 124, width: 336, height: 112), cornerRadius: 16).fill()
+                }
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "image/png", "previewKind": "image",
+                          "sizeBytes": pngData.count, "modifiedAtMs": nowMs - 60_000, "encoding": "base64", "content": pngData.base64EncodedString()], "ctl")
+            } else if relPath.hasSuffix(".pdf") {
+                let pdfData = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842)).pdfData { ctx in
+                    for page in 1...2 {
+                        ctx.beginPage()
+                        let title = "Orbis Shared Workspace Review — Page \(page)" as NSString
+                        title.draw(at: CGPoint(x: 48, y: 64), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 22)])
+                        let body = "第 \(page) 页：用于验证移动端共享工作区 PDFKit 原生连续滚动与缩放预览。" as NSString
+                        body.draw(at: CGPoint(x: 48, y: 112), withAttributes: [.font: UIFont.systemFont(ofSize: 15)])
+                    }
+                }
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "application/pdf", "previewKind": "pdf",
+                          "sizeBytes": pdfData.count, "modifiedAtMs": nowMs - 2_100_000, "encoding": "base64", "content": pdfData.base64EncodedString()], "ctl")
+            } else {
+                let text = relPath.hasSuffix(".md")
+                    ? "# 共享工作区设计说明\n\n- **半屏轻扫**：边看聊天边预览电脑产物\n- **沉浸预览**：支持图片双指缩放、PDF 连续翻页、Markdown 渲染\n- **围绕文件提问**：底栏直接 `@path` 发给 Codex，无需切回对话"
+                    : "import SwiftUI\n\nstruct SharedWorkspacePreview {\n    let feature = \"host.shared-workspace.v1\"\n}"
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "text/plain", "previewKind": "text",
+                          "sizeBytes": text.utf8.count, "modifiedAtMs": nowMs - 720_000, "encoding": "utf8", "content": text], "ctl")
+            }
+        } else if object["type"] as? String == "host.shared_workspace.rename", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            receive?(["type": "host.shared_workspace.rename.result", "requestId": object["requestId"]!, "ok": true,
+                      "rootId": object["rootId"] ?? "root-design", "relPath": object["newName"] ?? ""], "ctl")
         } else if object["type"] as? String == "session.browse" {
             let path = object["path"] as? String
             if ProcessInfo.processInfo.arguments.contains("--preview-chat-path-mention") {
@@ -1363,6 +1445,21 @@ private final class PreviewTransport: OrbisTransport {
                     }
                     self.event(["type": "command.result", "commandId": commandId, "ok": true, "status": "success"], runtimeId: runtime)
                     self.commitSent(text: text, clientId: clientId, runtime: runtime)
+                    if ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        let parent = "node-\(self.messages.count + self.sentMessages.count)"
+                        let replyId = "node-\(self.messages.count + self.sentMessages.count + 1)"
+                        let replyMsg = self.message(replyId, role: "assistant", text: "已检查 home-preview.png：圆角 24pt 与外阴影层次一致，可直接进入下一轮。")
+                        self.sentMessages.append(replyMsg)
+                        let base = self.sourceSequence
+                        self.sourceSequence += 1
+                        self.event(["type": "session.patch", "sessionId": self.launchedSessions[runtime] ?? "session-1", "baseSeq": base, "seq": self.sourceSequence,
+                                    "source": ["epoch": "preview-source", "seq": self.sourceSequence, "ready": true],
+                                    "head": ["leafId": replyId], "headCompleteness": "complete",
+                                    "entries": [["entryId": replyId, "parentId": parent, "type": "message", "timestamp": "2026-10-29T00:00:05.000Z", "data": ["message": replyMsg]]],
+                                    "display": ["projectionVersion": 3, "entries": [["displayId": replyId, "entryId": replyId, "kind": "message", "message": replyMsg]]],
+                                    "live": ["complete": true, "messages": [], "tools": []]], runtimeId: runtime)
+                    }
                 }
             } else if type == "slash.execute" {
                 // `--preview-close=slow` confirms /quit after a delay; `fail` rejects it (ADR-0049 §5).
