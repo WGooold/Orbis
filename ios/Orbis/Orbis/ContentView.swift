@@ -407,6 +407,7 @@ private struct NavigationRoot: View, Equatable {
                 }
             }.padding(.horizontal, 20).padding(.top, compactHeight ? 4 : 8).padding(.bottom, compactHeight ? 4 : 12)
                 .frame(maxWidth: 720).frame(maxWidth: .infinity)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("root-bottom-navigation")
                 .anchorPreference(key: FeedbackBottomAnchorKey.self, value: .bounds) { [.init(scope: .root, bounds: $0)] } }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)

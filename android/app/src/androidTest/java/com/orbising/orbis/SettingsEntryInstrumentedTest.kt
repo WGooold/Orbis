@@ -218,10 +218,10 @@ class SettingsEntryInstrumentedTest {
                     StatusScreen(RemoteState(hostId = "host", hostName = "Work"), model, model.pairingStatus(), onBack = {})
                 }
             }
-            compose.onNodeWithText("外观").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-light").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-dark").assertIsDisplayed()
-            compose.onNodeWithTag("appearance-system").assertIsDisplayed()
+            compose.onNodeWithText("外观").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-light").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-dark").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("appearance-system").performScrollTo().assertIsDisplayed()
             compose.onNodeWithTag("settings-language").performScrollTo().assertIsDisplayed()
             assertEquals(orbisMaterialColors(dark).base, surface)
             capture(if (dark) "settings-unified-dark" else "settings-unified-light")
@@ -248,7 +248,7 @@ class SettingsEntryInstrumentedTest {
             capture(if (dark) "settings-dark" else "settings-light")
             compose.onNodeWithText("连接").assertIsDisplayed()
             compose.waitForIdle()
-            compose.onNodeWithText("自动").assertIsDisplayed()
+            compose.onNodeWithText("局域网").assertIsDisplayed()
             compose.runOnIdle { state.value = state.value.copy(path = "relay", pathRttMs = 137L) }
             compose.onNodeWithText("中继").assertIsDisplayed()
             compose.onNodeWithText("Agent 供应商").assertDoesNotExist()

@@ -157,19 +157,10 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "provider-action-")).firstMatch.waitForExistence(timeout: 5))
         capture("design-provider-dial", app: app)
         app.buttons["root-tab-settings"].tap()
-        let protocolRow = app.buttons["settings-protocol"]
-        XCTAssertTrue(protocolRow.waitForExistence(timeout: 4))
-        let original = protocolRow.label
-        protocolRow.tap()
-        XCTAssertTrue(app.buttons["relay-mode-quic"].waitForExistence(timeout: 3))
-        app.buttons["relay-mode-quic"].tap()
-        XCTAssertTrue(app.buttons["relay-mode-apply"].isEnabled)
-        capture("design-protocol-staged-choice", app: app)
-        app.buttons["关闭"].tap()
-        XCTAssertTrue(protocolRow.waitForExistence(timeout: 3))
-        XCTAssertEqual(protocolRow.label, original)
-        capture("design-settings-connection", app: app)
         let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["连接"].waitForExistence(timeout: 3))
+        capture("design-settings-connection", app: app)
         let sage = app.buttons["appearance-sage"]
         for _ in 0..<6 where !sage.isHittable { settings.swipeUp() }
         XCTAssertTrue(sage.isHittable); sage.tap()

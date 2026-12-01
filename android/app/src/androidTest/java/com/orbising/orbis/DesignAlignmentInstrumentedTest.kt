@@ -312,6 +312,9 @@ class DesignAlignmentInstrumentedTest {
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
         val pairing = HostPairing("design-host", "workstation", "pub", "root", relayUrl = "wss://relay.example", deviceId = "fixture-device", credential = "fixture")
         val connection = HostConnection(app, scope, pairing, HostStores(app), { X25519KeyPair.generate() }, {})
+        val mutable = HostConnection::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
+            .get(connection) as kotlinx.coroutines.flow.MutableStateFlow<RemoteState>
+        mutable.value = ready()
         val drafts = SessionDraftStore()
         try {
             compose.setContent { OrbisTheme {
@@ -325,18 +328,16 @@ class DesignAlignmentInstrumentedTest {
             compose.runOnIdle {
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
                 assertNull(connection.state.value.launchPage)
-                assertEquals("斜杠命令只能从当前会话提供的菜单中选择",connection.state.value.error)
+                assertEquals("斜杠命令只能从当前会话提供的菜单中选择",connection.state.value.sessionConfiguration.launchError)
                 assertNull(connection.sendFirstSessionMessage("codex","/Projects/orbis","x".repeat(100_001),"design-host"))
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
-                assertTrue(connection.state.value.error.orEmpty().contains("100000"))
+                assertTrue(connection.state.value.sessionConfiguration.launchError.orEmpty().contains("100000"))
                 // Isolated in-memory ledger fixture: one free slot cannot own both activate and first send.
-                val mutable = HostConnection::class.java.getDeclaredField("mutableState").apply { isAccessible = true }
-                    .get(connection) as kotlinx.coroutines.flow.MutableStateFlow<RemoteState>
                 mutable.value = ready().copy(ledger=OperationLedger(capacity=1))
                 assertNull(connection.sendFirstSessionMessage("codex","/Projects/orbis","valid first message","design-host"))
                 assertTrue(connection.state.value.sessionActivateRequests.isEmpty())
                 assertNull(connection.state.value.launchPage)
-                assertEquals("待发送的消息过多，请稍后重试",connection.state.value.error)
+                assertEquals("待发送的消息过多，请稍后重试",connection.state.value.sessionConfiguration.launchError)
             }
         } finally { scope.coroutineContext[kotlinx.coroutines.Job]?.cancel(); app.dispose() }
     }
@@ -376,9 +377,10 @@ class DesignAlignmentInstrumentedTest {
         } }
         for (value in listOf(358,320)) {
             compose.runOnIdle { width.value=value }
+            compose.onNodeWithTag("settings-connection-group").performScrollTo()
             val connection=compose.onNodeWithTag("settings-connection-group").fetchSemanticsNode().boundsInRoot
             assertEquals(120f,with(density!!) { connection.height.toDp().value },0.6f)
-            compose.onNodeWithTag("settings-language").performScrollTo()
+            compose.onNodeWithTag("settings-language-group").performScrollTo()
             val language=compose.onNodeWithTag("settings-language-group").fetchSemanticsNode().boundsInRoot
             assertEquals(64f,with(density!!) { language.height.toDp().value },0.6f)
             compose.waitForIdle()
