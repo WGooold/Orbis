@@ -2113,5 +2113,19 @@
   "等待审批": "Needs approval",
   "要开启新的总管对话吗？当前对话仍保留在会话目录中。": "Start a new Orbis Bot conversation? The current conversation stays in your session catalog.",
   "允许总管代批权限": "Allow Bot to approve permissions",
-  "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。": "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone."
+  "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。": "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone.",
+  "请求响应较慢，点击重试": "Response is taking longer than expected. Tap to retry",
+  "目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件": "Showing first {1} of {0} items; search to find any file",
+  "当前展示前 {0} 项，可通过搜索查找全部文件": "Showing first {0} items; search to find any file",
+  "搜索当前目录全部文件": "Search all files in this folder",
+  "没有匹配「{0}」的文件": "No files matching \"{0}\"",
+  "文件较大（{0}），为保持对话流畅，请通过分片通道加载": "Large file ({0}); load over chunked transfer to keep chat responsive",
+  "分片加载预览": "Load preview",
+  "正在分片加载 {0} / {1}": "Loading chunks {0} / {1}",
+  "正在准备分片传输…": "Preparing chunked transfer…",
+  "取消加载": "Cancel loading",
+  "分片加载未完成，点击重试": "Chunked load incomplete. Tap to retry",
+  "文件较大，当前仅展示首尾片段": "Large file; showing start and end excerpts",
+  "下载完整文件": "Download full file",
+  "已加入下载队列": "Added to downloads"
 }

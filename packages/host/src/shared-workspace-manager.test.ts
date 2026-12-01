@@ -1,16 +1,21 @@
+import { execFile } from "node:child_process";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
   HOST_FEATURE_SHARED_WORKSPACE,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
+  SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
+  SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
   type SharedWorkspaceRoot,
 } from "@orbis/protocol";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 
+const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -27,7 +32,7 @@ afterEach(async () => {
 });
 
 describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
-  it("validates feature token and read/write/rename protocol messages", () => {
+  it("validates feature token and read/write/rename/query/thumbnail protocol messages", () => {
     expect(HOST_FEATURE_SHARED_WORKSPACE).toBe("host.shared-workspace.v1");
 
     const rootsReq = DeviceE2ePayloadSchema.parse({
@@ -43,8 +48,10 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
       requestId: "req-2",
       rootId: "ws-123",
       relPath: "design",
+      query: "needle",
     });
-    expect(listReq.type).toBe("host.shared_workspace.list");
+    if (listReq.type !== "host.shared_workspace.list") throw new Error("unexpected");
+    expect(listReq.query).toBe("needle");
 
     const readReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.read_file",
@@ -52,8 +59,10 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
       requestId: "req-3",
       rootId: "ws-123",
       relPath: "design/home.png",
+      thumbnailMaxPx: 220,
     });
-    expect(readReq.type).toBe("host.shared_workspace.read_file");
+    if (readReq.type !== "host.shared_workspace.read_file") throw new Error("unexpected");
+    expect(readReq.thumbnailMaxPx).toBe(220);
 
     const writeReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.write_file",
@@ -76,6 +85,39 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
       newName: "final.png",
     });
     expect(renameReq.type).toBe("host.shared_workspace.rename");
+
+    const listRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.list.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-2",
+      ok: true,
+      rootId: "ws-123",
+      relPath: "design",
+      query: "needle",
+      entries: [],
+      totalEntries: 350,
+      truncated: true,
+    });
+    if (listRes.type !== "host.shared_workspace.list.result") throw new Error("unexpected");
+    expect(listRes.totalEntries).toBe(350);
+    expect(listRes.truncated).toBe(true);
+
+    const tooLargeReadRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.read_file.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-3",
+      ok: false,
+      rootId: "ws-123",
+      relPath: "design/huge.pdf",
+      name: "huge.pdf",
+      previewKind: "pdf",
+      sizeBytes: 5 * 1024 * 1024,
+      modifiedAtMs: 1700000000000,
+      tooLarge: true,
+      error: "文件较大，可通过分片通道加载预览",
+    });
+    if (tooLargeReadRes.type !== "host.shared_workspace.read_file.result") throw new Error("unexpected");
+    expect(tooLargeReadRes.tooLarge).toBe(true);
 
     const rootsRes = RelayToDeviceMessageSchema.parse({
       type: "host.shared_workspace.roots.result",
@@ -117,7 +159,7 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
     expect(renameRes.type).toBe("host.shared_workspace.rename.result");
   });
 
-  it("persists roots, counts directory items, reads text/binary files, and blocks traversal/symlink escapes", async () => {
+  it("persists roots, lists sorted entries without child-dir fan-out, reads text/binary files, and blocks traversal/symlink escapes", async () => {
     const stateDir = await makeTempDir("orbis-sw-state-");
     const rootDir = await makeTempDir("orbis-sw-root-");
     const outsideDir = await makeTempDir("orbis-sw-outside-");
@@ -143,13 +185,14 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
     expect(rootsResult.roots).toHaveLength(1);
     expect(rootsResult.roots[0]!.id).toBe(added.id);
 
-    // List root directory: symlink escaping root must be omitted, and directory itemCount populated
+    // List root directory: symlink escaping root must be omitted
     const listRoot = await reloaded.handleList("r-2", added.id, "");
     expect(listRoot.ok).toBe(true);
     expect(listRoot.entries.map(e => e.name)).toEqual(["design", "README.md"]);
     expect(listRoot.entries[0]!.kind).toBe("directory");
-    expect(listRoot.entries[0]!.itemCount).toBe(1);
+    expect(listRoot.entries[0]!.itemCount).toBeUndefined();
     expect(listRoot.entries[1]!.previewKind).toBe("text");
+    expect(listRoot.totalEntries).toBe(2);
 
     // Read UTF-8 text file
     const readText = await reloaded.handleReadFile("r-3", added.id, "README.md");
@@ -175,6 +218,80 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
     // Remove root
     expect(await reloaded.removeRoot(added.id)).toBe(true);
     expect((await reloaded.listRoots({ includeDisabled: true }))).toHaveLength(0);
+  });
+
+  it("caps large directories at 200 items, supports server-side search beyond item 200, excerpts large logs, and guards >1.5MB binaries", async () => {
+    const stateDir = await makeTempDir("orbis-sw-perf-state-");
+    const rootDir = await makeTempDir("orbis-sw-perf-root-");
+    await mkdir(join(rootDir, "many"), { recursive: true });
+
+    await Promise.all(
+      Array.from({ length: 260 }, (_, idx) => {
+        const padded = String(idx + 1).padStart(4, "0");
+        const name = idx === 244 ? `file-${padded}-needle-target.txt` : `file-${padded}.txt`;
+        return writeFile(join(rootDir, "many", name), `entry-${idx + 1}`, "utf8");
+      }),
+    );
+
+    // Oversized binary (> 1.5 MB) and oversized UTF-8 log (> 256 KB)
+    const bigPdf = Buffer.alloc(SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES + 128 * 1024, 0x25);
+    await writeFile(join(rootDir, "large-spec.pdf"), bigPdf);
+
+    const headMarker = "HEAD_LINE_0001_START\n";
+    const middleFiller = "middle-log-entry-0123456789abcdef\n".repeat(12_000);
+    const tailMarker = "\nTAIL_LINE_9999_FINAL\n";
+    await writeFile(join(rootDir, "build.log"), headMarker + middleFiller + tailMarker, "utf8");
+
+    const manager = new SharedWorkspaceManager(stateDir);
+    const root = await manager.addRoot(rootDir, "压测目录");
+
+    const listed = await manager.handleList("p-1", root.id, "many");
+    expect(listed.ok).toBe(true);
+    expect(listed.entries).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
+    expect(listed.totalEntries).toBe(260);
+    expect(listed.truncated).toBe(true);
+    expect(listed.entries.some(e => e.name.includes("needle-target"))).toBe(false);
+
+    // Server-side search finds file #245 beyond the initial 200 slice
+    const searched = await manager.handleList("p-2", root.id, "many", "NEEDLE-TARGET");
+    expect(searched.ok).toBe(true);
+    expect(searched.query).toBe("NEEDLE-TARGET");
+    expect(searched.entries).toHaveLength(1);
+    expect(searched.entries[0]!.name).toBe("file-0245-needle-target.txt");
+    expect(searched.truncated).toBeUndefined();
+
+    // > 1.5 MB binary returns tooLarge: true with metadata instead of blowing up mobile queues
+    const readBigPdf = await manager.handleReadFile("p-3", root.id, "large-spec.pdf");
+    expect(readBigPdf.ok).toBe(false);
+    expect(readBigPdf.tooLarge).toBe(true);
+    expect(readBigPdf.previewKind).toBe("pdf");
+    expect(readBigPdf.sizeBytes).toBe(bigPdf.byteLength);
+    expect(readBigPdf.content).toBeUndefined();
+
+    // > 256 KB text returns instant head+tail excerpt with truncated: true
+    const readLog = await manager.handleReadFile("p-4", root.id, "build.log");
+    expect(readLog.ok).toBe(true);
+    expect(readLog.truncated).toBe(true);
+    expect(readLog.encoding).toBe("utf8");
+    expect(readLog.content).toContain("HEAD_LINE_0001_START");
+    expect(readLog.content).toContain("TAIL_LINE_9999_FINAL");
+    expect(Buffer.byteLength(readLog.content!, "utf8")).toBeLessThan(120 * 1024);
+
+    // On macOS, Host downsamples large raster images when thumbnailMaxPx is requested
+    if (process.platform === "darwin") {
+      const sampleSrc = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/FinderIcon.icns";
+      const bigPng = join(rootDir, "poster.png");
+      await execFileAsync("/usr/bin/sips", ["-z", "1200", "1200", "-s", "format", "png", sampleSrc, "--out", bigPng]).catch(async () => {
+        // Fallback if sample icon path differs: create via python/sips not needed if absent
+      });
+      const exists = await manager.handleList("p-check", root.id, "", "poster.png");
+      if (exists.entries.length === 1) {
+        const thumbRes = await manager.handleReadFile("p-5", root.id, "poster.png", undefined, 220);
+        expect(thumbRes.ok).toBe(true);
+        expect(thumbRes.encoding).toBe("base64");
+        expect(thumbRes.sizeBytes!).toBeLessThan(64 * 1024);
+      }
+    }
   });
 
   it("supports toggling enabled/readOnly, notifies subscribers, and enforces readOnly on write_file and rename", async () => {

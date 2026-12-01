@@ -1,11 +1,15 @@
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { promisify } from "node:util";
 import {
   SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES,
+  SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
   SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES,
-  SHARED_WORKSPACE_HARD_MAX_BYTES,
-  SHARED_WORKSPACE_MAX_LIST_ENTRIES,
+  SHARED_WORKSPACE_MAX_WRITE_BYTES,
+  SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
   type SharedWorkspaceContentEncoding,
   type SharedWorkspaceEntry,
   type SharedWorkspaceListResultMessage,
@@ -17,7 +21,27 @@ import {
   type SharedWorkspaceWriteFileResultMessage,
 } from "@orbis/protocol";
 
+const execFileAsync = promisify(execFile);
+
 export const SHARED_WORKSPACES_FILE = "shared-workspaces.json";
+
+/** Max symlinks probed per directory listing so pathological symlink farms cannot stall Host I/O. */
+const MAX_SYMLINK_PROBES_PER_LIST = 256;
+/** Batch concurrency when stat-ing visible page entries. */
+const STAT_BATCH_CONCURRENCY = 32;
+/** Max source file size eligible for Host-side thumbnail downsampling (16 MB). */
+const MAX_THUMBNAIL_SOURCE_BYTES = 16 * 1024 * 1024;
+/** Small raster images below 96 KB are already tiny enough to send without spawning a resizer. */
+const DIRECT_THUMBNAIL_PASSTHROUGH_BYTES = 96 * 1024;
+/** Fallback ceiling when no OS thumbnailer (`sips`) is available on non-macOS hosts. */
+const FALLBACK_THUMBNAIL_MAX_BYTES = 256 * 1024;
+/** Bounded in-memory LRU for generated thumbnails (~12-25 KB each). */
+const MAX_CACHED_THUMBNAILS = 128;
+/** Max concurrent Host thumbnail resize subprocesses. */
+const MAX_CONCURRENT_THUMBNAIL_JOBS = 2;
+/** Head/tail excerpt sizes when previewing oversized UTF-8 text/log files without loading the whole file. */
+const LARGE_TEXT_HEAD_BYTES = 64 * 1024;
+const LARGE_TEXT_TAIL_BYTES = 32 * 1024;
 
 type PersistedRoot = {
   id: string;
@@ -36,6 +60,12 @@ export type SharedWorkspaceRootPatch = {
   name?: string;
   enabled?: boolean;
   readOnly?: boolean;
+};
+
+type CachedThumbnail = {
+  mimeType: string;
+  base64: string;
+  byteLength: number;
 };
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -103,12 +133,45 @@ function isValidSingleSegmentName(name: string): boolean {
   return true;
 }
 
+async function readLargeTextExcerpt(filePath: string, totalSize: number): Promise<string | null> {
+  const handle = await open(filePath, "r");
+  try {
+    const headLen = Math.min(LARGE_TEXT_HEAD_BYTES, totalSize);
+    const headBuf = Buffer.alloc(headLen);
+    const headRead = await handle.read(headBuf, 0, headLen, 0);
+    const headSlice = headBuf.subarray(0, headRead.bytesRead);
+    if (headSlice.includes(0)) return null;
+
+    const tailOffset = Math.max(headRead.bytesRead, totalSize - LARGE_TEXT_TAIL_BYTES);
+    const tailLen = Math.max(0, totalSize - tailOffset);
+    let tailSlice: Buffer = Buffer.alloc(0);
+    if (tailLen > 0) {
+      const tailBuf = Buffer.alloc(tailLen);
+      const tailRead = await handle.read(tailBuf, 0, tailLen, tailOffset);
+      tailSlice = tailBuf.subarray(0, tailRead.bytesRead);
+      if (tailSlice.includes(0)) return null;
+    }
+
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const headText = decoder.decode(headSlice);
+    if (tailSlice.byteLength === 0) return headText;
+    const omittedKb = Math.max(1, Math.round((tailOffset - headRead.bytesRead) / 1024));
+    const tailText = decoder.decode(tailSlice);
+    return `${headText}\n\n… [文件较大，中间已省略约 ${omittedKb} KB，点击右上角下载可获取完整文件] …\n\n${tailText}`;
+  } finally {
+    await handle.close();
+  }
+}
+
 export class SharedWorkspaceManager {
   readonly #stateFile: string;
   #roots: PersistedRoot[] = [];
   #loaded = false;
   #loadPromise: Promise<void> | undefined;
   readonly #listeners = new Set<(roots: SharedWorkspaceRoot[]) => void>();
+  readonly #thumbnailCache = new Map<string, CachedThumbnail>();
+  #activeThumbJobs = 0;
+  readonly #thumbWaiters: Array<() => void> = [];
 
   constructor(stateDir: string) {
     this.#stateFile = join(stateDir, SHARED_WORKSPACES_FILE);
@@ -119,6 +182,34 @@ export class SharedWorkspaceManager {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  async #withThumbSlot<T>(work: () => Promise<T>): Promise<T> {
+    if (this.#activeThumbJobs >= MAX_CONCURRENT_THUMBNAIL_JOBS) {
+      await new Promise<void>(resolve => {
+        this.#thumbWaiters.push(resolve);
+      });
+    }
+    this.#activeThumbJobs += 1;
+    try {
+      return await work();
+    } finally {
+      this.#activeThumbJobs -= 1;
+      const next = this.#thumbWaiters.shift();
+      next?.();
+    }
+  }
+
+  #rememberThumbnail(key: string, value: CachedThumbnail): void {
+    if (this.#thumbnailCache.has(key)) {
+      this.#thumbnailCache.delete(key);
+    }
+    this.#thumbnailCache.set(key, value);
+    while (this.#thumbnailCache.size > MAX_CACHED_THUMBNAILS) {
+      const oldest = this.#thumbnailCache.keys().next();
+      if (oldest.done) break;
+      this.#thumbnailCache.delete(oldest.value);
+    }
   }
 
   async #notifyChanged(): Promise<void> {
@@ -317,8 +408,17 @@ export class SharedWorkspaceManager {
     }
   }
 
-  async handleList(requestId: string, rootId: string, relPath: string): Promise<SharedWorkspaceListResultMessage> {
+  async handleList(
+    requestId: string,
+    rootId: string,
+    relPath: string,
+    query?: string,
+  ): Promise<SharedWorkspaceListResultMessage> {
     await this.#ensureLoaded();
+    const trimmedQuery = query?.trim().slice(0, 256) ?? "";
+    const lowerQuery = trimmedQuery.toLowerCase();
+    const queryEcho = trimmedQuery ? { query: trimmedQuery } : {};
+
     const root = this.#roots.find(r => r.id === rootId && r.enabled);
     if (!root) {
       return {
@@ -327,6 +427,7 @@ export class SharedWorkspaceManager {
         ok: false,
         rootId,
         relPath,
+        ...queryEcho,
         entries: [],
         error: "未找到对应的共享目录",
       };
@@ -340,6 +441,7 @@ export class SharedWorkspaceManager {
         ok: false,
         rootId,
         relPath,
+        ...queryEcho,
         entries: [],
         error: "路径不合法",
       };
@@ -355,6 +457,7 @@ export class SharedWorkspaceManager {
           ok: false,
           rootId,
           relPath,
+          ...queryEcho,
           entries: [],
           error: "路径超出共享目录范围",
         };
@@ -368,68 +471,97 @@ export class SharedWorkspaceManager {
           ok: false,
           rootId,
           relPath,
+          ...queryEcho,
           entries: [],
           error: "目标不是文件夹",
         };
       }
 
       const dirents = await readdir(targetReal, { withFileTypes: true });
-      const entries: SharedWorkspaceEntry[] = [];
+
+      type Candidate = {
+        name: string;
+        kind: "directory" | "file";
+        statTarget: string;
+        preStat?: import("node:fs").Stats;
+      };
+
+      const candidates: Candidate[] = [];
+      let symlinkProbes = 0;
 
       for (const dirent of dirents) {
-        const entryFull = join(targetReal, dirent.name);
-        let entryReal: string;
-        let entryStat;
-        try {
-          entryReal = await realpath(entryFull);
-          if (!isInsideOrSame(rootReal, entryReal)) continue;
-          entryStat = await stat(entryReal);
-        } catch {
+        if (lowerQuery && !dirent.name.toLowerCase().includes(lowerQuery)) {
           continue;
         }
-
-        const isDir = entryStat.isDirectory();
-        if (!isDir && !entryStat.isFile()) continue;
-
-        const entryRel = [...segments, dirent.name].join("/");
-        if (isDir) {
-          let itemCount: number | undefined;
+        const entryFull = join(targetReal, dirent.name);
+        if (dirent.isDirectory()) {
+          candidates.push({ name: dirent.name, kind: "directory", statTarget: entryFull });
+        } else if (dirent.isFile()) {
+          candidates.push({ name: dirent.name, kind: "file", statTarget: entryFull });
+        } else if (dirent.isSymbolicLink() && symlinkProbes < MAX_SYMLINK_PROBES_PER_LIST) {
+          symlinkProbes += 1;
           try {
-            const subItems = await readdir(entryReal);
-            itemCount = Math.min(subItems.length, 1_000_000);
+            const symReal = await realpath(entryFull);
+            if (!isInsideOrSame(rootReal, symReal)) continue;
+            const symStat = await stat(symReal);
+            if (symStat.isDirectory()) {
+              candidates.push({ name: dirent.name, kind: "directory", statTarget: symReal, preStat: symStat });
+            } else if (symStat.isFile()) {
+              candidates.push({ name: dirent.name, kind: "file", statTarget: symReal, preStat: symStat });
+            }
           } catch {
-            itemCount = undefined;
+            continue;
           }
-          entries.push({
-            name: dirent.name,
-            relPath: entryRel,
-            kind: "directory",
-            sizeBytes: 0,
-            modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
-            previewKind: "none",
-            ...(itemCount !== undefined ? { itemCount } : {}),
-          });
-        } else {
-          const { mimeType, previewKind } = classifyFile(dirent.name);
-          entries.push({
-            name: dirent.name,
-            relPath: entryRel,
-            kind: "file",
-            sizeBytes: Math.max(0, entryStat.size),
-            modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
-            ...(mimeType ? { mimeType } : {}),
-            previewKind,
-          });
         }
       }
 
-      entries.sort((a, b) => {
+      candidates.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
         return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
       });
 
-      const truncated = entries.length > SHARED_WORKSPACE_MAX_LIST_ENTRIES;
-      const bounded = truncated ? entries.slice(0, SHARED_WORKSPACE_MAX_LIST_ENTRIES) : entries;
+      const totalEntries = candidates.length;
+      const truncated = totalEntries > SHARED_WORKSPACE_DEFAULT_LIST_LIMIT;
+      const pageCandidates = truncated ? candidates.slice(0, SHARED_WORKSPACE_DEFAULT_LIST_LIMIT) : candidates;
+
+      // Stat only the visible slice (at most 200 items) in bounded parallel batches, never child directories.
+      const entries: SharedWorkspaceEntry[] = [];
+      for (let offset = 0; offset < pageCandidates.length; offset += STAT_BATCH_CONCURRENCY) {
+        const chunk = pageCandidates.slice(offset, offset + STAT_BATCH_CONCURRENCY);
+        const resolved = await Promise.all(
+          chunk.map(async (candidate): Promise<SharedWorkspaceEntry | null> => {
+            try {
+              const entryStat = candidate.preStat ?? await stat(candidate.statTarget);
+              const entryRel = [...segments, candidate.name].join("/");
+              if (candidate.kind === "directory") {
+                return {
+                  name: candidate.name,
+                  relPath: entryRel,
+                  kind: "directory",
+                  sizeBytes: 0,
+                  modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
+                  previewKind: "none",
+                };
+              }
+              const { mimeType, previewKind } = classifyFile(candidate.name);
+              return {
+                name: candidate.name,
+                relPath: entryRel,
+                kind: "file",
+                sizeBytes: Math.max(0, entryStat.size),
+                modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
+                ...(mimeType ? { mimeType } : {}),
+                previewKind,
+              };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        for (const item of resolved) {
+          if (item !== null) entries.push(item);
+        }
+      }
 
       return {
         type: "host.shared_workspace.list.result",
@@ -437,7 +569,9 @@ export class SharedWorkspaceManager {
         ok: true,
         rootId,
         relPath: segments.join("/"),
-        entries: bounded,
+        ...queryEcho,
+        entries,
+        totalEntries,
         ...(truncated ? { truncated: true } : {}),
       };
     } catch {
@@ -447,10 +581,170 @@ export class SharedWorkspaceManager {
         ok: false,
         rootId,
         relPath,
+        ...queryEcho,
         entries: [],
         error: "目录不可读或已移除",
       };
     }
+  }
+
+  async #readThumbnail(
+    requestId: string,
+    rootId: string,
+    normalizedRel: string,
+    targetReal: string,
+    name: string,
+    mimeType: string | undefined,
+    infoSize: number,
+    modifiedAtMs: number,
+    maxPx: number,
+  ): Promise<SharedWorkspaceReadFileResultMessage> {
+    if (infoSize <= 0 || infoSize > MAX_THUMBNAIL_SOURCE_BYTES) {
+      return {
+        type: "host.shared_workspace.read_file.result",
+        requestId,
+        ok: false,
+        rootId,
+        relPath: normalizedRel,
+        name,
+        ...(mimeType ? { mimeType } : {}),
+        previewKind: "image",
+        sizeBytes: infoSize,
+        modifiedAtMs,
+        tooLarge: true,
+        error: "原图较大，点开可查看完整图片",
+      };
+    }
+
+    const clampedPx = Math.max(64, Math.min(512, Math.round(maxPx)));
+    const cacheKey = `${targetReal}:${modifiedAtMs}:${clampedPx}`;
+    const cached = this.#thumbnailCache.get(cacheKey);
+    if (cached !== undefined) {
+      this.#rememberThumbnail(cacheKey, cached);
+      return {
+        type: "host.shared_workspace.read_file.result",
+        requestId,
+        ok: true,
+        rootId,
+        relPath: normalizedRel,
+        name,
+        mimeType: cached.mimeType,
+        previewKind: "image",
+        sizeBytes: cached.byteLength,
+        modifiedAtMs,
+        encoding: "base64",
+        content: cached.base64,
+      };
+    }
+
+    const ext = extname(name).toLowerCase();
+    // Already compact raster image: return directly with zero subprocess overhead.
+    if (ext !== ".svg" && infoSize <= DIRECT_THUMBNAIL_PASSTHROUGH_BYTES) {
+      const raw = await readFile(targetReal);
+      const resolvedMime = mimeType ?? "image/png";
+      const entry: CachedThumbnail = {
+        mimeType: resolvedMime,
+        base64: raw.toString("base64"),
+        byteLength: raw.byteLength,
+      };
+      this.#rememberThumbnail(cacheKey, entry);
+      return {
+        type: "host.shared_workspace.read_file.result",
+        requestId,
+        ok: true,
+        rootId,
+        relPath: normalizedRel,
+        name,
+        mimeType: resolvedMime,
+        previewKind: "image",
+        sizeBytes: entry.byteLength,
+        modifiedAtMs,
+        encoding: "base64",
+        content: entry.base64,
+      };
+    }
+
+    // macOS built-in `sips` turns multi-MB screenshots/photos into ~12-25 KB JPEGs in ~20ms.
+    if (process.platform === "darwin" && ext !== ".svg") {
+      const tmpOut = join(tmpdir(), `orbis-sw-thumb-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.jpg`);
+      try {
+        const generated = await this.#withThumbSlot(async () => {
+          await execFileAsync(
+            "/usr/bin/sips",
+            ["-Z", String(clampedPx), "-s", "format", "jpeg", "-s", "formatOptions", "72", targetReal, "--out", tmpOut],
+            { timeout: 4_000 },
+          );
+          return await readFile(tmpOut);
+        });
+        if (generated.byteLength > 0 && generated.byteLength <= SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES) {
+          const entry: CachedThumbnail = {
+            mimeType: "image/jpeg",
+            base64: generated.toString("base64"),
+            byteLength: generated.byteLength,
+          };
+          this.#rememberThumbnail(cacheKey, entry);
+          return {
+            type: "host.shared_workspace.read_file.result",
+            requestId,
+            ok: true,
+            rootId,
+            relPath: normalizedRel,
+            name,
+            mimeType: entry.mimeType,
+            previewKind: "image",
+            sizeBytes: entry.byteLength,
+            modifiedAtMs,
+            encoding: "base64",
+            content: entry.base64,
+          };
+        }
+      } catch {
+        // Fall through to compact-file check below.
+      } finally {
+        await rm(tmpOut, { force: true }).catch(() => undefined);
+      }
+    }
+
+    // Non-macOS or unsupported format: only send inline if reasonably small so weak links never clog.
+    if (ext !== ".svg" && infoSize <= FALLBACK_THUMBNAIL_MAX_BYTES) {
+      const raw = await readFile(targetReal);
+      const resolvedMime = mimeType ?? "image/png";
+      const entry: CachedThumbnail = {
+        mimeType: resolvedMime,
+        base64: raw.toString("base64"),
+        byteLength: raw.byteLength,
+      };
+      this.#rememberThumbnail(cacheKey, entry);
+      return {
+        type: "host.shared_workspace.read_file.result",
+        requestId,
+        ok: true,
+        rootId,
+        relPath: normalizedRel,
+        name,
+        mimeType: resolvedMime,
+        previewKind: "image",
+        sizeBytes: entry.byteLength,
+        modifiedAtMs,
+        encoding: "base64",
+        content: entry.base64,
+      };
+    }
+
+    return {
+      type: "host.shared_workspace.read_file.result",
+      requestId,
+      ok: false,
+      rootId,
+      relPath: normalizedRel,
+      name,
+      ...(mimeType ? { mimeType } : {}),
+      previewKind: "image",
+      sizeBytes: infoSize,
+      modifiedAtMs,
+      tooLarge: true,
+      error: "原图较大，点开可查看完整图片",
+    };
   }
 
   async handleReadFile(
@@ -458,6 +752,7 @@ export class SharedWorkspaceManager {
     rootId: string,
     relPath: string,
     requestedMaxBytes?: number,
+    thumbnailMaxPx?: number,
   ): Promise<SharedWorkspaceReadFileResultMessage> {
     await this.#ensureLoaded();
     const root = this.#roots.find(r => r.id === rootId && r.enabled);
@@ -511,24 +806,64 @@ export class SharedWorkspaceManager {
       }
 
       const name = segments.at(-1)!;
+      const normalizedRel = segments.join("/");
+      const modifiedAtMs = Math.max(0, Math.round(info.mtimeMs));
       const { mimeType, previewKind } = classifyFile(name);
+
+      if (thumbnailMaxPx !== undefined && previewKind === "image") {
+        return await this.#readThumbnail(
+          requestId,
+          rootId,
+          normalizedRel,
+          targetReal,
+          name,
+          mimeType,
+          info.size,
+          modifiedAtMs,
+          thumbnailMaxPx,
+        );
+      }
+
       const isTextLike = previewKind === "text" || previewKind === "html";
       const defaultLimit = isTextLike ? SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES : SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES;
-      const limit = Math.min(requestedMaxBytes ?? defaultLimit, SHARED_WORKSPACE_HARD_MAX_BYTES);
+      const limit = Math.min(requestedMaxBytes ?? defaultLimit, SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES);
 
       if (info.size > limit) {
+        // Oversized UTF-8 text/log files: stream only a 96 KB head+tail excerpt so logs open instantly without full download.
+        if (isTextLike && requestedMaxBytes === undefined) {
+          const excerpt = await readLargeTextExcerpt(targetReal, info.size).catch(() => null);
+          if (excerpt !== null) {
+            return {
+              type: "host.shared_workspace.read_file.result",
+              requestId,
+              ok: true,
+              rootId,
+              relPath: normalizedRel,
+              name,
+              ...(mimeType ? { mimeType } : {}),
+              previewKind,
+              sizeBytes: info.size,
+              modifiedAtMs,
+              encoding: "utf8",
+              content: excerpt,
+              truncated: true,
+            };
+          }
+        }
+
         return {
           type: "host.shared_workspace.read_file.result",
           requestId,
           ok: false,
           rootId,
-          relPath: segments.join("/"),
+          relPath: normalizedRel,
           name,
           ...(mimeType ? { mimeType } : {}),
           previewKind,
           sizeBytes: info.size,
-          modifiedAtMs: Math.max(0, Math.round(info.mtimeMs)),
-          error: "文件过大，暂不支持直接预览",
+          modifiedAtMs,
+          tooLarge: true,
+          error: "文件较大，可通过分片通道加载预览",
         };
       }
 
@@ -555,12 +890,12 @@ export class SharedWorkspaceManager {
         requestId,
         ok: true,
         rootId,
-        relPath: segments.join("/"),
+        relPath: normalizedRel,
         name,
         ...(mimeType ? { mimeType } : {}),
         previewKind,
         sizeBytes: buffer.byteLength,
-        modifiedAtMs: Math.max(0, Math.round(info.mtimeMs)),
+        modifiedAtMs,
         encoding,
         content,
         sha256,
@@ -646,7 +981,7 @@ export class SharedWorkspaceManager {
       };
     }
 
-    if (buffer.byteLength > SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES) {
+    if (buffer.byteLength > SHARED_WORKSPACE_MAX_WRITE_BYTES) {
       return {
         type: "host.shared_workspace.write_file.result",
         requestId,
@@ -855,12 +1190,6 @@ export class SharedWorkspaceManager {
       const newRelPath = [...parentSegments, newName].join("/");
       let entry: SharedWorkspaceEntry;
       if (isDir) {
-        let itemCount: number | undefined;
-        try {
-          itemCount = Math.min((await readdir(destPath)).length, 1_000_000);
-        } catch {
-          itemCount = undefined;
-        }
         entry = {
           name: newName,
           relPath: newRelPath,
@@ -868,7 +1197,6 @@ export class SharedWorkspaceManager {
           sizeBytes: 0,
           modifiedAtMs: Math.max(0, Math.round(finalStat.mtimeMs)),
           previewKind: "none",
-          ...(itemCount !== undefined ? { itemCount } : {}),
         };
       } else {
         const { mimeType, previewKind } = classifyFile(newName);

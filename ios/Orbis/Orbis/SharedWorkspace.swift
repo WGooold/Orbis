@@ -93,6 +93,12 @@ struct SharedWorkspaceEntryUi: Identifiable, Equatable {
     }
 }
 
+struct SharedWorkspaceDirectorySnapshot: Equatable {
+    let entries: [SharedWorkspaceEntryUi]
+    let truncated: Bool
+    let totalEntries: Int?
+}
+
 struct SharedWorkspaceFileContentUi: Equatable {
     let rootId: String
     let relPath: String
@@ -101,15 +107,21 @@ struct SharedWorkspaceFileContentUi: Equatable {
     let previewKind: String
     let sizeBytes: Int64
     let modifiedAtMs: Int64
-    let encoding: String // "utf8" | "base64"
+    let encoding: String // "utf8" | "base64" | "none"
     let content: String
     let sha256: String?
+    var truncated: Bool = false
+    var tooLarge: Bool = false
 
     var decodedData: Data? {
-        if encoding == "base64" {
+        switch encoding {
+        case "base64":
             return Data(base64Encoded: content)
+        case "utf8":
+            return content.data(using: .utf8)
+        default:
+            return nil
         }
-        return content.data(using: .utf8)
     }
 
     var isMarkdown: Bool {
@@ -120,6 +132,10 @@ struct SharedWorkspaceFileContentUi: Equatable {
 
 func sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: Int64) -> String {
     "\(rootId):\(relPath):\(modifiedAtMs)"
+}
+
+func sharedWorkspaceDirCacheKey(rootId: String, relPath: String) -> String {
+    "\(rootId)\u{0000}\(relPath)"
 }
 
 func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> SharedWorkspacePlatformImage? {
@@ -164,7 +180,7 @@ private func swInt64(_ any: Any?, default def: Int64 = 0) -> Int64 {
     return def
 }
 
-private func swInt(_ any: Any?) -> Int? {
+func swOptionalInt(_ any: Any?) -> Int? {
     if let v = any as? Int { return v }
     if let v = any as? NSNumber { return v.intValue }
     return nil
@@ -178,14 +194,25 @@ func buildSharedWorkspaceRootsReadMessage(protocolVersion: Int, requestId: Strin
     ]
 }
 
-func buildSharedWorkspaceListMessage(protocolVersion: Int, requestId: String, rootId: String, relPath: String) -> [String: Any] {
-    [
+func buildSharedWorkspaceListMessage(
+    protocolVersion: Int,
+    requestId: String,
+    rootId: String,
+    relPath: String,
+    query: String = ""
+) -> [String: Any] {
+    var payload: [String: Any] = [
         "type": "host.shared_workspace.list",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
         "rootId": rootId,
         "relPath": relPath,
     ]
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+        payload["query"] = String(trimmed.prefix(256))
+    }
+    return payload
 }
 
 func buildSharedWorkspaceReadFileMessage(
@@ -193,7 +220,8 @@ func buildSharedWorkspaceReadFileMessage(
     requestId: String,
     rootId: String,
     relPath: String,
-    maxBytes: Int? = nil
+    maxBytes: Int? = nil,
+    thumbnailMaxPx: Int? = nil
 ) -> [String: Any] {
     var payload: [String: Any] = [
         "type": "host.shared_workspace.read_file",
@@ -204,6 +232,9 @@ func buildSharedWorkspaceReadFileMessage(
     ]
     if let maxBytes {
         payload["maxBytes"] = maxBytes
+    }
+    if let thumbnailMaxPx {
+        payload["thumbnailMaxPx"] = thumbnailMaxPx
     }
     return payload
 }
@@ -274,18 +305,38 @@ func parseSharedWorkspaceEntries(_ raw: [String: Any]) -> [SharedWorkspaceEntryU
             modifiedAtMs: swInt64(item["modifiedAtMs"]),
             mimeType: item["mimeType"] as? String,
             previewKind: item["previewKind"] as? String ?? "none",
-            itemCount: swInt(item["itemCount"])
+            itemCount: swOptionalInt(item["itemCount"])
         )
     }
 }
 
 func parseSharedWorkspaceFileContent(_ raw: [String: Any]) -> SharedWorkspaceFileContentUi? {
-    guard let ok = raw["ok"] as? Bool, ok,
-          let rootId = raw["rootId"] as? String,
-          let relPath = raw["relPath"] as? String,
-          let encoding = raw["encoding"] as? String,
-          let content = raw["content"] as? String else { return nil }
+    let ok = raw["ok"] as? Bool ?? false
+    let tooLarge = raw["tooLarge"] as? Bool ?? false
+    guard let rootId = raw["rootId"] as? String,
+          let relPath = raw["relPath"] as? String else { return nil }
     let name = (raw["name"] as? String) ?? (relPath.split(separator: "/").last.map(String.init) ?? relPath)
+
+    if !ok {
+        guard tooLarge else { return nil }
+        return SharedWorkspaceFileContentUi(
+            rootId: rootId,
+            relPath: relPath,
+            name: name,
+            mimeType: raw["mimeType"] as? String,
+            previewKind: raw["previewKind"] as? String ?? "none",
+            sizeBytes: swInt64(raw["sizeBytes"]),
+            modifiedAtMs: swInt64(raw["modifiedAtMs"]),
+            encoding: "none",
+            content: "",
+            sha256: nil,
+            truncated: false,
+            tooLarge: true
+        )
+    }
+
+    guard let encoding = raw["encoding"] as? String,
+          let content = raw["content"] as? String else { return nil }
     return SharedWorkspaceFileContentUi(
         rootId: rootId,
         relPath: relPath,
@@ -296,7 +347,9 @@ func parseSharedWorkspaceFileContent(_ raw: [String: Any]) -> SharedWorkspaceFil
         modifiedAtMs: swInt64(raw["modifiedAtMs"]),
         encoding: encoding,
         content: content,
-        sha256: raw["sha256"] as? String
+        sha256: raw["sha256"] as? String,
+        truncated: raw["truncated"] as? Bool ?? false,
+        tooLarge: false
     )
 }
 
@@ -391,17 +444,40 @@ private struct SharedWorkspaceDetentDriver: UIViewControllerRepresentable {
 /// Three-state Shared File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
 struct SharedWorkspaceSheetView: View {
     @ObservedObject var connection: HostConnection
+    @ObservedObject private var transfers: FileTransfers
     let agentKind: String?
     let runtimeStatus: String
     @Binding var fullScreen: Bool
-    var isDockedSplit: Bool = false
+    var isDockedSplit: Bool
     let onQuickAsk: (String) -> Void
     let onInsertReference: (String) -> Void
     let onClose: () -> Void
 
+    init(
+        connection: HostConnection,
+        agentKind: String?,
+        runtimeStatus: String,
+        fullScreen: Binding<Bool>,
+        isDockedSplit: Bool = false,
+        onQuickAsk: @escaping (String) -> Void,
+        onInsertReference: @escaping (String) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.connection = connection
+        self._transfers = ObservedObject(wrappedValue: connection.transfers)
+        self.agentKind = agentKind
+        self.runtimeStatus = runtimeStatus
+        self._fullScreen = fullScreen
+        self.isDockedSplit = isDockedSplit
+        self.onQuickAsk = onQuickAsk
+        self.onInsertReference = onInsertReference
+        self.onClose = onClose
+    }
+
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAccent) private var envAccent
     @State private var searchText = ""
+    @State private var hadRemoteSearch = false
     @FocusState private var searchFocused: Bool
     @State private var isGridView = true
     @State private var quickAskExpanded = false
@@ -414,6 +490,8 @@ struct SharedWorkspaceSheetView: View {
     @State private var hasUnreadReply = false
     @State private var lastObservedWorking = false
     @State private var lastObservedMessageCount = 0
+    @State private var downloadedPreviewData: Data?
+    @State private var loadedLocalPath: String?
 
     // Upload & Rename states
     @State private var uploadPhotoOpen = false
@@ -428,6 +506,10 @@ struct SharedWorkspaceSheetView: View {
     private var agentDisplayTitle: String { agentTitle(agentKind) }
     private var isAgentWorking: Bool {
         ["running", "compacting", "starting", "background"].contains(runtimeStatus)
+    }
+
+    private var folderIdentity: String {
+        "\(connection.sharedWorkspaceCurrentRootId ?? "")\u{0000}\(connection.sharedWorkspaceCurrentRelPath)"
     }
 
     private var filteredEntries: [SharedWorkspaceEntryUi] {
@@ -464,7 +546,7 @@ struct SharedWorkspaceSheetView: View {
                     .padding(.vertical, 12)
                     .orbisModalSurface(radius: OrbisRadius.control)
                     .padding(.horizontal, 20)
-                    .padding(.bottom, 20)
+                    .padding(.bottom, connection.sharedWorkspacePreviewFile != nil ? 82 : 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -472,6 +554,23 @@ struct SharedWorkspaceSheetView: View {
             lastObservedWorking = isAgentWorking
             lastObservedMessageCount = connection.messages.count
             connection.refreshSharedWorkspaceRoots()
+        }
+        .onChange(of: folderIdentity) { _, _ in
+            searchText = ""
+            hadRemoteSearch = false
+        }
+        .task(id: "\(folderIdentity)\u{0000}\(searchText)") {
+            guard let root = activeRoot else { return }
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+                guard !Task.isCancelled else { return }
+                hadRemoteSearch = true
+                connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
+            } else if hadRemoteSearch {
+                hadRemoteSearch = false
+                connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: "")
+            }
         }
         .onChange(of: isAgentWorking) { wasWorking, nowWorking in
             if nowWorking {
@@ -528,7 +627,8 @@ struct SharedWorkspaceSheetView: View {
 
     private func refreshCurrentFolderSilently() {
         guard let root = activeRoot else { return }
-        connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath)
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
     }
 
     private func joinedRelPath(_ dirRel: String, _ name: String) -> String {
@@ -566,6 +666,26 @@ struct SharedWorkspaceSheetView: View {
         }
     }
 
+    @ViewBuilder
+    private var truncationFooter: some View {
+        if connection.sharedWorkspaceTruncated && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let count = connection.sharedWorkspaceEntries.count
+            let text: String = {
+                if let total = connection.sharedWorkspaceTotalEntries, total > count {
+                    return L10n.tr("目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件", total, count)
+                }
+                return L10n.tr("当前展示前 {0} 项，可通过搜索查找全部文件", count)
+            }()
+            Text(text)
+                .font(.orbisCaption().monospacedDigit())
+                .foregroundStyle(palette.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+        }
+    }
+
     // MARK: - Browser View
 
     private var browserView: some View {
@@ -581,6 +701,10 @@ struct SharedWorkspaceSheetView: View {
                             Text(L10n.tr(root.readOnly ? "仅查看" : "可读写"))
                                 .font(.orbisCaption(.medium))
                                 .foregroundStyle(root.readOnly ? palette.secondary : accent)
+                        }
+                        if connection.sharedWorkspaceLoading && !connection.sharedWorkspaceEntries.isEmpty {
+                            ProgressView()
+                                .controlSize(.mini)
                         }
                     }
                     Text(L10n.tr("电脑已授权的共享文件夹"))
@@ -666,7 +790,7 @@ struct SharedWorkspaceSheetView: View {
                 }
             }
 
-            // Breadcrumb + View Mode Toggle + Refresh
+            // Breadcrumb + View Mode Toggle
             if let root = activeRoot {
                 HStack(spacing: 6) {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -716,16 +840,19 @@ struct SharedWorkspaceSheetView: View {
                 .padding(.horizontal, 16)
             }
 
-            // Search Bar (visible in full-screen or iPad docked split)
-            if fullScreen || isDockedSplit {
+            // Search Bar (visible in full-screen, iPad docked split, or truncated directories)
+            if fullScreen || isDockedSplit || connection.sharedWorkspaceTruncated || !searchText.isEmpty {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 14))
                         .foregroundStyle(palette.secondary)
-                    TextField(L10n.tr("搜索当前目录文件"), text: $searchText)
-                        .font(.orbisLabel())
-                        .foregroundStyle(palette.text)
-                        .focused($searchFocused)
+                    TextField(
+                        connection.sharedWorkspaceTruncated ? L10n.tr("搜索当前目录全部文件") : L10n.tr("搜索当前目录文件"),
+                        text: $searchText
+                    )
+                    .font(.orbisLabel())
+                    .foregroundStyle(palette.text)
+                    .focused($searchFocused)
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
@@ -767,7 +894,7 @@ struct SharedWorkspaceSheetView: View {
             }
 
             // Main File Area
-            if let err = connection.sharedWorkspaceError, !err.isEmpty {
+            if let err = connection.sharedWorkspaceError, !err.isEmpty, connection.sharedWorkspaceEntries.isEmpty {
                 VStack(spacing: 12) {
                     Text(err)
                         .font(.orbisLabel())
@@ -775,7 +902,8 @@ struct SharedWorkspaceSheetView: View {
                         .multilineTextAlignment(.center)
                     OrbisTextButton(title: L10n.tr("重试"), symbol: "arrow.clockwise") {
                         if let root = activeRoot {
-                            connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath)
+                            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
                         } else {
                             connection.refreshSharedWorkspaceRoots()
                         }
@@ -801,28 +929,42 @@ struct SharedWorkspaceSheetView: View {
                         .padding(.bottom, 24)
                 }
             } else if filteredEntries.isEmpty {
-                OrbisEmptyState(symbol: "doc.text.magnifyingglass", title: L10n.tr("当前目录没有文件"))
+                let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if connection.sharedWorkspaceLoading {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    OrbisEmptyState(
+                        symbol: "doc.text.magnifyingglass",
+                        title: trimmed.isEmpty ? L10n.tr("当前目录没有文件") : L10n.tr("没有匹配「{0}」的文件", trimmed)
+                    )
+                }
             } else {
                 ScrollView {
-                    if isGridView {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
-                            ForEach(filteredEntries) { entry in
-                                gridCard(entry: entry)
+                    VStack(spacing: 8) {
+                        if isGridView {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                                ForEach(filteredEntries) { entry in
+                                    gridCard(entry: entry)
+                                }
                             }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .padding(.bottom, 20)
-                    } else {
-                        LazyVStack(spacing: 10) {
-                            ForEach(filteredEntries) { entry in
-                                listRow(entry: entry)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
+                        } else {
+                            LazyVStack(spacing: 10) {
+                                ForEach(filteredEntries) { entry in
+                                    listRow(entry: entry)
+                                }
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 6)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                        .padding(.bottom, 20)
+
+                        truncationFooter
                     }
+                    .padding(.bottom, 20)
                 }
             }
         }
@@ -831,6 +973,16 @@ struct SharedWorkspaceSheetView: View {
     private func entryIconName(_ entry: SharedWorkspaceEntryUi) -> String {
         if entry.isDirectory { return "folder.fill" }
         switch entry.previewKind {
+        case "image": return "photo"
+        case "pdf": return "doc.richtext"
+        case "html": return "globe"
+        case "text": return "chevron.left.forwardslash.chevron.right"
+        default: return "doc"
+        }
+    }
+
+    private func previewIconName(_ kind: String) -> String {
+        switch kind {
         case "image": return "photo"
         case "pdf": return "doc.richtext"
         case "html": return "globe"
@@ -926,7 +1078,7 @@ struct SharedWorkspaceSheetView: View {
                     .truncationMode(.middle)
 
                 Text(entrySubtitle(entry))
-                    .font(.orbisCaption())
+                    .font(.orbisCaption().monospacedDigit())
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
@@ -990,7 +1142,7 @@ struct SharedWorkspaceSheetView: View {
                             }
                         }
                         Text(entrySubtitle(entry))
-                            .font(.orbisCaption())
+                            .font(.orbisCaption().monospacedDigit())
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
@@ -1038,6 +1190,8 @@ struct SharedWorkspaceSheetView: View {
             imageZoom = 1.0
             gestureMagnification = 1.0
             markdownRendered = true
+            downloadedPreviewData = nil
+            loadedLocalPath = nil
             connection.readSharedWorkspaceFile(rootId: root.id, relPath: entry.relPath)
         }
     }
@@ -1064,11 +1218,20 @@ struct SharedWorkspaceSheetView: View {
         let currentIdx = siblingImages.firstIndex(where: { $0.relPath == file.relPath })
         let relTime = formatSharedWorkspaceRelativeTime(file.modifiedAtMs)
         let metaLine = relTime.isEmpty ? formatSharedFileSize(file.sizeBytes) : "\(formatSharedFileSize(file.sizeBytes))  \(relTime)"
+        let fullHostPath = activeRoot?.fullHostPath(for: file.relPath)
+        let downloadTask = fullHostPath.flatMap { path in
+            transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == path })
+        }
+        let effectiveData: Data? = (loadedLocalPath != nil && loadedLocalPath == downloadTask?.localPath ? downloadedPreviewData : nil)
+            ?? file.decodedData
 
         return VStack(spacing: 8) {
             // Top bar
             HStack(spacing: 6) {
                 OrbisIconButton(symbol: "arrow.left", label: L10n.tr("返回目录"), compact: true) {
+                    feedbackMessage = nil
+                    downloadedPreviewData = nil
+                    loadedLocalPath = nil
                     connection.clearSharedWorkspacePreview()
                     quickAskExpanded = false
                 }
@@ -1080,13 +1243,13 @@ struct SharedWorkspaceSheetView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(metaLine)
-                        .font(.orbisCaption(mono: true))
+                        .font(.orbisCaption(mono: true).monospacedDigit())
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
 
-                if file.isMarkdown && file.encoding == "utf8" {
+                if file.isMarkdown && (file.encoding == "utf8" || effectiveData != nil) {
                     OrbisIconButton(
                         symbol: markdownRendered ? "chevron.left.forwardslash.chevron.right" : "doc.richtext",
                         label: markdownRendered ? L10n.tr("查看源码") : L10n.tr("渲染预览"),
@@ -1097,12 +1260,19 @@ struct SharedWorkspaceSheetView: View {
                     }
                 }
 
-                if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
+                if file.previewKind == "image", let data = effectiveData, let uiImg = UIImage(data: data) {
                     OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("保存到相册"), tint: accent, compact: true) {
                         UIImageWriteToSavedPhotosAlbum(uiImg, nil, nil, nil)
                         showTransientFeedback(L10n.tr("已保存到相册"))
                     }
                 } else if file.encoding == "utf8" {
+                    if file.truncated, let hostPath = fullHostPath {
+                        OrbisIconButton(symbol: "arrow.down.circle", label: L10n.tr("下载完整文件"), tint: accent, compact: true) {
+                            if transfers.download(path: hostPath, displayName: file.name) {
+                                showTransientFeedback(L10n.tr("已加入下载队列"))
+                            }
+                        }
+                    }
                     OrbisCopyButton(label: L10n.tr("复制"), size: 36) {
                         file.content
                     }
@@ -1121,7 +1291,80 @@ struct SharedWorkspaceSheetView: View {
                     }
                     .padding(.horizontal, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if file.previewKind == "image", let data = file.decodedData, let uiImg = UIImage(data: data) {
+                } else if file.tooLarge && effectiveData == nil {
+                    let status = downloadTask?.status ?? ""
+                    let isTransferring = ["queued", "downloading", "verifying"].contains(status)
+                    let totalBytes = max(downloadTask?.size ?? 0, file.sizeBytes)
+                    let receivedBytes = downloadTask?.received ?? 0
+
+                    VStack(spacing: 14) {
+                        Image(systemName: previewIconName(file.previewKind))
+                            .font(.system(size: 34))
+                            .foregroundStyle(accent)
+
+                        Text(L10n.tr("文件较大（{0}），为保持对话流畅，请通过分片通道加载", formatSharedFileSize(file.sizeBytes)))
+                            .font(.orbisLabel())
+                            .foregroundStyle(palette.text)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 12)
+
+                        if isTransferring {
+                            VStack(spacing: 8) {
+                                if totalBytes > 0 && receivedBytes > 0 {
+                                    ProgressView(value: Double(min(receivedBytes, totalBytes)), total: Double(totalBytes))
+                                        .tint(accent)
+                                    Text(L10n.tr("正在分片加载 {0} / {1}", formatSharedFileSize(receivedBytes), formatSharedFileSize(totalBytes)))
+                                        .font(.orbisCaption(mono: true).monospacedDigit())
+                                        .foregroundStyle(palette.secondary)
+                                } else {
+                                    ProgressView()
+                                    Text(L10n.tr("正在准备分片传输…"))
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(palette.secondary)
+                                }
+                            }
+                            .frame(maxWidth: 240)
+
+                            if let task = downloadTask {
+                                OrbisTextButton(title: L10n.tr("取消加载"), tint: palette.secondary) {
+                                    transfers.cancel(task.id)
+                                }
+                            }
+                        } else if status == "completed", let localPath = downloadTask?.localPath, file.previewKind == "none" {
+                            ShareLink(item: URL(fileURLWithPath: localPath)) {
+                                Text(L10n.tr("下载到手机"))
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 16)
+                                    .frame(minHeight: 44)
+                                    .neuSurface(radius: OrbisRadius.control, intensity: 0.45, concentric: false)
+                            }
+                        } else {
+                            if status == "failed" {
+                                Text(downloadTask?.error ?? L10n.tr("分片加载未完成，点击重试"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.error)
+                                    .multilineTextAlignment(.center)
+                            }
+                            if let hostPath = fullHostPath {
+                                let buttonTitle = ["image", "pdf", "text", "html"].contains(file.previewKind)
+                                    ? L10n.tr("分片加载预览")
+                                    : L10n.tr("下载到手机")
+                                OrbisTextButton(title: buttonTitle, symbol: "arrow.down.circle", tint: accent) {
+                                    if let failedTask = downloadTask, ["failed", "paused", "cancelled"].contains(failedTask.status) {
+                                        transfers.restart(failedTask.id)
+                                    } else if transfers.download(path: hostPath, displayName: file.name), file.previewKind == "none" {
+                                        showTransientFeedback(L10n.tr("已加入下载队列"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
+                    .padding(.horizontal, 16)
+                } else if file.previewKind == "image", let data = effectiveData, let uiImg = downsampleSharedWorkspaceThumbnail(data: data, maxPixelSize: 2048) ?? UIImage(data: data) {
                     VStack(spacing: 10) {
                         GeometryReader { proxy in
                             let effectiveZoom = max(1.0, min(4.0, imageZoom * gestureMagnification))
@@ -1158,17 +1401,21 @@ struct SharedWorkspaceSheetView: View {
                                 OrbisTextButton(title: L10n.tr("上一张")) {
                                     let prev = siblingImages[idx - 1]
                                     imageZoom = 1.0
+                                    downloadedPreviewData = nil
+                                    loadedLocalPath = nil
                                     connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: prev.relPath)
                                 }
                                 .disabled(idx <= 0)
 
                                 Text("\(idx + 1) / \(siblingImages.count)")
-                                    .font(.orbisCaption(mono: true))
+                                    .font(.orbisCaption(mono: true).monospacedDigit())
                                     .foregroundStyle(palette.secondary)
 
                                 OrbisTextButton(title: L10n.tr("下一张")) {
                                     let next = siblingImages[idx + 1]
                                     imageZoom = 1.0
+                                    downloadedPreviewData = nil
+                                    loadedLocalPath = nil
                                     connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: next.relPath)
                                 }
                                 .disabled(idx >= siblingImages.count - 1)
@@ -1182,33 +1429,74 @@ struct SharedWorkspaceSheetView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                } else if file.previewKind == "pdf", let data = file.decodedData {
+                } else if file.previewKind == "pdf", let data = effectiveData {
                     SharedWorkspacePDFView(data: data)
                         .padding(8)
                         .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
                         .padding(.horizontal, 16)
-                } else if file.encoding == "utf8" {
-                    ScrollView {
-                        if file.isMarkdown && markdownRendered {
-                            MarkdownMessage(text: file.content, streaming: false)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(16)
-                        } else {
-                            Text(file.content)
-                                .font(.orbisLabel(mono: true))
-                                .foregroundStyle(palette.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(14)
+                } else if file.encoding == "utf8" || (["text", "html"].contains(file.previewKind) && effectiveData != nil) {
+                    let displayText = (loadedLocalPath != nil ? effectiveData.flatMap { String(data: $0, encoding: .utf8) } : nil) ?? file.content
+                    VStack(spacing: 8) {
+                        if file.truncated && loadedLocalPath == nil {
+                            HStack {
+                                Text(L10n.tr("文件较大，当前仅展示首尾片段"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.secondary)
+                                Spacer()
+                                if let hostPath = fullHostPath {
+                                    Button(L10n.tr("下载完整文件")) {
+                                        if transfers.download(path: hostPath, displayName: file.name) {
+                                            showTransientFeedback(L10n.tr("已加入下载队列"))
+                                        }
+                                    }
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(accent)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 20)
                         }
+
+                        ScrollView {
+                            if file.isMarkdown && markdownRendered {
+                                MarkdownMessage(text: displayText, streaming: false)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(16)
+                            } else {
+                                Text(displayText)
+                                    .font(.orbisLabel(mono: true))
+                                    .foregroundStyle(palette.text)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(14)
+                            }
+                        }
+                        .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
+                        .padding(.horizontal, 16)
                     }
-                    .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
-                    .padding(.horizontal, 16)
                 } else {
                     OrbisEmptyState(symbol: "doc", title: L10n.tr("暂不支持直接预览此文件类型"))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: "\(file.rootId):\(file.relPath):\(downloadTask?.status ?? ""):\(downloadTask?.localPath ?? "")") {
+                guard file.tooLarge,
+                      ["image", "pdf", "text", "html"].contains(file.previewKind),
+                      downloadTask?.status == "completed",
+                      let localPath = downloadTask?.localPath,
+                      loadedLocalPath != localPath else { return }
+                let loaded: Data? = await Task.detached(priority: .userInitiated) {
+                    let url = URL(fileURLWithPath: localPath)
+                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: localPath),
+                          let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+                          fileSize <= 32 * 1024 * 1024 else { return nil }
+                    return try? Data(contentsOf: url)
+                }.value
+                if let loaded {
+                    downloadedPreviewData = loaded
+                    loadedLocalPath = localPath
+                }
+            }
 
             // Bottom Lightweight Quick-Chat Dock ("围绕此文件提问")
             VStack(spacing: 10) {

@@ -986,6 +986,8 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsSharedWorkspace = false
     @Published private(set) var sharedWorkspaceRoots: [SharedWorkspaceRootUi] = []
     @Published private(set) var sharedWorkspaceEntries: [SharedWorkspaceEntryUi] = []
+    @Published private(set) var sharedWorkspaceTruncated = false
+    @Published private(set) var sharedWorkspaceTotalEntries: Int?
     @Published private(set) var sharedWorkspaceCurrentRootId: String?
     @Published private(set) var sharedWorkspaceCurrentRelPath = ""
     @Published private(set) var sharedWorkspaceLoading = false
@@ -995,8 +997,16 @@ final class HostConnection: ObservableObject {
     @Published private(set) var sharedWorkspacePreviewLoading = false
     @Published private(set) var sharedWorkspaceHighlightedRelPath: String?
     @Published private(set) var sharedWorkspaceThumbnails: [String: SharedWorkspacePlatformImage] = [:]
+    private var sharedWorkspaceSearchQuery = ""
+    private var sharedWorkspaceDirectoryCache: [String: SharedWorkspaceDirectorySnapshot] = [:]
+    private var sharedWorkspaceDirectoryCacheOrder: [String] = []
     private var sharedWorkspaceThumbnailOrder: [String] = []
     private var sharedWorkspaceThumbnailRequests: [String: String] = [:]
+    private var sharedWorkspaceThumbnailQueue: [(key: String, rootId: String, relPath: String)] = []
+    private var sharedWorkspaceRootsReqId: String?
+    private var sharedWorkspaceListReqId: String?
+    private var sharedWorkspaceReadReqId: String?
+    private var sharedWorkspaceMutateReqId: String?
     private func resetHostResources() {
         supportsHostResources = false
         resourceSnapshot = nil
@@ -1007,6 +1017,8 @@ final class HostConnection: ObservableObject {
         supportsSharedWorkspace = false
         sharedWorkspaceRoots = []
         sharedWorkspaceEntries = []
+        sharedWorkspaceTruncated = false
+        sharedWorkspaceTotalEntries = nil
         sharedWorkspaceCurrentRootId = nil
         sharedWorkspaceCurrentRelPath = ""
         sharedWorkspaceLoading = false
@@ -1016,8 +1028,16 @@ final class HostConnection: ObservableObject {
         sharedWorkspacePreviewLoading = false
         sharedWorkspaceHighlightedRelPath = nil
         sharedWorkspaceThumbnails = [:]
+        sharedWorkspaceSearchQuery = ""
+        sharedWorkspaceDirectoryCache = [:]
+        sharedWorkspaceDirectoryCacheOrder = []
         sharedWorkspaceThumbnailOrder = []
         sharedWorkspaceThumbnailRequests = [:]
+        sharedWorkspaceThumbnailQueue = []
+        sharedWorkspaceRootsReqId = nil
+        sharedWorkspaceListReqId = nil
+        sharedWorkspaceReadReqId = nil
+        sharedWorkspaceMutateReqId = nil
         supportsHostBot = false
         botSnapshot = nil
         botBusy = false
@@ -4639,8 +4659,11 @@ final class HostConnection: ObservableObject {
             resourceError = ok ? nil : ((message["error"] as? String) ?? L10n.tr("操作未完成，请稍后重试"))
         case "host.shared_workspace.roots.result":
             guard channel != nil else { return }
-            sharedWorkspaceLoading = false
             let requestId = message["requestId"] as? String ?? ""
+            if requestId != "push", sharedWorkspaceRootsReqId == requestId {
+                sharedWorkspaceRootsReqId = nil
+            }
+            sharedWorkspaceLoading = false
             let ok = message["ok"] as? Bool ?? false
             if ok {
                 let roots = parseSharedWorkspaceRoots(message)
@@ -4651,7 +4674,7 @@ final class HostConnection: ObservableObject {
                 }
                 if let current = sharedWorkspaceCurrentRootId, roots.contains(where: { $0.id == current }) {
                     if requestId != "push" || sharedWorkspaceEntries.isEmpty {
-                        listSharedWorkspace(rootId: current, relPath: sharedWorkspaceCurrentRelPath)
+                        listSharedWorkspace(rootId: current, relPath: sharedWorkspaceCurrentRelPath, query: sharedWorkspaceSearchQuery)
                     }
                 } else if let first = roots.first {
                     listSharedWorkspace(rootId: first.id, relPath: "")
@@ -4659,19 +4682,50 @@ final class HostConnection: ObservableObject {
                     sharedWorkspaceCurrentRootId = nil
                     sharedWorkspaceCurrentRelPath = ""
                     sharedWorkspaceEntries = []
+                    sharedWorkspaceTruncated = false
+                    sharedWorkspaceTotalEntries = nil
                 }
             } else {
                 sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("无法读取共享文件夹")
             }
         case "host.shared_workspace.list.result":
             guard channel != nil else { return }
+            let reqId = message["requestId"] as? String ?? ""
+            if let active = sharedWorkspaceListReqId, !reqId.isEmpty, reqId != active {
+                return
+            }
+            if reqId == sharedWorkspaceListReqId {
+                sharedWorkspaceListReqId = nil
+            }
             sharedWorkspaceLoading = false
             let ok = message["ok"] as? Bool ?? false
             if ok {
-                sharedWorkspaceCurrentRootId = message["rootId"] as? String ?? sharedWorkspaceCurrentRootId
-                sharedWorkspaceCurrentRelPath = message["relPath"] as? String ?? ""
-                sharedWorkspaceEntries = parseSharedWorkspaceEntries(message)
+                let resolvedRoot = message["rootId"] as? String ?? sharedWorkspaceCurrentRootId
+                let relPath = message["relPath"] as? String ?? ""
+                let queryEcho = (message["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let entries = parseSharedWorkspaceEntries(message)
+                let truncated = message["truncated"] as? Bool ?? false
+                let totalEntries = swOptionalInt(message["totalEntries"])
+                sharedWorkspaceCurrentRootId = resolvedRoot
+                sharedWorkspaceCurrentRelPath = relPath
+                sharedWorkspaceEntries = entries
+                sharedWorkspaceTruncated = truncated
+                sharedWorkspaceTotalEntries = totalEntries
                 sharedWorkspaceError = nil
+                if queryEcho.isEmpty, let rootId = resolvedRoot {
+                    let ck = sharedWorkspaceDirCacheKey(rootId: rootId, relPath: relPath)
+                    sharedWorkspaceDirectoryCache[ck] = SharedWorkspaceDirectorySnapshot(
+                        entries: entries,
+                        truncated: truncated,
+                        totalEntries: totalEntries
+                    )
+                    sharedWorkspaceDirectoryCacheOrder.removeAll { $0 == ck }
+                    sharedWorkspaceDirectoryCacheOrder.append(ck)
+                    while sharedWorkspaceDirectoryCacheOrder.count > 24 {
+                        let oldest = sharedWorkspaceDirectoryCacheOrder.removeFirst()
+                        sharedWorkspaceDirectoryCache.removeValue(forKey: oldest)
+                    }
+                }
             } else {
                 sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("目录不可读")
             }
@@ -4679,7 +4733,7 @@ final class HostConnection: ObservableObject {
             guard channel != nil else { return }
             let reqId = message["requestId"] as? String ?? ""
             if let cacheKey = sharedWorkspaceThumbnailRequests.removeValue(forKey: reqId) {
-                if let parsed = parseSharedWorkspaceFileContent(message), let data = parsed.decodedData {
+                if let parsed = parseSharedWorkspaceFileContent(message), !parsed.tooLarge, let data = parsed.decodedData {
                     Task.detached(priority: .utility) {
                         guard let thumb = downsampleSharedWorkspaceThumbnail(data: data, maxPixelSize: 220) else { return }
                         await MainActor.run { [weak self] in
@@ -4687,7 +4741,14 @@ final class HostConnection: ObservableObject {
                         }
                     }
                 }
+                pumpSharedWorkspaceThumbnails()
                 return
+            }
+            if let activeRead = sharedWorkspaceReadReqId, !reqId.isEmpty, reqId != activeRead {
+                return
+            }
+            if reqId == sharedWorkspaceReadReqId {
+                sharedWorkspaceReadReqId = nil
             }
             sharedWorkspacePreviewLoading = false
             if let parsed = parseSharedWorkspaceFileContent(message) {
@@ -4698,18 +4759,26 @@ final class HostConnection: ObservableObject {
             }
         case "host.shared_workspace.write_file.result":
             guard channel != nil else { return }
+            let reqId = message["requestId"] as? String ?? ""
+            if reqId == sharedWorkspaceMutateReqId { sharedWorkspaceMutateReqId = nil }
             sharedWorkspaceMutating = false
             let ok = message["ok"] as? Bool ?? false
+            let relPath = message["relPath"] as? String
             if ok {
                 sharedWorkspaceError = nil
+                if let relPath, !relPath.isEmpty {
+                    sharedWorkspaceHighlightedRelPath = relPath
+                }
                 if let rootId = (message["rootId"] as? String) ?? sharedWorkspaceCurrentRootId {
-                    listSharedWorkspace(rootId: rootId, relPath: sharedWorkspaceCurrentRelPath)
+                    listSharedWorkspace(rootId: rootId, relPath: sharedWorkspaceCurrentRelPath, query: sharedWorkspaceSearchQuery)
                 }
             } else {
                 sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("上传文件失败")
             }
         case "host.shared_workspace.rename.result":
             guard channel != nil else { return }
+            let reqId = message["requestId"] as? String ?? ""
+            if reqId == sharedWorkspaceMutateReqId { sharedWorkspaceMutateReqId = nil }
             sharedWorkspaceMutating = false
             let ok = message["ok"] as? Bool ?? false
             if ok {
@@ -4717,8 +4786,11 @@ final class HostConnection: ObservableObject {
                 let rootId = (message["rootId"] as? String) ?? sharedWorkspaceCurrentRootId
                 let oldRel = message["relPath"] as? String ?? ""
                 let newRel = message["newRelPath"] as? String ?? ""
+                if !newRel.isEmpty {
+                    sharedWorkspaceHighlightedRelPath = newRel
+                }
                 if let rootId {
-                    listSharedWorkspace(rootId: rootId, relPath: sharedWorkspaceCurrentRelPath)
+                    listSharedWorkspace(rootId: rootId, relPath: sharedWorkspaceCurrentRelPath, query: sharedWorkspaceSearchQuery)
                     if let preview = sharedWorkspacePreviewFile, preview.rootId == rootId, preview.relPath == oldRel, !newRel.isEmpty {
                         readSharedWorkspaceFile(rootId: rootId, relPath: newRel)
                     }
@@ -5647,22 +5719,77 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceLoading = true
         sharedWorkspaceError = nil
         let requestId = "shared-ws-roots:" + UUID().uuidString
+        sharedWorkspaceRootsReqId = requestId
+        let generation = connectionGeneration
         let payload = buildSharedWorkspaceRootsReadMessage(protocolVersion: orbisProtocolVersion, requestId: requestId)
         if !transport.send(payload) {
+            if sharedWorkspaceRootsReqId == requestId { sharedWorkspaceRootsReqId = nil }
             sharedWorkspaceLoading = false
+            sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceRootsReqId == requestId else { return }
+            self.sharedWorkspaceRootsReqId = nil
+            self.sharedWorkspaceLoading = false
+            if self.sharedWorkspaceRoots.isEmpty {
+                self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            }
         }
     }
 
-    func listSharedWorkspace(rootId: String, relPath: String) {
+    func listSharedWorkspace(rootId: String, relPath: String, query: String = "") {
         guard connection == .secured, supportsSharedWorkspace else { return }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderChanged = sharedWorkspaceCurrentRootId != rootId || sharedWorkspaceCurrentRelPath != relPath
+        if folderChanged {
+            sharedWorkspaceThumbnailQueue.removeAll()
+        }
+        let cacheKey = sharedWorkspaceDirCacheKey(rootId: rootId, relPath: relPath)
+        if trimmedQuery.isEmpty, let cached = sharedWorkspaceDirectoryCache[cacheKey] {
+            sharedWorkspaceEntries = cached.entries
+            sharedWorkspaceTruncated = cached.truncated
+            sharedWorkspaceTotalEntries = cached.totalEntries
+        } else if folderChanged {
+            sharedWorkspaceEntries = []
+            sharedWorkspaceTruncated = false
+            sharedWorkspaceTotalEntries = nil
+        } else if !trimmedQuery.isEmpty {
+            sharedWorkspaceTruncated = false
+            sharedWorkspaceTotalEntries = nil
+        }
         sharedWorkspaceLoading = true
         sharedWorkspaceError = nil
         sharedWorkspaceCurrentRootId = rootId
         sharedWorkspaceCurrentRelPath = relPath
+        sharedWorkspaceSearchQuery = trimmedQuery
         let requestId = "shared-ws-list:" + UUID().uuidString
-        let payload = buildSharedWorkspaceListMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, rootId: rootId, relPath: relPath)
+        sharedWorkspaceListReqId = requestId
+        let generation = connectionGeneration
+        let payload = buildSharedWorkspaceListMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: requestId,
+            rootId: rootId,
+            relPath: relPath,
+            query: trimmedQuery
+        )
         if !transport.send(payload) {
+            if sharedWorkspaceListReqId == requestId { sharedWorkspaceListReqId = nil }
             sharedWorkspaceLoading = false
+            if sharedWorkspaceEntries.isEmpty {
+                sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            }
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceListReqId == requestId else { return }
+            self.sharedWorkspaceListReqId = nil
+            self.sharedWorkspaceLoading = false
+            if self.sharedWorkspaceEntries.isEmpty {
+                self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            }
         }
     }
 
@@ -5671,31 +5798,76 @@ final class HostConnection: ObservableObject {
         sharedWorkspacePreviewLoading = true
         sharedWorkspaceError = nil
         let requestId = "shared-ws-read:" + UUID().uuidString
-        let payload = buildSharedWorkspaceReadFileMessage(protocolVersion: orbisProtocolVersion, requestId: requestId, rootId: rootId, relPath: relPath)
+        sharedWorkspaceReadReqId = requestId
+        let generation = connectionGeneration
+        let payload = buildSharedWorkspaceReadFileMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: requestId,
+            rootId: rootId,
+            relPath: relPath,
+            maxBytes: 1536 * 1024
+        )
         if !transport.send(payload) {
+            if sharedWorkspaceReadReqId == requestId { sharedWorkspaceReadReqId = nil }
             sharedWorkspacePreviewLoading = false
+            sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceReadReqId == requestId else { return }
+            self.sharedWorkspaceReadReqId = nil
+            self.sharedWorkspacePreviewLoading = false
+            if self.sharedWorkspacePreviewFile == nil {
+                self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            }
         }
     }
 
     func requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) {
         guard connection == .secured, supportsSharedWorkspace,
               !entry.isDirectory, entry.previewKind == "image",
-              entry.sizeBytes > 0, entry.sizeBytes <= 4 * 1024 * 1024 else { return }
+              entry.sizeBytes > 0, entry.sizeBytes <= 16 * 1024 * 1024 else { return }
         let cacheKey = sharedWorkspaceThumbnailKey(rootId: rootId, relPath: entry.relPath, modifiedAtMs: entry.modifiedAtMs)
         guard sharedWorkspaceThumbnails[cacheKey] == nil,
-              !sharedWorkspaceThumbnailRequests.values.contains(cacheKey),
-              sharedWorkspaceThumbnailRequests.count < 8 else { return }
-        let requestId = "shared-ws-thumb:" + UUID().uuidString
-        sharedWorkspaceThumbnailRequests[requestId] = cacheKey
-        let payload = buildSharedWorkspaceReadFileMessage(
-            protocolVersion: orbisProtocolVersion,
-            requestId: requestId,
-            rootId: rootId,
-            relPath: entry.relPath,
-            maxBytes: 4 * 1024 * 1024
-        )
-        if !transport.send(payload) {
-            sharedWorkspaceThumbnailRequests.removeValue(forKey: requestId)
+              !sharedWorkspaceThumbnailRequests.values.contains(cacheKey) else { return }
+        sharedWorkspaceThumbnailQueue.removeAll { $0.key == cacheKey }
+        sharedWorkspaceThumbnailQueue.insert((key: cacheKey, rootId: rootId, relPath: entry.relPath), at: 0)
+        if sharedWorkspaceThumbnailQueue.count > 24 {
+            sharedWorkspaceThumbnailQueue.removeLast(sharedWorkspaceThumbnailQueue.count - 24)
+        }
+        pumpSharedWorkspaceThumbnails()
+    }
+
+    private func pumpSharedWorkspaceThumbnails() {
+        guard connection == .secured, supportsSharedWorkspace else { return }
+        while sharedWorkspaceThumbnailRequests.count < 2, !sharedWorkspaceThumbnailQueue.isEmpty {
+            let next = sharedWorkspaceThumbnailQueue.removeFirst()
+            if sharedWorkspaceThumbnails[next.key] != nil || sharedWorkspaceThumbnailRequests.values.contains(next.key) {
+                continue
+            }
+            let requestId = "shared-ws-thumb:" + UUID().uuidString
+            sharedWorkspaceThumbnailRequests[requestId] = next.key
+            let payload = buildSharedWorkspaceReadFileMessage(
+                protocolVersion: orbisProtocolVersion,
+                requestId: requestId,
+                rootId: next.rootId,
+                relPath: next.relPath,
+                maxBytes: 1536 * 1024,
+                thumbnailMaxPx: 220
+            )
+            if !transport.send(payload) {
+                sharedWorkspaceThumbnailRequests.removeValue(forKey: requestId)
+                break
+            }
+            let generation = connectionGeneration
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, self.connectionGeneration == generation else { return }
+                if self.sharedWorkspaceThumbnailRequests.removeValue(forKey: requestId) != nil {
+                    self.pumpSharedWorkspaceThumbnails()
+                }
+            }
         }
     }
 
@@ -5711,9 +5883,15 @@ final class HostConnection: ObservableObject {
 
     func writeSharedWorkspaceFile(rootId: String, relPath: String, data: Data, overwrite: Bool = true) {
         guard connection == .secured, supportsSharedWorkspace else { return }
+        guard data.count <= 8 * 1024 * 1024 else {
+            sharedWorkspaceError = L10n.tr("上传文件失败")
+            return
+        }
         sharedWorkspaceMutating = true
         sharedWorkspaceError = nil
         let requestId = "shared-ws-write:" + UUID().uuidString
+        sharedWorkspaceMutateReqId = requestId
+        let generation = connectionGeneration
         let encoding: String
         let content: String
         if !data.contains(0), let utf8 = String(data: data, encoding: .utf8), isTextLikeSharedFileName(relPath) {
@@ -5733,8 +5911,17 @@ final class HostConnection: ObservableObject {
             overwrite: overwrite
         )
         if !transport.send(payload) {
+            if sharedWorkspaceMutateReqId == requestId { sharedWorkspaceMutateReqId = nil }
             sharedWorkspaceMutating = false
-            sharedWorkspaceError = L10n.tr("操作未完成，请稍后重试")
+            sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceMutateReqId == requestId else { return }
+            self.sharedWorkspaceMutateReqId = nil
+            self.sharedWorkspaceMutating = false
+            self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
         }
     }
 
@@ -5745,6 +5932,8 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceMutating = true
         sharedWorkspaceError = nil
         let requestId = "shared-ws-rename:" + UUID().uuidString
+        sharedWorkspaceMutateReqId = requestId
+        let generation = connectionGeneration
         let payload = buildSharedWorkspaceRenameMessage(
             protocolVersion: orbisProtocolVersion,
             requestId: requestId,
@@ -5753,12 +5942,22 @@ final class HostConnection: ObservableObject {
             newName: trimmed
         )
         if !transport.send(payload) {
+            if sharedWorkspaceMutateReqId == requestId { sharedWorkspaceMutateReqId = nil }
             sharedWorkspaceMutating = false
-            sharedWorkspaceError = L10n.tr("操作未完成，请稍后重试")
+            sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceMutateReqId == requestId else { return }
+            self.sharedWorkspaceMutateReqId = nil
+            self.sharedWorkspaceMutating = false
+            self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
         }
     }
 
     func clearSharedWorkspacePreview() {
+        sharedWorkspaceReadReqId = nil
         sharedWorkspacePreviewFile = nil
         sharedWorkspacePreviewLoading = false
     }

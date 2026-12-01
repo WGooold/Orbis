@@ -3,9 +3,17 @@ import { z } from "zod";
 /** ADR-0064 capability token advertising Host Shared File Workspace browse/preview/write support. */
 export const HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1";
 
+/** Wire schema ceiling for entries in a single list response. */
 export const SHARED_WORKSPACE_MAX_LIST_ENTRIES = 500;
-export const SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES = 512 * 1024;
-export const SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES = 8 * 1024 * 1024;
+/** Default directory / search slice returned by Host so large directories stay fast on weak links. */
+export const SHARED_WORKSPACE_DEFAULT_LIST_LIMIT = 200;
+/** Inline UTF-8 text full-read threshold; larger text files return bounded head+tail excerpts with `truncated: true`. */
+export const SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES = 256 * 1024;
+/** Safe inline binary read ceiling (1.5 MB -> ~2.0 MB Base64), staying well within mobile `msg` & inbound queue limits. */
+export const SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES = 1536 * 1024;
+export const SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES = SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES;
+/** Single-message write ceiling from mobile to Host (8 MB). */
+export const SHARED_WORKSPACE_MAX_WRITE_BYTES = 8 * 1024 * 1024;
 export const SHARED_WORKSPACE_HARD_MAX_BYTES = 16 * 1024 * 1024;
 export const SHARED_WORKSPACE_MAX_WRITE_BASE64_CHARS = 12 * 1024 * 1024;
 
@@ -51,6 +59,7 @@ export const SharedWorkspaceListRequestSchema = z.strictObject({
   requestId: z.string().min(1).max(128),
   rootId: z.string().min(1).max(128),
   relPath: z.string().max(4096),
+  query: z.string().max(256).optional(),
 });
 export type SharedWorkspaceListRequest = z.infer<typeof SharedWorkspaceListRequestSchema>;
 
@@ -60,6 +69,7 @@ export const SharedWorkspaceReadFileRequestSchema = z.strictObject({
   rootId: z.string().min(1).max(128),
   relPath: z.string().min(1).max(4096),
   maxBytes: z.number().int().positive().max(SHARED_WORKSPACE_HARD_MAX_BYTES).optional(),
+  thumbnailMaxPx: z.number().int().min(64).max(512).optional(),
 });
 export type SharedWorkspaceReadFileRequest = z.infer<typeof SharedWorkspaceReadFileRequestSchema>;
 
@@ -98,7 +108,9 @@ export const SharedWorkspaceListResultMessageSchema = z.strictObject({
   ok: z.boolean(),
   rootId: z.string().min(1).max(128),
   relPath: z.string().max(4096),
+  query: z.string().max(256).optional(),
   entries: z.array(SharedWorkspaceEntrySchema).max(SHARED_WORKSPACE_MAX_LIST_ENTRIES),
+  totalEntries: z.number().int().nonnegative().max(10_000_000).optional(),
   truncated: z.boolean().optional(),
   error: z.string().max(512).optional(),
 });
@@ -118,6 +130,8 @@ export const SharedWorkspaceReadFileResultMessageSchema = z.strictObject({
   encoding: SharedWorkspaceContentEncodingSchema.optional(),
   content: z.string().optional(),
   sha256: z.string().max(128).optional(),
+  truncated: z.boolean().optional(),
+  tooLarge: z.boolean().optional(),
   error: z.string().max(512).optional(),
 });
 export type SharedWorkspaceReadFileResultMessage = z.infer<typeof SharedWorkspaceReadFileResultMessageSchema>;

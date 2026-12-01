@@ -41,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -62,6 +63,7 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -143,6 +145,12 @@ data class SharedWorkspaceEntryUi(
         !isDirectory && modifiedAtMs > 0L && nowMs >= modifiedAtMs && (nowMs - modifiedAtMs) <= 5L * 60_000L
 }
 
+data class SharedWorkspaceDirectorySnapshot(
+    val entries: List<SharedWorkspaceEntryUi>,
+    val truncated: Boolean = false,
+    val totalEntries: Int? = null,
+)
+
 data class SharedWorkspaceFileContentUi(
     val rootId: String,
     val relPath: String,
@@ -154,6 +162,8 @@ data class SharedWorkspaceFileContentUi(
     val encoding: String,
     val content: String,
     val sha256: String?,
+    val truncated: Boolean = false,
+    val tooLarge: Boolean = false,
 ) {
     val isMarkdown: Boolean
         get() {
@@ -162,8 +172,11 @@ data class SharedWorkspaceFileContentUi(
         }
 
     fun decodedBytes(): ByteArray? = try {
-        if (encoding == "base64") Base64.decode(content, Base64.DEFAULT)
-        else content.toByteArray(Charsets.UTF_8)
+        when (encoding) {
+            "base64" -> Base64.decode(content, Base64.DEFAULT)
+            "utf8" -> content.toByteArray(Charsets.UTF_8)
+            else -> null
+        }
     } catch (_: Throwable) {
         null
     }
@@ -171,6 +184,9 @@ data class SharedWorkspaceFileContentUi(
 
 fun sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: Long): String =
     "$rootId:$relPath:$modifiedAtMs"
+
+fun sharedWorkspaceDirCacheKey(rootId: String, relPath: String): String =
+    "$rootId\u0000$relPath"
 
 fun downsampleSharedWorkspaceThumbnail(bytes: ByteArray, maxPixelSize: Int = 220): ImageBitmap? {
     if (bytes.isEmpty()) return null
@@ -216,12 +232,15 @@ fun buildSharedWorkspaceListPayload(
     requestId: String,
     rootId: String,
     relPath: String,
+    query: String = "",
 ): JsonObject = buildJsonObject {
     put("type", "host.shared_workspace.list")
     put("protocolVersion", protocolVersion)
     put("requestId", requestId)
     put("rootId", rootId)
     put("relPath", relPath)
+    val trimmedQuery = query.trim()
+    if (trimmedQuery.isNotEmpty()) put("query", trimmedQuery.take(256))
 }
 
 fun buildSharedWorkspaceReadFilePayload(
@@ -230,6 +249,7 @@ fun buildSharedWorkspaceReadFilePayload(
     rootId: String,
     relPath: String,
     maxBytes: Int? = null,
+    thumbnailMaxPx: Int? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.shared_workspace.read_file")
     put("protocolVersion", protocolVersion)
@@ -237,6 +257,7 @@ fun buildSharedWorkspaceReadFilePayload(
     put("rootId", rootId)
     put("relPath", relPath)
     if (maxBytes != null) put("maxBytes", maxBytes)
+    if (thumbnailMaxPx != null) put("thumbnailMaxPx", thumbnailMaxPx)
 }
 
 fun buildSharedWorkspaceWriteFilePayload(
@@ -312,12 +333,31 @@ fun parseSharedWorkspaceEntries(raw: JsonObject): List<SharedWorkspaceEntryUi> {
 
 fun parseSharedWorkspaceFileContent(raw: JsonObject): SharedWorkspaceFileContentUi? {
     val ok = (raw["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
-    if (!ok) return null
+    val tooLarge = (raw["tooLarge"] as? JsonPrimitive)?.booleanOrNull ?: false
     val rootId = (raw["rootId"] as? JsonPrimitive)?.contentOrNull ?: return null
     val relPath = (raw["relPath"] as? JsonPrimitive)?.contentOrNull ?: return null
+    val name = (raw["name"] as? JsonPrimitive)?.contentOrNull ?: relPath.substringAfterLast('/')
+
+    if (!ok) {
+        if (!tooLarge) return null
+        return SharedWorkspaceFileContentUi(
+            rootId = rootId,
+            relPath = relPath,
+            name = name,
+            mimeType = (raw["mimeType"] as? JsonPrimitive)?.contentOrNull,
+            previewKind = (raw["previewKind"] as? JsonPrimitive)?.contentOrNull ?: "none",
+            sizeBytes = (raw["sizeBytes"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            modifiedAtMs = (raw["modifiedAtMs"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            encoding = "none",
+            content = "",
+            sha256 = null,
+            truncated = false,
+            tooLarge = true,
+        )
+    }
+
     val encoding = (raw["encoding"] as? JsonPrimitive)?.contentOrNull ?: return null
     val content = (raw["content"] as? JsonPrimitive)?.contentOrNull ?: return null
-    val name = (raw["name"] as? JsonPrimitive)?.contentOrNull ?: relPath.substringAfterLast('/')
     return SharedWorkspaceFileContentUi(
         rootId = rootId,
         relPath = relPath,
@@ -329,6 +369,8 @@ fun parseSharedWorkspaceFileContent(raw: JsonObject): SharedWorkspaceFileContent
         encoding = encoding,
         content = content,
         sha256 = (raw["sha256"] as? JsonPrimitive)?.contentOrNull,
+        truncated = (raw["truncated"] as? JsonPrimitive)?.booleanOrNull ?: false,
+        tooLarge = false,
     )
 }
 
@@ -355,6 +397,36 @@ fun formatSharedWorkspaceRelativeTime(modifiedAtMs: Long, nowMs: Long = System.c
             val days = (diffSec / 86400L).toInt()
             L10n.tr("{0} 天前", maxOf(1, days))
         }
+    }
+}
+
+private suspend fun readSavedLocationBytes(
+    context: Context,
+    savedLocation: String,
+    maxBytes: Long = 32L * 1024L * 1024L,
+): ByteArray? = withContext(Dispatchers.IO) {
+    try {
+        if (savedLocation.startsWith("content://")) {
+            val uri = Uri.parse(savedLocation)
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) return@withContext null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        } else {
+            val file = File(savedLocation)
+            if (!file.isFile || file.length() > maxBytes) null else file.readBytes()
+        }
+    } catch (_: Throwable) {
+        null
     }
 }
 
@@ -504,6 +576,8 @@ private fun SharedWorkspacePdfPreview(
 fun SharedWorkspaceSheetContent(
     roots: List<SharedWorkspaceRootUi>,
     entries: List<SharedWorkspaceEntryUi>,
+    truncated: Boolean = false,
+    totalEntries: Int? = null,
     currentRootId: String?,
     currentRelPath: String,
     loading: Boolean,
@@ -513,6 +587,8 @@ fun SharedWorkspaceSheetContent(
     error: String?,
     previewFile: SharedWorkspaceFileContentUi?,
     previewLoading: Boolean,
+    hostId: String? = null,
+    downloads: Map<String, ArtifactDownload> = emptyMap(),
     agentDisplayTitle: String = "Agent",
     runtimeStatus: String? = null,
     messageCount: Int = 0,
@@ -521,7 +597,10 @@ fun SharedWorkspaceSheetContent(
     onToggleFullScreen: (Boolean) -> Unit = {},
     onRefreshRoots: () -> Unit,
     onListDirectory: (String, String) -> Unit,
+    onSearchDirectory: ((String, String, String) -> Unit)? = null,
     onOpenFile: (String, String) -> Unit,
+    onDownloadFile: (String) -> Boolean = { false },
+    onCancelDownload: (String) -> Unit = {},
     onRequestThumbnail: (String, SharedWorkspaceEntryUi) -> Unit = { _, _ -> },
     onWriteFile: (String, String, ByteArray) -> Unit = { _, _, _ -> },
     onRenameEntry: (String, String, String) -> Unit = { _, _, _ -> },
@@ -539,6 +618,7 @@ fun SharedWorkspaceSheetContent(
 
     var isGridView by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
+    var hadActiveRemoteSearch by remember { mutableStateOf(false) }
     var quickAskExpanded by remember { mutableStateOf(false) }
     var quickAskText by remember { mutableStateOf("") }
     var imageScale by remember { mutableFloatStateOf(1f) }
@@ -574,12 +654,35 @@ fun SharedWorkspaceSheetContent(
         onRefreshRoots()
     }
 
+    LaunchedEffect(currentRootId, currentRelPath) {
+        searchQuery = ""
+        hadActiveRemoteSearch = false
+    }
+
+    LaunchedEffect(activeRoot?.id, currentRelPath, searchQuery) {
+        val root = activeRoot ?: return@LaunchedEffect
+        val searchFn = onSearchDirectory ?: return@LaunchedEffect
+        val trimmed = searchQuery.trim()
+        if (trimmed.isNotEmpty()) {
+            delay(240)
+            hadActiveRemoteSearch = true
+            searchFn(root.id, currentRelPath, trimmed)
+        } else if (hadActiveRemoteSearch) {
+            hadActiveRemoteSearch = false
+            searchFn(root.id, currentRelPath, "")
+        }
+    }
+
     LaunchedEffect(isAgentWorking) {
         if (isAgentWorking) {
             hasUnreadReply = false
         } else if (wasWorking && !isAgentWorking) {
             if (!isDockedSplit) hasUnreadReply = true
-            activeRoot?.let { onListDirectory(it.id, currentRelPath) }
+            activeRoot?.let {
+                val trimmed = searchQuery.trim()
+                if (trimmed.isNotEmpty() && onSearchDirectory != null) onSearchDirectory(it.id, currentRelPath, trimmed)
+                else onListDirectory(it.id, currentRelPath)
+            }
         }
         wasWorking = isAgentWorking
     }
@@ -587,7 +690,11 @@ fun SharedWorkspaceSheetContent(
     LaunchedEffect(messageCount) {
         if (messageCount > lastMessageCount) {
             if (!isDockedSplit && !isAgentWorking) hasUnreadReply = true
-            activeRoot?.let { onListDirectory(it.id, currentRelPath) }
+            activeRoot?.let {
+                val trimmed = searchQuery.trim()
+                if (trimmed.isNotEmpty() && onSearchDirectory != null) onSearchDirectory(it.id, currentRelPath, trimmed)
+                else onListDirectory(it.id, currentRelPath)
+            }
         }
         lastMessageCount = messageCount
     }
@@ -636,6 +743,26 @@ fun SharedWorkspaceSheetContent(
     val filteredEntries = remember(entries, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) entries else entries.filter { it.name.lowercase(Locale.ROOT).contains(q) }
+    }
+
+    @Composable
+    fun TruncationFooter() {
+        if (truncated && searchQuery.isBlank()) {
+            val hint = if (totalEntries != null && totalEntries > entries.size) {
+                L10n.tr("目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件", totalEntries, entries.size)
+            } else {
+                L10n.tr("当前展示前 {0} 项，可通过搜索查找全部文件", entries.size)
+            }
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            )
+        }
     }
 
     @Composable
@@ -692,6 +819,27 @@ fun SharedWorkspaceSheetContent(
             val metaLine = if (relTime.isEmpty()) formatSharedFileSize(previewFile.sizeBytes)
             else "${formatSharedFileSize(previewFile.sizeBytes)}  $relTime"
 
+            val fullHostPath = activeRoot?.fullHostPath(previewFile.relPath)
+            val downloadTask = remember(downloads, hostId, fullHostPath) {
+                if (hostId != null && !fullHostPath.isNullOrBlank()) {
+                    downloads[fileDownloadTaskId(hostId, fullHostPath)]
+                } else null
+            }
+
+            var downloadedPreviewBytes by remember(previewFile.rootId, previewFile.relPath, downloadTask?.savedLocation) {
+                mutableStateOf<ByteArray?>(null)
+            }
+
+            LaunchedEffect(previewFile.tooLarge, downloadTask?.status, downloadTask?.savedLocation) {
+                if (previewFile.tooLarge && downloadTask?.status == "completed" && !downloadTask.savedLocation.isNullOrBlank()) {
+                    downloadedPreviewBytes = readSavedLocationBytes(context, downloadTask.savedLocation)
+                }
+            }
+
+            val effectiveBytes = remember(previewFile.content, previewFile.sha256, downloadedPreviewBytes) {
+                downloadedPreviewBytes ?: previewFile.decodedBytes()
+            }
+
             val quickPrompts = remember(previewFile.previewKind) {
                 if (previewFile.previewKind == "image") {
                     listOf(
@@ -711,7 +859,7 @@ fun SharedWorkspaceSheetContent(
             fun submitQuickQuestion() {
                 val trimmed = quickAskText.trim()
                 if (trimmed.isEmpty()) return
-                val fullPath = activeRoot?.fullHostPath(previewFile.relPath) ?: previewFile.relPath
+                val fullPath = fullHostPath ?: previewFile.relPath
                 val mention = computerPathReferenceText(fullPath)
                 onQuickAsk("$mention $trimmed")
                 quickAskText = ""
@@ -773,15 +921,12 @@ fun SharedWorkspaceSheetContent(
                         )
                     }
 
-                    if (previewFile.previewKind == "image") {
+                    if (previewFile.previewKind == "image" && effectiveBytes != null) {
                         NeumorphIconButton(
                             onClick = {
-                                val bytes = previewFile.decodedBytes()
-                                if (bytes != null) {
-                                    scope.launch {
-                                        val saved = saveSharedImageToGallery(context, previewFile.name, previewFile.mimeType, bytes)
-                                        if (saved) showToast(L10n.tr("已保存到相册"))
-                                    }
+                                scope.launch {
+                                    val saved = saveSharedImageToGallery(context, previewFile.name, previewFile.mimeType, effectiveBytes)
+                                    if (saved) showToast(L10n.tr("已保存到相册"))
                                 }
                             },
                             icon = OrbisSymbols.Download,
@@ -790,6 +935,19 @@ fun SharedWorkspaceSheetContent(
                             compact = true,
                         )
                     } else if (previewFile.encoding == "utf8") {
+                        if (previewFile.truncated && !fullHostPath.isNullOrBlank()) {
+                            NeumorphIconButton(
+                                onClick = {
+                                    if (onDownloadFile(fullHostPath)) {
+                                        showToast(L10n.tr("已加入下载队列"))
+                                    }
+                                },
+                                icon = OrbisSymbols.Download,
+                                contentDescription = L10n.tr("下载完整文件"),
+                                tint = accent,
+                                compact = true,
+                            )
+                        }
                         CopyIconButton(
                             label = L10n.tr("复制"),
                             size = 36.dp,
@@ -813,11 +971,112 @@ fun SharedWorkspaceSheetContent(
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
                         }
-                    } else if (previewFile.previewKind == "image") {
-                        val decodedBitmap = remember(previewFile.content, previewFile.sha256) {
-                            previewFile.decodedBytes()?.let { bytes ->
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                    } else if (previewFile.tooLarge && effectiveBytes == null) {
+                        val isTransferring = downloadTask?.status in setOf("queued", "downloading")
+                        val totalBytes = downloadTask?.artifact?.size?.takeIf { it > 0L } ?: previewFile.sizeBytes
+                        val receivedBytes = downloadTask?.receivedBytes ?: 0L
+                        val progress = if (totalBytes > 0L) (receivedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+                        NeumorphSurface(
+                            modifier = Modifier.fillMaxSize(),
+                            shape = RemoteUi.CardShape,
+                            style = NeumorphStyle.Pressed,
+                            shadowScale = 0.65f,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+                            ) {
+                                Icon(
+                                    when (previewFile.previewKind) {
+                                        "image" -> Icons.Rounded.Image
+                                        "pdf" -> Icons.Rounded.PictureAsPdf
+                                        "text", "html" -> Icons.Rounded.Code
+                                        else -> Icons.Rounded.InsertDriveFile
+                                    },
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(36.dp),
+                                )
+                                Text(
+                                    L10n.tr("文件较大（{0}），为保持对话流畅，请通过分片通道加载", formatSharedFileSize(previewFile.sizeBytes)),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+
+                                if (isTransferring) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(0.82f),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        LinearProgressIndicator(
+                                            progress = { progress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(CircleShape),
+                                        )
+                                        Text(
+                                            if (receivedBytes > 0L && totalBytes > 0L) {
+                                                L10n.tr(
+                                                    "正在分片加载 {0} / {1}",
+                                                    formatSharedFileSize(receivedBytes),
+                                                    formatSharedFileSize(totalBytes),
+                                                )
+                                            } else {
+                                                L10n.tr("正在准备分片传输…")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (downloadTask != null) {
+                                        NeumorphTextButton(
+                                            text = L10n.tr("取消加载"),
+                                            dismissOnClick = false,
+                                            onClick = { onCancelDownload(downloadTask.taskId) },
+                                        )
+                                    }
+                                } else {
+                                    if (downloadTask?.status == "failed") {
+                                        Text(
+                                            downloadTask.error ?: L10n.tr("分片加载未完成，点击重试"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                            textAlign = TextAlign.Center,
+                                        )
+                                    }
+                                    if (!fullHostPath.isNullOrBlank()) {
+                                        NeumorphTextButton(
+                                            text = if (previewFile.previewKind in setOf("image", "pdf", "text", "html")) {
+                                                L10n.tr("分片加载预览")
+                                            } else {
+                                                L10n.tr("下载到手机")
+                                            },
+                                            filled = true,
+                                            dismissOnClick = false,
+                                            onClick = {
+                                                if (onDownloadFile(fullHostPath) && previewFile.previewKind == "none") {
+                                                    showToast(L10n.tr("已加入下载队列"))
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
                             }
+                        }
+                    } else if (previewFile.previewKind == "image" && effectiveBytes != null) {
+                        val decodedBitmap = remember(effectiveBytes) {
+                            downsampleSharedWorkspaceThumbnail(effectiveBytes, 2048)
+                                ?: BitmapFactory.decodeByteArray(effectiveBytes, 0, effectiveBytes.size)?.asImageBitmap()
                         }
                         Column(
                             modifier = Modifier.fillMaxSize(),
@@ -931,52 +1190,83 @@ fun SharedWorkspaceSheetContent(
                                 }
                             }
                         }
-                    } else if (previewFile.previewKind == "pdf") {
-                        val pdfBytes = remember(previewFile.content, previewFile.sha256) { previewFile.decodedBytes() }
-                        if (pdfBytes != null) {
-                            SharedWorkspacePdfPreview(
-                                bytes = pdfBytes,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    L10n.tr("暂不支持直接预览此文件类型"),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    } else if (previewFile.encoding == "utf8") {
-                        NeumorphSurface(
+                    } else if (previewFile.previewKind == "pdf" && effectiveBytes != null) {
+                        SharedWorkspacePdfPreview(
+                            bytes = effectiveBytes,
                             modifier = Modifier.fillMaxSize(),
-                            shape = RemoteUi.CardShape,
-                            style = NeumorphStyle.Pressed,
-                            shadowScale = 0.65f,
+                        )
+                    } else if (previewFile.encoding == "utf8" || (previewFile.previewKind in setOf("text", "html") && effectiveBytes != null)) {
+                        val displayText = remember(previewFile.content, effectiveBytes) {
+                            if (downloadedPreviewBytes != null) {
+                                runCatching { String(downloadedPreviewBytes!!, Charsets.UTF_8) }.getOrDefault(previewFile.content)
+                            } else previewFile.content
+                        }
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(14.dp),
-                            ) {
-                                if (previewFile.isMarkdown && markdownRendered) {
-                                    MarkdownText(
-                                        markdown = previewFile.content,
-                                        downloadFile = {},
+                            if (previewFile.truncated && downloadedPreviewBytes == null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        L10n.tr("文件较大，当前仅展示首尾片段"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                } else {
-                                    SelectionContainer {
+                                    if (!fullHostPath.isNullOrBlank()) {
                                         Text(
-                                            text = previewFile.content,
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 12.sp,
-                                                lineHeight = 19.sp,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface,
+                                            L10n.tr("下载完整文件"),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = accent,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    if (onDownloadFile(fullHostPath)) {
+                                                        showToast(L10n.tr("已加入下载队列"))
+                                                    }
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
                                         )
+                                    }
+                                }
+                            }
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                                shape = RemoteUi.CardShape,
+                                style = NeumorphStyle.Pressed,
+                                shadowScale = 0.65f,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(14.dp),
+                                ) {
+                                    if (previewFile.isMarkdown && markdownRendered) {
+                                        MarkdownText(
+                                            markdown = displayText,
+                                            downloadFile = {},
+                                        )
+                                    } else {
+                                        SelectionContainer {
+                                            Text(
+                                                text = displayText,
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 19.sp,
+                                                    fontFeatureSettings = "tnum",
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1182,6 +1472,13 @@ fun SharedWorkspaceSheetContent(
                                     color = if (activeRoot.readOnly) MaterialTheme.colorScheme.onSurfaceVariant else accent,
                                 )
                             }
+                            if (loading && entries.isNotEmpty()) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(13.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = accent,
+                                )
+                            }
                         }
                         Text(
                             L10n.tr("电脑已授权的共享文件夹"),
@@ -1357,12 +1654,17 @@ fun SharedWorkspaceSheetContent(
                     }
                 }
 
-                // Search Bar (in full-screen or tablet split)
-                if (fullScreen || isDockedSplit) {
+                // Search Bar (in full-screen, tablet split, or whenever directory is truncated)
+                if (fullScreen || isDockedSplit || truncated || searchQuery.isNotEmpty()) {
                     NeumorphTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text(L10n.tr("搜索当前目录文件")) },
+                        placeholder = {
+                            Text(
+                                if (truncated) L10n.tr("搜索当前目录全部文件")
+                                else L10n.tr("搜索当前目录文件"),
+                            )
+                        },
                         leadingIcon = {
                             Icon(
                                 OrbisSymbols.Search,
@@ -1434,7 +1736,7 @@ fun SharedWorkspaceSheetContent(
                         .fillMaxWidth(),
                 ) {
                     when {
-                        !error.isNullOrBlank() -> {
+                        !error.isNullOrBlank() && entries.isEmpty() -> {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -1453,8 +1755,14 @@ fun SharedWorkspaceSheetContent(
                                     icon = OrbisSymbols.Refresh,
                                     dismissOnClick = false,
                                     onClick = {
-                                        if (activeRoot != null) onListDirectory(activeRoot.id, currentRelPath)
-                                        else onRefreshRoots()
+                                        if (activeRoot != null) {
+                                            val trimmed = searchQuery.trim()
+                                            if (trimmed.isNotEmpty() && onSearchDirectory != null) {
+                                                onSearchDirectory(activeRoot.id, currentRelPath, trimmed)
+                                            } else {
+                                                onListDirectory(activeRoot.id, currentRelPath)
+                                            }
+                                        } else onRefreshRoots()
                                     },
                                 )
                             }
@@ -1494,12 +1802,19 @@ fun SharedWorkspaceSheetContent(
                         }
 
                         filteredEntries.isEmpty() -> {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    L10n.tr("当前目录没有文件"),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                if (loading) {
+                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                } else {
+                                    val q = searchQuery.trim()
+                                    Text(
+                                        if (q.isNotEmpty()) L10n.tr("没有匹配「{0}」的文件", q)
+                                        else L10n.tr("当前目录没有文件"),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
                         }
 
@@ -1550,6 +1865,12 @@ fun SharedWorkspaceSheetContent(
                                         },
                                     )
                                 }
+
+                                if (truncated && searchQuery.isBlank()) {
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = "__sw_truncated_footer__") {
+                                        TruncationFooter()
+                                    }
+                                }
                             }
                         }
 
@@ -1597,6 +1918,12 @@ fun SharedWorkspaceSheetContent(
                                             }
                                         },
                                     )
+                                }
+
+                                if (truncated && searchQuery.isBlank()) {
+                                    item(key = "__sw_truncated_footer__") {
+                                        TruncationFooter()
+                                    }
                                 }
                             }
                         }

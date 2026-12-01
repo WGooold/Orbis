@@ -51,6 +51,7 @@ data class HostSnapshot(
 internal interface SharedWorkspaceTestHarness {
     fun onRefreshRoots() {}
     fun onListDirectory(rootId: String, relPath: String) {}
+    fun onListDirectory(rootId: String, relPath: String, query: String) { onListDirectory(rootId, relPath) }
     fun onReadFile(rootId: String, relPath: String) {}
     fun onRequestThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) {}
     fun onWriteFile(rootId: String, relPath: String, bytes: ByteArray) {}
@@ -362,7 +363,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null
 
     fun refreshSharedWorkspaceRoots() { sharedWorkspaceTestHarness?.onRefreshRoots() ?: active()?.refreshSharedWorkspaceRoots() }
-    fun listSharedWorkspace(rootId: String, relPath: String) { sharedWorkspaceTestHarness?.onListDirectory(rootId, relPath) ?: active()?.listSharedWorkspace(rootId, relPath) }
+    fun listSharedWorkspace(rootId: String, relPath: String, query: String = "") {
+        sharedWorkspaceTestHarness?.onListDirectory(rootId, relPath, query) ?: active()?.listSharedWorkspace(rootId, relPath, query)
+    }
     fun readSharedWorkspaceFile(rootId: String, relPath: String) { sharedWorkspaceTestHarness?.onReadFile(rootId, relPath) ?: active()?.readSharedWorkspaceFile(rootId, relPath) }
     fun requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(rootId, entry) ?: active()?.requestSharedWorkspaceThumbnail(rootId, entry) }
     fun writeSharedWorkspaceFile(rootId: String, relPath: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(rootId, relPath, bytes) ?: active()?.writeSharedWorkspaceFile(rootId, relPath, bytes) }

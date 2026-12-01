@@ -4070,7 +4070,7 @@ export class HostService {
       const epoch = this.#deviceViewEpochs.get(deviceId);
       const manager = this.#options.sharedWorkspaceManager;
       const task = manager
-        ? manager.handleList(message.requestId, message.rootId, message.relPath)
+        ? manager.handleList(message.requestId, message.rootId, message.relPath, message.query)
         : Promise.resolve({ type: "host.shared_workspace.list.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, entries: [], error: "共享工作区未启用" });
       void task.then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
@@ -4083,7 +4083,7 @@ export class HostService {
       const epoch = this.#deviceViewEpochs.get(deviceId);
       const manager = this.#options.sharedWorkspaceManager;
       const task = manager
-        ? manager.handleReadFile(message.requestId, message.rootId, message.relPath, message.maxBytes)
+        ? manager.handleReadFile(message.requestId, message.rootId, message.relPath, message.maxBytes, message.thumbnailMaxPx)
         : Promise.resolve({ type: "host.shared_workspace.read_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
       void task.then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
