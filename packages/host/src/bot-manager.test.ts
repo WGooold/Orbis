@@ -473,4 +473,299 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const pardonedMem = await readFile(join(manager.homeDir, "MEMORY.md"), "utf8");
     expect(pardonedMem).toContain("yarn");
   });
+
+  it("supports P0 worker-ask / worker-done envelope, token guard, and unreported-idle fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-p0-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-p0-"));
+    tempDirs.push(repoDir);
+    const promptsSent: Array<{ runtimeId: string; text: string }> = [];
+    const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">();
+    let seq = 0;
+
+    const manager = new BotManager(dir, { autoReleaseMs: 0 });
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      listSessions: async () => [],
+      runtimeStatus: (rtId) => (rtId ? statuses.get(rtId) ?? "offline" : "offline"),
+      sendPrompt: async ({ runtimeId, text }) => {
+        promptsSent.push({ runtimeId, text });
+        return true;
+      },
+      activateSession: async ({ target, prompt }) => {
+        seq += 1;
+        const rt = `${target.agentKind}:rt-${seq}`;
+        statuses.set(rt, target.agentKind === "claude" ? "idle" : "running");
+        if (prompt) promptsSent.push({ runtimeId: rt, text: prompt });
+        return { agentKind: target.agentKind, sessionId: `${target.agentKind}:sess-${seq}`, runtimeId: rt };
+      },
+    });
+
+    const opened = await manager.open();
+    const botRt = opened.activated!.runtimeId!;
+
+    // Dispatch worker 1 -> verify envelope & token injected
+    const d1 = await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Migrate API", prompt: "Migrate user endpoint" },
+    });
+    expect(d1.ok).toBe(true);
+    const item1 = (await manager.read()).items[0]!;
+    const worker1Prompt = promptsSent.find((p) => p.runtimeId === item1.runtimeId)!.text;
+    expect(worker1Prompt).toContain(`[Orbis Bot 子会话契约 — 任务 ${item1.id}]`);
+    const tokenMatch = /--token ([0-9a-f]+)/.exec(worker1Prompt);
+    expect(tokenMatch).not.toBeNull();
+    const token = tokenMatch![1]!;
+
+    // Wrong token is rejected
+    const badAsk = await manager.handleLoopbackRpc({
+      action: "worker-ask",
+      flags: { item: item1.id, token: "deadbeef0000", question: "Spoof?" },
+    });
+    expect(badAsk.ok).toBe(false);
+
+    // Worker calls worker-ask and then immediately finishes its turn (status: "idle", pendingPrompt: null)
+    const askRes = await manager.handleLoopbackRpc({
+      action: "worker-ask",
+      flags: { item: item1.id, token, question: "保留旧字段还是直接移除", options: "保留兼容|直接移除" },
+    });
+    expect(askRes.ok).toBe(true);
+    statuses.set(item1.runtimeId!, "idle");
+    await manager.observeRuntimeUpdate({ runtimeId: item1.runtimeId!, status: "idle", pendingPrompt: null });
+
+    // Item MUST remain in needs_you with question intact (not overwritten to completed!)
+    const snapAfterAsk = await manager.read();
+    expect(snapAfterAsk.items[0]!.status).toBe("needs_you");
+    expect(snapAfterAsk.items[0]!.pendingPrompt).toContain("保留兼容 / 直接移除");
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 子会话提问]"))).toBe(true);
+
+    // Coordinator replies via send -> clears question & resumes running
+    const sendReply = await manager.handleLoopbackRpc({
+      action: "send",
+      flags: { item: item1.id, prompt: "保留兼容字段并加 deprecated 注释" },
+    });
+    expect(sendReply.ok).toBe(true);
+    statuses.set(item1.runtimeId!, "running");
+    expect((await manager.read()).items[0]!.status).toBe("running");
+
+    // Worker reports explicit worker-done -> summary locked in even after trailing idle event
+    const doneRes = await manager.handleLoopbackRpc({
+      action: "worker-done",
+      flags: { item: item1.id, token, outcome: "succeeded", summary: "已完成接口迁移并保留兼容字段，单测全绿" },
+    });
+    expect(doneRes.ok).toBe(true);
+    statuses.set(item1.runtimeId!, "idle");
+    await manager.observeRuntimeUpdate({ runtimeId: item1.runtimeId!, status: "idle", lastAssistantSummary: "All done, bye" });
+
+    const snapAfterDone = await manager.read();
+    expect(snapAfterDone.items[0]!.status).toBe("completed");
+    expect(snapAfterDone.items[0]!.summary).toBe("已完成接口迁移并保留兼容字段，单测全绿");
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 子会话交卷]"))).toBe(true);
+
+    // Worker 2 stops without calling worker-done -> fallback receipt warns Bot to `read` first
+    await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Silent Worker", prompt: "Check logs" },
+    });
+    const item2 = (await manager.read()).items[0]!;
+    statuses.set(item2.runtimeId!, "idle");
+    await manager.observeRuntimeUpdate({ runtimeId: item2.runtimeId!, status: "idle", lastAssistantSummary: "Should I check prod or staging?" });
+    expect(
+      promptsSent.some((p) => p.runtimeId === botRt && p.text.includes(item2.id) && p.text.includes("未显式调用 worker-done 交卷")),
+    ).toBe(true);
+    manager.dispose();
+  });
+
+  it("supports P1 zero-token condition waits, timeout alerts, and idle worker auto-release with keep-open", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-p1-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-p1-"));
+    tempDirs.push(repoDir);
+    const promptsSent: Array<{ runtimeId: string; text: string }> = [];
+    const closedRuntimes: string[] = [];
+    const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">();
+    let seq = 0;
+
+    const manager = new BotManager(dir, { autoReleaseMs: 50 });
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      listSessions: async () => [],
+      runtimeStatus: (rtId) => (rtId ? statuses.get(rtId) ?? "offline" : "offline"),
+      sendPrompt: async ({ runtimeId, text }) => {
+        promptsSent.push({ runtimeId, text });
+        return true;
+      },
+      closeRuntime: async ({ runtimeId }) => {
+        closedRuntimes.push(runtimeId);
+        statuses.set(runtimeId, "offline");
+        return true;
+      },
+      activateSession: async ({ target }) => {
+        seq += 1;
+        const rt = `${target.agentKind}:rt-${seq}`;
+        statuses.set(rt, target.agentKind === "claude" ? "idle" : "running");
+        return { agentKind: target.agentKind, sessionId: `${target.agentKind}:sess-${seq}`, runtimeId: rt };
+      },
+    });
+
+    const opened = await manager.open();
+    const botRt = opened.activated!.runtimeId!;
+
+    // 1. Auto-release vs keep-open
+    await manager.handleLoopbackRpc({ action: "dispatch", flags: { repo: repoDir, agent: "codex", title: "AutoClose Worker", prompt: "Work 1" } });
+    await manager.handleLoopbackRpc({ action: "dispatch", flags: { repo: repoDir, agent: "codex", title: "KeepOpen Worker", prompt: "Work 2" } });
+    const [keepItem, autoItem] = (await manager.read()).items;
+    await manager.handleLoopbackRpc({ action: "keep-open", flags: { item: keepItem!.id } });
+
+    statuses.set(autoItem!.runtimeId!, "idle");
+    statuses.set(keepItem!.runtimeId!, "idle");
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: autoItem!.id, summary: "Done 1" } });
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: keepItem!.id, summary: "Done 2" } });
+
+    await new Promise((r) => setTimeout(r, 120));
+    expect(closedRuntimes).toContain(autoItem!.runtimeId!);
+    expect(closedRuntimes).not.toContain(keepItem!.runtimeId!);
+    const afterRelease = await manager.read();
+    expect(afterRelease.items.find((i) => i.id === autoItem!.id)?.runtimeId).toBeNull();
+    expect(afterRelease.items.find((i) => i.id === autoItem!.id)?.summary).toBe("Done 1");
+    expect(afterRelease.items.find((i) => i.id === keepItem!.id)?.runtimeId).toBe(keepItem!.runtimeId);
+
+    // 2. Zero-token condition wait (`--check`)
+    const markerPath = join(repoDir, "ci-green.flag");
+    const waitRes = await manager.handleLoopbackRpc({
+      action: "wait",
+      flags: {
+        name: "PR #42 CI",
+        check: `test -f "${markerPath}" && cat "${markerPath}"`,
+        cwd: repoDir,
+        "interval-ms": "30",
+        "timeout-ms": "1500",
+        prompt: "CI 通过后通知用户合并",
+      },
+    });
+    expect(waitRes.ok).toBe(true);
+    expect((await manager.handleLoopbackRpc({ action: "waits" })).text).toContain("PR #42 CI");
+
+    // Wait 70ms before creating flag -> zero wakeups while precheck fails!
+    const beforeCount = promptsSent.filter((p) => p.runtimeId === botRt).length;
+    await new Promise((r) => setTimeout(r, 70));
+    expect(promptsSent.filter((p) => p.runtimeId === botRt)).toHaveLength(beforeCount);
+
+    await writeFile(markerPath, "ALL_CHECKS_PASSED\n");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(
+      promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待条件达成]") && p.text.includes("ALL_CHECKS_PASSED")),
+    ).toBe(true);
+    expect((await manager.handleLoopbackRpc({ action: "waits" })).text).toBe("No active waits");
+
+    // 3. Timeout & wait-cancel
+    const toWait = await manager.handleLoopbackRpc({
+      action: "wait",
+      flags: { name: "Failing Check", check: "exit 3", cwd: repoDir, "interval-ms": "25", "timeout-ms": "60", prompt: "Handle timeout" },
+    });
+    expect(toWait.ok).toBe(true);
+    const cancelTarget = await manager.handleLoopbackRpc({
+      action: "wait",
+      flags: { name: "Cancelled Timer", "timeout-ms": "200", prompt: "Should never fire" },
+    });
+    const cancelId = (cancelTarget.data as { id: string }).id;
+    expect((await manager.handleLoopbackRpc({ action: "wait-cancel", flags: { id: cancelId } })).ok).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 110));
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待超时]") && p.text.includes("Failing Check"))).toBe(true);
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("Should never fire"))).toBe(false);
+    manager.dispose();
+  });
+
+  it("supports P2 dispatch --after fan-in chaining, workspace inheritance, and upstream failure circuit-breaker", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-p2-"));
+    tempDirs.push(dir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-repo-p2-"));
+    tempDirs.push(repoDir);
+    const promptsSent: Array<{ runtimeId: string; text: string }> = [];
+    const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">();
+    let seq = 0;
+
+    const manager = new BotManager(dir, { autoReleaseMs: 0 });
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      listSessions: async () => [],
+      runtimeStatus: (rtId) => (rtId ? statuses.get(rtId) ?? "offline" : "offline"),
+      sendPrompt: async ({ runtimeId, text }) => {
+        promptsSent.push({ runtimeId, text });
+        return true;
+      },
+      activateSession: async ({ target, prompt }) => {
+        seq += 1;
+        const rt = `${target.agentKind}:rt-${seq}`;
+        statuses.set(rt, target.agentKind === "claude" && seq === 1 ? "idle" : "running");
+        if (prompt) promptsSent.push({ runtimeId: rt, text: prompt });
+        return { agentKind: target.agentKind, sessionId: `${target.agentKind}:sess-${seq}`, runtimeId: rt };
+      },
+    });
+
+    const opened = await manager.open();
+    const botRt = opened.activated!.runtimeId!;
+
+    // Fan-in pipeline: (Step A + Step B) -> Step C (Review, inheriting repo from Step A)
+    const stepA = (await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Step A Backend", prompt: "Implement API" },
+    })).data as { id: string };
+    const stepB = (await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Step B Tests", prompt: "Add unit tests" },
+    })).data as { id: string };
+
+    const queuedC = await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { after: `${stepA.id},${stepB.id}`, agent: "claude", title: "Step C Code Review", prompt: "Review A and B together" },
+    });
+    expect(queuedC.ok).toBe(true);
+    expect(queuedC.text).toContain("Queued");
+    const stepCId = (queuedC.data as { id: string }).id;
+
+    // Status shows queued=1
+    const st1 = await manager.handleLoopbackRpc({ action: "status" });
+    expect(st1.text).toContain("queued=1");
+
+    // Completing only Step A does NOT launch Step C yet
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: stepA.id, summary: "API routes added" } });
+    expect((await manager.read()).items.some((i) => i.id === stepCId)).toBe(false);
+
+    // Completing Step B unlocks Step C automatically with both summaries injected!
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: stepB.id, summary: "12 unit tests passing" } });
+    const snapAfterB = await manager.read();
+    const launchedC = snapAfterB.items.find((i) => i.id === stepCId);
+    expect(launchedC).toBeDefined();
+    expect(launchedC?.agentKind).toBe("claude");
+    expect(launchedC?.cwd).toBe(repoDir);
+    const cPrompt = promptsSent.find((p) => p.runtimeId === launchedC!.runtimeId)!.text;
+    expect(cPrompt).toContain("[前序串联任务结果]");
+    expect(cPrompt).toContain("API routes added");
+    expect(cPrompt).toContain("12 unit tests passing");
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("系统已自动解锁并启动后置串联任务"))).toBe(true);
+
+    // Failure circuit-breaker: Step X fails -> queued Step Y is automatically cancelled without launching a session
+    const stepX = (await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Step X Migration", prompt: "Run DB migration" },
+    })).data as { id: string };
+    const stepY = (await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { after: stepX.id, agent: "claude", title: "Step Y Deploy", prompt: "Deploy migration" },
+    })).data as { id: string };
+
+    const seqBeforeFail = seq;
+    await manager.handleLoopbackRpc({
+      action: "worker-done",
+      flags: { item: stepX.id, outcome: "failed", summary: "Migration syntax error" },
+    });
+    expect(seq).toBe(seqBeforeFail); // No new runtime spawned for Step Y!
+    const cancelledY = (await manager.read()).items.find((i) => i.id === stepY.id);
+    expect(cancelledY?.status).toBe("failed");
+    expect(cancelledY?.summary).toContain("自动熔断取消");
+    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("后置排队任务已自动熔断取消"))).toBe(true);
+    manager.dispose();
+  });
 });

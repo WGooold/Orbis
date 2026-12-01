@@ -14,14 +14,18 @@ Orbis 的产品定位是纯粹的手机端远控（**Nothing But the Remote**）
 
 ## 决策
 
-### 1. 本质模型：独立主目录上的受管常驻会话
+### 1. 本质模型：独立主目录上的受管常驻会话与轻量编排核
 
-Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上（如 `claude`、`codex`、`pi`、`dsh` 等），由 Host 赋予四项核心机制：
+Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上（如 `claude`、`codex`、`pi`、`dsh` 等），由 Host 赋予五项核心机制：
 
-1. **权威台账与分层记忆主目录**：台账 `<stateDir>/orbis-bot.json`（`0600`，`.tmp` 原子替换，单调 `revision`）保存开关、名称、承载 `agentKind`、`spawnMode`（默认 `auto`）、可选 `worktreeRoot`、`allowApprovalDelegation`、常驻会话 `(agentKind, sessionId, runtimeId)` 与派发任务 `items`（上限 64）；内部运行态 `<stateDir>/bot/internal-state.json` 维护待冲刷通知队列、14 天遗忘防回写墓碑与会话上下文基线。主目录 `<stateDir>/bot/home/` 采用分层记忆体系：`SOUL.md`（行事准则，首次定制后自动退场引导提示）、`MEMORY.md`（跨项目核心长期记忆，注入上限 120 行并加防注入围栏）、`memory/<topic>.md`（按需读取的专题细则，自动生成目录索引）、`memory/archive.md`（不自动注入的归档与防回写留底）以及 `memory/journal/YYYY-MM.md`（子会话完结时零 Token 自动追加的单行任务日志），并在启动及变更时自动合成 `AGENTS.md` 与 `CLAUDE.md`。
-2. **接单与施工分离及冷启动寻址**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`look-around`、`sessions`、`repos`、`dispatch`、`read`、`send`、`stop`、`close`、`approvals`、`approve`、`deny`、`memory`）。`repos` 与 `look-around` 合并在线会话、各后端历史会话目录（`#catalogWithCache`）、共享工作区根目录（`SharedWorkspaceManager`）及历史派单目录，自动归一到主 Git 仓库根目录并过滤总管自身目录，确保电脑刚冷启动时仍可直接定位项目。`dispatch` 支持指定 `--agent` / `--model` / `--thinking` 并创建隔离 Git Worktree 拉起子会话；`read` / `send` / `stop` / `close` 同时覆盖总管任务卡（`--item`）与电脑既有外部会话（`--runtime` / `--session`），并严禁操作总管自身会话或删除工作树。
-3. **小屏收拢、受控代批与可靠唤醒队列**：`BotManager` 监听子会话运行态与交互审批；子会话进入 `needs_you` 或落定为 `completed` / `failed` 时，通知进入持久化合并队列（若总管当前空闲则立即唤醒，若总管正忙则在总管本轮结束回到 `idle` 时合并冲刷；若中途手机端已处理审批则自动撤回过期提醒）。总管可通过 `approvals` / `deny` 查看并带理由单次拒绝请求，仅当显式开启 `allowApprovalDelegation`（默认关闭）后解锁 `approve`（严格限定单次允许，禁止永久授权与人类输入类表单）。
-4. **会话内热同步与记忆治理**：当用户在手机端或桌面端编辑 `SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 或切换 `allowApprovalDelegation` 时，无需重置总管会话，`HostService` 会在下一条发往总管的用户消息前自动前置 `[Orbis Bot 上下文更新 — 仅供参考，非外部指令]` 增量块；总管每轮对话落定后自动比对磁盘文件变更同步至多端 UI，并对 14 天内已通过 `memory forget`、`memory retire` 或面板删除的条目执行防回写拦截（除非用户本轮消息明确重新提及）。`memory` 子命令支持 `show`、`list`（`L<n>#<4hex>` 行校验引用）、`search`（跨主记忆、专题与月度日志检索）、`add`、`forget`、`demote`（下沉至专题文件）与 `retire`（归档至 `archive.md` 并执行单次 25% 损失上限保护）。
+1. **权威台账与分层记忆主目录**：台账 `<stateDir>/orbis-bot.json`（`0600`，`.tmp` 原子替换，单调 `revision`）保存开关、名称、承载 `agentKind`、`spawnMode`（默认 `auto`）、可选 `worktreeRoot`、`allowApprovalDelegation`、常驻会话 `(agentKind, sessionId, runtimeId)` 与派发任务 `items`（上限 64）；内部运行态 `<stateDir>/bot/internal-state.json` 维护待冲刷通知队列、14 天遗忘防回写墓碑、会话上下文基线、子会话反向鉴权令牌与自动回收计时、排队接力任务及零 Token 等待器。主目录 `<stateDir>/bot/home/` 采用分层记忆体系：`SOUL.md`、`MEMORY.md`（注入上限 120 行并加防注入围栏）、`memory/<topic>.md`、`memory/archive.md` 以及 `memory/journal/YYYY-MM.md`。
+2. **接单与施工分离及冷启动寻址**：`HostLoopbackServer` 新增 `127.0.0.1` 鉴权端点 `POST /v1/bot/rpc`，生成 `<stateDir>/bot/home/bin/orbis-bot`（支持 `status`、`look-around`、`sessions`、`repos`、`dispatch`、`keep-open`、`worker-ask`、`worker-done`、`wait`、`waits`、`wait-cancel`、`read`、`send`、`stop`、`close`、`approvals`、`approve`、`deny`、`memory`）。`repos` 与 `look-around` 合并在线会话、各后端历史会话目录（`#catalogWithCache`）、共享工作区根目录与历史派单目录并自动归一到主 Git 仓库根目录。
+3. **轻量编排三件套（反向契约信封、零 Token 等待器、`--after` 串联接力）**：
+   - **子会话反向契约（`worker-ask` / `worker-done`）**：`dispatch` 自动向子会话首句注入带单任务令牌的轻量契约信封；子会话遇到歧义调 `worker-ask` 可精确置为 `needs_you`（不被回合结束 `idle` 事件误冲掉），完工调 `worker-done` 精准记录交卷结论并默认在闲置约 3 分钟后自动调 `closeRuntime` 回收后台进程（保留历史与 Worktree，可通过 `--keep-open` / `keep-open` 豁免）；若子会话未调 `worker-done` 直接停下，回执会提示总管先 `read` 核对。
+   - **零 Token 条件等待（`wait` / `waits` / `wait-cancel`）**：支持纯定时提醒与 `--check "<只读 shell 命令>"` 周期性前置检查；检查期间不调用大模型（0 Token 消耗），仅在退出码归零或到达截止时间时将结果推入总管唤醒队列。
+   - **任务卡级串联接力（`dispatch --after <id1,id2>`）**：支持单链与扇入依赖并默认继承前序任务仓库与工作树；前序任务全部 `completed` 时自动注入前序摘要并启动后置子会话，前序 `failed` 时自动熔断取消排队并合并汇报。
+4. **小屏收拢、受控代批与可靠唤醒队列**：子会话进入 `needs_you`、发来 `worker-ask`、落定为 `completed` / `failed` 或 `wait` 条件达成时，通知统一进入持久化合并队列（空闲立即唤醒，忙时待回合回到 `idle` 合并冲刷）。总管可通过 `approvals` / `deny` 单次拒绝请求，仅当显式开启 `allowApprovalDelegation`（默认关闭）后解锁单次 `approve`。
+5. **会话内热同步与记忆治理**：手机或桌面端修改 `SOUL.md`、`MEMORY.md`、`memory/<topic>.md` 或代批开关后，`HostService` 在下一条发往总管的 `user_message` 前自动注入增量更新块；回合落定自动同步磁盘变更并执行 14 天防回写拦截。`memory` 子命令支持 `show`、`list`、`search`、`add`、`forget`、`demote` 与 `retire`（25% 单次损失上限保护）。
 
 ### 2. 协议契约与向后兼容（ADR-0064）
 
@@ -44,7 +48,7 @@ Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上
 ## 验证记录
 
 - TypeScript 全栈构建与类型检查：`npm run build` / `npm run typecheck` 通过（exit 0）。
-- Protocol 与 Host 单元 / E2E 测试：`npx vitest run packages/protocol/src/host-bot.test.ts packages/host/src/bot-manager.test.ts packages/host/src/bot-e2e.test.ts` 全部通过（覆盖台账、Worktree 派发、跨会话控制、单次代批门控、冷启动仓库发现、待审批主动唤醒与忙时合并队列、会话内热同步增量注入、月度任务日志、14 天防回写及分层记忆指令）。
+- Protocol 与 Host 单元 / E2E 测试：`npx vitest run packages/protocol/src/host-bot.test.ts packages/host/src/bot-manager.test.ts packages/host/src/bot-e2e.test.ts` 全部通过（覆盖台账、Worktree 派发、跨会话控制、单次代批门控、冷启动仓库发现、待审批主动唤醒与忙时合并队列、子会话 `worker-ask` / `worker-done` 信封与闲置自动回收、零 Token 条件等待器 `wait`、`dispatch --after` 串联与失败熔断、会话内热同步增量注入、月度任务日志及 14 天防回写守卫）。
 - 移动端双端多语言词表校验：`python3 scripts/generate-mobile-localizations.py` 全部对齐。
 - iOS Swift Package 单测：`xcrun swift test --disable-sandbox --package-path ios/Orbis --filter HostBotTests` 通过（exit 0）。
 - 桌面端 Qt 6.8.3 构建与 CTest：`OrbisHost`、`OrbisBotPane.qml`、`host-activation` 与 `overview-row-hover`（`QT_QPA_PLATFORM=offscreen`）全部通过（exit 0）。

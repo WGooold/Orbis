@@ -29,13 +29,21 @@ import {
   type BotDeliveredBaseline,
   type ForgottenMemoryEntry,
 } from "./bot-memory.js";
-import { DEFAULT_BOT_SOUL, renderBotAgentGuides, renderBotCliScript } from "./bot-preamble.js";
+import {
+  DEFAULT_BOT_SOUL,
+  renderBotAgentGuides,
+  renderBotCliScript,
+  renderWorkerDispatchPrompt,
+} from "./bot-preamble.js";
 
 const execFileAsync = promisify(execFile);
 const LEDGER_FILE = "orbis-bot.json";
 const INTERNAL_STATE_FILE = "internal-state.json";
 const MAX_ITEMS = 64;
 const MAX_PENDING_NOTICES = 32;
+const MAX_QUEUED_DISPATCHES = 32;
+const MAX_ACTIVE_WAITS = 16;
+const DEFAULT_AUTO_RELEASE_MS = 3 * 60 * 1000;
 const PREFERRED_BOT_AGENTS: readonly AgentKind[] = [
   "claude",
   "codex",
@@ -64,8 +72,43 @@ type PersistedBotLedger = {
 
 type PendingBotNotice = {
   itemId: string;
-  kind: "approval" | "settled";
+  kind: "approval" | "settled" | "wait";
   text: string;
+  createdAt: number;
+};
+
+type PersistedItemMeta = {
+  workerToken: string;
+  keepOpen?: boolean;
+  reportedOutcome?: "succeeded" | "failed";
+  activeQuestion?: { question: string; options?: string[] };
+  autoReleaseAt?: number;
+};
+
+export type QueuedDispatchSpec = {
+  id: string;
+  afterIds: string[];
+  title: string;
+  repoPath: string;
+  branch: string | null;
+  worktreeRoot: string | null;
+  inheritCwd: string | null;
+  agentKind: AgentKind;
+  configuration?: SessionConfigurationValues;
+  keepOpen: boolean;
+  noEnvelope: boolean;
+  prompt: string;
+  createdAt: number;
+};
+
+export type PersistedBotWait = {
+  id: string;
+  name: string;
+  check: string | null;
+  cwd: string;
+  intervalMs: number;
+  deadlineAt: number;
+  prompt: string;
   createdAt: number;
 };
 
@@ -74,6 +117,14 @@ type PersistedBotInternalState = {
   forgotten: ForgottenMemoryEntry[];
   pendingNotices: PendingBotNotice[];
   deliveredBaseline: BotDeliveredBaseline | null;
+  itemMeta: Record<string, PersistedItemMeta>;
+  queuedDispatches: QueuedDispatchSpec[];
+  waits: PersistedBotWait[];
+};
+
+type CascadeResult = {
+  launched: BotDispatchItem[];
+  cancelled: Array<{ id: string; title: string; failedDepId: string }>;
 };
 
 export type BotSessionSummary = {
@@ -169,15 +220,20 @@ export class BotManager {
   readonly #soulPath: string;
   readonly #memoryPath: string;
   readonly #binPath: string;
+  readonly #autoReleaseMs: number;
   #callbacks: BotHostCallbacks | undefined;
   #ledgerCache: PersistedBotLedger | undefined;
   #internalCache: PersistedBotInternalState | undefined;
   #flushingNotices = false;
+  #disposed = false;
+  readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #waitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  readonly #runningWaitChecks = new Set<string>();
   readonly #lastOwnerPrompts = new Map<string, string>();
   readonly #repoRootCache = new Map<string, string | null>();
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, options?: { autoReleaseMs?: number }) {
     this.#stateDir = resolve(stateDir);
     this.#ledgerPath = join(this.#stateDir, LEDGER_FILE);
     this.#internalStatePath = join(this.#stateDir, "bot", INTERNAL_STATE_FILE);
@@ -185,6 +241,7 @@ export class BotManager {
     this.#soulPath = join(this.#homeDir, "SOUL.md");
     this.#memoryPath = join(this.#homeDir, "MEMORY.md");
     this.#binPath = join(this.#homeDir, "bin", "orbis-bot");
+    this.#autoReleaseMs = Math.max(0, options?.autoReleaseMs ?? DEFAULT_AUTO_RELEASE_MS);
   }
 
   get homeDir(): string {
@@ -193,10 +250,24 @@ export class BotManager {
 
   attachHost(callbacks: BotHostCallbacks | undefined): void {
     this.#callbacks = callbacks;
+    if (!callbacks) {
+      this.dispose();
+    } else {
+      this.#disposed = false;
+    }
+  }
+
+  dispose(): void {
+    this.#disposed = true;
+    for (const timer of this.#autoReleaseTimers.values()) clearTimeout(timer);
+    this.#autoReleaseTimers.clear();
+    for (const timer of this.#waitTimers.values()) clearTimeout(timer);
+    this.#waitTimers.clear();
   }
 
   async warmup(): Promise<void> {
-    await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    this.#restoreTimers(ledger, internal);
   }
 
   ownsBotRuntime(runtimeId: string): boolean {
@@ -270,7 +341,7 @@ export class BotManager {
             (n): n is PendingBotNotice =>
               Boolean(
                 n && typeof n.itemId === "string"
-                && (n.kind === "approval" || n.kind === "settled")
+                && (n.kind === "approval" || n.kind === "settled" || n.kind === "wait")
                 && typeof n.text === "string"
                 && typeof n.createdAt === "number",
               ),
@@ -287,9 +358,45 @@ export class BotManager {
             allowApprovalDelegation: base.allowApprovalDelegation === true,
           }
         : null;
-      this.#internalCache = { version: 1, forgotten, pendingNotices, deliveredBaseline };
+      const itemMeta: Record<string, PersistedItemMeta> = {};
+      if (raw.itemMeta && typeof raw.itemMeta === "object") {
+        for (const [k, v] of Object.entries(raw.itemMeta)) {
+          if (v && typeof v === "object" && typeof v.workerToken === "string") {
+            itemMeta[k] = {
+              workerToken: v.workerToken,
+              ...(v.keepOpen === true ? { keepOpen: true } : {}),
+              ...(v.reportedOutcome === "succeeded" || v.reportedOutcome === "failed" ? { reportedOutcome: v.reportedOutcome } : {}),
+              ...(v.activeQuestion && typeof v.activeQuestion.question === "string"
+                ? { activeQuestion: { question: v.activeQuestion.question, ...(Array.isArray(v.activeQuestion.options) ? { options: v.activeQuestion.options.map(String) } : {}) } }
+                : {}),
+              ...(typeof v.autoReleaseAt === "number" ? { autoReleaseAt: v.autoReleaseAt } : {}),
+            };
+          }
+        }
+      }
+      const queuedDispatches = Array.isArray(raw.queuedDispatches)
+        ? raw.queuedDispatches.filter(
+            (q): q is QueuedDispatchSpec =>
+              Boolean(q && typeof q.id === "string" && Array.isArray(q.afterIds) && typeof q.repoPath === "string" && typeof q.prompt === "string"),
+          ).slice(0, MAX_QUEUED_DISPATCHES)
+        : [];
+      const waits = Array.isArray(raw.waits)
+        ? raw.waits.filter(
+            (w): w is PersistedBotWait =>
+              Boolean(w && typeof w.id === "string" && typeof w.prompt === "string" && typeof w.deadlineAt === "number"),
+          ).slice(0, MAX_ACTIVE_WAITS)
+        : [];
+      this.#internalCache = { version: 1, forgotten, pendingNotices, deliveredBaseline, itemMeta, queuedDispatches, waits };
     } catch {
-      this.#internalCache = { version: 1, forgotten: [], pendingNotices: [], deliveredBaseline: null };
+      this.#internalCache = {
+        version: 1,
+        forgotten: [],
+        pendingNotices: [],
+        deliveredBaseline: null,
+        itemMeta: {},
+        queuedDispatches: [],
+        waits: [],
+      };
     }
     return this.#internalCache;
   }
@@ -297,6 +404,166 @@ export class BotManager {
   async #saveInternalState(state: PersistedBotInternalState): Promise<void> {
     this.#internalCache = state;
     await writeAtomicFile(this.#internalStatePath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+  }
+
+  #restoreTimers(ledger: PersistedBotLedger, internal: PersistedBotInternalState): void {
+    if (this.#disposed || !this.#callbacks) return;
+    const now = Date.now();
+    for (const item of ledger.items) {
+      const meta = internal.itemMeta[item.id];
+      if (item.runtimeId && meta?.autoReleaseAt && !meta.keepOpen && !this.#autoReleaseTimers.has(item.id)) {
+        this.#scheduleAutoRelease(item.id, Math.max(50, meta.autoReleaseAt - now));
+      }
+    }
+    for (const w of internal.waits) {
+      if (!this.#waitTimers.has(w.id)) {
+        const delay = w.check ? Math.max(50, Math.min(w.intervalMs, w.deadlineAt - now)) : Math.max(50, w.deadlineAt - now);
+        this.#scheduleWait(w.id, delay);
+      }
+    }
+  }
+
+  #cancelAutoRelease(itemId: string): void {
+    const existing = this.#autoReleaseTimers.get(itemId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.#autoReleaseTimers.delete(itemId);
+    }
+  }
+
+  #scheduleAutoRelease(itemId: string, delayMs: number): void {
+    this.#cancelAutoRelease(itemId);
+    if (this.#disposed || this.#autoReleaseMs <= 0) return;
+    const timer = setTimeout(() => {
+      this.#autoReleaseTimers.delete(itemId);
+      void this.#runAutoRelease(itemId).catch(() => undefined);
+    }, Math.max(20, delayMs));
+    timer.unref?.();
+    this.#autoReleaseTimers.set(itemId, timer);
+  }
+
+  async #runAutoRelease(itemId: string): Promise<void> {
+    if (this.#disposed) return;
+    const cb = this.#callbacks;
+    if (!cb?.closeRuntime) return;
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const item = ledger.items.find((i) => i.id === itemId);
+    const meta = internal.itemMeta[itemId];
+    if (!item || !item.runtimeId || !meta || meta.keepOpen || !meta.reportedOutcome) {
+      if (meta?.autoReleaseAt) {
+        delete meta.autoReleaseAt;
+        await this.#saveInternalState(internal);
+      }
+      return;
+    }
+    if (item.status !== "completed" && item.status !== "failed") return;
+    const rtStatus = cb.runtimeStatus(item.runtimeId, item.sessionId);
+    if (rtStatus === "running" || rtStatus === "needs_you") {
+      meta.autoReleaseAt = Date.now() + this.#autoReleaseMs;
+      await this.#saveInternalState(internal);
+      this.#scheduleAutoRelease(itemId, this.#autoReleaseMs);
+      return;
+    }
+    if (rtStatus === "idle") {
+      const closed = await cb.closeRuntime({
+        runtimeId: item.runtimeId,
+        agentKind: item.agentKind,
+        sessionId: item.sessionId,
+      }).catch(() => false);
+      if (!closed) return;
+    }
+    item.runtimeId = null;
+    item.updatedAt = Date.now();
+    delete meta.autoReleaseAt;
+    ledger.revision += 1;
+    await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    this.#notify(await this.read());
+  }
+
+  #cancelWaitTimer(waitId: string): void {
+    const existing = this.#waitTimers.get(waitId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.#waitTimers.delete(waitId);
+    }
+  }
+
+  #scheduleWait(waitId: string, delayMs: number): void {
+    this.#cancelWaitTimer(waitId);
+    if (this.#disposed) return;
+    const timer = setTimeout(() => {
+      this.#waitTimers.delete(waitId);
+      void this.#tickWait(waitId).catch(() => undefined);
+    }, Math.max(15, delayMs));
+    timer.unref?.();
+    this.#waitTimers.set(waitId, timer);
+  }
+
+  async #tickWait(waitId: string): Promise<void> {
+    if (this.#disposed || this.#runningWaitChecks.has(waitId)) return;
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const waitEntry = internal.waits.find((w) => w.id === waitId);
+    if (!waitEntry) return;
+
+    const now = Date.now();
+    if (!waitEntry.check) {
+      if (now < waitEntry.deadlineAt) {
+        this.#scheduleWait(waitEntry.id, waitEntry.deadlineAt - now);
+        return;
+      }
+      internal.waits = internal.waits.filter((w) => w.id !== waitId);
+      await this.#saveInternalState(internal);
+      await this.#enqueueNotice(ledger, {
+        itemId: `wait:${waitEntry.id}`,
+        kind: "wait",
+        text: `[Orbis Bot 定时提醒] 「${waitEntry.name}」（${waitEntry.id}）已到达设定时间。\n待办说明：${waitEntry.prompt}`,
+        createdAt: Date.now(),
+      });
+      return;
+    }
+
+    this.#runningWaitChecks.add(waitId);
+    let checkRes: { ok: boolean; code: number; output: string };
+    try {
+      checkRes = await runShellPrecheck(waitEntry.check, waitEntry.cwd);
+    } finally {
+      this.#runningWaitChecks.delete(waitId);
+    }
+    if (this.#disposed) return;
+
+    const latestInternal = await this.#loadInternalState();
+    const stillActive = latestInternal.waits.find((w) => w.id === waitId);
+    if (!stillActive) return;
+
+    const afterNow = Date.now();
+    if (checkRes.ok) {
+      latestInternal.waits = latestInternal.waits.filter((w) => w.id !== waitId);
+      await this.#saveInternalState(latestInternal);
+      const snippet = checkRes.output ? `\n检查输出：${checkRes.output}` : "";
+      await this.#enqueueNotice(await this.#loadLedger(), {
+        itemId: `wait:${stillActive.id}`,
+        kind: "wait",
+        text: `[Orbis Bot 等待条件达成] 「${stillActive.name}」（${stillActive.id}）检查通过（退出码 0）。\n检查命令：\`${stillActive.check}\`${snippet}\n后续处理说明：${stillActive.prompt}`,
+        createdAt: afterNow,
+      });
+      return;
+    }
+
+    if (afterNow >= stillActive.deadlineAt) {
+      latestInternal.waits = latestInternal.waits.filter((w) => w.id !== waitId);
+      await this.#saveInternalState(latestInternal);
+      const snippet = checkRes.output ? `\n最后输出：${checkRes.output}` : "";
+      await this.#enqueueNotice(await this.#loadLedger(), {
+        itemId: `wait:${stillActive.id}`,
+        kind: "wait",
+        text: `[Orbis Bot 等待超时] 「${stillActive.name}」（${stillActive.id}）已到达截止时间，条件仍未满足（退出码 ${checkRes.code}）。\n检查命令：\`${stillActive.check}\`${snippet}\n后续处理说明：${stillActive.prompt}`,
+        createdAt: afterNow,
+      });
+      return;
+    }
+
+    const nextDelay = Math.max(20, Math.min(stillActive.intervalMs, stillActive.deadlineAt - afterNow));
+    this.#scheduleWait(stillActive.id, nextDelay);
   }
 
   async #readHomeFiles(): Promise<{ soul: string; memory: string }> {
@@ -597,7 +864,9 @@ export class BotManager {
 
   async dismissItem(input: { itemId?: string; clearCompleted?: boolean }): Promise<{ status: HostBotResultStatus; snapshot: HostBotSnapshot }> {
     const ledger = await this.#loadLedger();
+    const internal = await this.#loadInternalState();
     const before = ledger.items.length;
+    const beforeQueued = internal.queuedDispatches.length;
     const removedIds = new Set<string>();
     const kept: BotDispatchItem[] = [];
     for (const item of ledger.items) {
@@ -606,6 +875,8 @@ export class BotManager {
         : Boolean(input.itemId && item.id === input.itemId);
       if (shouldRemove) {
         removedIds.add(item.id);
+        this.#cancelAutoRelease(item.id);
+        delete internal.itemMeta[item.id];
         if (item.status === "completed" || item.status === "failed") {
           await appendJournalEntry(this.#homeDir, item).catch(() => false);
         }
@@ -613,13 +884,22 @@ export class BotManager {
         kept.push(item);
       }
     }
+    if (input.itemId) {
+      internal.queuedDispatches = internal.queuedDispatches.filter((q) => {
+        if (q.id === input.itemId) {
+          removedIds.add(q.id);
+          return false;
+        }
+        return true;
+      });
+    }
     ledger.items = kept;
-    if (ledger.items.length === before) return { status: "unchanged", snapshot: await this.read() };
+    if (ledger.items.length === before && internal.queuedDispatches.length === beforeQueued) {
+      return { status: "unchanged", snapshot: await this.read() };
+    }
     if (removedIds.size > 0) {
-      const internal = await this.#loadInternalState();
-      const beforeNotices = internal.pendingNotices.length;
       internal.pendingNotices = internal.pendingNotices.filter((n) => !removedIds.has(n.itemId));
-      if (internal.pendingNotices.length !== beforeNotices) await this.#saveInternalState(internal);
+      await this.#saveInternalState(internal);
     }
     ledger.revision += 1;
     await this.#saveLedger(ledger);
@@ -716,6 +996,190 @@ export class BotManager {
     return { status: "applied", activated, snapshot };
   }
 
+  async #launchWorkerItem(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    spec: {
+      id: string;
+      title: string;
+      repoPath: string;
+      branch: string | null;
+      worktreeRoot: string | null;
+      inheritCwd: string | null;
+      agentKind: AgentKind;
+      configuration?: SessionConfigurationValues;
+      keepOpen: boolean;
+      noEnvelope: boolean;
+      prompt: string;
+      upstreamSummaries?: readonly { id: string; title: string; summary: string | null }[];
+    },
+  ): Promise<BotDispatchItem> {
+    const cb = this.#callbacks;
+    if (!cb) throw new BotError("Service unavailable");
+    await this.ensureHome();
+
+    let targetCwd = spec.inheritCwd ?? spec.repoPath;
+    if (spec.branch) {
+      const wtRoot = spec.worktreeRoot || ledger.worktreeRoot || join(dirname(spec.repoPath), "worktrees");
+      targetCwd = await ensureGitWorktree(spec.repoPath, wtRoot, spec.branch);
+    }
+    const workerToken = randomBytes(6).toString("hex");
+    const deliveredPrompt = spec.noEnvelope
+      ? spec.prompt
+      : renderWorkerDispatchPrompt({
+          itemId: spec.id,
+          binPath: this.#binPath,
+          targetCwd,
+          workerToken,
+          ...(spec.upstreamSummaries && spec.upstreamSummaries.length > 0 ? { upstreamSummaries: spec.upstreamSummaries } : {}),
+          prompt: spec.prompt,
+        });
+
+    const activated = await cb.activateSession({
+      target: { type: "new", agentKind: spec.agentKind, cwd: targetCwd },
+      spawnMode: ledger.spawnMode,
+      prompt: deliveredPrompt,
+      ...(spec.configuration ? { configuration: spec.configuration } : {}),
+    });
+
+    const now = Date.now();
+    const item: BotDispatchItem = {
+      id: spec.id,
+      title: spec.title,
+      repoPath: spec.repoPath,
+      cwd: targetCwd,
+      branch: spec.branch,
+      agentKind: activated.agentKind,
+      sessionId: activated.sessionId,
+      runtimeId: activated.runtimeId,
+      status: "running",
+      summary: null,
+      pendingPrompt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    internal.itemMeta[item.id] = {
+      workerToken,
+      ...(spec.keepOpen ? { keepOpen: true } : {}),
+    };
+    ledger.items = [item, ...ledger.items].slice(0, MAX_ITEMS);
+    const activeIds = new Set(ledger.items.map((i) => i.id));
+    for (const key of Object.keys(internal.itemMeta)) {
+      if (!activeIds.has(key)) {
+        this.#cancelAutoRelease(key);
+        delete internal.itemMeta[key];
+      }
+    }
+    return item;
+  }
+
+  async #advanceDependentDispatches(ledger: PersistedBotLedger): Promise<CascadeResult> {
+    const internal = await this.#loadInternalState();
+    const launched: BotDispatchItem[] = [];
+    const cancelled: Array<{ id: string; title: string; failedDepId: string }> = [];
+    if (internal.queuedDispatches.length === 0) {
+      return { launched, cancelled };
+    }
+
+    let progress = true;
+    let mutated = false;
+    while (progress && internal.queuedDispatches.length > 0) {
+      progress = false;
+      const byId = new Map(ledger.items.map((i) => [i.id, i]));
+      const queuedIds = new Set(internal.queuedDispatches.map((q) => q.id));
+      const remaining: QueuedDispatchSpec[] = [];
+
+      for (const q of internal.queuedDispatches) {
+        const failedDep = q.afterIds.find((depId) => {
+          const depItem = byId.get(depId);
+          if (depItem) return depItem.status === "failed";
+          return !queuedIds.has(depId);
+        });
+        if (failedDep) {
+          mutated = true;
+          progress = true;
+          cancelled.push({ id: q.id, title: q.title, failedDepId: failedDep });
+          const now = Date.now();
+          const failedItem: BotDispatchItem = {
+            id: q.id,
+            title: q.title,
+            repoPath: q.repoPath,
+            cwd: q.inheritCwd ?? q.repoPath,
+            branch: q.branch,
+            agentKind: q.agentKind,
+            sessionId: null,
+            runtimeId: null,
+            status: "failed",
+            summary: `因前序任务 ${failedDep} 未成功，排队任务已自动熔断取消`,
+            pendingPrompt: null,
+            createdAt: q.createdAt,
+            updatedAt: now,
+          };
+          ledger.items = [failedItem, ...ledger.items].slice(0, MAX_ITEMS);
+          await appendJournalEntry(this.#homeDir, failedItem).catch(() => false);
+          continue;
+        }
+
+        const allCompleted = q.afterIds.every((depId) => byId.get(depId)?.status === "completed");
+        if (!allCompleted) {
+          remaining.push(q);
+          continue;
+        }
+
+        mutated = true;
+        progress = true;
+        const upstreamSummaries = q.afterIds.map((depId) => {
+          const dep = byId.get(depId)!;
+          return { id: dep.id, title: dep.title, summary: dep.summary };
+        });
+        try {
+          const item = await this.#launchWorkerItem(ledger, internal, {
+            id: q.id,
+            title: q.title,
+            repoPath: q.repoPath,
+            branch: q.branch,
+            worktreeRoot: q.worktreeRoot,
+            inheritCwd: q.inheritCwd,
+            agentKind: q.agentKind,
+            ...(q.configuration ? { configuration: q.configuration } : {}),
+            keepOpen: q.keepOpen,
+            noEnvelope: q.noEnvelope,
+            prompt: q.prompt,
+            upstreamSummaries,
+          });
+          launched.push(item);
+        } catch (err) {
+          const now = Date.now();
+          const errItem: BotDispatchItem = {
+            id: q.id,
+            title: q.title,
+            repoPath: q.repoPath,
+            cwd: q.inheritCwd ?? q.repoPath,
+            branch: q.branch,
+            agentKind: q.agentKind,
+            sessionId: null,
+            runtimeId: null,
+            status: "failed",
+            summary: `自动接力启动失败：${err instanceof Error ? err.message : String(err)}`.slice(0, 1024),
+            pendingPrompt: null,
+            createdAt: q.createdAt,
+            updatedAt: now,
+          };
+          ledger.items = [errItem, ...ledger.items].slice(0, MAX_ITEMS);
+          cancelled.push({ id: q.id, title: q.title, failedDepId: q.id });
+        }
+      }
+      internal.queuedDispatches = remaining;
+    }
+
+    if (mutated) {
+      ledger.revision += 1;
+      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    }
+    return { launched, cancelled };
+  }
+
   async #reconcileBotDiskAfterTurn(ledger: PersistedBotLedger): Promise<boolean> {
     const internal = await this.#loadInternalState();
     let files = await this.#readHomeFiles();
@@ -788,7 +1252,7 @@ export class BotManager {
     await this.#flushPendingNotices(ledger);
   }
 
-  async #clearPendingNotice(itemId: string, kind?: "approval" | "settled"): Promise<void> {
+  async #clearPendingNotice(itemId: string, kind?: "approval" | "settled" | "wait"): Promise<void> {
     const internal = await this.#loadInternalState();
     const before = internal.pendingNotices.length;
     internal.pendingNotices = internal.pendingNotices.filter(
@@ -800,7 +1264,7 @@ export class BotManager {
   }
 
   async #flushPendingNotices(ledger: PersistedBotLedger): Promise<void> {
-    if (this.#flushingNotices) return;
+    if (this.#flushingNotices || this.#disposed) return;
     const cb = this.#callbacks;
     if (!cb || !ledger.enabled || !ledger.runtimeId || !ledger.sessionId || !ledger.agentKind) return;
     if (cb.runtimeStatus(ledger.runtimeId, ledger.sessionId) !== "idle") return;
@@ -841,10 +1305,32 @@ export class BotManager {
     return `[Orbis Bot 待审批提醒] 子会话任务「${item.title}」（${item.id}，目录 ${item.cwd}）正在等待权限确认：${promptDesc}。\n当前未开启自动批准；可先运行 \`./bin/orbis-bot approvals --item ${item.id}\` 查看详情，明显不安全时可直接 \`./bin/orbis-bot deny --item ${item.id} --reason "<理由>"\`，否则请用不超过 140 字说明待确认事项并请用户在手机上处理。`;
   }
 
-  #formatSettledNotice(item: BotDispatchItem): string {
-    const outcome = item.status === "completed" ? "已完成" : "执行异常";
+  #formatWorkerAskNotice(item: BotDispatchItem, question: string, options: readonly string[]): string {
+    const optLine = options.length > 0 ? `\n候选项：${options.join(" | ")}` : "";
+    return `[Orbis Bot 子会话提问] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）发来澄清问题：${question}${optLine}\n若你能依据上下文或长期记忆直接解答，请运行 \`./bin/orbis-bot send --item ${item.id} --prompt "<明确答复>"\` 让子会话继续执行；若需用户拍板，请用不超过 140 字概括问题并给出推荐项。`;
+  }
+
+  #formatSettledNotice(
+    item: BotDispatchItem,
+    options?: { explicitReport?: boolean; cascade?: CascadeResult },
+  ): string {
     const summaryLine = item.summary ? `\n结果摘要：${item.summary}` : "";
-    return `[Orbis Bot 子会话回执] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）${outcome}。${summaryLine}\n如需核对细节可先运行 \`./bin/orbis-bot read --item ${item.id}\`，然后用一两句简洁的话向用户汇报结论（若有阻塞或待拍板项请一并给出简短选项）。`;
+    const launchedSuffix = options?.cascade && options.cascade.launched.length > 0
+      ? `\n系统已自动解锁并启动后置串联任务：${options.cascade.launched.map((x) => `「${x.title}」（${x.id}）`).join("、")}。无需重复派发，可等后置任务落定后再统一汇报。`
+      : "";
+    const cancelledSuffix = options?.cascade && options.cascade.cancelled.length > 0
+      ? `\n受此影响，后置排队任务已自动熔断取消：${options.cascade.cancelled.map((x) => `「${x.title}」（${x.id}）`).join("、")}。`
+      : "";
+
+    if (options?.explicitReport) {
+      const outcome = item.status === "completed" ? "已完成并显式交卷" : "报告无法继续（failed）";
+      return `[Orbis Bot 子会话交卷] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）${outcome}。${summaryLine}${launchedSuffix}${cancelledSuffix}\n如需核对细节可运行 \`./bin/orbis-bot read --item ${item.id}\`，若无待跑后置任务请用一两句简洁的话向用户汇报结论。`;
+    }
+    const outcome = item.status === "completed" ? "已结束当前回合（未显式调用 worker-done 交卷）" : "执行异常";
+    const verifyHint = item.status === "completed"
+      ? `请先运行 \`./bin/orbis-bot read --item ${item.id}\` 核对它是已完成还是停在反问上；确认完成后再向用户简要汇报（未完则用 \`send --item ${item.id}\` 继续推进）。`
+      : `请先运行 \`./bin/orbis-bot read --item ${item.id}\` 查看报错原因并向用户简要说明。`;
+    return `[Orbis Bot 子会话回执] 任务「${item.title}」（${item.id}，目录 ${item.cwd}）${outcome}。${summaryLine}${launchedSuffix}${cancelledSuffix}\n${verifyHint}`;
   }
 
   async observeRuntimeUpdate(update: {
@@ -887,35 +1373,75 @@ export class BotManager {
         || (!entry.runtimeId && update.cwd === entry.cwd),
     );
     if (!item) return;
+
+    const internal = await this.#loadInternalState();
+    const meta = internal.itemMeta[item.id];
     const prevStatus = item.status;
     const prevPrompt = item.pendingPrompt;
     let changed = false;
-    if (item.runtimeId !== update.runtimeId) { item.runtimeId = update.runtimeId; changed = true; }
-    if (update.pendingPrompt !== undefined) {
-      const nextPrompt = update.pendingPrompt ? update.pendingPrompt.slice(0, 512) : null;
-      if (nextPrompt && item.status !== "needs_you") { item.status = "needs_you"; changed = true; }
-      if (item.pendingPrompt !== nextPrompt) { item.pendingPrompt = nextPrompt; changed = true; }
+    let internalChanged = false;
+
+    if (item.runtimeId !== update.runtimeId) {
+      item.runtimeId = update.runtimeId;
+      changed = true;
     }
-    if (!item.pendingPrompt && update.status) {
-      if (update.status === "running" && item.status !== "running") { item.status = "running"; changed = true; }
-      else if (update.status === "error" && item.status !== "failed") { item.status = "failed"; changed = true; }
-      else if (update.status === "idle" && (prevStatus === "running" || prevStatus === "needs_you")) {
-        item.status = "completed";
+
+    if (update.status === "running" && !update.pendingPrompt) {
+      if (meta?.activeQuestion || meta?.reportedOutcome || meta?.autoReleaseAt) {
+        delete meta.activeQuestion;
+        delete meta.reportedOutcome;
+        delete meta.autoReleaseAt;
+        this.#cancelAutoRelease(item.id);
+        internalChanged = true;
+      }
+      if (item.pendingPrompt !== null) {
+        item.pendingPrompt = null;
+        changed = true;
+      }
+      if (item.status !== "running") {
+        item.status = "running";
+        changed = true;
+      }
+    } else if (meta?.activeQuestion && !update.pendingPrompt && update.status === "idle") {
+      // Worker just ended its turn right after calling `worker-ask`; preserve `needs_you` question state.
+    } else if (meta?.reportedOutcome && !update.pendingPrompt && update.status === "idle") {
+      // Worker just ended its turn right after calling `worker-done`; preserve explicit outcome & arm auto-release.
+      if (!meta.keepOpen && this.#autoReleaseMs > 0 && item.runtimeId && !this.#autoReleaseTimers.has(item.id)) {
+        meta.autoReleaseAt = Date.now() + this.#autoReleaseMs;
+        internalChanged = true;
+        this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+      }
+    } else {
+      if (update.pendingPrompt !== undefined) {
+        const nextPrompt = update.pendingPrompt ? update.pendingPrompt.slice(0, 512) : null;
+        if (nextPrompt && item.status !== "needs_you") { item.status = "needs_you"; changed = true; }
+        if (item.pendingPrompt !== nextPrompt) { item.pendingPrompt = nextPrompt; changed = true; }
+      }
+      if (!item.pendingPrompt && update.status) {
+        if (update.status === "running" && item.status !== "running") { item.status = "running"; changed = true; }
+        else if (update.status === "error" && item.status !== "failed") { item.status = "failed"; changed = true; }
+        else if (update.status === "idle" && (prevStatus === "running" || prevStatus === "needs_you")) {
+          item.status = "completed";
+          changed = true;
+        }
+      }
+      if (!meta?.reportedOutcome && update.lastAssistantSummary && update.lastAssistantSummary.slice(0, 1024) !== item.summary) {
+        item.summary = update.lastAssistantSummary.slice(0, 1024);
         changed = true;
       }
     }
-    if (update.lastAssistantSummary && update.lastAssistantSummary.slice(0, 1024) !== item.summary) {
-      item.summary = update.lastAssistantSummary.slice(0, 1024);
-      changed = true;
+
+    if (internalChanged) {
+      await this.#saveInternalState(internal);
     }
     if (!changed) return;
+
     item.updatedAt = Date.now();
     ledger.revision += 1;
     await this.#saveLedger(ledger);
-    const snapshot = await this.read();
-    this.#notify(snapshot);
 
     if (item.status === "needs_you" && item.pendingPrompt && item.pendingPrompt !== prevPrompt) {
+      this.#notify(await this.read());
       await this.#enqueueNotice(ledger, {
         itemId: item.id,
         kind: "approval",
@@ -925,18 +1451,23 @@ export class BotManager {
       return;
     }
     if (prevStatus === "needs_you" && item.status === "running" && !item.pendingPrompt) {
+      this.#notify(await this.read());
       await this.#clearPendingNotice(item.id, "approval");
       return;
     }
     if ((item.status === "completed" || item.status === "failed") && prevStatus !== item.status) {
       await appendJournalEntry(this.#homeDir, item).catch(() => false);
+      const cascade = await this.#advanceDependentDispatches(ledger);
+      this.#notify(await this.read());
       await this.#enqueueNotice(ledger, {
         itemId: item.id,
         kind: "settled",
-        text: this.#formatSettledNotice(item),
+        text: this.#formatSettledNotice(item, { explicitReport: false, cascade }),
         createdAt: item.updatedAt,
       });
+      return;
     }
+    this.#notify(await this.read());
   }
 
   async handleLoopbackRpc(body: unknown): Promise<{ ok: boolean; text?: string; error?: string; data?: unknown }> {
@@ -948,13 +1479,19 @@ export class BotManager {
     if (!cb) return { ok: false, error: "Service unavailable" };
 
     if (action === "status") {
-      const snap = await this.read();
+      const [snap, internal] = await Promise.all([this.read(), this.#loadInternalState()]);
       const lines = [
-        `${snap.name}: ${snap.status} (agent=${snap.agentKind ?? "none"}, running=${snap.runningCount}, needs_you=${snap.needsYouCount})`,
+        `${snap.name}: ${snap.status} (agent=${snap.agentKind ?? "none"}, running=${snap.runningCount}, needs_you=${snap.needsYouCount}, queued=${internal.queuedDispatches.length}, waits=${internal.waits.length})`,
         ...snap.items.map((i) => `- [${i.id}] ${i.title} | ${i.status} | ${i.agentKind} | ${i.cwd}`),
+        ...internal.queuedDispatches.map((q) => `- [${q.id}] ${q.title} | queued (after ${q.afterIds.join(",")}) | ${q.agentKind} | ${q.repoPath}`),
       ];
-      return { ok: true, text: lines.join("\n"), data: snap };
+      return {
+        ok: true,
+        text: lines.join("\n"),
+        data: { ...snap, queuedDispatches: internal.queuedDispatches, waits: internal.waits },
+      };
     }
+
     if (action === "sessions") {
       const sessions = await cb.listSessions();
       const lines = sessions.length === 0
@@ -962,8 +1499,9 @@ export class BotManager {
         : sessions.slice(0, 30).map((s) => `- ${s.agentKind} | ${s.status} | ${s.cwd} | ${s.title} (${s.sessionId})`);
       return { ok: true, text: lines.join("\n"), data: sessions };
     }
+
     if (action === "look-around") {
-      const ledger = await this.#loadLedger();
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
       const [snap, sessions, repos] = await Promise.all([
         this.read(),
         cb.listSessions(),
@@ -981,7 +1519,7 @@ export class BotManager {
       const trackedRuntimes = new Set(snap.items.map((i) => i.runtimeId).filter(Boolean));
       const untrackedSessions = externalSessions.filter((s) => !s.runtimeId || !trackedRuntimes.has(s.runtimeId));
       const lines: string[] = [
-        `[Look Around - 只读巡检] 待审批=${approvals.length}，运行中任务=${runningItems.length}，异常任务=${failedItems.length}，外部未纳管会话=${untrackedSessions.length}，已知仓库=${repos.length}`,
+        `[Look Around - 只读巡检] 待审批=${approvals.length}，运行中任务=${runningItems.length}，排队接力=${internal.queuedDispatches.length}，等待器=${internal.waits.length}，异常任务=${failedItems.length}，外部未纳管会话=${untrackedSessions.length}，已知仓库=${repos.length}`,
       ];
       if (approvals.length > 0) {
         lines.push("## 等待审批");
@@ -1001,6 +1539,18 @@ export class BotManager {
           lines.push(`- [${i.id}] ${i.title} | ${i.agentKind} | ${i.cwd}`);
         }
       }
+      if (internal.queuedDispatches.length > 0) {
+        lines.push("## 排队等待前序完成的任务");
+        for (const q of internal.queuedDispatches.slice(0, 10)) {
+          lines.push(`- [${q.id}] ${q.title} | after=${q.afterIds.join(",")} | ${q.agentKind}`);
+        }
+      }
+      if (internal.waits.length > 0) {
+        lines.push("## 活跃等待器");
+        for (const w of internal.waits.slice(0, 10)) {
+          lines.push(`- [${w.id}] ${w.name} | ${w.check ? `check=${w.check}` : "timer"}`);
+        }
+      }
       if (untrackedSessions.length > 0) {
         lines.push("## 电脑上其他活跃会话");
         for (const s of untrackedSessions.slice(0, 10)) {
@@ -1013,20 +1563,243 @@ export class BotManager {
           lines.push(`- ${repo}`);
         }
       }
-      if (approvals.length === 0 && needsYouItems.length === 0 && failedItems.length === 0 && runningItems.length === 0 && untrackedSessions.length === 0) {
+      if (
+        approvals.length === 0
+        && needsYouItems.length === 0
+        && failedItems.length === 0
+        && runningItems.length === 0
+        && internal.queuedDispatches.length === 0
+        && internal.waits.length === 0
+        && untrackedSessions.length === 0
+      ) {
         lines.push("当前没有待审批、异常或活跃任务。");
       }
       return {
         ok: true,
         text: lines.join("\n"),
-        data: { approvals, needsYouItems, runningItems, failedItems, untrackedSessions, repos },
+        data: {
+          approvals,
+          needsYouItems,
+          runningItems,
+          failedItems,
+          queuedDispatches: internal.queuedDispatches,
+          waits: internal.waits,
+          untrackedSessions,
+          repos,
+        },
       };
     }
+
     if (action === "repos") {
       const ledger = await this.#loadLedger();
       const repos = await this.#discoverRepositories(ledger);
       return { ok: true, text: repos.length ? repos.join("\n") : "No repositories", data: repos };
     }
+
+    if (action === "worker-ask") {
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+      const itemId = (flags.item ?? rest[0] ?? "").trim();
+      const question = (flags.question ?? (flags.item ? rest.join(" ") : rest.slice(1).join(" "))).trim();
+      if (!itemId || !question) {
+        return { ok: false, error: "Usage: worker-ask --item <itemId> --question \"<text>\" [--options \"A|B\"]" };
+      }
+      const item = ledger.items.find((i) => i.id === itemId);
+      if (!item) return { ok: false, error: `Unknown item: ${itemId}` };
+      const meta = internal.itemMeta[item.id];
+      if (flags.token && meta?.workerToken && flags.token !== meta.workerToken) {
+        return { ok: false, error: "Invalid worker token" };
+      }
+      const options = flags.options
+        ? flags.options.split("|").map((s) => s.trim()).filter(Boolean).slice(0, 6)
+        : [];
+      this.#cancelAutoRelease(item.id);
+      internal.itemMeta[item.id] = {
+        workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
+        ...(meta?.keepOpen ? { keepOpen: true } : {}),
+        activeQuestion: { question, ...(options.length > 0 ? { options } : {}) },
+      };
+      item.status = "needs_you";
+      item.pendingPrompt = (options.length > 0 ? `${question} [${options.join(" / ")}]` : question).slice(0, 512);
+      item.updatedAt = Date.now();
+      ledger.revision += 1;
+      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+      this.#notify(await this.read());
+      await this.#enqueueNotice(ledger, {
+        itemId: item.id,
+        kind: "approval",
+        text: this.#formatWorkerAskNotice(item, question, options),
+        createdAt: item.updatedAt,
+      });
+      return {
+        ok: true,
+        text: `Question delivered to Orbis Bot for [${item.id}]; end your turn now and wait for reply.`,
+        data: { itemId: item.id, question, options },
+      };
+    }
+
+    if (action === "worker-done") {
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+      const itemId = (flags.item ?? rest[0] ?? "").trim();
+      const summary = (flags.summary ?? (flags.item ? rest.join(" ") : rest.slice(1).join(" "))).trim();
+      if (!itemId || !summary) {
+        return { ok: false, error: "Usage: worker-done --item <itemId> [--outcome succeeded|failed] --summary \"<text>\"" };
+      }
+      const item = ledger.items.find((i) => i.id === itemId);
+      if (!item) return { ok: false, error: `Unknown item: ${itemId}` };
+      const meta = internal.itemMeta[item.id];
+      if (flags.token && meta?.workerToken && flags.token !== meta.workerToken) {
+        return { ok: false, error: "Invalid worker token" };
+      }
+      const outcome: "succeeded" | "failed" = flags.outcome === "failed" ? "failed" : "succeeded";
+      const now = Date.now();
+      item.status = outcome === "failed" ? "failed" : "completed";
+      item.pendingPrompt = null;
+      item.summary = summary.slice(0, 1024);
+      item.updatedAt = now;
+
+      const keepOpen = meta?.keepOpen === true;
+      const autoReleaseAt = !keepOpen && this.#autoReleaseMs > 0 && item.runtimeId ? now + this.#autoReleaseMs : undefined;
+      internal.itemMeta[item.id] = {
+        workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
+        ...(keepOpen ? { keepOpen: true } : {}),
+        reportedOutcome: outcome,
+        ...(autoReleaseAt !== undefined ? { autoReleaseAt } : {}),
+      };
+      if (autoReleaseAt !== undefined) {
+        this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+      }
+
+      ledger.revision += 1;
+      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+      await appendJournalEntry(this.#homeDir, item).catch(() => false);
+      const cascade = await this.#advanceDependentDispatches(ledger);
+      this.#notify(await this.read());
+      await this.#enqueueNotice(ledger, {
+        itemId: item.id,
+        kind: "settled",
+        text: this.#formatSettledNotice(item, { explicitReport: true, cascade }),
+        createdAt: now,
+      });
+      return {
+        ok: true,
+        text: `Reported worker-done (${outcome}) for [${item.id}]`,
+        data: { itemId: item.id, outcome, autoReleaseAt: autoReleaseAt ?? null },
+      };
+    }
+
+    if (action === "keep-open") {
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+      const itemId = (flags.item ?? rest[0] ?? "").trim();
+      const item = ledger.items.find((i) => i.id === itemId);
+      if (!item) return { ok: false, error: `Unknown item: ${itemId}` };
+      this.#cancelAutoRelease(item.id);
+      const meta = internal.itemMeta[item.id];
+      internal.itemMeta[item.id] = {
+        workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
+        keepOpen: true,
+        ...(meta?.reportedOutcome ? { reportedOutcome: meta.reportedOutcome } : {}),
+        ...(meta?.activeQuestion ? { activeQuestion: meta.activeQuestion } : {}),
+      };
+      await this.#saveInternalState(internal);
+      return { ok: true, text: `Marked [${item.id}] as keep-open` };
+    }
+
+    if (action === "wait") {
+      await this.ensureHome();
+      const internal = await this.#loadInternalState();
+      if (internal.waits.length >= MAX_ACTIVE_WAITS) {
+        return { ok: false, error: `Too many active waits (max ${MAX_ACTIVE_WAITS}); cancel an unused wait first` };
+      }
+      const prompt = (flags.prompt ?? rest.join(" ")).trim();
+      if (!prompt) {
+        return {
+          ok: false,
+          error: "Usage: wait [--check \"<cmd>\"] [--cwd <absPath>] [--interval 60s] (--timeout 2h | --after-sec 1800) [--name \"<label>\"] --prompt \"<text>\"",
+        };
+      }
+      const check = flags.check?.trim() ? flags.check.trim() : null;
+      const cwd = flags.cwd?.trim() ? resolve(flags.cwd.trim()) : this.#homeDir;
+      if (check) {
+        const cwdOk = await stat(cwd).then((s) => s.isDirectory(), () => false);
+        if (!cwdOk) return { ok: false, error: `Directory not found: ${cwd}` };
+      }
+
+      const explicitMsTimeout = flags["timeout-ms"] ?? flags["after-ms"];
+      const rawDuration = explicitMsTimeout !== undefined
+        ? `${explicitMsTimeout}ms`
+        : (flags["after-sec"] ?? flags.timeout ?? (check ? "2h" : ""));
+      if (!rawDuration) {
+        return { ok: false, error: "Timer wait without --check requires --after-sec <sec> or --timeout <dur>" };
+      }
+      let timeoutMs: number;
+      let intervalMs = 30_000;
+      try {
+        timeoutMs = Math.max(20, Math.min(24 * 3600 * 1000, parseDurationMs(rawDuration, 1_000)));
+        if (check) {
+          if (flags["interval-ms"] !== undefined) {
+            intervalMs = Math.max(20, Math.min(3600 * 1000, parseDurationMs(`${flags["interval-ms"]}ms`, 1)));
+          } else if (flags.interval !== undefined) {
+            intervalMs = Math.max(5_000, Math.min(3600 * 1000, parseDurationMs(flags.interval, 1_000)));
+          }
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+
+      const now = Date.now();
+      const entry: PersistedBotWait = {
+        id: `wait-${randomUUID().slice(0, 8)}`,
+        name: (flags.name?.trim() || (check ? check.slice(0, 48) : prompt.slice(0, 48))).slice(0, 128),
+        check,
+        cwd,
+        intervalMs,
+        deadlineAt: now + timeoutMs,
+        prompt: prompt.slice(0, 2_000),
+        createdAt: now,
+      };
+      internal.waits.push(entry);
+      await this.#saveInternalState(internal);
+      const firstDelay = check ? Math.min(80, intervalMs, timeoutMs) : timeoutMs;
+      this.#scheduleWait(entry.id, firstDelay);
+      return {
+        ok: true,
+        text: check
+          ? `Registered zero-token condition wait [${entry.id}] (every ${Math.round(intervalMs / 1000 * 100) / 100}s, deadline ${new Date(entry.deadlineAt).toISOString()})`
+          : `Registered timer reminder [${entry.id}] (fires at ${new Date(entry.deadlineAt).toISOString()})`,
+        data: entry,
+      };
+    }
+
+    if (action === "waits") {
+      const internal = await this.#loadInternalState();
+      if (internal.waits.length === 0) return { ok: true, text: "No active waits", data: [] };
+      const now = Date.now();
+      const lines = internal.waits.map((w) => {
+        const remSec = Math.max(0, Math.ceil((w.deadlineAt - now) / 1000));
+        return `- [${w.id}] ${w.name} | ${w.check ? `check="${w.check}"` : "timer"} | remaining=${remSec}s | cwd=${w.cwd}`;
+      });
+      return { ok: true, text: lines.join("\n"), data: internal.waits };
+    }
+
+    if (action === "wait-cancel") {
+      const internal = await this.#loadInternalState();
+      if (flags.all === "true") {
+        for (const w of internal.waits) this.#cancelWaitTimer(w.id);
+        const count = internal.waits.length;
+        internal.waits = [];
+        await this.#saveInternalState(internal);
+        return { ok: true, text: `Cancelled ${count} wait(s)` };
+      }
+      const id = (flags.id ?? rest[0] ?? "").trim();
+      if (!id) return { ok: false, error: "Usage: wait-cancel --id <waitId>" };
+      const before = internal.waits.length;
+      internal.waits = internal.waits.filter((w) => w.id !== id);
+      if (internal.waits.length === before) return { ok: false, error: `Unknown wait: ${id}` };
+      this.#cancelWaitTimer(id);
+      await this.#saveInternalState(internal);
+      return { ok: true, text: `Cancelled ${id}` };
+    }
+
     if (action === "memory") {
       await this.ensureHome();
       const ledger = await this.#loadLedger();
@@ -1348,6 +2121,7 @@ export class BotManager {
       });
       if (!stopped) return { ok: false, error: "Target session offline or does not support stop" };
       if (resolved.item) {
+        this.#cancelAutoRelease(resolved.item.id);
         resolved.item.pendingPrompt = null;
         resolved.item.updatedAt = Date.now();
         ledger.revision += 1;
@@ -1373,6 +2147,7 @@ export class BotManager {
       });
       if (!closed) return { ok: false, error: "Target session offline or does not support close" };
       if (resolved.item) {
+        this.#cancelAutoRelease(resolved.item.id);
         resolved.item.runtimeId = null;
         resolved.item.pendingPrompt = null;
         if (resolved.item.status === "running" || resolved.item.status === "needs_you") {
@@ -1382,6 +2157,7 @@ export class BotManager {
         resolved.item.updatedAt = Date.now();
         await this.#clearPendingNotice(resolved.item.id);
         await appendJournalEntry(this.#homeDir, resolved.item).catch(() => false);
+        await this.#advanceDependentDispatches(ledger);
         ledger.revision += 1;
         await this.#saveLedger(ledger);
         this.#notify(await this.read());
@@ -1390,7 +2166,7 @@ export class BotManager {
     }
 
     if (action === "send") {
-      const ledger = await this.#loadLedger();
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
       const hasExplicitTarget = Boolean(flags.item || flags.runtime || flags.session);
       const targetToken = hasExplicitTarget ? "" : (rest[0] ?? "");
       const prompt = (flags.prompt ?? (hasExplicitTarget ? rest.join(" ") : rest.slice(1).join(" "))).trim();
@@ -1411,6 +2187,14 @@ export class BotManager {
       });
       if (!sent) return { ok: false, error: "Target session offline" };
       if (resolved.item) {
+        this.#cancelAutoRelease(resolved.item.id);
+        const meta = internal.itemMeta[resolved.item.id];
+        if (meta) {
+          delete meta.activeQuestion;
+          delete meta.reportedOutcome;
+          delete meta.autoReleaseAt;
+          await this.#saveInternalState(internal);
+        }
         resolved.item.status = "running";
         resolved.item.pendingPrompt = null;
         resolved.item.updatedAt = Date.now();
@@ -1423,56 +2207,116 @@ export class BotManager {
     }
 
     if (action === "dispatch") {
-      const ledger = await this.#loadLedger();
-      const repoPath = resolve(flags.repo ?? "");
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+      const afterIds = flags.after
+        ? [...new Set(flags.after.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))]
+        : [];
       const prompt = (flags.prompt ?? rest.join(" ")).trim();
-      if (!flags.repo || !isAbsolute(flags.repo) || !prompt) {
-        return { ok: false, error: "Usage: dispatch --repo <absPath> [--branch <name>] [--agent <kind>] [--model <id>] [--thinking <level>] --prompt <text>" };
+      if (!prompt) {
+        return { ok: false, error: "Usage: dispatch [--repo <absPath>] [--after <item1,item2>] [--branch <name>] [--keep-open] [--agent <kind>] [--model <id>] [--thinking <level>] --prompt <text>" };
       }
+
+      const byItemId = new Map(ledger.items.map((i) => [i.id, i]));
+      const byQueuedId = new Map(internal.queuedDispatches.map((q) => [q.id, q]));
+      for (const depId of afterIds) {
+        const liveDep = byItemId.get(depId);
+        const queuedDep = byQueuedId.get(depId);
+        if (!liveDep && !queuedDep) {
+          return { ok: false, error: `Unknown dependency item in --after: ${depId}` };
+        }
+        if (liveDep?.status === "failed") {
+          return { ok: false, error: `Dependency item ${depId} has already failed` };
+        }
+      }
+
+      const firstLiveDep = afterIds.length > 0 ? byItemId.get(afterIds[0]!) : undefined;
+      const firstQueuedDep = afterIds.length > 0 ? byQueuedId.get(afterIds[0]!) : undefined;
+      const rawRepo = flags.repo?.trim() || firstLiveDep?.repoPath || firstQueuedDep?.repoPath || "";
+      if (!rawRepo || !isAbsolute(rawRepo)) {
+        return { ok: false, error: "Usage: dispatch --repo <absPath> [--branch <name>] [--after <itemId>] --prompt <text>" };
+      }
+      const repoPath = resolve(rawRepo);
       const repoOk = await stat(repoPath).then((s) => s.isDirectory(), () => false);
       if (!repoOk) return { ok: false, error: `Directory not found: ${repoPath}` };
+
       const available = cb.availableAgents();
       const requested = flags.agent as AgentKind | undefined;
       const agentKind = requested && available.includes(requested)
         ? requested
         : this.#resolveAgentKind(ledger, available);
       if (!agentKind) return { ok: false, error: "No launchable coding agent available" };
-      const branch = flags.branch ? sanitizeBranchName(flags.branch) : null;
-      let targetCwd = repoPath;
-      if (branch) {
-        const wtRoot = flags["worktree-root"]?.trim() || ledger.worktreeRoot || join(dirname(repoPath), "worktrees");
-        targetCwd = await ensureGitWorktree(repoPath, wtRoot, branch);
-      }
+
+      const branch = flags.branch
+        ? sanitizeBranchName(flags.branch)
+        : !flags.repo && (firstLiveDep?.branch || firstQueuedDep?.branch)
+          ? (firstLiveDep?.branch ?? firstQueuedDep?.branch ?? null)
+          : null;
+      const inheritCwd = !flags.repo && !flags.branch
+        ? (firstLiveDep?.cwd ?? firstQueuedDep?.inheritCwd ?? null)
+        : null;
+      const worktreeRoot = flags["worktree-root"]?.trim() || null;
+
       const model = flags.model?.trim();
       const thinking = (flags.thinking ?? flags.effort)?.trim();
       const configuration: SessionConfigurationValues | undefined = model || thinking
         ? { ...(model ? { model } : {}), ...(thinking ? { thinking } : {}) }
         : undefined;
-      const activated = await cb.activateSession({
-        target: { type: "new", agentKind, cwd: targetCwd },
-        spawnMode: ledger.spawnMode,
-        prompt,
-        ...(configuration ? { configuration } : {}),
+      const keepOpen = flags["keep-open"] === "true";
+      const noEnvelope = flags["no-envelope"] === "true";
+      const itemId = `item-${randomUUID().slice(0, 8)}`;
+      const title = (flags.title?.trim() || prompt.slice(0, 40) || basename(repoPath)).slice(0, 256);
+
+      const allDepsCompleted = afterIds.every((depId) => byItemId.get(depId)?.status === "completed");
+      if (afterIds.length > 0 && !allDepsCompleted) {
+        if (internal.queuedDispatches.length >= MAX_QUEUED_DISPATCHES) {
+          return { ok: false, error: `Too many queued dispatches (max ${MAX_QUEUED_DISPATCHES})` };
+        }
+        const queued: QueuedDispatchSpec = {
+          id: itemId,
+          afterIds,
+          title,
+          repoPath,
+          branch,
+          worktreeRoot,
+          inheritCwd,
+          agentKind,
+          ...(configuration ? { configuration } : {}),
+          keepOpen,
+          noEnvelope,
+          prompt,
+          createdAt: Date.now(),
+        };
+        internal.queuedDispatches.push(queued);
+        ledger.revision += 1;
+        await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+        this.#notify(await this.read());
+        return {
+          ok: true,
+          text: `Queued [${queued.id}] (${queued.agentKind}) after ${afterIds.join(", ")}`,
+          data: queued,
+        };
+      }
+
+      const upstreamSummaries = afterIds.map((depId) => {
+        const dep = byItemId.get(depId)!;
+        return { id: dep.id, title: dep.title, summary: dep.summary };
       });
-      const now = Date.now();
-      const item: BotDispatchItem = {
-        id: `item-${randomUUID().slice(0, 8)}`,
-        title: (flags.title?.trim() || prompt.slice(0, 40) || basename(targetCwd)).slice(0, 256),
+      const item = await this.#launchWorkerItem(ledger, internal, {
+        id: itemId,
+        title,
         repoPath,
-        cwd: targetCwd,
         branch,
-        agentKind: activated.agentKind,
-        sessionId: activated.sessionId,
-        runtimeId: activated.runtimeId,
-        status: "running",
-        summary: null,
-        pendingPrompt: null,
-        createdAt: now,
-        updatedAt: now,
-      };
-      ledger.items = [item, ...ledger.items].slice(0, MAX_ITEMS);
+        worktreeRoot,
+        inheritCwd,
+        agentKind,
+        ...(configuration ? { configuration } : {}),
+        keepOpen,
+        noEnvelope,
+        prompt,
+        upstreamSummaries,
+      });
       ledger.revision += 1;
-      await this.#saveLedger(ledger);
+      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
       this.#notify(await this.read());
       return {
         ok: true,
@@ -1480,7 +2324,44 @@ export class BotManager {
         data: item,
       };
     }
+
     return { ok: false, error: `Unknown action: ${action}` };
+  }
+}
+
+function parseDurationMs(raw: string, defaultUnitMs: number): number {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|m|min|h|hr)?\s*$/i.exec(raw);
+  if (!m) throw new BotError(`Invalid duration '${raw}' (examples: 30s, 5m, 2h)`);
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) throw new BotError(`Duration must be positive: '${raw}'`);
+  const unit = (m[2] ?? "").toLowerCase();
+  const mult = unit === "ms"
+    ? 1
+    : unit === "s" || unit === "sec"
+      ? 1_000
+      : unit === "m" || unit === "min"
+        ? 60_000
+        : unit === "h" || unit === "hr"
+          ? 3_600_000
+          : defaultUnitMs;
+  return Math.round(val * mult);
+}
+
+async function runShellPrecheck(command: string, cwd: string): Promise<{ ok: boolean; code: number; output: string }> {
+  try {
+    const res = await execFileAsync("/bin/sh", ["-c", command], {
+      cwd,
+      timeout: 15_000,
+      maxBuffer: 64 * 1024,
+      env: { ...process.env, CI: "1", GIT_TERMINAL_PROMPT: "0" },
+    });
+    const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim().slice(-500);
+    return { ok: true, code: 0, output: combined };
+  } catch (err) {
+    const e = err as { code?: unknown; stdout?: string; stderr?: string; message?: string };
+    const code = typeof e.code === "number" ? e.code : 1;
+    const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim().slice(-500);
+    return { ok: false, code, output: combined };
   }
 }
 
