@@ -29,6 +29,7 @@ import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import type { SharedWorkspaceManager } from "./shared-workspace-manager.js";
+import { BotError, type BotManager } from "./bot-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
@@ -86,12 +87,14 @@ import {
   AGENT_ENABLEMENT_FEATURE,
   AGENT_ENABLEMENT_REVIEW_FEATURE,
   AGENT_EXTENSIONS_FEATURE,
+  HOST_FEATURE_BOT,
   PROTOCOL_VERSION,
   type HostResourceAction,
   type HostResourceSnapshot,
   type HostResourcesActionResultMessage,
   type AgentDisableReview,
   type AgentExtensionsSnapshot,
+  type HostBotSnapshot,
   type AgentKind,
   type HostProviderSummary,
   type AgentSessionSummary,
@@ -369,6 +372,7 @@ export type HostServiceOptions = {
   agentEnablement?: AgentEnablementController;
   extensionManager?: ExtensionManager;
   sharedWorkspaceManager?: SharedWorkspaceManager;
+  botManager?: BotManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
   hermes?: HermesHostOptions;
   providers?: ProviderManager;
@@ -2053,7 +2057,7 @@ export class HostService {
     if (visible === undefined) return undefined;
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -2293,6 +2297,7 @@ export class HostService {
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
         ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
+        ...(this.#options.botManager ? [HOST_FEATURE_BOT] : []),
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
@@ -2314,7 +2319,7 @@ export class HostService {
         ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || (this.#options.sharedWorkspaceManager && features.has(HOST_FEATURE_SHARED_WORKSPACE)) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE)) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || (this.#options.sharedWorkspaceManager && features.has(HOST_FEATURE_SHARED_WORKSPACE)) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2386,6 +2391,7 @@ export class HostService {
         }
       });
     }
+    this.#attachBotManager();
     void this.#hermes?.discover().catch(() => undefined);
     if (!this.#managedPolicy) void this.#startClaudeBridge();
     this.#modelLifecycle = "starting";
@@ -2469,6 +2475,7 @@ export class HostService {
         ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
         ...(this.#options.codexLaunch === undefined ? {} : { onCodexLaunch: this.#options.codexLaunch }),
         admitRuntime: () => !this.#disabledSources.has("pi") && !this.#providerFactsClosing,
+        ...(this.#options.botManager ? { onBotRpc: (input: unknown) => this.#options.botManager!.handleLoopbackRpc(input) } : {}),
         onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),
         onClaudeModsHello: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.hello(input),
         onClaudeModsPoll: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input),
@@ -3014,6 +3021,206 @@ export class HostService {
     }
   }
 
+
+  #broadcastBotSnapshot(snapshot: HostBotSnapshot): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    for (const [id, features] of this.#deviceFeatures) {
+      if (features.has(HOST_FEATURE_BOT)) this.#sendToDevice(id, { type: "host.bot.snapshot", snapshot });
+    }
+  }
+
+  #botSendPrompt(runtimeId: string, text: string): boolean {
+    const clean = text.trimStart().startsWith("/") ? ` ${text}` : text;
+    const cid = `bot:${randomUUID()}`;
+    const cmd = { type: "user_message" as const, text: clean, messageId: cid };
+    for (const b of this.#backends) {
+      if (b.isReady() && b.ownsRuntime(runtimeId)) return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
+    }
+    return false;
+  }
+
+  #attachBotManager(): void {
+    const manager = this.#options.botManager;
+    if (!manager) return;
+    manager.attachHost({
+      availableAgents: () => this.#launchableAgentsSnapshot().filter(
+        k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
+      ),
+      listSessions: async () => this.#runtimesSnapshot().map(r => {
+        const sc = this.#agentFacts.scopeOf(r.runtimeId);
+        return {
+          agentKind: (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind,
+          sessionId: r.sessionId ?? r.runtimeId,
+          runtimeId: r.runtimeId,
+          title: r.name || r.cwd,
+          cwd: r.cwd,
+          status: r.status ?? "idle",
+        };
+      }),
+      runtimeStatus: (runtimeId, sessionId) => {
+        const rt = this.#runtimesSnapshot().find(
+          r => (runtimeId && r.runtimeId === runtimeId) || (sessionId && r.sessionId === sessionId),
+        );
+        if (!rt) return "offline";
+        if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0) return "needs_you";
+        return rt.status === "running" ? "running" : "idle";
+      },
+      sendPrompt: async ({ runtimeId, text }) => this.#botSendPrompt(runtimeId, text),
+      activateSession: async ({ target, spawnMode, prompt }) => {
+        const kind = target.agentKind;
+        let backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        if (!backend && (kind === "codex" || kind === "codexDesktop")) {
+          await this.#ensureManagedCodex(kind);
+          backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        } else if (!backend && (kind === "dsh" || kind === "dshDesktop")) {
+          await this.#ensureDshRuntime(false, kind);
+          backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        } else if (!backend && (kind === "hermes" || kind === OPENCODE_KIND)) {
+          await this.#ensureSharedAgent(kind, () => !this.#serviceClosed);
+          backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        }
+        if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
+        const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
+        const act = await backend.activate(
+          target.type === "new" ? { type: "new", cwd: target.cwd } : { type: "resume", sessionId: target.sessionId },
+          { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode },
+        );
+        this.#invalidateCatalog();
+        const found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
+        if (prompt && found?.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
+        return {
+          agentKind: kind,
+          sessionId: found?.sessionId ?? act.sessionId ?? null,
+          runtimeId: found?.runtimeId ?? null,
+        };
+      },
+      onChanged: snapshot => this.#broadcastBotSnapshot(snapshot),
+    });
+  }
+
+  async #waitForBotRuntime(
+    beforeIds: ReadonlySet<string>,
+    sessionId: string | undefined,
+    cwd: string | undefined,
+  ): Promise<{ runtimeId: string; sessionId: string | null } | undefined> {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const hit = this.#runtimesSnapshot().find(
+        r => (sessionId !== undefined && r.sessionId === sessionId) || (!beforeIds.has(r.runtimeId) && cwd !== undefined && r.cwd === cwd),
+      );
+      if (hit) return { runtimeId: hit.runtimeId, sessionId: hit.sessionId ?? sessionId ?? null };
+      if (sessionId === undefined && cwd === undefined) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return undefined;
+  }
+
+  #observeBotEvent(runtimeId: string, event: RuntimeEvent): void {
+    const manager = this.#options.botManager;
+    if (!manager) return;
+    if (event.type === "runtime.metadata") {
+      const st = event.metadata.status;
+      void manager.observeRuntimeUpdate({
+        runtimeId,
+        sessionId: event.metadata.sessionId ?? null,
+        cwd: event.metadata.cwd,
+        ...(st === "waiting_local_interaction" ? { pendingPrompt: "等待确认" } : { status: st }),
+      });
+      return;
+    }
+    if (event.type === "runtime.status") {
+      const st = event.status;
+      void manager.observeRuntimeUpdate(st === "waiting_local_interaction" ? { runtimeId, pendingPrompt: "等待确认" } : { runtimeId, status: st });
+      return;
+    }
+    if (event.type === "interaction.requested") {
+      const req = event.request as Record<string, unknown>;
+      const label = typeof req.prompt === "string" && req.prompt.trim() ? req.prompt.trim() : "等待确认";
+      void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: label });
+      return;
+    }
+    if (event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
+      if ((this.#interactionIds.get(runtimeId)?.size ?? 0) === 0) void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: null });
+      return;
+    }
+    if (event.type === "session.patch" && event.live?.turn?.outcome === "completed") {
+      void manager.observeRuntimeUpdate({ runtimeId, sessionId: event.sessionId, status: "idle", pendingPrompt: null });
+    }
+  }
+
+  async #handleHostBot(
+    deviceId: string,
+    message: Extract<DeviceE2ePayload, {
+      type: "host.bot.read" | "host.bot.open" | "host.bot.configure" | "host.bot.item.dismiss" | "host.bot.reset";
+    }>,
+  ): Promise<void> {
+    const manager = this.#options.botManager;
+    const link = this.#links.get(deviceId);
+    const features = this.#deviceFeatures.get(deviceId);
+    const active = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed
+      && !!link?.active && link === this.#links.get(deviceId) && features === this.#deviceFeatures.get(deviceId);
+    const { requestId } = message;
+    if (!manager || !features?.has(HOST_FEATURE_BOT) || !active() || !this.#allowsDeviceRequest(deviceId, message)) {
+      this.#rejectAgentFeature(deviceId, { requestId });
+      return;
+    }
+    try {
+      if (message.type === "host.bot.read") {
+        const snapshot = await manager.read();
+        if (active()) this.#sendToDevice(deviceId, { type: "host.bot.snapshot", requestId, snapshot });
+        return;
+      }
+      if (message.type === "host.bot.open") {
+        const res = await manager.open({
+          ...(message.prompt !== undefined ? { prompt: message.prompt } : {}),
+          ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode } : {}),
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, {
+            type: "host.bot.result",
+            requestId,
+            status: res.status,
+            ...(res.message ? { message: res.message } : {}),
+            ...(res.activated ? { activated: res.activated } : {}),
+            snapshot: res.snapshot,
+          });
+        }
+        return;
+      }
+      if (message.type === "host.bot.configure") {
+        const res = await manager.configure({
+          expectedRevision: message.expectedRevision,
+          ...(message.enabled !== undefined ? { enabled: message.enabled } : {}),
+          ...(message.name !== undefined ? { name: message.name } : {}),
+          ...(message.agentKind !== undefined ? { agentKind: message.agentKind } : {}),
+          ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode } : {}),
+          ...(message.worktreeRoot !== undefined ? { worktreeRoot: message.worktreeRoot } : {}),
+          ...(message.soul !== undefined ? { soul: message.soul } : {}),
+          ...(message.memory !== undefined ? { memory: message.memory } : {}),
+        });
+        if (active()) {
+          this.#sendToDevice(deviceId, { type: "host.bot.result", requestId, status: res.status, ...(res.message ? { message: res.message } : {}), snapshot: res.snapshot });
+        }
+        return;
+      }
+      const res = message.type === "host.bot.reset"
+        ? await manager.resetSession()
+        : await manager.dismissItem({
+            ...(message.itemId !== undefined ? { itemId: message.itemId } : {}),
+            ...(message.clearCompleted !== undefined ? { clearCompleted: message.clearCompleted } : {}),
+          });
+      if (active()) this.#sendToDevice(deviceId, { type: "host.bot.result", requestId, status: res.status, snapshot: res.snapshot });
+    } catch (error) {
+      if (active()) {
+        this.#sendToDevice(deviceId, {
+          type: "protocol.error",
+          requestId,
+          code: error instanceof BotError ? "bot_invalid_request" : "bot_operation_failed",
+          message: error instanceof Error ? error.message : "无法执行总管操作",
+        });
+      }
+    }
+  }
+
   // Desktop-only settings and diagnostics. Do not add credentials, grants, or config to mobile/Relay state.
   get openClawConnectionState() { return this.#openClaw?.connectionState; }
   get openClawSettingsConnection() { return this.#openClaw?.settingsConnection; }
@@ -3118,6 +3325,7 @@ export class HostService {
     this.#unsubscribeExtensions = undefined;
     this.#unsubscribeSharedWorkspaces?.();
     this.#unsubscribeSharedWorkspaces = undefined;
+    this.#options.botManager?.attachHost(undefined);
     if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
     else await this.#stopManagedOpenClaw();
     await stoppedOpenCode;
@@ -3371,6 +3579,7 @@ export class HostService {
         !!previous?.has(feature) !== message.features.includes(feature));
       const codexViewChanged = this.#unifiedCodex(deviceId) !== message.features.includes(CODEX_UNIFIED_HISTORY);
       const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
+      const botChanged = !!this.#options.botManager && !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT);
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
         !!previous?.has(DEVICE_FEATURE_OPENCLAW) !== message.features.includes(DEVICE_FEATURE_OPENCLAW) ||
@@ -3382,7 +3591,7 @@ export class HostService {
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -3410,6 +3619,10 @@ export class HostService {
       message.type === "agent.extensions.resync"
     ) {
       void this.#handleAgentExtensions(deviceId, message);
+      return;
+    }
+    if (message.type === "host.bot.read" || message.type === "host.bot.open" || message.type === "host.bot.configure" || message.type === "host.bot.item.dismiss" || message.type === "host.bot.reset") {
+      void this.#handleHostBot(deviceId, message);
       return;
     }
     if (!((message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription")
@@ -5139,6 +5352,7 @@ export class HostService {
     }
     // All current remote notices have one authority. Uncorrelated legacy errors cannot revive them.
     if (event.type === "runtime.error") { this.#options.log?.(`未关联 runtime.error (${runtimeId}): ${event.message}`); return; }
+    this.#observeBotEvent(runtimeId, event);
     this.#broadcastDeviceMessage(this.#runtimeEventMessage(runtimeId, event));
   }
 

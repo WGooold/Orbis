@@ -8,6 +8,7 @@ import kotlinx.serialization.json.contentOrNull
 internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
 internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1"
+internal const val HOST_FEATURE_BOT = "host.bot.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 internal const val CODEX_UNIFIED_HISTORY = "codex.history-unified.v1"
 internal const val AGY_KIND = "agy"
@@ -26,6 +27,8 @@ internal fun readyAdmitsHostResources(ready: JsonObject): Boolean =
     HOST_FEATURE_RESOURCES in ready.features("hostFeatures")
 internal fun readyAdmitsSharedWorkspace(ready: JsonObject): Boolean =
     HOST_FEATURE_SHARED_WORKSPACE in ready.features("hostFeatures")
+internal fun readyAdmitsHostBot(ready: JsonObject): Boolean =
+    HOST_FEATURE_BOT in ready.features("hostFeatures") && HOST_FEATURE_BOT in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
 
@@ -54,6 +57,7 @@ internal fun requestedAgentFeatures(ready: JsonObject): List<String> {
         (RUNTIME_CLOSE_FEATURE !in features || readyAdmitsRuntimeClose(ready)) &&
         (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
-        (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures"))) return emptyList()
+        (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
+        (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready))) return emptyList()
     return deviceAgentFeatures(ready)
 }

@@ -347,6 +347,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             m_agentVersionRequirements = obj.value("agentVersionRequirements").toObject().toVariantMap();
             applyAgentEnablement(obj.value("agentEnablement").toObject());
             if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
+            if (obj.value("hostBot").isObject()) applyHostBot(obj.value("hostBot").toObject());
             m_openClaw = obj.value("openClaw").toObject().toVariantMap();
             m_hermesRemote = obj.value("hermesRemote").toObject().toVariantMap();
             m_kimiCodeSupported = obj.value("kimiCodeSupported").toBool();
@@ -499,6 +500,7 @@ void HostController::finishBridge(int code) {
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
     m_agentExtensions.clear(); emit agentExtensionsChanged();
+    m_hostBot.clear(); emit hostBotChanged();
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
     m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
@@ -552,7 +554,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -594,6 +596,11 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         if (method == "extensions.import") return { "extensions", "正在导入扩展配置" };
         if (method == "extensions.resync") return { "extensions", "正在同步扩展配置" };
         return { "extensions", "正在保存扩展设置" };
+    }
+    if (method.startsWith("bot.")) {
+        if (method == "bot.read") return { "botRead", "正在读取总管状态" };
+        if (method == "bot.reset") return { "bot", "正在开启新总管对话" };
+        return { "bot", "正在保存总管设置" };
     }
     return {};
 }
@@ -799,6 +806,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         }
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
         else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
+        else if (event == "hostBot") { applyHostBot(line.value("snapshot").toObject()); }
         else if (event == "status") {
             const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
             m_devices = projected.devices;
@@ -2028,6 +2036,52 @@ void HostController::resyncExtensions(const QString &target) {
         const auto msg = res.value("message").toString();
         if (res.value("status").toString() == "conflict") setMessage(msg.isEmpty() ? "部分扩展目标存在冲突，未覆盖手动修改项" : msg);
         else setMessage(msg.isEmpty() ? "已重新同步扩展配置" : msg);
+    });
+}
+void HostController::applyHostBot(const QJsonObject &snapshot) {
+    if (snapshot.isEmpty() || !snapshot.contains("revision")) return;
+    if (snapshot.isEmpty()) return;
+    const double currentRevision = m_hostBot.contains("revision") ? m_hostBot.value("revision").toDouble() : -1.0;
+    if (!m_hostBot.isEmpty() && snapshot.value("revision").toDouble(-1) < currentRevision) return;
+    m_hostBot = snapshot.toVariantMap();
+    emit hostBotChanged();
+}
+void HostController::loadBot() {
+    if (!m_bridgeReady) return;
+    command("bot.read", {}, [this](const QJsonValue &value) {
+        const auto obj = value.toObject();
+        applyHostBot(obj.contains("snapshot") ? obj.value("snapshot").toObject() : obj);
+    });
+}
+void HostController::saveBot(const QVariantMap &draft) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("expectedRevision") && m_hostBot.contains("revision"))
+        params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
+    command("bot.save", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") setMessage(msg.isEmpty() ? "总管配置已在其他端更新，请刷新后重试" : msg);
+        else setMessage(msg.isEmpty() ? "总管设置已保存" : msg);
+    });
+}
+void HostController::resetBotSession() {
+    if (!m_bridgeReady) return;
+    command("bot.reset", {}, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        setMessage("已开启新的总管对话");
+    });
+}
+void HostController::dismissBotItem(const QString &itemId) {
+    if (!m_bridgeReady || itemId.trimmed().isEmpty()) return;
+    QJsonObject params{{"itemId", itemId.trimmed()}};
+    if (m_hostBot.contains("revision")) params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
+    command("bot.item.dismiss", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
     });
 }
 QString HostController::pickSkillDirectory() {

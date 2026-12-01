@@ -54,6 +54,7 @@ export type HostLoopbackServerOptions = {
   onClaudeModsPoll?: (input: unknown) => ClaudeModsPoll;
   onClaudeModsEvent?: (input: unknown, signal?: AbortSignal) => "accepted" | "invalid" | "stale" | "offline" | Promise<"accepted" | "invalid" | "stale" | "offline">;
   onFileChangeBoundary?: (input: unknown, signal?: AbortSignal) => Promise<boolean>;
+  onBotRpc?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
 
   /** 本机 runtime 推上来的二进制帧（artifact 分片）。 */
   onRuntimeFrame?: (runtimeId: string, frame: Buffer) => void;
@@ -241,7 +242,7 @@ export class HostLoopbackServer {
   async #handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     const claudeModsPath = path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
-    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary") {
+    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc") {
       response.writeHead(404).end();
       return;
     }
@@ -251,6 +252,21 @@ export class HostLoopbackServer {
     }
     if (request.headers.authorization !== `Bearer ${this.#token}`) {
       this.#writeJson(response, 401, { error: "unauthorized" });
+      return;
+    }
+    if (path === "/v1/bot/rpc") {
+      if (this.#options.onBotRpc === undefined) {
+        this.#writeJson(response, 503, { ok: false, error: "bot_unavailable" });
+        return;
+      }
+      try {
+        const input = await readJsonRequest(request, 128 * 1024);
+        const result = await this.#options.onBotRpc(input);
+        this.#writeJson(response, 200, result);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.#writeJson(response, msg === "request too large" ? 413 : 400, { ok: false, error: msg });
+      }
       return;
     }
     if (path === "/v1/changes/boundary") {

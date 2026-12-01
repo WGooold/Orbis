@@ -1252,9 +1252,11 @@ internal class HostConnection(
         }
     }
 
-    fun clearHostResourceError() {
-        updateState { it.copy(hostResourceError = null) }
-    }
+    fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
+    fun refreshHostBot() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, connectionRequestId())) }
+    fun openHostBot(prompt: String? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, connectionRequestId(), prompt))) updateState { it.copy(botBusy = false) } }
+    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, connectionRequestId(), agent, soul, mem))) updateState { it.copy(botBusy = false) } }
+    fun resetHostBotSession() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, connectionRequestId())) }
 
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
@@ -3508,6 +3510,27 @@ internal class HostConnection(
                             if (id != null) voiceProviderPending[id]?.takeIf { it.generation == currentGeneration }?.reply?.complete(incomingMessage)
                             continue
                         }
+                        "host.bot.snapshot" -> { (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)?.let { b -> updateState { it.copy(botSnapshot = b) } }; continue }
+                        "host.bot.result" -> {
+                            val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+                            val actObj = incomingMessage["activated"] as? JsonObject
+                            val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+                            updateState { cur ->
+                                val nextRuntimes = if (rt != null && rt !in cur.runtimes) {
+                                    cur.runtimes + (rt to RuntimeSummary(
+                                        runtimeId = rt,
+                                        name = b?.name ?: L10n.tr("常驻总管"),
+                                        cwd = actObj["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
+                                        status = b?.status ?: "idle",
+                                        sessionId = actObj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId,
+                                        agentKind = actObj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.agentKind,
+                                    ))
+                                } else cur.runtimes
+                                cur.copy(botBusy = false, botSnapshot = b ?: cur.botSnapshot, runtimes = nextRuntimes)
+                            }
+                            if (rt != null) selectRuntime(rt)
+                            continue
+                        }
                         "host.resources.snapshot" -> {
                             val snapObj = incomingMessage["snapshot"] as? JsonObject
                             if (snapObj != null) {
@@ -3691,7 +3714,15 @@ internal class HostConnection(
                     filteredReady.set(null)
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
-                    updateState { it.copy(supportsHostResources = supportsResources, supportsSharedWorkspace = supportsWorkspace) }
+                    val supportsBot = readyAdmitsHostBot(incomingMessage)
+                    updateState {
+                        it.copy(
+                            supportsHostResources = supportsResources,
+                            supportsSharedWorkspace = supportsWorkspace,
+                            supportsHostBot = supportsBot,
+                        )
+                    }
+                    if (supportsBot) refreshHostBot()
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
                         val scoped = readyAdmitsAgentDialReview(incomingMessage)

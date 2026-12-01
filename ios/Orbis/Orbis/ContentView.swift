@@ -1064,6 +1064,11 @@ struct HomeView: View, Equatable {
                         SessionDraftView(owner: store.activeConnection, presetCwd: draftCwd, closeRequest: draftCloseRequest, onSubmitted: onDraftSubmitted, onCancel: onDraftCancelled)
                             .id(store.selectedHostId).id("home-draft").transition(.opacity.combined(with: .offset(y: 4)))
                     }
+                    if showBotHomeCard {
+                        OrbisBotHomeCard(store: store, onOpenRuntime: { rt in onOpenRuntime(host.hostId, rt) })
+                            .allowsHitTesting(!draftOpen)
+                            .opacity(draftOpen ? 0.4 : 1)
+                    }
                     ForEach(presentedCards(host)) { card in
                         // ADR-0049 §5：提交关闭后卡片沿滑动方向退场；电脑拒绝时再回到原位置。
                         runtimeCard(card, host: host)
@@ -1074,7 +1079,7 @@ struct HomeView: View, Equatable {
                     }
                     if host.connection.homeRuntimesLoading {
                         firstLoadStatus(host.connection.preparedHomeSync)
-                    } else if presentedCards(host).isEmpty {
+                    } else if !showBotHomeCard && presentedCards(host).isEmpty {
                         OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("暂无在线会话"))
                             .frame(minHeight: 180).accessibilityIdentifier("home-session-empty")
                         OrbisActionButton(title: L10n.tr("查看会话目录"), symbol: "folder", action: onDirectory)
@@ -1236,9 +1241,14 @@ struct HomeView: View, Equatable {
         selectedRuntimeIds.insert(id)
     }
 
+    private var showBotHomeCard: Bool {
+        store.supportsHostBot && store.botSnapshot?.enabled != false
+    }
+
     private func presentedCards(_ host: HostSnapshot) -> [HomeRuntimeCard] {
-        var cards = host.homeCards
-        for exit in exitingCards.values.sorted(by: { $0.index < $1.index }) where !cards.contains(where: { $0.id == exit.card.id }) {
+        let botRid = showBotHomeCard ? store.botSnapshot?.runtimeId : nil
+        var cards = host.homeCards.filter { $0.id != botRid }
+        for exit in exitingCards.values.sorted(by: { $0.index < $1.index }) where exit.card.id != botRid && !cards.contains(where: { $0.id == exit.card.id }) {
             cards.insert(exit.card, at: min(exit.index, cards.count))
         }
         return cards

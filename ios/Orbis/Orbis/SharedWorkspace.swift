@@ -1,8 +1,16 @@
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+import PhotosUI
+#elseif canImport(AppKit)
+import AppKit
+typealias SharedWorkspacePlatformImage = NSImage
+#endif
+#if canImport(UIKit)
+typealias SharedWorkspacePlatformImage = UIImage
+#endif
 import ImageIO
 import PDFKit
-import PhotosUI
 import UniformTypeIdentifiers
 
 let hostSharedWorkspaceFeature = "host.shared-workspace.v1"
@@ -114,10 +122,10 @@ func sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: 
     "\(rootId):\(relPath):\(modifiedAtMs)"
 }
 
-func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> UIImage? {
+func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> SharedWorkspacePlatformImage? {
     let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
     guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
-        return UIImage(data: data)
+        return SharedWorkspacePlatformImage(data: data)
     }
     let thumbOptions: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -126,9 +134,13 @@ func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> UIImag
         kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
     ]
     guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
-        return UIImage(data: data)
+        return SharedWorkspacePlatformImage(data: data)
     }
+    #if canImport(UIKit)
     return UIImage(cgImage: cgImage)
+    #else
+    return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    #endif
 }
 
 func isTextLikeSharedFileName(_ path: String) -> Bool {
@@ -311,6 +323,7 @@ func formatSharedWorkspaceRelativeTime(_ modifiedAtMs: Int64, now: Date = Date()
     return sessionTimeTitle(modifiedAtMs, now: now)
 }
 
+#if canImport(UIKit)
 private struct SharedWorkspacePDFView: UIViewRepresentable {
     let data: Data
 
@@ -1318,3 +1331,5 @@ struct SharedWorkspaceSheetView: View {
         }
     }
 }
+
+#endif

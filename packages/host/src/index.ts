@@ -14,3 +14,5 @@ export * from "./mcp-native.js";
 export * from "./skill-library.js";
 export * from "./extension-importer.js";
 export * from "./extension-manager.js";
+export * from "./bot-preamble.js";
+export * from "./bot-manager.js";

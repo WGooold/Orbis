@@ -143,6 +143,7 @@ class HostController : public QObject {
     Q_PROPERTY(bool sharedWorkspacesLoading READ sharedWorkspacesLoading NOTIFY sharedWorkspacesChanged)
     Q_PROPERTY(QString sharedWorkspaceError READ sharedWorkspaceError NOTIFY sharedWorkspacesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
+    Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -256,6 +257,7 @@ public:
     bool sharedWorkspacesLoading() const { return m_sharedWorkspacesPending; }
     QString sharedWorkspaceError() const { return m_sharedWorkspaceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
+    QVariantMap hostBot() const { return m_hostBot; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -323,6 +325,10 @@ public:
     Q_INVOKABLE void importExtensions(const QStringList &sources = {});
     Q_INVOKABLE void resyncExtensions(const QString &target = {});
     Q_INVOKABLE QString pickSkillDirectory();
+    Q_INVOKABLE void loadBot();
+    Q_INVOKABLE void saveBot(const QVariantMap &draft);
+    Q_INVOKABLE void resetBotSession();
+    Q_INVOKABLE void dismissBotItem(const QString &itemId);
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
     Q_INVOKABLE void openAgentTui(const QString &kind);
@@ -392,6 +398,7 @@ signals:
     void agentExtensionsChanged();
     void extensionMcpLoaded(const QVariantMap &detail);
     void extensionSaved(const QString &kind);
+    void hostBotChanged();
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();
     void updateConfirmationRequested();
@@ -408,6 +415,7 @@ private:
     friend class HostExitTest;
     friend class HostLiveChangeTest;
     friend class OverviewRowHoverTest;
+    friend class OrbisBotDesktopTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;
@@ -458,6 +466,7 @@ private:
     bool canEditAgySetup() const;
     void applyAgentEnablement(const QJsonObject &snapshot, bool announce = false);
     void applyAgentExtensions(const QJsonObject &snapshot);
+    void applyHostBot(const QJsonObject &snapshot);
     void enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch);
     void pumpAgentChoices();
     void failAgentChoice();
@@ -574,6 +583,7 @@ private:
     QString m_providerKind = "codex";
     QString m_piDefaultProvider;
     QVariantMap m_agentExtensions;
+    QVariantMap m_hostBot;
     int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;

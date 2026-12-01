@@ -418,9 +418,10 @@ internal fun RemoteApp(
     }
     // Keep the directory page's drawer, filters, expansion and scroll position across navigation.
     var extensionsSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var botSettingsOpen by rememberSaveable { mutableStateOf(false) }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
-    val homeState = homeUi?.state ?: state
+    val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy)
     val runtimeList: @Composable () -> Unit = {
         runtimeListStateHolder.SaveableStateProvider("runtime-list") {
             RuntimeListScreen(
@@ -466,6 +467,8 @@ internal fun RemoteApp(
                 onNextCatalogPage = model::loadNextCatalogPage,
                 onCatalogQuery = model::setCatalogQuery,
                 onRetryHome = model::refreshHome,
+                onOpenBot = { cancelLaunchIntro(); allDownloadsOpen = false; model.openHostBot() },
+                onOpenBotSettings = { model.refreshHostBot(); botSettingsOpen = true },
             )
         }
     }
@@ -729,6 +732,7 @@ internal fun RemoteApp(
         }
     }
     if (extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
+    if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
     BackHandler(enabled = LocalPageActive.current && newSessionOpen && page == null) {
         closeSessionDraft()
     }
@@ -1003,6 +1007,8 @@ internal fun RuntimeListScreen(
     draftContent: @Composable (Boolean) -> Unit = {},
     providedDrawerState: DrawerState? = null,
     onSelectingChanged: (Boolean) -> Unit = {},
+    onOpenBot: () -> Unit = {},
+    onOpenBotSettings: () -> Unit = {},
 ) = OrbisMaterialTheme {
     val drawerState = providedDrawerState ?: rememberDrawerState(DrawerValue.Closed)
     val homeListState = rememberLazyListState()
@@ -1034,9 +1040,11 @@ internal fun RuntimeListScreen(
     var selectedRuntimeIds by remember(activeHostId) { mutableStateOf(emptySet<String>()) }
     // 主页只列当前电脑的会话：多台电脑不混在一张列表里，切换入口就在下面的电脑行（ADR-0030 修订）。
     val activeHost = hosts.firstOrNull { it.hostId == activeHostId }
-    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, activeHostId, activeHost?.name) {
+    val showBotCard = state.supportsHostBot && state.botSnapshot?.enabled != false
+    val botRuntimeId = if (showBotCard) state.botSnapshot?.runtimeId else null
+    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, activeHostId, activeHost?.name, showBotCard, botRuntimeId) {
         // Source-page identity survives navigation; chat payloads are not a card dependency.
-        activeHost?.let { host -> state.homeCards.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
+        activeHost?.let { host -> state.homeCards.filter { it.runtime.runtimeId != botRuntimeId }.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
     }
     var departing by remember(activeHostId) { mutableStateOf(emptyMap<String, DepartingHomeRow>()) }
     var pendingClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
@@ -1235,10 +1243,18 @@ internal fun RuntimeListScreen(
                     if (draftOpen || retainDraft) item(key = "session-draft") {
                         OrbisCollapse(expanded = draftSlotOpen, clipExpanded = false) { draftContent(draftOpen) }
                     }
+                    if (showBotCard) item(key = "orbis-bot-pinned") {
+                        OrbisBotHomeCard(
+                            state = state,
+                            onOpenBot = onOpenBot,
+                            onOpenRuntime = { rid -> activeHostId?.let { onOpenRuntime(it, rid) } },
+                            onOpenSettings = onOpenBotSettings,
+                        )
+                    }
                     // 首版完整快照发布前列表为空：加载与失败占据空态的位置，而不是压在卡片上方。
                     if (state.homeRuntimesLoading) {
                         item(key = "status") { HomeFirstLoadStatus(preparedSync ?: state.homeSyncStatus, state.e2eReady, onRetryHome) }
-                    } else if (visibleRuntimes.isEmpty() && launchIntro == null) {
+                    } else if (!showBotCard && visibleRuntimes.isEmpty() && launchIntro == null) {
                         item(key = "empty") {
                             Column(Modifier.fillMaxWidth().heightIn(min = 180.dp).testTag("home-session-empty"),
                                 verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {

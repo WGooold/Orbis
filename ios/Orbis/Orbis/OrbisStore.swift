@@ -973,6 +973,10 @@ final class HostConnection: ObservableObject {
     }
     // IMPORT-06: sending a draft must not resolve through the currently selected chat or Host.
     private var importReady = false
+    @Published private(set) var supportsHostBot = false
+    @Published private(set) var botSnapshot: HostBotSnapshotUi?
+    @Published private(set) var botBusy = false
+    private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
     @Published private(set) var resourcesLoading = false
@@ -990,7 +994,7 @@ final class HostConnection: ObservableObject {
     @Published private(set) var sharedWorkspacePreviewFile: SharedWorkspaceFileContentUi?
     @Published private(set) var sharedWorkspacePreviewLoading = false
     @Published private(set) var sharedWorkspaceHighlightedRelPath: String?
-    @Published private(set) var sharedWorkspaceThumbnails: [String: UIImage] = [:]
+    @Published private(set) var sharedWorkspaceThumbnails: [String: SharedWorkspacePlatformImage] = [:]
     private var sharedWorkspaceThumbnailOrder: [String] = []
     private var sharedWorkspaceThumbnailRequests: [String: String] = [:]
     private func resetHostResources() {
@@ -1014,6 +1018,10 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceThumbnails = [:]
         sharedWorkspaceThumbnailOrder = []
         sharedWorkspaceThumbnailRequests = [:]
+        supportsHostBot = false
+        botSnapshot = nil
+        botBusy = false
+        botOpenCallbacks.removeAll()
     }
     private var importDeliveryActive = false
     private var importWait: (attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
@@ -4360,6 +4368,9 @@ final class HostConnection: ObservableObject {
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
             supportsHostResources = readyAdmitsHostResources(message)
             supportsSharedWorkspace = readyAdmitsSharedWorkspace(message)
+            let botAdmitted = readyAdmitsHostBot(message)
+            supportsHostBot = botAdmitted
+            if botAdmitted { refreshHostBot() }
             homeDirectoryReceived = true
             // Older empty directories cannot retire an APNs alert that arrived
             // during the handshake; the next ready/inventory can reconcile it.
@@ -4593,6 +4604,22 @@ final class HostConnection: ObservableObject {
                handledSyncRejections.contains(commandId) { return }
             if rejectCorrelatedProtocolOperation(message) { return }
             recordConnectionEvent("protocol.error.unowned: " + String(describing: message))
+        case "host.bot.snapshot":
+            guard channel != nil else { return }
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+                botSnapshot = parsed
+            }
+        case "host.bot.result":
+            guard channel != nil else { return }
+            botBusy = false
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+                botSnapshot = parsed
+            }
+            let reqId = message["requestId"] as? String ?? ""
+            let act = parseHostBotActivated(message["activated"] as? [String: Any])
+            if let cb = botOpenCallbacks.removeValue(forKey: reqId) {
+                cb(act?.runtimeId ?? botSnapshot?.runtimeId)
+            }
         case "host.resources.snapshot":
             guard channel != nil else { return }
             resourcesLoading = false
@@ -4706,7 +4733,8 @@ final class HostConnection: ObservableObject {
                 "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
                 "host.resources.snapshot", "host.resources.result",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
-                "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result"].contains(type) {
+                "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
+                "host.bot.snapshot", "host.bot.result"].contains(type) {
                 recordConnectionEvent("reply.unowned: " + type)
             } else {
                 recordConnectionEvent("unknown_message: " + type); connectionFeedback(.version)
@@ -5671,7 +5699,7 @@ final class HostConnection: ObservableObject {
         }
     }
 
-    private func storeSharedWorkspaceThumbnail(_ image: UIImage, forKey key: String) {
+    private func storeSharedWorkspaceThumbnail(_ image: SharedWorkspacePlatformImage, forKey key: String) {
         sharedWorkspaceThumbnails[key] = image
         sharedWorkspaceThumbnailOrder.removeAll { $0 == key }
         sharedWorkspaceThumbnailOrder.append(key)
@@ -5780,5 +5808,38 @@ final class HostConnection: ObservableObject {
 
     func clearResourceError() {
         resourceError = nil
+    }
+
+    func refreshHostBot() {
+        guard connection == .secured, supportsHostBot else { return }
+        _ = transport.send(buildHostBotReadMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot:" + UUID().uuidString))
+    }
+
+    func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) {
+        guard connection == .secured, supportsHostBot else { return }
+        botBusy = true
+        let reqId = "host-bot-open:" + UUID().uuidString
+        if let completion { botOpenCallbacks[reqId] = completion }
+        if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt)) {
+            botBusy = false
+            botOpenCallbacks.removeValue(forKey: reqId)
+        }
+    }
+
+    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil) {
+        guard connection == .secured, supportsHostBot else { return }
+        botBusy = true
+        let reqId = "host-bot-cfg:" + UUID().uuidString
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory)) {
+            botBusy = false
+        }
+    }
+
+    func resetHostBotSession() {
+        guard connection == .secured, supportsHostBot else { return }
+        botBusy = true
+        if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rst:" + UUID().uuidString)) {
+            botBusy = false
+        }
     }
 }

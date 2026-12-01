@@ -13,6 +13,8 @@ import {
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
   SkillDeployModeSchema,
+  BotSpawnModeSchema,
+  type HostBotSnapshot,
   hostRecoveryProof,
   type AgentDisableReview,
   type AgentExtensionsSnapshot,
@@ -26,6 +28,7 @@ import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type Ext
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
+import { BotError, BotManager } from "./bot-manager.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
@@ -239,6 +242,7 @@ export class DesktopRuntime {
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
   readonly #sharedWorkspaces: SharedWorkspaceManager;
+  readonly #bot: BotManager;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -289,6 +293,8 @@ export class DesktopRuntime {
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
     this.#sharedWorkspaces = new SharedWorkspaceManager(this.#stateDir);
+    this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
+    this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     const liveApply = (kind: string, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
@@ -331,6 +337,7 @@ export class DesktopRuntime {
     // it may run four `claude` commands, and the desktop must not look frozen meanwhile.
     const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
     const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
+    const hostBot = await this.readBot().catch(() => null);
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
@@ -341,7 +348,7 @@ export class DesktopRuntime {
     const kimi = await this.#kimiCodeConfig();
     return { kimiCodeSupported: !this.#qa, kimiCodeDefaultSource: kimi?.kimiCodeSource ?? "web",
       kimiDesktopSupported: !this.#qa && supportsKimiDesktop, hostId: identity.hostId, hostName: identity.hostName, hostPub: toBase64Url(identity.publicRaw), stateDir: resolve(this.#stateDir), devices, nodeVersion: process.version,
-      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), agentVersionRequirements,
+      agentEnablement: enablement, ...(agentExtensions ? { agentExtensions } : {}), ...(hostBot ? { hostBot } : {}), agentVersionRequirements,
       ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
         ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
       agySetup: await this.agySetupInfo(),
@@ -1140,6 +1147,7 @@ export class DesktopRuntime {
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
         sharedWorkspaceManager: this.#sharedWorkspaces,
+        botManager: this.#bot,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
         prepareLocalAgent: async (kind, lease) => {
@@ -2397,6 +2405,36 @@ export class DesktopRuntime {
     return this.#extensions.resync({
       ...(target ? { target } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+    });
+  }
+
+  readBot(): Promise<HostBotSnapshot> {
+    return this.#bot.read();
+  }
+
+  saveBot(input: Record<string, unknown>) {
+    const ak = input.agentKind !== undefined ? AgentKindSchema.safeParse(input.agentKind) : undefined;
+    if (ak && !ak.success) throw new BotError("无效的承载 Agent");
+    const sm = input.spawnMode !== undefined ? BotSpawnModeSchema.safeParse(input.spawnMode) : undefined;
+    if (sm && !sm.success) throw new BotError("无效的启动模式");
+    return this.#bot.configure({
+      ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+      ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      ...(ak?.success ? { agentKind: ak.data } : {}),
+      ...(sm?.success ? { spawnMode: sm.data } : {}),
+      ...(input.worktreeRoot === null || typeof input.worktreeRoot === "string" ? { worktreeRoot: input.worktreeRoot } : {}),
+      ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
+      ...(typeof input.memory === "string" ? { memory: input.memory } : {}),
+    });
+  }
+
+  resetBotSession() { return this.#bot.resetSession(); }
+
+  dismissBotItem(input: Record<string, unknown>) {
+    return this.#bot.dismissItem({
+      ...(typeof input.itemId === "string" ? { itemId: input.itemId } : {}),
+      ...(typeof input.clearCompleted === "boolean" ? { clearCompleted: input.clearCompleted } : {}),
     });
   }
 

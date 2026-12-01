@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline";
 import { DesktopRuntime, type DesktopSettings } from "./desktop-runtime.js";
 import { ExtensionError } from "./extension-manager.js";
+import { BotError } from "./bot-manager.js";
 import { ProviderError } from "./provider-manager.js";
 import { join } from "node:path";
 import { AgentStateRangeRequestSchema } from "@orbis/protocol";
@@ -158,6 +159,10 @@ input.on("line", line => {
         case "extensions.deployMode.set": result = await runtime.setExtensionDeployMode(p.mode, p.expectedRevision); break;
         case "extensions.import": result = await runtime.importExtensions(p); break;
         case "extensions.resync": result = await runtime.resyncExtensions(p); break;
+        case "bot.read": result = await runtime.readBot(); break;
+        case "bot.save": result = await runtime.saveBot(p); break;
+        case "bot.reset": result = await runtime.resetBotSession(); break;
+        case "bot.item.dismiss": result = await runtime.dismissBotItem(p); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }
@@ -168,6 +173,7 @@ input.on("line", line => {
       const safeError = typeof method === "string" && method.startsWith("agy.setup.") ? "Antigravity CLI 设置失败"
         : typeof method === "string" && method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限"
         : typeof method === "string" && method.startsWith("extensions.") && !(error instanceof ExtensionError) ? "扩展操作失败，请检查配置格式与文件权限"
+        : typeof method === "string" && method.startsWith("bot.") && !(error instanceof BotError) ? "总管操作失败，请检查配置与文件权限"
         : error instanceof Error ? error.message : String(error);
       output({ id: request?.id ?? 0, error: safeError });
     }

@@ -397,6 +397,7 @@ func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
         codexUnifiedHistoryFeature,
         hostResourcesFeature,
         hostSharedWorkspaceFeature,
+        hostBotFeature,
     ].filter { advertised.contains($0) }
 }
 

@@ -29,6 +29,7 @@ import { DshRuntime } from "./dsh-runtime.js";
 import { DshDesktopLifecycle } from "./dsh-desktop-lifecycle.js";
 import { resolveDshCommand } from "./dsh-client.js";
 import { HostService } from "./host-service.js";
+import { BotManager } from "./bot-manager.js";
 import { createLocalKimiRuntime } from "./kimi-runtime.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { openAgyProfile } from "./agy-client.js";
@@ -191,6 +192,7 @@ async function runHostUntilShutdown(
     service = await HostService.create({
       spawner,
       agentEnablement: enablement,
+      botManager: new BotManager(stateDir),
       ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agyCredentialConfigured: () => agyEnvironmentKey() !== undefined, createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)) } : {}),
       createKimiCodeRuntime: async (kind: KimiKind) => {
         const source = kind === KIMI_DESKTOP_KIND ? "desktop" : "web";

@@ -53,6 +53,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "agent.menu.options.page",
     "host.resources.snapshot", "host.resources.result",
     "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
+    "host.bot.snapshot", "host.bot.result",
 )
 
 @Serializable
@@ -726,6 +727,9 @@ data class RemoteState(
      * 进程激活要求 data 通道可用，判定依据必须是这个字段，而不是 connection。
      */
     val e2eReady: Boolean = false,
+    val supportsHostBot: Boolean = false,
+    val botSnapshot: HostBotSnapshotUi? = null,
+    val botBusy: Boolean = false,
     val supportsHostResources: Boolean = false,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,
     val hostResourcesLoading: Boolean = false,

@@ -23,6 +23,7 @@ import {
 } from "./shared-workspace.js";
 export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
+import { HostBotReadSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotUpdateSchema } from "./host-bot.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
@@ -290,6 +291,7 @@ export type SessionCatalogEntry = z.infer<typeof SessionCatalogEntrySchema>;
 export * from "./agent-state.js";
 export * from "./agent-enablement.js";
 export * from "./agent-extensions.js";
+export * from "./host-bot.js";
 export * from "./host-model-domains.js";
 
 /**
@@ -1350,6 +1352,11 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentExtensionsSkillToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsMcpToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsResyncSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotOpenSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotConfigureSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotItemDismissSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotResetSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
@@ -1476,6 +1483,7 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   SharedWorkspaceWriteFileResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceRenameResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   ...AgentExtensionsUpdateSchema.options,
+  ...HostBotUpdateSchema.options,
   SessionConfigurationResultSchema,
   SessionLaunchResultSchema,
   z.strictObject({ type: z.literal("session.catalog.capabilities"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128), format: z.literal("v1") }),

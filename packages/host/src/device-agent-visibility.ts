@@ -57,6 +57,7 @@ export function allowsAgentRequest(view: AgentView, message: object): boolean {
   if (row.type === "transport.fields.read") return allowsAgent(view, row.backend);
   switch (row.type) {
     case "session.activate": return safeIdentity(view, row.target);
+    case "host.bot.configure": return row.agentKind === undefined || allowsAgent(view, row.agentKind);
     case "session.catalog.query": return safeIdentity(view, row.query);
     case "runtime.command": return safeIdentity(view, row.command) && safeIdentity(view, object(row.command)?.agent);
     default: return true;
@@ -88,6 +89,13 @@ export function projectAgentMessage(view: AgentView, message: object): object | 
     case "host.resources.result": {
       const snap = object(value.snapshot);
       return snap ? { ...value, snapshot: projectResourceSnapshot(view, snap) } : message;
+    }
+    case "host.bot.snapshot":
+    case "host.bot.result": {
+      const snap = object(value.snapshot);
+      const act = object(value.activated);
+      if (act && !safeIdentity(view, act)) return undefined;
+      return snap ? { ...value, snapshot: projectBotSnapshot(view, snap) } : message;
     }
     default: return message;
   }
@@ -149,4 +157,16 @@ export function applyDeviceViewEpoch(message: object, epoch: string | undefined)
     }) } : {}) };
     default: return message;
   }
+}
+
+function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
+  if (!view) return snap;
+  const availableAgents = Array.isArray(snap.availableAgents)
+    ? snap.availableAgents.filter((k) => allowsAgent(view, k))
+    : snap.availableAgents;
+  const agentKind = snap.agentKind && allowsAgent(view, snap.agentKind) ? snap.agentKind : null;
+  const items = Array.isArray(snap.items) ? snap.items.filter((row) => safeIdentity(view, row)) : [];
+  const runningCount = items.filter((row) => object(row)?.status === "running").length;
+  const needsYouCount = items.filter((row) => object(row)?.status === "needs_you").length;
+  return { ...snap, availableAgents, agentKind, items, runningCount, needsYouCount };
 }

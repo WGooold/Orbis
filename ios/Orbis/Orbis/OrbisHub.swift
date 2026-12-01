@@ -441,6 +441,15 @@ final class OrbisStore: ObservableObject {
     func refreshHostResources() { activeConnection.refreshHostResources() }
     func performHostResourceAction(_ action: [String: Any]) { activeConnection.performHostResourceAction(action) }
     func clearResourceError() { activeConnection.clearResourceError() }
+    var supportsHostBot: Bool { activeConnection.supportsHostBot }
+    var botSnapshot: HostBotSnapshotUi? { activeConnection.botSnapshot }
+    var botBusy: Bool { activeConnection.botBusy }
+    func refreshHostBot() { activeConnection.refreshHostBot() }
+    func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) { activeConnection.openHostBot(prompt: prompt, completion: completion) }
+    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil) {
+        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory)
+    }
+    func resetHostBotSession() { activeConnection.resetHostBotSession() }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {
         for connection in Array(connections.values) { await connection.waitForPendingEvents() }
