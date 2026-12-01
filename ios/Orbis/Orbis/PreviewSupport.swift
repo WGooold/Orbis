@@ -750,6 +750,84 @@ private final class PreviewTransport: OrbisTransport {
     private var compacting: Bool { ProcessInfo.processInfo.arguments.contains("--preview-compacting") }
     private var modelName: String { slowSync ? "A very long model name that needs truncation" : "GPT-5.4" }
     private var enabledProviders: [String: Set<String>] = ["codex": ["official"], "pi": ["official"], "claude": ["official"], "dsh": ["official"]]
+    private var extensionRevision = 1
+    private var mcpEnabledTargets: [String: Set<String>] = [
+        "github": ["claude", "codex"],
+        "remote-docs": ["claude"]
+    ]
+    private var skillEnabledTargets: [String: Set<String>] = [
+        "orbis-release": ["claude", "codex", "pi"]
+    ]
+    private var extensionDrifted = true
+    private func previewExtensionsSnapshot() -> [String: Any] {
+        let allTargets = ["claude", "codex", "dsh", "pi", "opencode", "kimiCode", "hermes", "agy"]
+        let targetsMeta: [[String: Any]] = allTargets.map { target in
+            [
+                "target": target,
+                "installed": true,
+                "remote": false,
+                "supportsMcp": true,
+                "supportsSkills": true,
+                "mcpReloadEffect": "next_session",
+                "skillReloadEffect": "next_session",
+            ]
+        }
+        func bindings(for enabledSet: Set<String>, driftedTarget: String?) -> [[String: Any]] {
+            allTargets.map { target in
+                let on = enabledSet.contains(target)
+                let state = !on ? "disabled" : (extensionDrifted && target == driftedTarget ? "drifted" : "synced")
+                return ["target": target, "enabled": on, "state": state]
+            }
+        }
+        return [
+            "revision": extensionRevision,
+            "skillDeployMode": "auto",
+            "targets": targetsMeta,
+            "mcpServers": [
+                [
+                    "id": "github",
+                    "name": "GitHub MCP",
+                    "transport": "stdio",
+                    "endpointSummary": "npx -y @modelcontextprotocol/server-github",
+                    "envKeys": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+                    "headerKeys": [],
+                    "description": "仓库与 Issue 检索",
+                    "source": "cc-switch",
+                    "targets": bindings(for: mcpEnabledTargets["github"] ?? [], driftedTarget: "codex"),
+                ],
+                [
+                    "id": "remote-docs",
+                    "name": "Docs Gateway",
+                    "transport": "http",
+                    "endpointSummary": "https://mcp.example/sse",
+                    "envKeys": [],
+                    "headerKeys": ["Authorization"],
+                    "description": "文档查询网关",
+                    "source": "manual",
+                    "targets": bindings(for: mcpEnabledTargets["remote-docs"] ?? [], driftedTarget: nil),
+                ],
+            ],
+            "skills": [
+                [
+                    "id": "orbis-release",
+                    "directory": "orbis-release",
+                    "name": "Orbis Release",
+                    "description": "整理客户端发版与合规构建",
+                    "source": "local",
+                    "targets": bindings(for: skillEnabledTargets["orbis-release"] ?? [], driftedTarget: "pi"),
+                ],
+            ],
+            "unmanaged": [
+                [
+                    "kind": "skill",
+                    "target": "openclaw",
+                    "id": "browser-helper",
+                    "name": "Browser Helper",
+                    "description": "OpenClaw 原生目录扩展",
+                ],
+            ],
+        ]
+    }
     func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) { completion(.failure(PairingError.invalidQR)) }
     func disconnect() { viewportUpdates?.cancel(); viewportUpdates = nil }
     func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
@@ -789,6 +867,7 @@ private final class PreviewTransport: OrbisTransport {
             if ProcessInfo.processInfo.arguments.contains("--preview-background-tasks") { runtimes[0]["agentKind"] = "claude"; runtimes[0]["name"] = "Claude Code" }
             let launchableDshOnly = ProcessInfo.processInfo.arguments.contains("--preview-launchable-dsh")
             let managedDial = ProcessInfo.processInfo.arguments.contains("--preview-agent-enablement")
+            let managedExtensions = ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions")
             let providerAgents = managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop"]
                 : screen == "providers" ? ["pi", "codex", "claude", "dsh"] : ["pi", "codex", "dsh"]
             var ready: [String: Any] = ["type": "device.ready", "protocolVersion": orbisProtocolVersion, "modelEpoch": "preview-model", "notificationEpoch": "preview-notices", "runtimes": runtimes,
@@ -798,6 +877,9 @@ private final class PreviewTransport: OrbisTransport {
             var negotiatedFeatures: [String] = []
             if managedDial {
                 negotiatedFeatures += ["agent.enablement.v1", "agent.kimiCode", "agent.kimiCodeDesktop"]
+            }
+            if managedExtensions {
+                negotiatedFeatures.append("agent.extensions.v1")
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
                 negotiatedFeatures.append(hostSharedWorkspaceFeature)
@@ -1218,6 +1300,33 @@ private final class PreviewTransport: OrbisTransport {
             ]
             receive?(["type": "agent.enablement.snapshot", "requestId": object["requestId"]!,
                       "snapshot": ["revision": 1, "agents": agents]], "ctl")
+        } else if object["type"] as? String == "agent.extensions.read" {
+            receive?(["type": "agent.extensions.snapshot", "requestId": object["requestId"]!,
+                      "snapshot": previewExtensionsSnapshot()], "ctl")
+        } else if object["type"] as? String == "agent.extensions.mcp.toggle",
+                  let serverId = object["serverId"] as? String,
+                  let target = object["target"] as? String,
+                  let enabled = object["enabled"] as? Bool {
+            if enabled { mcpEnabledTargets[serverId, default: []].insert(target) }
+            else { mcpEnabledTargets[serverId, default: []].remove(target) }
+            extensionRevision += 1
+            receive?(["type": "agent.extensions.result", "requestId": object["requestId"]!,
+                      "status": "applied", "snapshot": previewExtensionsSnapshot()], "ctl")
+        } else if object["type"] as? String == "agent.extensions.skill.toggle",
+                  let skillId = object["skillId"] as? String,
+                  let target = object["target"] as? String,
+                  let enabled = object["enabled"] as? Bool {
+            if enabled { skillEnabledTargets[skillId, default: []].insert(target) }
+            else { skillEnabledTargets[skillId, default: []].remove(target) }
+            extensionRevision += 1
+            receive?(["type": "agent.extensions.result", "requestId": object["requestId"]!,
+                      "status": "applied", "snapshot": previewExtensionsSnapshot()], "ctl")
+        } else if object["type"] as? String == "agent.extensions.resync" {
+            extensionDrifted = false
+            extensionRevision += 1
+            receive?(["type": "agent.extensions.result", "requestId": object["requestId"]!,
+                      "status": "applied", "message": "已重新同步 2 项扩展配置",
+                      "snapshot": previewExtensionsSnapshot()], "ctl")
         } else if object["type"] as? String == "provider.switch", let kind = object["kind"] as? String, let id = object["id"] as? String {
             if kind == "pi" {
                 if object["enabled"] as? Bool == true { enabledProviders[kind, default: []].insert(id) }

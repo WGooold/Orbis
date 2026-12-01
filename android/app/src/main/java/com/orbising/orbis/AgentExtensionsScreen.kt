@@ -66,7 +66,15 @@ private fun extensionSyncLabel(state: String): String = when (state) {
 @Composable
 internal fun AgentExtensionsSheet(
     state: RemoteState,
-    model: RemoteViewModel,
+    model: RemoteViewModel? = null,
+    onRefresh: () -> Unit = { model?.refreshAgentExtensions(state.hostId) },
+    onToggleMcp: (String, String, Boolean) -> Unit = { serverId, target, enabled ->
+        model?.toggleExtensionMcp(state.hostId, serverId, target, enabled)
+    },
+    onToggleSkill: (String, String, Boolean) -> Unit = { skillId, target, enabled ->
+        model?.toggleExtensionSkill(state.hostId, skillId, target, enabled)
+    },
+    onResync: () -> Unit = { model?.resyncAgentExtensions(state.hostId, null) },
     onDismiss: () -> Unit,
 ) {
     val hostId = state.hostId
@@ -79,7 +87,7 @@ internal fun AgentExtensionsSheet(
 
     LaunchedEffect(hostId, connected, ext.available) {
         if (connected && ext.available && snap == null && ext.requestId == null) {
-            model.refreshAgentExtensions(hostId)
+            onRefresh()
         }
     }
 
@@ -94,7 +102,7 @@ internal fun AgentExtensionsSheet(
                 if (snap != null && snap.driftedCount > 0) {
                     NeumorphTextButton(
                         text = L10n.tr("重新同步"),
-                        onClick = { model.resyncAgentExtensions(hostId, null) },
+                        onClick = onResync,
                         enabled = !busy,
                         icon = OrbisSymbols.Sync,
                         dismissOnClick = false,
@@ -102,7 +110,7 @@ internal fun AgentExtensionsSheet(
                     )
                 }
                 NeumorphIconButton(
-                    onClick = { model.refreshAgentExtensions(hostId) },
+                    onClick = onRefresh,
                     icon = OrbisSymbols.Refresh,
                     contentDescription = L10n.tr("刷新"),
                     enabled = connected && ext.available && ext.requestId == null,
@@ -214,7 +222,8 @@ internal fun AgentExtensionsSheet(
                                                         enabled = !busy,
                                                         checked = on,
                                                         syncState = st,
-                                                        onClick = { model.toggleExtensionMcp(hostId, item.id, target.id, !on) },
+                                                        tag = "mobile-mcp-${item.id}-chip-${target.id}",
+                                                        onClick = { onToggleMcp(item.id, target.id, !on) },
                                                     )
                                                 }
                                             }
@@ -247,7 +256,8 @@ internal fun AgentExtensionsSheet(
                                                         enabled = !busy,
                                                         checked = on,
                                                         syncState = st,
-                                                        onClick = { model.toggleExtensionSkill(hostId, item.id, target.id, !on) },
+                                                        tag = "mobile-skill-${item.id}-chip-${target.id}",
+                                                        onClick = { onToggleSkill(item.id, target.id, !on) },
                                                     )
                                                 }
                                             }
@@ -312,17 +322,21 @@ private fun ExtensionTargetToggleChip(
     enabled: Boolean,
     checked: Boolean,
     syncState: String,
+    tag: String = "",
     onClick: () -> Unit,
 ) {
     val dotColor = extensionSyncColor(syncState)
     NeumorphSurface(
-        Modifier.heightIn(min = 48.dp).clickable(
-            enabled = enabled,
-            interactionSource = remember { MutableInteractionSource() },
-            indication = null,
-            role = Role.Checkbox,
-            onClick = onClick,
-        ),
+        Modifier.heightIn(min = 48.dp)
+            .let { if (tag.isNotEmpty()) it.testTag(tag) else it }
+            .semantics { this.selected = checked }
+            .clickable(
+                enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Checkbox,
+                onClick = onClick,
+            ),
         shape = RoundedCornerShape(12.dp),
         style = if (checked) NeumorphStyle.Pressed else NeumorphStyle.Raised,
         shadowScale = 0.35f,

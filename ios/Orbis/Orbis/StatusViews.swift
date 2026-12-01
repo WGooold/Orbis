@@ -1622,6 +1622,7 @@ struct AgentExtensionsSheetView: View {
                         OrbisTextButton(title: L10n.tr("重新同步"), symbol: "arrow.triangle.2.circlepath") {
                             owner.resyncAgentExtensions(target: nil)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(busy)
                         .accessibilityIdentifier("extensions-resync")
                     }
@@ -1766,7 +1767,8 @@ struct AgentExtensionsSheetView: View {
                     let binding = item.targets.first { $0.target == target.id }
                     let on = binding?.enabled == true
                     let st = binding?.state ?? "disabled"
-                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st,
+                                     identifier: "mobile-mcp-\(item.id)-chip-\(target.id)") {
                         owner.toggleExtensionMcp(serverId: item.id, target: target.id, enabled: !on)
                     }
                 }
@@ -1775,6 +1777,7 @@ struct AgentExtensionsSheetView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .neuSurface(radius: 16)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mobile-mcp-\(item.id)")
     }
 
@@ -1790,7 +1793,8 @@ struct AgentExtensionsSheetView: View {
                     let binding = item.targets.first { $0.target == target.id }
                     let on = binding?.enabled == true
                     let st = binding?.state ?? "disabled"
-                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st) {
+                    targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st,
+                                     identifier: "mobile-skill-\(item.id)-chip-\(target.id)") {
                         owner.toggleExtensionSkill(skillId: item.id, target: target.id, enabled: !on)
                     }
                 }
@@ -1799,6 +1803,7 @@ struct AgentExtensionsSheetView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .neuSurface(radius: 16)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("mobile-skill-\(item.id)")
     }
 
@@ -1819,7 +1824,8 @@ struct AgentExtensionsSheetView: View {
         .neuSurface(radius: 16)
     }
 
-    private func targetToggleChip(targetId: String, label: String, checked: Bool, syncState: String, action: @escaping () -> Void) -> some View {
+    private func targetToggleChip(targetId: String, label: String, checked: Bool, syncState: String,
+                                  identifier: String = "", action: @escaping () -> Void) -> some View {
         let tone = syncTone(syncState)
         return OrbisMotionButton(action: action) {
             HStack(spacing: 6) {
@@ -1838,7 +1844,8 @@ struct AgentExtensionsSheetView: View {
         }
         .buttonStyle(NeuButtonStyle(selected: checked, radius: 12))
         .disabled(busy)
-        .accessibilityAddTraits(checked ? [.isToggle, .isSelected] : [.isToggle])
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(checked ? .isSelected : [])
     }
 }
 

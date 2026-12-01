@@ -148,6 +148,82 @@ final class OrbisUITests: XCTestCase {
         capture("sw-12-ipad-split-preview", app: app)
     }
 
+    func testAgentExtensionsSheetOpensTogglesAndResyncsInBothAppearances() {
+        let legacy = launch("status", arguments: ["--preview-reduce-motion"])
+        let legacyEntry = legacy.buttons["settings-open-extensions"]
+        XCTAssertTrue(legacyEntry.waitForExistence(timeout: 8))
+        XCTAssertGreaterThanOrEqual(legacyEntry.frame.height, 48)
+        legacyEntry.tap()
+        XCTAssertTrue(legacy.staticTexts["请更新电脑上的 Orbis 以管理 Skill 与 MCP"].waitForExistence(timeout: 5))
+        capture("extensions-legacy-host", app: legacy)
+        legacy.terminate()
+
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let app = launch("status", dark: dark, arguments: ["--preview-reset-design", "--preview-agent-extensions", "--preview-reduce-motion"])
+            let open = app.buttons["settings-open-extensions"]
+            XCTAssertTrue(open.waitForExistence(timeout: 8))
+            XCTAssertGreaterThanOrEqual(open.frame.height, 47.5)
+            open.tap()
+
+            XCTAssertTrue(app.staticTexts["新建、编辑与导入请在电脑上的 Orbis 中操作"].waitForExistence(timeout: 5))
+            for idx in 0..<3 {
+                let tab = app.buttons["extensions-tab-\(idx)"]
+                XCTAssertTrue(tab.exists)
+                XCTAssertGreaterThanOrEqual(tab.frame.height, 47.5)
+            }
+            XCTAssertTrue(app.staticTexts["GitHub MCP"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["ENV: GITHUB_PERSONAL_ACCESS_TOKEN"].exists)
+            XCTAssertTrue(app.staticTexts["Header: Authorization"].exists)
+            XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ghp_")).firstMatch.exists)
+            let resync = app.buttons["extensions-resync"]
+            XCTAssertTrue(resync.exists)
+            capture("extensions-mcp-\(suffix)", app: app)
+
+            let mcpDeepSeek = app.buttons["mobile-mcp-github-chip-dsh"]
+            XCTAssertTrue(mcpDeepSeek.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(mcpDeepSeek.frame.height, 47.5)
+            XCTAssertFalse(mcpDeepSeek.isSelected)
+            mcpDeepSeek.tap()
+            let mcpSelected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: mcpDeepSeek)
+            XCTAssertEqual(XCTWaiter.wait(for: [mcpSelected], timeout: 4), .completed)
+
+            app.buttons["extensions-tab-1"].tap()
+            XCTAssertTrue(app.staticTexts["Orbis Release"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.staticTexts["~/.agents/skills/orbis-release"].exists)
+            capture("extensions-skill-\(suffix)", app: app)
+
+            let skillOpenCode = app.buttons["mobile-skill-orbis-release-chip-opencode"]
+            XCTAssertTrue(skillOpenCode.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(skillOpenCode.frame.height, 47.5)
+            XCTAssertFalse(skillOpenCode.isSelected)
+            skillOpenCode.tap()
+            let skillSelected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: skillOpenCode)
+            XCTAssertEqual(XCTWaiter.wait(for: [skillSelected], timeout: 4), .completed)
+
+            app.buttons["extensions-tab-2"].tap()
+            XCTAssertTrue(app.staticTexts["Browser Helper"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.staticTexts["电脑端管理"].exists)
+            capture("extensions-unmanaged-\(suffix)", app: app)
+
+            resync.tap()
+            XCTAssertTrue(app.staticTexts["extensions-notice"].waitForExistence(timeout: 4))
+            XCTAssertEqual(app.staticTexts["extensions-notice"].label, "已重新同步 2 项扩展配置")
+            XCTAssertTrue(resync.waitForNonExistence(timeout: 4))
+            app.terminate()
+        }
+
+        let dial = launch("providers", arguments: ["--preview-agent-enablement", "--preview-agent-extensions", "--preview-reduce-motion"])
+        let dialEntry = dial.buttons["provider-open-extensions"]
+        XCTAssertTrue(dialEntry.waitForExistence(timeout: 8))
+        XCTAssertGreaterThanOrEqual(dialEntry.frame.height, 47.5)
+        XCTAssertGreaterThanOrEqual(dialEntry.frame.width, 47.5)
+        dialEntry.tap()
+        XCTAssertTrue(dial.staticTexts["GitHub MCP"].waitForExistence(timeout: 5))
+        capture("extensions-from-provider-dial", app: dial)
+        dial.terminate()
+    }
+
     func testActionFeedbackKeepsTargetsAndCancelsWithoutDispatchInAllAppearances() {
         for dark in [false, true] {
             for reduced in [false, true] {
