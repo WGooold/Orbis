@@ -11,6 +11,7 @@ import type {
   HostBotActivatedTarget,
   HostBotResultStatus,
   HostBotSnapshot,
+  SessionConfigurationValues,
 } from "@orbis/protocol";
 import { DEFAULT_BOT_SOUL, renderBotAgentGuides, renderBotCliScript } from "./bot-preamble.js";
 
@@ -51,6 +52,21 @@ export type BotSessionSummary = {
   status: string;
 };
 
+export type BotTranscriptEntry = {
+  role: "user" | "assistant" | "tool";
+  text: string;
+  live?: boolean;
+};
+
+export type BotSessionOutput = {
+  runtimeId: string;
+  sessionId: string | null;
+  agentKind: AgentKind | null;
+  status: BotStatus;
+  pendingPrompt: string | null;
+  entries: BotTranscriptEntry[];
+};
+
 export type BotHostCallbacks = {
   availableAgents: () => readonly AgentKind[];
   listSessions: () => Promise<readonly BotSessionSummary[]>;
@@ -60,6 +76,7 @@ export type BotHostCallbacks = {
       | { type: "resume"; agentKind: AgentKind; sessionId: string };
     spawnMode: BotSpawnMode;
     prompt?: string;
+    configuration?: SessionConfigurationValues;
   }) => Promise<HostBotActivatedTarget>;
   sendPrompt: (params: {
     runtimeId: string;
@@ -67,6 +84,21 @@ export type BotHostCallbacks = {
     sessionId: string;
     text: string;
   }) => Promise<boolean>;
+  stopRuntime?: (params: {
+    runtimeId: string;
+    agentKind: AgentKind | null;
+    sessionId: string | null;
+  }) => Promise<boolean>;
+  closeRuntime?: (params: {
+    runtimeId: string;
+    agentKind: AgentKind | null;
+    sessionId: string | null;
+  }) => Promise<boolean>;
+  readSessionOutput?: (params: {
+    runtimeId: string;
+    sessionId: string | null;
+    limit?: number;
+  }) => Promise<BotSessionOutput | null>;
   runtimeStatus: (runtimeId: string | null, sessionId: string | null) => BotStatus;
   onChanged?: (snapshot: HostBotSnapshot) => void;
 };
@@ -216,7 +248,7 @@ export class BotManager {
       memory: memory.slice(0, 65_536),
       runningCount,
       needsYouCount,
-      items: ledger.items.slice(0, MAX_ITEMS),
+      items: ledger.items.slice(0, MAX_ITEMS).map((i) => ({ ...i })),
     };
   }
 
@@ -460,30 +492,171 @@ export class BotManager {
       }
       return { ok: true, text: cur || "(empty)" };
     }
+    const resolveTarget = async (ledger: PersistedBotLedger, fallbackToken = "") => {
+      const itemId = (flags.item ?? (fallbackToken.startsWith("item-") ? fallbackToken : "")).trim();
+      const reqRuntime = (flags.runtime ?? (!itemId && !flags.session && fallbackToken ? fallbackToken : "")).trim();
+      const reqSession = (flags.session ?? "").trim();
+      if (itemId) {
+        const item = ledger.items.find((i) => i.id === itemId);
+        if (!item) return { error: `Unknown item: ${itemId}` as string };
+        return {
+          item,
+          label: item.id,
+          runtimeId: item.runtimeId,
+          sessionId: item.sessionId,
+          agentKind: item.agentKind as AgentKind | null,
+        };
+      }
+      if (!reqRuntime && !reqSession) return { error: "Missing target (--item, --runtime, or --session)" as string };
+      const matchedItem = ledger.items.find(
+        (i) => (reqRuntime && i.runtimeId === reqRuntime) || (reqSession && i.sessionId === reqSession),
+      );
+      const sessions = await cb.listSessions();
+      const live = sessions.find(
+        (s) => (reqRuntime && s.runtimeId === reqRuntime) || (reqSession && s.sessionId === reqSession),
+      );
+      const runtimeId = live?.runtimeId ?? matchedItem?.runtimeId ?? (reqRuntime || null);
+      const sessionId = live?.sessionId ?? matchedItem?.sessionId ?? (reqSession || null);
+      const agentKind = live?.agentKind ?? matchedItem?.agentKind ?? null;
+      if (!live && !matchedItem) return { error: `Session not found: ${reqRuntime || reqSession}` as string };
+      return {
+        ...(matchedItem ? { item: matchedItem } : {}),
+        label: matchedItem?.id ?? runtimeId ?? sessionId ?? "session",
+        runtimeId,
+        sessionId,
+        agentKind,
+      };
+    };
+
+    const isSelfTarget = (ledger: PersistedBotLedger, runtimeId: string | null, sessionId: string | null): boolean =>
+      Boolean((runtimeId && ledger.runtimeId && runtimeId === ledger.runtimeId)
+        || (sessionId && ledger.sessionId && sessionId === ledger.sessionId));
+
+    if (action === "read") {
+      const ledger = await this.#loadLedger();
+      const resolved = await resolveTarget(ledger, rest[0] ?? "");
+      if ("error" in resolved) return { ok: false, error: resolved.error };
+      const limit = Number.isFinite(Number(flags.limit)) ? Math.max(1, Math.min(50, Math.floor(Number(flags.limit)))) : 16;
+      const out = resolved.runtimeId && cb.readSessionOutput
+        ? await cb.readSessionOutput({ runtimeId: resolved.runtimeId, sessionId: resolved.sessionId, limit })
+        : null;
+      const status = out?.status ?? cb.runtimeStatus(resolved.runtimeId, resolved.sessionId);
+      const pending = out?.pendingPrompt ?? resolved.item?.pendingPrompt ?? null;
+      const entries = out?.entries ?? [];
+      const header = `[${resolved.label}] status=${status}${resolved.agentKind ? ` agent=${resolved.agentKind}` : ""}${pending ? ` waiting=${pending}` : ""}`;
+      const bodyLines = entries.length > 0
+        ? entries.map((e) => `${e.role}${e.live ? " (live)" : ""}: ${e.text}`)
+        : resolved.item?.summary
+          ? [`summary: ${resolved.item.summary}`]
+          : ["(no cached transcript yet)"];
+      return {
+        ok: true,
+        text: [header, ...bodyLines].join("\n"),
+        data: {
+          label: resolved.label,
+          runtimeId: resolved.runtimeId,
+          sessionId: resolved.sessionId,
+          agentKind: out?.agentKind ?? resolved.agentKind,
+          status,
+          pendingPrompt: pending,
+          entries,
+          summary: resolved.item?.summary ?? null,
+        },
+      };
+    }
+
+    if (action === "stop") {
+      const ledger = await this.#loadLedger();
+      const resolved = await resolveTarget(ledger, rest[0] ?? "");
+      if ("error" in resolved) return { ok: false, error: resolved.error };
+      if (isSelfTarget(ledger, resolved.runtimeId, resolved.sessionId)) {
+        return { ok: false, error: "Cannot stop the Orbis Bot session itself" };
+      }
+      if (!resolved.runtimeId) return { ok: false, error: "Target session is not running" };
+      if (!cb.stopRuntime) return { ok: false, error: "Stop command unavailable" };
+      const stopped = await cb.stopRuntime({
+        runtimeId: resolved.runtimeId,
+        agentKind: resolved.agentKind,
+        sessionId: resolved.sessionId,
+      });
+      if (!stopped) return { ok: false, error: "Target session offline or does not support stop" };
+      if (resolved.item) {
+        resolved.item.pendingPrompt = null;
+        resolved.item.updatedAt = Date.now();
+        ledger.revision += 1;
+        await this.#saveLedger(ledger);
+        this.#notify(await this.read());
+      }
+      return { ok: true, text: `Stopped ${resolved.label}` };
+    }
+
+    if (action === "close") {
+      const ledger = await this.#loadLedger();
+      const resolved = await resolveTarget(ledger, rest[0] ?? "");
+      if ("error" in resolved) return { ok: false, error: resolved.error };
+      if (isSelfTarget(ledger, resolved.runtimeId, resolved.sessionId)) {
+        return { ok: false, error: "Cannot close the Orbis Bot session itself" };
+      }
+      if (!resolved.runtimeId) return { ok: false, error: "Target session is already offline" };
+      if (!cb.closeRuntime) return { ok: false, error: "Close command unavailable" };
+      const closed = await cb.closeRuntime({
+        runtimeId: resolved.runtimeId,
+        agentKind: resolved.agentKind,
+        sessionId: resolved.sessionId,
+      });
+      if (!closed) return { ok: false, error: "Target session offline or does not support close" };
+      if (resolved.item) {
+        resolved.item.runtimeId = null;
+        resolved.item.pendingPrompt = null;
+        if (resolved.item.status === "running" || resolved.item.status === "needs_you") {
+          resolved.item.status = "completed";
+        }
+        resolved.item.summary = resolved.item.summary || "已由总管关闭";
+        resolved.item.updatedAt = Date.now();
+        ledger.revision += 1;
+        await this.#saveLedger(ledger);
+        this.#notify(await this.read());
+      }
+      return { ok: true, text: `Closed ${resolved.label}` };
+    }
+
     if (action === "send") {
       const ledger = await this.#loadLedger();
-      const itemId = (flags.item ?? rest[0] ?? "").trim();
-      const prompt = (flags.prompt ?? rest.slice(1).join(" ")).trim();
-      if (!itemId || !prompt) return { ok: false, error: "Usage: send --item <id> --prompt <text>" };
-      const item = ledger.items.find((i) => i.id === itemId);
-      if (!item) return { ok: false, error: `Unknown item: ${itemId}` };
-      if (!item.runtimeId || !item.sessionId) return { ok: false, error: "Item has no active session" };
-      const sent = await cb.sendPrompt({ runtimeId: item.runtimeId, agentKind: item.agentKind, sessionId: item.sessionId, text: prompt });
+      const hasExplicitTarget = Boolean(flags.item || flags.runtime || flags.session);
+      const targetToken = hasExplicitTarget ? "" : (rest[0] ?? "");
+      const prompt = (flags.prompt ?? (hasExplicitTarget ? rest.join(" ") : rest.slice(1).join(" "))).trim();
+      if (!prompt) return { ok: false, error: "Usage: send (--item <id> | --runtime <id> | --session <id>) --prompt <text>" };
+      const resolved = await resolveTarget(ledger, targetToken);
+      if ("error" in resolved) return { ok: false, error: resolved.error };
+      if (isSelfTarget(ledger, resolved.runtimeId, resolved.sessionId)) {
+        return { ok: false, error: "Cannot send to the Orbis Bot session itself" };
+      }
+      if (!resolved.runtimeId || !resolved.sessionId || !resolved.agentKind) {
+        return { ok: false, error: "Target session has no active runtime" };
+      }
+      const sent = await cb.sendPrompt({
+        runtimeId: resolved.runtimeId,
+        agentKind: resolved.agentKind,
+        sessionId: resolved.sessionId,
+        text: prompt,
+      });
       if (!sent) return { ok: false, error: "Target session offline" };
-      item.status = "running";
-      item.pendingPrompt = null;
-      item.updatedAt = Date.now();
-      ledger.revision += 1;
-      await this.#saveLedger(ledger);
-      this.#notify(await this.read());
-      return { ok: true, text: `Sent follow-up to ${item.id}` };
+      if (resolved.item) {
+        resolved.item.status = "running";
+        resolved.item.pendingPrompt = null;
+        resolved.item.updatedAt = Date.now();
+        ledger.revision += 1;
+        await this.#saveLedger(ledger);
+        this.#notify(await this.read());
+      }
+      return { ok: true, text: `Sent follow-up to ${resolved.label}` };
     }
     if (action === "dispatch") {
       const ledger = await this.#loadLedger();
       const repoPath = resolve(flags.repo ?? "");
       const prompt = (flags.prompt ?? rest.join(" ")).trim();
       if (!flags.repo || !isAbsolute(flags.repo) || !prompt) {
-        return { ok: false, error: "Usage: dispatch --repo <absPath> [--branch <name>] --prompt <text>" };
+        return { ok: false, error: "Usage: dispatch --repo <absPath> [--branch <name>] [--agent <kind>] [--model <id>] [--thinking <level>] --prompt <text>" };
       }
       const repoOk = await stat(repoPath).then((s) => s.isDirectory(), () => false);
       if (!repoOk) return { ok: false, error: `Directory not found: ${repoPath}` };
@@ -499,9 +672,17 @@ export class BotManager {
         const wtRoot = flags["worktree-root"]?.trim() || ledger.worktreeRoot || join(dirname(repoPath), "worktrees");
         targetCwd = await ensureGitWorktree(repoPath, wtRoot, branch);
       }
+      const model = flags.model?.trim();
+      const thinking = (flags.thinking ?? flags.effort)?.trim();
+      const configuration: SessionConfigurationValues | undefined = model || thinking
+        ? { ...(model ? { model } : {}), ...(thinking ? { thinking } : {}) }
+        : undefined;
       const activated = await cb.activateSession({
         target: { type: "new", agentKind, cwd: targetCwd },
-        spawnMode: ledger.spawnMode, prompt });
+        spawnMode: ledger.spawnMode,
+        prompt,
+        ...(configuration ? { configuration } : {}),
+      });
       const now = Date.now();
       const item: BotDispatchItem = {
         id: `item-${randomUUID().slice(0, 8)}`,

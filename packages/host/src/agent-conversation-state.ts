@@ -334,6 +334,38 @@ export class AgentConversationState {
     return current?.entries.find(entry => entry.entryId === entryId);
   }
 
+  recentTranscript(
+    scope: StateScope,
+    limit = 16,
+  ): Array<{ role: "user" | "assistant" | "tool"; text: string; live?: boolean }> {
+    if (scope.kind !== "agent") return [];
+    const current = this.#current.get(scopeKey(scope));
+    if (!current) return [];
+    const maxItems = Math.max(1, Math.min(50, Math.floor(limit)));
+    const rows: Array<{ role: "user" | "assistant" | "tool"; text: string; live?: boolean }> = [];
+    const pushMessage = (raw: unknown, live = false): void => {
+      if (!raw || typeof raw !== "object") return;
+      const msg = raw as Record<string, unknown>;
+      const roleRaw = typeof msg.role === "string" ? msg.role : "";
+      const role: "user" | "assistant" | "tool" | null = roleRaw === "user"
+        ? "user"
+        : roleRaw === "assistant"
+          ? "assistant"
+          : roleRaw === "tool" || roleRaw === "toolResult"
+            ? "tool"
+            : null;
+      if (!role) return;
+      const text = extractMessageText(msg).trim();
+      if (!text) return;
+      rows.push({ role, text: text.slice(0, 1200), ...(live ? { live: true } : {}) });
+    };
+    for (const entry of current.entries) {
+      if (entry.type === "message") pushMessage(entry.data.message, false);
+    }
+    for (const msg of current.live.messages) pushMessage(msg, true);
+    return rows.slice(-maxItems);
+  }
+
   hasBaseline(scope: StateScope): boolean { return this.#current.get(scopeKey(scope))?.source.ready === true && this.#registry.read(scope, "live")?.availability === "ready"; }
   recover(scope: StateScope, request: SessionSyncRequest): Snapshot | undefined {
     if (scope.kind !== "agent" || request.sessionId !== scope.key.sessionId) return;
@@ -398,4 +430,37 @@ export class AgentConversationState {
       companion?.onCommitted();
     });
   }
+}
+
+function extractMessageText(msg: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (typeof msg.text === "string" && msg.text.trim()) parts.push(msg.text.trim());
+  if (typeof msg.content === "string" && msg.content.trim()) {
+    parts.push(msg.content.trim());
+  } else if (Array.isArray(msg.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== "object") continue;
+      const b = block as Record<string, unknown>;
+      if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+        parts.push(b.text.trim());
+      } else if (b.type === "tool_call" || b.type === "toolCall") {
+        const summary = b.summary && typeof b.summary === "object" ? (b.summary as Record<string, unknown>) : undefined;
+        const label = typeof summary?.title === "string"
+          ? summary.title
+          : typeof b.name === "string"
+            ? b.name
+            : "tool";
+        parts.push(`[tool: ${label}]`);
+      }
+    }
+  }
+  const toolSummary = msg.toolSummary && typeof msg.toolSummary === "object"
+    ? (msg.toolSummary as Record<string, unknown>)
+    : undefined;
+  if (parts.length === 0 && toolSummary) {
+    const title = typeof toolSummary.title === "string" ? toolSummary.title : typeof toolSummary.toolName === "string" ? toolSummary.toolName : "tool";
+    const status = typeof toolSummary.status === "string" ? ` (${toolSummary.status})` : "";
+    parts.push(`[${title}${status}]`);
+  }
+  return parts.join("\n");
 }

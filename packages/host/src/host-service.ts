@@ -115,6 +115,7 @@ import {
   type HostSharedOperation,
   type RelayToDeviceMessage,
   type RuntimeMetadata,
+  type RuntimeCommand,
   type RuntimeEvent,
   type SessionLaunchResult,
   assertToolWireBudget,
@@ -3039,6 +3040,71 @@ export class HostService {
     return false;
   }
 
+  #botStopRuntime(runtimeId: string): boolean {
+    const cid = `bot:stop:${randomUUID()}`;
+    for (const b of this.#backends) {
+      if (b.isReady() && b.ownsRuntime(runtimeId)) return b.dispatchCommand(runtimeId, cid, { type: "stop" }) === "handled";
+    }
+    return false;
+  }
+
+  #botCloseRuntime(runtimeId: string, sessionId: string | null): boolean {
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    const closeKind = scope?.kind === "agent" ? scope.key.agentKind : undefined;
+    const resolvedSessionId = sessionId ?? (scope?.kind === "agent" ? scope.key.sessionId : undefined);
+    const viewOnly = closeKind !== undefined && sharedViewBackend(closeKind);
+    const nativeClose = closeKind === "claude" || closeKind === AGY_KIND;
+    const menu = scope ? this.#agentStateRegistry.read<Record<string, AgentCapabilityItem>>(scope, "capabilities") : undefined;
+    const capKey = viewOnly ? RUNTIME_VIEW_CLOSE_CAPABILITY : nativeClose ? RUNTIME_CLOSE_CAPABILITY : "quit";
+    const closeGeneration = menu?.value?.[capKey]?.closeGeneration;
+    const cid = `bot:close:${randomUUID()}`;
+    const command: RuntimeCommand = (nativeClose || viewOnly) && resolvedSessionId
+      ? {
+          type: "session.close",
+          sessionId: resolvedSessionId,
+          confirmed: true,
+          ...(closeGeneration ? { closeGeneration } : {}),
+        }
+      : { type: "slash.execute", name: "quit", args: "" };
+    for (const b of this.#backends) {
+      if (!b.isReady() || !b.ownsRuntime(runtimeId)) continue;
+      if (closeKind !== undefined && b.kind !== closeKind) continue;
+      const res = b.dispatchCommand(runtimeId, cid, command);
+      if (res === "handled") return true;
+      if (command.type === "slash.execute" && resolvedSessionId) {
+        return b.dispatchCommand(runtimeId, cid, { type: "session.close", sessionId: resolvedSessionId, confirmed: true }) === "handled";
+      }
+      return false;
+    }
+    return false;
+  }
+
+  #botReadSessionOutput(runtimeId: string, sessionId: string | null, limit = 16) {
+    const rt = this.#runtimesSnapshot().find(
+      r => r.runtimeId === runtimeId || (sessionId !== null && r.sessionId === sessionId),
+    );
+    const effectiveRuntimeId = rt?.runtimeId ?? runtimeId;
+    const scope = this.#agentFacts.scopeOf(effectiveRuntimeId);
+    const entries = scope ? this.#conversationState.recentTranscript(scope, limit) : [];
+    const interactions = scope ? this.#agentStateRegistry.read<Record<string, { prompt?: string }>>(scope, "interactions")?.value : undefined;
+    const firstPending = interactions ? Object.values(interactions).find(i => typeof i?.prompt === "string" && i.prompt.trim())?.prompt?.trim() ?? null : null;
+    const status = !rt
+      ? "offline" as const
+      : (this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || firstPending !== null
+        ? "needs_you" as const
+        : rt.status === "running"
+          ? "running" as const
+          : "idle" as const;
+    return {
+      runtimeId: effectiveRuntimeId,
+      sessionId: rt?.sessionId ?? (scope?.kind === "agent" ? scope.key.sessionId : sessionId),
+      agentKind: scope?.kind === "agent" ? scope.key.agentKind : null,
+      status,
+      pendingPrompt: firstPending,
+      entries,
+    };
+  }
+
   #attachBotManager(): void {
     const manager = this.#options.botManager;
     if (!manager) return;
@@ -3066,7 +3132,10 @@ export class HostService {
         return rt.status === "running" ? "running" : "idle";
       },
       sendPrompt: async ({ runtimeId, text }) => this.#botSendPrompt(runtimeId, text),
-      activateSession: async ({ target, spawnMode, prompt }) => {
+      stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
+      closeRuntime: async ({ runtimeId, sessionId }) => this.#botCloseRuntime(runtimeId, sessionId),
+      readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
+      activateSession: async ({ target, spawnMode, prompt, configuration }) => {
         const kind = target.agentKind;
         let backend = this.#backends.find(b => b.kind === kind && b.isReady());
         if (!backend && (kind === "codex" || kind === "codexDesktop")) {
@@ -3083,7 +3152,7 @@ export class HostService {
         const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
         const act = await backend.activate(
           target.type === "new" ? { type: "new", cwd: target.cwd } : { type: "resume", sessionId: target.sessionId },
-          { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode },
+          { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode, ...(configuration ? { configuration } : {}) },
         );
         this.#invalidateCatalog();
         const found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
@@ -3143,7 +3212,16 @@ export class HostService {
       return;
     }
     if (event.type === "session.patch" && event.live?.turn?.outcome === "completed") {
-      void manager.observeRuntimeUpdate({ runtimeId, sessionId: event.sessionId, status: "idle", pendingPrompt: null });
+      const scope = this.#agentFacts.scopeOf(runtimeId);
+      const recent = scope ? this.#conversationState.recentTranscript(scope, 8) : [];
+      const lastAssistant = [...recent].reverse().find(e => e.role === "assistant")?.text ?? null;
+      void manager.observeRuntimeUpdate({
+        runtimeId,
+        sessionId: event.sessionId,
+        status: "idle",
+        pendingPrompt: null,
+        ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
+      });
     }
   }
 
