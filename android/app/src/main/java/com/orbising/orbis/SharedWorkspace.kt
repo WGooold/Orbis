@@ -109,13 +109,6 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.Locale
 
-const val HOST_SHARED_WORKSPACE_FEATURE = "host.shared-workspace.v1"
-
-fun readyAdmitsSharedWorkspace(ready: JsonObject): Boolean {
-    val arr = ready["hostFeatures"] as? JsonArray ?: return false
-    return arr.any { (it as? JsonPrimitive)?.contentOrNull == HOST_SHARED_WORKSPACE_FEATURE }
-}
-
 data class SharedWorkspaceRootUi(
     val id: String,
     val name: String,

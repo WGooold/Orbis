@@ -3265,7 +3265,7 @@ internal fun ChatScreen(
             Modifier
                 .width(1.dp)
                 .fillMaxHeight()
-                .background(LocalOrbisPalette.current.outline),
+                .background(MaterialTheme.colorScheme.outlineVariant),
         )
         Box(
             Modifier

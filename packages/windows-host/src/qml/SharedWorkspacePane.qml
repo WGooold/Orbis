@@ -31,7 +31,7 @@ ColumnLayout {
                     spacing: 4
                     Label {
                         text: "共享文件工作区"
-                        font.pixelSize: Theme.bodyStrong
+                        font.pixelSize: Theme.body
                         font.weight: Font.DemiBold
                         color: Theme.ink
                     }
@@ -79,7 +79,7 @@ ColumnLayout {
             spacing: 8
             Label {
                 text: "尚未添加共享文件夹"
-                font.pixelSize: Theme.bodyStrong
+                font.pixelSize: Theme.body
                 font.weight: Font.DemiBold
                 color: Theme.ink
             }
@@ -124,7 +124,7 @@ ColumnLayout {
                             spacing: 8
                             Label {
                                 text: modelData.name || ""
-                                font.pixelSize: Theme.bodyStrong
+                                font.pixelSize: Theme.body
                                 font.weight: Font.DemiBold
                                 color: isEnabled ? Theme.ink : Theme.inkMuted
                                 elide: Text.ElideRight
@@ -144,7 +144,7 @@ ColumnLayout {
 
                         Label {
                             text: modelData.path || ""
-                            font.family: Theme.monoFont
+                            font.family: "monospace"
                             font.pixelSize: Theme.caption
                             color: Theme.inkMuted
                             elide: Text.ElideMiddle
