@@ -14,6 +14,13 @@ ColumnLayout {
     property bool hostExpanded: false
     property var selectedTargetIds: ({})
     property var confirmDialogState: null
+    onConfirmDialogStateChanged: {
+        if (confirmDialogState && confirmDialogState.title) {
+            if (!confirmPopup.opened) confirmPopup.open()
+        } else if (confirmPopup.visible) {
+            confirmPopup.close()
+        }
+    }
 
     readonly property var snapshot: host.resourceSnapshot || ({})
     readonly property bool hasSnapshot: snapshot.summary !== undefined
@@ -532,6 +539,7 @@ ColumnLayout {
                                             }
                                         }
                                         Label {
+                                            visible: Boolean(modelData.pid)
                                             text: root.formatCpu(modelData.cpuPercent)
                                             font.pixelSize: Theme.caption
                                             font.features: ({ "tnum": 1 })
@@ -540,7 +548,7 @@ ColumnLayout {
                                             horizontalAlignment: Text.AlignRight
                                         }
                                         Label {
-                                            text: modelData.pid ? root.formatBytes(modelData.memoryBytes) : "共享服务"
+                                            text: modelData.pid ? root.formatBytes(modelData.memoryBytes) : (modelData.agentKind === "openclaw" || modelData.agentKind === "hermes" ? "—" : "共享服务")
                                             font.pixelSize: Theme.label
                                             font.features: ({ "tnum": 1 })
                                             color: Theme.ink
@@ -904,6 +912,7 @@ ColumnLayout {
         Layout.preferredWidth: 0; Layout.preferredHeight: 0; visible: false
         Popup {
             id: confirmPopup
+            objectName: "resourceConfirmPopup"
             parent: Overlay.overlay
             x: Math.round(((parent ? parent.width : 800) - width) / 2)
             y: Math.round(((parent ? parent.height : 600) - implicitHeight) / 2)
@@ -911,9 +920,8 @@ ColumnLayout {
             padding: 24
             modal: true
             focus: true
-            visible: root.confirmDialogState !== null
             closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-            onClosed: root.confirmDialogState = null
+            onClosed: if (root.confirmDialogState) root.confirmDialogState = null
             Overlay.modal: Rectangle { color: Qt.rgba(Theme.scrim.r, Theme.scrim.g, Theme.scrim.b, Theme.dark ? 0.52 : 0.32) }
             background: Surface {
                 anchors.fill: parent; anchors.margins: -16; margin: 16

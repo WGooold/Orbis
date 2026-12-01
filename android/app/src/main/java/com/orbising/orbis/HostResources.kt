@@ -665,8 +665,15 @@ fun ResourceManagerScreen(
                                                     )
                                                 }
                                                 Column(horizontalAlignment = Alignment.End) {
-                                                    Text(if (sess.pid != null) formatResourceBytes(sess.memoryBytes) else L10n.tr("共享服务"), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
-                                                    Text(formatResourceCpu(sess.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    val memText = when {
+                                                        sess.pid != null -> formatResourceBytes(sess.memoryBytes)
+                                                        sess.agentKind == "openclaw" || sess.agentKind == "hermes" -> "—"
+                                                        else -> L10n.tr("共享服务")
+                                                    }
+                                                    Text(memText, style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
+                                                    if (sess.pid != null) {
+                                                        Text(formatResourceCpu(sess.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
                                                 }
                                                 if (sess.canTerminate) {
                                                     TextButton(

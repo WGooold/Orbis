@@ -340,10 +340,15 @@ struct ResourceManagerView: View {
                                     .disabled(sess.runtimeId == nil || onOpenSession == nil)
 
                                     VStack(alignment: .trailing, spacing: 2) {
-                                        Text(sess.pid != nil ? formatResourceBytes(sess.memoryBytes) : L10n.tr("共享服务"))
+                                        let memText = sess.pid != nil
+                                            ? formatResourceBytes(sess.memoryBytes)
+                                            : (sess.agentKind == "openclaw" || sess.agentKind == "hermes" ? "—" : L10n.tr("共享服务"))
+                                        Text(memText)
                                             .font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
-                                        Text(formatResourceCpu(sess.cpuPercent))
-                                            .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                        if sess.pid != nil {
+                                            Text(formatResourceCpu(sess.cpuPercent))
+                                                .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                        }
                                     }
                                     if sess.canTerminate {
                                         Button {

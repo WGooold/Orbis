@@ -1418,8 +1418,16 @@ private slots:
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
-        window->resize(1180, 820);
+        window->resize(1220, 960);
         QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+
+        // Agent page shortcut "Skill 与 MCP" must navigate to Extensions (page 6), not Resources (page 5).
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 2)));
+        auto *extShortcut = findVisualItem(window->contentItem(), "openExtensionsShortcut");
+        QVERIFY(extShortcut && extShortcut->isVisible() && extShortcut->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(extShortcut, "clicked"));
+        QCOMPARE(window->property("page").toInt(), 6);
 
         auto *resourceSidebarButton = findVisualItem(window->contentItem(), "page-button-5");
         QVERIFY(resourceSidebarButton && resourceSidebarButton->isVisible());
@@ -1427,62 +1435,118 @@ private slots:
         auto *resourceView = findVisualItem(window->contentItem(), "resourceManagerView");
         QTRY_VERIFY(resourceView && resourceView->isVisible());
 
-        QVariantMap ownerSplit{{"hostBytes", 134217728LL}, {"agentBytes", 268435456LL}, {"terminalBytes", 67108864LL}};
-        QVariantMap summary{
-            {"metricKind", "footprint"},
-            {"trackedBytes", 469762048LL},
-            {"totalBytes", 17179869184LL},
-            {"availableBytes", 8589934592LL},
-            {"usedBytes", 8589934592LL},
-            {"usedRatio", 0.5},
-            {"cpuCores", 8},
-            {"totalCpuPercent", 14.2},
-            {"ownerSplit", ownerSplit},
-        };
-        QVariantMap coreSlice{{"pid", 200}, {"pidCount", 1}, {"cpuPercent", 1.5}, {"memoryBytes", 100000000LL}};
-        QVariantMap helperSlice{{"pidCount", 1}, {"cpuPercent", 0.5}, {"memoryBytes", 34217728LL}};
-        QVariantMap totalSlice{{"pidCount", 2}, {"cpuPercent", 2.0}, {"memoryBytes", 134217728LL}};
-        QVariantMap hostSelf{{"total", totalSlice}, {"history", QVariantList{120000000LL, 134217728LL}}, {"core", coreSlice}, {"helpers", helperSlice}};
-        QVariantMap sessionItem{
-            {"id", "session:pi-1"}, {"runtimeId", "pi-1"}, {"sessionId", "s-1"}, {"agentKind", "pi"},
-            {"title", "Resource Manager"}, {"cwd", "/Users/dev/Orbis"}, {"status", "running"},
-            {"pid", 301}, {"pidCount", 1}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
-            {"canTerminate", true}, {"terminateMode", "process"},
-        };
-        QVariantMap workspace{
-            {"id", "/Users/dev/Orbis"}, {"cwd", "/Users/dev/Orbis"}, {"name", "Orbis"},
-            {"isUnattributed", false}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
-            {"history", QVariantList{250000000LL, 268435456LL}}, {"sessions", QVariantList{sessionItem}},
-            {"processes", QVariantList{}},
-        };
-        QVariantMap procItem{
-            {"id", "proc:401"}, {"pid", 401}, {"pidCount", 1}, {"label", "orphan-node"},
-            {"command", "node worker.js"}, {"kind", "orphan"}, {"isOrphan", true},
-            {"cpuPercent", 1.8}, {"memoryBytes", 67108864LL}, {"canTerminate", true},
-        };
-        controller.m_resourceSnapshot = QVariantMap{
-            {"timestamp", 1700000000000LL}, {"platform", "darwin"}, {"summary", summary},
-            {"hostSelf", hostSelf}, {"workspaces", QVariantList{workspace}},
-            {"sharedServices", QVariantList{}}, {"processes", QVariantList{procItem}}, {"orphanCount", 1},
-        };
+        const QString snapPath = qEnvironmentVariable("ORBIS_RESOURCE_MANAGER_SNAPSHOT_FILE");
+        if (!snapPath.isEmpty()) {
+            QFile snapFile(snapPath);
+            QVERIFY(snapFile.open(QIODevice::ReadOnly));
+            const auto doc = QJsonDocument::fromJson(snapFile.readAll());
+            QVERIFY(doc.isObject());
+            controller.m_resourceSnapshot = doc.object().toVariantMap();
+        } else {
+            QVariantMap ownerSplit{{"hostBytes", 134217728LL}, {"agentBytes", 268435456LL}, {"terminalBytes", 67108864LL}};
+            QVariantMap summary{
+                {"metricKind", "footprint"},
+                {"trackedBytes", 469762048LL},
+                {"totalBytes", 17179869184LL},
+                {"availableBytes", 8589934592LL},
+                {"usedBytes", 8589934592LL},
+                {"usedRatio", 0.5},
+                {"cpuCores", 8},
+                {"totalCpuPercent", 14.2},
+                {"ownerSplit", ownerSplit},
+            };
+            QVariantMap coreSlice{{"pid", 200}, {"pidCount", 1}, {"cpuPercent", 1.5}, {"memoryBytes", 100000000LL}};
+            QVariantMap helperSlice{{"pidCount", 1}, {"cpuPercent", 0.5}, {"memoryBytes", 34217728LL}};
+            QVariantMap totalSlice{{"pidCount", 2}, {"cpuPercent", 2.0}, {"memoryBytes", 134217728LL}};
+            QVariantMap hostSelf{{"total", totalSlice}, {"history", QVariantList{120000000LL, 134217728LL}}, {"core", coreSlice}, {"helpers", helperSlice}};
+            QVariantMap sessionItem{
+                {"id", "session:pi-1"}, {"runtimeId", "pi-1"}, {"sessionId", "s-1"}, {"agentKind", "pi"},
+                {"title", "Resource Manager"}, {"cwd", "/Users/dev/Orbis"}, {"status", "running"},
+                {"pid", 301}, {"pidCount", 1}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
+                {"canTerminate", true}, {"terminateMode", "process"},
+            };
+            QVariantMap workspace{
+                {"id", "/Users/dev/Orbis"}, {"cwd", "/Users/dev/Orbis"}, {"name", "Orbis"},
+                {"isUnattributed", false}, {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
+                {"history", QVariantList{250000000LL, 268435456LL}}, {"sessions", QVariantList{sessionItem}},
+                {"processes", QVariantList{}},
+            };
+            QVariantMap procItem{
+                {"id", "proc:401"}, {"pid", 401}, {"pidCount", 1}, {"label", "orphan-node"},
+                {"command", "node worker.js"}, {"kind", "orphan"}, {"isOrphan", true},
+                {"cpuPercent", 1.8}, {"memoryBytes", 67108864LL}, {"canTerminate", true},
+            };
+            controller.m_resourceSnapshot = QVariantMap{
+                {"timestamp", 1700000000000LL}, {"platform", "darwin"}, {"summary", summary},
+                {"hostSelf", hostSelf}, {"workspaces", QVariantList{workspace}},
+                {"sharedServices", QVariantList{}}, {"processes", QVariantList{procItem}}, {"orphanCount", 1},
+            };
+        }
         emit controller.resourcesChanged();
         QCoreApplication::processEvents();
         QCOMPARE(resourceView->property("hasSnapshot").toBool(), true);
-        QCOMPARE(resourceView->property("orphanCount").toInt(), 1);
+        QVERIFY(resourceView->property("orphanCount").toInt() >= 1);
+
+        // Empty {} bridge responses must not overwrite an existing valid resourceSnapshot.
+        controller.refreshResources(true);
+        QTRY_VERIFY(!controller.resourcesLoading());
+        QCOMPARE(resourceView->property("hasSnapshot").toBool(), true);
+
+        const QString screenshotDir = qEnvironmentVariable("ORBIS_RESOURCE_MANAGER_SCREENSHOT_DIR");
+        if (!screenshotDir.isEmpty()) {
+            QDir().mkpath(screenshotDir);
+            QVERIFY(resourceView->setProperty("hostExpanded", true));
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/1-resources-light.png"));
+        }
 
         QVERIFY(resourceView->setProperty("activeTab", "processes"));
+        const auto procs = controller.m_resourceSnapshot.value("processes").toList();
+        if (procs.size() >= 2) {
+            QVariantMap sel;
+            sel.insert(procs[0].toMap().value("id").toString(), true);
+            sel.insert(procs[1].toMap().value("id").toString(), true);
+            QVERIFY(resourceView->setProperty("selectedTargetIds", sel));
+        }
         QCoreApplication::processEvents();
         QCOMPARE(resourceView->property("activeTab").toString(), QString("processes"));
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/2-processes-multiselect.png"));
+        }
+
+        auto *confirmPopup = resourceView->findChild<QObject *>("resourceConfirmPopup");
+        QVERIFY(confirmPopup);
+        QCOMPARE(confirmPopup->property("visible").toBool(), false);
         QVERIFY(QMetaObject::invokeMethod(
             resourceView, "askConfirm",
-            Q_ARG(QVariant, QString("清理孤儿？")),
-            Q_ARG(QVariant, QString("确认说明")),
+            Q_ARG(QVariant, QString("清理孤儿进程？")),
+            Q_ARG(QVariant, QString("这些进程不再关联活跃会话，结束后不会删除历史会话记录。")),
             Q_ARG(QVariant, (QVariantMap{{"kind", "cleanup_orphans"}})),
             Q_ARG(QVariant, true)));
         QCoreApplication::processEvents();
-        QVERIFY(!resourceView->property("confirmDialogState").isNull());
+        QCOMPARE(confirmPopup->property("visible").toBool(), true);
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/3-confirm-dialog.png"));
+        }
+
+        // Clearing confirmDialogState to QVariant() / undefined must immediately close confirmPopup.
         QVERIFY(resourceView->setProperty("confirmDialogState", QVariant()));
         QCoreApplication::processEvents();
+        QCOMPARE(confirmPopup->property("visible").toBool(), false);
+
+        if (!screenshotDir.isEmpty()) {
+            QVERIFY(resourceView->setProperty("activeTab", "resources"));
+            if (auto *themeObj = engine.singletonInstance<QObject *>("Orbis.Host", "Theme")) {
+                if (auto *prefs = themeObj->property("preferences").value<QObject *>()) {
+                    prefs->setProperty("mode", "dark");
+                }
+            }
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/4-resources-dark.png"));
+        }
+
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }

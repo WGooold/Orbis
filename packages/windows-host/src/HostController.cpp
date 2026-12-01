@@ -2606,8 +2606,11 @@ void HostController::refreshResources(bool force) {
     const int id = command("resources.read", QJsonObject{{"force", force}}, [this](const QJsonValue &result) {
         m_resourcesReadPending = false;
         if (result.isObject()) {
-            m_resourceSnapshot = result.toObject().toVariantMap();
-            m_resourceError.clear();
+            const auto obj = result.toObject();
+            if (obj.contains("summary") && obj.value("summary").isObject()) {
+                m_resourceSnapshot = obj.toVariantMap();
+                m_resourceError.clear();
+            }
         }
         emit resourcesChanged();
     });
