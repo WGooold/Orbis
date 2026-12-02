@@ -6,6 +6,7 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0104](adr/0104-host-memory-footprint-and-tray-resources.md)：桌面端后台常驻内存收敛与托盘资源占用菜单（HOST-MEM-01–04、HOST-TRAY-RES-01）；托盘隐藏卸载 `QQuickWindow` 与跨屏恢复守护、`NeuSurface` 九宫格柔影图集、Node 桥接进程级堆上限与 Claude 超长行锚点保护、以及三端兼容的托盘右键资源子菜单已合入并通过本机自动验证，未部署，待用户验收。
 - [ADR-0100](adr/0100-ci-release-pipeline-acceleration.md)：CI 与发版流水线加速（CI-PERF-04–10）；Host 下载增量分片并发上传、同提交检查复用、CMake 共用库与 sccache、PR 原生门禁、macOS 分层并发签名及移动端缓存改造已在独立工作树实现并通过本地验证，未部署，待线上运行与用户验收。
 - [ADR-0099](adr/0099-antigravity-cli-acp-integration.md)：Antigravity CLI 通过本机 ACP 接入 App；复用可恢复启动、交互与历史，不共享个人订阅或桌面会话。
 - [ADR-0097](adr/0097-shared-backend-session-close-alignment.md)：按 Codex Desktop 的真实附着路径定义四个共享 Agent 的退出视图和重新上线；区分手机重连、原生传输恢复、显式重开与电脑开始新工作。
