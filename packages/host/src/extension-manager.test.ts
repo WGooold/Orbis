@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -457,4 +457,93 @@ describe("extension-manager", () => {
     const codexAfterCleanup = parseToml(await readFile(codexPath, "utf8")) as Record<string, Record<string, unknown>>;
     expect(codexAfterCleanup["mcp_servers"]?.["node_repl"]).toBeDefined();
   });
+
+  it("guards against symlink escape, keeps copy-mode intra-skill symlinks and cwd-omitting MCP targets synced, reconciles partial DSH profiles, and sorts semver plugin caches", async () => {
+    const { root, stateDir, paths, targetPaths } = await createSandbox();
+    const docFile = ["SKILL", "md"].join(".");
+    const buildDoc = (title: string, body: string) => ["---", `name: ${title}`, "---", body, ""].join("\n");
+
+    // 1. Symlink escape outside skill root must be rejected.
+    const secretFile = join(root, "outside-secret.txt");
+    await writeFile(secretFile, "top-secret", "utf8");
+    const escapingSkillDir = join(root, "escaping-skill");
+    await mkdir(escapingSkillDir, { recursive: true });
+    await writeFile(join(escapingSkillDir, docFile), buildDoc("Escaping Skill", "Body"), "utf8");
+    await symlink(secretFile, join(escapingSkillDir, "leak.txt"));
+
+    const manager = new ExtensionManager(stateDir, paths);
+    await expect(manager.installSkill({ directory: "escaping-skill", sourceDir: escapingSkillDir })).rejects.toThrow(/外部的符号链接/);
+
+    // 2. Intra-skill relative symlink works cleanly and stays synced in copy mode.
+    const validSkillDir = join(root, "linked-skill");
+    await mkdir(join(validSkillDir, "scripts"), { recursive: true });
+    await writeFile(join(validSkillDir, docFile), buildDoc("Linked Skill", "Uses helper"), "utf8");
+    await writeFile(join(validSkillDir, "scripts", "run.sh"), "#!/bin/sh\necho ok\n", "utf8");
+    await symlink("scripts/run.sh", join(validSkillDir, "entry.sh"));
+
+    await manager.setSkillDeployMode("copy");
+    const installedSkill = await manager.installSkill({
+      directory: "linked-skill",
+      sourceDir: validSkillDir,
+      enabledTargets: { claude: true },
+    });
+    expect(installedSkill.status).toBe("applied");
+    expect(installedSkill.snapshot.skills.find((s) => s.id === "linked-skill")?.targets.find((t) => t.target === "claude")?.state).toBe("synced");
+
+    // Also verify manually placed intra-SSOT relative symlink stays synced in copy mode.
+    const ssotManualDir = join(root, "home", ".agents", "skills", "linked-skill");
+    await symlink("scripts/run.sh", join(ssotManualDir, "manual-link.sh"));
+    const resyncedCopy = await manager.resync({ target: "claude" });
+    expect(resyncedCopy.status).toBe("applied");
+    expect(resyncedCopy.snapshot.skills.find((s) => s.id === "linked-skill")?.targets.find((t) => t.target === "claude")?.state).toBe("synced");
+
+    // 3. OpenCode & Hermes stdio MCP with cwd must report synced (not falsely drifted).
+    const cwdMcp = await manager.saveMcpServer({
+      id: "cwd_srv",
+      spec: { type: "stdio", command: "node", args: ["index.js"], cwd: "/tmp/mcp-workdir" },
+      enabledTargets: { opencode: true, hermes: true, codex: true },
+    });
+    const cwdSummary = cwdMcp.snapshot.mcpServers.find((m) => m.id === "cwd_srv")!;
+    expect(cwdSummary.targets.find((t) => t.target === "opencode")?.state).toBe("synced");
+    expect(cwdSummary.targets.find((t) => t.target === "hermes")?.state).toBe("synced");
+    expect(cwdSummary.targets.find((t) => t.target === "codex")?.state).toBe("synced");
+
+    // 4. DeepSeek MCP present in web profile while desktop profile is empty [] imports & syncs cleanly instead of wedging in conflict.
+    const dshWebPath = join(targetPaths.dsh.rootDir, "profiles", "web", "cordis.patch.yml");
+    const dshDesktopPath = join(targetPaths.dsh.rootDir, "profiles", "desktop", "cordis.patch.yml");
+    await writeFile(
+      dshWebPath,
+      stringifyDshMcp("web_only_mcp", "uvx", ["mcp-fetch"]),
+      "utf8",
+    );
+    await writeFile(dshDesktopPath, "[]\n", "utf8");
+
+    const dshImported = await manager.importExtensions({ sources: ["native"], syncAfterImport: true });
+    expect(dshImported.importedMcpIds).toContain("web_only_mcp");
+    expect(dshImported.snapshot.mcpServers.find((m) => m.id === "web_only_mcp")?.targets.find((t) => t.target === "dsh")?.state).toBe("synced");
+    expect(parseYaml(await readFile(dshDesktopPath, "utf8"))).toHaveLength(1);
+
+    // 5. Codex bundled plugin cache picks 0.10.0 over 0.9.0.
+    for (const [ver, desc] of [["0.9.0", "Old 0.9 skill"], ["0.10.0", "New 0.10 skill"]] as const) {
+      const verSkillDir = join(targetPaths.codex.rootDir, "plugins", "cache", "openai-bundled", "semver-plug", ver, "skills", "semver-skill");
+      await mkdir(verSkillDir, { recursive: true });
+      await writeFile(join(verSkillDir, docFile), ["---", "name: Semver Skill", `description: ${desc}`, "---", "Body", ""].join("\n"), "utf8");
+    }
+    const snapWithSemver = await manager.read();
+    expect(snapWithSemver.unmanaged.find((u) => u.id === "semver-skill")?.description).toBe("New 0.10 skill");
+  });
 });
+
+function stringifyDshMcp(serverName: string, command: string, args: string[]): string {
+  return [
+    `- id: orbis-mcp-${serverName}`,
+    `  name: "@deepseek-ai/dsh-mcp-client"`,
+    `  config:`,
+    `    serverName: ${serverName}`,
+    `    transport: stdio`,
+    `    command: ${command}`,
+    `    args:`,
+    ...args.map((a) => `      - ${a}`),
+    "",
+  ].join("\n");
+}

@@ -215,13 +215,14 @@ export function computeMcpFingerprint(spec: McpServerSpec, forTarget?: ManagedEx
     forTarget !== undefined &&
     ["codex", "opencode", "hermes"].includes(forTarget)
   ) ? "http" : normalized.type;
+  const omitsCwd = forTarget === "opencode" || forTarget === "hermes";
 
   const canonical = normalized.type === "stdio"
     ? {
         type: "stdio",
         command: normalized.command,
         args: normalized.args ?? [],
-        cwd: normalized.cwd ?? "",
+        cwd: omitsCwd ? "" : (normalized.cwd ?? ""),
         env: normalized.env ?? {},
       }
     : {
@@ -662,13 +663,14 @@ export async function inspectTargetMcpState(input: {
           }
         }
       }
-      if (fingerprints.size > 1 || (presentCount > 0 && existingPatchFileCount > 1 && presentCount !== existingPatchFileCount)) {
+      if (fingerprints.size > 1) {
         return {
           state: "conflict",
           detail: "DeepSeek 多个 profile 的 cordis.patch.yml 配置不一致，已停止自动覆盖",
         };
       }
       const expectedFp = computeMcpFingerprint(input.spec, "dsh");
+      const partiallySynced = presentCount > 0 && existingPatchFileCount > 1 && presentCount !== existingPatchFileCount;
       if (!input.desiredEnabled) {
         if (presentCount === 0 || (fingerprints.size === 1 && fingerprints.has("disabled"))) {
           return { state: "disabled" };
@@ -679,9 +681,13 @@ export async function inspectTargetMcpState(input: {
         return { state: "drifted", detail: "DeepSeek 原生配置中缺少或已停用该 MCP 服务" };
       }
       const observedFp = [...fingerprints][0]!;
-      return observedFp === expectedFp
-        ? { state: "synced", observedFingerprint: observedFp }
-        : { state: "drifted", observedFingerprint: observedFp, detail: "DeepSeek 原生 MCP 参数已在外部修改" };
+      if (observedFp !== expectedFp) {
+        return { state: "drifted", observedFingerprint: observedFp, detail: "DeepSeek 原生 MCP 参数已在外部修改" };
+      }
+      if (partiallySynced) {
+        return { state: "drifted", observedFingerprint: observedFp, detail: "DeepSeek 部分 profile 尚未同步该 MCP 服务" };
+      }
+      return { state: "synced", observedFingerprint: observedFp };
     }
 
     const observations = await scanTargetNativeMcpServers(input.targetPaths);

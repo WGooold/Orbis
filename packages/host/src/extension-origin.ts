@@ -354,7 +354,7 @@ export async function scanTargetBuiltinSkills(input: {
         if (plugin.name.startsWith(".") || !plugin.isDirectory()) continue;
         const pluginDir = join(mktDir, plugin.name);
         const versions = await readdir(pluginDir, { withFileTypes: true }).catch(() => []);
-        versions.sort((a, b) => b.name.localeCompare(a.name));
+        versions.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: "base" }));
         const latestVer = versions.find((v) => !v.name.startsWith(".") && v.isDirectory());
         if (!latestVer) continue;
         const skillsRoot = join(pluginDir, latestVer.name, "skills");

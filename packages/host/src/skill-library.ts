@@ -180,6 +180,44 @@ export async function readSkillFromDirectory(skillDir: string, directory: string
   };
 }
 
+function isInsideCanonicalRoot(canonicalRoot: string, candidate: string): boolean {
+  const normRoot = canonicalRoot.replace(/[\\/]+$/u, "");
+  return candidate === normRoot || candidate.startsWith(`${normRoot}/`) || candidate.startsWith(`${normRoot}\\`);
+}
+
+/**
+ * Ensures every symbolic link inside `skillRoot` resolves to an existing path strictly within `skillRoot`,
+ * preventing symlink escape exfiltration and broken-link copy crashes.
+ */
+export async function assertSafeSkillSymlinks(skillRoot: string): Promise<string> {
+  const canonicalRoot = await realpath(skillRoot);
+
+  async function walk(current: string): Promise<void> {
+    const entries = await readdir(current, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      const rel = relative(canonicalRoot, full).split("\\").join("/");
+      const info = await lstat(full);
+      if (info.isSymbolicLink()) {
+        let canonicalTarget: string;
+        try {
+          canonicalTarget = await realpath(full);
+        } catch {
+          throw new SkillValidationError(`技能目录包含失效的符号链接：${rel}`);
+        }
+        if (!isInsideCanonicalRoot(canonicalRoot, canonicalTarget)) {
+          throw new SkillValidationError(`技能目录包含指向目录外部的符号链接：${rel}`);
+        }
+      } else if (info.isDirectory()) {
+        await walk(full);
+      }
+    }
+  }
+
+  await walk(canonicalRoot);
+  return canonicalRoot;
+}
+
 export async function stageSkillIntoSsot(input: {
   ssotRoot: string;
   directory: string;
@@ -198,18 +236,18 @@ export async function stageSkillIntoSsot(input: {
       throw new SkillValidationError("技能源目录必须是存在的本机绝对目录路径");
     }
     const [resolvedSource, resolvedTarget] = await Promise.all([
-      realpath(input.sourceDir),
+      assertSafeSkillSymlinks(input.sourceDir),
       targetExists ? realpath(targetDir) : Promise.resolve(resolve(targetDir)),
     ]);
     if (resolvedSource === resolvedTarget) {
       return readSkillFromDirectory(targetDir, directory);
     }
-    await readSkillFromDirectory(input.sourceDir, directory);
+    await readSkillFromDirectory(resolvedSource, directory);
     if (targetExists && !input.overwriteExisting) {
       throw new SkillConflictError(`中央技能库已存在同名技能目录：${directory}`);
     }
     const stagingDir = join(input.ssotRoot, `.orbis-stage-${directory}-${randomUUID()}`);
-    await cp(input.sourceDir, stagingDir, { recursive: true, dereference: true });
+    await cp(resolvedSource, stagingDir, { recursive: true, dereference: true });
     try {
       if (targetExists) {
         await rm(targetDir, { recursive: true, force: true });
@@ -386,7 +424,17 @@ export async function deploySkillToTarget(input: {
     }
   }
 
-  await cp(input.ssotSkillDir, destPath, { recursive: true, dereference: true });
+  await assertSafeSkillSymlinks(input.ssotSkillDir);
+  try {
+    await cp(input.ssotSkillDir, destPath, { recursive: true, dereference: false, verbatimSymlinks: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!["EPERM", "EACCES", "ENOSYS"].includes(code ?? "")) {
+      throw error;
+    }
+    await rm(destPath, { recursive: true, force: true }).catch(() => {});
+    await cp(input.ssotSkillDir, destPath, { recursive: true, dereference: true });
+  }
   const copiedHash = await computeSkillTreeHash(destPath);
   return { status: "synced", mode: "copy", deployedHash: copiedHash };
 }

@@ -267,7 +267,7 @@ ColumnLayout {
         Accessible.checked: activeState
         ToolTip.visible: hovered
         ToolTip.delay: 250
-        ToolTip.text: labelText + " · " + root.stateText(syncState)
+        ToolTip.text: labelText + "，" + root.stateText(syncState)
             + (detailText.length > 0 ? "：" + detailText : "")
             + (reloadHint.length > 0 ? "（" + reloadHint + "）" : "")
         background: Rectangle {
@@ -691,7 +691,7 @@ ColumnLayout {
                     Label { text: "目标 Agent（单击启停）"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
                 }
                 Repeater {
-                    model: root.filteredMcpRows
+                    model: root.visible && root.sectionIndex === 0 ? root.filteredMcpRows : []
                     delegate: Item {
                         id: mcpRow
                         required property var modelData
@@ -730,7 +730,7 @@ ColumnLayout {
                                     Rectangle {
                                         implicitHeight: 18; implicitWidth: transBadgeLbl.implicitWidth + 10
                                         radius: 4; color: Theme.accentSoft
-                                        Label { id: transBadgeLbl; anchors.centerIn: parent; text: String(mcpRow.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                        Label { id: transBadgeLbl; anchors.centerIn: parent; text: String(mcpRow.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                                     }
                                     OriginBadge { visible: mcpRow.isBuiltin; builtin: mcpRow.isBuiltin }
                                 }
@@ -866,7 +866,7 @@ ColumnLayout {
                                 Label {
                                     visible: !!(inspMcpTarget.binding.detail && inspMcpTarget.binding.detail.length)
                                     text: inspMcpTarget.binding.detail || ""
-                                    color: Theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                    color: Theme.warning; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true
                                 }
                             }
                         }
@@ -935,7 +935,7 @@ ColumnLayout {
                     Label { text: "目标 Agent（单击启停）"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
                 }
                 Repeater {
-                    model: root.filteredSkillRows
+                    model: root.visible && root.sectionIndex === 1 ? root.filteredSkillRows : []
                     delegate: Item {
                         id: skillRow
                         required property var modelData
@@ -1097,7 +1097,7 @@ ColumnLayout {
                                 Label {
                                     visible: !!(inspSkillTarget.binding.detail && inspSkillTarget.binding.detail.length)
                                     text: inspSkillTarget.binding.detail || ""
-                                    color: Theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                    color: Theme.warning; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true
                                 }
                             }
                         }
@@ -1159,7 +1159,7 @@ ColumnLayout {
                 x: 10; y: 8; width: parent.width - 20; spacing: 6
                 Label { text: "可收编配置"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.leftMargin: 4 }
                 Repeater {
-                    model: root.importableUnmanagedRows
+                    model: root.visible && root.sectionIndex === 2 ? root.importableUnmanagedRows : []
                     delegate: RowLayout {
                         required property var modelData
                         Layout.fillWidth: true; spacing: 10
@@ -1169,7 +1169,7 @@ ColumnLayout {
                             RowLayout {
                                 spacing: 8
                                 Label { text: modelData.name || modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
-                                Label { text: (modelData.kind === "mcp" ? "MCP" : "Skill") + " · " + root.targetLabel(modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                                Label { text: (modelData.kind === "mcp" ? "MCP" : "Skill") + " / " + root.targetLabel(modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
                             }
                             Label { visible: !!(modelData.description && modelData.description.length); text: modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
@@ -1187,7 +1187,7 @@ ColumnLayout {
                 x: 10; y: 8; width: parent.width - 20; spacing: 6
                 Label { text: "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.leftMargin: 4 }
                 Repeater {
-                    model: root.readonlyUnmanagedRows
+                    model: root.visible && root.sectionIndex === 2 ? root.readonlyUnmanagedRows : []
                     delegate: RowLayout {
                         id: roItem
                         required property var modelData
@@ -1200,7 +1200,7 @@ ColumnLayout {
                                 spacing: 8
                                 Label { text: roItem.modelData.name || roItem.modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
                                 OriginBadge { visible: roItem.isBuiltin; builtin: roItem.isBuiltin }
-                                Label { text: (roItem.modelData.kind === "mcp" ? "MCP" : "Skill") + " · " + root.targetLabel(roItem.modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                                Label { text: (roItem.modelData.kind === "mcp" ? "MCP" : "Skill") + " / " + root.targetLabel(roItem.modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
                             }
                             Label { visible: !!(roItem.modelData.description && roItem.modelData.description.length); text: roItem.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
