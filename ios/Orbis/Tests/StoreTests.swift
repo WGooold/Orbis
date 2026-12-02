@@ -86,13 +86,26 @@ private final class SingleCommitGate: @unchecked Sendable {
 @Suite("Native app state") @MainActor
 struct StoreTests {
     // Published Hosts can send translated labels; display names still follow the known wire kinds.
-    @Test func agentExtensionsNegotiateParseSanitizedSnapshotAndGuardRevision() async throws {
+    @Test func agentExtensionsStayDormantByDefaultWhileRetainingSanitizedReducer() async throws {
         let offer: [String: Any] = ["hostFeatures": ["device.features", "agent.extensions.v1"], "dshDesktop": NSNull()]
-        #expect(deviceAgentFeatures(offer).contains("agent.extensions.v1"))
+        #expect(!mobileAgentExtensionsEnabled)
+        #expect(!deviceAgentFeatures(offer).contains("agent.extensions.v1"))
+        #expect(deviceAgentFeatures(offer, includeExtensions: true).contains("agent.extensions.v1"))
         #expect(!readyAdmitsAgentExtensions(offer))
 
         let (store, transport) = setup()
         let owner = store.activeConnection
+        await transport.emit([
+            "type": "device.ready",
+            "runtimes": [],
+            "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", "agent.extensions.v1"],
+            "deviceFeatures": [],
+        ])
+        #expect(!owner.agentExtensionsAvailable)
+        #expect(!transport.sent.contains { $0["type"] as? String == "device.features" })
+        #expect(!transport.sent.contains { $0["type"] as? String == "agent.extensions.read" })
+
         await transport.emit([
             "type": "device.ready",
             "runtimes": [],
@@ -212,6 +225,119 @@ struct StoreTests {
         transport.state?(.offline, nil)
         #expect(!owner.agentExtensionsAvailable)
         #expect(owner.agentExtensionsSnapshot == nil)
+    }
+
+    @Test func agentExtensionsDualModeFilterSortsEnabledFirstAndSummarizesTargets() {
+        let mcpItems = [
+            AgentExtensionsSnapshotData.McpItem(
+                id: "alpha",
+                name: "Alpha MCP",
+                transport: "stdio",
+                endpointSummary: "npx alpha",
+                envKeys: ["ALPHA_TOKEN"],
+                headerKeys: [],
+                description: "First server",
+                source: "manual",
+                origin: "user",
+                targets: [
+                    .init(target: "claude", enabled: false, state: "disabled", detail: nil),
+                    .init(target: "codex", enabled: true, state: "drifted", detail: nil),
+                ]
+            ),
+            AgentExtensionsSnapshotData.McpItem(
+                id: "beta",
+                name: "Beta Gateway",
+                transport: "http",
+                endpointSummary: "https://beta.example",
+                envKeys: [],
+                headerKeys: ["Authorization"],
+                description: "Second server",
+                source: "manual",
+                origin: "user",
+                targets: [
+                    .init(target: "claude", enabled: true, state: "synced", detail: nil),
+                    .init(target: "codex", enabled: false, state: "disabled", detail: nil),
+                ]
+            ),
+            AgentExtensionsSnapshotData.McpItem(
+                id: "node_repl",
+                name: "Codex Builtin",
+                transport: "stdio",
+                endpointSummary: "node_repl",
+                envKeys: [],
+                headerKeys: [],
+                description: "Builtin runtime",
+                source: "cc-switch",
+                origin: "builtin",
+                targets: [
+                    .init(target: "codex", enabled: true, state: "synced", detail: nil),
+                ]
+            ),
+        ]
+
+        let modeA = filterAndOrderMcpItems(mcpItems, showBuiltin: false, query: "", targetFilter: "")
+        #expect(modeA.map(\.id) == ["alpha", "beta"])
+
+        let modeBClaude = filterAndOrderMcpItems(mcpItems, showBuiltin: false, query: "", targetFilter: "claude")
+        #expect(modeBClaude.map(\.id) == ["beta", "alpha"])
+
+        let modeBCodex = filterAndOrderMcpItems(mcpItems, showBuiltin: true, query: "", targetFilter: "codex")
+        #expect(modeBCodex.map(\.id) == ["alpha", "node_repl", "beta"])
+
+        let searched = filterAndOrderMcpItems(mcpItems, showBuiltin: true, query: "alpha_token", targetFilter: "")
+        #expect(searched.map(\.id) == ["alpha"])
+
+        let alphaSummary = summarizeExtensionTargets(mcpItems[0].targets)
+        #expect(alphaSummary.enabledTargets == ["codex"])
+        #expect(alphaSummary.hasAttention)
+
+        let betaSummary = summarizeExtensionTargets(mcpItems[1].targets)
+        #expect(betaSummary.enabledTargets == ["claude"])
+        #expect(!betaSummary.hasAttention)
+
+        let skills = [
+            AgentExtensionsSnapshotData.SkillItem(
+                id: "deploy",
+                directory: "deploy-helper",
+                name: "Deploy Helper",
+                description: "Release checklist",
+                source: "local",
+                origin: "user",
+                targets: [.init(target: "pi", enabled: false, state: "disabled", detail: nil)]
+            ),
+            AgentExtensionsSnapshotData.SkillItem(
+                id: "lint",
+                directory: "lint-check",
+                name: "Lint Check",
+                description: "Static analysis",
+                source: "local",
+                origin: "user",
+                targets: [.init(target: "pi", enabled: true, state: "synced", detail: nil)]
+            ),
+            AgentExtensionsSnapshotData.SkillItem(
+                id: "sys",
+                directory: "system-skill",
+                name: "System Skill",
+                description: "Built-in",
+                source: "builtin",
+                origin: "builtin",
+                targets: [.init(target: "pi", enabled: true, state: "synced", detail: nil)]
+            ),
+        ]
+        #expect(filterAndOrderSkillItems(skills, showBuiltin: false, query: "", targetFilter: "pi").map(\.id) == ["lint", "deploy"])
+        #expect(filterAndOrderSkillItems(skills, showBuiltin: true, query: "deploy-helper", targetFilter: "").map(\.id) == ["deploy"])
+
+        let unmanaged = [
+            AgentExtensionsSnapshotData.UnmanagedItem(kind: "skill", target: "codex", itemId: "skill-creator", name: "Skill Creator", origin: "builtin", transport: nil, description: "Builtin"),
+            AgentExtensionsSnapshotData.UnmanagedItem(kind: "skill", target: "openclaw", itemId: "browser", name: "Browser Helper", origin: "user", transport: nil, description: "Third party"),
+        ]
+        let userOnly = filterAndGroupUnmanagedItems(unmanaged, showBuiltin: false, query: "", targetFilter: "")
+        #expect(userOnly.thirdParty.map(\.itemId) == ["browser"])
+        #expect(userOnly.builtin.isEmpty)
+
+        let allUnmanaged = filterAndGroupUnmanagedItems(unmanaged, showBuiltin: true, query: "", targetFilter: "")
+        #expect(allUnmanaged.thirdParty.map(\.itemId) == ["browser"])
+        #expect(allUnmanaged.builtin.map(\.itemId) == ["skill-creator"])
     }
 
     @Test func olderHostLabelsDoNotChangeDesktopProductNames() async throws {

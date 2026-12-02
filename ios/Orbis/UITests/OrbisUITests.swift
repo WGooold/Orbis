@@ -287,7 +287,12 @@ final class OrbisUITests: XCTestCase {
     }
 
     func testAgentExtensionsSheetOpensTogglesAndResyncsInBothAppearances() {
-        let legacy = launch("status", arguments: ["--preview-reduce-motion"])
+        let prod = launch("status", arguments: ["--preview-reduce-motion"])
+        XCTAssertTrue(prod.buttons["settings-open-agent"].waitForExistence(timeout: 8))
+        XCTAssertFalse(prod.buttons["settings-open-extensions"].exists, "生产默认运行态不应挂载扩展入口")
+        prod.terminate()
+
+        let legacy = launch("status", arguments: ["--preview-agent-extensions-ui", "--preview-reduce-motion"])
         let legacyEntry = legacy.buttons["settings-open-extensions"]
         XCTAssertTrue(legacyEntry.waitForExistence(timeout: 8))
         XCTAssertGreaterThanOrEqual(legacyEntry.frame.height, 48)
@@ -304,17 +309,15 @@ final class OrbisUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(open.frame.height, 47.5)
             open.tap()
 
-            XCTAssertTrue(app.staticTexts["新建、编辑与导入请在电脑上的 Orbis 中操作"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.staticTexts["新建、编辑与导入请在电脑上的 Orbis 中操作"].exists)
+            XCTAssertTrue(app.buttons["extensions-info"].waitForExistence(timeout: 5))
             for idx in 0..<3 {
                 let tab = app.buttons["extensions-tab-\(idx)"]
                 XCTAssertTrue(tab.exists)
                 XCTAssertGreaterThanOrEqual(tab.frame.height, 47.5)
             }
             XCTAssertTrue(app.staticTexts["GitHub MCP"].waitForExistence(timeout: 5))
-            XCTAssertTrue(app.staticTexts["第三方导入"].exists)
             XCTAssertFalse(app.staticTexts["Codex Node REPL"].exists, "默认应仅展示用户第三方导入扩展，隐藏自带项")
-            XCTAssertTrue(app.staticTexts["ENV: GITHUB_PERSONAL_ACCESS_TOKEN"].exists)
-            XCTAssertTrue(app.staticTexts["Header: Authorization"].exists)
             XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ghp_")).firstMatch.exists)
             let builtinFilter = app.buttons["extensions-filter-builtin"]
             XCTAssertTrue(builtinFilter.exists)
@@ -330,6 +333,11 @@ final class OrbisUITests: XCTestCase {
             builtinFilter.tap()
             XCTAssertTrue(app.staticTexts["Codex Node REPL"].waitForNonExistence(timeout: 3))
 
+            // Mode A: expand card header to reveal metadata & 1-col Agent toggle list
+            let githubHeader = app.buttons["mobile-mcp-github-header"]
+            XCTAssertTrue(githubHeader.waitForExistence(timeout: 3))
+            githubHeader.tap()
+            XCTAssertTrue(app.staticTexts["ENV: GITHUB_PERSONAL_ACCESS_TOKEN"].waitForExistence(timeout: 3))
             let mcpDeepSeek = app.buttons["mobile-mcp-github-chip-dsh"]
             XCTAssertTrue(mcpDeepSeek.waitForExistence(timeout: 3))
             XCTAssertGreaterThanOrEqual(mcpDeepSeek.frame.height, 47.5)
@@ -337,12 +345,17 @@ final class OrbisUITests: XCTestCase {
             mcpDeepSeek.tap()
             let mcpSelected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: mcpDeepSeek)
             XCTAssertEqual(XCTWaiter.wait(for: [mcpSelected], timeout: 4), .completed)
+            capture("extensions-mcp-expanded-\(suffix)", app: app)
 
+            // Mode B: select single Agent (opencode) on Skill tab for direct 1-tap toggle
             app.buttons["extensions-tab-1"].tap()
             XCTAssertTrue(app.staticTexts["Orbis Release"].waitForExistence(timeout: 4))
-            XCTAssertTrue(app.staticTexts["~/.agents/skills/orbis-release"].exists)
             capture("extensions-skill-\(suffix)", app: app)
 
+            let openCodeFilter = app.buttons["extensions-filter-agent-opencode"]
+            XCTAssertTrue(openCodeFilter.waitForExistence(timeout: 3))
+            openCodeFilter.tap()
+            XCTAssertTrue(app.descendants(matching: .any)["extensions-single-agent-banner"].firstMatch.waitForExistence(timeout: 3))
             let skillOpenCode = app.buttons["mobile-skill-orbis-release-chip-opencode"]
             XCTAssertTrue(skillOpenCode.waitForExistence(timeout: 3))
             XCTAssertGreaterThanOrEqual(skillOpenCode.frame.height, 47.5)
@@ -350,6 +363,8 @@ final class OrbisUITests: XCTestCase {
             skillOpenCode.tap()
             let skillSelected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: skillOpenCode)
             XCTAssertEqual(XCTWaiter.wait(for: [skillSelected], timeout: 4), .completed)
+            capture("extensions-skill-single-agent-\(suffix)", app: app)
+            app.buttons["extensions-filter-all"].tap()
 
             app.buttons["extensions-tab-2"].tap()
             XCTAssertTrue(app.staticTexts["Browser Helper"].waitForExistence(timeout: 4))

@@ -6,7 +6,7 @@ import org.junit.Test
 
 class AgentExtensionsStateTest {
     @Test
-    fun negotiatesAgentExtensionsFeatureWhenHostAdvertisesIt() {
+    fun mobileDefaultsToDisabledWhileRetainingExplicitNegotiationHelper() {
         val offer = buildJsonObject {
             putJsonArray("hostFeatures") {
                 add("device.features")
@@ -14,8 +14,16 @@ class AgentExtensionsStateTest {
             }
             put("dshDesktop", JsonNull)
         }
-        assertTrue(AGENT_EXTENSIONS_FEATURE in deviceAgentFeatures(offer))
+        assertFalse(mobileAgentExtensionsEnabled)
+        assertFalse(AGENT_EXTENSIONS_FEATURE in deviceAgentFeatures(offer))
+        assertTrue(requestedAgentFeatures(offer).isEmpty())
         assertFalse(readyAdmitsAgentExtensions(offer))
+
+        assertTrue(AGENT_EXTENSIONS_FEATURE in deviceAgentFeatures(offer, enableAgentExtensions = true))
+        assertEquals(
+            listOf("agent.dshDesktop", AGENT_EXTENSIONS_FEATURE),
+            requestedAgentFeatures(offer, enableAgentExtensions = true),
+        )
 
         val admitted = buildJsonObject {
             putJsonArray("hostFeatures") {
@@ -28,7 +36,7 @@ class AgentExtensionsStateTest {
             put("dshDesktop", JsonNull)
         }
         assertTrue(readyAdmitsAgentExtensions(admitted))
-        assertTrue(requestedAgentFeatures(admitted).isEmpty())
+        assertTrue(requestedAgentFeatures(admitted, enableAgentExtensions = true).isEmpty())
     }
 
     @Test
@@ -139,5 +147,124 @@ class AgentExtensionsStateTest {
         })!!
         val afterStale = initial.withSnapshot(stale, null, null, null)
         assertEquals(4L, afterStale.snapshot?.revision)
+    }
+
+    @Test
+    fun dualModeFilterSortsEnabledFirstAndSummarizesTargets() {
+        val mcpItems = listOf(
+            AgentMcpItem(
+                id = "alpha",
+                name = "Alpha MCP",
+                transport = "stdio",
+                endpointSummary = "npx alpha",
+                envKeys = listOf("ALPHA_TOKEN"),
+                headerKeys = emptyList(),
+                description = "First server",
+                source = "manual",
+                targets = listOf(
+                    AgentExtensionBinding("claude", enabled = false, state = "disabled"),
+                    AgentExtensionBinding("codex", enabled = true, state = "drifted"),
+                ),
+                origin = "user",
+            ),
+            AgentMcpItem(
+                id = "beta",
+                name = "Beta Gateway",
+                transport = "http",
+                endpointSummary = "https://beta.example",
+                envKeys = emptyList(),
+                headerKeys = listOf("Authorization"),
+                description = "Second server",
+                source = "manual",
+                targets = listOf(
+                    AgentExtensionBinding("claude", enabled = true, state = "synced"),
+                    AgentExtensionBinding("codex", enabled = false, state = "disabled"),
+                ),
+                origin = "user",
+            ),
+            AgentMcpItem(
+                id = "node_repl",
+                name = "Codex Builtin",
+                transport = "stdio",
+                endpointSummary = "node_repl",
+                envKeys = emptyList(),
+                headerKeys = emptyList(),
+                description = "Builtin runtime",
+                source = "cc-switch",
+                targets = listOf(
+                    AgentExtensionBinding("codex", enabled = true, state = "synced"),
+                ),
+                origin = "builtin",
+            ),
+        )
+
+        val modeA = filterAndOrderMcpItems(mcpItems, showBuiltin = false, query = "", targetFilter = "")
+        assertEquals(listOf("alpha", "beta"), modeA.map { it.id })
+
+        val modeBClaude = filterAndOrderMcpItems(mcpItems, showBuiltin = false, query = "", targetFilter = "claude")
+        assertEquals(listOf("beta", "alpha"), modeBClaude.map { it.id })
+
+        val modeBCodex = filterAndOrderMcpItems(mcpItems, showBuiltin = true, query = "", targetFilter = "codex")
+        assertEquals(listOf("alpha", "node_repl", "beta"), modeBCodex.map { it.id })
+
+        val searched = filterAndOrderMcpItems(mcpItems, showBuiltin = true, query = "alpha_token", targetFilter = "")
+        assertEquals(listOf("alpha"), searched.map { it.id })
+
+        val alphaSummary = summarizeExtensionTargets(mcpItems[0].targets)
+        assertEquals(listOf("codex"), alphaSummary.enabledTargets)
+        assertTrue(alphaSummary.hasAttention)
+
+        val betaSummary = summarizeExtensionTargets(mcpItems[1].targets)
+        assertEquals(listOf("claude"), betaSummary.enabledTargets)
+        assertFalse(betaSummary.hasAttention)
+    }
+
+    @Test
+    fun skillAndUnmanagedDualModeFilteringAndGrouping() {
+        val skills = listOf(
+            AgentSkillItem(
+                id = "deploy",
+                directory = "deploy-helper",
+                name = "Deploy Helper",
+                description = "Release checklist",
+                source = "local",
+                targets = listOf(AgentExtensionBinding("pi", enabled = false, state = "disabled")),
+                origin = "user",
+            ),
+            AgentSkillItem(
+                id = "lint",
+                directory = "lint-check",
+                name = "Lint Check",
+                description = "Static analysis",
+                source = "local",
+                targets = listOf(AgentExtensionBinding("pi", enabled = true, state = "synced")),
+                origin = "user",
+            ),
+            AgentSkillItem(
+                id = "sys",
+                directory = "system-skill",
+                name = "System Skill",
+                description = "Built-in",
+                source = "builtin",
+                targets = listOf(AgentExtensionBinding("pi", enabled = true, state = "synced")),
+                origin = "builtin",
+            ),
+        )
+        val singlePi = filterAndOrderSkillItems(skills, showBuiltin = false, query = "", targetFilter = "pi")
+        assertEquals(listOf("lint", "deploy"), singlePi.map { it.id })
+        val searchedSkill = filterAndOrderSkillItems(skills, showBuiltin = true, query = "deploy-helper", targetFilter = "")
+        assertEquals(listOf("deploy"), searchedSkill.map { it.id })
+
+        val unmanaged = listOf(
+            AgentUnmanagedExtension("skill", "codex", "skill-creator", "Skill Creator", "Builtin", origin = "builtin"),
+            AgentUnmanagedExtension("skill", "openclaw", "browser", "Browser Helper", "Third party", origin = "user"),
+        )
+        val (userOnly, builtinHidden) = filterAndGroupUnmanagedItems(unmanaged, showBuiltin = false, query = "", targetFilter = "")
+        assertEquals(listOf("browser"), userOnly.map { it.id })
+        assertTrue(builtinHidden.isEmpty())
+
+        val (userAll, builtinAll) = filterAndGroupUnmanagedItems(unmanaged, showBuiltin = true, query = "", targetFilter = "")
+        assertEquals(listOf("browser"), userAll.map { it.id })
+        assertEquals(listOf("skill-creator"), builtinAll.map { it.id })
     }
 }

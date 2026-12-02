@@ -10,10 +10,13 @@ internal const val KIMI_CODE_DESKTOP_KIND = "kimiCodeDesktop"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 
-internal fun deviceAgentFeatures(ready: JsonObject): List<String> {
+internal fun deviceAgentFeatures(
+    ready: JsonObject,
+    enableAgentExtensions: Boolean = mobileAgentExtensionsEnabled,
+): List<String> {
     val advertised = (ready["hostFeatures"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
     return if ("device.features" !in advertised) emptyList()
-    else listOf("agent.dshDesktop") + listOf(
+    else listOf("agent.dshDesktop") + listOfNotNull(
         KIMI_CODE_FEATURE,
         KIMI_CODE_DESKTOP_FEATURE,
         MESSAGE_RENDER_FEATURE,
@@ -23,7 +26,7 @@ internal fun deviceAgentFeatures(ready: JsonObject): List<String> {
         AGY_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,
-        AGENT_EXTENSIONS_FEATURE,
+        AGENT_EXTENSIONS_FEATURE.takeIf { enableAgentExtensions },
         "state.compact-bootstrap.v1",
         "claude.send-now.v1",
         RUNTIME_CLOSE_FEATURE,

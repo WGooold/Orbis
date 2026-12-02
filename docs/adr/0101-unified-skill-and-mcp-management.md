@@ -1,11 +1,11 @@
 # ADR-0101：跨 Agent 统一 Skill 与 MCP 管理
 
-- 状态：Implemented（自动化验证待闭环；未部署；待用户验收）
-- 关联：ADR-0019（Host 供应商管理）、ADR-0032（统一状态投影）、ADR-0061（原生配置外部修改对账）、ADR-0064（协议兼容与能力协商）、ADR-0091（OpenCode 共享服务边界）、ADR-0094（Host Agent 启停策略）
+- 状态：Implemented（自动化验证已通过；未部署；待用户验收）
+- 关联：ADR-0019（Host 供应商管理）、ADR-0032（统一状态投影）、ADR-0051（视觉与动效基线）、ADR-0061（原生配置外部修改对账）、ADR-0064（协议兼容与能力协商）、ADR-0091（OpenCode 共享服务边界）、ADR-0094（Host Agent 启停策略）
 
 ## 决策摘要
 
-由 Host 维护本机用户全局级 Skill 与 MCP Server 的统一权威台账，按目标 Agent 家族投影写入各自原生配置文件与技能目录；桌面端提供完整增删改与导入能力，手机端仅通过端到端加密通道读取脱敏状态投影并切换已登记条目的启停。
+由 Host 维护本机用户全局级 Skill 与 MCP Server 的统一权威台账，按目标 Agent 家族投影写入各自原生配置文件与技能目录。产品交互入口收敛至桌面端（紧凑目标矩阵与右侧固定检查器提供完整增删改、启停同步与导入能力）；手机端端到端加密脱敏协议契约（`agent.extensions.v1`）与 Android / iOS 客户端实现仅在代码库静态留存，不在生产运行态挂载界面入口，也不在默认连接握手中声明该特性。
 
 ## 1. 权威存储与目录共治
 
@@ -42,22 +42,26 @@
 1. **原生扫描导入**：扫描上述各 Agent 原生 MCP 配置与 `skills` 目录（以及 `~/.agents/skills` 与 `.skill-lock.json`），将有效条目合并入 `<stateDir>/agent-extensions.json` 与 `~/.agents/skills`，同名条目不覆盖已有托管秘钥，仅补充目标启用关系。
 2. **`cc-switch` 导入**：使用 Node 内置 `node:sqlite`（`DatabaseSync` 只读模式）读取 `~/.cc-switch/cc-switch.db` 的 `mcp_servers` 与 `skills` 表，结合 `~/.agents/skills` 与 `~/.cc-switch/skills` 物理目录完成无损导入，并按 `~/.pi/agent/skills/<dir>` 实况补齐 Pi 技能启用态。
 
-## 5. 分层安全边界与协议协商（ADR-0064）
+## 5. 分层安全边界、交互落点与移动端留存策略（ADR-0064）
 
-1. **桌面端（本机可信 IPC）**：`DesktopRuntime` 与 `desktop-bridge.ts` 暴露完整 CRUD（`extensions.read`、`extensions.mcp.get`、`extensions.mcp.save`、`extensions.mcp.delete`、`extensions.mcp.toggle`、`extensions.skill.install`、`extensions.skill.delete`、`extensions.skill.toggle`、`extensions.deployMode.set`、`extensions.import`、`extensions.resync`）。只读查询走 `background` 通道，写操作走 `exclusive` 通道。
-2. **手机端（E2EE 远控边界）**：
-   - 保持 `PROTOCOL_VERSION = 19` 不变，新增协商特性 `AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"`。
-   - 未声明 `agent.extensions.v1` 的旧版 App 不会收到任何 `agent.extensions.*` 消息；目标列表与 `agentKinds` 同时遵循设备已协商的 Agent 可见性（如未声明 `agent.agy` 则裁剪 `agy`）。
-   - 手机端仅允许 `agent.extensions.read`、`agent.extensions.skill.toggle`、`agent.extensions.mcp.toggle`、`agent.extensions.resync`（均携带 `expectedRevision` 乐观并发控制，冲突返回 `status: "conflict"` 与最新快照）。
-   - 手机线协议 `AgentExtensionsSnapshotSchema` 从结构上剥离一切秘钥值：MCP 仅下发 `envKeys`、`headerKeys` 与脱敏 `endpointSummary`（`stdio` 仅保留命令基名不含参数，`http`/`sse` 剥离 URL 凭据、查询串与锚点），严禁在手机端创建或修改任意 `stdio` 命令。
+1. **桌面端（唯一激活的产品交互入口，本机可信 IPC）**：
+   - `DesktopRuntime` 与 `desktop-bridge.ts` 暴露完整 CRUD（`extensions.read`、`extensions.mcp.get`、`extensions.mcp.save`、`extensions.mcp.delete`、`extensions.mcp.toggle`、`extensions.skill.install`、`extensions.skill.delete`、`extensions.skill.toggle`、`extensions.deployMode.set`、`extensions.import`、`extensions.resync`）。只读查询走 `background` 通道，写操作走 `exclusive` 通道。
+   - 桌面界面 `ExtensionsPane.qml` 采用左侧紧凑单行目标矩阵与右侧固定上下文检查器主从布局，默认隐藏 Agent 内置扩展，将导入、部署模式与重同步收拢至顶部更多菜单。
+2. **手机端（代码静态留存，生产运行态不启用）**：
+   - 协议契约保留 `PROTOCOL_VERSION = 19` 下的可选协商特性 `AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"`：线协议 `AgentExtensionsSnapshotSchema` 剥离秘钥明文与命令参数（仅保留 `envKeys`、`headerKeys` 与脱敏 `endpointSummary`），仅定义带 `expectedRevision` 乐观并发控制的读取、启停切换与重同步消息；目标列表与 `agentKinds` 同时遵循设备已协商的 Agent 可见性。
+   - Android 与 iOS 客户端在代码库静态保留脱敏快照解析、Store 状态对账与自适应双模式弹层组件，但通过客户端特性开关（`mobileAgentExtensionsEnabled = false`）在生产运行态隐藏设置页与 Agent 页入口，且默认不在 `device.features` 握手中声明 `agent.extensions.v1`。未声明该特性的移动设备不会触发 Host 扩展扫描或接收任何 `agent.extensions.*` 消息。
 
 ## 6. 代码指针与状态追踪
 
 - 协议契约：`packages/protocol/src/agent-extensions.ts`、`packages/protocol/src/index.ts`
 - Host 核心引擎：`packages/host/src/extension-targets.ts`、`packages/host/src/mcp-native.ts`、`packages/host/src/skill-library.ts`、`packages/host/src/extension-importer.ts`、`packages/host/src/extension-manager.ts`
 - 服务与桌面桥接：`packages/host/src/host-service.ts`、`packages/host/src/desktop-runtime.ts`、`packages/host/src/desktop-bridge.ts`、`packages/host/src/desktop-command-lanes.ts`
+- 桌面端界面与测试：`packages/windows-host/src/qml/ExtensionsPane.qml`、`packages/windows-host/src/tests/OverviewRowHoverTest.cpp`
+- 移动端静态留存实现（生产运行态关闭入口与默认协商）：
+  - Android：`android/app/src/main/java/com/orbising/orbis/AgentFeatureNegotiation.kt`、`android/app/src/main/java/com/orbising/orbis/KimiCode.kt`、`android/app/src/main/java/com/orbising/orbis/AgentExtensionsState.kt`、`android/app/src/main/java/com/orbising/orbis/AgentExtensionsScreen.kt`、`android/app/src/main/java/com/orbising/orbis/DesignSettings.kt`、`android/app/src/main/java/com/orbising/orbis/MainActivity.kt`
+  - iOS：`ios/Orbis/Orbis/Presentation.swift`、`ios/Orbis/Orbis/OrbisStore.swift`、`ios/Orbis/Orbis/StatusViews.swift`
 - 状态：
-  - 代码实现：进行中
-  - 自动化验证：待执行（`npm run typecheck`、`npx vitest run`、`npm run lint`）
-  - 部署：未部署（仅本机功能阶段）
-  - 用户验收：待验收（本阶段交付 ADR + Protocol + Host 引擎与单测；桌面 Qt 界面与移动端界面留待后续阶段）
+  - 代码实现：已完成（Host 引擎与桌面端主从矩阵界面已启用；Android / iOS 端扩展管理代码静态留存并关闭生产运行态入口与默认协商）
+  - 自动化验证：已通过（Host / Protocol 单测、桌面端 QML 测试、Android 单元测试与仪器测试编译、iOS Swift 单元测试与 UI 测试构建校验）
+  - 部署：未部署
+  - 用户验收：待验收

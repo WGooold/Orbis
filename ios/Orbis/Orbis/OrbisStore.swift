@@ -4316,7 +4316,7 @@ final class HostConnection: ObservableObject {
             let filtered = features.contains("device.features") && (message["dshDesktop"] == nil || features.contains("agent.openclaw") && !admittedOpenClaw ||
                features.contains(Self.agentEnablementFeature) && !readyAdmitsAgentEnablement(message) ||
                features.contains(agentDialReviewFeature) && !readyAdmitsAgentDialReview(message) ||
-               features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
+               mobileAgentExtensionsEnabled && features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
                features.contains(agyFeature) && !readyAdmitsAgy(message) ||
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||

@@ -225,6 +225,15 @@ func readyAdmitsAgentDialReview(_ ready: [String: Any]) -> Bool {
 }
 
 let agentExtensionsFeature = "agent.extensions.v1"
+/// ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。
+var mobileAgentExtensionsEnabled: Bool {
+    #if DEBUG
+    ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions") ||
+        ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions-ui")
+    #else
+    false
+    #endif
+}
 func readyAdmitsAgentExtensions(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(agentExtensionsFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(agentExtensionsFeature)
@@ -388,10 +397,107 @@ struct AgentExtensionsSnapshotData: Equatable {
     }
 }
 
-func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
+struct ManagedExtensionTarget: Identifiable, Equatable {
+    let id: String
+    let label: String
+}
+
+let managedExtensionTargets: [ManagedExtensionTarget] = [
+    .init(id: "claude", label: "Claude Code"),
+    .init(id: "codex", label: "Codex"),
+    .init(id: "dsh", label: "DeepSeek"),
+    .init(id: "pi", label: "Pi"),
+    .init(id: "opencode", label: "OpenCode"),
+    .init(id: "kimiCode", label: "Kimi Code"),
+    .init(id: "hermes", label: "Hermes"),
+    .init(id: "agy", label: "Antigravity"),
+]
+
+struct ExtensionTargetsSummary: Equatable {
+    let enabledTargets: [String]
+    let hasAttention: Bool
+}
+
+func summarizeExtensionTargets(_ bindings: [AgentExtensionsSnapshotData.TargetBinding]) -> ExtensionTargetsSummary {
+    let byTarget = Dictionary(uniqueKeysWithValues: bindings.map { ($0.target, $0) })
+    let enabled = managedExtensionTargets.compactMap { meta -> String? in
+        byTarget[meta.id]?.enabled == true ? meta.id : nil
+    }
+    let attentionStates: Set<String> = ["drifted", "conflict", "unsupported"]
+    let hasAttention = bindings.contains { $0.enabled && attentionStates.contains($0.state) }
+    return ExtensionTargetsSummary(enabledTargets: enabled, hasAttention: hasAttention)
+}
+
+func filterAndOrderMcpItems(
+    _ items: [AgentExtensionsSnapshotData.McpItem],
+    showBuiltin: Bool,
+    query: String,
+    targetFilter: String
+) -> [AgentExtensionsSnapshotData.McpItem] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let filtered = items.filter { item in
+        (showBuiltin || item.origin != "builtin") &&
+        (q.isEmpty ||
+            item.name.lowercased().contains(q) ||
+            item.endpointSummary.lowercased().contains(q) ||
+            item.transport.lowercased().contains(q) ||
+            (item.description?.lowercased().contains(q) == true) ||
+            item.envKeys.contains { $0.lowercased().contains(q) } ||
+            item.headerKeys.contains { $0.lowercased().contains(q) })
+    }
+    if targetFilter.isEmpty { return filtered }
+    let enabled = filtered.filter { item in item.targets.contains { $0.target == targetFilter && $0.enabled } }
+    let disabled = filtered.filter { item in !item.targets.contains { $0.target == targetFilter && $0.enabled } }
+    return enabled + disabled
+}
+
+func filterAndOrderSkillItems(
+    _ items: [AgentExtensionsSnapshotData.SkillItem],
+    showBuiltin: Bool,
+    query: String,
+    targetFilter: String
+) -> [AgentExtensionsSnapshotData.SkillItem] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let filtered = items.filter { item in
+        (showBuiltin || item.origin != "builtin") &&
+        (q.isEmpty ||
+            item.name.lowercased().contains(q) ||
+            item.directory.lowercased().contains(q) ||
+            (item.description?.lowercased().contains(q) == true))
+    }
+    if targetFilter.isEmpty { return filtered }
+    let enabled = filtered.filter { item in item.targets.contains { $0.target == targetFilter && $0.enabled } }
+    let disabled = filtered.filter { item in !item.targets.contains { $0.target == targetFilter && $0.enabled } }
+    return enabled + disabled
+}
+
+func filterAndGroupUnmanagedItems(
+    _ items: [AgentExtensionsSnapshotData.UnmanagedItem],
+    showBuiltin: Bool,
+    query: String,
+    targetFilter: String
+) -> (thirdParty: [AgentExtensionsSnapshotData.UnmanagedItem], builtin: [AgentExtensionsSnapshotData.UnmanagedItem]) {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let filtered = items.filter { item in
+        (showBuiltin || item.origin != "builtin") &&
+        (targetFilter.isEmpty || item.target == targetFilter) &&
+        (q.isEmpty ||
+            item.name.lowercased().contains(q) ||
+            item.itemId.lowercased().contains(q) ||
+            item.target.lowercased().contains(q) ||
+            item.kind.lowercased().contains(q) ||
+            (item.description?.lowercased().contains(q) == true))
+    }
+    return (
+        thirdParty: filtered.filter { $0.origin != "builtin" },
+        builtin: filtered.filter { $0.origin == "builtin" }
+    )
+}
+
+func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobileAgentExtensionsEnabled) -> [String] {
     let advertised = ready["hostFeatures"] as? [String] ?? []
     guard advertised.contains("device.features") else { return [] }
-    return ["agent.dshDesktop"] + [
+    var supported = [
         kimiCodeFeature,
         kimiCodeDesktopFeature,
         messageRenderFeature,
@@ -401,7 +507,6 @@ func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
         agyFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
-        agentExtensionsFeature,
         "state.compact-bootstrap.v1",
         "claude.send-now.v1",
         runtimeCloseFeature,
@@ -410,7 +515,9 @@ func deviceAgentFeatures(_ ready: [String: Any]) -> [String] {
         hostResourcesFeature,
         hostSharedWorkspaceFeature,
         hostBotFeature,
-    ].filter { advertised.contains($0) }
+    ]
+    if includeExtensions { supported.append(agentExtensionsFeature) }
+    return ["agent.dshDesktop"] + supported.filter { advertised.contains($0) }
 }
 
 let agyFeature = "agent.agy"

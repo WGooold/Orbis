@@ -498,7 +498,7 @@ internal fun RemoteApp(
                             onAgentEnabled = model::setAgentEnabled,
                             onAgentRefresh = model::refreshAgentEnablement,
                             onDismissAgentReview = model::dismissAgentDialReview,
-                            onOpenExtensions = { extensionsSheetOpen = true },
+                            onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
                             onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers },
@@ -731,7 +731,7 @@ internal fun RemoteApp(
             }
         }
     }
-    if (extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
+    if (mobileAgentExtensionsEnabled && extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
     BackHandler(enabled = LocalPageActive.current && newSessionOpen && page == null) {
         closeSessionDraft()

@@ -16,10 +16,10 @@ import org.junit.Rule
 import org.junit.Test
 
 /**
- * ADR-0101: Mobile paired-device Unified Skill & MCP UI verification.
- * Verifies entry points (Settings & Agent Dial), legacy Host upgrade notice,
- * sanitized secret key display, >=48dp touch targets, per-Agent toggles,
- * tab switching, drift resync, and Light/Dark appearances.
+ * ADR-0101: Mobile Unified Skill & MCP dormant UI verification.
+ * Verifies production surfaces hide extension entry points by default while the retained
+ * AgentExtensionsSheet component preserves legacy Host prompt, sanitized secret display,
+ * >=48dp touch targets, dual-mode per-Agent toggles, tab switching, resync, and Light/Dark themes.
  */
 class AgentExtensionsInstrumentedTest {
     @get:Rule val compose = createComposeRule()
@@ -127,35 +127,33 @@ class AgentExtensionsInstrumentedTest {
     }
 
     @Test
-    fun settingsEntryShowsLegacyUpgradePromptAndProviderDialExposesEntryWhenNegotiated() {
+    fun productionSurfacesHideExtensionsEntriesWhileRetainingStandaloneSheet() {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "extensions-entry")
         val owner = ViewModelStore()
         val model = RemoteViewModel(app)
         owner.put("extensions-entry", model)
-        var openedFromDial = 0
         val mode = mutableStateOf("settings")
         try {
             AppLocalization.configure(app)
             AppLocalization.select(AppLanguage.Chinese)
             compose.setContent {
                 OrbisTheme(darkTheme = false) {
-                    if (mode.value == "settings") {
-                        StatusScreen(
+                    when (mode.value) {
+                        "settings" -> StatusScreen(
                             state = RemoteState(
                                 hostId = "host",
                                 hostName = "工作电脑",
                                 e2eReady = true,
                                 connection = RelayConnection.ONLINE,
                                 path = "lan",
-                                agentExtensions = AgentExtensionsSync(available = false),
+                                agentExtensions = AgentExtensionsSync(available = true, snapshot = buildSnapshot()),
                             ),
                             model = model,
                             pairing = model.pairingStatus(),
                             onBack = {},
                             root = true,
                         )
-                    } else {
-                        ProviderDialScreen(
+                        "dial" -> ProviderDialScreen(
                             state = RemoteState(
                                 hostId = "host",
                                 hostName = "工作电脑",
@@ -175,25 +173,34 @@ class AgentExtensionsInstrumentedTest {
                             onEnable = { _, _ -> },
                             onQuerySubscription = { _, _ -> },
                             showBack = false,
-                            onOpenExtensions = { openedFromDial++ },
+                        )
+                        else -> AgentExtensionsSheet(
+                            state = RemoteState(
+                                hostId = "host",
+                                hostName = "工作电脑",
+                                e2eReady = true,
+                                connection = RelayConnection.ONLINE,
+                                agentExtensions = AgentExtensionsSync(available = false),
+                            ),
+                            onRefresh = {},
+                            onToggleMcp = { _, _, _ -> },
+                            onToggleSkill = { _, _, _ -> },
+                            onResync = {},
+                            onDismiss = {},
                         )
                     }
                 }
             }
 
-            val settingsEntry = compose.onNodeWithTag("settings-open-extensions").performScrollTo().assertIsDisplayed()
-            assertTrue(settingsEntry.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            settingsEntry.performClick()
-            compose.onNodeWithText("请更新电脑上的 Orbis 以管理 Skill 与 MCP").assertIsDisplayed()
-            capture("extensions-legacy-host", wholeWindow = true)
+            compose.onNodeWithTag("settings-open-agent").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("settings-open-extensions").assertDoesNotExist()
 
             compose.runOnIdle { mode.value = "dial" }
-            val dialEntry = compose.onNodeWithTag("provider-open-extensions").assertIsDisplayed()
-            val dialBounds = dialEntry.fetchSemanticsNode().boundsInRoot
-            assertTrue(dialBounds.height >= 48f && dialBounds.width >= 48f)
-            capture("extensions-provider-dial-entry", wholeWindow = false)
-            dialEntry.performClick()
-            compose.runOnIdle { assertEquals(1, openedFromDial) }
+            compose.onNodeWithTag("provider-open-extensions").assertDoesNotExist()
+
+            compose.runOnIdle { mode.value = "legacy-sheet" }
+            compose.onNodeWithText("请更新电脑上的 Orbis 以管理 Skill 与 MCP").assertIsDisplayed()
+            capture("extensions-legacy-host", wholeWindow = true)
         } finally {
             owner.clear()
             app.dispose()
@@ -274,16 +281,14 @@ class AgentExtensionsInstrumentedTest {
             }
 
             compose.onNodeWithText("Skill 与 MCP").assertIsDisplayed()
-            compose.onNodeWithText("新建、编辑与导入请在电脑上的 Orbis 中操作").assertIsDisplayed()
+            compose.onNodeWithText("新建、编辑与导入请在电脑上的 Orbis 中操作").assertDoesNotExist()
+            compose.onNodeWithTag("extensions-info").assertIsDisplayed()
             for (idx in 0..2) {
                 val tabNode = compose.onNodeWithTag("extensions-tab-$idx").assertIsDisplayed()
                 assertTrue(tabNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
             }
             compose.onNodeWithText("GitHub MCP").assertIsDisplayed()
-            compose.onAllNodesWithText("第三方导入").onFirst().assertIsDisplayed()
             compose.onNodeWithText("Codex Node REPL").assertDoesNotExist()
-            compose.onNodeWithText("ENV: GITHUB_PERSONAL_ACCESS_TOKEN").assertIsDisplayed()
-            compose.onNodeWithText("Header: Authorization").assertIsDisplayed()
             val builtinFilter = compose.onNodeWithTag("extensions-filter-builtin").assertIsDisplayed().assertIsNotSelected()
             assertTrue(builtinFilter.fetchSemanticsNode().boundsInRoot.height >= 48f)
             compose.onNodeWithTag("extensions-resync").assertIsDisplayed()
@@ -296,20 +301,28 @@ class AgentExtensionsInstrumentedTest {
             compose.onNodeWithTag("extensions-filter-builtin").performClick()
             compose.onNodeWithText("Codex Node REPL").assertDoesNotExist()
 
-            val mcpChip = compose.onNodeWithTag("mobile-mcp-github-chip-dsh").assertIsDisplayed().assertIsNotSelected()
+            // Mode A: expand MCP card to reveal metadata & 1-col Agent toggle list
+            compose.onNodeWithTag("mobile-mcp-github-header").performClick()
+            compose.onNodeWithText("ENV: GITHUB_PERSONAL_ACCESS_TOKEN").assertIsDisplayed()
+            val mcpChip = compose.onNodeWithTag("mobile-mcp-github-chip-dsh").performScrollTo().assertIsDisplayed().assertIsNotSelected()
             assertTrue(mcpChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
             mcpChip.performClick()
             compose.onNodeWithTag("mobile-mcp-github-chip-dsh").assertIsSelected()
+            capture("extensions-mcp-expanded-$suffix", wholeWindow = true)
 
+            // Mode B: select single Agent (opencode) on Skill tab for direct 1-tap toggle
             compose.onNodeWithTag("extensions-tab-1").performClick()
             compose.onNodeWithText("Orbis Release").assertIsDisplayed()
-            compose.onNodeWithText("~/.agents/skills/orbis-release").assertIsDisplayed()
             capture("extensions-skill-$suffix", wholeWindow = true)
 
+            compose.onNodeWithTag("extensions-filter-agent-opencode").performScrollTo().performClick()
+            compose.onNodeWithTag("extensions-single-agent-banner").assertIsDisplayed()
             val skillChip = compose.onNodeWithTag("mobile-skill-orbis-release-chip-opencode").assertIsDisplayed().assertIsNotSelected()
             assertTrue(skillChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
             skillChip.performClick()
             compose.onNodeWithTag("mobile-skill-orbis-release-chip-opencode").assertIsSelected()
+            capture("extensions-skill-single-agent-$suffix", wholeWindow = true)
+            compose.onNodeWithTag("extensions-filter-all").performScrollTo().performClick()
 
             compose.onNodeWithTag("extensions-tab-2").performClick()
             compose.onNodeWithText("Browser Helper").assertIsDisplayed()

@@ -10,6 +10,8 @@ internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
+/** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */
+internal val mobileAgentExtensionsEnabled: Boolean = false
 internal const val CODEX_UNIFIED_HISTORY = "codex.history-unified.v1"
 internal const val AGY_KIND = "agy"
 internal const val AGY_FEATURE = "agent.agy"
@@ -42,13 +44,16 @@ internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
 
 /** Called only on authenticated control frames; an offline Gateway can still negotiate. */
-internal fun requestedAgentFeatures(ready: JsonObject): List<String> {
+internal fun requestedAgentFeatures(
+    ready: JsonObject,
+    enableAgentExtensions: Boolean = mobileAgentExtensionsEnabled,
+): List<String> {
     val features = ready.features("hostFeatures")
     if ("device.features" !in features) return emptyList()
     val hostSupportsOpenClaw = "agent.openclaw" in features
     if ("dshDesktop" in ready && (!hostSupportsOpenClaw || readyAdmitsOpenClaw(ready)) &&
         (AGENT_ENABLEMENT_FEATURE !in features || readyAdmitsAgentEnablement(ready)) &&
-        (AGENT_EXTENSIONS_FEATURE !in features || readyAdmitsAgentExtensions(ready)) &&
+        (!enableAgentExtensions || AGENT_EXTENSIONS_FEATURE !in features || readyAdmitsAgentExtensions(ready)) &&
         (AGENT_DIAL_REVIEW_FEATURE !in features || readyAdmitsAgentDialReview(ready)) &&
         (AGY_FEATURE !in features || readyAdmitsAgy(ready)) &&
         (KIMI_CODE_FEATURE !in features || KIMI_CODE_FEATURE in ready.features("deviceFeatures")) &&
@@ -59,5 +64,5 @@ internal fun requestedAgentFeatures(ready: JsonObject): List<String> {
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready))) return emptyList()
-    return deviceAgentFeatures(ready)
+    return deviceAgentFeatures(ready, enableAgentExtensions)
 }
