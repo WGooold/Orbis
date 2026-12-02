@@ -1695,6 +1695,218 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
+
+    void extensionsPaneInspectorMoreMenuAndMatrixToggle() {
+        QVERIFY(!QStandardPaths::findExecutable("node").isEmpty());
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        writeFixtureBridge(root.path());
+        const QString dataDir = root.filePath("desktop");
+        QDir().mkpath(dataDir);
+        HostController controller(root.path(), dataDir, root.filePath("state"), dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1220, 920);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+
+        QJsonArray mcpServers{
+            QJsonObject{
+                {"id", "github"},
+                {"name", "GitHub MCP"},
+                {"transport", "stdio"},
+                {"endpointSummary", "npx -y @modelcontextprotocol/server-github"},
+                {"envKeys", QJsonArray{"GITHUB_PERSONAL_ACCESS_TOKEN"}},
+                {"headerKeys", QJsonArray{}},
+                {"description", "仓库与 Issue 检索"},
+                {"source", "cc-switch"},
+                {"origin", "user"},
+                {"updatedAt", 1},
+                {"targets", QJsonArray{QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}}}},
+            },
+            QJsonObject{
+                {"id", "context7"},
+                {"name", "Context7 MCP"},
+                {"transport", "http"},
+                {"endpointSummary", "https://mcp.context7.com/mcp"},
+                {"envKeys", QJsonArray{}},
+                {"headerKeys", QJsonArray{"Authorization"}},
+                {"description", "最新文档实时查询"},
+                {"source", "manual"},
+                {"origin", "user"},
+                {"updatedAt", 2},
+                {"targets", QJsonArray{QJsonObject{{"target", "codex"}, {"enabled", true}, {"state", "synced"}}}},
+            },
+        };
+        QJsonArray skills{
+            QJsonObject{
+                {"id", "orbis-release"},
+                {"directory", "orbis-release"},
+                {"name", "Orbis Release"},
+                {"description", "整理客户端发版与合规构建"},
+                {"contentHash", "abc"},
+                {"source", "native-import"},
+                {"origin", "user"},
+                {"installedAt", 1},
+                {"updatedAt", 1},
+                {"targets", QJsonArray{QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}}}},
+            },
+            QJsonObject{
+                {"id", "pdf-export"},
+                {"directory", "pdf-export"},
+                {"name", "PDF Export"},
+                {"description", "导出格式化 PDF 文档"},
+                {"contentHash", "def"},
+                {"source", "manual"},
+                {"origin", "user"},
+                {"installedAt", 2},
+                {"updatedAt", 2},
+                {"targets", QJsonArray{QJsonObject{{"target", "pi"}, {"enabled", true}, {"state", "synced"}}}},
+            },
+        };
+        QJsonObject snapshot{
+            {"revision", 5},
+            {"skillDeployMode", "auto"},
+            {"targets", QJsonArray{}},
+            {"mcpServers", mcpServers},
+            {"skills", skills},
+            {"unmanaged", QJsonArray{}},
+        };
+
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 6)));
+        auto *extPane = findVisualItem(window->contentItem(), "extensionsPane");
+        QTRY_VERIFY(extPane && extPane->isVisible());
+        controller.applyAgentExtensions(snapshot);
+        QCoreApplication::processEvents();
+
+        // 1. Right inspector defaults to first MCP item and switches when clicking another row.
+        auto *mcpInspector = findVisualItem(extPane, "mcpInspector");
+        QVERIFY(mcpInspector && mcpInspector->isVisible());
+        QVERIFY(findTextLabel(mcpInspector, "GitHub MCP") != nullptr);
+
+        auto *context7Row = findVisualItem(extPane, "mcpCard-context7");
+        QVERIFY(context7Row && context7Row->isVisible());
+        QVERIFY(revealForPointer(context7Row));
+        const QPoint context7Click(qRound(context7Row->mapToScene(QPointF(24, context7Row->height() / 2)).x()),
+                                   qRound(context7Row->mapToScene(QPointF(24, context7Row->height() / 2)).y()));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, context7Click);
+        QTRY_COMPARE(extPane->property("selectedMcpId").toString(), QString("context7"));
+        QVERIFY(findTextLabel(mcpInspector, "Context7 MCP") != nullptr);
+        QVERIFY(findTextLabel(mcpInspector, "https://mcp.context7.com/mcp") != nullptr);
+
+        // 2. Clicking a matrix cell toggles that (item, target) in place and selects the row.
+        auto *githubPiCell = findVisualItem(extPane, "mcpCell-github-pi");
+        QVERIFY(githubPiCell && githubPiCell->isVisible() && githubPiCell->isEnabled());
+        const int mcpToggleReqId = controller.m_nextId;
+        QVERIFY(QMetaObject::invokeMethod(githubPiCell, "clicked"));
+        QCOMPARE(extPane->property("selectedMcpId").toString(), QString("github"));
+        QCOMPARE(controller.m_methods.value(mcpToggleReqId), QString("extensions.mcp.toggle"));
+        QCOMPARE(controller.m_requestParams.value(mcpToggleReqId).value("serverId").toString(), QString("github"));
+        QCOMPARE(controller.m_requestParams.value(mcpToggleReqId).value("target").toString(), QString("pi"));
+        QCOMPARE(controller.m_requestParams.value(mcpToggleReqId).value("enabled").toBool(), true);
+        QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+
+        // 3. Skill tab inspector switching and matrix cell toggle.
+        auto *skillTab = findVisualItem(extPane, "extensionsTab-1");
+        QVERIFY(skillTab && skillTab->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(skillTab, "clicked"));
+        QTRY_COMPARE(extPane->property("sectionIndex").toInt(), 1);
+
+        auto *skillInspector = findVisualItem(extPane, "skillInspector");
+        QVERIFY(skillInspector && skillInspector->isVisible());
+        QVERIFY(findTextLabel(skillInspector, "Orbis Release") != nullptr);
+        QVERIFY(findTextLabel(skillInspector, "~/.agents/skills/orbis-release") != nullptr);
+
+        auto *pdfRow = findVisualItem(extPane, "skillCard-pdf-export");
+        QTRY_VERIFY(pdfRow && pdfRow->isVisible() && pdfRow->width() > 0 && pdfRow->height() > 0);
+        {
+            QSignalSpy frame(window, &QQuickWindow::afterRendering);
+            window->update();
+            QTRY_VERIFY(frame.count() > 0);
+        }
+        QTRY_VERIFY(revealForPointer(pdfRow));
+        const QPoint pdfClick(qRound(pdfRow->mapToScene(QPointF(24, pdfRow->height() / 2)).x()),
+                              qRound(pdfRow->mapToScene(QPointF(24, pdfRow->height() / 2)).y()));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, pdfClick);
+        QTRY_COMPARE(extPane->property("selectedSkillId").toString(), QString("pdf-export"));
+        QVERIFY(findTextLabel(skillInspector, "PDF Export") != nullptr);
+        QVERIFY(findTextLabel(skillInspector, "~/.agents/skills/pdf-export") != nullptr);
+
+        const QString screenshotDir = qEnvironmentVariable("ORBIS_EXTENSIONS_SCREENSHOT_DIR");
+        if (!screenshotDir.isEmpty()) {
+            QDir().mkpath(screenshotDir);
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-skill-light.png"));
+        }
+
+        auto *releaseCodexCell = findVisualItem(extPane, "skillCell-orbis-release-codex");
+        QVERIFY(releaseCodexCell && releaseCodexCell->isVisible() && releaseCodexCell->isEnabled());
+        const int skillToggleReqId = controller.m_nextId;
+        QVERIFY(QMetaObject::invokeMethod(releaseCodexCell, "clicked"));
+        QCOMPARE(extPane->property("selectedSkillId").toString(), QString("orbis-release"));
+        QCOMPARE(controller.m_methods.value(skillToggleReqId), QString("extensions.skill.toggle"));
+        QCOMPARE(controller.m_requestParams.value(skillToggleReqId).value("skillId").toString(), QString("orbis-release"));
+        QCOMPARE(controller.m_requestParams.value(skillToggleReqId).value("target").toString(), QString("codex"));
+        QCOMPARE(controller.m_requestParams.value(skillToggleReqId).value("enabled").toBool(), true);
+        QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+
+        // 4. More menu exposes deploy mode selection and import action.
+        auto *moreBtn = findVisualItem(extPane, "extensionsMoreBtn");
+        auto *moreMenu = extPane->findChild<QObject *>("extensionsMoreMenu");
+        QVERIFY(moreBtn && moreBtn->isVisible() && moreMenu);
+        QVERIFY(QMetaObject::invokeMethod(moreBtn, "clicked"));
+        QTRY_VERIFY(moreMenu->property("opened").toBool());
+
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-skill-more-menu-light.png"));
+            if (auto *themeObj = engine.singletonInstance<QObject *>("Orbis.Host", "Theme")) {
+                if (auto *prefs = themeObj->property("preferences").value<QObject *>()) {
+                    prefs->setProperty("mode", "dark");
+                }
+            }
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-skill-more-menu-dark.png"));
+        }
+
+        auto *autoMode = moreMenu->findChild<QObject *>("deployMode-auto");
+        auto *symlinkMode = moreMenu->findChild<QObject *>("deployMode-symlink");
+        auto *importItem = moreMenu->findChild<QObject *>("importExtensionsBtn");
+        QVERIFY(autoMode && symlinkMode && importItem);
+        QCOMPARE(autoMode->property("checkedMark").toBool(), true);
+        QCOMPARE(autoMode->property("enabled").toBool(), false);
+        QCOMPARE(symlinkMode->property("enabled").toBool(), true);
+
+        const int deployModeReqId = controller.m_nextId;
+        QVERIFY(QMetaObject::invokeMethod(symlinkMode, "triggered"));
+        QCOMPARE(controller.m_methods.value(deployModeReqId), QString("extensions.deployMode.set"));
+        QCOMPARE(controller.m_requestParams.value(deployModeReqId).value("mode").toString(), QString("symlink"));
+        QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+
+        const int importReqId = controller.m_nextId;
+        QVERIFY(QMetaObject::invokeMethod(importItem, "triggered"));
+        QCOMPARE(controller.m_methods.value(importReqId), QString("extensions.import"));
+        QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+
+        QVERIFY(QMetaObject::invokeMethod(moreMenu, "close"));
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 QTEST_MAIN(OverviewRowHoverTest)
 #include "OverviewRowHoverTest.moc"

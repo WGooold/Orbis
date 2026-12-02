@@ -21,20 +21,25 @@ ColumnLayout {
     property string searchQuery: ""
     property string targetFilter: ""
     property bool showBuiltin: false
+    property string selectedMcpId: ""
+    property string selectedSkillId: ""
+    property string pendingToggleKey: ""
     property string deleteMcpId: ""
     property bool deleteMcpIsBuiltin: false
     property string deleteSkillId: ""
     property bool deleteSkillIsBuiltin: false
 
+    onBusyWriteChanged: if (!busyWrite) pendingToggleKey = ""
+
     readonly property var managedTargets: [
-        { id: "claude", label: "Claude Code", mark: "claude" },
-        { id: "codex", label: "Codex", mark: "codex" },
-        { id: "dsh", label: "DeepSeek", mark: "dsh" },
-        { id: "pi", label: "Pi", mark: "pi" },
-        { id: "opencode", label: "OpenCode", mark: "opencode" },
-        { id: "kimiCode", label: "Kimi Code", mark: "kimiCode" },
-        { id: "hermes", label: "Hermes", mark: "hermes" },
-        { id: "agy", label: "Antigravity", mark: "agy" }
+        { id: "claude", label: "Claude Code", shortLabel: "Claude", mark: "claude" },
+        { id: "codex", label: "Codex", shortLabel: "Codex", mark: "codex" },
+        { id: "dsh", label: "DeepSeek", shortLabel: "DSH", mark: "dsh" },
+        { id: "pi", label: "Pi", shortLabel: "Pi", mark: "pi" },
+        { id: "opencode", label: "OpenCode", shortLabel: "OC", mark: "opencode" },
+        { id: "kimiCode", label: "Kimi Code", shortLabel: "Kimi", mark: "kimiCode" },
+        { id: "hermes", label: "Hermes", shortLabel: "Hermes", mark: "hermes" },
+        { id: "agy", label: "Antigravity", shortLabel: "AGY", mark: "agy" }
     ]
 
     function isBuiltinItem(item) {
@@ -64,6 +69,19 @@ ColumnLayout {
     }
     function sourceLabel(src) {
         return ({ "manual": "手动添加", "native-import": "本机导入", "cc-switch": "CC Switch" })[src] || src
+    }
+    function deployModeLabel(mode) {
+        return ({ "auto": "自动", "symlink": "符号链接", "copy": "复制目录" })[mode] || mode
+    }
+    function bindingFor(item, targetId) {
+        if (!item || !item.targets) return ({ enabled: false, state: "disabled", detail: "" })
+        return item.targets.find(b => b.target === targetId) || ({ enabled: false, state: "disabled", detail: "" })
+    }
+    function enabledCountFor(item) {
+        if (!item || !item.targets) return 0
+        let count = 0
+        for (const b of item.targets) if (b.enabled === true) count++
+        return count
     }
 
     readonly property var visibleMcpRows: showBuiltin ? mcpRows : mcpRows.filter(m => !isBuiltinItem(m))
@@ -113,11 +131,23 @@ ColumnLayout {
         return ((u.name || "") + " " + (u.id || "") + " " + (u.description || "")).toLowerCase().indexOf(q) >= 0
     })
 
+    readonly property var importableUnmanagedRows: filteredUnmanagedRows.filter(u => !isBuiltinItem(u) && u.target !== "openclaw")
+    readonly property var readonlyUnmanagedRows: filteredUnmanagedRows.filter(u => isBuiltinItem(u) || u.target === "openclaw")
+
+    readonly property var activeMcpItem: {
+        const hit = filteredMcpRows.find(m => m.id === selectedMcpId)
+        return hit || (filteredMcpRows.length > 0 ? filteredMcpRows[0] : null)
+    }
+    readonly property var activeSkillItem: {
+        const hit = filteredSkillRows.find(s => s.id === selectedSkillId)
+        return hit || (filteredSkillRows.length > 0 ? filteredSkillRows[0] : null)
+    }
+
     component OriginBadge: Rectangle {
         id: badge
         property bool builtin: false
-        implicitHeight: 24
-        implicitWidth: badgeLabel.implicitWidth + 16
+        implicitHeight: 20
+        implicitWidth: badgeLabel.implicitWidth + 12
         radius: Theme.radiusXs
         color: builtin ? Qt.alpha(Theme.warning, 0.16) : Theme.surfaceLift
         Label {
@@ -130,13 +160,166 @@ ColumnLayout {
         }
     }
 
+    component QuietIconButton: AbstractButton {
+        id: iconBtn
+        property string symbol: ""
+        property bool loading: false
+        property bool active: false
+        property string tipText: ""
+        implicitWidth: 38; implicitHeight: 38
+        hoverEnabled: true
+        Accessible.role: Accessible.Button
+        Accessible.name: tipText || symbol
+        ToolTip.visible: hovered && tipText.length > 0
+        ToolTip.delay: 350
+        ToolTip.text: tipText
+        background: Rectangle {
+            radius: Theme.radiusSm
+            color: iconBtn.active ? Theme.accentSoft : (iconBtn.hovered && iconBtn.enabled ? Theme.surfaceLift : "transparent")
+            border.width: iconBtn.visualFocus ? 1 : 0
+            border.color: Theme.accent
+        }
+        contentItem: Item {
+            SymbolIcon {
+                anchors.centerIn: parent
+                visible: !iconBtn.loading
+                width: Theme.iconSm; height: Theme.iconSm
+                name: iconBtn.symbol
+                color: !iconBtn.enabled ? Theme.inkFaint : iconBtn.active ? Theme.accent : iconBtn.hovered ? Theme.ink : Theme.inkMuted
+            }
+            Canvas {
+                id: iconSpinner
+                anchors.centerIn: parent; width: 16; height: 16
+                visible: iconBtn.loading
+                property color color: Theme.accent
+                onColorChanged: requestPaint()
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    ctx.strokeStyle = color
+                    ctx.lineWidth = 2; ctx.lineCap = "round"
+                    ctx.beginPath()
+                    ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                    ctx.stroke()
+                }
+                RotationAnimator on rotation {
+                    from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                    running: iconSpinner.visible && Theme.motionEnabled
+                }
+            }
+        }
+    }
+
+    component FilterPill: AbstractButton {
+        id: pill
+        property string mark: ""
+        property bool active: false
+        property string tipText: ""
+        padding: 0
+        implicitHeight: 32
+        implicitWidth: pillRow.implicitWidth + (text.length > 0 ? 18 : 14)
+        hoverEnabled: true
+        Accessible.role: Accessible.Button
+        Accessible.name: text.length > 0 ? text : tipText
+        Accessible.checked: active
+        ToolTip.visible: hovered && tipText.length > 0
+        ToolTip.delay: 300
+        ToolTip.text: tipText
+        background: Rectangle {
+            radius: Theme.radiusSm
+            color: pill.active ? Theme.accentSoft : pill.hovered ? Theme.surfaceLift : "transparent"
+            border.width: pill.active ? 1 : pill.visualFocus ? 1 : 0
+            border.color: pill.active ? Qt.alpha(Theme.accent, 0.45) : Theme.accent
+        }
+        contentItem: RowLayout {
+            id: pillRow
+            anchors.centerIn: parent; spacing: 5
+            AgentMark {
+                visible: pill.mark.length > 0
+                kind: pill.mark
+                Layout.preferredWidth: 15; Layout.preferredHeight: 15
+                opacity: pill.active || pill.hovered ? 1 : 0.7
+            }
+            Label {
+                visible: pill.text.length > 0
+                text: pill.text
+                color: pill.active ? Theme.accent : pill.hovered ? Theme.ink : Theme.inkMuted
+                font.pixelSize: Theme.caption
+                font.weight: pill.active ? Font.DemiBold : Font.Normal
+            }
+        }
+    }
+
+    component MatrixTargetCell: AbstractButton {
+        id: cell
+        property string targetMark: ""
+        property string labelText: ""
+        property bool activeState: false
+        property string syncState: "disabled"
+        property string detailText: ""
+        property string reloadHint: ""
+        property bool pending: false
+        padding: 0
+        implicitWidth: 28; implicitHeight: 28
+        hoverEnabled: true
+        Accessible.role: Accessible.CheckBox
+        Accessible.name: labelText + "，" + root.stateText(syncState)
+        Accessible.checked: activeState
+        ToolTip.visible: hovered
+        ToolTip.delay: 250
+        ToolTip.text: labelText + " · " + root.stateText(syncState)
+            + (detailText.length > 0 ? "：" + detailText : "")
+            + (reloadHint.length > 0 ? "（" + reloadHint + "）" : "")
+        background: Rectangle {
+            radius: Theme.radiusXs
+            color: cell.activeState
+                ? Theme.accentSoft
+                : (cell.hovered && cell.enabled ? Theme.surfaceTop : "transparent")
+            border.width: cell.activeState ? 1 : (cell.visualFocus ? 1 : 0)
+            border.color: cell.activeState ? Qt.alpha(Theme.accent, 0.35) : Theme.accent
+        }
+        contentItem: Item {
+            AgentMark {
+                anchors.centerIn: parent
+                width: 16; height: 16
+                kind: cell.targetMark
+                opacity: cell.pending ? 0.35 : (cell.activeState ? 1 : (cell.hovered && cell.enabled ? 0.65 : 0.26))
+            }
+            Rectangle {
+                visible: !cell.pending && (cell.activeState || cell.syncState === "drifted" || cell.syncState === "conflict")
+                anchors.top: parent.top; anchors.right: parent.right
+                anchors.topMargin: 2; anchors.rightMargin: 2
+                width: 6; height: 6; radius: 3
+                color: root.stateColor(cell.syncState)
+            }
+            Canvas {
+                id: cellSpinner
+                anchors.centerIn: parent; width: 16; height: 16
+                visible: cell.pending
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    ctx.strokeStyle = Theme.accent
+                    ctx.lineWidth = 1.8; ctx.lineCap = "round"
+                    ctx.beginPath()
+                    ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                    ctx.stroke()
+                }
+                RotationAnimator on rotation {
+                    from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                    running: cellSpinner.visible && Theme.motionEnabled
+                }
+            }
+        }
+    }
+
     component ExtField: TextField {
-        implicitHeight: Theme.fieldHeight; leftPadding: 16; rightPadding: 16
+        implicitHeight: Theme.fieldHeight; leftPadding: 14; rightPadding: 14
         selectByMouse: true; color: Theme.ink; placeholderTextColor: Theme.inkMuted; font.pixelSize: Theme.body
         background: Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; inset: true; focused: parent.activeFocus; disabled: !parent.enabled }
     }
     component ExtArea: TextArea {
-        implicitHeight: 96; leftPadding: 16; rightPadding: 16; topPadding: 12; bottomPadding: 12
+        implicitHeight: 96; leftPadding: 14; rightPadding: 14; topPadding: 12; bottomPadding: 12
         selectByMouse: true; color: Theme.ink; placeholderTextColor: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: TextEdit.Wrap
         background: Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; focused: parent.activeFocus; disabled: !parent.enabled }
     }
@@ -161,33 +344,34 @@ ColumnLayout {
         }
         contentItem: Label { text: chk.text; leftPadding: chk.indicator.width + chk.spacing; verticalAlignment: Text.AlignVCenter; color: chk.enabled ? Theme.ink : Theme.inkFaint; font.pixelSize: Theme.label }
     }
-    component TargetChip: AbstractButton {
-        id: chip
-        property string targetMark: ""
-        property string labelText: ""
-        property bool activeState: false
-        property string syncState: "disabled"
-        property string detailText: ""
-        property string reloadHint: ""
-        implicitHeight: Theme.controlHeight; implicitWidth: chipRow.implicitWidth + 24
-        hoverEnabled: true
-        Accessible.role: Accessible.CheckBox
-        Accessible.name: labelText + "，" + root.stateText(syncState)
-        Accessible.checked: activeState
-        ToolTip.visible: hovered && (detailText.length > 0 || reloadHint.length > 0)
-        ToolTip.delay: 300
-        ToolTip.text: detailText.length > 0 ? (detailText + (reloadHint.length > 0 ? "（" + reloadHint + "）" : "")) : (root.stateText(syncState) + (reloadHint.length > 0 ? "，" + reloadHint : ""))
-        background: Surface {
-            anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd
-            inset: chip.activeState || chip.down; hovered: chip.hovered; focused: chip.activeFocus; disabled: !chip.enabled
-        }
+    component ExtMenuItem: MenuItem {
+        id: mi
+        property bool checkedMark: false
+        property bool danger: false
+        implicitHeight: visible ? 36 : 0
+        leftPadding: 12; rightPadding: 12
         contentItem: RowLayout {
-            id: chipRow; anchors.centerIn: parent; spacing: 8
-            AgentMark { kind: chip.targetMark; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm; opacity: chip.activeState ? 1 : 0.45 }
-            Label { text: chip.labelText; color: chip.activeState ? Theme.ink : Theme.inkMuted; font.pixelSize: Theme.label; font.weight: chip.activeState ? Font.DemiBold : Font.Normal }
-            StatusDot { diameter: 6; color: root.stateColor(chip.syncState); idle: chip.syncState === "disabled" }
+            spacing: 8
+            Label {
+                text: mi.text
+                Layout.fillWidth: true
+                verticalAlignment: Text.AlignVCenter
+                font.pixelSize: Theme.label
+                color: !mi.enabled ? Theme.inkFaint : mi.danger ? Theme.danger : mi.checkedMark ? Theme.accent : Theme.ink
+                font.weight: mi.checkedMark ? Font.DemiBold : Font.Normal
+            }
+            SymbolIcon {
+                visible: mi.checkedMark
+                name: "check"; Layout.preferredWidth: 15; Layout.preferredHeight: 15
+                color: Theme.accent
+            }
+        }
+        background: Rectangle {
+            radius: Theme.radiusXs
+            color: mi.highlighted && mi.enabled ? Theme.surfaceTop : "transparent"
         }
     }
+
     property bool mcpCreateMode: true
     property int mcpTransportIdx: 0
     property string mcpFormError: ""
@@ -201,6 +385,12 @@ ColumnLayout {
     }
     function toggleSkillDraftTarget(id, checked) {
         const next = Object.assign({}, skillTargetDraft); next[id] = checked; skillTargetDraft = next
+    }
+    function setAllDraftTargets(kind, checked) {
+        const next = ({})
+        for (const t of managedTargets) next[t.id] = checked
+        if (kind === "mcp") mcpTargetDraft = next
+        else skillTargetDraft = next
     }
     function openCreateMcp() {
         mcpCreateMode = true; mcpFormError = ""; mcpTransportIdx = 0
@@ -218,6 +408,15 @@ ColumnLayout {
         skillTargetDraft = ({ claude: true, codex: true })
         skillInstallDialog.open()
     }
+    function requestToggleMcp(serverId, targetId, nextEnabled) {
+        pendingToggleKey = "mcp:" + serverId + ":" + targetId
+        controller.toggleExtensionMcp(serverId, targetId, nextEnabled)
+    }
+    function requestToggleSkill(skillId, targetId, nextEnabled) {
+        pendingToggleKey = "skill:" + skillId + ":" + targetId
+        controller.toggleExtensionSkill(skillId, targetId, nextEnabled)
+    }
+
     Connections {
         target: root.controller
         function onExtensionMcpLoaded(detail) {
@@ -243,6 +442,7 @@ ColumnLayout {
             else if (kind === "skill") skillInstallDialog.close()
         }
     }
+
     function submitMcpEditor() {
         const id = mcpIdField.text.trim()
         if (!id.length) { mcpFormError = "请填写服务标识"; return }
@@ -269,6 +469,7 @@ ColumnLayout {
         mcpFormError = ""
         controller.saveExtensionMcp({ id: id, name: mcpNameField.text.trim() || id, description: mcpDescField.text.trim(), spec: spec, enabledTargets: mcpTargetDraft, create: mcpCreateMode })
     }
+
     function submitSkillInstall() {
         const dir = skillDirIdField.text.trim()
         if (!dir.length) { skillFormError = "请填写目录标识"; return }
@@ -287,12 +488,15 @@ ColumnLayout {
         skillFormError = ""
         controller.installExtensionSkill(draft)
     }
-    spacing: 16
+
+    spacing: 14
+
+    // Row 1: Segmented Tabs + Minimal Focused Actions
     RowLayout {
-        Layout.fillWidth: true; spacing: 10
+        Layout.fillWidth: true; spacing: 8
         Item {
             implicitHeight: Theme.controlHeight; implicitWidth: tabRow.implicitWidth + 12
-            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true }
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4 }
             RowLayout {
                 id: tabRow; anchors.centerIn: parent; spacing: 4
                 Repeater {
@@ -304,7 +508,7 @@ ColumnLayout {
                     delegate: AbstractButton {
                         required property var modelData
                         objectName: "extensionsTab-" + modelData.idx
-                        implicitHeight: 40; implicitWidth: tabText.implicitWidth + 28
+                        implicitHeight: 38; implicitWidth: tabText.implicitWidth + 24
                         hoverEnabled: true; onClicked: root.sectionIndex = modelData.idx
                         background: Rectangle { radius: Theme.radiusSm; color: root.sectionIndex === modelData.idx ? Theme.accentSoft : parent.hovered ? Theme.surfaceLift : "transparent" }
                         contentItem: Label { id: tabText; text: modelData.label; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; color: root.sectionIndex === modelData.idx ? Theme.accent : Theme.inkMuted; font.pixelSize: Theme.body; font.weight: root.sectionIndex === modelData.idx ? Font.DemiBold : Font.Normal }
@@ -313,228 +517,700 @@ ColumnLayout {
             }
         }
         Item { Layout.fillWidth: true }
-        ActionButton { objectName: "refreshExtensionsBtn"; text: "刷新"; symbol: "refresh"; enabled: root.controller && root.controller.bridgeReady && !root.reading; loading: root.reading; onClicked: root.controller.loadExtensions() }
-        ActionButton { objectName: "importExtensionsBtn"; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
-        ActionButton { objectName: "resyncExtensionsBtn"; text: root.driftedCount > 0 ? "重新同步（" + root.driftedCount + "）" : "重新同步"; symbol: "sync"; primary: root.driftedCount > 0; enabled: !root.busyWrite; onClicked: root.controller.resyncExtensions("") }
-        ActionButton { objectName: "addMcpBtn"; visible: root.sectionIndex === 0; text: "添加 MCP"; symbol: "add"; primary: root.driftedCount === 0; enabled: !root.busyWrite; onClicked: root.openCreateMcp() }
-        ActionButton { objectName: "installSkillBtn"; visible: root.sectionIndex === 1; text: "安装 Skill"; symbol: "add"; primary: root.driftedCount === 0; enabled: !root.busyWrite; onClicked: root.openInstallSkill() }
+        QuietIconButton {
+            objectName: "refreshExtensionsBtn"
+            symbol: "refresh"; tipText: "刷新"
+            enabled: root.controller && root.controller.bridgeReady && !root.reading
+            loading: root.reading
+            onClicked: root.controller.loadExtensions()
+        }
+        ActionButton {
+            objectName: "resyncExtensionsBtn"
+            visible: root.driftedCount > 0
+            text: "重新同步（" + root.driftedCount + "）"
+            symbol: "sync"; primary: true
+            enabled: !root.busyWrite
+            onClicked: root.controller.resyncExtensions("")
+        }
+        ActionButton {
+            objectName: "addMcpBtn"
+            visible: root.sectionIndex === 0
+            text: "添加 MCP"; symbol: "add"
+            primary: root.driftedCount === 0
+            enabled: !root.busyWrite
+            onClicked: root.openCreateMcp()
+        }
+        ActionButton {
+            objectName: "installSkillBtn"
+            visible: root.sectionIndex === 1
+            text: "安装 Skill"; symbol: "add"
+            primary: root.driftedCount === 0
+            enabled: !root.busyWrite
+            onClicked: root.openInstallSkill()
+        }
+        QuietIconButton {
+            id: moreMenuBtn
+            objectName: "extensionsMoreBtn"
+            symbol: "more_horiz"; tipText: "导入与部署设置"
+            active: extensionsMoreMenu.visible
+            onClicked: extensionsMoreMenu.visible ? extensionsMoreMenu.close() : extensionsMoreMenu.popup(moreMenuBtn, moreMenuBtn.width - extensionsMoreMenu.width, moreMenuBtn.height + 6)
+        }
+        Menu {
+            id: extensionsMoreMenu
+            objectName: "extensionsMoreMenu"
+            padding: 6
+            background: Surface {
+                implicitWidth: 204
+                anchors.fill: parent; anchors.margins: -16; margin: 16
+                cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.85
+            }
+            ExtMenuItem {
+                objectName: "importExtensionsBtn"
+                text: "导入本机与 CC Switch 配置"
+                enabled: !root.busyWrite
+                onTriggered: root.controller.importExtensions([])
+            }
+            ExtMenuItem {
+                text: "全部重新同步"
+                enabled: !root.busyWrite
+                onTriggered: root.controller.resyncExtensions("")
+            }
+            MenuSeparator {
+                contentItem: Rectangle { implicitHeight: 1; color: Theme.hairline }
+            }
+            MenuItem {
+                enabled: false
+                implicitHeight: 26
+                leftPadding: 12
+                contentItem: Label { text: "Skill 部署模式"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                background: Item {}
+            }
+            ExtMenuItem {
+                objectName: "deployMode-auto"
+                text: "自动（优先符号链接）"
+                checkedMark: root.deployMode === "auto"
+                enabled: !root.busyWrite && root.deployMode !== "auto"
+                onTriggered: root.controller.setExtensionDeployMode("auto")
+            }
+            ExtMenuItem {
+                objectName: "deployMode-symlink"
+                text: "符号链接"
+                checkedMark: root.deployMode === "symlink"
+                enabled: !root.busyWrite && root.deployMode !== "symlink"
+                onTriggered: root.controller.setExtensionDeployMode("symlink")
+            }
+            ExtMenuItem {
+                objectName: "deployMode-copy"
+                text: "复制目录"
+                checkedMark: root.deployMode === "copy"
+                enabled: !root.busyWrite && root.deployMode !== "copy"
+                onTriggered: root.controller.setExtensionDeployMode("copy")
+            }
+        }
     }
+
+    // Row 2: Search + Compact Agent Filter Strip + Separated Builtin Toggle
     RowLayout {
-        Layout.fillWidth: true; spacing: 12
+        Layout.fillWidth: true; spacing: 10
         ExtField {
             id: searchInput; objectName: "extensionsSearch"
-            Layout.fillWidth: true; implicitHeight: Theme.controlHeight
+            Layout.fillWidth: true; Layout.minimumWidth: 160; implicitHeight: 40
             placeholderText: "搜索名称、标识或说明"
             onTextChanged: root.searchQuery = text
         }
-        RowLayout {
-            visible: root.sectionIndex === 1; spacing: 8
-            Label { text: "部署模式"; color: Theme.inkMuted; font.pixelSize: Theme.label }
-            Repeater {
-                model: [
-                    { mode: "auto", label: "自动" },
-                    { mode: "symlink", label: "符号链接" },
-                    { mode: "copy", label: "复制目录" }
-                ]
-                delegate: ActionButton {
-                    required property var modelData
-                    objectName: "deployMode-" + modelData.mode
-                    text: modelData.label; primary: root.deployMode === modelData.mode
-                    enabled: !root.busyWrite && root.deployMode !== modelData.mode
-                    onClicked: root.controller.setExtensionDeployMode(modelData.mode)
+        Item {
+            implicitHeight: 40; implicitWidth: filterStripRow.implicitWidth + 10
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            RowLayout {
+                id: filterStripRow
+                anchors.centerIn: parent; spacing: 2
+                FilterPill {
+                    objectName: "targetFilter-all"
+                    text: "全部"
+                    active: root.targetFilter === ""
+                    tipText: "显示全部目标 Agent"
+                    onClicked: root.targetFilter = ""
+                }
+                Repeater {
+                    model: root.managedTargets
+                    delegate: FilterPill {
+                        required property var modelData
+                        objectName: "targetFilter-" + modelData.id
+                        mark: modelData.mark
+                        text: root.targetFilter === modelData.id ? modelData.shortLabel : ""
+                        active: root.targetFilter === modelData.id
+                        tipText: "筛选：" + modelData.label
+                        onClicked: root.targetFilter = root.targetFilter === modelData.id ? "" : modelData.id
+                    }
                 }
             }
         }
-    }
-    Flow {
-        Layout.fillWidth: true; spacing: 8
-        ActionButton { text: "全部目标"; primary: root.targetFilter === ""; onClicked: root.targetFilter = "" }
-        ActionButton {
+        FilterPill {
             objectName: "toggleBuiltinBtn"
             visible: root.builtinTotalCount > 0 || root.showBuiltin
+            implicitHeight: 38
             text: root.builtinTotalCount > 0 ? ("显示自带（" + root.builtinTotalCount + "）") : "显示自带"
-            primary: root.showBuiltin
+            active: root.showBuiltin
+            tipText: root.showBuiltin ? "隐藏 Agent 内置项" : "显示 Agent 内置只读项"
             onClicked: root.showBuiltin = !root.showBuiltin
         }
-        Repeater {
-            model: root.managedTargets
-            delegate: ActionButton {
-                required property var modelData
-                text: modelData.label; mark: modelData.mark; primary: root.targetFilter === modelData.id
-                onClicked: root.targetFilter = root.targetFilter === modelData.id ? "" : modelData.id
-            }
-        }
     }
-    ColumnLayout {
-        visible: root.sectionIndex === 0; Layout.fillWidth: true; spacing: 14
+
+    // Section 0: MCP Split View (Left Compact Matrix + Right Inspector)
+    RowLayout {
+        visible: root.sectionIndex === 0
+        Layout.fillWidth: true; spacing: 16
+
+        // Empty state
         Card {
-            visible: root.filteredMcpRows.length === 0; Layout.fillWidth: true
+            visible: root.filteredMcpRows.length === 0
+            Layout.fillWidth: true
             RowLayout {
                 anchors.fill: parent; spacing: 14
-                Label { text: root.visibleMcpRows.length === 0 ? "尚未添加第三方 MCP 服务，可新建或导入本机与 CC Switch 配置" : "没有符合筛选条件的 MCP 服务"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                Label {
+                    text: root.visibleMcpRows.length === 0 ? "尚未添加第三方 MCP 服务，可新建或导入本机与 CC Switch 配置" : "没有符合筛选条件的 MCP 服务"
+                    color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                }
                 ActionButton { visible: root.visibleMcpRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
                 ActionButton { visible: root.visibleMcpRows.length === 0; text: "添加 MCP"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openCreateMcp() }
             }
         }
-        Repeater {
-            model: root.filteredMcpRows
-            delegate: Card {
-                id: mcpCard
-                required property var modelData
-                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
-                objectName: "mcpCard-" + modelData.id
-                Layout.fillWidth: true
-                ColumnLayout {
-                    width: parent.width; spacing: 12
-                    RowLayout {
-                        Layout.fillWidth: true; spacing: 10
-                        Label { text: mcpCard.modelData.name || mcpCard.modelData.id; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink; elide: Text.ElideRight }
+
+        // Left Matrix Well
+        Item {
+            visible: root.filteredMcpRows.length > 0
+            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.minimumWidth: 420; Layout.alignment: Qt.AlignTop
+            implicitHeight: mcpListCol.implicitHeight + 16
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            ColumnLayout {
+                id: mcpListCol
+                x: 8; y: 8; width: parent.width - 16; spacing: 4
+                RowLayout {
+                    Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 8; Layout.topMargin: 2; Layout.bottomMargin: 4
+                    Label { text: "MCP 服务"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                    Label { text: "目标 Agent（单击启停）"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                }
+                Repeater {
+                    model: root.filteredMcpRows
+                    delegate: Item {
+                        id: mcpRow
+                        required property var modelData
+                        readonly property bool isBuiltin: root.isBuiltinItem(modelData)
+                        readonly property bool isSelected: root.activeMcpItem !== null && root.activeMcpItem.id === modelData.id
+                        objectName: "mcpCard-" + modelData.id
+                        Layout.fillWidth: true
+                        implicitHeight: mcpRowContent.implicitHeight + 14
+
                         Rectangle {
-                            implicitHeight: 24; implicitWidth: transLabel.implicitWidth + 16; radius: Theme.radiusXs; color: Theme.accentSoft
-                            Label { id: transLabel; anchors.centerIn: parent; text: String(mcpCard.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
+                            anchors.fill: parent; radius: Theme.radiusSm
+                            color: mcpRow.isSelected ? Theme.surfaceLift : (mcpRowHover.hovered ? Theme.surfaceTop : "transparent")
+                            border.width: mcpRow.isSelected ? 1 : 0
+                            border.color: Qt.alpha(Theme.accent, 0.35)
                         }
-                        OriginBadge { builtin: mcpCard.isBuiltin }
-                        Label { visible: !mcpCard.isBuiltin; text: root.sourceLabel(mcpCard.modelData.source); color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                        Item { Layout.fillWidth: true }
-                        ActionButton { visible: !mcpCard.isBuiltin; text: "编辑"; symbol: "edit"; enabled: !root.busyWrite; onClicked: root.controller.loadExtensionMcp(mcpCard.modelData.id) }
-                        ActionButton {
-                            objectName: "deleteMcpBtn-" + mcpCard.modelData.id
-                            text: mcpCard.isBuiltin ? "移出台账" : "删除"
-                            symbol: "delete"
-                            danger: !mcpCard.isBuiltin
-                            enabled: !root.busyWrite
-                            onClicked: {
-                                root.deleteMcpId = mcpCard.modelData.id
-                                root.deleteMcpIsBuiltin = mcpCard.isBuiltin
-                                deleteMcpDialog.open()
+                        Rectangle {
+                            visible: mcpRow.isSelected
+                            x: 0; y: 10; width: 3; height: parent.height - 20; radius: 1.5
+                            color: Theme.accent
+                        }
+                        HoverHandler { id: mcpRowHover }
+                        TapHandler { onTapped: root.selectedMcpId = mcpRow.modelData.id }
+
+                        RowLayout {
+                            id: mcpRowContent
+                            x: 10; y: 7; width: parent.width - 18; spacing: 10
+                            ColumnLayout {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    Label {
+                                        text: mcpRow.modelData.name || mcpRow.modelData.id
+                                        font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink
+                                        elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 60
+                                    }
+                                    Rectangle {
+                                        implicitHeight: 18; implicitWidth: transBadgeLbl.implicitWidth + 10
+                                        radius: 4; color: Theme.accentSoft
+                                        Label { id: transBadgeLbl; anchors.centerIn: parent; text: String(mcpRow.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                    }
+                                    OriginBadge { visible: mcpRow.isBuiltin; builtin: mcpRow.isBuiltin }
+                                }
+                                Label {
+                                    text: (mcpRow.modelData.description && mcpRow.modelData.description.length) ? mcpRow.modelData.description : (mcpRow.modelData.endpointSummary || "")
+                                    color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true
+                                }
                             }
-                        }
-                    }
-                    Label { text: mcpCard.modelData.endpointSummary || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; elide: Text.ElideRight; Layout.fillWidth: true }
-                    Label { visible: !!(mcpCard.modelData.description && mcpCard.modelData.description.length); text: mcpCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    Label {
-                        readonly property int envLen: (mcpCard.modelData.envKeys || []).length
-                        readonly property int hdrLen: (mcpCard.modelData.headerKeys || []).length
-                        visible: envLen > 0 || hdrLen > 0
-                        text: (envLen > 0 ? "环境变量键：" + (mcpCard.modelData.envKeys || []).join(", ") : "") + (envLen > 0 && hdrLen > 0 ? "    " : "") + (hdrLen > 0 ? "请求头键：" + (mcpCard.modelData.headerKeys || []).join(", ") : "")
-                        color: Theme.inkFaint; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true
-                    }
-                    Flow {
-                        Layout.fillWidth: true; spacing: 8
-                        Repeater {
-                            model: root.managedTargets
-                            delegate: TargetChip {
-                                required property var modelData
-                                readonly property var binding: (mcpCard.modelData.targets || []).find(b => b.target === modelData.id) || ({ enabled: false, state: "disabled", detail: "" })
-                                readonly property var tInfo: root.targetInfoFor(modelData.id)
-                                targetMark: modelData.mark; labelText: modelData.label
-                                activeState: binding.enabled === true; syncState: binding.state || "disabled"
-                                detailText: mcpCard.isBuiltin ? "Agent 自带扩展受保护，不跨 Agent 覆盖" : (binding.detail || "")
-                                reloadHint: tInfo ? root.reloadText(tInfo.mcpReloadEffect) : ""
-                                enabled: !root.busyWrite && !mcpCard.isBuiltin
-                                onClicked: root.controller.toggleExtensionMcp(mcpCard.modelData.id, modelData.id, !binding.enabled)
+                            RowLayout {
+                                spacing: 3
+                                Repeater {
+                                    model: root.managedTargets
+                                    delegate: MatrixTargetCell {
+                                        required property var modelData
+                                        readonly property var binding: root.bindingFor(mcpRow.modelData, modelData.id)
+                                        readonly property var tInfo: root.targetInfoFor(modelData.id)
+                                        visible: !mcpRow.isBuiltin || binding.enabled === true
+                                        objectName: "mcpCell-" + mcpRow.modelData.id + "-" + modelData.id
+                                        targetMark: modelData.mark; labelText: modelData.label
+                                        activeState: binding.enabled === true; syncState: binding.state || "disabled"
+                                        detailText: mcpRow.isBuiltin ? "Agent 自带受保护，不跨 Agent 覆盖" : (binding.detail || "")
+                                        reloadHint: tInfo ? root.reloadText(tInfo.mcpReloadEffect) : ""
+                                        pending: root.pendingToggleKey === ("mcp:" + mcpRow.modelData.id + ":" + modelData.id)
+                                        enabled: !root.busyWrite && !mcpRow.isBuiltin
+                                        onClicked: {
+                                            root.selectedMcpId = mcpRow.modelData.id
+                                            root.requestToggleMcp(mcpRow.modelData.id, modelData.id, !binding.enabled)
+                                        }
+                                    }
+                                }
+                            }
+                            FilterPill {
+                                visible: mcpRow.isBuiltin
+                                objectName: "deleteMcpBtn-" + mcpRow.modelData.id
+                                text: "移出台账"
+                                enabled: !root.busyWrite
+                                onClicked: {
+                                    root.deleteMcpId = mcpRow.modelData.id
+                                    root.deleteMcpIsBuiltin = true
+                                    deleteMcpDialog.open()
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    ColumnLayout {
-        visible: root.sectionIndex === 1; Layout.fillWidth: true; spacing: 14
+
+        // Right MCP Inspector Panel
         Card {
-            visible: root.filteredSkillRows.length === 0; Layout.fillWidth: true
+            id: mcpInspector
+            objectName: "mcpInspector"
+            visible: root.activeMcpItem !== null
+            Layout.preferredWidth: 276; Layout.minimumWidth: 248; Layout.maximumWidth: 296; Layout.alignment: Qt.AlignTop
+            readonly property var item: root.activeMcpItem || ({})
+            readonly property bool isBuiltin: root.isBuiltinItem(item)
+            ColumnLayout {
+                width: parent.width; spacing: 12
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    Label {
+                        text: mcpInspector.item.name || mcpInspector.item.id || ""
+                        font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink
+                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        OriginBadge { builtin: mcpInspector.isBuiltin }
+                        Label {
+                            visible: !mcpInspector.isBuiltin
+                            text: root.sourceLabel(mcpInspector.item.source || "")
+                            color: Theme.inkFaint; font.pixelSize: Theme.caption
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+                Item {
+                    visible: !!(mcpInspector.item.endpointSummary && mcpInspector.item.endpointSummary.length)
+                    Layout.fillWidth: true; implicitHeight: mcpEndpointLbl.implicitHeight + 14
+                    Surface { anchors.fill: parent; anchors.margins: -6; margin: 6; cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.3 }
+                    Label {
+                        id: mcpEndpointLbl
+                        x: 10; y: 7; width: parent.width - 20
+                        text: mcpInspector.item.endpointSummary || ""
+                        color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WrapAnywhere
+                    }
+                }
+                Label {
+                    visible: !!(mcpInspector.item.description && mcpInspector.item.description.length)
+                    text: mcpInspector.item.description || ""
+                    color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                }
+                Label {
+                    readonly property int envLen: (mcpInspector.item.envKeys || []).length
+                    readonly property int hdrLen: (mcpInspector.item.headerKeys || []).length
+                    visible: envLen > 0 || hdrLen > 0
+                    text: (envLen > 0 ? "环境变量：" + (mcpInspector.item.envKeys || []).join(", ") : "")
+                        + (envLen > 0 && hdrLen > 0 ? "\n" : "")
+                        + (hdrLen > 0 ? "请求头：" + (mcpInspector.item.headerKeys || []).join(", ") : "")
+                    color: Theme.inkFaint; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                Label { text: "目标同步状态"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 4
+                    Repeater {
+                        model: root.managedTargets
+                        delegate: Item {
+                            id: inspMcpTarget
+                            required property var modelData
+                            readonly property var binding: root.bindingFor(mcpInspector.item, modelData.id)
+                            readonly property var tInfo: root.targetInfoFor(modelData.id)
+                            Layout.fillWidth: true; implicitHeight: inspMcpRow.implicitHeight + 6
+                            Rectangle {
+                                anchors.fill: parent; radius: Theme.radiusXs
+                                color: inspMcpHover.hovered && !mcpInspector.isBuiltin ? Theme.surfaceLift : "transparent"
+                            }
+                            HoverHandler { id: inspMcpHover }
+                            TapHandler {
+                                enabled: !root.busyWrite && !mcpInspector.isBuiltin
+                                onTapped: root.requestToggleMcp(mcpInspector.item.id, inspMcpTarget.modelData.id, !inspMcpTarget.binding.enabled)
+                            }
+                            ColumnLayout {
+                                id: inspMcpRow
+                                x: 6; y: 3; width: parent.width - 12; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    AgentMark { kind: inspMcpTarget.modelData.mark; Layout.preferredWidth: 14; Layout.preferredHeight: 14; opacity: inspMcpTarget.binding.enabled ? 1 : 0.35 }
+                                    Label { text: inspMcpTarget.modelData.label; color: inspMcpTarget.binding.enabled ? Theme.ink : Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                                    StatusDot { diameter: 6; color: root.stateColor(inspMcpTarget.binding.state || "disabled"); idle: !inspMcpTarget.binding.enabled }
+                                    Label { text: root.stateText(inspMcpTarget.binding.state || "disabled"); color: root.stateColor(inspMcpTarget.binding.state || "disabled"); font.pixelSize: Theme.caption }
+                                }
+                                Label {
+                                    visible: !!(inspMcpTarget.binding.detail && inspMcpTarget.binding.detail.length)
+                                    text: inspMcpTarget.binding.detail || ""
+                                    color: Theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    ActionButton {
+                        visible: !mcpInspector.isBuiltin
+                        Layout.fillWidth: true
+                        text: "编辑"; symbol: "edit"
+                        enabled: !root.busyWrite
+                        onClicked: root.controller.loadExtensionMcp(mcpInspector.item.id)
+                    }
+                    ActionButton {
+                        objectName: mcpInspector.isBuiltin ? ("inspectorDeleteMcpBtn-" + (mcpInspector.item.id || "")) : ("deleteMcpBtn-" + (mcpInspector.item.id || ""))
+                        Layout.fillWidth: true
+                        text: mcpInspector.isBuiltin ? "移出台账" : "删除"
+                        symbol: "delete"
+                        danger: !mcpInspector.isBuiltin
+                        enabled: !root.busyWrite
+                        onClicked: {
+                            root.deleteMcpId = mcpInspector.item.id
+                            root.deleteMcpIsBuiltin = mcpInspector.isBuiltin
+                            deleteMcpDialog.open()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 1: Skill Split View (Left Compact Matrix + Right Inspector)
+    RowLayout {
+        visible: root.sectionIndex === 1
+        Layout.fillWidth: true; spacing: 16
+
+        Card {
+            visible: root.filteredSkillRows.length === 0
+            Layout.fillWidth: true
             RowLayout {
                 anchors.fill: parent; spacing: 14
-                Label { text: root.visibleSkillRows.length === 0 ? "中央目录 ~/.agents/skills 尚无第三方受管技能，可安装本地目录或导入已有技能" : "没有符合筛选条件的 Skill"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                Label {
+                    text: root.visibleSkillRows.length === 0 ? "中央目录 ~/.agents/skills 尚无第三方受管技能，可安装本地目录或导入已有技能" : "没有符合筛选条件的 Skill"
+                    color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                }
                 ActionButton { visible: root.visibleSkillRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
                 ActionButton { visible: root.visibleSkillRows.length === 0; text: "安装 Skill"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openInstallSkill() }
             }
         }
-        Repeater {
-            model: root.filteredSkillRows
-            delegate: Card {
-                id: skillCard
-                required property var modelData
-                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
-                objectName: "skillCard-" + modelData.id
-                Layout.fillWidth: true
-                ColumnLayout {
-                    width: parent.width; spacing: 12
-                    RowLayout {
-                        Layout.fillWidth: true; spacing: 10
-                        Label { text: skillCard.modelData.name || skillCard.modelData.directory; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink; elide: Text.ElideRight }
-                        Label { text: "~/.agents/skills/" + skillCard.modelData.directory; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                        OriginBadge { builtin: skillCard.isBuiltin }
-                        Label { visible: !skillCard.isBuiltin; text: root.sourceLabel(skillCard.modelData.source); color: Theme.inkFaint; font.pixelSize: Theme.caption }
-                        Item { Layout.fillWidth: true }
-                        ActionButton {
-                            text: skillCard.isBuiltin ? "移出台账" : "删除"
-                            symbol: "delete"
-                            danger: !skillCard.isBuiltin
-                            enabled: !root.busyWrite
-                            onClicked: {
-                                root.deleteSkillId = skillCard.modelData.id
-                                root.deleteSkillIsBuiltin = skillCard.isBuiltin
-                                keepSsotFilesCheck.checked = false
-                                deleteSkillDialog.open()
-                            }
+
+        // Left Matrix Well
+        Item {
+            visible: root.filteredSkillRows.length > 0
+            Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.minimumWidth: 420; Layout.alignment: Qt.AlignTop
+            implicitHeight: skillListCol.implicitHeight + 16
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            ColumnLayout {
+                id: skillListCol
+                x: 8; y: 8; width: parent.width - 16; spacing: 4
+                RowLayout {
+                    Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 8; Layout.topMargin: 2; Layout.bottomMargin: 4
+                    Label { text: "Skill 名称"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                    Label { text: "部署模式：" + root.deployModeLabel(root.deployMode); color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.rightMargin: 8 }
+                    Label { text: "目标 Agent（单击启停）"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                }
+                Repeater {
+                    model: root.filteredSkillRows
+                    delegate: Item {
+                        id: skillRow
+                        required property var modelData
+                        readonly property bool isBuiltin: root.isBuiltinItem(modelData)
+                        readonly property bool isSelected: root.activeSkillItem !== null && root.activeSkillItem.id === modelData.id
+                        objectName: "skillCard-" + modelData.id
+                        Layout.fillWidth: true
+                        implicitHeight: skillRowContent.implicitHeight + 14
+
+                        Rectangle {
+                            anchors.fill: parent; radius: Theme.radiusSm
+                            color: skillRow.isSelected ? Theme.surfaceLift : (skillRowHover.hovered ? Theme.surfaceTop : "transparent")
+                            border.width: skillRow.isSelected ? 1 : 0
+                            border.color: Qt.alpha(Theme.accent, 0.35)
                         }
-                    }
-                    Label { visible: !!(skillCard.modelData.description && skillCard.modelData.description.length); text: skillCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                    Flow {
-                        Layout.fillWidth: true; spacing: 8
-                        Repeater {
-                            model: root.managedTargets
-                            delegate: TargetChip {
-                                required property var modelData
-                                readonly property var binding: (skillCard.modelData.targets || []).find(b => b.target === modelData.id) || ({ enabled: false, state: "disabled", detail: "" })
-                                readonly property var tInfo: root.targetInfoFor(modelData.id)
-                                targetMark: modelData.mark; labelText: modelData.label
-                                activeState: binding.enabled === true; syncState: binding.state || "disabled"
-                                detailText: skillCard.isBuiltin ? "Agent 自带技能受保护，不跨 Agent 覆盖" : (binding.detail || "")
-                                reloadHint: tInfo ? root.reloadText(tInfo.skillReloadEffect) : ""
-                                enabled: !root.busyWrite && !skillCard.isBuiltin
-                                onClicked: root.controller.toggleExtensionSkill(skillCard.modelData.id, modelData.id, !binding.enabled)
+                        Rectangle {
+                            visible: skillRow.isSelected
+                            x: 0; y: 10; width: 3; height: parent.height - 20; radius: 1.5
+                            color: Theme.accent
+                        }
+                        HoverHandler { id: skillRowHover }
+                        TapHandler { onTapped: root.selectedSkillId = skillRow.modelData.id }
+
+                        RowLayout {
+                            id: skillRowContent
+                            x: 10; y: 7; width: parent.width - 18; spacing: 10
+                            ColumnLayout {
+                                Layout.fillWidth: true; Layout.preferredWidth: 1; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    Label {
+                                        text: skillRow.modelData.name || skillRow.modelData.directory
+                                        font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink
+                                        elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 60
+                                    }
+                                    OriginBadge { visible: skillRow.isBuiltin; builtin: skillRow.isBuiltin }
+                                }
+                                Label {
+                                    text: (skillRow.modelData.description && skillRow.modelData.description.length)
+                                        ? skillRow.modelData.description
+                                        : ("~/.agents/skills/" + skillRow.modelData.directory)
+                                    color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true
+                                }
+                            }
+                            RowLayout {
+                                spacing: 3
+                                Repeater {
+                                    model: root.managedTargets
+                                    delegate: MatrixTargetCell {
+                                        required property var modelData
+                                        readonly property var binding: root.bindingFor(skillRow.modelData, modelData.id)
+                                        readonly property var tInfo: root.targetInfoFor(modelData.id)
+                                        visible: !skillRow.isBuiltin || binding.enabled === true
+                                        objectName: "skillCell-" + skillRow.modelData.id + "-" + modelData.id
+                                        targetMark: modelData.mark; labelText: modelData.label
+                                        activeState: binding.enabled === true; syncState: binding.state || "disabled"
+                                        detailText: skillRow.isBuiltin ? "Agent 自带技能受保护，不跨 Agent 覆盖" : (binding.detail || "")
+                                        reloadHint: tInfo ? root.reloadText(tInfo.skillReloadEffect) : ""
+                                        pending: root.pendingToggleKey === ("skill:" + skillRow.modelData.id + ":" + modelData.id)
+                                        enabled: !root.busyWrite && !skillRow.isBuiltin
+                                        onClicked: {
+                                            root.selectedSkillId = skillRow.modelData.id
+                                            root.requestToggleSkill(skillRow.modelData.id, modelData.id, !binding.enabled)
+                                        }
+                                    }
+                                }
+                            }
+                            FilterPill {
+                                visible: skillRow.isBuiltin
+                                objectName: "deleteSkillBtn-" + skillRow.modelData.id
+                                text: "移出台账"
+                                enabled: !root.busyWrite
+                                onClicked: {
+                                    root.deleteSkillId = skillRow.modelData.id
+                                    root.deleteSkillIsBuiltin = true
+                                    keepSsotFilesCheck.checked = false
+                                    deleteSkillDialog.open()
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    ColumnLayout {
-        visible: root.sectionIndex === 2; Layout.fillWidth: true; spacing: 12
+
+        // Right Skill Inspector Panel
         Card {
-            visible: root.filteredUnmanagedRows.length === 0; Layout.fillWidth: true
+            id: skillInspector
+            objectName: "skillInspector"
+            visible: root.activeSkillItem !== null
+            Layout.preferredWidth: 276; Layout.minimumWidth: 248; Layout.maximumWidth: 296; Layout.alignment: Qt.AlignTop
+            readonly property var item: root.activeSkillItem || ({})
+            readonly property bool isBuiltin: root.isBuiltinItem(item)
+            ColumnLayout {
+                width: parent.width; spacing: 12
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 6
+                    Label {
+                        text: skillInspector.item.name || skillInspector.item.directory || ""
+                        font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink
+                        wrapMode: Text.WordWrap; Layout.fillWidth: true
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 6
+                        OriginBadge { builtin: skillInspector.isBuiltin }
+                        Label {
+                            visible: !skillInspector.isBuiltin
+                            text: root.sourceLabel(skillInspector.item.source || "")
+                            color: Theme.inkFaint; font.pixelSize: Theme.caption
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+                Item {
+                    Layout.fillWidth: true; implicitHeight: skillPathLbl.implicitHeight + 14
+                    Surface { anchors.fill: parent; anchors.margins: -6; margin: 6; cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.3 }
+                    Label {
+                        id: skillPathLbl
+                        x: 10; y: 7; width: parent.width - 20
+                        text: "~/.agents/skills/" + (skillInspector.item.directory || "")
+                        color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WrapAnywhere
+                    }
+                }
+                Label {
+                    visible: !!(skillInspector.item.description && skillInspector.item.description.length)
+                    text: skillInspector.item.description || ""
+                    color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                Label { text: "目标部署状态"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                ColumnLayout {
+                    Layout.fillWidth: true; spacing: 4
+                    Repeater {
+                        model: root.managedTargets
+                        delegate: Item {
+                            id: inspSkillTarget
+                            required property var modelData
+                            readonly property var binding: root.bindingFor(skillInspector.item, modelData.id)
+                            Layout.fillWidth: true; implicitHeight: inspSkillRow.implicitHeight + 6
+                            Rectangle {
+                                anchors.fill: parent; radius: Theme.radiusXs
+                                color: inspSkillHover.hovered && !skillInspector.isBuiltin ? Theme.surfaceLift : "transparent"
+                            }
+                            HoverHandler { id: inspSkillHover }
+                            TapHandler {
+                                enabled: !root.busyWrite && !skillInspector.isBuiltin
+                                onTapped: root.requestToggleSkill(skillInspector.item.id, inspSkillTarget.modelData.id, !inspSkillTarget.binding.enabled)
+                            }
+                            ColumnLayout {
+                                id: inspSkillRow
+                                x: 6; y: 3; width: parent.width - 12; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    AgentMark { kind: inspSkillTarget.modelData.mark; Layout.preferredWidth: 14; Layout.preferredHeight: 14; opacity: inspSkillTarget.binding.enabled ? 1 : 0.35 }
+                                    Label { text: inspSkillTarget.modelData.label; color: inspSkillTarget.binding.enabled ? Theme.ink : Theme.inkMuted; font.pixelSize: Theme.caption; Layout.fillWidth: true }
+                                    StatusDot { diameter: 6; color: root.stateColor(inspSkillTarget.binding.state || "disabled"); idle: !inspSkillTarget.binding.enabled }
+                                    Label { text: root.stateText(inspSkillTarget.binding.state || "disabled"); color: root.stateColor(inspSkillTarget.binding.state || "disabled"); font.pixelSize: Theme.caption }
+                                }
+                                Label {
+                                    visible: !!(inspSkillTarget.binding.detail && inspSkillTarget.binding.detail.length)
+                                    text: inspSkillTarget.binding.detail || ""
+                                    color: Theme.warning; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+                ActionButton {
+                    objectName: skillInspector.isBuiltin ? ("inspectorDeleteSkillBtn-" + (skillInspector.item.id || "")) : ("deleteSkillBtn-" + (skillInspector.item.id || ""))
+                    Layout.fillWidth: true
+                    text: skillInspector.isBuiltin ? "移出台账" : "移除 Skill"
+                    symbol: "delete"
+                    danger: !skillInspector.isBuiltin
+                    enabled: !root.busyWrite
+                    onClicked: {
+                        root.deleteSkillId = skillInspector.item.id
+                        root.deleteSkillIsBuiltin = skillInspector.isBuiltin
+                        keepSsotFilesCheck.checked = false
+                        deleteSkillDialog.open()
+                    }
+                }
+            }
+        }
+    }
+
+    // Section 2: Unmanaged Discovery View (Grouped: Importable vs Read-Only)
+    ColumnLayout {
+        visible: root.sectionIndex === 2
+        Layout.fillWidth: true; spacing: 14
+
+        Card {
+            visible: root.filteredUnmanagedRows.length === 0
+            Layout.fillWidth: true
             Label { text: "没有发现未纳管的第三方原生配置条目"; color: Theme.inkMuted; font.pixelSize: Theme.body }
         }
-        Repeater {
-            model: root.filteredUnmanagedRows
-            delegate: Card {
-                id: unmanagedCard
-                required property var modelData
-                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
-                Layout.fillWidth: true
-                RowLayout {
-                    width: parent.width; spacing: 14
-                    AgentMark { kind: unmanagedCard.modelData.target; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                    ColumnLayout {
-                        Layout.fillWidth: true; spacing: 4
-                        RowLayout {
-                            spacing: 8
-                            Label { text: unmanagedCard.modelData.name || unmanagedCard.modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
-                            OriginBadge { builtin: unmanagedCard.isBuiltin }
-                            Label { text: (unmanagedCard.modelData.kind === "mcp" ? "MCP" : "Skill") + "  " + root.targetLabel(unmanagedCard.modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+
+        Card {
+            visible: root.importableUnmanagedRows.length > 0
+            Layout.fillWidth: true
+            RowLayout {
+                anchors.fill: parent; spacing: 14
+                Label {
+                    text: "发现 " + root.importableUnmanagedRows.length + " 项本机原生配置可收编至统一台账"
+                    color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.DemiBold; Layout.fillWidth: true
+                }
+                ActionButton {
+                    text: "一键导入全部本机配置"; symbol: "download"; primary: true
+                    enabled: !root.busyWrite
+                    onClicked: root.controller.importExtensions(["native"])
+                }
+            }
+        }
+
+        Item {
+            visible: root.importableUnmanagedRows.length > 0
+            Layout.fillWidth: true; implicitHeight: importableCol.implicitHeight + 16
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            ColumnLayout {
+                id: importableCol
+                x: 10; y: 8; width: parent.width - 20; spacing: 6
+                Label { text: "可收编配置"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.leftMargin: 4 }
+                Repeater {
+                    model: root.importableUnmanagedRows
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true; spacing: 10
+                        AgentMark { kind: modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm }
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 2
+                            RowLayout {
+                                spacing: 8
+                                Label { text: modelData.name || modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                                Label { text: (modelData.kind === "mcp" ? "MCP" : "Skill") + " · " + root.targetLabel(modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                            }
+                            Label { visible: !!(modelData.description && modelData.description.length); text: modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
-                        Label { visible: !!(unmanagedCard.modelData.description && unmanagedCard.modelData.description.length); text: unmanagedCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     }
-                    Label { visible: unmanagedCard.isBuiltin || unmanagedCard.modelData.target === "openclaw"; text: unmanagedCard.isBuiltin ? "内置只读" : "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
-                    ActionButton { visible: !unmanagedCard.isBuiltin && unmanagedCard.modelData.target !== "openclaw"; text: "导入本机配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions(["native"]) }
+                }
+            }
+        }
+
+        Item {
+            visible: root.readonlyUnmanagedRows.length > 0
+            Layout.fillWidth: true; implicitHeight: readonlyCol.implicitHeight + 16
+            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35 }
+            ColumnLayout {
+                id: readonlyCol
+                x: 10; y: 8; width: parent.width - 20; spacing: 6
+                Label { text: "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption; Layout.leftMargin: 4 }
+                Repeater {
+                    model: root.readonlyUnmanagedRows
+                    delegate: RowLayout {
+                        id: roItem
+                        required property var modelData
+                        readonly property bool isBuiltin: root.isBuiltinItem(modelData)
+                        Layout.fillWidth: true; spacing: 10
+                        AgentMark { kind: roItem.modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm }
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 2
+                            RowLayout {
+                                spacing: 8
+                                Label { text: roItem.modelData.name || roItem.modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                                OriginBadge { visible: roItem.isBuiltin; builtin: roItem.isBuiltin }
+                                Label { text: (roItem.modelData.kind === "mcp" ? "MCP" : "Skill") + " · " + root.targetLabel(roItem.modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                            }
+                            Label { visible: !!(roItem.modelData.description && roItem.modelData.description.length); text: roItem.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; elide: Text.ElideRight; Layout.fillWidth: true }
+                        }
+                        Label { text: roItem.isBuiltin ? "内置只读" : "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                    }
                 }
             }
         }
     }
+
     ExtDialog {
         id: mcpEditorDialog; objectName: "mcpEditorDialog"
         title: root.mcpCreateMode ? "添加 MCP 服务" : "编辑 MCP 服务"
@@ -589,7 +1265,12 @@ ColumnLayout {
                     Label { text: "请求头 JSON"; color: Theme.inkMuted; font.pixelSize: Theme.label }
                     ExtArea { id: mcpHdrArea; Layout.fillWidth: true; implicitHeight: 84; placeholderText: "{}" }
                 }
-                Label { text: "启用并同步至目标 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Label { text: "启用并同步至目标 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label; Layout.fillWidth: true }
+                    FilterPill { text: "全选"; onClicked: root.setAllDraftTargets("mcp", true) }
+                    FilterPill { text: "清空"; onClicked: root.setAllDraftTargets("mcp", false) }
+                }
                 Flow {
                     Layout.fillWidth: true; spacing: 8
                     Repeater {
@@ -665,7 +1346,12 @@ ColumnLayout {
                     ExtArea { id: skillMarkdownArea; Layout.fillWidth: true; implicitHeight: 140; placeholderText: "输入 Markdown 格式的技能定义与说明" }
                 }
                 ExtCheck { id: skillOverwriteCheck; text: "覆盖中央目录中已存在的同名技能" }
-                Label { text: "部署至目标 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label }
+                RowLayout {
+                    Layout.fillWidth: true; spacing: 8
+                    Label { text: "部署至目标 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label; Layout.fillWidth: true }
+                    FilterPill { text: "全选"; onClicked: root.setAllDraftTargets("skill", true) }
+                    FilterPill { text: "清空"; onClicked: root.setAllDraftTargets("skill", false) }
+                }
                 Flow {
                     Layout.fillWidth: true; spacing: 8
                     Repeater {
