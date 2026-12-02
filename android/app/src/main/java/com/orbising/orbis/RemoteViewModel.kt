@@ -358,6 +358,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun openHostBot(prompt: String? = null) = active()?.openHostBot(prompt)
     fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null) = active()?.configureHostBot(rev, agent, soul, mem, allowApprovalDelegation)
     fun resetHostBotSession() = active()?.resetHostBotSession()
+    fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) = active()?.dismissHostBotItem(itemId, clearCompleted)
     fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
     fun clearHostResourceError() = active()?.clearHostResourceError()
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null

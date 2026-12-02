@@ -768,4 +768,70 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("后置排队任务已自动熔断取消"))).toBe(true);
     manager.dispose();
   });
+
+  it("closes outgoing runtime, tracks managedRuntimeIds/managedSessionIds, and blocks retired runtime re-bind", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-bot-retire-"));
+    const repoDir = join(dir, "repo");
+    await mkdir(repoDir, { recursive: true });
+    const closedRuntimes: string[] = [];
+    let seq = 0;
+    const manager = new BotManager(dir);
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      listSessions: async () => [],
+      runtimeStatus: () => "idle",
+      sendPrompt: async () => true,
+      closeRuntime: async ({ runtimeId }) => {
+        closedRuntimes.push(runtimeId);
+        return true;
+      },
+      activateSession: async ({ target }) => {
+        seq += 1;
+        return { agentKind: target.agentKind, sessionId: `sess-${seq}`, runtimeId: `rt-${seq}` };
+      },
+    });
+
+    const opened1 = await manager.open({ prompt: "Hello Bot" });
+    expect(opened1.activated?.runtimeId).toBe("rt-1");
+    expect(opened1.snapshot.managedRuntimeIds).toContain("rt-1");
+    expect(opened1.snapshot.managedSessionIds).toContain("sess-1");
+
+    const dispatched = (await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "codex", title: "Worker A", prompt: "Fix lint" },
+    })).data as { id: string; runtimeId: string; sessionId: string };
+    expect(dispatched.runtimeId).toBe("rt-2");
+
+    const reconfigured = await manager.configure({ agentKind: "codex" });
+    expect(closedRuntimes).toContain("rt-1");
+    expect(reconfigured.snapshot.runtimeId).toBeNull();
+    expect(reconfigured.snapshot.sessionId).toBeNull();
+    expect(reconfigured.snapshot.managedRuntimeIds).toEqual(expect.arrayContaining(["rt-1", "rt-2"]));
+    expect(reconfigured.snapshot.managedSessionIds).toEqual(expect.arrayContaining(["sess-1", "sess-2"]));
+
+    await manager.observeRuntimeUpdate({
+      runtimeId: "rt-1",
+      sessionId: "sess-1",
+      cwd: manager.homeDir,
+      status: "idle",
+    });
+    expect((await manager.read()).runtimeId).toBeNull();
+
+    await manager.observeRuntimeUpdate({
+      runtimeId: "rt-late",
+      sessionId: "sess-late",
+      cwd: manager.homeDir,
+      status: "idle",
+    });
+    const bound = await manager.read();
+    expect(bound.runtimeId).toBe("rt-late");
+    expect(bound.sessionId).toBe("sess-late");
+
+    const resetRes = await manager.resetSession();
+    expect(closedRuntimes).toContain("rt-late");
+    expect(resetRes.snapshot.runtimeId).toBeNull();
+    expect(resetRes.snapshot.managedRuntimeIds).toContain("rt-late");
+    expect(resetRes.snapshot.managedSessionIds).toContain("sess-late");
+    manager.dispose();
+  });
 });

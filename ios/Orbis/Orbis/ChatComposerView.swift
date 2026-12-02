@@ -173,6 +173,7 @@ struct ChatComposerView: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisFoldReading) private var foldReading
+    @Environment(\.orbisIsBotMainChat) private var isBotMainChat
     @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
     let composerFocus: ChatComposerFocus
     let sendFlight: MessageSendFlight
@@ -282,7 +283,7 @@ struct ChatComposerView: View, Equatable {
                     OrbisActionButton(title: deliveryTitle("steer"), tint: accent) { submit(delivery: "steer") }
                 }.padding(.horizontal, 16).padding(.top, 10)
             }
-            if !slash {
+            if !slash && !isBotMainChat {
                 // One line of session context between the transcript and the field: directory,
                 // branch, permissions. The path gives way first; the branch keeps its name.
                 HStack(spacing: 12) {

@@ -3,10 +3,10 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { mergeLoginEnvironment, mergeWindowsEnvironment, parseLoginEnvironment, readLoginShellEnvironment } from "./login-shell-env.js";
+import { githubCliEnvironment, mergeLoginEnvironment, mergeWindowsEnvironment, parseLoginEnvironment, readLoginShellEnvironment, recordGitHubCliShellContext, resetGitHubCliShellContextForTest } from "./login-shell-env.js";
 
 const dirs: string[] = [];
-afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+afterEach(async () => { resetGitHubCliShellContextForTest(); await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 describe("login shell environment", () => {
   // SC82: GUI refresh retains explicit paths/config and adopts installer additions only.
@@ -63,5 +63,28 @@ describe("login shell environment", () => {
     await expect(readLoginShellEnvironment({ shell, timeoutMs: 300 })).resolves.toBeUndefined();
     expect(Date.now() - started).toBeLessThan(5_000);
     await expect(readLoginShellEnvironment({ shell: join(dir, "missing-shell") })).resolves.toBeUndefined();
+  });
+
+  it("supplies GitHub CLI config and proxy context to gh calls without polluting Host process env", () => {
+    const hostEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin" };
+    const login = {
+      PATH: "/opt/homebrew/bin:/usr/bin",
+      GH_CONFIG_DIR: "/Users/a/.config/gh-custom",
+      HTTPS_PROXY: "http://proxy.example.test:8080",
+    };
+    mergeLoginEnvironment(hostEnv, login);
+    recordGitHubCliShellContext(login);
+    expect(hostEnv.GH_CONFIG_DIR).toBeUndefined();
+    expect(hostEnv.HTTPS_PROXY).toBeUndefined();
+
+    const ghEnv = githubCliEnvironment(hostEnv);
+    expect(ghEnv).toMatchObject({
+      PATH: "/opt/homebrew/bin:/usr/bin",
+      GH_CONFIG_DIR: "/Users/a/.config/gh-custom",
+      HTTPS_PROXY: "http://proxy.example.test:8080",
+      GH_PROMPT_DISABLED: "1",
+      GH_TELEMETRY: "false",
+    });
+    expect(githubCliEnvironment({ ...hostEnv, GH_CONFIG_DIR: "/explicit/gh" }).GH_CONFIG_DIR).toBe("/explicit/gh");
   });
 });

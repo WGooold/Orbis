@@ -70,6 +70,7 @@ struct ChatView: View {
     let onHistory: () -> Void
     let onDownloads: () -> Void
     let onReturnToNewSession: () -> Void
+    let customTopBar: AnyView?
     @State private var sendFlight = MessageSendFlight()
     @State private var downloadFlight = DownloadFlight()
     @State private var acceptedSends = PassthroughSubject<Set<String>, Never>()
@@ -81,11 +82,13 @@ struct ChatView: View {
     private var accent: Color { OrbisPalette(scheme).agent(model.shell.kind) }
 
     init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void,
-          onDownloads: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void) {
+          onDownloads: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void,
+          customTopBar: AnyView? = nil) {
         let actions = model.actions
         guard let runtime = actions.runtime else { return nil }
         self.model = model; self.actions = actions; fallbackRuntime = runtime
         self.onBack = onBack; self.onHistory = onHistory; self.onDownloads = onDownloads; self.onReturnToNewSession = onReturnToNewSession
+        self.customTopBar = customTopBar
     }
     var body: some View {
         let _ = ChatSchedulingTrace.regionBody(.page)
@@ -109,9 +112,15 @@ struct ChatView: View {
                     ? AnyLayout(ChatPageLayout(division: division, editing: editing))
                     : AnyLayout(VStackLayout(spacing: 0))
                 pageLayout {
-                    ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
-                                   composerFocus: composerFocus, downloadFlight: downloadFlight,
-                                   onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
+                    VStack(spacing: 0) {
+                        if let customTopBar {
+                            customTopBar
+                        } else {
+                            ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
+                                           composerFocus: composerFocus, downloadFlight: downloadFlight,
+                                           onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
+                        }
+                    }
                         .opacity(headerVisible ? 1 : 0)
                         .allowsHitTesting(headerVisible)
                         .accessibilityHidden(!headerVisible)
@@ -483,5 +492,14 @@ private struct SharedWorkspaceTurnBadgeObserver: ViewModifier {
                 }
                 wasWorking = now
             }
+    }
+}
+
+
+private struct OrbisIsBotMainChatKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var orbisIsBotMainChat: Bool {
+        get { self[OrbisIsBotMainChatKey.self] }
+        set { self[OrbisIsBotMainChatKey.self] = newValue }
     }
 }

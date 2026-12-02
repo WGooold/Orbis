@@ -8,12 +8,13 @@
  * - `lifecycle`（start / pair / cancelPair）：彼此有序，不等只读的后台命令。
  * - `background`（detect / state.* / provider.check / provider.models）：只读或自带互斥，彼此有序，不等连接。
  * - `agySetup`：Host 私有的凭据验证／应用串行，与普通 Agent 操作和连接独立。
+ * - `githubStar`：GitHub CLI 检测与一键点 Star 独立串行，既不等 25 s 的 Agent 检测，也不阻塞中继连接。
  * - `preempt`（stop / shutdown）：用户要立刻停下，不等在途的 start；在途 start 由运行时自己作废并收尾。
  *   shutdown 仍等后台命令写完它们的文件（例如终端 pi 命令、Codex shim）再退出进程。
  * - 其余全部是 `exclusive`：等连接和后台通道结束，之后的命令也都等它。暂停—改动—恢复
  *   （HOST-LIVE-01）因此仍按 stop → 改动 → start 的顺序执行。
  */
-export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "agySetup" | "resources" | "preempt";
+export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "agySetup" | "resources" | "githubStar" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
 const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "sharedWorkspace.listRoots", "sharedWorkspace.addRoot", "sharedWorkspace.updateRoot", "sharedWorkspace.removeRoot", "bot.read"]);
@@ -22,6 +23,7 @@ const PREEMPT = new Set(["stop", "shutdown"]);
 
 export function desktopCommandLane(method: string): DesktopCommandLane {
   if (method.startsWith("agy.setup.")) return "agySetup";
+  if (method.startsWith("github.star.")) return "githubStar";
   if (LIFECYCLE.has(method)) return "lifecycle";
   if (BACKGROUND.has(method)) return "background";
   if (RESOURCES.has(method)) return "resources";
@@ -36,6 +38,7 @@ export class DesktopCommandLanes {
   #background: Promise<void> = Promise.resolve();
   #agySetup: Promise<void> = Promise.resolve();
   #resources: Promise<void> = Promise.resolve();
+  #githubStar: Promise<void> = Promise.resolve();
 
   /** 排入一条命令。`task` 自己处理并上报错误；这里只决定它何时开始。 */
   enqueue(method: string, task: () => Promise<void>): Promise<void> {
@@ -65,11 +68,16 @@ export class DesktopCommandLanes {
         this.#resources = done;
         return done;
       }
+      case "githubStar": {
+        const done = Promise.all([this.#exclusive, this.#githubStar]).then(run);
+        this.#githubStar = done;
+        return done;
+      }
       case "preempt": {
         // 只等独占命令（配置、安装、身份）落定，不等在途连接；退出还要等后台命令写完它们的文件。
         // 之后的 start 要等这次暂停结束，后面的独占命令也一样。
         const before = method === "shutdown"
-          ? Promise.all([this.#exclusive, this.#background, this.#agySetup, this.#resources])
+          ? Promise.all([this.#exclusive, this.#background, this.#agySetup, this.#resources, this.#githubStar])
           : this.#exclusive;
         const done = before.then(run);
         this.#lifecycle = Promise.all([this.#lifecycle, done]).then(() => undefined);
@@ -85,6 +93,6 @@ export class DesktopCommandLanes {
 
   /** 等到此刻已排入的所有命令都结束（含后台与连接两条通道）。 */
   async drain(): Promise<void> {
-    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#agySetup, this.#resources]);
+    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#agySetup, this.#resources, this.#githubStar]);
   }
 }

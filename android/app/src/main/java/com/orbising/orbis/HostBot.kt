@@ -37,6 +37,8 @@ data class HostBotSnapshotUi(
     val runningCount: Int = 0,
     val needsYouCount: Int = 0,
     val items: List<BotDispatchItemUi> = emptyList(),
+    val managedRuntimeIds: Set<String> = emptySet(),
+    val managedSessionIds: Set<String> = emptySet(),
 )
 
 internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
@@ -46,6 +48,8 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
     val spawnMode = obj["spawnMode"]?.jsonPrimitive?.contentOrNull ?: "auto"
     val homeDir = obj["homeDir"]?.jsonPrimitive?.contentOrNull ?: ""
     val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
+    val sessionId = obj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+    val runtimeId = obj["runtimeId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
     val items = (obj["items"] as? JsonArray).orEmpty().mapNotNull { el ->
         val row = el as? JsonObject ?: return@mapNotNull null
         val id = row["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
@@ -67,6 +71,20 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
             updatedAt = row["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
         )
     }
+    val managedRuntimes = buildSet {
+        runtimeId?.takeIf(String::isNotBlank)?.let(::add)
+        (obj["managedRuntimeIds"] as? JsonArray).orEmpty().forEach { el ->
+            el.jsonPrimitive.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)?.let(::add)
+        }
+        items.forEach { it.runtimeId?.takeIf(String::isNotBlank)?.let(::add) }
+    }
+    val managedSessions = buildSet {
+        sessionId?.takeIf(String::isNotBlank)?.let(::add)
+        (obj["managedSessionIds"] as? JsonArray).orEmpty().forEach { el ->
+            el.jsonPrimitive.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)?.let(::add)
+        }
+        items.forEach { it.sessionId?.takeIf(String::isNotBlank)?.let(::add) }
+    }
     return HostBotSnapshotUi(
         revision = revision, enabled = enabled,
         allowApprovalDelegation = obj["allowApprovalDelegation"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -75,14 +93,68 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         availableAgents = (obj["availableAgents"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
         spawnMode = spawnMode, homeDir = homeDir,
         worktreeRoot = obj["worktreeRoot"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
-        sessionId = obj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
-        runtimeId = obj["runtimeId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        sessionId = sessionId,
+        runtimeId = runtimeId,
         status = status, soul = obj["soul"]?.jsonPrimitive?.contentOrNull ?: "",
         memory = obj["memory"]?.jsonPrimitive?.contentOrNull ?: "",
         runningCount = obj["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
-        needsYouCount = obj["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0, items = items,
+        needsYouCount = obj["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
+        items = items,
+        managedRuntimeIds = managedRuntimes,
+        managedSessionIds = managedSessions,
     )
 }
+
+internal fun isBotHomePath(path: String?, homeDir: String?): Boolean {
+    val normHome = homeDir?.trim()?.trimEnd('/', '\\').orEmpty()
+    if (normHome.isEmpty()) return false
+    val normPath = path?.trim()?.trimEnd('/', '\\').orEmpty()
+    if (normPath.isEmpty()) return false
+    return normPath == normHome || normPath.startsWith("$normHome/") || normPath.startsWith("$normHome\\")
+}
+
+internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
+    if (snap == null || !snap.enabled) return false
+    if (!snap.runtimeId.isNullOrBlank() && runtime.runtimeId == snap.runtimeId) return true
+    if (!snap.sessionId.isNullOrBlank() && runtime.sessionId == snap.sessionId) return true
+    if (snap.runtimeId == null && isBotHomePath(runtime.cwd, snap.homeDir)) return true
+    return false
+}
+
+internal fun isBotOwnedRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
+    if (snap == null) return false
+    if (runtime.runtimeId == snap.runtimeId || runtime.runtimeId in snap.managedRuntimeIds) return true
+    val sid = runtime.sessionId
+    val dirSid = runtime.directorySessionId
+    if (!sid.isNullOrBlank() && (sid == snap.sessionId || sid in snap.managedSessionIds)) return true
+    if (!dirSid.isNullOrBlank() && (dirSid == snap.sessionId || dirSid in snap.managedSessionIds)) return true
+    if (isBotHomePath(runtime.cwd, snap.homeDir)) return true
+    return snap.items.any { item ->
+        item.runtimeId == runtime.runtimeId ||
+            (!sid.isNullOrBlank() && item.sessionId == sid) ||
+            (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
+    }
+}
+
+internal fun isBotOwnedSession(sessionId: String?, cwd: String?, snap: HostBotSnapshotUi?): Boolean {
+    if (snap == null) return false
+    if (isBotHomePath(cwd, snap.homeDir)) return true
+    if (!sessionId.isNullOrBlank()) {
+        if (sessionId == snap.sessionId || sessionId in snap.managedSessionIds) return true
+        val rawTail = sessionId.substringAfter("codex-history:", sessionId)
+        if (rawTail != sessionId && (rawTail == snap.sessionId || rawTail in snap.managedSessionIds)) return true
+        if (snap.items.any { it.sessionId == sessionId || (rawTail != sessionId && it.sessionId == rawTail) }) return true
+    }
+    return false
+}
+
+internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {
+    if (snap == null || !snap.enabled) return null
+    if (snap.needsYouCount > 0 || snap.status == "needs_you") return "warning"
+    if (snap.runningCount > 0 || snap.status == "running") return "running"
+    return null
+}
+
 internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomUUID()}"): JsonObject =
     buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId) }
 internal fun buildHostBotOpenPayload(v: Int, reqId: String = "bot-open-${UUID.randomUUID()}", prompt: String? = null): JsonObject =
@@ -91,3 +163,15 @@ internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agent
     buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory); if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation) }
 internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}"): JsonObject =
     buildJsonObject { put("type", "host.bot.reset"); put("protocolVersion", v); put("requestId", reqId) }
+internal fun buildHostBotDismissPayload(
+    v: Int,
+    reqId: String = "bot-dis-${UUID.randomUUID()}",
+    itemId: String? = null,
+    clearCompleted: Boolean? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.item.dismiss")
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    if (!itemId.isNullOrBlank()) put("itemId", itemId)
+    if (clearCompleted != null) put("clearCompleted", clearCompleted)
+}

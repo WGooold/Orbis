@@ -6,7 +6,7 @@ import org.junit.Test
 
 class HostBotTest {
     @Test
-    fun negotiatesHostBotFeatureAndParsesSnapshot() {
+    fun negotiatesHostBotFeatureParsesManagedIdsAndIsolatesSessions() {
         val unnegotiated = buildJsonObject {
             put("type", "device.ready")
             put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v1") })
@@ -36,6 +36,8 @@ class HostBotTest {
             put("memory", "# Memory")
             put("runningCount", 1)
             put("needsYouCount", 1)
+            put("managedRuntimeIds", buildJsonArray { add("rt-bot-old") })
+            put("managedSessionIds", buildJsonArray { add("s-bot-old") })
             put("items", buildJsonArray {
                 add(buildJsonObject {
                     put("id", "item-1")
@@ -44,6 +46,7 @@ class HostBotTest {
                     put("cwd", "/repo/wt/item-1")
                     put("branch", "bot/fix-login")
                     put("agentKind", "codex")
+                    put("sessionId", "s-worker-1")
                     put("runtimeId", "rt-worker-1")
                     put("status", "needs_you")
                     put("createdAt", 1000L)
@@ -54,14 +57,43 @@ class HostBotTest {
         val parsed = parseHostBotSnapshot(snapJson)
         assertNotNull(parsed)
         assertEquals(4, parsed!!.revision)
-        assertEquals("codex", parsed.agentKind)
-        assertEquals(1, parsed.needsYouCount)
-        assertEquals(1, parsed.items.size)
-        assertEquals("rt-worker-1", parsed.items[0].runtimeId)
+        assertEquals("warning", botTabBadgeTone(parsed))
+        assertTrue("rt-bot-old" in parsed.managedRuntimeIds)
+        assertTrue("rt-worker-1" in parsed.managedRuntimeIds)
+        assertTrue("s-bot-old" in parsed.managedSessionIds)
 
-        val cfg = buildHostBotConfigurePayload(19, 4, "req-1", "claude", "S", "M")
-        assertEquals("host.bot.configure", cfg["type"]?.jsonPrimitive?.content)
-        assertEquals(4, cfg["expectedRevision"]?.jsonPrimitive?.int)
-        assertEquals("claude", cfg["agentKind"]?.jsonPrimitive?.content)
+        val rtBot = RuntimeSummary(runtimeId = "rt-bot", name = "Bot", cwd = "/tmp/bot/home", status = "idle", sessionId = "s-bot", agentKind = "codex")
+        val rtWorker = RuntimeSummary(runtimeId = "rt-worker-1", name = "Worker", cwd = "/repo/wt/item-1", status = "running", sessionId = "s-worker-1", agentKind = "codex")
+        val rtUser = RuntimeSummary(runtimeId = "rt-user", name = "User", cwd = "/repo/app", status = "idle", sessionId = "s-user", agentKind = "claude")
+
+        assertTrue(isBotMainRuntime(rtBot, parsed))
+        assertFalse(isBotMainRuntime(rtWorker, parsed))
+        assertTrue(isBotOwnedRuntime(rtBot, parsed))
+        assertTrue(isBotOwnedRuntime(rtWorker, parsed))
+        assertFalse(isBotOwnedRuntime(rtUser, parsed))
+
+        assertTrue(isBotOwnedSession("s-bot", "/tmp/bot/home", parsed))
+        assertTrue(isBotOwnedSession("codex-history:s-worker-1", "/repo/wt/item-1", parsed))
+        assertTrue(isBotOwnedSession("s-bot-old", "/other", parsed))
+        assertFalse(isBotOwnedSession("s-user", "/repo/app", parsed))
+
+        val state = RemoteState(
+            deviceId = "dev-1",
+            connection = RelayConnection.ONLINE,
+            botSnapshot = parsed,
+            runtimes = mapOf("rt-bot" to rtBot, "rt-worker-1" to rtWorker, "rt-user" to rtUser),
+            homeSnapshot = listOf(
+                HomeRuntimeCard(rtBot, "Bot", false),
+                HomeRuntimeCard(rtWorker, "Worker", true),
+                HomeRuntimeCard(rtUser, "User", false),
+            ),
+        )
+        assertEquals(listOf("rt-user"), state.homeCards.map { it.runtime.runtimeId })
+        val restorer = LastSessionRestorer()
+        assertNull(restorer.next(state, LastSession("dev-1", "rt-bot", "s-bot")))
+
+        val dismissReq = buildHostBotDismissPayload(19, "req-d", itemId = "item-1", clearCompleted = null)
+        assertEquals("host.bot.item.dismiss", dismissReq["type"]?.jsonPrimitive?.content)
+        assertEquals("item-1", dismissReq["itemId"]?.jsonPrimitive?.content)
     }
 }

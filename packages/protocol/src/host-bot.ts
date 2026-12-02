@@ -54,6 +54,8 @@ export const HostBotSnapshotSchema = z.strictObject({
   runningCount: z.number().int().nonnegative().max(1024),
   needsYouCount: z.number().int().nonnegative().max(1024),
   items: z.array(BotDispatchItemSchema).max(64),
+  managedRuntimeIds: z.array(z.string().min(1).max(128)).max(256).optional(),
+  managedSessionIds: z.array(z.string().min(1).max(256)).max(256).optional(),
 });
 export type HostBotSnapshot = z.infer<typeof HostBotSnapshotSchema>;
 

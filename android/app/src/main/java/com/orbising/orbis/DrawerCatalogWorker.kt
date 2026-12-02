@@ -35,7 +35,7 @@ internal class DrawerCatalogRequest(val state: RemoteState?, val language: AppLa
         state?.hostId == other.state?.hostId && language == other.language && filter == other.filter
 
     override fun equals(other: Any?): Boolean = other is DrawerCatalogRequest && sameView(other) && prepared === other.prepared &&
-        state?.hostName == other.state?.hostName && state?.sessions === other.state?.sessions &&
+        state?.hostName == other.state?.hostName && state?.botSnapshot == other.state?.botSnapshot && state?.sessions === other.state?.sessions &&
         state?.runtimes === other.state?.runtimes && state?.sessionGraphs === other.state?.sessionGraphs &&
         state?.catalogQuery === other.state?.catalogQuery &&
         state?.conversations === other.state?.conversations && state?.ledger === other.state?.ledger
@@ -44,9 +44,15 @@ internal class DrawerCatalogRequest(val state: RemoteState?, val language: AppLa
 }
 
 /** Published results retain identity, never an old full conversation/graph snapshot. */
-internal data class DrawerCatalogIdentity(val hostId: String?, val language: AppLanguage, val filter: DrawerCatalogFilter) {
+internal data class DrawerCatalogIdentity(
+    val hostId: String?,
+    val language: AppLanguage,
+    val filter: DrawerCatalogFilter,
+    val botRevision: Int? = null,
+) {
     fun matches(request: DrawerCatalogRequest): Boolean =
-        hostId == request.state?.hostId && language == request.language && filter == request.filter
+        hostId == request.state?.hostId && language == request.language && filter == request.filter &&
+            botRevision == request.state?.botSnapshot?.revision
 }
 
 internal data class DrawerHostSection(val hostId: String, val hostName: String, val directories: List<CachedDirectoryGroup>)
@@ -83,11 +89,15 @@ internal class DrawerCatalogWorker(
         val options = codexProviderOptions(tree, filter.currentProvider, agent.key, request.language,
             facets?.providers.orEmpty(), facets?.unknownProvider == true)
         val provider = filter.requestedProvider.takeIf { key -> options.any { it.key == key } } ?: CURRENT_CODEX_PROVIDER
+        val botSnap = request.state?.botSnapshot
         val sections = tree.mapNotNull { host ->
             val directories = host.directories.mapNotNull { directory ->
+                if (isBotHomePath(directory.cwd, botSnap?.homeDir)) return@mapNotNull null
                 val matchesPath = filter.query.isEmpty() || directory.cwd.contains(filter.query, ignoreCase = true)
                 val sessions = directory.sessions.filter { row ->
-                    (row.catalogEntry?.agentKind?.let { filter.enabledAgentKinds?.contains(it) != false } ?: true) &&
+                    !isBotOwnedSession(row.sessionId, row.cwd, botSnap) &&
+                        (row.runtimeId == null || request.state?.runtimes?.get(row.runtimeId)?.let { isBotOwnedRuntime(it, botSnap) } != true) &&
+                        (row.catalogEntry?.agentKind?.let { filter.enabledAgentKinds?.contains(it) != false } ?: true) &&
                         agent.matches(row) && row.isArchived == filter.archived &&
                         (!agent.hasProviderFilter || host.hostId != request.state?.hostId ||
                             matchesCodexProvider(row, provider, filter.hostProvider)) &&
@@ -98,7 +108,7 @@ internal class DrawerCatalogWorker(
             directories.takeIf { it.isNotEmpty() }?.let { DrawerHostSection(host.hostId, host.hostname, it) }
         }
         val content = if (old != null && old.content.sections == sections) old.content else DrawerCatalogContent(sections)
-        DrawerCatalogProjection(DrawerCatalogIdentity(request.state?.hostId, request.language, filter), options, provider, content)
+        DrawerCatalogProjection(DrawerCatalogIdentity(request.state?.hostId, request.language, filter, request.state?.botSnapshot?.revision), options, provider, content)
             .also { previousTree = tree; previous = it; previousQuery = request.state?.catalogQuery }
     }
 }

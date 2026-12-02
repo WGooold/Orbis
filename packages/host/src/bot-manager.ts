@@ -40,6 +40,8 @@ const execFileAsync = promisify(execFile);
 const LEDGER_FILE = "orbis-bot.json";
 const INTERNAL_STATE_FILE = "internal-state.json";
 const MAX_ITEMS = 64;
+const MAX_RETIRED_IDS = 64;
+const MAX_MANAGED_IDS = 256;
 const MAX_PENDING_NOTICES = 32;
 const MAX_QUEUED_DISPATCHES = 32;
 const MAX_ACTIVE_WAITS = 16;
@@ -120,6 +122,8 @@ type PersistedBotInternalState = {
   itemMeta: Record<string, PersistedItemMeta>;
   queuedDispatches: QueuedDispatchSpec[];
   waits: PersistedBotWait[];
+  retiredBotSessionIds: string[];
+  retiredBotRuntimeIds: string[];
 };
 
 type CascadeResult = {
@@ -386,7 +390,23 @@ export class BotManager {
               Boolean(w && typeof w.id === "string" && typeof w.prompt === "string" && typeof w.deadlineAt === "number"),
           ).slice(0, MAX_ACTIVE_WAITS)
         : [];
-      this.#internalCache = { version: 1, forgotten, pendingNotices, deliveredBaseline, itemMeta, queuedDispatches, waits };
+      const retiredBotSessionIds = Array.isArray(raw.retiredBotSessionIds)
+        ? [...new Set(raw.retiredBotSessionIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0))].slice(-MAX_RETIRED_IDS)
+        : [];
+      const retiredBotRuntimeIds = Array.isArray(raw.retiredBotRuntimeIds)
+        ? [...new Set(raw.retiredBotRuntimeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0))].slice(-MAX_RETIRED_IDS)
+        : [];
+      this.#internalCache = {
+        version: 1,
+        forgotten,
+        pendingNotices,
+        deliveredBaseline,
+        itemMeta,
+        queuedDispatches,
+        waits,
+        retiredBotSessionIds,
+        retiredBotRuntimeIds,
+      };
     } catch {
       this.#internalCache = {
         version: 1,
@@ -396,6 +416,8 @@ export class BotManager {
         itemMeta: {},
         queuedDispatches: [],
         waits: [],
+        retiredBotSessionIds: [],
+        retiredBotRuntimeIds: [],
       };
     }
     return this.#internalCache;
@@ -738,7 +760,7 @@ export class BotManager {
   }
 
   async read(): Promise<HostBotSnapshot> {
-    const ledger = await this.#loadLedger();
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const { soul, memory } = await this.#readHomeFiles();
     const availableAgents = [...(this.#callbacks?.availableAgents() ?? [])];
     const agentKind = this.#resolveAgentKind(ledger, availableAgents);
@@ -752,6 +774,20 @@ export class BotManager {
         : runningCount > 0 || ownStatus === "running"
           ? "running"
           : "idle";
+    const runtimeIds = new Set<string>();
+    const sessionIds = new Set<string>();
+    if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
+    if (ledger.sessionId) sessionIds.add(ledger.sessionId);
+    for (const id of internal.retiredBotRuntimeIds) {
+      if (id) runtimeIds.add(id);
+    }
+    for (const id of internal.retiredBotSessionIds) {
+      if (id) sessionIds.add(id);
+    }
+    for (const item of ledger.items) {
+      if (item.runtimeId) runtimeIds.add(item.runtimeId);
+      if (item.sessionId) sessionIds.add(item.sessionId);
+    }
     return {
       revision: ledger.revision,
       enabled: ledger.enabled,
@@ -770,6 +806,8 @@ export class BotManager {
       runningCount,
       needsYouCount,
       items: ledger.items.slice(0, MAX_ITEMS).map((i) => ({ ...i })),
+      managedRuntimeIds: [...runtimeIds].slice(0, MAX_MANAGED_IDS),
+      managedSessionIds: [...sessionIds].slice(0, MAX_MANAGED_IDS),
     };
   }
 
@@ -805,7 +843,19 @@ export class BotManager {
       ledger.name = patch.name.trim().slice(0, 128);
       changed = true;
     }
+    let outgoingToClose: { runtimeId: string; agentKind: AgentKind | null; sessionId: string | null } | undefined;
     if (patch.agentKind !== undefined && patch.agentKind !== ledger.agentKind) {
+      const oldSessionId = ledger.sessionId;
+      const oldRuntimeId = ledger.runtimeId;
+      const oldAgentKind = ledger.agentKind;
+      if (oldSessionId) {
+        this.#lastOwnerPrompts.delete(oldSessionId);
+        internal.retiredBotSessionIds = [...new Set([...internal.retiredBotSessionIds, oldSessionId])].slice(-MAX_RETIRED_IDS);
+      }
+      if (oldRuntimeId) {
+        internal.retiredBotRuntimeIds = [...new Set([...internal.retiredBotRuntimeIds, oldRuntimeId])].slice(-MAX_RETIRED_IDS);
+        outgoingToClose = { runtimeId: oldRuntimeId, agentKind: oldAgentKind, sessionId: oldSessionId };
+      }
       ledger.agentKind = patch.agentKind;
       ledger.sessionId = null;
       ledger.runtimeId = null;
@@ -839,6 +889,9 @@ export class BotManager {
     if (internalChanged) {
       await this.#saveInternalState(internal);
     }
+    if (outgoingToClose && this.#callbacks?.closeRuntime) {
+      await this.#callbacks.closeRuntime(outgoingToClose).catch(() => false);
+    }
     const snapshot = await this.read();
     this.#notify(snapshot);
     return { status: "applied", snapshot };
@@ -849,14 +902,30 @@ export class BotManager {
     if (ledger.sessionId === null && ledger.runtimeId === null) {
       return { status: "unchanged", snapshot: await this.read() };
     }
-    if (ledger.sessionId) this.#lastOwnerPrompts.delete(ledger.sessionId);
+    const oldSessionId = ledger.sessionId;
+    const oldRuntimeId = ledger.runtimeId;
+    const oldAgentKind = ledger.agentKind;
+    if (oldSessionId) this.#lastOwnerPrompts.delete(oldSessionId);
     ledger.sessionId = null;
     ledger.runtimeId = null;
     ledger.revision += 1;
     await this.#saveLedger(ledger);
     const internal = await this.#loadInternalState();
     internal.deliveredBaseline = null;
+    if (oldSessionId) {
+      internal.retiredBotSessionIds = [...new Set([...internal.retiredBotSessionIds, oldSessionId])].slice(-MAX_RETIRED_IDS);
+    }
+    if (oldRuntimeId) {
+      internal.retiredBotRuntimeIds = [...new Set([...internal.retiredBotRuntimeIds, oldRuntimeId])].slice(-MAX_RETIRED_IDS);
+    }
     await this.#saveInternalState(internal);
+    if (oldRuntimeId && this.#callbacks?.closeRuntime) {
+      await this.#callbacks.closeRuntime({
+        runtimeId: oldRuntimeId,
+        agentKind: oldAgentKind,
+        sessionId: oldSessionId,
+      }).catch(() => false);
+    }
     const snapshot = await this.read();
     this.#notify(snapshot);
     return { status: "applied", snapshot };
@@ -981,12 +1050,24 @@ export class BotManager {
     ledger.runtimeId = activated.runtimeId;
     ledger.revision += 1;
     await this.#saveLedger(ledger);
+    let internalDirty = false;
+    if (activated.runtimeId && internal.retiredBotRuntimeIds.includes(activated.runtimeId)) {
+      internal.retiredBotRuntimeIds = internal.retiredBotRuntimeIds.filter((id) => id !== activated.runtimeId);
+      internalDirty = true;
+    }
     if (activated.sessionId) {
+      if (internal.retiredBotSessionIds.includes(activated.sessionId)) {
+        internal.retiredBotSessionIds = internal.retiredBotSessionIds.filter((id) => id !== activated.sessionId);
+        internalDirty = true;
+      }
       if (rawPrompt) this.#lastOwnerPrompts.set(activated.sessionId, rawPrompt);
       if (startedFreshSession || rawPrompt !== undefined || !internal.deliveredBaseline || internal.deliveredBaseline.sessionId !== activated.sessionId) {
         internal.deliveredBaseline = await this.#captureBaseline(activated.sessionId, ledger);
-        await this.#saveInternalState(internal);
+        internalDirty = true;
       }
+    }
+    if (internalDirty) {
+      await this.#saveInternalState(internal);
     }
     if (cb.runtimeStatus(ledger.runtimeId, ledger.sessionId) === "idle" && !rawPrompt) {
       await this.#flushPendingNotices(ledger);
@@ -1342,11 +1423,13 @@ export class BotManager {
     pendingPrompt?: string | null;
     lastAssistantSummary?: string | null;
   }): Promise<void> {
-    const ledger = await this.#loadLedger();
+    const [ledger, internalForOwn] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const isRetiredOwn = internalForOwn.retiredBotRuntimeIds.includes(update.runtimeId)
+      || Boolean(update.sessionId && internalForOwn.retiredBotSessionIds.includes(update.sessionId));
     if (
       ledger.runtimeId === update.runtimeId
       || (update.sessionId && ledger.sessionId === update.sessionId)
-      || (update.cwd === this.#homeDir && !ledger.runtimeId)
+      || (!isRetiredOwn && update.cwd === this.#homeDir && !ledger.runtimeId)
     ) {
       let ledgerMutated = false;
       if (update.sessionId && !ledger.sessionId) {
@@ -1507,8 +1590,14 @@ export class BotManager {
         cb.listSessions(),
         this.#discoverRepositories(ledger),
       ]);
+      const retiredRt = new Set(internal.retiredBotRuntimeIds);
+      const retiredSess = new Set(internal.retiredBotSessionIds);
       const externalSessions = sessions.filter(
-        (s) => s.cwd !== this.#homeDir && (!ledger.runtimeId || s.runtimeId !== ledger.runtimeId),
+        (s) =>
+          s.cwd !== this.#homeDir
+          && (!ledger.runtimeId || s.runtimeId !== ledger.runtimeId)
+          && (!s.runtimeId || !retiredRt.has(s.runtimeId))
+          && !retiredSess.has(s.sessionId),
       );
       const approvals = cb.listApprovals
         ? (await cb.listApprovals({})).filter((a) => !ledger.runtimeId || a.runtimeId !== ledger.runtimeId)

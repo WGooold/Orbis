@@ -318,6 +318,9 @@ struct NavigationScreenSnapshot: Equatable {
     let pairing: Bool
     let error: String?
     let feedback: FeedbackState
+    let supportsHostBot: Bool
+    let botSnapshot: HostBotSnapshotUi?
+    let botBusy: Bool
     var source: HostConnection { target.owner }
     var actionContext: ChatActionContext { target }
     @MainActor init(store: OrbisStore) {
@@ -327,6 +330,7 @@ struct NavigationScreenSnapshot: Equatable {
         selectedHostId = store.selectedHostId; selectedRuntimeId = store.selectedRuntimeId
         runtimeIdentity = store.selectedRuntime == nil ? nil : target.identity
         activationRevision = store.activationRevision; pairing = store.isPairing; error = store.errorMessage; feedback = store.feedback
+        supportsHostBot = store.supportsHostBot; botSnapshot = store.botSnapshot; botBusy = store.botBusy
     }
 }
 

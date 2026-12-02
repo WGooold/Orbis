@@ -135,6 +135,9 @@ class HostController : public QObject {
     /** HOST-STAR-01: GitHub Star state ("checking", "notStarred", "web", "starring", "starred"). */
     Q_PROPERTY(QString githubStarState READ githubStarState NOTIFY githubStarChanged)
     Q_PROPERTY(bool githubStarPromptVisible READ githubStarPromptVisible NOTIFY githubStarChanged)
+    Q_PROPERTY(bool githubStarPromptCompleted READ githubStarPromptCompleted NOTIFY githubStarChanged)
+    Q_PROPERTY(QString githubStarNotice READ githubStarNotice NOTIFY githubStarChanged)
+    Q_PROPERTY(bool githubStarHeaderVisible READ githubStarHeaderVisible NOTIFY githubStarChanged)
     Q_PROPERTY(QVariantMap resourceSnapshot READ resourceSnapshot NOTIFY resourcesChanged)
     Q_PROPERTY(bool resourcesLoading READ resourcesLoading NOTIFY resourcesChanged)
     Q_PROPERTY(bool resourceActionBusy READ resourceActionBusy NOTIFY resourcesChanged)
@@ -249,6 +252,12 @@ public:
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
     QString githubStarState() const { return m_githubStarState; }
     bool githubStarPromptVisible() const { return m_githubStarPromptVisible; }
+    bool githubStarPromptCompleted() const { return m_githubStarPromptCompleted; }
+    QString githubStarNotice() const { return m_githubStarNotice; }
+    bool githubStarHeaderVisible() const {
+        return m_githubStarState == "notStarred" || m_githubStarState == "web" || m_githubStarState == "starring"
+            || (m_githubStarState == "starred" && m_githubStarStarredInSession);
+    }
     QVariantMap resourceSnapshot() const { return m_resourceSnapshot; }
     bool resourcesLoading() const { return m_resourcesReadPending; }
     bool resourceActionBusy() const { return m_resourceActionPending > 0; }
@@ -351,9 +360,11 @@ public:
     void deferStartup() { m_deferStartup = true; }
     Q_INVOKABLE void openDownloads();
     Q_INVOKABLE void openDataDirectory();
-    Q_INVOKABLE void starOnGitHub();
+    Q_INVOKABLE void starOnGitHub(bool fromPrompt = false);
+    Q_INVOKABLE void openGitHubRepo();
     Q_INVOKABLE void dismissGitHubStarPrompt();
     Q_INVOKABLE void deferGitHubStarPrompt();
+    Q_INVOKABLE void dismissGitHubStarNotice();
     Q_INVOKABLE void refreshResources(bool force = false);
     Q_INVOKABLE void runResourceAction(const QVariantMap &action);
     Q_INVOKABLE void clearResourceError();
@@ -487,6 +498,7 @@ private:
     void evaluateHostUpdatePrompt();
     void checkGitHubStarred();
     void evaluateGitHubStarPrompt();
+    void showGitHubStarNotice(const QString &text);
     void refreshDeviceUpdateIndicators();
     /** 开始/更新/结束一次下载进度（`total <= 0` 表示总大小未知）。 */
     void setDownload(const QString &label, qint64 received, qint64 total);
@@ -616,10 +628,15 @@ private:
     static inline GitHubStarRunner s_githubStarRunner;
     std::function<bool(const QUrl &)> m_githubUrlOpener;
     QThreadPool m_githubStarPool;
+    QTimer m_githubStarNoticeTimer;
+    QTimer m_githubStarPromptCompleteTimer;
     QString m_githubStarState = QStringLiteral("checking");
-    bool m_githubStarCheckStarted = false;
+    QString m_githubStarNotice;
+    bool m_githubStarCheckInFlight = false;
     bool m_githubStarPromptVisible = false;
+    bool m_githubStarPromptCompleted = false;
     bool m_githubStarPromptDismissed = false;
+    bool m_githubStarStarredInSession = false;
     QVariantMap m_resourceSnapshot;
     QString m_resourceError;
     bool m_resourcesReadPending = false;

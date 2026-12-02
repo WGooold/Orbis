@@ -114,6 +114,19 @@ describe("desktop command lanes", () => {
     apply.release(); stop.release(); detect.release(); await lanes.drain();
   });
 
+  it("runs GitHub Star commands immediately without waiting behind detect or blocking start", async () => {
+    expect(desktopCommandLane("github.star.check")).toBe("githubStar");
+    expect(desktopCommandLane("github.star.put")).toBe("githubStar");
+    const lanes = new DesktopCommandLanes(); const log: string[] = [];
+    const detect = gate(log, "detect"); const star = gate(log, "star"); const start = gate(log, "start");
+    void lanes.enqueue("detect", detect.task);
+    void lanes.enqueue("github.star.put", star.task);
+    void lanes.enqueue("start", start.task);
+    await settle();
+    expect(star.started() && start.started()).toBe(true);
+    star.release(); start.release(); detect.release(); await lanes.drain();
+  });
+
   it("keeps running later commands after one fails", async () => {
     const lanes = new DesktopCommandLanes(); const log: string[] = [];
     void lanes.enqueue("rename", async () => { throw new Error("rejected"); });

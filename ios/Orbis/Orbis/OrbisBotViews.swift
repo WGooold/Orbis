@@ -1,122 +1,17 @@
 import SwiftUI
 
-struct OrbisBotHomeCard: View {
-    @ObservedObject var store: OrbisStore
-    let onOpenRuntime: (RuntimeSummary) -> Void
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.orbisAppearance) private var appearance
-    @State private var settingsOpen = false
-    @State private var pendingOpenRuntimeId: String?
+struct OrbisBotStatusDot: View {
+    let status: String
+    let palette: OrbisPalette
 
     var body: some View {
-        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let snap = store.botSnapshot
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Button {
-                    if let rid = snap?.runtimeId, let rt = store.runtimes.first(where: { $0.runtimeId == rid }) {
-                        onOpenRuntime(rt)
-                    } else {
-                        store.openHostBot { rid in
-                            guard let rid else { return }
-                            if let rt = store.runtimes.first(where: { $0.runtimeId == rid }) {
-                                pendingOpenRuntimeId = nil
-                                onOpenRuntime(rt)
-                            } else {
-                                pendingOpenRuntimeId = rid
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        botDot(status: snap?.status ?? "idle", palette: palette)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(snap?.name ?? L10n.tr("电脑总管"))
-                                .font(.orbisBody(.semibold))
-                                .foregroundStyle(palette.text)
-                                .lineLimit(1)
-                            Text(statusSummary(snap))
-                                .font(.orbisLabel())
-                                .monospacedDigit()
-                                .foregroundStyle(snap?.status == "needs_you" || (snap?.needsYouCount ?? 0) > 0 ? palette.warning : palette.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.botBusy)
-                .accessibilityIdentifier("orbis-bot-open")
-
-                OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("总管设置"), compact: true) {
-                    store.refreshHostBot()
-                    settingsOpen = true
-                }
-                .accessibilityIdentifier("orbis-bot-settings")
-            }
-
-            if let items = snap?.items, !items.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(items.prefix(4)) { item in
-                        Button {
-                            if let rid = item.runtimeId, let rt = store.runtimes.first(where: { $0.runtimeId == rid }) {
-                                onOpenRuntime(rt)
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                botDot(status: item.status, palette: palette)
-                                Text(item.title)
-                                    .font(.orbisLabel())
-                                    .foregroundStyle(palette.text)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(item.status == "needs_you" ? L10n.tr("等待审批") : item.status == "running" ? L10n.tr("运行中") : item.agentKind)
-                                    .font(.orbisCaption())
-                                    .foregroundStyle(item.status == "needs_you" ? palette.warning : palette.secondary)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 48)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("orbis-bot-item-\(item.id)")
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.lift))
-            }
-        }
-        .neuSurface(inset: false, radius: OrbisRadius.card, padding: 16)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("orbis-bot-card")
-        .sheet(isPresented: $settingsOpen) {
-            OrbisBotSettingsSheet(store: store)
-        }
-        .onChange(of: store.runtimes) { _, runtimes in
-            if let pending = pendingOpenRuntimeId, let rt = runtimes.first(where: { $0.runtimeId == pending }) {
-                pendingOpenRuntimeId = nil
-                onOpenRuntime(rt)
-            }
-        }
-        .task(id: store.connection == .secured && store.supportsHostBot) {
-            if store.connection == .secured && store.supportsHostBot && store.botSnapshot == nil {
-                store.refreshHostBot()
-            }
-        }
-    }
-
-    private func statusSummary(_ snap: HostBotSnapshotUi?) -> String {
-        guard let snap else { return L10n.tr("空闲") }
-        if snap.needsYouCount > 0 { return L10n.tr("{0} 个等待审批", "\(snap.needsYouCount)") }
-        if snap.runningCount > 0 { return L10n.tr("{0} 个运行中", "\(snap.runningCount)") }
-        if snap.status == "running" { return L10n.tr("运行中") }
-        return snap.agentKind ?? L10n.tr("空闲")
-    }
-
-    @ViewBuilder
-    private func botDot(status: String, palette: OrbisPalette) -> some View {
-        let color = status == "needs_you" ? palette.warning : status == "running" || status == "completed" ? palette.success : status == "failed" ? palette.error : palette.faint
+        let color = status == "needs_you"
+            ? palette.warning
+            : (status == "running" || status == "completed")
+                ? palette.success
+                : status == "failed"
+                    ? palette.error
+                    : palette.faint
         ZStack {
             if status == "idle" || status == "offline" {
                 Circle().stroke(color, lineWidth: 1.5).frame(width: 8, height: 8)
@@ -125,6 +20,433 @@ struct OrbisBotHomeCard: View {
             }
         }
         .frame(width: 16, height: 16)
+    }
+}
+
+func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
+    guard let snap else { return L10n.tr("空闲") }
+    if snap.needsYouCount > 0 { return L10n.tr("{0} 个等待审批", "\(snap.needsYouCount)") }
+    if snap.runningCount > 0 { return L10n.tr("在途任务 {0} 项", "\(snap.runningCount)") }
+    if snap.status == "running" { return L10n.tr("运行中") }
+    return snap.agentKind ?? L10n.tr("空闲")
+}
+
+struct OrbisBotTopBar: View {
+    @ObservedObject var store: OrbisStore
+    let runtime: RuntimeSummary?
+    let onHistory: (() -> Void)?
+    let onDownloads: () -> Void
+    let onOpenSettings: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let snap = store.botSnapshot
+        let kind = snap?.agentKind ?? runtime?.agentKind
+        OrbisHeader {
+            EmptyView()
+        } title: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    OrbisBotStatusDot(status: snap?.status ?? runtime?.status ?? "idle", palette: palette)
+                    Text(snap?.name ?? L10n.tr("电脑总管"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    if let kind, !kind.isEmpty {
+                        Button(action: onOpenSettings) {
+                            HStack(spacing: 4) {
+                                AgentEmblem(kind: kind, size: 14, recessed: false)
+                                Text(agentTitle(kind))
+                                    .font(.orbisCaption(.medium))
+                                    .foregroundStyle(palette.agent(kind))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.lift))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("orbis-bot-agent-pill")
+                    }
+                }
+                if let runtime {
+                    RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle)
+                } else {
+                    Text(orbisBotStatusSummary(snap))
+                        .font(.orbisCaption())
+                        .monospacedDigit()
+                        .foregroundStyle((snap?.needsYouCount ?? 0) > 0 || snap?.status == "needs_you" ? palette.warning : palette.secondary)
+                        .lineLimit(1)
+                }
+            }
+        } trailing: {
+            HStack(spacing: 4) {
+                if store.activeConnection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                    OrbisIconButton(
+                        symbol: wsState.isOpen ? "folder.fill" : "folder",
+                        label: L10n.tr("共享工作区"),
+                        tint: wsState.isOpen ? palette.agent(kind) : nil
+                    ) {
+                        wsState.toggle()
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if wsState.hasUnreadTurnBadge && !wsState.isOpen {
+                            Circle()
+                                .fill(palette.agent(kind))
+                                .frame(width: 8, height: 8)
+                                .offset(x: -8, y: 8)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .accessibilityIdentifier("orbis-bot-shared-workspace")
+                }
+                if let onHistory {
+                    OrbisIconButton(symbol: "clock.arrow.circlepath", label: L10n.tr("历史与分支"), action: onHistory)
+                }
+                OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
+                    .accessibilityIdentifier("orbis-bot-downloads")
+                OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("总管设置"), action: onOpenSettings)
+                    .disabled(store.connection != .secured)
+                    .accessibilityIdentifier("orbis-bot-settings")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-topbar")
+    }
+}
+
+struct OrbisBotTaskStrip: View {
+    @ObservedObject var store: OrbisStore
+    let onOpenItem: (BotDispatchItemUi) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    @State private var expanded = false
+    @State private var lastNeedsYou = 0
+
+    var body: some View {
+        let snap = store.botSnapshot
+        let items = snap?.items ?? []
+        if items.isEmpty {
+            EmptyView()
+        } else {
+            let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+            let needsYou = snap?.needsYouCount ?? 0
+            let activeCount = items.filter { $0.status == "running" || $0.status == "needs_you" }.count
+            let finishedCount = items.filter { $0.status == "completed" || $0.status == "failed" }.count
+            let summaryText: String = {
+                if needsYou > 0 { return L10n.tr("{0} 个等待审批", "\(needsYou)") }
+                if activeCount > 0 { return L10n.tr("在途任务 {0} 项", "\(activeCount)") }
+                return L10n.tr("已完成 {0} 项", "\(finishedCount)")
+            }()
+            let headerStatus: String = {
+                if needsYou > 0 { return "needs_you" }
+                if activeCount > 0 { return "running" }
+                if items.contains(where: { $0.status == "failed" }) { return "failed" }
+                return "completed"
+            }()
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .orbisCollapse) { expanded.toggle() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            OrbisBotStatusDot(status: headerStatus, palette: palette)
+                            Text(summaryText)
+                                .font(.orbisLabel(.medium))
+                                .monospacedDigit()
+                                .foregroundStyle(needsYou > 0 ? palette.warning : palette.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                        }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(expanded ? L10n.tr("收起任务列表") : L10n.tr("展开任务列表"))
+                    .accessibilityIdentifier("orbis-bot-task-strip-header")
+
+                    if finishedCount > 0 {
+                        Button {
+                            store.dismissHostBotItem(clearCompleted: true)
+                        } label: {
+                            Text(L10n.tr("清理已完成"))
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-clear-completed")
+                    }
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : .orbisCollapse) { expanded.toggle() }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.secondary)
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                            .frame(width: 28, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 12)
+
+                OrbisCollapse(expanded: expanded) {
+                    ScrollView {
+                        VStack(spacing: 4) {
+                            ForEach(items) { item in
+                                let canOpen = (item.runtimeId != nil && store.runtimes.contains(where: { $0.runtimeId == item.runtimeId })) || (item.sessionId?.isEmpty == false)
+                                let statusLine: String = {
+                                    if item.status == "needs_you" { return item.pendingPrompt ?? L10n.tr("等待审批") }
+                                    if item.status == "running" { return L10n.tr("运行中") }
+                                    if let sum = item.summary, !sum.isEmpty { return sum }
+                                    return item.agentKind
+                                }()
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if canOpen { onOpenItem(item) }
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            OrbisBotStatusDot(status: item.status, palette: palette)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                HStack(spacing: 6) {
+                                                    Text(item.title)
+                                                        .font(.orbisLabel())
+                                                        .foregroundStyle(palette.text)
+                                                        .lineLimit(1)
+                                                    Spacer(minLength: 4)
+                                                    Text(item.agentKind)
+                                                        .font(.orbisCaption())
+                                                        .foregroundStyle(palette.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                                Text(statusLine)
+                                                    .font(.orbisCaption())
+                                                    .foregroundStyle(item.status == "needs_you" ? palette.warning : item.status == "failed" ? palette.error : palette.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!canOpen)
+
+                                    OrbisIconButton(symbol: "xmark", label: L10n.tr("移除任务记录"), size: 28) {
+                                        store.dismissHostBotItem(itemId: item.id)
+                                    }
+                                    .orbisNested()
+                                    .disabled(store.connection != .secured)
+                                    .accessibilityIdentifier("orbis-bot-dismiss-\(item.id)")
+                                }
+                                .padding(.leading, 10)
+                                .padding(.trailing, 4)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.lift))
+                                .accessibilityIdentifier("orbis-bot-item-\(item.id)")
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                    }
+                    .frame(maxHeight: 220)
+                }
+            }
+            .neuSurface(inset: false, radius: 14, intensity: 0.45)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 6)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("orbis-bot-task-strip")
+            .onAppear {
+                if needsYou > 0 { expanded = true }
+                lastNeedsYou = needsYou
+            }
+            .onChange(of: needsYou) { _, next in
+                if next > lastNeedsYou && next > 0 {
+                    withAnimation(reduceMotion ? nil : .orbisCollapse) { expanded = true }
+                }
+                lastNeedsYou = next
+            }
+        }
+    }
+}
+
+struct OrbisBotWorkspaceView: View {
+    @ObservedObject var store: OrbisStore
+    let onHistory: () -> Void
+    let onDownloads: () -> Void
+    let onOpenFilePreview: (UUID) -> Void
+    let onOpenWorkerItem: (BotDispatchItemUi) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @State private var settingsOpen = false
+    @State private var autoWokenSessionId: String?
+    @State private var coldInput = ""
+    @FocusState private var coldFocused: Bool
+
+    private var activeBotRuntime: RuntimeSummary? {
+        store.runtimes.first { isBotMainRuntime($0, snapshot: store.botSnapshot) }
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let snap = store.botSnapshot
+        Group {
+            if let rt = activeBotRuntime,
+               store.selectedRuntimeId == rt.runtimeId,
+               let chat = ChatView(
+                   model: store.chatScreens,
+                   onBack: {},
+                   onHistory: onHistory,
+                   onDownloads: onDownloads,
+                   onReturnToNewSession: {},
+                   customTopBar: AnyView(
+                       VStack(spacing: 0) {
+                           OrbisBotTopBar(
+                               store: store,
+                               runtime: rt,
+                               onHistory: onHistory,
+                               onDownloads: onDownloads,
+                               onOpenSettings: {
+                                   store.refreshHostBot()
+                                   settingsOpen = true
+                               }
+                           )
+                           OrbisBotTaskStrip(store: store, onOpenItem: onOpenWorkerItem)
+                       }
+                   )
+               ) {
+                chat
+                    .environment(\.orbisIsBotMainChat, true)
+                    .environment(\.openChatFilePreview, onOpenFilePreview)
+                    .id(store.chatScreens.navigation.target.pageIdentity)
+            } else {
+                coldShell(palette: palette, snap: snap)
+            }
+        }
+        .sheet(isPresented: $settingsOpen) {
+            OrbisBotSettingsSheet(store: store)
+        }
+        .task(id: "\(store.selectedHostId ?? "")|\(store.connection == .secured)|\(store.supportsHostBot)") {
+            if store.connection == .secured && store.supportsHostBot && store.botSnapshot == nil {
+                store.refreshHostBot()
+            }
+        }
+        .onChange(of: snap?.sessionId, initial: true) { _, sid in
+            guard let sid, !sid.isEmpty else {
+                autoWokenSessionId = nil
+                return
+            }
+            attemptAutoWake(sessionId: sid)
+        }
+        .onChange(of: store.connection) { _, _ in
+            if let sid = snap?.sessionId, !sid.isEmpty {
+                attemptAutoWake(sessionId: sid)
+            }
+        }
+        .onChange(of: activeBotRuntime?.runtimeId, initial: true) { _, rid in
+            if let rid, store.selectedRuntimeId != rid {
+                store.selectRuntime(rid)
+            }
+        }
+    }
+
+    private func attemptAutoWake(sessionId: String) {
+        guard store.connection == .secured,
+              store.botSnapshot?.enabled != false,
+              activeBotRuntime == nil,
+              !store.botBusy,
+              autoWokenSessionId != sessionId else { return }
+        autoWokenSessionId = sessionId
+        store.openHostBot(prompt: nil) { rid in
+            if let rid { store.selectRuntime(rid) }
+        }
+    }
+
+    @ViewBuilder
+    private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
+        let waking = store.botBusy || (store.connection == .secured && (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil)
+        let trimmed = coldInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = store.connection == .secured && !store.botBusy && !trimmed.isEmpty && snap?.enabled != false
+
+        VStack(spacing: 0) {
+            OrbisBotTopBar(
+                store: store,
+                runtime: nil,
+                onHistory: nil,
+                onDownloads: onDownloads,
+                onOpenSettings: {
+                    store.refreshHostBot()
+                    settingsOpen = true
+                }
+            )
+            OrbisBotTaskStrip(store: store, onOpenItem: onOpenWorkerItem)
+
+            Spacer(minLength: 24)
+            VStack(spacing: 12) {
+                if waking {
+                    ProgressView()
+                    Text(L10n.tr("正在唤醒电脑总管…"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Image(systemName: "brain.head.profile")
+                        .font(.system(size: 36))
+                        .foregroundStyle(palette.secondary)
+                    Text(L10n.tr("发送消息即可唤醒电脑总管"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                        .multilineTextAlignment(.center)
+                    Text(L10n.tr("直接交代跨仓库任务、代码排查或巡检安排，子任务进度会收纳在顶部任务条中"))
+                        .font(.orbisLabel())
+                        .foregroundStyle(palette.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 32)
+            Spacer(minLength: 24)
+
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField(L10n.tr("给电脑总管发消息…"), text: $coldInput, axis: .vertical)
+                    .lineLimit(1...5)
+                    .font(.orbisBody())
+                    .focused($coldFocused)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 48)
+                    .orbisField(focused: coldFocused)
+                    .disabled(store.connection != .secured || store.botBusy)
+                    .accessibilityIdentifier("orbis-bot-cold-input")
+
+                OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: palette.accent) {
+                    let prompt = trimmed
+                    guard !prompt.isEmpty else { return }
+                    coldInput = ""
+                    coldFocused = false
+                    store.openHostBot(prompt: prompt) { rid in
+                        if let rid { store.selectRuntime(rid) }
+                    }
+                }
+                .disabled(!canSend)
+                .accessibilityIdentifier("orbis-bot-cold-send")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.base.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-workspace")
     }
 }
 
@@ -230,10 +552,11 @@ struct OrbisBotSettingsSheet: View {
         .confirmationDialog(snap?.name ?? L10n.tr("电脑总管"), isPresented: $confirmResetOpen, titleVisibility: .visible) {
             Button(L10n.tr("开启新对话")) {
                 store.resetHostBotSession()
+                dismiss()
             }
             Button(L10n.tr("取消"), role: .cancel) {}
         } message: {
-            Text(L10n.tr("要开启新的总管对话吗？当前对话仍保留在会话目录中。"))
+            Text(L10n.tr("要开启新的总管对话吗？系统会为你创建一个全新的总管会话。"))
         }
         .onAppear { syncDraft(snap) }
         .onChange(of: snap?.revision) { _, newRev in
