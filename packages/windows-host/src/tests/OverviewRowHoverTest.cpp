@@ -1550,6 +1550,151 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
+
+    void extensionsPaneHidesBuiltinsByDefaultAndTogglesVisibility() {
+        QVERIFY(!QStandardPaths::findExecutable("node").isEmpty());
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        writeFixtureBridge(root.path());
+        const QString dataDir = root.filePath("desktop");
+        QDir().mkpath(dataDir);
+        HostController controller(root.path(), dataDir, root.filePath("state"), dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1220, 920);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
+
+        QJsonArray mcpServers{
+            QJsonObject{
+                {"id", "github"},
+                {"name", "GitHub MCP"},
+                {"transport", "stdio"},
+                {"endpointSummary", "npx -y @modelcontextprotocol/server-github"},
+                {"envKeys", QJsonArray{"GITHUB_PERSONAL_ACCESS_TOKEN"}},
+                {"headerKeys", QJsonArray{}},
+                {"description", "仓库与 Issue 检索"},
+                {"source", "cc-switch"},
+                {"origin", "user"},
+                {"updatedAt", 1},
+                {"targets", QJsonArray{QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}},
+                                       QJsonObject{{"target", "codex"}, {"enabled", true}, {"state", "drifted"}}}},
+            },
+            QJsonObject{
+                {"id", "node_repl"},
+                {"name", "Codex Node REPL"},
+                {"transport", "stdio"},
+                {"endpointSummary", "node_repl"},
+                {"envKeys", QJsonArray{}},
+                {"headerKeys", QJsonArray{}},
+                {"description", "Codex 桌面端内置运行时桥接"},
+                {"source", "cc-switch"},
+                {"origin", "builtin"},
+                {"updatedAt", 1},
+                {"targets", QJsonArray{QJsonObject{{"target", "codex"}, {"enabled", true}, {"state", "drifted"}}}},
+            },
+        };
+        QJsonArray skills{
+            QJsonObject{
+                {"id", "orbis-release"},
+                {"directory", "orbis-release"},
+                {"name", "Orbis Release"},
+                {"description", "整理客户端发版与合规构建"},
+                {"contentHash", "abc"},
+                {"source", "native-import"},
+                {"origin", "user"},
+                {"installedAt", 1},
+                {"updatedAt", 1},
+                {"targets", QJsonArray{QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}}}},
+            },
+        };
+        QJsonArray unmanaged{
+            QJsonObject{{"kind", "skill"}, {"target", "openclaw"}, {"id", "browser-helper"}, {"name", "Browser Helper"}, {"origin", "user"}, {"description", "OpenClaw 原生目录扩展"}},
+            QJsonObject{{"kind", "skill"}, {"target", "codex"}, {"id", "skill-creator"}, {"name", "Skill Creator"}, {"origin", "builtin"}, {"description", "Codex 系统内置技能"}},
+        };
+        QJsonObject snapshot{
+            {"revision", 3},
+            {"skillDeployMode", "auto"},
+            {"targets", QJsonArray{}},
+            {"mcpServers", mcpServers},
+            {"skills", skills},
+            {"unmanaged", unmanaged},
+        };
+
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 6)));
+        auto *extPane = findVisualItem(window->contentItem(), "extensionsPane");
+        QTRY_VERIFY(extPane && extPane->isVisible());
+
+        // Inject snapshot AFTER selectPage(6) since loadExtensions() returns {} in fixture bridge (which has revision -1 so revision 3 wins).
+        controller.applyAgentExtensions(snapshot);
+        QCoreApplication::processEvents();
+
+        // Default: showBuiltin == false -> only user third-party items visible, driftedCount == 1 (excludes builtin node_repl)
+        QCOMPARE(extPane->property("showBuiltin").toBool(), false);
+        QCOMPARE(extPane->property("driftedCount").toInt(), 1);
+        QCOMPARE(extPane->property("builtinTotalCount").toInt(), 2);
+        QVERIFY(findVisualItem(extPane, "mcpCard-github") != nullptr);
+        QVERIFY(findVisualItem(extPane, "mcpCard-node_repl") == nullptr);
+        QVERIFY(findTextLabel(extPane, "第三方导入") != nullptr);
+        QVERIFY(findTextLabel(extPane, "Agent 自带") == nullptr);
+
+        auto *toggleBuiltin = findVisualItem(extPane, "toggleBuiltinBtn");
+        QVERIFY(toggleBuiltin && toggleBuiltin->isVisible());
+        QCOMPARE(toggleBuiltin->property("text").toString(), QString("显示自带（2）"));
+
+        const QString screenshotDir = qEnvironmentVariable("ORBIS_EXTENSIONS_SCREENSHOT_DIR");
+        if (!screenshotDir.isEmpty()) {
+            QDir().mkpath(screenshotDir);
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-default-light.png"));
+        }
+
+        // Toggle built-ins ON -> node_repl card appears with "Agent 自带" and "移出台账"
+        QVERIFY(QMetaObject::invokeMethod(toggleBuiltin, "clicked"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extPane->property("showBuiltin").toBool(), true);
+        QTRY_VERIFY(findVisualItem(extPane, "mcpCard-node_repl") != nullptr);
+        QVERIFY(findTextLabel(extPane, "Agent 自带") != nullptr);
+        auto *removeBtn = findVisualItem(extPane, "deleteMcpBtn-node_repl");
+        QVERIFY(removeBtn && removeBtn->isVisible());
+        QCOMPARE(removeBtn->property("text").toString(), QString("移出台账"));
+
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-with-builtin-light.png"));
+            if (auto *themeObj = engine.singletonInstance<QObject *>("Orbis.Host", "Theme")) {
+                if (auto *prefs = themeObj->property("preferences").value<QObject *>()) {
+                    prefs->setProperty("mode", "dark");
+                }
+            }
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-extensions-with-builtin-dark.png"));
+        }
+
+        // Toggle built-ins OFF -> node_repl disappears again
+        QVERIFY(QMetaObject::invokeMethod(toggleBuiltin, "clicked"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extPane->property("showBuiltin").toBool(), false);
+        QTRY_VERIFY(findVisualItem(extPane, "mcpCard-node_repl") == nullptr);
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 QTEST_MAIN(OverviewRowHoverTest)
 #include "OverviewRowHoverTest.moc"

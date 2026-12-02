@@ -398,6 +398,7 @@ ColumnLayout {
                         Item { Layout.fillWidth: true }
                         ActionButton { visible: !mcpCard.isBuiltin; text: "编辑"; symbol: "edit"; enabled: !root.busyWrite; onClicked: root.controller.loadExtensionMcp(mcpCard.modelData.id) }
                         ActionButton {
+                            objectName: "deleteMcpBtn-" + mcpCard.modelData.id
                             text: mcpCard.isBuiltin ? "移出台账" : "删除"
                             symbol: "delete"
                             danger: !mcpCard.isBuiltin
