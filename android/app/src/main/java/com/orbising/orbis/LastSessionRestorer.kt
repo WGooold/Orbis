@@ -34,10 +34,15 @@ internal class LastSessionRestorer {
         }
         if (runtime != null) {
             cancel()
+            if (isBotOwnedRuntime(runtime, state.botSnapshot)) return null
             return LastSessionRestoreTarget.Runtime(runtime.runtimeId)
         }
         if (restoredHistorySessionId != null) return null
         val sessionId = saved.sessionId?.takeIf { state.sessions[it]?.hasHistoryCache == true } ?: return null
+        if (isBotOwnedSession(sessionId, state.sessions[sessionId]?.cwd, state.botSnapshot)) {
+            cancel()
+            return null
+        }
         restoredHistorySessionId = sessionId
         return LastSessionRestoreTarget.History(sessionId)
     }

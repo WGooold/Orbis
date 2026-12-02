@@ -836,7 +836,13 @@ final class HostConnection: ObservableObject {
             guard let self else { return }
             while !Task.isCancelled {
                 let revision = self.directoryInputRevision, metadata = self.directoryMetadataRevision
-                let catalog = await self.directoryWorker.resolve(sessions: self.sessions, runtimes: self.runtimes,
+                let snap = self.botSnapshot
+                let filteredSessions = self.sessions.filter { !isBotOwnedSession(sessionId: $0.sessionId, cwd: $0.cwd, snapshot: snap) }
+                let filteredRuntimes = self.runtimes.filter {
+                    !isBotOwnedRuntime($0, snapshot: snap) &&
+                        !isBotOwnedSession(sessionId: $0.directorySessionId ?? $0.sessionId, cwd: $0.cwd, snapshot: snap)
+                }
+                let catalog = await self.directoryWorker.resolve(sessions: filteredSessions, runtimes: filteredRuntimes,
                     messages: self.conversations, archived: OperationKinds.archiveOverrides(self.ledger), kimiCodeSupported: self.kimiCodeSupported,
                     kimiCodeDesktopSupported: self.kimiCodeDesktopSupported,
                     unifiedCodex: self.unifiedCodexHistory)
@@ -929,7 +935,8 @@ final class HostConnection: ObservableObject {
     var homeCards: [HomeRuntimeCard] {
         guard case .ready(let cards) = homePresentation else { return [] }
         let closing = closingRuntimeIds
-        return cards.filter { !closing.contains($0.id) }.map { card in var copy = card; copy.error = runtimeIndex[card.id]?.sessionId == card.runtime.sessionId ? objectError(card.id) : nil; return copy }
+        let snap = botSnapshot
+        return cards.filter { !closing.contains($0.id) && !isBotOwnedRuntime($0.runtime, snapshot: snap) }.map { card in var copy = card; copy.error = runtimeIndex[card.id]?.sessionId == card.runtime.sessionId ? objectError(card.id) : nil; return copy }
     }
     var homeRuntimes: [RuntimeSummary] { homeCards.map(\.runtime) }
     /// IMPORT-06: read the live catalog, not the selected chat or cached history.
@@ -973,8 +980,21 @@ final class HostConnection: ObservableObject {
     }
     // IMPORT-06: sending a draft must not resolve through the currently selected chat or Host.
     private var importReady = false
-    @Published private(set) var supportsHostBot = false
-    @Published private(set) var botSnapshot: HostBotSnapshotUi?
+    @Published private(set) var supportsHostBot = false {
+        didSet { if oldValue != supportsHostBot { markHomeMetadataChanged() } }
+    }
+    @Published private(set) var botSnapshot: HostBotSnapshotUi? {
+        didSet {
+            if oldValue != botSnapshot {
+                markHomeMetadataChanged()
+                directoryInputRevision &+= 1
+                directoryMetadataRevision &+= 1
+                directoryViewRevision &+= 1
+                prepareScreenPublications()
+                commitHomePresentation()
+            }
+        }
+    }
     @Published private(set) var botBusy = false
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
@@ -1316,7 +1336,9 @@ final class HostConnection: ObservableObject {
                 self.prepareHomeSync()
                 guard self.preparedHomeSync == .idle else { break }
                 let revision = self.homeInputRevision, host = self.selectedHostId
-                let next = await self.homeWorker.resolve(runtimes: self.runtimes, sessions: self.sessionIndex,
+                let snap = self.botSnapshot
+                let nonBotRuntimes = self.runtimes.filter { !isBotOwnedRuntime($0, snapshot: snap) }
+                let next = await self.homeWorker.resolve(runtimes: nonBotRuntimes, sessions: self.sessionIndex,
                     messages: self.conversations, pending: self.interactions)
                 guard !Task.isCancelled, host == self.selectedHostId, self.connection == .secured else { break }
                 guard revision == self.homeInputRevision else { continue }
@@ -1952,6 +1974,14 @@ final class HostConnection: ObservableObject {
         publishMessages()
         if let runtime = selectedRuntime { saveLastSession(runtime); agentState.subscribe(runtime: runtime); syncSession(runtime, force: true) }
         // The visible ChatView owns the initial Git refresh and its polling lifetime.
+    }
+
+    func clearRuntimeSelection() {
+        guard selectedRuntimeId != nil || selectedOfflineSession != nil else { return }
+        transfers.browserPreview.close(); toolContent.close(); turnFileChanges.closeViewer()
+        selectedRuntimeId = nil; selectedOfflineSession = nil; cachedHistoryOptions = []
+        cancelForegroundReads(except: nil)
+        publishMessages()
     }
 
     func refreshWorkingBranch() {
@@ -4032,14 +4062,18 @@ final class HostConnection: ObservableObject {
     /// 抽屉不必每次都从空白等待加载。provider 归属依赖实时状态，不缓存。
     private func lastSessionKey(_ host: HostPairing) -> String { "orbis.lastSession." + hostKeyPrefix(host) }
     private func saveLastSession(_ runtime: RuntimeSummary) {
-        guard let host = selectedHost, let session = runtime.sessionId else { return }
+        guard !isBotOwnedRuntime(runtime, snapshot: botSnapshot),
+              let host = selectedHost, let session = runtime.sessionId else { return }
         preferences?.set(["runtimeId": runtime.runtimeId, "sessionId": session], forKey: lastSessionKey(host))
     }
     private func restoredRuntimeId() -> String? {
         guard let host = selectedHost, let saved = preferences?.dictionary(forKey: lastSessionKey(host)) as? [String: String],
               let session = saved["sessionId"] else { return nil }
-        return runtimes.first(where: { $0.runtimeId == saved["runtimeId"] && $0.sessionId == session })?.runtimeId
-            ?? runtimes.first(where: { $0.sessionId == session })?.runtimeId
+        let snap = botSnapshot
+        let candidate = runtimes.first(where: { $0.runtimeId == saved["runtimeId"] && $0.sessionId == session })
+            ?? runtimes.first(where: { $0.sessionId == session })
+        guard let candidate, !isBotOwnedRuntime(candidate, snapshot: snap) else { return nil }
+        return candidate.runtimeId
     }
 
     private func sessionCacheKey(_ host: HostPairing) -> String { "orbis.sessionDirectory." + hostKeyPrefix(host) }
@@ -4415,7 +4449,7 @@ final class HostConnection: ObservableObject {
             reconcileRuntimeLaunches(complete: true)
             conversations = conversations.filter { id, _ in next.contains { $0.runtimeId == id } }
             runtimeEventSequences = [:]
-            if selectedRuntime == nil { selectedRuntimeId = restoredRuntimeId() ?? runtimes.first?.runtimeId }
+            if selectedRuntime == nil { selectedRuntimeId = restoredRuntimeId() ?? runtimes.first(where: { !isBotOwnedRuntime($0, snapshot: botSnapshot) })?.runtimeId }
             if let selectedRuntime { saveLastSession(selectedRuntime) }
             setHistoryConnection(true)
             connection = .secured
@@ -4632,12 +4666,17 @@ final class HostConnection: ObservableObject {
             }
         case "host.bot.result":
             guard channel != nil else { return }
+            let previousBot = botSnapshot
             botBusy = false
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
                 botSnapshot = parsed
             }
             let reqId = message["requestId"] as? String ?? ""
             let act = parseHostBotActivated(message["activated"] as? [String: Any])
+            if act == nil, botSnapshot?.runtimeId == nil, let selected = selectedRuntime,
+               (selected.runtimeId == previousBot?.runtimeId || isBotMainRuntime(selected, snapshot: previousBot)) {
+                selectedRuntimeId = nil
+            }
             if let cb = botOpenCallbacks.removeValue(forKey: reqId) {
                 cb(act?.runtimeId ?? botSnapshot?.runtimeId)
             }
@@ -6046,5 +6085,10 @@ final class HostConnection: ObservableObject {
         if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rst:" + UUID().uuidString)) {
             botBusy = false
         }
+    }
+
+    func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) {
+        guard connection == .secured, supportsHostBot else { return }
+        _ = transport.send(buildHostBotDismissMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-dis:" + UUID().uuidString, itemId: itemId, clearCompleted: clearCompleted))
     }
 }

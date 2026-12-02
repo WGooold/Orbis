@@ -419,6 +419,53 @@ internal fun RemoteApp(
     // Keep the directory page's drawer, filters, expansion and scroll position across navigation.
     var extensionsSheetOpen by rememberSaveable { mutableStateOf(false) }
     var botSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    val showBotTab = state.supportsHostBot && state.botSnapshot?.enabled != false
+    val botBadgeTone = remember(state.botSnapshot) { botTabBadgeTone(state.botSnapshot) }
+    val activeBotRuntime = remember(state.runtimes, state.botSnapshot) {
+        state.runtimes.values.firstOrNull { isBotMainRuntime(it, state.botSnapshot) }
+    }
+    LaunchedEffect(showBotTab) {
+        if (!showBotTab && homeTab == HomeTab.Bot) {
+            if (state.selectedRuntimeId == activeBotRuntime?.runtimeId) model.selectRuntime(null)
+            homeTab = HomeTab.Chat
+        }
+    }
+    LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, addingHost, allDownloadsOpen, resourcesOpen) {
+        if (homeTab == HomeTab.Bot && activeBotRuntime != null &&
+            state.selectedRuntimeId == null && state.selectedOfflineSessionId == null &&
+            !addingHost && !allDownloadsOpen && !resourcesOpen
+        ) {
+            model.selectRuntime(activeBotRuntime.runtimeId)
+        }
+    }
+    fun switchRootTab(nextTab: HomeTab) {
+        cancelLaunchIntro()
+        if (homeTab == HomeTab.Bot && nextTab != HomeTab.Bot && state.selectedRuntimeId == activeBotRuntime?.runtimeId) {
+            model.selectRuntime(null)
+        }
+        if (nextTab == HomeTab.Bot && activeBotRuntime != null && state.selectedRuntimeId == null && state.selectedOfflineSessionId == null) {
+            model.selectRuntime(activeBotRuntime.runtimeId)
+        }
+        homeTab = nextTab
+    }
+    fun openBotWorkerItem(item: BotDispatchItemUi) {
+        cancelLaunchIntro()
+        allDownloadsOpen = false
+        val rid = item.runtimeId?.takeIf { it in state.runtimes }
+        if (rid != null) {
+            model.selectRuntime(rid)
+        } else if (!item.sessionId.isNullOrBlank() && state.hostId != null) {
+            model.openSession(state.hostId, item.sessionId)
+        }
+    }
+    fun returnFromChatOverlay() {
+        draftOrigin = null
+        if (homeTab == HomeTab.Bot && activeBotRuntime != null && state.selectedRuntimeId != activeBotRuntime.runtimeId) {
+            model.selectRuntime(activeBotRuntime.runtimeId)
+        } else {
+            model.selectRuntime(null)
+        }
+    }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy)
@@ -488,6 +535,17 @@ internal fun RemoteApp(
                 rootStateHolder.SaveableStateProvider(displayedTab.key) {
                     when (displayedTab) {
                         HomeTab.Chat -> runtimeList()
+                        HomeTab.Bot -> OrbisBotWorkspaceScreen(
+                            state = state,
+                            model = model,
+                            activeBotRuntime = activeBotRuntime,
+                            firstDraftSend = firstDraftSend,
+                            onFirstDraftSend = { firstDraftSend = null },
+                            onAbandonLaunch = { openNewSessionDraft(it) },
+                            onOpenBotSettings = { model.refreshHostBot(); botSettingsOpen = true },
+                            onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
+                            onOpenWorkerItem = ::openBotWorkerItem,
+                        )
                         HomeTab.Providers -> ProviderDialScreen(
                             state = state, hosts = hosts,
                             onSelectHost = model::selectHost,
@@ -501,14 +559,15 @@ internal fun RemoteApp(
                             onOpenExtensions = { extensionsSheetOpen = true },
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
-                            onBack = { homeTab = HomeTab.Chat }, root = true, onOpenAgent = { homeTab = HomeTab.Providers },
+                            onBack = { switchRootTab(HomeTab.Chat) }, root = true, onOpenAgent = { switchRootTab(HomeTab.Providers) },
                             onOpenResources = { resourcesOpen = true })
                     }
                 }
                 }
             }
-            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = { tab -> cancelLaunchIntro(); homeTab = tab },
-                settingsHasBadge = AppUpdateController.availableUpdate != null)
+            if (!permanentDirectory) HomeTabBar(homeTab, onSelect = ::switchRootTab,
+                settingsHasBadge = AppUpdateController.availableUpdate != null,
+                showBotTab = showBotTab, botBadgeTone = botBadgeTone)
         }
     }
     val rootHome: @Composable () -> Unit = {
@@ -561,11 +620,16 @@ internal fun RemoteApp(
             model.clearActivationNotice()
         }
     }
+    val isEmbeddedBotChat = homeTab == HomeTab.Bot &&
+        activeBotRuntime != null &&
+        state.selectedRuntimeId == activeBotRuntime.runtimeId &&
+        state.selectedOfflineSessionId == null &&
+        !addingHost && !allDownloadsOpen && !resourcesOpen
     val page = when {
         launchIntro != null -> null
         addingHost -> HomeOverlay.Pairing
         state.selectedRuntimeId == null && state.selectedOfflineSessionId != null -> HomeOverlay.OfflineHistory
-        state.selectedRuntimeId != null -> HomeOverlay.Chat
+        state.selectedRuntimeId != null && !isEmbeddedBotChat -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
         resourcesOpen -> HomeOverlay.Resources
         else -> null
@@ -611,9 +675,12 @@ internal fun RemoteApp(
                             onCatalogQuery = model::setCatalogQuery)
                     }
                     HomeTabBar(homeTab, onSelect = { tab ->
-                        cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null; homeTab = tab
-                    }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null)
+                        model.selectOfflineSession(null)
+                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
+                        if (tab != HomeTab.Bot) model.selectRuntime(null)
+                        switchRootTab(tab)
+                    }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
+                        showBotTab = showBotTab, botBadgeTone = botBadgeTone)
                 }
                 Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                 val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
@@ -667,8 +734,11 @@ internal fun RemoteApp(
                             onBack = {
                                 when (page) {
                                     HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
-                                    HomeOverlay.OfflineHistory -> model.selectOfflineSession(null)
-                                    HomeOverlay.Chat -> { draftOrigin = null; model.selectRuntime(null) }
+                                    HomeOverlay.OfflineHistory -> {
+                                        model.selectOfflineSession(null)
+                                        if (homeTab == HomeTab.Bot && activeBotRuntime != null) model.selectRuntime(activeBotRuntime.runtimeId)
+                                    }
+                                    HomeOverlay.Chat -> returnFromChatOverlay()
                                     HomeOverlay.Downloads -> allDownloadsOpen = false
                                     HomeOverlay.Resources -> resourcesOpen = false
                                     null -> Unit
@@ -693,7 +763,8 @@ internal fun RemoteApp(
                                 HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
                                     state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
                                     ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
-                                        onAbandonLaunch = { openNewSessionDraft(it) })
+                                        onAbandonLaunch = { openNewSessionDraft(it) },
+                                        onBackOverride = ::returnFromChatOverlay)
                                 }
                                 HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
                                 HomeOverlay.Resources -> ResourceManagerScreen(
@@ -1040,11 +1111,9 @@ internal fun RuntimeListScreen(
     var selectedRuntimeIds by remember(activeHostId) { mutableStateOf(emptySet<String>()) }
     // 主页只列当前电脑的会话：多台电脑不混在一张列表里，切换入口就在下面的电脑行（ADR-0030 修订）。
     val activeHost = hosts.firstOrNull { it.hostId == activeHostId }
-    val showBotCard = state.supportsHostBot && state.botSnapshot?.enabled != false
-    val botRuntimeId = if (showBotCard) state.botSnapshot?.runtimeId else null
-    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, activeHostId, activeHost?.name, showBotCard, botRuntimeId) {
+    val latestRuntimes = remember(state.homeSnapshot, state.closingRuntimeIds, state.botSnapshot, activeHostId, activeHost?.name) {
         // Source-page identity survives navigation; chat payloads are not a card dependency.
-        activeHost?.let { host -> state.homeCards.filter { it.runtime.runtimeId != botRuntimeId }.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
+        activeHost?.let { host -> state.homeCards.map { HostRuntimeRow(host.hostId, host.name, it) } }.orEmpty()
     }
     var departing by remember(activeHostId) { mutableStateOf(emptyMap<String, DepartingHomeRow>()) }
     var pendingClose by remember(activeHostId, state.ledger.connection, state.agentModelEpoch, state.e2eReady) { mutableStateOf<RuntimeClosePlan?>(null) }
@@ -1243,18 +1312,10 @@ internal fun RuntimeListScreen(
                     if (draftOpen || retainDraft) item(key = "session-draft") {
                         OrbisCollapse(expanded = draftSlotOpen, clipExpanded = false) { draftContent(draftOpen) }
                     }
-                    if (showBotCard) item(key = "orbis-bot-pinned") {
-                        OrbisBotHomeCard(
-                            state = state,
-                            onOpenBot = onOpenBot,
-                            onOpenRuntime = { rid -> activeHostId?.let { onOpenRuntime(it, rid) } },
-                            onOpenSettings = onOpenBotSettings,
-                        )
-                    }
                     // 首版完整快照发布前列表为空：加载与失败占据空态的位置，而不是压在卡片上方。
                     if (state.homeRuntimesLoading) {
                         item(key = "status") { HomeFirstLoadStatus(preparedSync ?: state.homeSyncStatus, state.e2eReady, onRetryHome) }
-                    } else if (!showBotCard && visibleRuntimes.isEmpty() && launchIntro == null) {
+                    } else if (visibleRuntimes.isEmpty() && launchIntro == null) {
                         item(key = "empty") {
                             Column(Modifier.fillMaxWidth().heightIn(min = 180.dp).testTag("home-session-empty"),
                                 verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1778,6 +1839,10 @@ internal fun ChatScreen(
     firstDraftSend: FirstDraftSend? = null,
     onFirstDraftSend: () -> Unit = {},
     onAbandonLaunch: (String) -> Unit = {},
+    isBotMainChat: Boolean = false,
+    onOpenBotSettings: () -> Unit = {},
+    onOpenWorkerItem: (BotDispatchItemUi) -> Unit = {},
+    onBackOverride: (() -> Unit)? = null,
 ) {
     val runtimeId = state.selectedRuntimeId ?: return
     val actionHaptic = rememberActionHaptic()
@@ -2549,6 +2614,37 @@ internal fun ChatScreen(
         modifier = Modifier.weight(1f).widthIn(max = 720.dp),
         topBar = {
             Column {
+            if (isBotMainChat) {
+                OrbisBotTopBar(
+                    state = state,
+                    runtime = runtime,
+                    modelLabel = sessionModel.model,
+                    thinkingLevel = sessionModel.thinking,
+                    isChatSyncing = displayReadPending,
+                    sharedWorkspaceOpen = sharedWorkspaceOpen,
+                    sharedWorkspaceUnreadBadge = sharedWorkspaceUnreadBadge,
+                    onToggleSharedWorkspace = {
+                        sharedWorkspaceUnreadBadge = false
+                        if (!sharedWorkspaceOpen) sharedWorkspaceFullScreen = false
+                        sharedWorkspaceOpen = !sharedWorkspaceOpen
+                    },
+                    onOpenHistory = {
+                        historyActionError = null
+                        historyOpen = true
+                    },
+                    onOpenDownloads = { downloadManagerOpen = true },
+                    activeDownloadCount = activeDownloadCount,
+                    downloadModifier = Modifier.downloadFlightTarget(chatFlight),
+                    onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
+                    onOpenBotSettings = onOpenBotSettings,
+                )
+                OrbisBotTaskStrip(
+                    state = state,
+                    onOpenItem = onOpenWorkerItem,
+                    onDismissItem = { model.dismissHostBotItem(itemId = it) },
+                    onClearCompleted = { model.dismissHostBotItem(clearCompleted = true) },
+                )
+            } else {
             TopAppBar(
                 title = {
                     BoxWithConstraints(Modifier.testTag("session-model-entry").clickable(enabled = runtime != null,
@@ -2588,7 +2684,7 @@ internal fun ChatScreen(
                 },
                 navigationIcon = {
                     NeumorphIconButton(
-                        onClick = { model.selectRuntime(null) },
+                        onClick = { onBackOverride?.invoke() ?: model.selectRuntime(null) },
                         icon = OrbisSymbols.ArrowBack,
                         contentDescription = L10n.tr("返回"),
                         size = 40.dp,
@@ -2640,6 +2736,7 @@ internal fun ChatScreen(
                     )
                 },
             )
+            }
             }
         },
         bottomBar = {
@@ -2724,7 +2821,7 @@ internal fun ChatScreen(
                     ComposerContextNotice(composerStatus(runtime))
                     // 目录、分支和权限组成同一组会话信息；附件属于待发送消息，紧贴输入框。
                     // 输入斜杠命令时让位给命令列表，命令紧贴输入框（与 iOS 一致）。
-                    if (!input.trimStart().startsWith("/")) {
+                    if (!input.trimStart().startsWith("/") && !isBotMainChat) {
                         ComposerSessionInfo(
                             path = runtime?.cwd,
                             branch = runtime?.let { current ->

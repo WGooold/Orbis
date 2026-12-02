@@ -23,6 +23,7 @@ internal class HomeUiWorker {
         if (old == null || old.language != language || old.state.hostId != source.hostId ||
             old.state.connection != source.connection || old.state.e2eReady != source.e2eReady ||
             old.state.homeDirectoryReceived != source.homeDirectoryReceived || old.state.agentModelEpoch != source.agentModelEpoch ||
+            old.state.botSnapshot != source.botSnapshot ||
             old.state.runtimes !== source.runtimes || old.state.agentStateReads !== source.agentStateReads ||
             old.state.agentStateSnapshots !== source.agentStateSnapshots) sync = source.homeSyncStatus
         syncInput = HomePresentationRequest(source, language)
@@ -47,6 +48,7 @@ internal class HomeUiWorker {
             unifiedCodexHistory = source.unifiedCodexHistory, supportedAgents = source.supportedAgents,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,
+            supportsHostBot = source.supportsHostBot, botSnapshot = source.botSnapshot, botBusy = source.botBusy,
             sessionActivateRequests = source.sessionActivateRequests, ledger = OperationLedger(connection = source.ledger.connection, operations = source.ledger.operations.filter {
                 it.payload is LedgerPayload.Archive || it.payload is LedgerPayload.Quit
             }))

@@ -2127,5 +2127,17 @@
   "分片加载未完成，点击重试": "Chunked load incomplete. Tap to retry",
   "文件较大，当前仅展示首尾片段": "Large file; showing start and end excerpts",
   "下载完整文件": "Download full file",
-  "已加入下载队列": "Added to downloads"
+  "已加入下载队列": "Added to downloads",
+  "总管": "Bot",
+  "在途任务 {0} 项": "{0} active tasks",
+  "已完成 {0} 项": "{0} completed",
+  "清理已完成": "Clear finished",
+  "展开任务列表": "Expand task list",
+  "收起任务列表": "Collapse task list",
+  "移除任务记录": "Dismiss task",
+  "正在唤醒电脑总管…": "Waking Host Bot…",
+  "发送消息即可唤醒电脑总管": "Send a message to wake Host Bot",
+  "直接交代跨仓库任务、代码排查或巡检安排，子任务进度会收纳在顶部任务条中": "Describe cross-repo work, debugging, or checks here. Dispatched tasks stay organized in the top bar",
+  "给电脑总管发消息…": "Message Host Bot…",
+  "要开启新的总管对话吗？系统会为你创建一个全新的总管会话。": "Start a new Host Bot conversation? A fresh Bot session will be created for you."
 }

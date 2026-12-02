@@ -3291,7 +3291,7 @@ export class HostService {
     sessionId: string | undefined,
     cwd: string | undefined,
   ): Promise<{ runtimeId: string; sessionId: string | null } | undefined> {
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
       const hit = this.#runtimesSnapshot().find(
         r => (sessionId !== undefined && r.sessionId === sessionId) || (!beforeIds.has(r.runtimeId) && cwd !== undefined && r.cwd === cwd),
       );
@@ -5624,6 +5624,20 @@ export class HostService {
   #broadcastDeviceMessage(message: RelayToDeviceMessage): void {
     if (message.type === "runtime.offline") this.#deviceMessageRendering.releaseRuntime(message.runtimeId);
     if (message.type === "runtime.online" || message.type === "runtime.offline") this.refreshHostFacts();
+    if (message.type === "runtime.online") {
+      const rt = message.runtime;
+      const st = rt.status;
+      void this.#options.botManager?.observeRuntimeUpdate({
+        runtimeId: rt.runtimeId,
+        sessionId: rt.sessionId ?? null,
+        cwd: rt.cwd,
+        ...(st === "waiting_local_interaction"
+          ? { pendingPrompt: "等待确认" }
+          : st === "idle" || st === "running" || st === "error"
+            ? { status: st }
+            : {}),
+      });
+    }
     // Negotiated devices receive catalog identity alongside the unchanged wire
     // identity, not instead of it. A broadcast cannot share those bytes.
     if (message.type === "runtime.online" || message.type === "runtime.event" && message.event.type === "runtime.metadata") {

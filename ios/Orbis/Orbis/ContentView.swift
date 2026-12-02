@@ -1,9 +1,23 @@
 import SwiftUI
 
 private enum RootTab: String, CaseIterable {
-    case chat, providers, settings
-    var title: String { switch self { case .chat: L10n.tr("聊天"); case .providers: "Agent"; case .settings: L10n.tr("设置") } }
-    var symbol: String { switch self { case .chat: "bubble.left"; case .providers: "slider.horizontal.3"; case .settings: "gearshape" } }
+    case chat, bot, providers, settings
+    var title: String {
+        switch self {
+        case .chat: L10n.tr("聊天")
+        case .bot: L10n.tr("总管")
+        case .providers: "Agent"
+        case .settings: L10n.tr("设置")
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .chat: "bubble.left"
+        case .bot: "brain.head.profile"
+        case .providers: "slider.horizontal.3"
+        case .settings: "gearshape"
+        }
+    }
 }
 
 private enum AppPage: Hashable { case chat, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
@@ -251,11 +265,22 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.pairings) { _, _ in overlay.dismissMenu() }
         .onChange(of: navigation.pages) { _, pages in
-            store.setFeedbackPage(downloads: pages.last == .downloads, chat: pages.last == .chat)
-            store.setHistoryWindowVisible(scenePhase == .active && pages.last == .chat)
+            let embeddedBotChat = pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            store.setFeedbackPage(downloads: pages.last == .downloads, chat: pages.last == .chat || embeddedBotChat)
+            store.setHistoryWindowVisible(scenePhase == .active && (pages.last == .chat || embeddedBotChat))
             overlay.dismissMenu()
             // ADR-0049 §6.8：离开启动页不取消启动，成功后也不把用户拉回。
-            if !pages.contains(.chat) { store.stopFollowingLaunch() }
+            if !pages.contains(.chat) && !embeddedBotChat {
+                store.stopFollowingLaunch()
+                if rootTab == .bot, let botRt = activeBotMainRuntime, store.selectedRuntimeId != botRt.runtimeId {
+                    store.selectRuntime(botRt.runtimeId)
+                }
+            }
+        }
+        .onChange(of: showBotTab) { _, shown in
+            if !shown && rootTab == .bot {
+                selectRoot(.chat)
+            }
         }
         .onChange(of: drawerOpen) { _, open in
             if open { LiveActivityCoordinator.shared.cancelQueuedOpen() }
@@ -268,7 +293,9 @@ private struct NavigationRoot: View, Equatable {
         }
         .onChange(of: facts.activationRevision) { _, _ in
             setDrawer(false); newSessionOpen = false
-            if facts.runtime != nil { navigation.replace(with: [.chat]) }
+            if facts.runtime != nil && !(rootTab == .bot && isEmbeddedBotSelection) {
+                navigation.replace(with: [.chat])
+            }
         }
         .onChange(of: facts.selectedRuntimeId) { old, next in
             if old != nil && next == nil && navigation.pages.contains(.chat) { navigation.replace(with: []) }
@@ -311,10 +338,11 @@ private struct NavigationRoot: View, Equatable {
         }
         .task(id: scenePhase) {
             store.setFeedbackForeground(scenePhase == .active)
-            store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat)
+            let embeddedBotChat = navigation.pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat || embeddedBotChat)
             store.hostState.setCatalogQuery(directoryState.networkQuery)
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
-            store.setHistoryWindowVisible(scenePhase == .active && navigation.pages.last == .chat)
+            store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || embeddedBotChat))
             guard scenePhase == .active else { return }
             externalImports.refresh()
             while !Task.isCancelled {
@@ -370,8 +398,26 @@ private struct NavigationRoot: View, Equatable {
         return foldClosed || hasVerticalEdge
     }
 
+    private var showBotTab: Bool {
+        facts.supportsHostBot && facts.botSnapshot?.enabled != false
+    }
+
+    private var visibleRootTabs: [RootTab] {
+        showBotTab ? RootTab.allCases : [.chat, .providers, .settings]
+    }
+
+    private var activeBotMainRuntime: RuntimeSummary? {
+        store.runtimes.first { isBotMainRuntime($0, snapshot: facts.botSnapshot) }
+    }
+
+    private var isEmbeddedBotSelection: Bool {
+        guard let botRt = activeBotMainRuntime else { return false }
+        return facts.selectedRuntimeId == botRt.runtimeId
+    }
+
     private var rootPages: some View {
         let compactHeight = verticalSizeClass == .compact
+        let botBadge = botTabBadgeTone(facts.botSnapshot)
         return VStack(spacing: 0) {
             // FOLD-06: system containers own the shared vertical sidebar on Duo;
             // keep TabView unboxed so UIKit and SwiftUI backgrounds bleed through safe areas.
@@ -381,13 +427,24 @@ private struct NavigationRoot: View, Equatable {
                 OrbisHaptics.selectionChanged(); selectRoot(tab)
             })) {
                 rootContent(.chat) { home }
+                if showBotTab {
+                    rootContent(.bot) {
+                        OrbisBotWorkspaceView(
+                            store: store,
+                            onHistory: { push(.history) },
+                            onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
+                            onOpenFilePreview: { id in push(.filePreview(id)) },
+                            onOpenWorkerItem: { item in openBotWorkerItem(item) }
+                        )
+                    }
+                }
                 rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(.chat) }) }
                 rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
             }
             .orbisConfigureVerticalTabBar()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             if !homeSelecting && !(newSessionOpen && displayedRoot == .chat) && !usesSystemVerticalBar { HStack(spacing: 12) {
-                ForEach(RootTab.allCases, id: \.self) { tab in
+                ForEach(visibleRootTabs, id: \.self) { tab in
                     OrbisMotionButton {
                         guard tab != rootTab else { return }
                         OrbisHaptics.selectionChanged(); selectRoot(tab)
@@ -396,6 +453,14 @@ private struct NavigationRoot: View, Equatable {
                             Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
                                 .font(.system(size: compactHeight ? 20 : 22))
                                 .overlay(alignment: .topTrailing) {
+                                    if tab == .bot, let botBadge {
+                                        Circle()
+                                            .fill(botBadge == "warning" ? OrbisPalette(scheme).warning : OrbisPalette(scheme).accent)
+                                            .frame(width: 8, height: 8)
+                                            .offset(x: 3, y: -2)
+                                            .accessibilityIdentifier("root-tab-bot-dot")
+                                            .accessibilityHidden(true)
+                                    }
                                     if tab == .settings { SettingsTabUpdateBadge() }
                                 }
                             Text(tab.title).font(.orbisLabel(rootTab == tab ? .semibold : .regular))
@@ -480,7 +545,32 @@ private struct NavigationRoot: View, Equatable {
 
     private func selectRoot(_ tab: RootTab) {
         LiveActivityCoordinator.shared.cancelQueuedOpen()
+        if rootTab == .bot && tab != .bot && isEmbeddedBotSelection {
+            store.clearRuntimeSelection()
+        }
+        if tab == .bot, let botRt = activeBotMainRuntime, store.selectedRuntimeId != botRt.runtimeId {
+            store.selectRuntime(botRt.runtimeId)
+        }
         rootTab = tab
+        store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || (navigation.pages.isEmpty && tab == .bot && isEmbeddedBotSelection)))
+    }
+
+    private func openBotWorkerItem(_ item: BotDispatchItemUi) {
+        LiveActivityCoordinator.shared.cancelQueuedOpen()
+        if let rid = item.runtimeId, let rt = store.runtimes.first(where: { $0.runtimeId == rid }) {
+            openRuntime(rt)
+        } else if let sid = item.sessionId, !sid.isEmpty {
+            if let existing = store.sessions.first(where: { $0.sessionId == sid }) {
+                if store.connection == .secured {
+                    store.activate(existing)
+                } else if openCachedSession(existing) {
+                    navigation.replace(with: [.chat])
+                }
+            } else if store.connection == .secured {
+                let synthetic = SessionSummary(sessionId: sid, name: item.title, cwd: item.cwd, createdAt: item.createdAt, modifiedAt: item.updatedAt, messageCount: 0, agentKind: item.agentKind, hostname: nil)
+                store.activate(synthetic)
+            }
+        }
     }
 
     private var home: some View {
@@ -1064,11 +1154,6 @@ struct HomeView: View, Equatable {
                         SessionDraftView(owner: store.activeConnection, presetCwd: draftCwd, closeRequest: draftCloseRequest, onSubmitted: onDraftSubmitted, onCancel: onDraftCancelled)
                             .id(store.selectedHostId).id("home-draft").transition(.opacity.combined(with: .offset(y: 4)))
                     }
-                    if showBotHomeCard {
-                        OrbisBotHomeCard(store: store, onOpenRuntime: { rt in onOpenRuntime(host.hostId, rt) })
-                            .allowsHitTesting(!draftOpen)
-                            .opacity(draftOpen ? 0.4 : 1)
-                    }
                     ForEach(presentedCards(host)) { card in
                         // ADR-0049 §5：提交关闭后卡片沿滑动方向退场；电脑拒绝时再回到原位置。
                         runtimeCard(card, host: host)
@@ -1079,7 +1164,7 @@ struct HomeView: View, Equatable {
                     }
                     if host.connection.homeRuntimesLoading {
                         firstLoadStatus(host.connection.preparedHomeSync)
-                    } else if !showBotHomeCard && presentedCards(host).isEmpty {
+                    } else if presentedCards(host).isEmpty {
                         OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("暂无在线会话"))
                             .frame(minHeight: 180).accessibilityIdentifier("home-session-empty")
                         OrbisActionButton(title: L10n.tr("查看会话目录"), symbol: "folder", action: onDirectory)
@@ -1241,14 +1326,10 @@ struct HomeView: View, Equatable {
         selectedRuntimeIds.insert(id)
     }
 
-    private var showBotHomeCard: Bool {
-        store.supportsHostBot && store.botSnapshot?.enabled != false
-    }
-
     private func presentedCards(_ host: HostSnapshot) -> [HomeRuntimeCard] {
-        let botRid = showBotHomeCard ? store.botSnapshot?.runtimeId : nil
-        var cards = host.homeCards.filter { $0.id != botRid }
-        for exit in exitingCards.values.sorted(by: { $0.index < $1.index }) where exit.card.id != botRid && !cards.contains(where: { $0.id == exit.card.id }) {
+        let snap = store.botSnapshot
+        var cards = host.homeCards.filter { !isBotOwnedRuntime($0.runtime, snapshot: snap) }
+        for exit in exitingCards.values.sorted(by: { $0.index < $1.index }) where !isBotOwnedRuntime(exit.card.runtime, snapshot: snap) && !cards.contains(where: { $0.id == exit.card.id }) {
             cards.insert(exit.card, at: min(exit.index, cards.count))
         }
         return cards

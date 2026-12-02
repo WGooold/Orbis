@@ -14,10 +14,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -38,7 +34,7 @@ import androidx.compose.ui.unit.dp
 import com.orbising.orbis.OrbisActionIcon as Icon
 
 /** S32 / SC51: these are peer roots, not pages pushed over the chat list. */
-internal enum class HomeTab(val key: String) { Chat("chat"), Providers("providers"), Settings("settings") }
+internal enum class HomeTab(val key: String) { Chat("chat"), Bot("bot"), Providers("providers"), Settings("settings") }
 
 @Composable
 internal fun HomeTabBar(
@@ -47,10 +43,15 @@ internal fun HomeTabBar(
     modifier: Modifier = Modifier,
     reportFeedbackAnchor: Boolean = true,
     settingsHasBadge: Boolean = false,
+    showBotTab: Boolean = false,
+    botBadgeTone: String? = null,
 ) {
     OrbisMaterialTheme {
         val haptic = rememberActionHaptic()
         val feedbackGeometry = LocalFeedbackGeometry.current
+        val visibleTabs = remember(showBotTab) {
+            if (showBotTab) HomeTab.entries else HomeTab.entries.filter { it != HomeTab.Bot }
+        }
         DisposableEffect(feedbackGeometry, reportFeedbackAnchor) {
             if (!reportFeedbackAnchor) feedbackGeometry.tabsTop = null
             onDispose { if (reportFeedbackAnchor) feedbackGeometry.tabsTop = null }
@@ -63,9 +64,10 @@ internal fun HomeTabBar(
                 .selectableGroup().testTag("home-tabs"),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            HomeTab.entries.forEach { tab ->
+            visibleTabs.forEach { tab ->
                 val label = when (tab) {
                     HomeTab.Chat -> L10n.tr("聊天")
+                    HomeTab.Bot -> L10n.tr("总管")
                     HomeTab.Providers -> "Agent"
                     HomeTab.Settings -> L10n.tr("设置")
                 }
@@ -91,9 +93,19 @@ internal fun HomeTabBar(
                                 animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
                                 Icon(when (tab) {
                                     HomeTab.Chat -> if (filled) OrbisSymbols.ChatBubbleFill else OrbisSymbols.ChatBubble
+                                    HomeTab.Bot -> OrbisSymbols.Psychology
                                     HomeTab.Providers -> if (filled) OrbisSymbols.TuneFill else OrbisSymbols.Tune
                                     HomeTab.Settings -> if (filled) OrbisSymbols.SettingsFill else OrbisSymbols.Settings
                                 }, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))
+                            }
+                            if (tab == HomeTab.Bot && botBadgeTone != null) {
+                                val dotColor = if (botBadgeTone == "warning") LocalOrbisPalette.current.warning else MaterialTheme.colorScheme.primary
+                                Box(
+                                    Modifier.align(Alignment.TopEnd)
+                                        .size(8.dp)
+                                        .background(dotColor, CircleShape)
+                                        .testTag("home-tab-bot-dot"),
+                                )
                             }
                             if (tab == HomeTab.Settings && settingsHasBadge) {
                                 Box(
@@ -104,7 +116,6 @@ internal fun HomeTabBar(
                                 )
                             }
                         }
-                        // Give scaled/fallback glyphs the whole slot instead of a rounded natural-width box.
                         Text(label, modifier = Modifier.fillMaxWidth(), color = color,
                             style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)

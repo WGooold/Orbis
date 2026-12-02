@@ -1423,6 +1423,12 @@ internal class HostConnection(
     fun openHostBot(prompt: String? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, connectionRequestId(), prompt))) updateState { it.copy(botBusy = false) } }
     fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, connectionRequestId(), agent, soul, mem, allowApprovalDelegation))) updateState { it.copy(botBusy = false) } }
     fun resetHostBotSession() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, connectionRequestId())) }
+    fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) {
+        val c = mutableState.value
+        if (c.e2eReady && c.supportsHostBot) {
+            relay.sendDeviceMessage(buildHostBotDismissPayload(PROTOCOL_VERSION, connectionRequestId(), itemId, clearCompleted))
+        }
+    }
 
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
@@ -2176,12 +2182,13 @@ internal class HostConnection(
         // 用户（或被恢复流程）已经选定了去处，恢复逻辑不再介入；同时记下这一处，
         // 供掉线重连/APP 重启后自动回到这里（spec 第 16 行、§14 B7）。
         val pairedDevice = device
+        val selectedSummary = runtime
         if (pairedDevice != null) {
             if (runtimeId == null) {
                 // 主动退回列表：不要把用户再拽回会话里。
                 lastSessionStore.clear(pairing.hostId)
-            } else {
-                lastSessionStore.save(pairing.hostId, pairedDevice.deviceId, runtimeId, runtime?.sessionId)
+            } else if (selectedSummary == null || !isBotOwnedRuntime(selectedSummary, mutableState.value.botSnapshot)) {
+                lastSessionStore.save(pairing.hostId, pairedDevice.deviceId, runtimeId, selectedSummary?.sessionId)
             }
         }
         runtime?.takeIf(RuntimeSummary::sessionGraphSync)?.let { selected ->
@@ -3681,7 +3688,14 @@ internal class HostConnection(
                             val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
                             val actObj = incomingMessage["activated"] as? JsonObject
                             val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+                            var shouldDeselectOldBot = false
                             updateState { cur ->
+                                val prevSnap = cur.botSnapshot
+                                val selectedRt = cur.selectedRuntimeId?.let(cur.runtimes::get)
+                                if (actObj == null && b != null && b.runtimeId == null && cur.selectedRuntimeId != null &&
+                                    (cur.selectedRuntimeId == prevSnap?.runtimeId || (selectedRt != null && isBotMainRuntime(selectedRt, prevSnap)))) {
+                                    shouldDeselectOldBot = true
+                                }
                                 val nextRuntimes = if (rt != null && rt !in cur.runtimes) {
                                     cur.runtimes + (rt to RuntimeSummary(
                                         runtimeId = rt,
@@ -3695,6 +3709,7 @@ internal class HostConnection(
                                 cur.copy(botBusy = false, botSnapshot = b ?: cur.botSnapshot, runtimes = nextRuntimes)
                             }
                             if (rt != null) selectRuntime(rt)
+                            else if (shouldDeselectOldBot) selectRuntime(null)
                             continue
                         }
                         "host.resources.snapshot" -> {

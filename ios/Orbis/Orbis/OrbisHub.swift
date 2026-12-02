@@ -220,6 +220,7 @@ final class OrbisStore: ObservableObject {
     }
     func selectRuntime(hostId: String, runtimeId: String) { selectHost(hostId); connections[hostId]?.selectRuntime(runtimeId); chatScreens.refresh() }
     func selectRuntime(_ runtimeId: String) { activeConnection.selectRuntime(runtimeId); chatScreens.refresh() }
+    func clearRuntimeSelection() { activeConnection.clearRuntimeSelection(); chatScreens.refresh() }
     func reconnectSelectedHost() {
         guard let selectedHostId else { return }
         started.insert(selectedHostId); activeConnection.reconnectSelectedHost()
@@ -450,6 +451,7 @@ final class OrbisStore: ObservableObject {
         activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
+    func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) { activeConnection.dismissHostBotItem(itemId: itemId, clearCompleted: clearCompleted) }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {
         for connection in Array(connections.values) { await connection.waitForPendingEvents() }

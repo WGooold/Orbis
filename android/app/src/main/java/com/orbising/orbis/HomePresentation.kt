@@ -42,7 +42,9 @@ internal val RemoteState.homeRuntimesLoading: Boolean get() = homeSnapshot == nu
 internal val RemoteState.homeRuntimesUpdating: Boolean
     get() = !e2eReady || !homeDirectoryReceived || !runtimes.values.all(::homeFactsComplete)
 internal val RemoteState.homeCards: List<HomeRuntimeCard>
-    get() = closingRuntimeIds.let { closing -> homeSnapshot.orEmpty().filter { it.runtime.runtimeId !in closing } }
+    get() = closingRuntimeIds.let { closing ->
+        homeSnapshot.orEmpty().filter { it.runtime.runtimeId !in closing && !isBotOwnedRuntime(it.runtime, botSnapshot) }
+    }
 internal val RemoteState.homeRuntimes: List<RuntimeSummary> get() = homeCards.map { it.runtime }
 
 internal val RemoteState.homeRuntimesError: String?
@@ -79,7 +81,9 @@ internal fun RemoteState.commitHomePresentation(titles: SessionTitleCache? = nul
     return if (homeSnapshot == cards) this else copy(homeSnapshot = cards)
 }
 
-private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) = runtimes.values.map {
+private fun RemoteState.prepareHomeCards(titles: SessionTitleCache?, language: AppLanguage) = runtimes.values
+    .filter { !isBotOwnedRuntime(it, botSnapshot) }
+    .map {
         HomeRuntimeCard(it, titles?.resolve(this, it.directorySessionId ?: it.sessionId, it, language) ?: runtimeDisplayName(it), hasPendingInteraction(it.runtimeId), sessionOperationErrors[it.runtimeId])
     }
 
@@ -95,6 +99,7 @@ internal class HomePresentationRequest(val state: RemoteState, val language: App
     fun matches(current: RemoteState): Boolean = state.hostId == current.hostId &&
         state.connection == current.connection && state.e2eReady == current.e2eReady &&
         state.homeDirectoryReceived == current.homeDirectoryReceived && state.agentModelEpoch == current.agentModelEpoch &&
+        state.botSnapshot == current.botSnapshot &&
         state.runtimes === current.runtimes && state.sessions === current.sessions &&
         state.agentStateReads === current.agentStateReads && state.agentStateSnapshots === current.agentStateSnapshots &&
         state.conversations === current.conversations && state.sessionGraphs === current.sessionGraphs
@@ -115,6 +120,7 @@ internal class HomePresentationWorker(private val beforeFacts: (() -> Unit)? = n
         if (old != null && old.language == request.language && old.state.hostId == request.state.hostId &&
             old.state.connection == request.state.connection && old.state.e2eReady == request.state.e2eReady &&
             old.state.homeDirectoryReceived == request.state.homeDirectoryReceived && old.state.agentModelEpoch == request.state.agentModelEpoch &&
+            old.state.botSnapshot == request.state.botSnapshot &&
             old.state.runtimes === request.state.runtimes && old.state.sessions === request.state.sessions &&
             old.state.agentStateReads === request.state.agentStateReads && old.state.agentStateSnapshots === request.state.agentStateSnapshots &&
             old.state.runtimes.keys.all { id ->

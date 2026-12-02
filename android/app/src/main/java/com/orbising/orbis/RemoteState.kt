@@ -1496,12 +1496,17 @@ internal fun cachedHistoryRows(
     if (host == null) return emptyList()
     // ADR-0049 §6.4：未结算的归档叠加在目录上，卡片立即出现在目标列表。
     val catalog = state.sessionsWithLedger().filterValues { row ->
-        (state.supportsKimiCode(row.agentKind, row.sessionId)) &&
+        !isBotOwnedSession(row.sessionId, row.cwd, state.botSnapshot) &&
+            (state.supportsKimiCode(row.agentKind, row.sessionId)) &&
             (row.agentKind !in setOf("codex", "codexDesktop") && !isCodexCatalogId(row.sessionId) ||
                 isCodexCatalogId(row.sessionId) == state.unifiedCodexHistory)
     }
     val runtimesBySession = state.runtimes.values
-        .filter { it.directorySessionId != null }
+        .filter {
+            it.directorySessionId != null &&
+                !isBotOwnedRuntime(it, state.botSnapshot) &&
+                !isBotOwnedSession(it.directorySessionId ?: it.sessionId, it.cwd, state.botSnapshot)
+        }
         .sortedBy { title(it.sessionId, it) }
         .groupBy { it.directorySessionId.orEmpty() }
     val rows = linkedMapOf<String, CachedSessionRow>()
