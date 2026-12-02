@@ -430,6 +430,7 @@ private:
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;
+    friend class TrayResourceMenuTest;
 public:
     enum class GitHubStarAction { Check, Star };
     struct GitHubStarCommandResult { bool launched = false; bool normalExit = false; int exitCode = -1; QString output; };

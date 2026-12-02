@@ -1,6 +1,10 @@
 #include "HostController.h"
+#include "NeuSurface.h"
+#include "TrayResourceMenu.h"
 #include "QaActivation.h"
 #include "ExitGuard.h"
+#include <memory>
+#include <optional>
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
@@ -19,9 +23,12 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQmlProperty>
+#include <QScreen>
 #include "MotionPreferences.h"
 #ifdef Q_OS_MACOS
 #include "HostRendering.h"
+#elif defined(Q_OS_LINUX) && defined(__GLIBC__)
+#include <malloc.h>
 #endif
 #include <QQuickWindow>
 #include <QTcpServer>
@@ -166,35 +173,148 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
     if (parser.isSet("prepare-update")) controller.deferStartup();
-    // HOST-PERF-01: let Metal composite the scene on macOS. Headless Qt,
-    // Macs without a usable device, and Windows/RDP retain the software path.
-    auto graphicsApi = QSGRendererInterface::Software;
-#ifdef Q_OS_MACOS
-    if (QGuiApplication::platformName() == "cocoa" && qgetenv("QT_QUICK_BACKEND") != "software" && macMetalAvailable())
-        graphicsApi = QSGRendererInterface::Metal;
-#endif
-    QQuickWindow::setGraphicsApi(graphicsApi);
-    QQmlApplicationEngine engine;
-    engine.rootContext()->setContextProperty("host", &controller);
-    engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+    const bool trayAvailable = QSystemTrayIcon::isSystemTrayAvailable();
+    const bool unloadWhenHidden = trayAvailable && !parser.isSet("smoke-test");
     auto motionEnabled = [] { return systemMotionEnabled() && !qEnvironmentVariableIsSet("ORBIS_REDUCE_MOTION"); };
     bool previousMotionEnabled = motionEnabled();
-    engine.rootContext()->setContextProperty("orbisMotionEnabled", previousMotionEnabled);
+    bool graphicsInitialized = false;
+    std::unique_ptr<QQmlApplicationEngine> engine;
+    QPointer<QQuickWindow> window;
+    QRect savedGeometry;
+    bool savedMaximized = false;
+    int savedPage = 0;
+    QString savedSelectedAgent = QStringLiteral("codex");
+    const auto ensureVisibleGeometry = [](const QRect &saved) -> QRect {
+        if (!saved.isValid() || saved.width() <= 0 || saved.height() <= 0) return {};
+        for (auto *screen : QGuiApplication::screens()) {
+            if (!screen) continue;
+            const QRect intersect = screen->availableGeometry().intersected(saved);
+            if (intersect.width() >= 120 && intersect.height() >= 80) return saved;
+        }
+        if (auto *primary = QGuiApplication::primaryScreen()) {
+            const QRect avail = primary->availableGeometry();
+            const int w = qMin(saved.width(), avail.width());
+            const int h = qMin(saved.height(), avail.height());
+            return QRect(avail.x() + (avail.width() - w) / 2, avail.y() + (avail.height() - h) / 2, w, h);
+        }
+        return saved;
+    };
     QTimer motionPreferences;
-    QObject::connect(&motionPreferences, &QTimer::timeout, &engine, [&] {
+    QTimer unloadTimer;
+    unloadTimer.setSingleShot(true);
+    QObject::connect(&motionPreferences, &QTimer::timeout, &app, [&] {
+        if (!engine) return;
         const bool enabled = motionEnabled();
         if (enabled == previousMotionEnabled) return;
         previousMotionEnabled = enabled;
-        engine.rootContext()->setContextProperty("orbisMotionEnabled", enabled);
+        engine->rootContext()->setContextProperty("orbisMotionEnabled", enabled);
     });
-    motionPreferences.start(1000);
-    engine.rootContext()->setContextProperty("trayAvailable", QSystemTrayIcon::isSystemTrayAvailable());
-    engine.loadFromModule("Orbis.Host", "Main");
-    if (engine.rootObjects().isEmpty()) return 3;
-    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-    if (!window) return 4;
-    window->setTitle(app.applicationName());
-    auto show = [window] { window->showNormal(); window->raise(); window->requestActivate(); };
+    const auto ensureWindow = [&]() -> QQuickWindow * {
+        unloadTimer.stop();
+        if (window) return window;
+        if (!graphicsInitialized) {
+            graphicsInitialized = true;
+            // HOST-PERF-01: let Metal composite the scene on macOS. Headless Qt,
+            // Macs without a usable device, and Windows/RDP retain the software path.
+            auto graphicsApi = QSGRendererInterface::Software;
+#ifdef Q_OS_MACOS
+            if (QGuiApplication::platformName() == "cocoa" && qgetenv("QT_QUICK_BACKEND") != "software" && macMetalAvailable())
+                graphicsApi = QSGRendererInterface::Metal;
+#endif
+            QQuickWindow::setGraphicsApi(graphicsApi);
+        }
+        auto nextEngine = std::make_unique<QQmlApplicationEngine>();
+        previousMotionEnabled = motionEnabled();
+        nextEngine->rootContext()->setContextProperty("host", &controller);
+        nextEngine->rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        nextEngine->rootContext()->setContextProperty("orbisMotionEnabled", previousMotionEnabled);
+        nextEngine->rootContext()->setContextProperty("trayAvailable", trayAvailable);
+        nextEngine->loadFromModule("Orbis.Host", "Main");
+        if (nextEngine->rootObjects().isEmpty()) return nullptr;
+        auto *createdWindow = qobject_cast<QQuickWindow *>(nextEngine->rootObjects().first());
+        if (!createdWindow) return nullptr;
+        createdWindow->setTitle(app.applicationName());
+        const QRect restoredGeometry = ensureVisibleGeometry(savedGeometry);
+        if (restoredGeometry.isValid()) createdWindow->setGeometry(restoredGeometry);
+        createdWindow->setProperty("restoringState", true);
+        if (!savedSelectedAgent.isEmpty() && savedSelectedAgent != QLatin1StringView("codex"))
+            createdWindow->setProperty("selectedAgent", savedSelectedAgent);
+        if (savedPage != 0)
+            QMetaObject::invokeMethod(createdWindow, "selectPage", Q_ARG(QVariant, savedPage));
+        createdWindow->setProperty("restoringState", false);
+        if (savedMaximized) createdWindow->showMaximized();
+        engine = std::move(nextEngine);
+        window = createdWindow;
+        motionPreferences.start(1000);
+        if (unloadWhenHidden) {
+            QObject::connect(createdWindow, &QWindow::visibleChanged, &app, [&, createdWindow](bool visible) {
+                if (window != createdWindow) return;
+                if (visible) {
+                    unloadTimer.stop();
+                } else if (!controller.exiting() && !controller.exitApproved()) {
+#ifdef Q_OS_LINUX
+                    if (controller.bridgeReady()) controller.refreshResources(false);
+#endif
+                    unloadTimer.start(250);
+                }
+            });
+        }
+        return createdWindow;
+    };
+    QObject::connect(&unloadTimer, &QTimer::timeout, &app, [&] {
+        if (!window || window->isVisible() || controller.exiting() || controller.exitApproved()) return;
+        savedMaximized = window->visibility() == QWindow::Maximized || (window->windowStates() & Qt::WindowMaximized);
+        if (!savedMaximized && window->width() > 0 && window->height() > 0) savedGeometry = window->geometry();
+        savedPage = window->property("page").toInt();
+        savedSelectedAgent = window->property("selectedAgent").toString();
+        motionPreferences.stop();
+        window->releaseResources();
+        const QPointer<QQuickWindow> closingWindow = window;
+        window.clear();
+        if (engine) {
+            engine->clearComponentCache();
+            engine.reset();
+        }
+        if (closingWindow) delete closingWindow.data();
+        NeuSurface::clearShadowCache();
+#ifdef Q_OS_MACOS
+        macReleaseFreeMemory();
+#elif defined(Q_OS_LINUX) && defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    });
+    if (!(unloadWhenHidden && parser.isSet("tray")) && !ensureWindow()) return 3;
+    auto showPage = [&](std::optional<int> targetPage = std::nullopt) {
+        const bool wasUnloaded = (window == nullptr);
+        if (wasUnloaded && targetPage.has_value()) savedPage = *targetPage;
+        if (auto *w = ensureWindow()) {
+            if (!wasUnloaded && targetPage.has_value())
+                QMetaObject::invokeMethod(w, "selectPage", Q_ARG(QVariant, *targetPage));
+            if (w->visibility() == QWindow::Minimized) {
+                if (savedMaximized || (w->windowStates() & Qt::WindowMaximized)) w->showMaximized();
+                else w->showNormal();
+            } else if (!w->isVisible()) {
+                if (savedMaximized) w->showMaximized();
+                else w->show();
+            }
+            w->raise();
+            w->requestActivate();
+        }
+    };
+    auto show = [&] { showPage(std::nullopt); };
+    const auto showDialog = [&](const char *dialogObjectName) {
+        const bool hadWindow = window != nullptr;
+        if (!window || !window->isVisible() || window->visibility() == QWindow::Minimized) show();
+        if (!hadWindow && window) {
+            if (auto *dialog = window->findChild<QObject *>(QLatin1StringView(dialogObjectName))) {
+                if (!dialog->property("visible").toBool())
+                    QMetaObject::invokeMethod(dialog, "open");
+            }
+        }
+    };
+    QObject::connect(&controller, &HostController::exitConfirmationRequested, &app, [&] { showDialog("hostExitDialog"); });
+    QObject::connect(&controller, &HostController::updateConfirmationRequested, &app, [&] { showDialog("hostUpdateDialog"); });
+    QObject::connect(&controller, &HostController::installerConfirmationRequested, &app, [&] { showDialog("installerExitDialog"); });
     QPointer<QLocalSocket> installerClient;
     const auto replyInstaller = [&](const QByteArray &reply) {
         if (installerClient) { installerClient->write(reply + '\n'); installerClient->flush(); installerClient->disconnectFromServer(); installerClient.clear(); }
@@ -213,6 +333,9 @@ int main(int argc, char *argv[]) {
                     installerClient = socket;
                     if (confirmed) controller.confirmExit();
                     else controller.requestInstallerExit();
+                } else if (!confirmed && command == "hide" && unloadWhenHidden) {
+                    if (window) window->close();
+                    socket->disconnectFromServer();
                 } else { if (!confirmed) show(); socket->disconnectFromServer(); }
             };
             QObject::connect(socket, &QLocalSocket::readyRead, &app, receive);
@@ -228,6 +351,7 @@ int main(int argc, char *argv[]) {
     QSystemTrayIcon tray(QIcon(":/src/assets/orbis.png"));
     QMenu menu;
     menu.addAction("打开 Orbis", &app, show);
+    TrayResourceMenu trayResources(&controller, &menu, [&] { showPage(5); }, &app);
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
     auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
     menu.addSeparator();
@@ -236,15 +360,24 @@ int main(int argc, char *argv[]) {
     menu.addSeparator();
     auto *exitAction = menu.addAction("退出 Orbis", &controller, &HostController::requestExit);
     tray.setContextMenu(&menu);
-    const auto syncTrayUpdate = [&] {
+    const auto syncTrayState = [&] {
         const bool hasUpdate = controller.hostUpdateAvailable();
         updateAction->setVisible(hasUpdate);
         if (hasUpdate) updateAction->setText("升级到 v" + controller.hostUpdateVersion());
-        tray.setToolTip(hasUpdate ? app.applicationName() + " · 可升级 v" + controller.hostUpdateVersion() : app.applicationName());
+        QString tip = hasUpdate
+            ? app.applicationName() + "（可升级 v" + controller.hostUpdateVersion() + "）"
+            : app.applicationName();
+        const QString resourceSummary = trayResources.toolTipSummary();
+        if (!resourceSummary.isEmpty()) tip += QLatin1Char('\n') + resourceSummary;
+        tray.setToolTip(tip);
     };
-    syncTrayUpdate();
-    QObject::connect(&controller, &HostController::changed, &app, syncTrayUpdate);
-    if (QSystemTrayIcon::isSystemTrayAvailable()) { app.setQuitOnLastWindowClosed(false); tray.show(); }
+    syncTrayState();
+    QObject::connect(&controller, &HostController::changed, &app, syncTrayState);
+    QObject::connect(&controller, &HostController::resourcesChanged, &app, syncTrayState);
+    if (trayAvailable) { app.setQuitOnLastWindowClosed(false); tray.show(); }
+#ifdef Q_OS_MACOS
+    if (unloadWhenHidden) QTimer::singleShot(0, &app, [show] { macInstallReopenHandler([show] { QTimer::singleShot(0, qApp, show); }); });
+#endif
     QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show](QSystemTrayIcon::ActivationReason reason) { if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) show(); });
     QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &app, [&controller, show] { show(); if (controller.hostUpdateAvailable()) controller.updateHost(); });
     QObject::connect(&controller, &HostController::notification, &tray, [&tray](const QString &title, const QString &body) { tray.showMessage(title, body, QSystemTrayIcon::Information, 4000); });
@@ -254,12 +387,12 @@ int main(int argc, char *argv[]) {
     QObject::connect(&controller, &HostController::exitReady, &app, [&] {
         // Cleanup and user confirmation are already complete. Finish the event loop instead
         // of asking the native platform to approve Quit a second time.
+        unloadTimer.stop();
         tray.hide();
-        window->close();
+        if (window) window->close();
         QCoreApplication::exit(0);
     }, Qt::QueuedConnection);
     if (parser.isSet("prepare-update")) QTimer::singleShot(0, &controller, &HostController::requestInstallerExit);
-    if (parser.isSet("tray") && QSystemTrayIcon::isSystemTrayAvailable() && !parser.isSet("smoke-test")) window->hide();
     QString smokeModelUrl;
     int smokePiModelCount = 0;
     const auto requestSmokeExit = [&] {
@@ -872,7 +1005,7 @@ int main(int argc, char *argv[]) {
                             auto *versionLabel = findVisualItem(window->contentItem(), "agentDetailVersion");
                             auto *versionState = findVisualItem(window->contentItem(), "agentDetailVersionState");
                             auto *scroll = window->findChild<QObject *>("pageScroll");
-                            auto *viewport = scroll ? scroll->property("contentItem").value<QObject *>() : nullptr;
+                            auto *viewport = scroll ? qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>()) : nullptr;
                             if (!button || !button->isVisible() || !button->isEnabled() || button->property("text").toString() != "更新到 v2.1.325" || !viewport) { app.exit(86); return; }
                             if (!versionLabel || !versionLabel->isVisible() || versionLabel->property("text").toString() != "· v2.1.286") { app.exit(89); return; }
                             if (!clickSmokeItem(window, "agentDetailInstall")) { app.exit(86); return; }
@@ -1066,12 +1199,13 @@ int main(int argc, char *argv[]) {
     const int result = app.exec();
     // A successful smoke run must reach verified cleanup, not leave via a test-only Quit bypass.
     if (parser.isSet("smoke-exit")) {
+        const bool windowStillVisible = window && window->isVisible();
         QFile report(dataDir + "/smoke-exit-result.json");
         if (report.open(QIODevice::WriteOnly)) report.write(QJsonDocument(QJsonObject{
             {"exitApproved", controller.exitApproved()}, {"bridgeReady", controller.bridgeReady()},
-            {"windowVisible", window->isVisible()}, {"trayVisible", tray.isVisible()},
+            {"windowVisible", windowStillVisible}, {"trayVisible", tray.isVisible()},
             {"entry", parser.value("smoke-exit-entry")}, {"exitCode", result}}).toJson());
-        if (!controller.exitApproved() || controller.bridgeReady() || window->isVisible() || tray.isVisible()) return 78;
+        if (!controller.exitApproved() || controller.bridgeReady() || windowStillVisible || tray.isVisible()) return 78;
     }
     return result;
 }

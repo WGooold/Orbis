@@ -14,20 +14,24 @@ Item {
         color: root.idle ? "transparent" : root.color
         border.width: root.idle ? 1.5 : 0; border.color: root.color
     }
-    Canvas {
-        id: arc
-        anchors.centerIn: parent; width: 16; height: 16; visible: root.syncing
-        onPaint: {
-            var ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            ctx.lineWidth = 1.5; ctx.lineCap = "round"
-            for (var i = 0; i < 20; i++) {
-                ctx.strokeStyle = Qt.alpha(root.color, (i + 1) / 20)
-                ctx.beginPath(); ctx.arc(8, 8, 6.5, i * 0.2, (i + 1) * 0.2); ctx.stroke()
+    Loader {
+        anchors.centerIn: parent; width: 16; height: 16
+        active: root.syncing
+        sourceComponent: Canvas {
+            id: arc
+            anchors.fill: parent
+            onPaint: {
+                var ctx = getContext("2d")
+                ctx.clearRect(0, 0, width, height)
+                ctx.lineWidth = 1.5; ctx.lineCap = "round"
+                for (var i = 0; i < 20; i++) {
+                    ctx.strokeStyle = Qt.alpha(root.color, (i + 1) / 20)
+                    ctx.beginPath(); ctx.arc(8, 8, 6.5, i * 0.2, (i + 1) * 0.2); ctx.stroke()
+                }
             }
+            RotationAnimator on rotation { from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite; running: root.syncing && Theme.motionEnabled }
+            Connections { target: root; function onColorChanged() { arc.requestPaint() } }
         }
-        RotationAnimator on rotation { from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite; running: root.syncing && Theme.motionEnabled }
-        Connections { target: root; function onColorChanged() { arc.requestPaint() } }
     }
     Accessible.ignored: true
 }

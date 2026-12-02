@@ -1,6 +1,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { RemoteSessionEntry } from "@orbis/protocol";
 
 /**
@@ -38,6 +39,13 @@ export class ClaudeTranscriptProjection {
 
   get leafId(): string | null { return this.#leaf; }
   has(uuid: string): boolean { return this.#anchor.has(uuid); }
+
+  /** Preserves the parentUuid chain even when an extreme multi-hundred-MB row is skipped. */
+  linkSkippedRow(uuid: string | undefined, parentUuid: string | undefined): void {
+    if (uuid === undefined || this.#anchor.has(uuid)) return;
+    const parent = parentUuid === undefined ? null : this.#anchor.get(parentUuid) ?? null;
+    this.#anchor.set(uuid, parent);
+  }
 
   push(row: Row): void {
     this.#observeFacts(row);
@@ -163,16 +171,45 @@ function visibleMedia(item: Row | undefined): { type: "image" | "document" } | u
  * Reads appended transcript bytes. A shrunk or replaced file restarts the projection;
  * an unterminated last line waits for the next read.
  */
+const READ_CHUNK_BYTES = 256 * 1024;
+const DEFAULT_MAX_PENDING_LINE_BYTES = 128 * 1024 * 1024;
+const sharedReadBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+let sharedReadBufferBusy = false;
+
+function extractOversizedRowAnchors(prefix: string): { uuid?: string; parentUuid?: string } {
+  const uuidMatch = /"uuid"\s*:\s*"([^"\\]{1,256})"/u.exec(prefix);
+  const parentMatch = /"parentUuid"\s*:\s*"([^"\\]{1,256})"/u.exec(prefix);
+  return {
+    ...(uuidMatch?.[1] === undefined ? {} : { uuid: uuidMatch[1] }),
+    ...(parentMatch?.[1] === undefined ? {} : { parentUuid: parentMatch[1] }),
+  };
+}
+
 export class ClaudeTranscriptReader {
   readonly #path: string;
+  readonly #maxPendingLineBytes: number;
   #projection = new ClaudeTranscriptProjection();
   #offset = 0;
   #pending = "";
+  #decoder = new StringDecoder("utf8");
+  #discardingOversizedLine = false;
   #inode: number | undefined;
 
-  constructor(path: string) { this.#path = path; }
+  constructor(path: string, maxPendingLineBytes = DEFAULT_MAX_PENDING_LINE_BYTES) {
+    this.#path = path;
+    this.#maxPendingLineBytes = Math.max(4096, maxPendingLineBytes);
+  }
   get path(): string { return this.#path; }
   get projection(): ClaudeTranscriptProjection { return this.#projection; }
+
+  #pushLine(rawLine: string): void {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.trim().length === 0) return;
+    let row: unknown;
+    try { row = JSON.parse(line); } catch { return; }
+    const value = record(row);
+    if (value !== undefined) this.#projection.push(value);
+  }
 
   /** Returns true when previously read entries were discarded (the source must re-baseline). */
   async read(): Promise<boolean> {
@@ -182,27 +219,52 @@ export class ClaudeTranscriptReader {
       this.#projection = new ClaudeTranscriptProjection();
       this.#offset = 0;
       this.#pending = "";
+      this.#decoder = new StringDecoder("utf8");
+      this.#discardingOversizedLine = false;
       reset = true;
     }
     this.#inode = info.ino;
     if (info.size === this.#offset) return reset;
     const handle = await open(this.#path, "r");
+    const useShared = !sharedReadBufferBusy;
+    if (useShared) sharedReadBufferBusy = true;
+    const buffer = useShared
+      ? sharedReadBuffer
+      : Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, info.size - this.#offset));
     try {
-      const length = info.size - this.#offset;
-      const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, this.#offset);
-      this.#offset += bytesRead;
-      const chunk = this.#pending + buffer.subarray(0, bytesRead).toString("utf8");
-      const lines = chunk.split("\n");
-      this.#pending = lines.pop() ?? "";
-      for (const line of lines) {
-        if (line.trim().length === 0) continue;
-        let row: unknown;
-        try { row = JSON.parse(line); } catch { continue; }
-        const value = record(row);
-        if (value !== undefined) this.#projection.push(value);
+      while (this.#offset < info.size) {
+        const toRead = Math.min(buffer.length, info.size - this.#offset);
+        const { bytesRead } = await handle.read(buffer, 0, toRead, this.#offset);
+        if (bytesRead <= 0) break;
+        this.#offset += bytesRead;
+        const decoded = this.#decoder.write(buffer.subarray(0, bytesRead));
+        let cursor = 0;
+        let nl = decoded.indexOf("\n", cursor);
+        while (nl >= 0) {
+          if (this.#discardingOversizedLine) {
+            this.#discardingOversizedLine = false;
+            this.#pending = "";
+          } else {
+            const segment = decoded.slice(cursor, nl);
+            const line = this.#pending.length > 0 ? this.#pending + segment : segment;
+            this.#pending = "";
+            this.#pushLine(line);
+          }
+          cursor = nl + 1;
+          nl = decoded.indexOf("\n", cursor);
+        }
+        if (cursor < decoded.length && !this.#discardingOversizedLine) {
+          this.#pending += decoded.slice(cursor);
+          if (this.#pending.length > this.#maxPendingLineBytes) {
+            const anchors = extractOversizedRowAnchors(this.#pending.slice(0, 16_384));
+            this.#projection.linkSkippedRow(anchors.uuid, anchors.parentUuid);
+            this.#pending = "";
+            this.#discardingOversizedLine = true;
+          }
+        }
       }
     } finally {
+      if (useShared) sharedReadBufferBusy = false;
       await handle.close();
     }
     return reset;

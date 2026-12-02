@@ -1506,7 +1506,7 @@ export class DesktopRuntime {
         id: "service:codexDesktop",
         agentKind: "codexDesktop",
         label: "Codex Desktop",
-        pid: null,
+        pid: this.#codexDesktopLifecycle.runtime.pid ?? null,
         status: "attached",
         ownedProcess: false,
         canTerminate: false,

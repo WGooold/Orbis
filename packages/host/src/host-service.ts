@@ -2736,8 +2736,22 @@ export class HostService {
           id: "service:opencode",
           agentKind: "opencode",
           label: "OpenCode 服务",
-          pid: null,
+          pid: this.#opencodeConnection.identity?.pid ?? null,
           status: this.#opencodeConnection.starting ? "starting" : "running",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    if (this.#agy && !services.some(item => item.id === "service:agy")) {
+      if (this.#agy.isReady() || this.#agy.isStarting) {
+        services.push({
+          id: "service:agy",
+          agentKind: "agy",
+          label: "Antigravity ACP 服务",
+          pid: this.#agy.pid ?? null,
+          status: this.#agy.isReady() ? "running" : "starting",
           ownedProcess: false,
           canTerminate: false,
           canRestart: false,

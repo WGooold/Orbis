@@ -826,9 +826,19 @@ ApplicationWindow {
         window.providerFormError = ""
         return draft
     }
-    onVisibleChanged: if (visible) { host.refreshRegistrationPolicy(); host.checkUpdatesIfStale() }
+    onVisibleChanged: if (visible) {
+        host.refreshRegistrationPolicy()
+        host.checkUpdatesIfStale()
+    } else {
+        themeFade.stop()
+        themeOverlay.visible = false
+        themeOverlay.source = ""
+        themeSnapshot = null
+        releaseResources()
+    }
+    property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot() }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1438,7 +1448,7 @@ ApplicationWindow {
                 anchors.fill: parent; anchors.margins: 20; spacing: 10
                 RowLayout {
                     Layout.topMargin: 18; Layout.bottomMargin: 3; spacing: 10
-                    Image { source: "qrc:/src/assets/orbis.png"; Layout.preferredWidth: 40; Layout.preferredHeight: 40; smooth: true }
+                    Image { source: "qrc:/src/assets/orbis.png"; Layout.preferredWidth: 40; Layout.preferredHeight: 40; sourceSize: Qt.size(Math.ceil(40 * Screen.devicePixelRatio), Math.ceil(40 * Screen.devicePixelRatio)); smooth: true }
                     EngravedWordmark { text: "Orbis" }
                 }
                 Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
@@ -1480,7 +1490,7 @@ ApplicationWindow {
                     idle: host.state === "stopped" && !host.resumePending
                     syncing: window.hostLinking
                 }
-                Label { text: Qt.platform.os === "osx" ? "macOS v" + host.version : "Windows v" + host.version; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.bottomMargin: 10 }
+                Label { text: (Qt.platform.os === "osx" ? "macOS v" : Qt.platform.os === "linux" ? "Linux v" : "Windows v") + host.version; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.bottomMargin: 10 }
             }
         }
         ColumnLayout {
@@ -1540,26 +1550,30 @@ ApplicationWindow {
                                             : "star"
                                         color: githubStarButton.webMode ? Theme.inkMuted : Theme.warning
                                     }
-                                    Canvas {
-                                        id: starSpinner
+                                    Loader {
                                         anchors.centerIn: parent; width: 16; height: 16
-                                        visible: githubStarButton.starring
-                                        property color color: Theme.warning
-                                        onColorChanged: requestPaint()
-                                        onPaint: {
-                                            var ctx = getContext("2d")
-                                            ctx.clearRect(0, 0, width, height)
-                                            ctx.strokeStyle = color
-                                            ctx.lineWidth = 2; ctx.lineCap = "round"
-                                            ctx.beginPath()
-                                            ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
-                                            ctx.stroke()
+                                        active: githubStarButton.starring
+                                        sourceComponent: Canvas {
+                                            id: starSpinner
+                                            anchors.fill: parent
+                                            visible: githubStarButton.starring
+                                            property color color: Theme.warning
+                                            onColorChanged: requestPaint()
+                                            onPaint: {
+                                                var ctx = getContext("2d")
+                                                ctx.clearRect(0, 0, width, height)
+                                                ctx.strokeStyle = color
+                                                ctx.lineWidth = 2; ctx.lineCap = "round"
+                                                ctx.beginPath()
+                                                ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                                                ctx.stroke()
+                                            }
+                                            RotationAnimator on rotation {
+                                                from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                                                running: starSpinner.visible && window.motionEnabled
+                                            }
+                                            Accessible.ignored: true
                                         }
-                                        RotationAnimator on rotation {
-                                            from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
-                                            running: starSpinner.visible && window.motionEnabled
-                                        }
-                                        Accessible.ignored: true
                                     }
                                 }
                                 MotionText {
@@ -3701,16 +3715,19 @@ ApplicationWindow {
                         }
                     }
 
-                    ExtensionsPane {
-                        id: extensionsPane
-                        controller: host
+                    Loader {
+                        active: window.page === 6
                         visible: window.page === 6
                         Layout.fillWidth: true
+                        sourceComponent: ExtensionsPane {
+                            controller: host
+                        }
                     }
-                    SharedWorkspacePane {
-                        id: sharedWorkspacePane
+                    Loader {
+                        active: window.page === 7
                         visible: window.page === 7
                         Layout.fillWidth: true
+                        sourceComponent: SharedWorkspacePane {}
                     }
 
                     Loader {
@@ -4661,18 +4678,20 @@ ApplicationWindow {
         footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { text: "保存名称"; primary: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: renameDialog.accept(); onRejected: renameDialog.reject() }
         onAccepted: host.renameDevice(window.revokeId, deviceNameField.text)
     }
+    function syncModalHostState() {
+        if (host.exiting) { if (!exitProgressDialog.visible) exitProgressDialog.open() }
+        else if (exitProgressDialog.visible) exitProgressDialog.close()
+        if (!host.exiting && host.qr.length > 0 && !pairDialog.visible) pairDialog.open()
+        if (host.qr.length === 0 && pairDialog.visible) pairDialog.close()
+    }
+    Component.onCompleted: syncModalHostState()
     Connections {
         target: host
         function onExitConfirmationRequested() { window.showNormal(); window.raise(); window.requestActivate(); exitDialog.open() }
         function onUpdateConfirmationRequested() { hostUpdateDialog.open() }
         function onInstallerConfirmationRequested() { window.showNormal(); window.raise(); window.requestActivate(); installerExitDialog.open() }
         function onExitReady() { exitProgressDialog.close() }
-        function onChanged() {
-            if (host.exiting) { if (!exitProgressDialog.visible) exitProgressDialog.open() }
-            else exitProgressDialog.close()
-            if (!host.exiting && host.qr.length > 0 && !pairDialog.visible) pairDialog.open()
-            if (host.qr.length === 0 && pairDialog.visible) pairDialog.close()
-        }
+        function onChanged() { window.syncModalHostState() }
         function onProviderDraftReady(draft) {
             window.loadingProviderDraft = true
             if (!providerDialog.visible) { presetSearch.text = ""; presetExpanded.checked = draft.create === true && (!draft.presetId || draft.presetId === "custom") }

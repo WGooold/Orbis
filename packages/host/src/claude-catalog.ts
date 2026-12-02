@@ -81,35 +81,41 @@ export class ClaudeSessionCatalog {
   }
 }
 
+const sharedHeadBuffer = Buffer.allocUnsafe(HEAD_BYTES);
+const sharedTailBuffer = Buffer.allocUnsafe(TAIL_BYTES);
+let sharedCatalogBuffersBusy = false;
+
 async function readSessionFile(path: string, sessionId: string, size: number, mtimeMs: number): Promise<ClaudeSessionFile | undefined> {
   const handle = await open(path, "r");
+  const useShared = !sharedCatalogBuffersBusy;
+  if (useShared) sharedCatalogBuffersBusy = true;
   let head: string;
   let tail = "";
   try {
-    const headBuffer = Buffer.alloc(Math.min(size, HEAD_BYTES));
-    const { bytesRead } = await handle.read(headBuffer, 0, headBuffer.length, 0);
-    head = headBuffer.subarray(0, bytesRead).toString("utf8");
+    const headLen = Math.min(size, HEAD_BYTES);
+    const headBuffer = useShared ? sharedHeadBuffer : Buffer.allocUnsafe(headLen);
+    const { bytesRead } = await handle.read(headBuffer, 0, headLen, 0);
+    head = headBuffer.toString("utf8", 0, bytesRead);
     if (size > HEAD_BYTES) {
       const length = Math.min(TAIL_BYTES, size - HEAD_BYTES);
-      const tailBuffer = Buffer.alloc(length);
+      const tailBuffer = useShared ? sharedTailBuffer : Buffer.allocUnsafe(length);
       const read = await handle.read(tailBuffer, 0, length, size - length);
-      tail = tailBuffer.subarray(0, read.bytesRead).toString("utf8");
+      tail = tailBuffer.toString("utf8", 0, read.bytesRead);
     }
   } finally {
+    if (useShared) sharedCatalogBuffersBusy = false;
     await handle.close();
   }
-  // A cut-off first or last line is not JSON and is skipped by the parser below.
-  const rows = [...parseRows(head), ...parseRows(tail)];
   let cwd: string | undefined;
   let createdAt: number | undefined;
   let firstMessage: string | undefined;
   let aiTitle: string | undefined;
   let customTitle: string | undefined;
   let conversation = false;
-  for (const row of rows) {
+  const visitRow = (row: Record<string, unknown>): void => {
     if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) customTitle = row.customTitle.trim();
     if (row.type === "ai-title" && typeof row.aiTitle === "string" && row.aiTitle.trim()) aiTitle = row.aiTitle.trim();
-    if (row.isSidechain === true) continue;
+    if (row.isSidechain === true) return;
     if (cwd === undefined && typeof row.cwd === "string" && row.cwd.length > 0) cwd = row.cwd;
     if (createdAt === undefined && typeof row.timestamp === "string") {
       const parsed = Date.parse(row.timestamp);
@@ -119,7 +125,10 @@ async function readSessionFile(path: string, sessionId: string, size: number, mt
     if (firstMessage === undefined && row.type === "user" && row.isMeta !== true && row.isCompactSummary !== true) {
       firstMessage = userText(row.message);
     }
-  }
+  };
+  // A cut-off first or last line is not JSON and is skipped by the parser below.
+  visitRows(head, visitRow);
+  if (tail.length > 0) visitRows(tail, visitRow);
   if (cwd === undefined || !conversation) return undefined;
   const name = (customTitle ?? aiTitle)?.slice(0, 256);
   return {
@@ -132,14 +141,22 @@ async function readSessionFile(path: string, sessionId: string, size: number, mt
   };
 }
 
-function parseRows(text: string): Record<string, unknown>[] {
-  return text.split("\n").flatMap(line => {
-    if (line.trim().length === 0) return [];
-    try {
-      const value: unknown = JSON.parse(line);
-      return typeof value === "object" && value !== null && !Array.isArray(value) ? [value as Record<string, unknown>] : [];
-    } catch { return []; }
-  });
+function visitRows(text: string, visitor: (row: Record<string, unknown>) => void): void {
+  let cursor = 0;
+  while (cursor <= text.length) {
+    const nl = text.indexOf("\n", cursor);
+    const line = nl < 0 ? text.slice(cursor) : text.slice(cursor, nl);
+    if (line.trim().length > 0) {
+      try {
+        const value: unknown = JSON.parse(line);
+        if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+          visitor(value as Record<string, unknown>);
+        }
+      } catch { /* ignore truncated or invalid line */ }
+    }
+    if (nl < 0) break;
+    cursor = nl + 1;
+  }
 }
 
 /** Plain prompt text; tool results and Claude's tagged command rows are not a first message. */

@@ -88,6 +88,8 @@ export class AgyRuntime implements AgentBackend {
 
   constructor(private readonly connect: (signal: AbortSignal) => Promise<AcpConnection>, private readonly hostId = "local", private readonly fence?: AgySubmissionFence) {}
   get catalogComplete(): boolean { return this.#catalogComplete; }
+  get pid(): number | undefined { return this.#client?.pid; }
+  get isStarting(): boolean { return this.#opening !== undefined && !this.#stopping; }
   get reason(): string { return this.#opening ? "starting" : this.#reason; }
   isReady(): boolean { return this.#client !== undefined && !this.#stopping; }
   ownsRuntime(id: string): boolean { return this.#active.has(id); }

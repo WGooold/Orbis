@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
+import { createInterface } from "node:readline";
 import { ToolActivityProducer, ToolContentReadError, type ToolContentStore } from "@orbis/runtime-bridge";
 import {
   RecoverableSessionSource,
@@ -311,27 +313,38 @@ export class ClaudeSessionHistory {
   async #nativeTool(locator: ToolContentLocator): Promise<{ format: "json" | "text"; value: unknown } | undefined> {
     const path = this.#reader?.path;
     if (path === undefined) return undefined;
-    const raw = await readFile(path, "utf8");
-    if (Buffer.byteLength(raw, "utf8") > 64 * 1024 * 1024) throw new ToolContentReadError("content_unavailable");
+    const maxTranscriptBytes = 64 * 1024 * 1024;
+    const info = await stat(path);
+    if (info.size > maxTranscriptBytes) throw new ToolContentReadError("content_unavailable");
     const id = locator.tool.toolCallId;
     let toolName: string | undefined;
-    for (const line of raw.split("\n")) {
-      if (!line.includes(id)) continue;
-      let row: unknown;
-      try { row = JSON.parse(line); } catch { continue; }
-      const content = (row as { message?: { content?: unknown } } | null)?.message?.content;
-      if (!Array.isArray(content)) continue;
-      for (const block of content as Record<string, unknown>[]) {
-        if (block.type === "tool_use" && block.id === id) {
-          if (locator.part === "arguments") return { format: "json", value: block.input ?? {} };
-          if (typeof block.name === "string") toolName = block.name;
-        }
-        if (locator.part !== "arguments" && block.type === "tool_result" && block.tool_use_id === id) {
-          const text = block.is_error === true ? undefined : claudeToolResultText(toolName, (row as { toolUseResult?: unknown }).toolUseResult);
-          if (text !== undefined) return { format: "text", value: text };
-          return typeof block.content === "string" ? { format: "text", value: block.content } : { format: "json", value: block.content ?? null };
+    let bytesSeen = 0;
+    const input = createReadStream(path, { encoding: "utf8", highWaterMark: 64 * 1024 });
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of lines) {
+        bytesSeen += Buffer.byteLength(line, "utf8") + 1;
+        if (bytesSeen > maxTranscriptBytes) throw new ToolContentReadError("content_unavailable");
+        if (!line.includes(id)) continue;
+        let row: unknown;
+        try { row = JSON.parse(line); } catch { continue; }
+        const content = (row as { message?: { content?: unknown } } | null)?.message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const block of content as Record<string, unknown>[]) {
+          if (block.type === "tool_use" && block.id === id) {
+            if (locator.part === "arguments") return { format: "json", value: block.input ?? {} };
+            if (typeof block.name === "string") toolName = block.name;
+          }
+          if (locator.part !== "arguments" && block.type === "tool_result" && block.tool_use_id === id) {
+            const text = block.is_error === true ? undefined : claudeToolResultText(toolName, (row as { toolUseResult?: unknown }).toolUseResult);
+            if (text !== undefined) return { format: "text", value: text };
+            return typeof block.content === "string" ? { format: "text", value: block.content } : { format: "json", value: block.content ?? null };
+          }
         }
       }
+    } finally {
+      lines.close();
+      input.destroy();
     }
     return undefined;
   }

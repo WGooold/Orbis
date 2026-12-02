@@ -219,6 +219,37 @@ describe("ClaudeTranscriptReader", () => {
     expect(reader.projection.entries.map(entry => entry.entryId)).toEqual(["x"]);
   });
 
+  it("streams multi-chunk transcripts and preserves multi-byte UTF-8 characters split across 256 KiB boundaries", async () => {
+    const root = await tempConfig();
+    const path = join(root, "chunked.jsonl");
+    const prefix = "a".repeat(262_080);
+    const multibytePayload = `${prefix}内存分块边界🚀校验${"b".repeat(4096)}`;
+    await writeFile(path, line(user("u-big", null, multibytePayload)) + line(assistant("a-big", "u-big", [{ type: "text", text: "完整解析" }])));
+    const reader = new ClaudeTranscriptReader(path);
+    expect(await reader.read()).toBe(false);
+    expect(reader.projection.entries.map(entry => entry.entryId)).toEqual(["u-big", "a-big"]);
+    expect(reader.projection.entries[0]!.data.message).toMatchObject({ role: "user", content: multibytePayload });
+  });
+
+  it("preserves parentUuid conversation linkage when discarding a row above maxPendingLineBytes", async () => {
+    const root = await tempConfig();
+    const path = join(root, "oversized.jsonl");
+    const hugeImageRow = user("u-oversized", "u-root", "x".repeat(300_000));
+    await writeFile(
+      path,
+      line(user("u-root", null, "第一轮问题"))
+        + line(hugeImageRow)
+        + line(assistant("a-after", "u-oversized", [{ type: "text", text: "后续回复不断链" }])),
+    );
+    const reader = new ClaudeTranscriptReader(path, 64 * 1024);
+    expect(await reader.read()).toBe(false);
+    expect(reader.projection.entries.map(entry => [entry.entryId, entry.parentId])).toEqual([
+      ["u-root", null],
+      ["a-after", "u-root"],
+    ]);
+    expect(reader.projection.leafId).toBe("a-after");
+  });
+
   it("finds a transcript by Session id and rejects path-like ids", async () => {
     const root = await tempConfig();
     await mkdir(join(root, "projects", "-repo"), { recursive: true });

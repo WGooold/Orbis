@@ -17,7 +17,7 @@ Item {
         anchors.centerIn: parent
         width: Math.min(mark.width, mark.height) * 0.9
         height: width
-        sourceSize.width: width * Screen.devicePixelRatio
+        sourceSize.width: Math.max(1, Math.ceil((width > 0 ? width : mark.implicitWidth * 0.9) * Screen.devicePixelRatio))
         fillMode: Image.PreserveAspectFit
         smooth: true
         source: mark.imageSource

@@ -25,7 +25,7 @@
 import { agentPowerShellScript } from "./agent-command.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { open, readdir, readFile } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -457,6 +457,8 @@ export class CodexRuntime implements AgentBackend {
   #toolCapture: ToolContentCapture | undefined;
   #toolHostId = "local";
   readonly #toolInventories = new Map<string, ToolInventorySource>();
+
+  get pid(): number | undefined { return this.#server.pid; }
 
   setToolContentStore(store: ToolContentStore, hostId: string): void {
     if (this.#toolStore && this.#toolStore !== store) throw new Error("tool_store_already_attached");
@@ -1600,8 +1602,9 @@ export class CodexRuntime implements AgentBackend {
     const byId = new Map<string, AgentSessionSummary>();
     let index = 0;
     await Promise.all(Array.from({ length: Math.min(names.length, 16) }, async () => {
+      const scratch = Buffer.allocUnsafe(ROLLOUT_HEAD_BYTES);
       for (let name = names[index++]; name !== undefined; name = names[index++]) {
-        const rollout = await readRolloutSummary(join(root, name));
+        const rollout = await readRolloutSummary(join(root, name), scratch);
         if (rollout === undefined) continue;
         const { entry, desktopMetadataOnly } = rollout;
         // The terminal and desktop share rollouts. Do not reintroduce a desktop
@@ -5345,25 +5348,44 @@ function toMillis(value: unknown): number | undefined {
  * `{"type":"event_msg","payload":{"type":"user_message","message":"…"}}`。
  * 只读头部 128KB：前面是长篇 developer/permissions 指令，用户消息紧随其后。
  */
-async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSummary; desktopMetadataOnly: boolean } | undefined> {
+type RolloutSummaryResult = { entry: AgentSessionSummary; desktopMetadataOnly: boolean };
+const MAX_ROLLOUT_SUMMARY_CACHE = 2_048;
+const rolloutSummaryCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; summary: RolloutSummaryResult | undefined }>();
+
+function cloneRolloutSummary(summary: RolloutSummaryResult | undefined): RolloutSummaryResult | undefined {
+  return summary === undefined ? undefined : { desktopMetadataOnly: summary.desktopMetadataOnly, entry: { ...summary.entry } };
+}
+
+async function readRolloutSummary(file: string, scratch?: Buffer): Promise<RolloutSummaryResult | undefined> {
   let head: string;
   let complete: boolean;
   let modifiedAt: number;
+  let statMtimeMs: number;
+  let statCtimeMs: number;
+  let statSize: number;
   try {
+    const statInfo = await stat(file);
+    statMtimeMs = statInfo.mtimeMs;
+    statCtimeMs = statInfo.ctimeMs;
+    statSize = statInfo.size;
+    const cached = rolloutSummaryCache.get(file);
+    if (cached !== undefined && cached.mtimeMs === statMtimeMs && cached.ctimeMs === statCtimeMs && cached.size === statSize) {
+      return cloneRolloutSummary(cached.summary);
+    }
     const handle = await open(file, "r");
     try {
-      const { buffer, bytesRead } = await handle.read(Buffer.alloc(ROLLOUT_HEAD_BYTES), 0, ROLLOUT_HEAD_BYTES, 0);
-      const statInfo = await handle.stat();
-      head = buffer.toString("utf8", 0, bytesRead);
-      complete = statInfo.size === bytesRead;
-      modifiedAt = Math.round(statInfo.mtimeMs); // 协议要求 int；mtimeMs 在 Windows 上常带小数。
+      const readLen = Math.min(ROLLOUT_HEAD_BYTES, Math.max(1, statSize));
+      const target = scratch !== undefined && scratch.length >= readLen ? scratch : Buffer.allocUnsafe(readLen);
+      const { bytesRead } = await handle.read(target, 0, readLen, 0);
+      head = target.toString("utf8", 0, bytesRead);
+      complete = statSize === bytesRead;
+      modifiedAt = Math.round(statMtimeMs); // 协议要求 int；mtimeMs 在 Windows 上常带小数。
     } finally {
       await handle.close();
     }
   } catch {
     return undefined; // 并发删除/权限问题：跳过这份文件，不拖垮整个目录。
   }
-  const lines = head.split("\n");
   let meta: {
     id?: unknown;
     cwd?: unknown;
@@ -5373,7 +5395,10 @@ async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSu
     originator?: unknown;
   } | undefined;
   let firstMessage: string | undefined;
-  for (const line of lines) {
+  let cursor = 0;
+  while (cursor <= head.length) {
+    const nl = head.indexOf("\n", cursor);
+    const line = nl < 0 ? head.slice(cursor) : head.slice(cursor, nl);
     if (meta === undefined && line.includes('"session_meta"')) {
       const parsed = parseJsonLine(line);
       const payload = parsed?.type === "session_meta" && typeof parsed.payload === "object" && parsed.payload !== null
@@ -5396,12 +5421,21 @@ async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSu
       const text = payload?.message;
       if (typeof text === "string" && text.trim().length > 0) firstMessage = text;
     }
-    if (meta !== undefined && firstMessage !== undefined) break;
+    if ((meta !== undefined && firstMessage !== undefined) || nl < 0) break;
+    cursor = nl + 1;
   }
-  if (isCodexSubagentSource(meta?.source)) return undefined;
+  const remember = (summary: RolloutSummaryResult | undefined): RolloutSummaryResult | undefined => {
+    rolloutSummaryCache.set(file, { mtimeMs: statMtimeMs, ctimeMs: statCtimeMs, size: statSize, summary });
+    if (rolloutSummaryCache.size > MAX_ROLLOUT_SUMMARY_CACHE) {
+      const oldest = rolloutSummaryCache.keys().next().value;
+      if (oldest !== undefined) rolloutSummaryCache.delete(oldest);
+    }
+    return cloneRolloutSummary(summary);
+  };
+  if (isCodexSubagentSource(meta?.source)) return remember(undefined);
   const id = meta?.id;
   const cwd = meta?.cwd;
-  if (typeof id !== "string" || typeof cwd !== "string") return undefined;
+  if (typeof id !== "string" || typeof cwd !== "string") return remember(undefined);
   // meta.timestamp 解析不出来时用文件 mtime 兜底——schema 里 createdAt 必填。
   const parsedCreatedAt = typeof meta?.timestamp === "string" ? Date.parse(meta.timestamp) : NaN;
   const createdAt = Number.isFinite(parsedCreatedAt) && parsedCreatedAt >= 0 ? parsedCreatedAt : modifiedAt;
@@ -5409,8 +5443,8 @@ async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSu
   // A missing text preview alone says nothing about history (attachments, a
   // long prefix, etc.). Only a complete, metadata-only Desktop file is a draft.
   const desktopMetadataOnly = meta?.originator === "Codex Desktop" && complete && firstMessage === undefined
-    && lines.every(line => line.trim() === "" || parseJsonLine(line)?.type === "session_meta");
-  return {
+    && head.split("\n").every(line => line.trim() === "" || parseJsonLine(line)?.type === "session_meta");
+  return remember({
     desktopMetadataOnly,
     entry: {
       sessionId: id,
@@ -5425,7 +5459,7 @@ async function readRolloutSummary(file: string): Promise<{ entry: AgentSessionSu
       agentKind: "codex",
       ...(modelProvider === undefined ? {} : { modelProvider }),
     },
-  };
+  });
 }
 
 function isCodexSubagentSource(source: unknown, parentThreadId?: unknown): boolean {

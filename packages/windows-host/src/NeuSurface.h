@@ -1,13 +1,15 @@
 #pragma once
 #include <QImage>
-#include <QQuickPaintedItem>
+#include <QQuickItem>
 #include <QtQml/qqmlregistration.h>
 #include <atomic>
 #include <memory>
 #include <optional>
 
-/** Software-renderable Gaussian outer and clipped inner shadows. */
-class NeuSurface : public QQuickPaintedItem {
+class QPainter;
+
+/** Software-renderable Gaussian outer and clipped inner shadows with 9-patch scene-graph caching. */
+class NeuSurface : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(bool inset READ inset WRITE setInset NOTIFY insetChanged)
@@ -72,7 +74,8 @@ public:
     void setOutlineColor(QColor value) { if (m_outlineColor != value) { m_outlineColor = value; refresh(); } }
     void setHighlightOpacity(qreal value) { if (m_highlightOpacity != value) { m_highlightOpacity = value; refresh(); } }
     void setShadeOpacity(qreal value) { if (m_shadeOpacity != value) { m_shadeOpacity = value; refresh(); } }
-    void paint(QPainter *painter) override;
+    void paint(QPainter *painter);
+    static void clearShadowCache();
 signals:
     void appearanceChanged();
     void insetChanged();
@@ -80,6 +83,9 @@ signals:
     void reliefChanged();
 protected:
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
+    void itemChange(ItemChange change, const ItemChangeData &value) override;
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+    void releaseResources() override;
 private:
     friend class NeuSurfaceTest;
     struct ShadowStyle {
@@ -93,18 +99,26 @@ private:
         ShadowStyle style;
         bool operator==(const ShadowKey &) const = default;
     };
-    struct ShadowImages { QImage highlight, shade; };
+    struct ShadowImages {
+        QImage highlight, shade;
+        int patchLeft = 0, patchTop = 0, patchRight = 0, patchBottom = 0;
+    };
     struct ShadowEntry { ShadowKey key; ShadowImages images; };
 
-    void refresh() { update(); requestShadows(); emit appearanceChanged(); }
+    void refresh() { m_dirtySceneNode = true; syncRenderability(); update(); requestShadows(); emit appearanceChanged(); }
+    void paintSurface(QPainter *painter, const QSizeF &logicalSize, std::optional<qreal> radiusOverride = std::nullopt) const;
     qreal effectiveRelief() const;
     ShadowKey shadowKey() const;
     std::optional<bool> shadowInset() const;
+    bool canRenderContents() const;
     bool canPrepareShadows() const;
     bool hasCurrentShadows() const;
+    void syncRenderability();
     void requestShadows();
     void startShadows();
-    static ShadowImages generateShadows(const ShadowKey &key, bool inset, const std::atomic_bool &cancelled);
+    struct ShadowCache;
+    static ShadowCache &shadowCache();
+    static ShadowImages generateShadows(const ShadowKey &key, bool inset, const std::atomic_bool &cancelled, bool allowNinePatch = true);
     bool m_inset = false, m_focused = false;
     qreal m_radius = 6, m_margin = 12, m_depth = 1, m_blur = 1;
     // NaN keeps direct C++ users on the inset API; QML supplies continuous relief.
@@ -120,4 +134,5 @@ private:
     std::shared_ptr<std::atomic_bool> m_cancelShadows;
     QMetaObject::Connection m_windowVisibility;
     bool m_shadowQueued = false;
+    bool m_dirtySceneNode = true;
 };

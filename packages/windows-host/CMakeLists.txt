@@ -24,7 +24,7 @@ if(APPLE)
   target_link_libraries(orbis-host-support PUBLIC "-framework Security" "-framework CoreFoundation")
 endif()
 
-qt_add_library(orbis-host-controller STATIC src/HostController.cpp src/HostController.h)
+qt_add_library(orbis-host-controller STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
 target_include_directories(orbis-host-controller PUBLIC src)
 target_compile_definitions(orbis-host-controller PUBLIC
   ORBIS_VERSION="${PROJECT_VERSION}"
@@ -120,7 +120,7 @@ if(BUILD_TESTING)
   target_link_libraries(orbis-neu-surface PUBLIC Qt6::Quick PRIVATE Qt6::Concurrent)
 
   if(ORBIS_QA_BUILD)
-    qt_add_library(orbis-host-controller-standard STATIC src/HostController.cpp src/HostController.h)
+    qt_add_library(orbis-host-controller-standard STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
     target_include_directories(orbis-host-controller-standard PUBLIC src)
     target_compile_definitions(orbis-host-controller-standard PUBLIC
       ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}" ORBIS_SMOKE_INTERACTION)
@@ -129,7 +129,7 @@ if(BUILD_TESTING)
     set(_standard_controller orbis-host-controller-standard)
     set(_qa_controller orbis-host-controller)
   else()
-    qt_add_library(orbis-host-controller-qa STATIC src/HostController.cpp src/HostController.h)
+    qt_add_library(orbis-host-controller-qa STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
     target_include_directories(orbis-host-controller-qa PUBLIC src)
     target_compile_definitions(orbis-host-controller-qa PUBLIC
       ORBIS_QA_BUILD=1 ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
@@ -238,6 +238,10 @@ if(BUILD_TESTING)
   qt_add_executable(orbis-bot-desktop-test src/tests/OrbisBotDesktopTest.cpp)
   target_link_libraries(orbis-bot-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME orbis-bot-desktop COMMAND orbis-bot-desktop-test -o -,txt)
+
+  qt_add_executable(tray-resource-menu-test src/tests/TrayResourceMenuTest.cpp)
+  target_link_libraries(tray-resource-menu-test PRIVATE ${_standard_controller} Qt6::Test)
+  add_test(NAME tray-resource-menu COMMAND tray-resource-menu-test -o -,txt)
 
   # Serialize windowed Quick tests so parallel CTest workers never contend for hover/focus.
   set_tests_properties(

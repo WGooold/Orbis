@@ -567,7 +567,13 @@ bool HostController::configureBridge() {
     if (!m_hostStateDir.isEmpty()) env.insert("ORBIS_HOST_STATE_DIR", m_hostStateDir);
     m_bridge.setProcessEnvironment(env);
     m_bridge.setWorkingDirectory(m_runtimeRoot);
-    m_bridge.setProgram(node); m_bridge.setArguments({entry});
+    m_bridge.setProgram(node);
+    QStringList bridgeArgs;
+    if (!env.value("NODE_OPTIONS").contains("--max-old-space-size")) {
+        bridgeArgs << QStringLiteral("--max-old-space-size=768");
+    }
+    bridgeArgs << entry;
+    m_bridge.setArguments(bridgeArgs);
     return true;
 }
 static bool isProviderBackgroundRequest(const QString &method) {

@@ -93,7 +93,7 @@ export async function listPiSessions(options?: {
     const files = await listSessionFiles(groupDir);
     const newestFile = files[0];
     if (newestFile === undefined) continue;
-    const newest = await readSessionHeader(newestFile.path);
+    const newest = await readSessionHeader(newestFile);
     if (newest?.id === undefined || newest.cwd === undefined) continue;
     scan.cwds.add(normalizeCwdKey(newest.cwd));
     if (!summaries) continue;
@@ -102,7 +102,7 @@ export async function listPiSessions(options?: {
     for (const file of files) {
       if (budget <= 0) break;
       budget -= 1;
-      const header = file.path === newestFile.path ? newest : await readSessionHeader(file.path);
+      const header = file.path === newestFile.path ? newest : await readSessionHeader(file);
       if (header?.id === undefined || header.cwd === undefined) continue;
       scan.files.set(header.id, file.path);
       scan.sessions.push({
@@ -125,8 +125,13 @@ export async function listPiSessions(options?: {
   return scan;
 }
 
-type SessionFile = { path: string; mtimeMs: number };
+type SessionFile = { path: string; mtimeMs: number; ctimeMs: number; size: number };
 type SessionHeader = { id?: string; cwd?: string; timestamp?: number; name?: string };
+
+const MAX_HEADER_CACHE_ENTRIES = 1_024;
+const sessionHeaderCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; header: SessionHeader | undefined }>();
+const sharedHeaderBuffer = Buffer.allocUnsafe(HEADER_BYTES);
+let sharedHeaderBufferBusy = false;
 
 async function listSessionFiles(groupDir: string): Promise<SessionFile[]> {
   let entries: string[];
@@ -142,7 +147,7 @@ async function listSessionFiles(groupDir: string): Promise<SessionFile[]> {
     try {
       const info = await stat(path);
       if (!info.isFile()) continue;
-      files.push({ path, mtimeMs: info.mtimeMs });
+      files.push({ path, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size });
     } catch {
       // 文件在扫描中途消失：跳过，不让一次 browse 失败。
     }
@@ -151,40 +156,59 @@ async function listSessionFiles(groupDir: string): Promise<SessionFile[]> {
   return files;
 }
 
-async function readSessionHeader(path: string): Promise<SessionHeader | undefined> {
-  let buffer: Buffer;
+async function readSessionHeader(file: SessionFile): Promise<SessionHeader | undefined> {
+  const cached = sessionHeaderCache.get(file.path);
+  if (cached !== undefined && cached.mtimeMs === file.mtimeMs && cached.ctimeMs === file.ctimeMs && cached.size === file.size) {
+    return cached.header;
+  }
+  let firstLine = "";
+  const useShared = !sharedHeaderBufferBusy;
+  if (useShared) sharedHeaderBufferBusy = true;
   try {
-    const handle = await open(path, "r");
+    const handle = await open(file.path, "r");
     try {
-      const chunk = Buffer.alloc(HEADER_BYTES);
-      const { bytesRead } = await handle.read(chunk, 0, HEADER_BYTES, 0);
-      buffer = chunk.subarray(0, bytesRead);
+      const readLen = Math.min(HEADER_BYTES, Math.max(1, file.size));
+      const chunk = useShared ? sharedHeaderBuffer : Buffer.allocUnsafe(readLen);
+      const { bytesRead } = await handle.read(chunk, 0, readLen, 0);
+      const text = chunk.toString("utf8", 0, bytesRead);
+      const nl = text.indexOf("\n");
+      firstLine = nl < 0 ? text : text.slice(0, nl);
     } finally {
       await handle.close();
     }
   } catch {
     return undefined;
+  } finally {
+    if (useShared) sharedHeaderBufferBusy = false;
   }
-  const firstLine = buffer.toString("utf8").split("\n", 1)[0] ?? "";
   let parsed: unknown;
   try {
     parsed = JSON.parse(firstLine) as unknown;
   } catch {
-    return undefined;
+    parsed = undefined;
   }
-  if (parsed === null || typeof parsed !== "object") return undefined;
-  const record = parsed as Record<string, unknown>;
-  if (record.type !== "session") return undefined;
-  const id = typeof record.id === "string" ? record.id : undefined;
-  const cwd = typeof record.cwd === "string" && record.cwd.length > 0 ? record.cwd : undefined;
-  const timestamp = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : undefined;
-  const name = typeof record.name === "string" ? record.name : undefined;
-  return {
-    ...(id === undefined ? {} : { id }),
-    ...(cwd === undefined ? {} : { cwd }),
-    ...(timestamp !== undefined && Number.isFinite(timestamp) ? { timestamp } : {}),
-    ...(name === undefined ? {} : { name }),
-  };
+  let header: SessionHeader | undefined;
+  if (parsed !== null && typeof parsed === "object") {
+    const record = parsed as Record<string, unknown>;
+    if (record.type === "session") {
+      const id = typeof record.id === "string" ? record.id : undefined;
+      const cwd = typeof record.cwd === "string" && record.cwd.length > 0 ? record.cwd : undefined;
+      const timestamp = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : undefined;
+      const name = typeof record.name === "string" ? record.name : undefined;
+      header = {
+        ...(id === undefined ? {} : { id }),
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(timestamp !== undefined && Number.isFinite(timestamp) ? { timestamp } : {}),
+        ...(name === undefined ? {} : { name }),
+      };
+    }
+  }
+  sessionHeaderCache.set(file.path, { mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs, size: file.size, header });
+  if (sessionHeaderCache.size > MAX_HEADER_CACHE_ENTRIES) {
+    const oldest = sessionHeaderCache.keys().next().value;
+    if (oldest !== undefined) sessionHeaderCache.delete(oldest);
+  }
+  return header;
 }
 
 /** Windows 路径大小写不敏感：hasSessions 的比较按平台归一。 */

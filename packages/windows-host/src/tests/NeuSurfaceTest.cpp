@@ -1,6 +1,8 @@
 #include "../NeuSurface.h"
 #include <QPainter>
+#include <QQuickWindow>
 #include <QtTest>
+#include <atomic>
 #include <cmath>
 
 class NeuSurfaceTest : public QObject {
@@ -180,6 +182,62 @@ private slots:
         NeuSurface fresh;
         fresh.setSize(surface.size());
         QCOMPARE(render(surface), render(fresh));
+    }
+    void ninePatchShadowMatchesFullGaussianReference() {
+        std::atomic_bool cancel{false};
+        for (const QSizeF &sz : {QSizeF(360, 260), QSizeF(360.3, 260.7)}) {
+            for (bool inset : {false, true}) {
+                NeuSurface surface;
+                surface.setSize(sz);
+                surface.setMargin(16);
+                surface.setCornerRadius(16);
+                surface.setInset(inset);
+                const QImage patched = render(surface);
+                const auto &cached = inset ? surface.m_innerShadow : surface.m_outerShadow;
+                QVERIFY(cached.has_value());
+                QVERIFY(cached->images.highlight.width() < 160);
+                QVERIFY(cached->images.highlight.height() < 160);
+
+                NeuSurface fullRef;
+                fullRef.setSize(sz);
+                fullRef.setMargin(16);
+                fullRef.setCornerRadius(16);
+                fullRef.setInset(inset);
+                const auto key = fullRef.shadowKey();
+                const auto fullImgs = NeuSurface::generateShadows(key, inset, cancel, false);
+                if (inset) fullRef.m_innerShadow = NeuSurface::ShadowEntry{key, fullImgs};
+                else fullRef.m_outerShadow = NeuSurface::ShadowEntry{key, fullImgs};
+                QCOMPARE(patched, paintImmediately(fullRef));
+            }
+        }
+    }
+    void visibilityGatesContentsAndSliceTransitionsRenderCleanly() {
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+        QQuickWindow window;
+        window.resize(400, 300);
+        NeuSurface surface(window.contentItem());
+        surface.setMargin(12);
+        surface.setCornerRadius(10);
+        surface.setSize(QSizeF(64, 48));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(surface.flags().testFlag(QQuickItem::ItemHasContents));
+
+        for (const QSizeF &sz : {QSizeF(64, 48), QSizeF(220, 48), QSizeF(340, 240), QSizeF(64, 48)}) {
+            surface.setSize(sz);
+            QVERIFY(QTest::qWaitFor([&] { return surface.hasCurrentShadows(); }, 5000));
+            window.update();
+            const QImage frame = window.grabWindow();
+            QVERIFY(!frame.isNull());
+        }
+
+        surface.setVisible(false);
+        QVERIFY(!surface.flags().testFlag(QQuickItem::ItemHasContents));
+        QVERIFY(!surface.m_outerShadow.has_value());
+        surface.setVisible(true);
+        QVERIFY(surface.flags().testFlag(QQuickItem::ItemHasContents));
+        window.hide();
+        QVERIFY(!surface.flags().testFlag(QQuickItem::ItemHasContents));
     }
 };
 QTEST_MAIN(NeuSurfaceTest)

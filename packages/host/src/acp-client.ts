@@ -22,6 +22,7 @@ export type AcpRequest = {
   reject: (message: string) => void;
 };
 export interface AcpConnection {
+  readonly pid?: number | undefined;
   request(method: string, params: JsonObject, timeoutMs?: number): Promise<unknown>;
   readonly supportsClose?: boolean;
   readonly connected?: boolean;
@@ -49,6 +50,7 @@ export class AcpClient implements AcpConnection {
   #stopping: Promise<void> | undefined;
   supportsClose = false;
   supportsLogout = false;
+  get pid(): number | undefined { return this.#child.pid; }
   get connected(): boolean { return !this.#closed; }
 
   private constructor(child: ChildProcess, private readonly label: string, redact?: (line: string) => string,

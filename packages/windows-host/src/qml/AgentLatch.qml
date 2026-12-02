@@ -87,26 +87,28 @@ AbstractButton {
                 visible: !latch.change
             }
             Rectangle { anchors.centerIn: parent; width: latch.dotSize; height: latch.dotSize; radius: latch.dotSize / 2; color: latch.powered ? latch.tint : Theme.inkFaint; visible: !latch.change }
-            Canvas {
-                id: ring
+            Loader {
                 anchors.fill: parent
-                visible: !!latch.change
-                onVisibleChanged: requestPaint()
-                onPaint: {
-                    const ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-                    if (!latch.change) return
-                    ctx.lineWidth = 1.5; ctx.strokeStyle = Theme.accent; ctx.lineCap = "round"
-                    const segments = latch.change.queued ? 8 : 1
-                    const r = width / 2 - 2
-                    for (let i = 0; i < segments; ++i) {
-                        const angle = i * Math.PI / 4
-                        ctx.beginPath(); ctx.arc(width / 2, height / 2, r, angle, angle + (segments === 1 ? 4.6 : 0.44)); ctx.stroke()
+                active: !!latch.change
+                sourceComponent: Canvas {
+                    id: ring
+                    anchors.fill: parent
+                    onPaint: {
+                        const ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        if (!latch.change) return
+                        ctx.lineWidth = 1.5; ctx.strokeStyle = Theme.accent; ctx.lineCap = "round"
+                        const segments = latch.change.queued ? 8 : 1
+                        const r = width / 2 - 2
+                        for (let i = 0; i < segments; ++i) {
+                            const angle = i * Math.PI / 4
+                            ctx.beginPath(); ctx.arc(width / 2, height / 2, r, angle, angle + (segments === 1 ? 4.6 : 0.44)); ctx.stroke()
+                        }
                     }
+                    RotationAnimator on rotation { from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite; running: !!latch.change && !latch.change.queued && Theme.motionEnabled }
+                    Connections { target: latch; function onChangeChanged() { ring.requestPaint() } }
+                    Connections { target: Theme; function onAccentChanged() { ring.requestPaint() } }
                 }
-                RotationAnimator on rotation { from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite; running: ring.visible && !latch.change.queued && Theme.motionEnabled }
-                Connections { target: latch; function onChangeChanged() { ring.requestPaint() } }
-                Connections { target: Theme; function onAccentChanged() { ring.requestPaint() } }
             }
         }
     }

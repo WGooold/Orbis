@@ -58,6 +58,7 @@ export type CodexServerRequest = {
  * 文本容忍一帧多行（按行拆分解析），与旧 stdio 行协议兼容。
  */
 export type CodexTransport = {
+  readonly pid?: number | undefined;
   send: (text: string) => void;
   close: () => Promise<void>;
   onMessage: (handler: (text: string) => void) => void;
@@ -143,7 +144,7 @@ export class CodexAppServer {
   }
 
   get pid(): number | undefined {
-    return this.#child?.pid;
+    return this.#child?.pid ?? this.#transport?.pid;
   }
 
   /** Exact CLI entry used by the app-server, for TUI attach on Windows. */
@@ -543,6 +544,7 @@ async function desktopTransport(options: CodexAppServerOptions): Promise<CodexTr
   child.on("exit", code => emitClose(code));
 
   return {
+    ...(child.pid === undefined ? {} : { pid: child.pid }),
     send: text => {
       if (closed || stdin.destroyed) throw new Error("Codex desktop proxy 已关闭");
       stdin.write(`${text}\n`);
