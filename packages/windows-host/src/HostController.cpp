@@ -63,6 +63,7 @@ static bool validRelay(const QString &value) {
 static constexpr auto kGitHubRepo = "WGooold/Orbis";
 static constexpr auto kGitHubRepoUrl = "https://github.com/WGooold/Orbis";
 static constexpr int kGitHubStarTimeoutMs = 15000;
+static constexpr int kGitHubStarNoticeHoldMs = 4000;
 static constexpr qint64 kGitHubStarNagCooldownMs = 3LL * 24 * 60 * 60 * 1000;
 static constexpr int kHostUpdateAutoCheckIntervalTicks = 4 * 60 * 60;
 static constexpr qint64 kHostUpdateStaleCheckMs = 30LL * 60 * 1000;
@@ -211,6 +212,10 @@ static HostController::GitHubStarCommandResult runGitHubCliCommand(HostControlle
     const auto gh = findGitHubCli();
     if (gh.isEmpty()) return result;
     QProcess process;
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("GH_PROMPT_DISABLED"), QStringLiteral("1"));
+    env.insert(QStringLiteral("GH_TELEMETRY"), QStringLiteral("false"));
+    process.setProcessEnvironment(env);
     process.setProgram(gh);
     if (action == HostController::GitHubStarAction::Check) {
         process.setArguments({"api", "--include", QStringLiteral("user/starred/%1").arg(QLatin1StringView(kGitHubRepo))});
@@ -251,6 +256,19 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     m_agyVaultPool.setMaxThreadCount(1);
     m_githubStarPool.setMaxThreadCount(1);
     m_githubUrlOpener = [](const QUrl &url) { return QDesktopServices::openUrl(url); };
+    m_githubStarNoticeTimer.setSingleShot(true);
+    connect(&m_githubStarNoticeTimer, &QTimer::timeout, this, [this] {
+        if (m_githubStarNotice.isEmpty()) return;
+        m_githubStarNotice.clear();
+        emit githubStarChanged();
+    });
+    m_githubStarPromptCompleteTimer.setSingleShot(true);
+    connect(&m_githubStarPromptCompleteTimer, &QTimer::timeout, this, [this] {
+        if (!m_githubStarPromptCompleted && !m_githubStarPromptVisible) return;
+        m_githubStarPromptCompleted = false;
+        m_githubStarPromptVisible = false;
+        emit githubStarChanged();
+    });
     m_automaticIntegrations = automaticIntegrations;
 #ifdef ORBIS_QA_BUILD
     m_qaMode = true;
@@ -369,6 +387,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             appendLog("Host 核心已就绪 · " + obj.value("nodeVersion").toString());
             detectAgents(true);
             checkUpdatesInternal(false);
+            if (!s_githubStarRunner) checkGitHubStarred();
             // The stored activation names the Relay and Host ID to restore; it may still be waiting on the key store.
             afterStoredActivation([this, actualId] {
                 if (!m_hostId.isEmpty() && m_hostId != actualId) { m_credential.clear(); setMessage("电脑身份与激活凭据不匹配，请重新验证邮箱"); }
@@ -398,6 +417,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         m_state = "error";
         setMessage("无法启动内置 Host：" + m_bridge.errorString());
         if (m_finishExitAfterDrain) { m_bridgeExitCode = -1; scheduleBridgeOutput(); }
+        if (!s_githubStarRunner) checkGitHubStarred();
     });
     connect(&m_bridge, &QProcess::finished, this, [this](int code, QProcess::ExitStatus) {
         if (m_tearingDown) { finishBridge(code); return; }
@@ -406,8 +426,12 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     });
     connect(&m_tick, &QTimer::timeout, this, &HostController::tick);
     m_tick.start(1000);
-    QTimer::singleShot(0, this, &HostController::launchBridge);
-    QTimer::singleShot(0, this, &HostController::checkGitHubStarred);
+    QTimer::singleShot(0, this, [this] {
+        launchBridge();
+        if (s_githubStarRunner || m_bridge.state() == QProcess::NotRunning) {
+            checkGitHubStarred();
+        }
+    });
 }
 
 HostController::~HostController() { shutdown(); }
@@ -503,7 +527,7 @@ void HostController::finishBridge(int code) {
     m_hostBot.clear(); emit hostBotChanged();
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
-    m_bridgeReady = false; m_desiredRunning = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
+    m_bridgeReady = false; m_desiredRunning = false; m_githubStarCheckInFlight = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
     // 在途命令、插件登记和接入状态都属于已经退出的内核。
     m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
     m_preparations.clear();
@@ -554,7 +578,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -717,7 +741,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         auto callback = m_pending.take(id); auto method = m_methods.take(id); const auto params = m_requestParams.take(id);
         if (!isBackgroundRequest(method)) m_busy = qMax(0, m_busy - 1);
         if (m_activity.remove(id)) m_activityOrder.removeAll(id);
-        if (line.contains("error") && method.startsWith("agy.setup.")) {
+        if (line.contains("error") && (method.startsWith("agy.setup.") || method.startsWith("github.star."))) {
             // Credential operations report a local, fixed status, never arbitrary bridge error text.
             if (callback) callback(QJsonValue());
         } else if (line.contains("error")) {
@@ -875,7 +899,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             m_claudeLatestChecking = line.value("latestChecking").toBool();
             m_claudeUpdateAvailable = line.value("updateAvailable").toBool();
         }
-        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); evaluateGitHubStarPrompt(); }
+        else if (event == "paired") { setPairing({}); setMessage("手机配对成功，现在可以在手机上使用 Orbis"); emit paired(); emit notification("Orbis", "新手机已配对"); if (!s_githubStarRunner && m_githubStarState != "starred" && m_githubStarState != "starring") checkGitHubStarred(); evaluateGitHubStarPrompt(); }
     }
     emit changed();
 }
@@ -2546,8 +2570,44 @@ void HostController::deferHostUpdatePrompt() {
     }
     evaluateHostUpdatePrompt();
 }
+void HostController::showGitHubStarNotice(const QString &text) {
+    if (m_shutdown || m_tearingDown) return;
+    m_githubStarNotice = text;
+    if (text.isEmpty()) m_githubStarNoticeTimer.stop();
+    else m_githubStarNoticeTimer.start(kGitHubStarNoticeHoldMs);
+    emit githubStarChanged();
+}
+void HostController::dismissGitHubStarNotice() {
+    if (m_githubStarNotice.isEmpty()) return;
+    m_githubStarNoticeTimer.stop();
+    m_githubStarNotice.clear();
+    emit githubStarChanged();
+}
+void HostController::openGitHubRepo() {
+    if (m_shutdown || m_tearingDown) return;
+    m_githubUrlOpener(QUrl(QString::fromLatin1(kGitHubRepoUrl)));
+    if (m_githubStarPromptVisible && !m_githubStarPromptCompleted) {
+        deferGitHubStarPrompt();
+    }
+}
 void HostController::evaluateGitHubStarPrompt() {
-    const bool eligible = !m_qaMode && !m_shutdown && !m_tearingDown && !m_hostUpdatePromptVisible && !m_githubStarPromptDismissed
+    if (m_qaMode || m_shutdown || m_tearingDown || m_hostUpdatePromptVisible) {
+        m_githubStarPromptCompleteTimer.stop();
+        if (m_githubStarPromptVisible || m_githubStarPromptCompleted) {
+            m_githubStarPromptCompleted = false;
+            m_githubStarPromptVisible = false;
+            emit githubStarChanged();
+        }
+        return;
+    }
+    if (m_githubStarPromptCompleted) {
+        if (!m_githubStarPromptVisible) {
+            m_githubStarPromptVisible = true;
+            emit githubStarChanged();
+        }
+        return;
+    }
+    const bool eligible = !m_githubStarPromptDismissed
         && (m_githubStarState == "notStarred" || m_githubStarState == "web")
         && !m_settings.value("starNagCompleted", false).toBool()
         && QDateTime::currentMSecsSinceEpoch() >= m_settings.value("starNagDeferredUntil", 0).toLongLong()
@@ -2557,67 +2617,116 @@ void HostController::evaluateGitHubStarPrompt() {
     emit githubStarChanged();
 }
 void HostController::dismissGitHubStarPrompt() {
+    if (m_githubStarPromptCompleted) {
+        m_githubStarPromptCompleteTimer.stop();
+        m_githubStarPromptCompleted = false;
+        m_githubStarPromptVisible = false;
+        emit githubStarChanged();
+        return;
+    }
     deferGitHubStarPrompt();
 }
 void HostController::deferGitHubStarPrompt() {
     m_githubStarPromptDismissed = true;
     m_settings.setValue("starNagDeferredUntil", QDateTime::currentMSecsSinceEpoch() + kGitHubStarNagCooldownMs);
     m_settings.sync();
-    if (m_githubStarPromptVisible) {
+    if (m_githubStarPromptVisible || m_githubStarPromptCompleted) {
+        m_githubStarPromptCompleteTimer.stop();
+        m_githubStarPromptCompleted = false;
         m_githubStarPromptVisible = false;
         emit githubStarChanged();
     }
 }
 void HostController::checkGitHubStarred() {
-    if (m_shutdown || m_tearingDown || m_githubStarCheckStarted) return;
-    m_githubStarCheckStarted = true;
-    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
-    auto *watcher = new QFutureWatcher<QString>(this);
-    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
-        const auto nextState = watcher->result();
-        watcher->deleteLater();
-        if (m_shutdown || m_tearingDown || m_githubStarState != "checking") return;
-        m_githubStarState = nextState;
-        if (nextState == "starred") {
+    if (m_shutdown || m_tearingDown || m_githubStarCheckInFlight || m_githubStarState == "starred" || m_githubStarState == "starring") return;
+    m_githubStarCheckInFlight = true;
+    const auto applyState = [this](const QString &nextState) {
+        m_githubStarCheckInFlight = false;
+        if (m_shutdown || m_tearingDown || m_githubStarState == "starred" || m_githubStarState == "starring") return;
+        const QString resolved = (nextState == "starred" || nextState == "notStarred") ? nextState : QStringLiteral("web");
+        m_githubStarState = resolved;
+        if (resolved == "starred") {
             m_settings.setValue("starNagCompleted", true);
+            m_settings.remove("starNagDeferredUntil");
             m_settings.sync();
-            m_githubStarPromptVisible = false;
+            if (!m_githubStarPromptCompleted) m_githubStarPromptVisible = false;
         }
         emit githubStarChanged();
         evaluateGitHubStarPrompt();
+    };
+    if (!s_githubStarRunner && m_bridgeReady && m_bridge.state() == QProcess::Running) {
+        if (command("github.star.check", {}, [applyState](const QJsonValue &result) {
+            applyState(result.toObject().value("state").toString("web"));
+        }) >= 0) {
+            return;
+        }
+    }
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [watcher, applyState] {
+        const auto nextState = watcher->result();
+        watcher->deleteLater();
+        applyState(nextState);
     });
     watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
         return classifyGitHubStarCheck(runner(GitHubStarAction::Check));
     }));
 }
-void HostController::starOnGitHub() {
+void HostController::starOnGitHub(bool fromPrompt) {
     if (m_shutdown || m_tearingDown || m_githubStarState == "starring") return;
-    const QUrl repoUrl(QString::fromLatin1(kGitHubRepoUrl));
-    if (m_githubStarState != "notStarred") {
-        m_githubUrlOpener(repoUrl);
-        if (m_githubStarState == "web" && m_githubStarPromptVisible) deferGitHubStarPrompt();
+    if (m_githubStarState == "starred") {
+        showGitHubStarNotice(QStringLiteral("已经为 Orbis 点过 Star，感谢支持"));
+        return;
+    }
+    if (m_githubStarState == "web") {
+        openGitHubRepo();
         return;
     }
     m_githubStarState = QStringLiteral("starring");
     emit githubStarChanged();
-    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
-    auto *watcher = new QFutureWatcher<bool>(this);
-    connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, repoUrl] {
-        const bool ok = watcher->result();
-        watcher->deleteLater();
+    const auto finishStar = [this, fromPrompt](bool ok) {
         if (m_shutdown || m_tearingDown) return;
         if (ok) {
             m_githubStarState = QStringLiteral("starred");
+            m_githubStarStarredInSession = true;
             m_settings.setValue("starNagCompleted", true);
+            m_settings.remove("starNagDeferredUntil");
             m_settings.sync();
-            m_githubStarPromptVisible = false;
-            emit githubStarChanged();
+            if (fromPrompt && m_githubStarPromptVisible && !m_hostUpdatePromptVisible) {
+                m_githubStarPromptCompleted = true;
+                m_githubStarNoticeTimer.stop();
+                m_githubStarNotice.clear();
+                m_githubStarPromptCompleteTimer.start(kGitHubStarNoticeHoldMs);
+                emit githubStarChanged();
+            } else {
+                m_githubStarPromptCompleteTimer.stop();
+                m_githubStarPromptCompleted = false;
+                m_githubStarPromptVisible = false;
+                showGitHubStarNotice(QStringLiteral("已在 GitHub 为 Orbis 点好 Star，感谢支持"));
+            }
         } else {
+            // Match Orca: never auto-open browser when direct gh PUT fails; switch to explicit web mode.
             m_githubStarState = QStringLiteral("web");
-            if (m_githubStarPromptVisible) deferGitHubStarPrompt();
-            else emit githubStarChanged();
-            m_githubUrlOpener(repoUrl);
+            if (!fromPrompt) {
+                showGitHubStarNotice(QStringLiteral("未能直接完成 Star，再次点击可打开 GitHub 仓库"));
+            } else {
+                emit githubStarChanged();
+            }
         }
+    };
+    if (!s_githubStarRunner && m_bridgeReady && m_bridge.state() == QProcess::Running) {
+        if (command("github.star.put", {}, [finishStar](const QJsonValue &result) {
+            finishStar(result.toObject().value("ok").toBool(false));
+        }) >= 0) {
+            return;
+        }
+    }
+    const auto runner = s_githubStarRunner ? s_githubStarRunner : GitHubStarRunner(runGitHubCliCommand);
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this, [watcher, finishStar] {
+        const bool ok = watcher->result();
+        watcher->deleteLater();
+        finishStar(ok);
     });
     watcher->setFuture(QtConcurrent::run(&m_githubStarPool, [runner] {
         const auto result = runner(GitHubStarAction::Star);
@@ -2650,6 +2759,8 @@ void HostController::shutdown() {
     // Emergency/final teardown only; interactive Exit goes through beginExit()
     // and keeps its event loop alive until the helper and output drain finish.
     m_tearingDown = true; m_shutdown = true; m_tick.stop();
+    m_githubStarNoticeTimer.stop();
+    m_githubStarPromptCompleteTimer.stop();
     if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
     if (m_bridge.state() == QProcess::Running) {
         command("shutdown"); m_bridge.closeWriteChannel();

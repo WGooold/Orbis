@@ -163,6 +163,8 @@ input.on("line", line => {
         case "bot.save": result = await runtime.saveBot(p); break;
         case "bot.reset": result = await runtime.resetBotSession(); break;
         case "bot.item.dismiss": result = await runtime.dismissBotItem(p); break;
+        case "github.star.check": result = await runtime.checkGitHubStar(); break;
+        case "github.star.put": result = await runtime.starGitHubRepo(); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }

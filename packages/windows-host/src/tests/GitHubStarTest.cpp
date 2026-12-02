@@ -35,8 +35,9 @@ private slots:
         HostController::s_githubStarRunner = {};
     }
 
-    // HOST-STAR-01: when gh CLI confirms HTTP 404 (not starred), clicking stars directly via gh without opening the browser.
-    void directGhStarSucceedsAndUpdatesHeaderButton() {
+    // HOST-STAR-01 / 03: direct gh star never opens browser, pops completion Notice toast,
+    // and clicking again when already starred shows an already-starred reminder without opening browser.
+    void directGhStarShowsCompletionNoticeAndRepeatClickRemindsWithoutBrowser() {
         int checkCalls = 0;
         int starCalls = 0;
         HostController::s_githubStarRunner = [&](HostController::GitHubStarAction action) {
@@ -76,8 +77,11 @@ private slots:
 
         auto *button = findVisualItem(window->contentItem(), "githubStarButton");
         auto *caption = findVisualItem(window->contentItem(), "githubStarCaption");
-        QVERIFY(button && caption);
+        auto *noticeToast = findVisualItem(window->contentItem(), "githubStarNoticeToast");
+        auto *noticeLabel = findVisualItem(window->contentItem(), "githubStarNoticeLabel");
+        QVERIFY(button && caption && noticeToast && noticeLabel);
         QVERIFY(button->isVisible());
+        QVERIFY(!noticeToast->isVisible());
         QCOMPARE(caption->property("text").toString(), QString("Star on GitHub"));
 
         QVERIFY(!window->grabWindow().isNull());
@@ -88,17 +92,24 @@ private slots:
         QCOMPARE(starCalls, 1);
         QVERIFY(openedUrls.isEmpty());
         QCOMPARE(caption->property("text").toString(), QString("已 Star"));
+        QTRY_VERIFY(noticeToast->isVisible());
+        QCOMPARE(noticeLabel->property("text").toString(), QString("已在 GitHub 为 Orbis 点好 Star，感谢支持"));
 
-        // Clicking again after starring opens the repository in the browser.
+        controller.dismissGitHubStarNotice();
+        QTRY_VERIFY(!noticeToast->isVisible());
+
+        // Clicking again when already starred never opens GitHub; it reminds the user they already starred.
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, button->mapRectToScene(button->boundingRect()).center().toPoint());
-        QTRY_COMPARE(openedUrls.size(), 1);
-        QCOMPARE(openedUrls.first().toString(), QString("https://github.com/WGooold/Orbis"));
+        QTRY_VERIFY(noticeToast->isVisible());
+        QCOMPARE(noticeLabel->property("text").toString(), QString("已经为 Orbis 点过 Star，感谢支持"));
+        QCOMPARE(starCalls, 1);
+        QVERIFY(openedUrls.isEmpty());
 
         controller.shutdown();
     }
 
-    // HOST-STAR-01: when gh CLI confirms HTTP 204, the button starts in the starred state.
-    void alreadyStarredDetectedOnStartup() {
+    // HOST-STAR-01: when gh CLI confirms HTTP 204 on startup, Settings renders static confirmation and Header click reminds.
+    void alreadyStarredDetectedOnStartupShowsStaticSettingsConfirmation() {
         HostController::s_githubStarRunner = [](HostController::GitHubStarAction action) {
             if (action == HostController::GitHubStarAction::Check) {
                 return HostController::GitHubStarCommandResult{true, true, 0, QStringLiteral("HTTP/2.0 204 No Content\n")};
@@ -108,15 +119,51 @@ private slots:
 
         QTemporaryDir root;
         QVERIFY(root.isValid());
-        HostController controller(root.path(), root.path() + "/desktop", root.path() + "/state", root.path() + "/desktop", false);
+        const QString dataDir = root.path() + "/desktop";
+        QDir().mkpath(dataDir);
+        HostController controller(root.path(), dataDir, root.path() + "/state", dataDir, false);
         controller.m_tick.stop();
+        QList<QUrl> openedUrls;
+        controller.m_githubUrlOpener = [&](const QUrl &url) { openedUrls.append(url); return true; };
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 820);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
 
         QTRY_COMPARE(controller.githubStarState(), QString("starred"));
+        QVERIFY(!controller.githubStarHeaderVisible());
+        auto *headerBtn = findVisualItem(window->contentItem(), "githubStarButton");
+        QVERIFY(headerBtn);
+        QVERIFY(!headerBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 3)));
+        QTRY_COMPARE(window->property("page").toInt(), 3);
+
+        auto *settingsStatus = findVisualItem(window->contentItem(), "settingsGithubStarStatus");
+        auto *settingsStatusLabel = findVisualItem(window->contentItem(), "settingsGithubStarStatusLabel");
+        auto *settingsBtn = findVisualItem(window->contentItem(), "settingsGithubStarButton");
+        QVERIFY(settingsStatus && settingsStatusLabel && settingsBtn);
+        QVERIFY(settingsStatus->isVisible());
+        QVERIFY(!settingsBtn->isVisible());
+        QCOMPARE(settingsStatusLabel->property("text").toString(), QString("已点过 Star，感谢支持"));
+
+        controller.starOnGitHub();
+        QVERIFY(openedUrls.isEmpty());
+        QCOMPARE(controller.githubStarNotice(), QString("已经为 Orbis 点过 Star，感谢支持"));
+
         controller.shutdown();
     }
 
-    // HOST-STAR-01: when gh CLI is unavailable or direct star fails, clicking falls back to opening GitHub in the browser.
-    void fallsBackToBrowserWhenGhUnavailableOrFails() {
+    // HOST-STAR-01: matching Orca, failed direct PUT switches to explicit "web" mode without auto-opening browser.
+    void directStarFailureSwitchesToWebModeWithoutAutoOpeningBrowser() {
         HostController::s_githubStarRunner = [](HostController::GitHubStarAction action) {
             if (action == HostController::GitHubStarAction::Check) {
                 return HostController::GitHubStarCommandResult{true, true, 1, QStringLiteral("gh: Not Found (HTTP 404)")};
@@ -126,26 +173,44 @@ private slots:
 
         QTemporaryDir root;
         QVERIFY(root.isValid());
-        HostController controller(root.path(), root.path() + "/desktop", root.path() + "/state", root.path() + "/desktop", false);
+        const QString dataDir = root.path() + "/desktop";
+        QDir().mkpath(dataDir);
+        HostController controller(root.path(), dataDir, root.path() + "/state", dataDir, false);
         controller.m_tick.stop();
         QList<QUrl> openedUrls;
         controller.m_githubUrlOpener = [&](const QUrl &url) { openedUrls.append(url); return true; };
 
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 820);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
         QTRY_COMPARE(controller.githubStarState(), QString("notStarred"));
         controller.starOnGitHub();
         QTRY_COMPARE(controller.githubStarState(), QString("web"));
+        QVERIFY(openedUrls.isEmpty());
+
+        auto *caption = findVisualItem(window->contentItem(), "githubStarCaption");
+        QVERIFY(caption);
+        QCOMPARE(caption->property("text").toString(), QString("打开 GitHub"));
+
+        // Explicit second click in "web" mode opens the repository URL.
+        controller.starOnGitHub();
         QCOMPARE(openedUrls.size(), 1);
         QCOMPARE(openedUrls.first().toString(), QString("https://github.com/WGooold/Orbis"));
-
-        // Subsequent clicks in web mode continue opening the repository URL.
-        controller.starOnGitHub();
-        QCOMPARE(openedUrls.size(), 2);
         controller.shutdown();
     }
 
-    // HOST-STAR-02: low-intrusion prompt appears only when activated + paired + connected,
-    // persists a 3-day cooldown on "稍后", and hides permanently when starred; Settings also exposes a Star button.
-    void promptTriggersAfterValueMomentAndPersistsCooldownAndCompletion() {
+    // HOST-STAR-02: prompt card holds completed confirmation state on direct star, and "稍后" persists 3-day cooldown.
+    void promptTriggersAfterValueMomentAndHoldsCompletedConfirmation() {
         HostController::s_githubStarRunner = [](HostController::GitHubStarAction action) {
             if (action == HostController::GitHubStarAction::Check) {
                 return HostController::GitHubStarCommandResult{true, true, 1, QStringLiteral("gh: Not Found (HTTP 404)")};
@@ -160,6 +225,8 @@ private slots:
 
         HostController controller(root.path(), dataDir, root.path() + "/state", dataDir, false);
         controller.m_tick.stop();
+        QList<QUrl> openedUrls;
+        controller.m_githubUrlOpener = [&](const QUrl &url) { openedUrls.append(url); return true; };
 
         QQmlApplicationEngine engine;
         engine.rootContext()->setContextProperty("host", &controller);
@@ -175,13 +242,11 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         QTRY_COMPARE(controller.githubStarState(), QString("notStarred"));
 
-        // Hidden before activation + pairing + connection.
         auto *promptCard = findVisualItem(window->contentItem(), "githubStarPromptCard");
         QVERIFY(promptCard);
         QVERIFY(!controller.githubStarPromptVisible());
         QVERIFY(!promptCard->isVisible());
 
-        // Simulate reaching the value moment: activated, paired device, connected.
         controller.m_credential = "orbis_host_fixture";
         controller.m_state = "connected";
         controller.m_devices = QVariantList{QVariantMap{{"deviceId", "phone-1"}, {"label", "iPhone"}, {"path", "relay"}}};
@@ -189,7 +254,6 @@ private slots:
         QTRY_VERIFY(controller.githubStarPromptVisible());
         QTRY_VERIFY(promptCard->isVisible());
 
-        // Clicking "稍后" hides the prompt and persists a 3-day cooldown.
         auto *laterBtn = findVisualItem(window->contentItem(), "githubStarPromptLater");
         QVERIFY(laterBtn);
         QVERIFY(!window->grabWindow().isNull());
@@ -198,24 +262,31 @@ private slots:
         QTRY_VERIFY(!controller.githubStarPromptVisible());
         QVERIFY(controller.m_settings.value("starNagDeferredUntil", 0).toLongLong() > QDateTime::currentMSecsSinceEpoch());
 
-        // Reset cooldown to test starring from the Settings page silences future prompts permanently.
+        // Reset cooldown and click Star directly on the prompt card: holds completed state ("已 Star，感谢支持").
         controller.m_githubStarPromptDismissed = false;
         controller.m_settings.remove("starNagDeferredUntil");
         controller.evaluateGitHubStarPrompt();
         QTRY_VERIFY(controller.githubStarPromptVisible());
 
-        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 3)));
-        QTRY_COMPARE(window->property("page").toInt(), 3);
-        auto *settingsBtn = findVisualItem(window->contentItem(), "settingsGithubStarButton");
-        QVERIFY(settingsBtn);
-        QTRY_VERIFY(settingsBtn->isVisible());
-        QCOMPARE(settingsBtn->property("text").toString(), QString("Star on GitHub"));
+        auto *promptAction = findVisualItem(window->contentItem(), "githubStarPromptAction");
+        QVERIFY(promptAction);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, promptAction->mapRectToScene(promptAction->boundingRect()).center().toPoint());
 
-        controller.starOnGitHub();
         QTRY_COMPARE(controller.githubStarState(), QString("starred"));
-        QVERIFY(!controller.githubStarPromptVisible());
+        QVERIFY(controller.githubStarPromptCompleted());
+        QVERIFY(controller.githubStarPromptVisible());
+        QVERIFY(promptCard->isVisible());
+        QCOMPARE(promptAction->property("text").toString(), QString("已 Star，感谢支持"));
+        QVERIFY(!promptAction->property("enabled").toBool());
+        QVERIFY(!laterBtn->isVisible());
+        QVERIFY(openedUrls.isEmpty());
         QVERIFY(controller.m_settings.value("starNagCompleted", false).toBool());
-        QCOMPARE(settingsBtn->property("text").toString(), QString("已 Star · 感谢支持"));
+
+        // Closing the completed prompt card dismisses immediately without re-adding a cooldown timestamp.
+        controller.dismissGitHubStarPrompt();
+        QVERIFY(!controller.githubStarPromptVisible());
+        QVERIFY(!controller.githubStarPromptCompleted());
+        QVERIFY(!controller.m_settings.contains("starNagDeferredUntil"));
 
         controller.shutdown();
     }

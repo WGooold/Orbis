@@ -19,6 +19,41 @@ const MARKER = "__ORBIS_LOGIN_ENV__";
 const ADOPTED = [...AGENT_LAUNCH_ENV_KEYS.filter(key => key !== "PATH"), "CLAUDE_CONFIG_DIR",
   "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", ...CLI_DISCOVERY_ENV_KEYS] as const;
 
+/**
+ * GitHub CLI 认证目录、令牌与网络代理上下文仅保存在模块私有表中，只在调用 `gh` 子进程时注入，
+ * 不写入 Host 自身的 `process.env`，避免影响 Relay 或本地 Agent 进程环境。
+ */
+const GITHUB_CLI_CONTEXT_KEYS = [
+  "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST",
+  "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
+  "https_proxy", "http_proxy", "all_proxy", "no_proxy",
+] as const;
+
+const githubCliShellContext = new Map<string, string>();
+
+export function recordGitHubCliShellContext(source: Record<string, string | undefined>): void {
+  for (const key of GITHUB_CLI_CONTEXT_KEYS) {
+    const value = source[key];
+    if (typeof value === "string" && value.length > 0) {
+      githubCliShellContext.set(key, value);
+    }
+  }
+}
+
+export function resetGitHubCliShellContextForTest(): void {
+  githubCliShellContext.clear();
+}
+
+export function githubCliEnvironment(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const [key, value] of githubCliShellContext) {
+    if (env[key] === undefined) env[key] = value;
+  }
+  env.GH_PROMPT_DISABLED = "1";
+  env.GH_TELEMETRY = "false";
+  return env;
+}
+
 /** Append newly installed Windows locations without replacing the Host's explicit PATH order. */
 export function mergeWindowsEnvironment(target: NodeJS.ProcessEnv, registered: Record<string, string>): void {
   for (const key of ADOPTED) if (target[key] === undefined && registered[key]) target[key] = registered[key];
@@ -33,7 +68,7 @@ export function mergeWindowsEnvironment(target: NodeJS.ProcessEnv, registered: R
 /** Read-only refresh: an already running Host otherwise misses installer registry updates. */
 export async function adoptWindowsEnvironment(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): Promise<boolean> {
   if (platform !== "win32") return false;
-  const names = [...new Set(ADOPTED)].map(key => `'${key}'`).join(",");
+  const names = [...new Set([...ADOPTED, ...GITHUB_CLI_CONTEXT_KEYS])].map(key => `'${key}'`).join(",");
   const script = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $result=@{}; `
     + `$result.PATH=([Environment]::GetEnvironmentVariable('Path','Machine'),[Environment]::GetEnvironmentVariable('Path','User') -join ';'); `
     + `foreach($name in @(${names})) { $value=[Environment]::GetEnvironmentVariable($name,'User'); `
@@ -44,7 +79,9 @@ export async function adoptWindowsEnvironment(env: NodeJS.ProcessEnv = process.e
       { env, timeout: 5000, windowsHide: true, maxBuffer: 128 * 1024 });
     const value: unknown = JSON.parse(stdout.replace(/^\uFEFF/u, ""));
     if (!value || typeof value !== "object" || Array.isArray(value) || !Object.values(value).every(item => typeof item === "string")) return false;
-    mergeWindowsEnvironment(env, value as Record<string, string>);
+    const registered = value as Record<string, string>;
+    mergeWindowsEnvironment(env, registered);
+    recordGitHubCliShellContext(registered);
     return true;
   } catch { return false; }
 }
@@ -131,5 +168,6 @@ export async function adoptLoginShellEnvironment(log?: (line: string) => void, p
     return false;
   }
   mergeLoginEnvironment(process.env, login);
+  recordGitHubCliShellContext(login);
   return true;
 }

@@ -74,6 +74,7 @@ import { CODEX_STARTUP_ARGS, PI_STARTUP_ENV, PI_WORKSPACE_APPROVAL_ARGS, codexWo
 import { openMacAgentTerminal } from "./macos-agent-terminal.js";
 import { claudeConfigDir } from "./claude-transcript.js";
 import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "./login-shell-env.js";
+import { checkOrbisStarred, starOrbisRepo } from "./github-star.js";
 import { agentInstallRoot } from "./agent-root.js";
 import { PiCommandCancelledError, installMacPiCommand, piCommandStatus, refreshMacPiCommand, removeMacPiCommand, syncWindowsPiCommand } from "./pi-command.js";
 import { existsSync } from "node:fs";
@@ -2428,6 +2429,17 @@ export class DesktopRuntime {
       ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
       ...(typeof input.memory === "string" ? { memory: input.memory } : {}),
     });
+  }
+
+  async checkGitHubStar(): Promise<{ state: "starred" | "notStarred" | "web" }> {
+    if (this.#qa) return { state: "web" };
+    const starred = await checkOrbisStarred();
+    return { state: starred === true ? "starred" : starred === false ? "notStarred" : "web" };
+  }
+
+  async starGitHubRepo(): Promise<{ ok: boolean }> {
+    if (this.#qa) return { ok: false };
+    return { ok: await starOrbisRepo() };
   }
 
   resetBotSession() { return this.#bot.resetSession(); }
