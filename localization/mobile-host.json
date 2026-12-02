@@ -151,7 +151,9 @@
     "技能内容已更新，待重新同步": "Skill content changed and needs resyncing.",
     "目标技能目录存在未托管同名内容": "An unmanaged item with the same name exists in the target Skill directory.",
     "目标技能目录被非托管内容占用": "The target Skill directory is occupied by unmanaged content.",
-    "目标路径冲突": "Target path conflict."
+    "目标路径冲突": "Target path conflict.",
+    "Agent 自带 MCP 服务受保护，不支持跨 Agent 覆盖或停用": "Built-in agent MCP servers are protected and cannot be overridden or disabled across agents.",
+    "Agent 自带技能受保护，不支持跨 Agent 同步修改": "Built-in agent skills are protected and cannot be modified across agents."
   },
   "templates": {
     "未知（{0}）": "Unknown ({0})",

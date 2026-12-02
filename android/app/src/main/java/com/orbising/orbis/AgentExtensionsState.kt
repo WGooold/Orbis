@@ -26,6 +26,7 @@ data class AgentSkillItem(
     val description: String? = null,
     val source: String,
     val targets: List<AgentExtensionBinding>,
+    val origin: String = "user",
 )
 
 data class AgentMcpItem(
@@ -38,6 +39,7 @@ data class AgentMcpItem(
     val description: String? = null,
     val source: String,
     val targets: List<AgentExtensionBinding>,
+    val origin: String = "user",
 )
 
 data class AgentUnmanagedExtension(
@@ -47,6 +49,7 @@ data class AgentUnmanagedExtension(
     val name: String,
     val transport: String? = null,
     val description: String? = null,
+    val origin: String = "user",
 )
 
 data class AgentExtensionsSnapshot(
@@ -57,9 +60,14 @@ data class AgentExtensionsSnapshot(
     val mcpServers: List<AgentMcpItem>,
     val unmanaged: List<AgentUnmanagedExtension>,
 ) {
+    val builtinCount: Int
+        get() = mcpServers.count { it.origin == "builtin" } +
+            skills.count { it.origin == "builtin" } +
+            unmanaged.count { it.origin == "builtin" }
+
     val driftedCount: Int
-        get() = mcpServers.sumOf { s -> s.targets.count { it.state == "drifted" } } +
-            skills.sumOf { s -> s.targets.count { it.state == "drifted" } }
+        get() = mcpServers.filter { it.origin != "builtin" }.sumOf { s -> s.targets.count { it.state == "drifted" } } +
+            skills.filter { it.origin != "builtin" }.sumOf { s -> s.targets.count { it.state == "drifted" } }
 }
 
 data class AgentExtensionsSync(
@@ -114,7 +122,8 @@ internal fun parseAgentExtensionsSnapshot(raw: JsonObject?): AgentExtensionsSnap
         val dir = obj.str("directory")?.takeIf { it.isNotBlank() } ?: id
         val name = obj.str("name")?.takeIf { it.isNotBlank() } ?: id
         val bindings = parseBindings(obj["targets"] as? JsonArray) ?: return null
-        AgentSkillItem(id, dir, name, obj.str("description"), obj.str("source") ?: "manual", bindings)
+        val origin = if (obj.str("origin") == "builtin") "builtin" else "user"
+        AgentSkillItem(id, dir, name, obj.str("description"), obj.str("source") ?: "manual", bindings, origin)
     }
     val mcpServers = (raw["mcpServers"] as? JsonArray).orEmpty().map { elem ->
         val obj = elem as? JsonObject ?: return null
@@ -123,6 +132,7 @@ internal fun parseAgentExtensionsSnapshot(raw: JsonObject?): AgentExtensionsSnap
         val transport = obj.str("transport") ?: "stdio"
         val endpoint = obj.str("endpointSummary") ?: transport
         val bindings = parseBindings(obj["targets"] as? JsonArray) ?: return null
+        val origin = if (obj.str("origin") == "builtin") "builtin" else "user"
         AgentMcpItem(
             id = id,
             name = name,
@@ -133,6 +143,7 @@ internal fun parseAgentExtensionsSnapshot(raw: JsonObject?): AgentExtensionsSnap
             description = obj.str("description"),
             source = obj.str("source") ?: "manual",
             targets = bindings,
+            origin = origin,
         )
     }
     val unmanaged = (raw["unmanaged"] as? JsonArray).orEmpty().mapNotNull { elem ->
@@ -140,7 +151,8 @@ internal fun parseAgentExtensionsSnapshot(raw: JsonObject?): AgentExtensionsSnap
         val kind = obj.str("kind") ?: return@mapNotNull null
         val target = obj.str("target") ?: return@mapNotNull null
         val id = obj.str("id") ?: return@mapNotNull null
-        AgentUnmanagedExtension(kind, target, id, obj.str("name") ?: id, obj.str("transport"), obj.str("description"))
+        val origin = if (obj.str("origin") == "builtin") "builtin" else "user"
+        AgentUnmanagedExtension(kind, target, id, obj.str("name") ?: id, obj.str("transport"), obj.str("description"), origin)
     }
     return AgentExtensionsSnapshot(revision, deployMode, targets, skills, mcpServers, unmanaged)
 }

@@ -90,6 +90,19 @@ class AgentExtensionsInstrumentedTest {
                     description = "文档查询网关",
                     source = "manual",
                     targets = bindings(mcpTargets["remote-docs"].orEmpty(), driftedTarget = null),
+                    origin = "user",
+                ),
+                AgentMcpItem(
+                    id = "node_repl",
+                    name = "Codex Node REPL",
+                    transport = "stdio",
+                    endpointSummary = "node_repl",
+                    envKeys = emptyList(),
+                    headerKeys = emptyList(),
+                    description = "Codex 桌面端内置运行时桥接",
+                    source = "cc-switch",
+                    targets = bindings(setOf("codex"), driftedTarget = "codex"),
+                    origin = "builtin",
                 ),
             ),
             unmanaged = listOf(
@@ -99,6 +112,15 @@ class AgentExtensionsInstrumentedTest {
                     id = "browser-helper",
                     name = "Browser Helper",
                     description = "OpenClaw 原生目录扩展",
+                    origin = "user",
+                ),
+                AgentUnmanagedExtension(
+                    kind = "skill",
+                    target = "codex",
+                    id = "skill-creator",
+                    name = "Skill Creator",
+                    description = "Codex 系统内置技能",
+                    origin = "builtin",
                 ),
             ),
         )
@@ -258,10 +280,21 @@ class AgentExtensionsInstrumentedTest {
                 assertTrue(tabNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
             }
             compose.onNodeWithText("GitHub MCP").assertIsDisplayed()
+            compose.onAllNodesWithText("第三方导入").onFirst().assertIsDisplayed()
+            compose.onNodeWithText("Codex Node REPL").assertDoesNotExist()
             compose.onNodeWithText("ENV: GITHUB_PERSONAL_ACCESS_TOKEN").assertIsDisplayed()
             compose.onNodeWithText("Header: Authorization").assertIsDisplayed()
+            val builtinFilter = compose.onNodeWithTag("extensions-filter-builtin").assertIsDisplayed().assertIsNotSelected()
+            assertTrue(builtinFilter.fetchSemanticsNode().boundsInRoot.height >= 48f)
             compose.onNodeWithTag("extensions-resync").assertIsDisplayed()
             capture("extensions-mcp-$suffix", wholeWindow = true)
+
+            builtinFilter.performClick()
+            compose.onNodeWithTag("extensions-filter-builtin").assertIsSelected()
+            compose.onNodeWithText("Codex Node REPL").performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithText("Agent 自带").onFirst().assertIsDisplayed()
+            compose.onNodeWithTag("extensions-filter-builtin").performClick()
+            compose.onNodeWithText("Codex Node REPL").assertDoesNotExist()
 
             val mcpChip = compose.onNodeWithTag("mobile-mcp-github-chip-dsh").assertIsDisplayed().assertIsNotSelected()
             assertTrue(mcpChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
@@ -280,6 +313,7 @@ class AgentExtensionsInstrumentedTest {
 
             compose.onNodeWithTag("extensions-tab-2").performClick()
             compose.onNodeWithText("Browser Helper").assertIsDisplayed()
+            compose.onNodeWithText("Skill Creator").assertDoesNotExist()
             compose.onNodeWithText("电脑端管理").assertIsDisplayed()
             capture("extensions-unmanaged-$suffix", wholeWindow = true)
 

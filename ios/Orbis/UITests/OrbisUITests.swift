@@ -311,12 +311,24 @@ final class OrbisUITests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(tab.frame.height, 47.5)
             }
             XCTAssertTrue(app.staticTexts["GitHub MCP"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["第三方导入"].exists)
+            XCTAssertFalse(app.staticTexts["Codex Node REPL"].exists, "默认应仅展示用户第三方导入扩展，隐藏自带项")
             XCTAssertTrue(app.staticTexts["ENV: GITHUB_PERSONAL_ACCESS_TOKEN"].exists)
             XCTAssertTrue(app.staticTexts["Header: Authorization"].exists)
             XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "ghp_")).firstMatch.exists)
+            let builtinFilter = app.buttons["extensions-filter-builtin"]
+            XCTAssertTrue(builtinFilter.exists)
+            XCTAssertGreaterThanOrEqual(builtinFilter.frame.height, 47.5)
+            XCTAssertFalse(builtinFilter.isSelected)
             let resync = app.buttons["extensions-resync"]
             XCTAssertTrue(resync.exists)
             capture("extensions-mcp-\(suffix)", app: app)
+
+            builtinFilter.tap()
+            XCTAssertTrue(app.staticTexts["Codex Node REPL"].waitForExistence(timeout: 3))
+            XCTAssertTrue(app.staticTexts["Agent 自带"].exists)
+            builtinFilter.tap()
+            XCTAssertTrue(app.staticTexts["Codex Node REPL"].waitForNonExistence(timeout: 3))
 
             let mcpDeepSeek = app.buttons["mobile-mcp-github-chip-dsh"]
             XCTAssertTrue(mcpDeepSeek.waitForExistence(timeout: 3))
@@ -341,6 +353,7 @@ final class OrbisUITests: XCTestCase {
 
             app.buttons["extensions-tab-2"].tap()
             XCTAssertTrue(app.staticTexts["Browser Helper"].waitForExistence(timeout: 4))
+            XCTAssertFalse(app.staticTexts["Skill Creator"].exists, "未纳管标签默认隐藏 Agent 自带技能")
             XCTAssertTrue(app.staticTexts["电脑端管理"].exists)
             capture("extensions-unmanaged-\(suffix)", app: app)
 

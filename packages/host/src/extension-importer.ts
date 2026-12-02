@@ -1,6 +1,11 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import type { ManagedExtensionTarget } from "@orbis/protocol";
+import {
+  classifyMcpServerOrigin,
+  classifySkillOrigin,
+  readHermesBundledManifest,
+} from "./extension-origin.js";
 import {
   isDirectory,
   isRegularFile,
@@ -81,13 +86,14 @@ async function readSkillLockUrls(ssotRoot: string): Promise<Map<string, string>>
 
 /**
  * Scans native Agent MCP configs and skill directories (plus `~/.agents/skills`),
- * staging discovered skills into the canonical `~/.agents/skills` SSOT without overwriting existing SSOT skills.
+ * skipping Agent / Host built-ins so only user-imported / third-party extensions are staged into `~/.agents/skills`.
  */
 export async function scanNativeExtensionsForImport(
   options: ExtensionPathsOptions = {},
 ): Promise<ExtensionImportScanResult> {
   const ssotRoot = resolveSkillsSsotDir(options);
   const targetPathsMap = await resolveAllTargetPaths(options);
+  const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
   const warnings: string[] = [];
 
   const mcpById = new Map<string, ImportedMcpCandidate>();
@@ -96,6 +102,7 @@ export async function scanNativeExtensionsForImport(
     try {
       const observations = await scanTargetNativeMcpServers(paths);
       for (const obs of observations) {
+        if (obs.origin === "builtin") continue;
         const existing = mcpById.get(obs.id);
         if (!existing) {
           mcpById.set(obs.id, {
@@ -120,6 +127,18 @@ export async function scanNativeExtensionsForImport(
 
   const ssotSkills = await scanSkillsDirectory(ssotRoot);
   for (const info of ssotSkills) {
+    const rawMarkdown = await readFile(join(info.ssotPath, "SKILL.md"), "utf8").catch(() => undefined);
+    const origin = classifySkillOrigin({
+      directory: info.directory,
+      name: info.name,
+      skillDir: info.ssotPath,
+      ssotRoot,
+      markdown: rawMarkdown,
+      hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+      hermesBundledNames,
+    });
+    if (origin === "builtin") continue;
+
     const repoUrl = lockUrls.get(info.directory);
     skillsByDir.set(info.directory, {
       directory: info.directory,
@@ -133,11 +152,25 @@ export async function scanNativeExtensionsForImport(
     });
   }
 
-  // Scan managed targets (never auto-manage ~/.openclaw/skills)
+  // Scan managed targets (never auto-manage ~/.openclaw/skills or Agent built-ins)
   for (const target of MANAGED_EXTENSION_TARGETS) {
     const paths = targetPathsMap[target];
     const discovered = await scanSkillsDirectory(paths.skillsDir);
     for (const item of discovered) {
+      const realSkillDir = await realpath(item.ssotPath).catch(() => item.ssotPath);
+      const rawMarkdown = await readFile(join(item.ssotPath, "SKILL.md"), "utf8").catch(() => undefined);
+      const origin = classifySkillOrigin({
+        directory: item.directory,
+        name: item.name,
+        skillDir: realSkillDir,
+        ssotRoot,
+        markdown: rawMarkdown,
+        sourceTarget: target,
+        hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+        hermesBundledNames,
+      });
+      if (origin === "builtin") continue;
+
       let current = skillsByDir.get(item.directory);
       if (!current) {
         try {
@@ -193,7 +226,7 @@ function buildRepoUrl(row: Record<string, unknown>): string | undefined {
 
 /**
  * Reads `~/.cc-switch/cc-switch.db` via Node's built-in read-only `node:sqlite` (`DatabaseSync`),
- * staging any skills stored in `~/.cc-switch/skills` into `~/.agents/skills`.
+ * filtering out Agent built-in entries (e.g. Codex `node_repl`) and staging user skills into `~/.agents/skills`.
  */
 export async function scanCcSwitchForImport(
   options: ExtensionPathsOptions = {},
@@ -202,6 +235,7 @@ export async function scanCcSwitchForImport(
   const dbPath = join(ccSwitchDir, "cc-switch.db");
   const ssotRoot = resolveSkillsSsotDir(options);
   const targetPathsMap = await resolveAllTargetPaths(options);
+  const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
   const warnings: string[] = [];
 
   if (!(await isRegularFile(dbPath))) {
@@ -227,6 +261,9 @@ export async function scanCcSwitchForImport(
           const rawConfigText = typeof row["server_config"] === "string" ? row["server_config"] : "";
           const rawConfig = JSON.parse(rawConfigText) as unknown;
           const spec = validateAndNormalizeMcpSpec(rawConfig);
+          if (classifyMcpServerOrigin({ id, spec, rawConfig }) === "builtin") {
+            continue;
+          }
           let tags: string[] = [];
           if (typeof row["tags"] === "string" && row["tags"].trim()) {
             try {
@@ -298,6 +335,22 @@ export async function scanCcSwitchForImport(
             continue;
           }
 
+          const rawMarkdown = await readFile(join(sourceDir, "SKILL.md"), "utf8").catch(() => undefined);
+          const candidateName = typeof row["name"] === "string" && row["name"].trim() ? row["name"].trim() : undefined;
+          if (
+            classifySkillOrigin({
+              directory,
+              name: candidateName,
+              skillDir: sourceDir,
+              ssotRoot,
+              markdown: rawMarkdown,
+              hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+              hermesBundledNames,
+            }) === "builtin"
+          ) {
+            continue;
+          }
+
           const staged = await stageSkillIntoSsot({
             ssotRoot,
             directory,
@@ -305,7 +358,6 @@ export async function scanCcSwitchForImport(
             overwriteExisting: false,
           });
 
-          // In cc-switch, Pi skill enablement is live-computed from ~/.pi/agent/skills/<directory>
           const piPresent = await isDirectory(join(targetPathsMap.pi.skillsDir, directory));
           const enabledTargets: Partial<Record<ManagedExtensionTarget, boolean>> = {
             claude: truthySqlFlag(row["enabled_claude"]),
@@ -318,7 +370,7 @@ export async function scanCcSwitchForImport(
             pi: truthySqlFlag(row["enabled_pi"]) || piPresent,
           };
 
-          const dbName = typeof row["name"] === "string" && row["name"].trim() ? row["name"].trim().slice(0, 256) : staged.name;
+          const dbName = candidateName ? candidateName.slice(0, 256) : staged.name;
           const dbDesc = typeof row["description"] === "string" && row["description"].trim()
             ? row["description"].trim().slice(0, 2_000)
             : staged.description;

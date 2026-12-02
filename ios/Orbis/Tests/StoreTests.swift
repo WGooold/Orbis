@@ -124,22 +124,44 @@ struct StoreTests {
                     "source": "manual",
                     "targets": [["target": "claude", "enabled": true, "state": skillState]],
                 ]],
-                "mcpServers": [[
-                    "id": "ctx7",
-                    "name": "Context7",
-                    "transport": "stdio",
-                    "endpointSummary": "stdio: npx",
-                    "envKeys": ["CTX7_API_KEY"],
-                    "headerKeys": [],
-                    "source": "cc-switch",
-                    "targets": [["target": "claude", "enabled": true, "state": mcpState]],
-                ]],
-                "unmanaged": [[
-                    "kind": "skill",
-                    "target": "openclaw",
-                    "id": "local-helper",
-                    "name": "Local Helper",
-                ]],
+                "mcpServers": [
+                    [
+                        "id": "ctx7",
+                        "name": "Context7",
+                        "transport": "stdio",
+                        "endpointSummary": "stdio: npx",
+                        "envKeys": ["CTX7_API_KEY"],
+                        "headerKeys": [],
+                        "source": "cc-switch",
+                        "targets": [["target": "claude", "enabled": true, "state": mcpState]],
+                    ],
+                    [
+                        "id": "node_repl",
+                        "name": "node_repl",
+                        "transport": "stdio",
+                        "endpointSummary": "node_repl",
+                        "envKeys": [],
+                        "headerKeys": [],
+                        "source": "cc-switch",
+                        "origin": "builtin",
+                        "targets": [["target": "claude", "enabled": true, "state": "drifted"]],
+                    ],
+                ],
+                "unmanaged": [
+                    [
+                        "kind": "skill",
+                        "target": "openclaw",
+                        "id": "local-helper",
+                        "name": "Local Helper",
+                    ],
+                    [
+                        "kind": "skill",
+                        "target": "codex",
+                        "id": "skill-creator",
+                        "name": "Skill Creator",
+                        "origin": "builtin",
+                    ],
+                ],
             ]
         }
 
@@ -147,6 +169,9 @@ struct StoreTests {
         #expect(owner.agentExtensionsRequestId == nil)
         #expect(owner.agentExtensionsSnapshot?.revision == 4)
         #expect(owner.agentExtensionsSnapshot?.driftedCount == 1)
+        #expect(owner.agentExtensionsSnapshot?.builtinCount == 2)
+        #expect(owner.agentExtensionsSnapshot?.mcpServers.first?.origin == "user")
+        #expect(owner.agentExtensionsSnapshot?.mcpServers.last?.origin == "builtin")
         #expect(owner.agentExtensionsSnapshot?.mcpServers.first?.envKeys == ["CTX7_API_KEY"])
         #expect(owner.agentExtensionsSnapshot?.unmanaged.first?.target == "openclaw")
 

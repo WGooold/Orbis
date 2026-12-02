@@ -62,6 +62,25 @@ private fun extensionSyncLabel(state: String): String = when (state) {
     else -> state
 }
 
+@Composable
+private fun ExtensionOriginBadge(origin: String) {
+    val builtin = origin == "builtin"
+    val palette = LocalOrbisPalette.current
+    val fg = if (builtin) palette.warning else MaterialTheme.colorScheme.onSurfaceVariant
+    val bg = (if (builtin) palette.warning else MaterialTheme.colorScheme.primary).copy(alpha = 0.14f)
+    Box(
+        Modifier.background(bg, CircleShape).padding(horizontal = 8.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            L10n.tr(if (builtin) "Agent 自带" else "第三方导入"),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = fg,
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun AgentExtensionsSheet(
@@ -84,6 +103,7 @@ internal fun AgentExtensionsSheet(
     val busy = !connected || !ext.available || ext.requestId != null
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var targetFilter by rememberSaveable { mutableStateOf("") }
+    var showBuiltin by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(hostId, connected, ext.available) {
         if (connected && ext.available && snap == null && ext.requestId == null) {
@@ -123,6 +143,11 @@ internal fun AgentExtensionsSheet(
             } else if (!ext.available) {
                 Text(L10n.tr("请更新电脑上的 Orbis 以管理 Skill 与 MCP"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
+                val visibleMcp = snap?.mcpServers.orEmpty().filter { showBuiltin || it.origin != "builtin" }
+                val visibleSkills = snap?.skills.orEmpty().filter { showBuiltin || it.origin != "builtin" }
+                val visibleUnmanaged = snap?.unmanaged.orEmpty().filter { showBuiltin || it.origin != "builtin" }
+                val builtinCount = snap?.builtinCount ?: 0
+
                 Text(
                     L10n.tr("新建、编辑与导入请在电脑上的 Orbis 中操作"),
                     style = MaterialTheme.typography.labelSmall,
@@ -139,9 +164,9 @@ internal fun AgentExtensionsSheet(
                 }
                 Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val tabs = listOf(
-                        "MCP (${snap?.mcpServers?.size ?: 0})",
-                        "Skill (${snap?.skills?.size ?: 0})",
-                        "${L10n.tr("未纳管")} (${snap?.unmanaged?.size ?: 0})",
+                        "MCP (${visibleMcp.size})",
+                        "Skill (${visibleSkills.size})",
+                        "${L10n.tr("未纳管")} (${visibleUnmanaged.size})",
                     )
                     tabs.forEachIndexed { idx, label ->
                         val selected = tab == idx
@@ -172,6 +197,19 @@ internal fun AgentExtensionsSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ExtensionFilterChip(L10n.tr("全部目标"), null, targetFilter.isEmpty()) { targetFilter = "" }
+                    if (builtinCount > 0 || showBuiltin) {
+                        val builtinLabel = if (builtinCount > 0) {
+                            L10n.tr("显示自带 ({0})", builtinCount.toString())
+                        } else {
+                            L10n.tr("显示自带")
+                        }
+                        ExtensionFilterChip(
+                            label = builtinLabel,
+                            agentKind = null,
+                            selected = showBuiltin,
+                            tag = "extensions-filter-builtin",
+                        ) { showBuiltin = !showBuiltin }
+                    }
                     MANAGED_EXTENSION_TARGETS.forEach { target ->
                         ExtensionFilterChip(target.label, target.id, targetFilter == target.id) {
                             targetFilter = if (targetFilter == target.id) "" else target.id
@@ -188,16 +226,18 @@ internal fun AgentExtensionsSheet(
                     ) {
                         when (tab) {
                             0 -> {
-                                val rows = snap.mcpServers.filter { m ->
+                                val rows = visibleMcp.filter { m ->
                                     targetFilter.isEmpty() || m.targets.any { it.target == targetFilter && it.enabled }
                                 }
                                 if (rows.isEmpty()) {
                                     Text(L10n.tr("没有可显示的 MCP 服务"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 } else rows.forEach { item ->
+                                    val isBuiltin = item.origin == "builtin"
                                     NeumorphSurface(Modifier.fillMaxWidth().testTag("mobile-mcp-${item.id}"), shape = RoundedCornerShape(16.dp), contentPadding = 14.dp) {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 Text(item.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                ExtensionOriginBadge(item.origin)
                                                 Text(item.transport.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                             }
                                             Text(item.endpointSummary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -219,7 +259,7 @@ internal fun AgentExtensionsSheet(
                                                     ExtensionTargetToggleChip(
                                                         targetId = target.id,
                                                         label = target.label,
-                                                        enabled = !busy,
+                                                        enabled = !busy && !isBuiltin,
                                                         checked = on,
                                                         syncState = st,
                                                         tag = "mobile-mcp-${item.id}-chip-${target.id}",
@@ -232,15 +272,19 @@ internal fun AgentExtensionsSheet(
                                 }
                             }
                             1 -> {
-                                val rows = snap.skills.filter { s ->
+                                val rows = visibleSkills.filter { s ->
                                     targetFilter.isEmpty() || s.targets.any { it.target == targetFilter && it.enabled }
                                 }
                                 if (rows.isEmpty()) {
                                     Text(L10n.tr("没有可显示的 Skill"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 } else rows.forEach { item ->
+                                    val isBuiltin = item.origin == "builtin"
                                     NeumorphSurface(Modifier.fillMaxWidth().testTag("mobile-skill-${item.id}"), shape = RoundedCornerShape(16.dp), contentPadding = 14.dp) {
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            Text(item.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Text(item.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                ExtensionOriginBadge(item.origin)
+                                            }
                                             Text("~/.agents/skills/${item.directory}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             item.description?.takeIf { it.isNotBlank() }?.let {
                                                 Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -253,7 +297,7 @@ internal fun AgentExtensionsSheet(
                                                     ExtensionTargetToggleChip(
                                                         targetId = target.id,
                                                         label = target.label,
-                                                        enabled = !busy,
+                                                        enabled = !busy && !isBuiltin,
                                                         checked = on,
                                                         syncState = st,
                                                         tag = "mobile-skill-${item.id}-chip-${target.id}",
@@ -266,18 +310,22 @@ internal fun AgentExtensionsSheet(
                                 }
                             }
                             else -> {
-                                val rows = snap.unmanaged.filter { targetFilter.isEmpty() || it.target == targetFilter }
+                                val rows = visibleUnmanaged.filter { targetFilter.isEmpty() || it.target == targetFilter }
                                 if (rows.isEmpty()) {
                                     Text(L10n.tr("没有发现未纳管的原生配置条目"), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 } else rows.forEach { u ->
+                                    val isBuiltin = u.origin == "builtin"
                                     NeumorphSurface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), contentPadding = 14.dp) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             knownAgentBrand(u.target)?.let { AgentIcon(it, Modifier.size(20.dp)) }
-                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text(u.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text(u.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                                    ExtensionOriginBadge(u.origin)
+                                                }
                                                 Text("${if (u.kind == "mcp") "MCP" else "Skill"}  ${extensionTargetLabel(u.target)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
-                                            Text(L10n.tr("电脑端管理"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(L10n.tr(if (isBuiltin) "内置只读" else "电脑端管理"), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
                                 }
@@ -291,9 +339,11 @@ internal fun AgentExtensionsSheet(
 }
 
 @Composable
-private fun ExtensionFilterChip(label: String, agentKind: String?, selected: Boolean, onClick: () -> Unit) {
+private fun ExtensionFilterChip(label: String, agentKind: String?, selected: Boolean, tag: String = "", onClick: () -> Unit) {
     NeumorphSurface(
-        Modifier.heightIn(min = 48.dp).semantics { this.selected = selected },
+        Modifier.heightIn(min = 48.dp)
+            .let { if (tag.isNotEmpty()) it.testTag(tag) else it }
+            .semantics { this.selected = selected },
         shape = RoundedCornerShape(12.dp),
         style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
         shadowScale = 0.35f,

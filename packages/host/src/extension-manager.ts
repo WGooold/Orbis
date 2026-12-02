@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type {
+  AgentExtensionOrigin,
   AgentExtensionSource,
   AgentExtensionsResultStatus,
   AgentExtensionsSnapshot,
@@ -23,6 +24,12 @@ import {
   sanitizeEndpointSummary,
   type ExtensionPathsOptions,
 } from "./extension-targets.js";
+import {
+  classifyMcpServerOrigin,
+  classifySkillOrigin,
+  readHermesBundledManifest,
+  scanTargetBuiltinSkills,
+} from "./extension-origin.js";
 import { scanCcSwitchForImport, scanNativeExtensionsForImport } from "./extension-importer.js";
 import {
   applyTargetMcpServer,
@@ -43,7 +50,6 @@ import {
   undeploySkillFromTarget,
   validateSkillDirectory,
 } from "./skill-library.js";
-import { rm } from "node:fs/promises";
 
 export const AGENT_EXTENSIONS_LEDGER_FILE = "agent-extensions.json";
 
@@ -72,6 +78,7 @@ export type StoredMcpServer = {
   docs?: string;
   tags: string[];
   source: AgentExtensionSource;
+  origin?: AgentExtensionOrigin;
   createdAt: number;
   updatedAt: number;
   targets: Partial<Record<ManagedExtensionTarget, StoredMcpTargetState>>;
@@ -93,6 +100,7 @@ export type StoredSkill = {
   treeHash: string;
   repoUrl?: string;
   source: AgentExtensionSource;
+  origin?: AgentExtensionOrigin;
   installedAt: number;
   updatedAt: number;
   targets: Partial<Record<ManagedExtensionTarget, StoredSkillTargetState>>;
@@ -115,6 +123,7 @@ export type DesktopMcpServerDetail = {
   docs?: string;
   tags: string[];
   source: AgentExtensionSource;
+  origin?: AgentExtensionOrigin;
   createdAt: number;
   updatedAt: number;
   targets: Partial<Record<ManagedExtensionTarget, StoredMcpTargetState>>;
@@ -255,12 +264,38 @@ export class ExtensionManager {
     await atomicWriteText(this.#ledgerPath(), `${JSON.stringify(ledger, null, 2)}\n`, 0o600);
   }
 
+  #resolveMcpOrigin(server: StoredMcpServer): AgentExtensionOrigin {
+    if (server.origin === "builtin") return "builtin";
+    return classifyMcpServerOrigin({ id: server.id, spec: server.spec });
+  }
+
+  #resolveSkillOrigin(input: {
+    skill: StoredSkill;
+    ssotRoot: string;
+    hermesSkillsDir: string;
+    hermesBundledNames: ReadonlySet<string>;
+    liveName?: string | undefined;
+    markdown?: string | undefined;
+  }): AgentExtensionOrigin {
+    if (input.skill.origin === "builtin") return "builtin";
+    return classifySkillOrigin({
+      directory: input.skill.directory,
+      name: input.liveName ?? input.skill.name,
+      skillDir: join(input.ssotRoot, input.skill.directory),
+      ssotRoot: input.ssotRoot,
+      markdown: input.markdown,
+      hermesSkillsDir: input.hermesSkillsDir,
+      hermesBundledNames: input.hermesBundledNames,
+    });
+  }
+
   async #buildSnapshot(ledger: StoredLedger): Promise<AgentExtensionsSnapshot> {
     const ssotRoot = resolveSkillsSsotDir(this.#paths);
     const targetPathsMap = await resolveAllTargetPaths(this.#paths);
-    const targetInfos = await Promise.all(
-      ALL_EXTENSION_TARGETS.map((target) => inspectTargetInfo(targetPathsMap[target], this.#paths)),
-    );
+    const [targetInfos, hermesBundledNames] = await Promise.all([
+      Promise.all(ALL_EXTENSION_TARGETS.map((target) => inspectTargetInfo(targetPathsMap[target], this.#paths))),
+      readHermesBundledManifest(targetPathsMap.hermes.skillsDir),
+    ]);
     const infoByTarget = new Map(targetInfos.map((info) => [info.target, info]));
 
     // Build Skills summaries (passive read — never mutates native files)
@@ -268,7 +303,18 @@ export class ExtensionManager {
     const sortedSkills = Object.values(ledger.skills).sort((a, b) => a.id.localeCompare(b.id));
     for (const skill of sortedSkills) {
       const ssotSkillDir = join(ssotRoot, skill.directory);
-      const liveSkill = await readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined);
+      const [liveSkill, liveMarkdown] = await Promise.all([
+        readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined),
+        readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
+      ]);
+      const skillOrigin = this.#resolveSkillOrigin({
+        skill,
+        ssotRoot,
+        hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+        hermesBundledNames,
+        liveName: liveSkill?.name,
+        markdown: liveMarkdown,
+      });
       const contentHash = liveSkill?.contentHash ?? skill.contentHash;
       const treeHash = liveSkill?.treeHash ?? skill.treeHash;
       const ssotMissing = liveSkill === undefined;
@@ -347,6 +393,7 @@ export class ExtensionManager {
         ...((liveSkill?.description ?? skill.description) ? { description: liveSkill?.description ?? skill.description } : {}),
         contentHash,
         source: skill.source,
+        origin: skillOrigin,
         ...(skill.repoUrl ? { repoUrl: skill.repoUrl } : {}),
         installedAt: skill.installedAt,
         updatedAt: skill.updatedAt,
@@ -401,13 +448,18 @@ export class ExtensionManager {
         ...(server.docs ? { docs: server.docs } : {}),
         tags: [...server.tags],
         source: server.source,
+        origin: this.#resolveMcpOrigin(server),
         updatedAt: server.updatedAt,
         targets: bindings,
       });
     }
 
-    // Discover unmanaged native Skills (including read-only ~/.openclaw/skills) & MCP servers
-    const unmanaged: AgentUnmanagedExtensionItem[] = [];
+    // Discover unmanaged native Skills (including read-only ~/.openclaw/skills) & MCP servers,
+    // prioritizing user/third-party entries ahead of Agent built-in entries under the 500-item wire cap.
+    const userUnmanaged: AgentUnmanagedExtensionItem[] = [];
+    const builtinUnmanaged: AgentUnmanagedExtensionItem[] = [];
+    const seenUnmanagedKeys = new Set<string>();
+
     for (const target of ALL_EXTENSION_TARGETS) {
       const tInfo = infoByTarget.get(target)!;
       if (tInfo.remote) continue;
@@ -415,31 +467,88 @@ export class ExtensionManager {
       const nativeSkills = await scanSkillsDirectory(paths.skillsDir).catch(() => []);
       for (const nativeSkill of nativeSkills) {
         if (Object.hasOwn(ledger.skills, nativeSkill.directory)) continue;
-        if (unmanaged.length >= 500) break;
-        unmanaged.push({
+        const dedupKey = `skill:${target}:${nativeSkill.directory}`;
+        if (seenUnmanagedKeys.has(dedupKey)) continue;
+        const [realSkillPath, rawMarkdown] = await Promise.all([
+          realpath(nativeSkill.ssotPath).catch(() => nativeSkill.ssotPath),
+          readFile(join(nativeSkill.ssotPath, "SKILL.md"), "utf8").catch(() => undefined),
+        ]);
+        const origin = classifySkillOrigin({
+          directory: nativeSkill.directory,
+          name: nativeSkill.name,
+          skillDir: realSkillPath,
+          ssotRoot,
+          markdown: rawMarkdown,
+          sourceTarget: target,
+          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesBundledNames,
+        });
+        seenUnmanagedKeys.add(dedupKey);
+        const descLimit = origin === "builtin" ? 160 : 1_024;
+        const entry: AgentUnmanagedExtensionItem = {
           kind: "skill",
           target,
           id: nativeSkill.directory,
           name: nativeSkill.name,
-          ...(nativeSkill.description ? { description: nativeSkill.description.slice(0, 1_024) } : {}),
-        });
+          origin,
+          ...(nativeSkill.description ? { description: nativeSkill.description.slice(0, descLimit) } : {}),
+        };
+        if (origin === "builtin") {
+          builtinUnmanaged.push(entry);
+        } else {
+          userUnmanaged.push(entry);
+        }
       }
 
       if (isManagedExtensionTarget(target)) {
         const nativeMcps = await scanTargetNativeMcpServers(paths).catch(() => []);
         for (const nativeMcp of nativeMcps) {
           if (!nativeMcp.enabled || Object.hasOwn(ledger.mcpServers, nativeMcp.id)) continue;
-          if (unmanaged.length >= 500) break;
-          unmanaged.push({
+          const dedupKey = `mcp:${target}:${nativeMcp.id}`;
+          if (seenUnmanagedKeys.has(dedupKey)) continue;
+          seenUnmanagedKeys.add(dedupKey);
+          const entry: AgentUnmanagedExtensionItem = {
             kind: "mcp",
             target,
             id: nativeMcp.id,
             name: nativeMcp.id,
+            origin: nativeMcp.origin,
             transport: nativeMcp.spec.type,
+          };
+          if (nativeMcp.origin === "builtin") {
+            builtinUnmanaged.push(entry);
+          } else {
+            userUnmanaged.push(entry);
+          }
+        }
+      }
+
+      if (tInfo.installed) {
+        const builtinSkills = await scanTargetBuiltinSkills({
+          target,
+          paths,
+          ssotRoot,
+          options: this.#paths,
+          hermesBundledNames,
+        }).catch(() => []);
+        for (const builtinSkill of builtinSkills) {
+          if (Object.hasOwn(ledger.skills, builtinSkill.id)) continue;
+          const dedupKey = `skill:${target}:${builtinSkill.id}`;
+          if (seenUnmanagedKeys.has(dedupKey)) continue;
+          seenUnmanagedKeys.add(dedupKey);
+          builtinUnmanaged.push({
+            kind: "skill",
+            target,
+            id: builtinSkill.id,
+            name: builtinSkill.name,
+            origin: "builtin",
+            ...(builtinSkill.description ? { description: builtinSkill.description } : {}),
           });
         }
       }
     }
+
+    const unmanaged = [...userUnmanaged, ...builtinUnmanaged].slice(0, 500);
 
     return {
       revision: ledger.revision,
@@ -491,6 +600,13 @@ export class ExtensionManager {
       const server = ledger.mcpServers[input.serverId];
       if (!server) {
         throw new ExtensionError("mcp_not_found", `未找到已登记的 MCP 服务：${input.serverId}`);
+      }
+      if (this.#resolveMcpOrigin(server) === "builtin") {
+        return {
+          status: "conflict",
+          message: "Agent 自带 MCP 服务受保护，不支持跨 Agent 覆盖或停用",
+          snapshot: await this.#buildSnapshot(ledger),
+        };
       }
 
       const targetPathsMap = await resolveAllTargetPaths(this.#paths);
@@ -597,8 +713,28 @@ export class ExtensionManager {
 
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
       const ssotSkillDir = join(ssotRoot, skill.directory);
-      const liveInfo = await readSkillFromDirectory(ssotSkillDir, skill.directory);
-      const targetPathsMap = await resolveAllTargetPaths(this.#paths);
+      const [liveInfo, liveMarkdown, targetPathsMap] = await Promise.all([
+        readSkillFromDirectory(ssotSkillDir, skill.directory),
+        readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
+        resolveAllTargetPaths(this.#paths),
+      ]);
+      const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
+      if (
+        this.#resolveSkillOrigin({
+          skill,
+          ssotRoot,
+          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesBundledNames,
+          liveName: liveInfo.name,
+          markdown: liveMarkdown,
+        }) === "builtin"
+      ) {
+        return {
+          status: "conflict",
+          message: "Agent 自带技能受保护，不支持跨 Agent 同步修改",
+          snapshot: await this.#buildSnapshot(ledger),
+        };
+      }
       const tInfo = await inspectTargetInfo(targetPathsMap[input.target], this.#paths);
 
       if (tInfo.remote) {
@@ -733,8 +869,10 @@ export class ExtensionManager {
       let mutated = false;
       const conflicts: string[] = [];
 
+      const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
       const nextMcpServers: Record<string, StoredMcpServer> = { ...ledger.mcpServers };
       for (const server of Object.values(ledger.mcpServers)) {
+        if (this.#resolveMcpOrigin(server) === "builtin") continue;
         const updatedTargets = { ...server.targets };
         let serverTouched = false;
         for (const target of targets) {
@@ -783,7 +921,22 @@ export class ExtensionManager {
       const nextSkills: Record<string, StoredSkill> = { ...ledger.skills };
       for (const skill of Object.values(ledger.skills)) {
         const ssotSkillDir = join(ssotRoot, skill.directory);
-        const live = await readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined);
+        const [live, liveMarkdown] = await Promise.all([
+          readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined),
+          readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
+        ]);
+        if (
+          this.#resolveSkillOrigin({
+            skill,
+            ssotRoot,
+            hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+            hermesBundledNames,
+            liveName: live?.name,
+            markdown: liveMarkdown,
+          }) === "builtin"
+        ) {
+          continue;
+        }
         if (!live) {
           conflicts.push(`skill:${skill.directory}`);
           continue;
@@ -1004,16 +1157,20 @@ export class ExtensionManager {
         return { status: "unchanged", snapshot: await this.#buildSnapshot(ledger) };
       }
 
-      const targetPathsMap = await resolveAllTargetPaths(this.#paths);
-      for (const target of MANAGED_EXTENSION_TARGETS) {
-        const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-        await applyTargetMcpServer({
-          targetPaths: targetPathsMap[target],
-          target,
-          isRemote: tInfo.remote,
-          id,
-          action: { mode: "delete", spec: existing.spec },
-        }).catch(() => {});
+      // Never delete native Agent built-in entries (e.g. Codex node_repl) from native config files;
+      // only clean up Orbis's own ledger if a built-in was previously recorded.
+      if (this.#resolveMcpOrigin(existing) !== "builtin") {
+        const targetPathsMap = await resolveAllTargetPaths(this.#paths);
+        for (const target of MANAGED_EXTENSION_TARGETS) {
+          const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
+          await applyTargetMcpServer({
+            targetPaths: targetPathsMap[target],
+            target,
+            isRemote: tInfo.remote,
+            id,
+            action: { mode: "delete", spec: existing.spec },
+          }).catch(() => {});
+        }
       }
 
       const nextMcpServers = { ...ledger.mcpServers };
@@ -1169,24 +1326,38 @@ export class ExtensionManager {
 
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
       const ssotSkillDir = join(ssotRoot, existing.directory);
-      const targetPathsMap = await resolveAllTargetPaths(this.#paths);
+      const [targetPathsMap, liveMarkdown] = await Promise.all([
+        resolveAllTargetPaths(this.#paths),
+        readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
+      ]);
+      const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
+      const isBuiltin =
+        this.#resolveSkillOrigin({
+          skill: existing,
+          ssotRoot,
+          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesBundledNames,
+          markdown: liveMarkdown,
+        }) === "builtin";
 
-      for (const target of MANAGED_EXTENSION_TARGETS) {
-        const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-        if (tInfo.remote) continue;
-        await undeploySkillFromTarget({
-          ssotSkillDir,
-          ssotTreeHash: existing.treeHash,
-          targetRootDir: targetPathsMap[target].rootDir,
-          targetSkillsDir: targetPathsMap[target].skillsDir,
-          directory: existing.directory,
-          previousDeployedHash: existing.targets[target]?.deployedHash,
-          forceRemove: false,
-        }).catch(() => {});
-      }
+      if (!isBuiltin) {
+        for (const target of MANAGED_EXTENSION_TARGETS) {
+          const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
+          if (tInfo.remote) continue;
+          await undeploySkillFromTarget({
+            ssotSkillDir,
+            ssotTreeHash: existing.treeHash,
+            targetRootDir: targetPathsMap[target].rootDir,
+            targetSkillsDir: targetPathsMap[target].skillsDir,
+            directory: existing.directory,
+            previousDeployedHash: existing.targets[target]?.deployedHash,
+            forceRemove: false,
+          }).catch(() => {});
+        }
 
-      if (!options.keepSsotFiles) {
-        await rm(ssotSkillDir, { recursive: true, force: true }).catch(() => {});
+        if (!options.keepSsotFiles) {
+          await rm(ssotSkillDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
 
       const nextSkills = { ...ledger.skills };

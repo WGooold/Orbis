@@ -262,4 +262,199 @@ describe("extension-manager", () => {
       await runtime.close();
     }
   });
+  it("classifies Agent/Orca built-ins vs third-party user extensions, excludes built-ins on import, and protects native built-in configs", async () => {
+    const { stateDir, paths, targetPaths } = await createSandbox();
+    const docFile = ["SKILL", "md"].join(".");
+    const buildDoc = (title: string, body: string) => ["---", `name: ${title}`, "---", body, ""].join("\n");
+
+    const codexPath = targetPaths.codex.mcpConfigPath!;
+    await writeFile(
+      codexPath,
+      [
+        `[mcp_servers.node_repl]`,
+        `command = "/opt/runtime/.codex/computer-use/bin/node_repl"`,
+        `env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID"]`,
+        `[mcp_servers.node_repl.env]`,
+        `NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS = "5000"`,
+        ``,
+        `[mcp_servers.github_user]`,
+        `command = "npx"`,
+        `args = ["-y", "@modelcontextprotocol/server-github"]`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const claudePath = targetPaths.claude.mcpConfigPath!;
+    await writeFile(
+      claudePath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            orca_linear: {
+              type: "stdio",
+              command: "/usr/local/bin/orca",
+              args: ["mcp", "connect", "linear"],
+              env: { ORCA_USER_DATA_PATH: "/tmp/orca-data" },
+            },
+            context7_user: {
+              type: "http",
+              url: "https://mcp.context7.com/mcp",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const codexSystemSkill = join(targetPaths.codex.skillsDir, ".system", "skill-creator");
+    await mkdir(codexSystemSkill, { recursive: true });
+    await writeFile(join(codexSystemSkill, docFile), buildDoc("Skill Creator", "System skill"), "utf8");
+
+    const codexBundledPluginSkill = join(
+      targetPaths.codex.rootDir,
+      "plugins",
+      "cache",
+      "openai-bundled",
+      "browser",
+      "1.0.0",
+      "skills",
+      "browser",
+    );
+    await mkdir(codexBundledPluginSkill, { recursive: true });
+    await writeFile(join(codexBundledPluginSkill, docFile), buildDoc("Browser", "Bundled plugin skill"), "utf8");
+
+    await mkdir(targetPaths.hermes.skillsDir, { recursive: true });
+    await writeFile(join(targetPaths.hermes.skillsDir, ".bundled_manifest"), "apple-notes:0123456789abcdef\n", "utf8");
+    const hermesCatDir = join(targetPaths.hermes.skillsDir, "apple", "apple-notes");
+    await mkdir(hermesCatDir, { recursive: true });
+    await writeFile(join(targetPaths.hermes.skillsDir, "apple", "DESCRIPTION.md"), "Apple category\n", "utf8");
+    await writeFile(join(hermesCatDir, docFile), buildDoc("Apple Notes", "Bundled Hermes skill"), "utf8");
+
+    const hermesUserSkill = join(targetPaths.hermes.skillsDir, "my-custom-tool");
+    await mkdir(hermesUserSkill, { recursive: true });
+    await writeFile(join(hermesUserSkill, docFile), buildDoc("My Custom Tool", "User imported Hermes skill"), "utf8");
+
+    const openclawPluginSkill = join(targetPaths.openclaw.rootDir, "plugin-skills", "browser-automation");
+    await mkdir(openclawPluginSkill, { recursive: true });
+    await writeFile(join(openclawPluginSkill, docFile), buildDoc("Browser Automation", "OpenClaw plugin skill"), "utf8");
+
+    const openclawUserSkill = join(targetPaths.openclaw.skillsDir, "user-claw-skill");
+    await mkdir(openclawUserSkill, { recursive: true });
+    await writeFile(join(openclawUserSkill, docFile), buildDoc("User Claw Skill", "Third-party OpenClaw skill"), "utf8");
+
+    const orcaStubSkill = join(targetPaths.claude.skillsDir, "orca-cli");
+    await mkdir(orcaStubSkill, { recursive: true });
+    await writeFile(
+      join(orcaStubSkill, docFile),
+      buildDoc("orca-cli", "Run $ORCA_CLI_COMMAND skills get orca-cli to load."),
+      "utf8",
+    );
+
+    const claudeUserSkill = join(targetPaths.claude.skillsDir, "figma-helper");
+    await mkdir(claudeUserSkill, { recursive: true });
+    await writeFile(join(claudeUserSkill, docFile), buildDoc("Figma Helper", "User Figma skill"), "utf8");
+
+    const agyBuiltinSkill = join(targetPaths.agy.skillsDir, "agy-customizations");
+    await mkdir(agyBuiltinSkill, { recursive: true });
+    await writeFile(join(agyBuiltinSkill, docFile), buildDoc("AGY Customizations", "Antigravity built-in"), "utf8");
+
+    const ccSwitchDir = resolveCcSwitchDir(paths);
+    await mkdir(ccSwitchDir, { recursive: true });
+    const sqlite = await import("node:sqlite");
+    const db = new sqlite.DatabaseSync(join(ccSwitchDir, "cc-switch.db"));
+    db.exec(`
+      CREATE TABLE mcp_servers (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, server_config TEXT NOT NULL,
+        tags TEXT NOT NULL DEFAULT '[]', enabled_claude BOOLEAN NOT NULL DEFAULT 0, enabled_codex BOOLEAN NOT NULL DEFAULT 0
+      );
+    `);
+    db.prepare(`INSERT INTO mcp_servers (id, name, server_config, tags, enabled_claude, enabled_codex) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(
+        "node_repl",
+        "node_repl",
+        JSON.stringify({
+          type: "stdio",
+          command: "/opt/runtime/.codex/computer-use/bin/node_repl",
+          env_vars: ["BROWSER_USE_ACCESS_EXECUTOR_ID"],
+        }),
+        "[]",
+        0,
+        1,
+      );
+    db.prepare(`INSERT INTO mcp_servers (id, name, server_config, tags, enabled_claude, enabled_codex) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run("suno_user", "Suno MCP", JSON.stringify({ command: "uvx", args: ["suno-mcp"] }), "[]", 1, 0);
+    db.close();
+
+    const manager = new ExtensionManager(stateDir, paths);
+    const initial = await manager.read();
+
+    const findUnmanaged = (id: string) => initial.unmanaged.find((u) => u.id === id);
+    expect(findUnmanaged("github_user")?.origin).toBe("user");
+    expect(findUnmanaged("context7_user")?.origin).toBe("user");
+    expect(findUnmanaged("my-custom-tool")?.origin).toBe("user");
+    expect(findUnmanaged("user-claw-skill")?.origin).toBe("user");
+    expect(findUnmanaged("figma-helper")?.origin).toBe("user");
+
+    expect(findUnmanaged("node_repl")?.origin).toBe("builtin");
+    expect(findUnmanaged("orca_linear")?.origin).toBe("builtin");
+    expect(findUnmanaged("skill-creator")?.origin).toBe("builtin");
+    expect(findUnmanaged("browser")?.origin).toBe("builtin");
+    expect(findUnmanaged("apple-notes")?.origin).toBe("builtin");
+    expect(findUnmanaged("browser-automation")?.origin).toBe("builtin");
+    expect(findUnmanaged("orca-cli")?.origin).toBe("builtin");
+    expect(findUnmanaged("agy-customizations")?.origin).toBe("builtin");
+
+    const firstBuiltinIdx = initial.unmanaged.findIndex((u) => u.origin === "builtin");
+    const lastUserIdx = initial.unmanaged.map((u) => u.origin).lastIndexOf("user");
+    expect(firstBuiltinIdx).toBeGreaterThan(lastUserIdx);
+
+    const imported = await manager.importExtensions();
+    expect(imported.status).toBe("applied");
+    expect(imported.importedMcpIds.sort()).toEqual(["context7_user", "github_user", "suno_user"]);
+    expect(imported.importedSkillIds.sort()).toEqual(["figma-helper", "my-custom-tool"]);
+    expect(imported.snapshot.mcpServers.every((m) => m.origin === "user")).toBe(true);
+    expect(imported.snapshot.skills.every((s) => s.origin === "user")).toBe(true);
+
+    const ledgerPath = join(stateDir, "agent-extensions.json");
+    const rawLedger = JSON.parse(await readFile(ledgerPath, "utf8")) as {
+      revision: number;
+      mcpServers: Record<string, unknown>;
+    };
+    rawLedger.mcpServers["node_repl"] = {
+      id: "node_repl",
+      name: "node_repl",
+      spec: {
+        type: "stdio",
+        command: "/opt/runtime/.codex/computer-use/bin/node_repl",
+        env: { NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS: "5000" },
+      },
+      tags: [],
+      source: "cc-switch",
+      createdAt: 1,
+      updatedAt: 1,
+      targets: { codex: { enabled: true, updatedAt: 1 } },
+    };
+    await writeFile(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+
+    const reloadedManager = new ExtensionManager(stateDir, paths);
+    const pollutedSnap = await reloadedManager.read();
+    expect(pollutedSnap.mcpServers.find((m) => m.id === "node_repl")?.origin).toBe("builtin");
+
+    const toggleAttempt = await reloadedManager.toggleMcp({
+      serverId: "node_repl",
+      target: "claude",
+      enabled: true,
+    });
+    expect(toggleAttempt.status).toBe("conflict");
+    expect(await readFile(claudePath, "utf8")).not.toContain("node_repl");
+
+    const cleaned = await reloadedManager.deleteMcpServer("node_repl");
+    expect(cleaned.status).toBe("applied");
+    expect(cleaned.snapshot.mcpServers.some((m) => m.id === "node_repl")).toBe(false);
+    const codexAfterCleanup = parseToml(await readFile(codexPath, "utf8")) as Record<string, Record<string, unknown>>;
+    expect(codexAfterCleanup["mcp_servers"]?.["node_repl"]).toBeDefined();
+  });
 });

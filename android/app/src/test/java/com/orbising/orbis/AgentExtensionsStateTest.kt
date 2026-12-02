@@ -79,6 +79,23 @@ class AgentExtensionsStateTest {
                         }
                     }
                 }
+                addJsonObject {
+                    put("id", "node_repl")
+                    put("name", "node_repl")
+                    put("transport", "stdio")
+                    put("endpointSummary", "node_repl")
+                    putJsonArray("envKeys") {}
+                    putJsonArray("headerKeys") {}
+                    put("source", "cc-switch")
+                    put("origin", "builtin")
+                    putJsonArray("targets") {
+                        addJsonObject {
+                            put("target", "claude")
+                            put("enabled", true)
+                            put("state", "drifted")
+                        }
+                    }
+                }
             }
             putJsonArray("unmanaged") {
                 addJsonObject {
@@ -87,6 +104,13 @@ class AgentExtensionsStateTest {
                     put("id", "local-helper")
                     put("name", "Local Helper")
                 }
+                addJsonObject {
+                    put("kind", "skill")
+                    put("target", "codex")
+                    put("id", "skill-creator")
+                    put("name", "Skill Creator")
+                    put("origin", "builtin")
+                }
             }
         }
 
@@ -94,8 +118,11 @@ class AgentExtensionsStateTest {
         assertNotNull(parsed)
         assertEquals(4L, parsed!!.revision)
         assertEquals(1, parsed.driftedCount)
-        assertEquals(listOf("CTX7_KEY"), parsed.mcpServers.single().envKeys)
-        assertEquals("openclaw", parsed.unmanaged.single().target)
+        assertEquals(2, parsed.builtinCount)
+        assertEquals("user", parsed.mcpServers.first().origin)
+        assertEquals("builtin", parsed.mcpServers.last().origin)
+        assertEquals(listOf("CTX7_KEY"), parsed.mcpServers.first().envKeys)
+        assertEquals("openclaw", parsed.unmanaged.first().target)
 
         val initial = AgentExtensionsSync(available = true, requestId = "req-1")
             .withSnapshot(parsed, "req-1", "applied", null)

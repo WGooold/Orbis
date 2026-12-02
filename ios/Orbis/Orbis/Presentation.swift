@@ -254,6 +254,7 @@ struct AgentExtensionsSnapshotData: Equatable {
         let name: String
         let description: String?
         let source: String
+        let origin: String
         let targets: [TargetBinding]
     }
     struct McpItem: Equatable, Identifiable {
@@ -265,6 +266,7 @@ struct AgentExtensionsSnapshotData: Equatable {
         let headerKeys: [String]
         let description: String?
         let source: String
+        let origin: String
         let targets: [TargetBinding]
     }
     struct UnmanagedItem: Equatable, Identifiable {
@@ -272,6 +274,7 @@ struct AgentExtensionsSnapshotData: Equatable {
         let target: String
         let itemId: String
         let name: String
+        let origin: String
         let transport: String?
         let description: String?
         var id: String { "\(kind):\(target):\(itemId)" }
@@ -284,9 +287,15 @@ struct AgentExtensionsSnapshotData: Equatable {
     let mcpServers: [McpItem]
     let unmanaged: [UnmanagedItem]
 
+    var builtinCount: Int {
+        mcpServers.filter { $0.origin == "builtin" }.count +
+            skills.filter { $0.origin == "builtin" }.count +
+            unmanaged.filter { $0.origin == "builtin" }.count
+    }
+
     var driftedCount: Int {
-        mcpServers.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count } +
-            skills.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count }
+        mcpServers.filter { $0.origin != "builtin" }.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count } +
+            skills.filter { $0.origin != "builtin" }.reduce(0) { $0 + $1.targets.filter { $0.state == "drifted" }.count }
     }
 
     private static func parseBindings(_ raw: [[String: Any]]?) -> [TargetBinding]? {
@@ -330,6 +339,7 @@ struct AgentExtensionsSnapshotData: Equatable {
                 name: name,
                 description: obj["description"] as? String,
                 source: obj["source"] as? String ?? "manual",
+                origin: (obj["origin"] as? String) == "builtin" ? "builtin" : "user",
                 targets: bindings
             ))
         }
@@ -349,6 +359,7 @@ struct AgentExtensionsSnapshotData: Equatable {
                 headerKeys: obj["headerKeys"] as? [String] ?? [],
                 description: obj["description"] as? String,
                 source: obj["source"] as? String ?? "manual",
+                origin: (obj["origin"] as? String) == "builtin" ? "builtin" : "user",
                 targets: bindings
             ))
         }
@@ -361,6 +372,7 @@ struct AgentExtensionsSnapshotData: Equatable {
                 target: target,
                 itemId: id,
                 name: (obj["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id,
+                origin: (obj["origin"] as? String) == "builtin" ? "builtin" : "user",
                 transport: obj["transport"] as? String,
                 description: obj["description"] as? String
             )

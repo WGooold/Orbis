@@ -2127,5 +2127,10 @@
   "分片加载未完成，点击重试": "Chunked load incomplete. Tap to retry",
   "文件较大，当前仅展示首尾片段": "Large file; showing start and end excerpts",
   "下载完整文件": "Download full file",
-  "已加入下载队列": "Added to downloads"
+  "已加入下载队列": "Added to downloads",
+  "显示自带": "Show built-ins",
+  "显示自带 ({0})": "Show built-ins ({0})",
+  "第三方导入": "User imported",
+  "Agent 自带": "Built-in",
+  "内置只读": "Built-in"
 }

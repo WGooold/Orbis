@@ -4,7 +4,8 @@ import { mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { type Document, isAlias, isMap, isNode, isPair, isScalar, isSeq, parseDocument, stringify as stringifyYaml, visit } from "yaml";
-import type { AgentExtensionSyncState, ManagedExtensionTarget, McpTransportKind } from "@orbis/protocol";
+import type { AgentExtensionOrigin, AgentExtensionSyncState, ManagedExtensionTarget, McpTransportKind } from "@orbis/protocol";
+import { classifyMcpServerOrigin } from "./extension-origin.js";
 import {
   atomicWriteText,
   ensureFirstWriteBackup,
@@ -39,6 +40,7 @@ export type NativeMcpObservation = {
   spec: McpServerSpec;
   enabled: boolean;
   fingerprint: string;
+  origin: AgentExtensionOrigin;
 };
 
 export type TargetMcpInspection = {
@@ -418,7 +420,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && (raw["enabled"] === false || raw["disabled"] === true));
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "claude") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "claude"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "claude" }) });
         } catch { /* Ignore malformed unmanaged entries during scan. */ }
       }
       return out;
@@ -432,7 +434,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && raw["enabled"] === false);
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "pi") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "pi"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "pi" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -446,7 +448,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && (raw["disabled"] === true || raw["enabled"] === false));
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "agy") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "agy"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "agy" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -460,7 +462,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && (raw["enabled"] === false || raw["disabled"] === true));
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "kimiCode") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "kimiCode"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "kimiCode" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -474,7 +476,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && raw["enabled"] === false);
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "opencode") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "opencode"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "opencode" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -501,7 +503,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && raw["enabled"] === false);
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "codex") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "codex"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "codex" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -523,7 +525,7 @@ export async function scanTargetNativeMcpServers(
         try {
           const spec = validateAndNormalizeMcpSpec(raw);
           const enabled = !(isObject(raw) && raw["enabled"] === false);
-          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "hermes") });
+          out.push({ id, spec, enabled, fingerprint: computeMcpFingerprint(spec, "hermes"), origin: classifyMcpServerOrigin({ id, spec, rawConfig: raw, sourceTarget: "hermes" }) });
         } catch { /* Ignore malformed entries. */ }
       }
       return out;
@@ -543,6 +545,12 @@ export async function scanTargetNativeMcpServers(
               spec: extracted.spec,
               enabled: extracted.enabled,
               fingerprint: computeMcpFingerprint(extracted.spec, "dsh"),
+              origin: classifyMcpServerOrigin({
+                id: extracted.serverName,
+                spec: extracted.spec,
+                rawConfig: entry,
+                sourceTarget: "dsh",
+              }),
             });
           } catch { /* Ignore malformed unmanaged entries during scan. */ }
         }

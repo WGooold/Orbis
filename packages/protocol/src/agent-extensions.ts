@@ -57,6 +57,10 @@ export type AgentExtensionSyncState = z.infer<typeof AgentExtensionSyncStateSche
 export const AgentExtensionSourceSchema = z.enum(["manual", "native-import", "cc-switch"]);
 export type AgentExtensionSource = z.infer<typeof AgentExtensionSourceSchema>;
 
+/** Distinguishes user-imported / third-party extensions ("user") from Agent / Host built-ins ("builtin"). */
+export const AgentExtensionOriginSchema = z.enum(["user", "builtin"]);
+export type AgentExtensionOrigin = z.infer<typeof AgentExtensionOriginSchema>;
+
 export const ExtensionRevisionSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const ExtensionIdSchema = z.string().min(1).max(128).refine((value) => value.trim().length > 0, "identifier must not be blank");
 const RequestIdSchema = z.string().min(1).max(128);
@@ -89,6 +93,7 @@ export const AgentSkillSummarySchema = z.strictObject({
   description: z.string().max(2_000).optional(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/),
   source: AgentExtensionSourceSchema,
+  origin: AgentExtensionOriginSchema.optional(),
   repoUrl: z.string().max(1_024).optional(),
   installedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -112,6 +117,7 @@ export const AgentMcpServerSummarySchema = z.strictObject({
   docs: z.string().max(1_024).optional(),
   tags: z.array(z.string().min(1).max(64)).max(32),
   source: AgentExtensionSourceSchema,
+  origin: AgentExtensionOriginSchema.optional(),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   targets: z.array(AgentExtensionTargetBindingSchema).max(16),
 });
@@ -122,6 +128,7 @@ export const AgentUnmanagedExtensionItemSchema = z.strictObject({
   target: AgentExtensionTargetSchema,
   id: ExtensionIdSchema,
   name: z.string().min(1).max(256),
+  origin: AgentExtensionOriginSchema.optional(),
   transport: McpTransportKindSchema.optional(),
   description: z.string().max(1_024).optional(),
 });

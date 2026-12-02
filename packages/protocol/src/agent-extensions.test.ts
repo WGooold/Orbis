@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AGENT_EXTENSIONS_FEATURE,
+  AgentExtensionOriginSchema,
   AgentExtensionsMcpToggleSchema,
   AgentExtensionsReadSchema,
   AgentExtensionsResyncSchema,
@@ -8,6 +9,7 @@ import {
   AgentExtensionsSnapshotSchema,
   AgentExtensionsUpdateSchema,
   AgentMcpServerSummarySchema,
+  AgentUnmanagedExtensionItemSchema,
   DeviceE2ePayloadSchema,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
@@ -17,9 +19,10 @@ describe("agent-extensions protocol schemas", () => {
   it("keeps PROTOCOL_VERSION at 19 and negotiates extensions via feature flag", () => {
     expect(PROTOCOL_VERSION).toBe(19);
     expect(AGENT_EXTENSIONS_FEATURE).toBe("agent.extensions.v1");
+    expect(AgentExtensionOriginSchema.options).toEqual(["user", "builtin"]);
   });
 
-  it("validates sanitized snapshot and update unions on RelayToDeviceMessageSchema", () => {
+  it("validates sanitized snapshot with user/builtin origins and preserves backward compatibility when origin is omitted", () => {
     const snapshot = {
       revision: 3,
       skillDeployMode: "auto" as const,
@@ -55,6 +58,7 @@ describe("agent-extensions protocol schemas", () => {
           description: "Review pull requests",
           contentHash: "a".repeat(64),
           source: "manual" as const,
+          origin: "user" as const,
           installedAt: 1_700_000_000_000,
           updatedAt: 1_700_000_000_100,
           targets: [{ target: "claude" as const, enabled: true, state: "synced" as const }],
@@ -70,8 +74,22 @@ describe("agent-extensions protocol schemas", () => {
           headerKeys: ["X-Custom-Client"],
           tags: ["docs"],
           source: "cc-switch" as const,
+          origin: "user" as const,
           updatedAt: 1_700_000_000_200,
           targets: [{ target: "claude" as const, enabled: true, state: "synced" as const }],
+        },
+        {
+          id: "node_repl",
+          name: "node_repl",
+          transport: "stdio" as const,
+          endpointSummary: "node_repl",
+          envKeys: ["CODEX_HOME"],
+          headerKeys: [],
+          tags: [],
+          source: "cc-switch" as const,
+          origin: "builtin" as const,
+          updatedAt: 1_700_000_000_250,
+          targets: [],
         },
       ],
       unmanaged: [
@@ -80,11 +98,41 @@ describe("agent-extensions protocol schemas", () => {
           target: "openclaw" as const,
           id: "local-helper",
           name: "Local Helper",
+          origin: "user" as const,
+        },
+        {
+          kind: "skill" as const,
+          target: "codex" as const,
+          id: "skill-creator",
+          name: "skill-creator",
+          origin: "builtin" as const,
         },
       ],
     };
 
     expect(AgentExtensionsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
+
+    // Omitted origin remains valid for older snapshots
+    expect(AgentUnmanagedExtensionItemSchema.parse({
+      kind: "skill",
+      target: "openclaw",
+      id: "legacy-item",
+      name: "Legacy Item",
+    })).toEqual({
+      kind: "skill",
+      target: "openclaw",
+      id: "legacy-item",
+      name: "Legacy Item",
+    });
+
+    // Unknown origin value is rejected
+    expect(AgentUnmanagedExtensionItemSchema.safeParse({
+      kind: "skill",
+      target: "openclaw",
+      id: "bad-origin",
+      name: "Bad Origin",
+      origin: "unknown",
+    }).success).toBe(false);
 
     const snapshotMsg = { type: "agent.extensions.snapshot" as const, requestId: "req-1", snapshot };
     const resultMsg = {

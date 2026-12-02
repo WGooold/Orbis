@@ -1597,6 +1597,7 @@ struct AgentExtensionsSheetView: View {
     @Environment(\.orbisAppearance) private var appearance
     @State private var tab = 0
     @State private var targetFilter = ""
+    @State private var showBuiltin = false
     let onClose: () -> Void
 
     private var owner: HostConnection { store.activeConnection }
@@ -1612,6 +1613,16 @@ struct AgentExtensionsSheetView: View {
         case "remote_skipped", "target_missing": return palette.secondary
         default: return palette.faint
         }
+    }
+
+    private func originBadge(_ origin: String) -> some View {
+        let builtin = origin == "builtin"
+        return Text(L10n.tr(builtin ? "Agent 自带" : "第三方导入"))
+            .font(.orbisCaption(.semibold))
+            .foregroundStyle(builtin ? palette.warning : palette.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background((builtin ? palette.warning : palette.accent).opacity(0.14), in: Capsule())
     }
 
     var body: some View {
@@ -1642,6 +1653,11 @@ struct AgentExtensionsSheetView: View {
                     Text(L10n.tr("请更新电脑上的 Orbis 以管理 Skill 与 MCP")).font(.orbisBody()).foregroundStyle(palette.secondary)
                     Spacer(minLength: 0)
                 } else {
+                    let visibleMcp = (snap?.mcpServers ?? []).filter { showBuiltin || $0.origin != "builtin" }
+                    let visibleSkills = (snap?.skills ?? []).filter { showBuiltin || $0.origin != "builtin" }
+                    let visibleUnmanaged = (snap?.unmanaged ?? []).filter { showBuiltin || $0.origin != "builtin" }
+                    let builtinCount = snap?.builtinCount ?? 0
+
                     Text(L10n.tr("新建、编辑与导入请在电脑上的 Orbis 中操作"))
                         .font(.orbisCaption()).foregroundStyle(palette.secondary)
 
@@ -1653,9 +1669,9 @@ struct AgentExtensionsSheetView: View {
 
                     HStack(spacing: 8) {
                         let titles = [
-                            "MCP (\(snap?.mcpServers.count ?? 0))",
-                            "Skill (\(snap?.skills.count ?? 0))",
-                            "\(L10n.tr("未纳管")) (\(snap?.unmanaged.count ?? 0))",
+                            "MCP (\(visibleMcp.count))",
+                            "Skill (\(visibleSkills.count))",
+                            "\(L10n.tr("未纳管")) (\(visibleUnmanaged.count))",
                         ]
                         ForEach(0..<3, id: \.self) { index in
                             let selected = tab == index
@@ -1677,6 +1693,16 @@ struct AgentExtensionsSheetView: View {
                             filterChip(label: L10n.tr("全部目标"), kind: nil, selected: targetFilter.isEmpty) {
                                 targetFilter = ""
                             }
+                            if builtinCount > 0 || showBuiltin {
+                                filterChip(
+                                    label: builtinCount > 0 ? L10n.tr("显示自带 ({0})", "\(builtinCount)") : L10n.tr("显示自带"),
+                                    kind: nil,
+                                    selected: showBuiltin,
+                                    identifier: "extensions-filter-builtin"
+                                ) {
+                                    showBuiltin.toggle()
+                                }
+                            }
                             ForEach(managedExtensionTargets) { target in
                                 filterChip(label: target.label, kind: target.id, selected: targetFilter == target.id) {
                                     targetFilter = targetFilter == target.id ? "" : target.id
@@ -1688,11 +1714,11 @@ struct AgentExtensionsSheetView: View {
                     if owner.agentExtensionsRequestId != nil && snap == nil {
                         ProgressView().frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
                         Spacer(minLength: 0)
-                    } else if let snap {
+                    } else if snap != nil {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
                                 if tab == 0 {
-                                    let rows = snap.mcpServers.filter { item in
+                                    let rows = visibleMcp.filter { item in
                                         targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
                                     }
                                     if rows.isEmpty {
@@ -1701,7 +1727,7 @@ struct AgentExtensionsSheetView: View {
                                         ForEach(rows) { item in mcpCard(item) }
                                     }
                                 } else if tab == 1 {
-                                    let rows = snap.skills.filter { item in
+                                    let rows = visibleSkills.filter { item in
                                         targetFilter.isEmpty || item.targets.contains { $0.target == targetFilter && $0.enabled }
                                     }
                                     if rows.isEmpty {
@@ -1710,7 +1736,7 @@ struct AgentExtensionsSheetView: View {
                                         ForEach(rows) { item in skillCard(item) }
                                     }
                                 } else {
-                                    let rows = snap.unmanaged.filter { targetFilter.isEmpty || $0.target == targetFilter }
+                                    let rows = visibleUnmanaged.filter { targetFilter.isEmpty || $0.target == targetFilter }
                                     if rows.isEmpty {
                                         Text(L10n.tr("没有发现未纳管的原生配置条目")).font(.orbisBody()).foregroundStyle(palette.secondary)
                                     } else {
@@ -1730,7 +1756,7 @@ struct AgentExtensionsSheetView: View {
         }
     }
 
-    private func filterChip(label: String, kind: String?, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func filterChip(label: String, kind: String?, selected: Bool, identifier: String = "", action: @escaping () -> Void) -> some View {
         OrbisMotionButton(action: action) {
             HStack(spacing: 6) {
                 if let kind, AgentIdentity(kind: kind) != nil {
@@ -1742,10 +1768,12 @@ struct AgentExtensionsSheetView: View {
             }.padding(.horizontal, 12).frame(minHeight: 48)
         }
         .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+        .accessibilityIdentifier(identifier)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func mcpCard(_ item: AgentExtensionsSnapshotData.McpItem) -> some View {
+        let isBuiltin = item.origin == "builtin"
         let keyParts: [String] = [
             item.envKeys.isEmpty ? nil : "ENV: " + item.envKeys.joined(separator: ", "),
             item.headerKeys.isEmpty ? nil : "Header: " + item.headerKeys.joined(separator: ", "),
@@ -1753,6 +1781,7 @@ struct AgentExtensionsSheetView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text(item.name).font(.orbisBody(.semibold)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                originBadge(item.origin)
                 Text(item.transport.uppercased()).font(.orbisCaption(.semibold)).foregroundStyle(palette.accent)
             }
             Text(item.endpointSummary).font(.orbisLabel(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
@@ -1768,6 +1797,7 @@ struct AgentExtensionsSheetView: View {
                     let on = binding?.enabled == true
                     let st = binding?.state ?? "disabled"
                     targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st,
+                                     readonly: isBuiltin,
                                      identifier: "mobile-mcp-\(item.id)-chip-\(target.id)") {
                         owner.toggleExtensionMcp(serverId: item.id, target: target.id, enabled: !on)
                     }
@@ -1782,8 +1812,12 @@ struct AgentExtensionsSheetView: View {
     }
 
     private func skillCard(_ item: AgentExtensionsSnapshotData.SkillItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+        let isBuiltin = item.origin == "builtin"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                originBadge(item.origin)
+            }
             Text("~/.agents/skills/\(item.directory)").font(.orbisCaption(mono: true)).foregroundStyle(palette.secondary).lineLimit(1)
             if let desc = item.description, !desc.isEmpty {
                 Text(desc).font(.orbisCaption()).foregroundStyle(palette.secondary)
@@ -1794,6 +1828,7 @@ struct AgentExtensionsSheetView: View {
                     let on = binding?.enabled == true
                     let st = binding?.state ?? "disabled"
                     targetToggleChip(targetId: target.id, label: target.label, checked: on, syncState: st,
+                                     readonly: isBuiltin,
                                      identifier: "mobile-skill-\(item.id)-chip-\(target.id)") {
                         owner.toggleExtensionSkill(skillId: item.id, target: target.id, enabled: !on)
                     }
@@ -1808,16 +1843,20 @@ struct AgentExtensionsSheetView: View {
     }
 
     private func unmanagedCard(_ item: AgentExtensionsSnapshotData.UnmanagedItem) -> some View {
-        HStack(spacing: 10) {
+        let isBuiltin = item.origin == "builtin"
+        return HStack(spacing: 10) {
             if AgentIdentity(kind: item.target) != nil {
                 AgentEmblem(kind: item.target, size: 20, recessed: false)
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(item.name).font(.orbisBody(.semibold)).lineLimit(1)
+                    originBadge(item.origin)
+                }
                 Text("\(item.kind == "mcp" ? "MCP" : "Skill")  \(extensionTargetTitle(item.target))")
                     .font(.orbisCaption()).foregroundStyle(palette.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading)
-            Text(L10n.tr("电脑端管理")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+            Text(L10n.tr(isBuiltin ? "内置只读" : "电脑端管理")).font(.orbisCaption()).foregroundStyle(palette.secondary)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1825,7 +1864,7 @@ struct AgentExtensionsSheetView: View {
     }
 
     private func targetToggleChip(targetId: String, label: String, checked: Bool, syncState: String,
-                                  identifier: String = "", action: @escaping () -> Void) -> some View {
+                                  readonly: Bool = false, identifier: String = "", action: @escaping () -> Void) -> some View {
         let tone = syncTone(syncState)
         return OrbisMotionButton(action: action) {
             HStack(spacing: 6) {
@@ -1843,7 +1882,7 @@ struct AgentExtensionsSheetView: View {
             }.padding(.horizontal, 12).frame(minHeight: 48)
         }
         .buttonStyle(NeuButtonStyle(selected: checked, radius: 12))
-        .disabled(busy)
+        .disabled(busy || readonly)
         .accessibilityIdentifier(identifier)
         .accessibilityAddTraits(checked ? .isSelected : [])
     }

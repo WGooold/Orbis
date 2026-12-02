@@ -20,8 +20,11 @@ ColumnLayout {
     property int sectionIndex: 0
     property string searchQuery: ""
     property string targetFilter: ""
+    property bool showBuiltin: false
     property string deleteMcpId: ""
+    property bool deleteMcpIsBuiltin: false
     property string deleteSkillId: ""
+    property bool deleteSkillIsBuiltin: false
 
     readonly property var managedTargets: [
         { id: "claude", label: "Claude Code", mark: "claude" },
@@ -34,6 +37,9 @@ ColumnLayout {
         { id: "agy", label: "Antigravity", mark: "agy" }
     ]
 
+    function isBuiltinItem(item) {
+        return !!(item && item.origin === "builtin")
+    }
     function targetLabel(target) {
         if (target === "openclaw") return "OpenClaw"
         const hit = managedTargets.find(t => t.id === target)
@@ -59,12 +65,32 @@ ColumnLayout {
     function sourceLabel(src) {
         return ({ "manual": "手动添加", "native-import": "本机导入", "cc-switch": "CC Switch" })[src] || src
     }
-    readonly property int driftedCount: {
+
+    readonly property var visibleMcpRows: showBuiltin ? mcpRows : mcpRows.filter(m => !isBuiltinItem(m))
+    readonly property var visibleSkillRows: showBuiltin ? skillRows : skillRows.filter(s => !isBuiltinItem(s))
+    readonly property var visibleUnmanagedRows: showBuiltin ? unmanagedRows : unmanagedRows.filter(u => !isBuiltinItem(u))
+
+    readonly property int builtinTotalCount: {
         let count = 0
-        for (const m of mcpRows) for (const b of (m.targets || [])) if (b.state === "drifted") count++
-        for (const s of skillRows) for (const b of (s.targets || [])) if (b.state === "drifted") count++
+        for (const m of mcpRows) if (isBuiltinItem(m)) count++
+        for (const s of skillRows) if (isBuiltinItem(s)) count++
+        for (const u of unmanagedRows) if (isBuiltinItem(u)) count++
         return count
     }
+
+    readonly property int driftedCount: {
+        let count = 0
+        for (const m of mcpRows) {
+            if (isBuiltinItem(m)) continue
+            for (const b of (m.targets || [])) if (b.state === "drifted") count++
+        }
+        for (const s of skillRows) {
+            if (isBuiltinItem(s)) continue
+            for (const b of (s.targets || [])) if (b.state === "drifted") count++
+        }
+        return count
+    }
+
     function matchesItem(item) {
         const q = searchQuery.trim().toLowerCase()
         if (q.length > 0) {
@@ -77,14 +103,33 @@ ColumnLayout {
         }
         return true
     }
-    readonly property var filteredMcpRows: mcpRows.filter(m => matchesItem(m))
-    readonly property var filteredSkillRows: skillRows.filter(s => matchesItem(s))
-    readonly property var filteredUnmanagedRows: unmanagedRows.filter(u => {
+
+    readonly property var filteredMcpRows: visibleMcpRows.filter(m => matchesItem(m))
+    readonly property var filteredSkillRows: visibleSkillRows.filter(s => matchesItem(s))
+    readonly property var filteredUnmanagedRows: visibleUnmanagedRows.filter(u => {
         if (targetFilter.length > 0 && u.target !== targetFilter) return false
         const q = searchQuery.trim().toLowerCase()
         if (!q.length) return true
         return ((u.name || "") + " " + (u.id || "") + " " + (u.description || "")).toLowerCase().indexOf(q) >= 0
     })
+
+    component OriginBadge: Rectangle {
+        id: badge
+        property bool builtin: false
+        implicitHeight: 24
+        implicitWidth: badgeLabel.implicitWidth + 16
+        radius: Theme.radiusXs
+        color: builtin ? Qt.alpha(Theme.warning, 0.16) : Theme.surfaceLift
+        Label {
+            id: badgeLabel
+            anchors.centerIn: parent
+            text: badge.builtin ? "Agent 自带" : "第三方导入"
+            color: badge.builtin ? Theme.warning : Theme.inkMuted
+            font.pixelSize: Theme.caption
+            font.weight: Font.DemiBold
+        }
+    }
+
     component ExtField: TextField {
         implicitHeight: Theme.fieldHeight; leftPadding: 16; rightPadding: 16
         selectByMouse: true; color: Theme.ink; placeholderTextColor: Theme.inkMuted; font.pixelSize: Theme.body
@@ -252,9 +297,9 @@ ColumnLayout {
                 id: tabRow; anchors.centerIn: parent; spacing: 4
                 Repeater {
                     model: [
-                        { label: "MCP（" + root.mcpRows.length + "）", idx: 0 },
-                        { label: "Skill（" + root.skillRows.length + "）", idx: 1 },
-                        { label: "未纳管（" + root.unmanagedRows.length + "）", idx: 2 }
+                        { label: "MCP（" + root.visibleMcpRows.length + "）", idx: 0 },
+                        { label: "Skill（" + root.visibleSkillRows.length + "）", idx: 1 },
+                        { label: "未纳管（" + root.visibleUnmanagedRows.length + "）", idx: 2 }
                     ]
                     delegate: AbstractButton {
                         required property var modelData
@@ -304,6 +349,13 @@ ColumnLayout {
     Flow {
         Layout.fillWidth: true; spacing: 8
         ActionButton { text: "全部目标"; primary: root.targetFilter === ""; onClicked: root.targetFilter = "" }
+        ActionButton {
+            objectName: "toggleBuiltinBtn"
+            visible: root.builtinTotalCount > 0 || root.showBuiltin
+            text: root.builtinTotalCount > 0 ? ("显示自带（" + root.builtinTotalCount + "）") : "显示自带"
+            primary: root.showBuiltin
+            onClicked: root.showBuiltin = !root.showBuiltin
+        }
         Repeater {
             model: root.managedTargets
             delegate: ActionButton {
@@ -319,9 +371,9 @@ ColumnLayout {
             visible: root.filteredMcpRows.length === 0; Layout.fillWidth: true
             RowLayout {
                 anchors.fill: parent; spacing: 14
-                Label { text: root.mcpRows.length === 0 ? "尚未添加受管 MCP 服务，可新建或导入本机与 CC Switch 配置" : "没有符合筛选条件的 MCP 服务"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                ActionButton { visible: root.mcpRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
-                ActionButton { visible: root.mcpRows.length === 0; text: "添加 MCP"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openCreateMcp() }
+                Label { text: root.visibleMcpRows.length === 0 ? "尚未添加第三方 MCP 服务，可新建或导入本机与 CC Switch 配置" : "没有符合筛选条件的 MCP 服务"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                ActionButton { visible: root.visibleMcpRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
+                ActionButton { visible: root.visibleMcpRows.length === 0; text: "添加 MCP"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openCreateMcp() }
             }
         }
         Repeater {
@@ -329,6 +381,7 @@ ColumnLayout {
             delegate: Card {
                 id: mcpCard
                 required property var modelData
+                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
                 objectName: "mcpCard-" + modelData.id
                 Layout.fillWidth: true
                 ColumnLayout {
@@ -340,10 +393,21 @@ ColumnLayout {
                             implicitHeight: 24; implicitWidth: transLabel.implicitWidth + 16; radius: Theme.radiusXs; color: Theme.accentSoft
                             Label { id: transLabel; anchors.centerIn: parent; text: String(mcpCard.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                         }
-                        Label { text: root.sourceLabel(mcpCard.modelData.source); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                        OriginBadge { builtin: mcpCard.isBuiltin }
+                        Label { visible: !mcpCard.isBuiltin; text: root.sourceLabel(mcpCard.modelData.source); color: Theme.inkMuted; font.pixelSize: Theme.caption }
                         Item { Layout.fillWidth: true }
-                        ActionButton { text: "编辑"; symbol: "edit"; enabled: !root.busyWrite; onClicked: root.controller.loadExtensionMcp(mcpCard.modelData.id) }
-                        ActionButton { text: "删除"; symbol: "delete"; danger: true; enabled: !root.busyWrite; onClicked: { root.deleteMcpId = mcpCard.modelData.id; deleteMcpDialog.open() } }
+                        ActionButton { visible: !mcpCard.isBuiltin; text: "编辑"; symbol: "edit"; enabled: !root.busyWrite; onClicked: root.controller.loadExtensionMcp(mcpCard.modelData.id) }
+                        ActionButton {
+                            text: mcpCard.isBuiltin ? "移出台账" : "删除"
+                            symbol: "delete"
+                            danger: !mcpCard.isBuiltin
+                            enabled: !root.busyWrite
+                            onClicked: {
+                                root.deleteMcpId = mcpCard.modelData.id
+                                root.deleteMcpIsBuiltin = mcpCard.isBuiltin
+                                deleteMcpDialog.open()
+                            }
+                        }
                     }
                     Label { text: mcpCard.modelData.endpointSummary || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; elide: Text.ElideRight; Layout.fillWidth: true }
                     Label { visible: !!(mcpCard.modelData.description && mcpCard.modelData.description.length); text: mcpCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
@@ -364,9 +428,9 @@ ColumnLayout {
                                 readonly property var tInfo: root.targetInfoFor(modelData.id)
                                 targetMark: modelData.mark; labelText: modelData.label
                                 activeState: binding.enabled === true; syncState: binding.state || "disabled"
-                                detailText: binding.detail || ""
+                                detailText: mcpCard.isBuiltin ? "Agent 自带扩展受保护，不跨 Agent 覆盖" : (binding.detail || "")
                                 reloadHint: tInfo ? root.reloadText(tInfo.mcpReloadEffect) : ""
-                                enabled: !root.busyWrite
+                                enabled: !root.busyWrite && !mcpCard.isBuiltin
                                 onClicked: root.controller.toggleExtensionMcp(mcpCard.modelData.id, modelData.id, !binding.enabled)
                             }
                         }
@@ -381,9 +445,9 @@ ColumnLayout {
             visible: root.filteredSkillRows.length === 0; Layout.fillWidth: true
             RowLayout {
                 anchors.fill: parent; spacing: 14
-                Label { text: root.skillRows.length === 0 ? "中央目录 ~/.agents/skills 尚无受管技能，可安装本地目录或导入已有技能" : "没有符合筛选条件的 Skill"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-                ActionButton { visible: root.skillRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
-                ActionButton { visible: root.skillRows.length === 0; text: "安装 Skill"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openInstallSkill() }
+                Label { text: root.visibleSkillRows.length === 0 ? "中央目录 ~/.agents/skills 尚无第三方受管技能，可安装本地目录或导入已有技能" : "没有符合筛选条件的 Skill"; color: Theme.inkMuted; font.pixelSize: Theme.body; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                ActionButton { visible: root.visibleSkillRows.length === 0; text: "导入配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions([]) }
+                ActionButton { visible: root.visibleSkillRows.length === 0; text: "安装 Skill"; symbol: "add"; primary: true; enabled: !root.busyWrite; onClicked: root.openInstallSkill() }
             }
         }
         Repeater {
@@ -391,6 +455,7 @@ ColumnLayout {
             delegate: Card {
                 id: skillCard
                 required property var modelData
+                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
                 objectName: "skillCard-" + modelData.id
                 Layout.fillWidth: true
                 ColumnLayout {
@@ -399,9 +464,21 @@ ColumnLayout {
                         Layout.fillWidth: true; spacing: 10
                         Label { text: skillCard.modelData.name || skillCard.modelData.directory; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink; elide: Text.ElideRight }
                         Label { text: "~/.agents/skills/" + skillCard.modelData.directory; color: Theme.inkMuted; font.pixelSize: Theme.caption }
-                        Label { text: root.sourceLabel(skillCard.modelData.source); color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                        OriginBadge { builtin: skillCard.isBuiltin }
+                        Label { visible: !skillCard.isBuiltin; text: root.sourceLabel(skillCard.modelData.source); color: Theme.inkFaint; font.pixelSize: Theme.caption }
                         Item { Layout.fillWidth: true }
-                        ActionButton { text: "删除"; symbol: "delete"; danger: true; enabled: !root.busyWrite; onClicked: { root.deleteSkillId = skillCard.modelData.id; keepSsotFilesCheck.checked = false; deleteSkillDialog.open() } }
+                        ActionButton {
+                            text: skillCard.isBuiltin ? "移出台账" : "删除"
+                            symbol: "delete"
+                            danger: !skillCard.isBuiltin
+                            enabled: !root.busyWrite
+                            onClicked: {
+                                root.deleteSkillId = skillCard.modelData.id
+                                root.deleteSkillIsBuiltin = skillCard.isBuiltin
+                                keepSsotFilesCheck.checked = false
+                                deleteSkillDialog.open()
+                            }
+                        }
                     }
                     Label { visible: !!(skillCard.modelData.description && skillCard.modelData.description.length); text: skillCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     Flow {
@@ -414,9 +491,9 @@ ColumnLayout {
                                 readonly property var tInfo: root.targetInfoFor(modelData.id)
                                 targetMark: modelData.mark; labelText: modelData.label
                                 activeState: binding.enabled === true; syncState: binding.state || "disabled"
-                                detailText: binding.detail || ""
+                                detailText: skillCard.isBuiltin ? "Agent 自带技能受保护，不跨 Agent 覆盖" : (binding.detail || "")
                                 reloadHint: tInfo ? root.reloadText(tInfo.skillReloadEffect) : ""
-                                enabled: !root.busyWrite
+                                enabled: !root.busyWrite && !skillCard.isBuiltin
                                 onClicked: root.controller.toggleExtensionSkill(skillCard.modelData.id, modelData.id, !binding.enabled)
                             }
                         }
@@ -429,27 +506,30 @@ ColumnLayout {
         visible: root.sectionIndex === 2; Layout.fillWidth: true; spacing: 12
         Card {
             visible: root.filteredUnmanagedRows.length === 0; Layout.fillWidth: true
-            Label { text: "没有发现未纳管的原生配置条目"; color: Theme.inkMuted; font.pixelSize: Theme.body }
+            Label { text: "没有发现未纳管的第三方原生配置条目"; color: Theme.inkMuted; font.pixelSize: Theme.body }
         }
         Repeater {
             model: root.filteredUnmanagedRows
             delegate: Card {
+                id: unmanagedCard
                 required property var modelData
+                readonly property bool isBuiltin: root.isBuiltinItem(modelData)
                 Layout.fillWidth: true
                 RowLayout {
                     width: parent.width; spacing: 14
-                    AgentMark { kind: modelData.target; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                    AgentMark { kind: unmanagedCard.modelData.target; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 4
                         RowLayout {
                             spacing: 8
-                            Label { text: modelData.name || modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
-                            Label { text: (modelData.kind === "mcp" ? "MCP" : "Skill") + "  " + root.targetLabel(modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
+                            Label { text: unmanagedCard.modelData.name || unmanagedCard.modelData.id; font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                            OriginBadge { builtin: unmanagedCard.isBuiltin }
+                            Label { text: (unmanagedCard.modelData.kind === "mcp" ? "MCP" : "Skill") + "  " + root.targetLabel(unmanagedCard.modelData.target); color: Theme.inkMuted; font.pixelSize: Theme.caption }
                         }
-                        Label { visible: !!(modelData.description && modelData.description.length); text: modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Label { visible: !!(unmanagedCard.modelData.description && unmanagedCard.modelData.description.length); text: unmanagedCard.modelData.description || ""; color: Theme.inkMuted; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     }
-                    Label { visible: modelData.target === "openclaw"; text: "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
-                    ActionButton { visible: modelData.target !== "openclaw"; text: "导入本机配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions(["native"]) }
+                    Label { visible: unmanagedCard.isBuiltin || unmanagedCard.modelData.target === "openclaw"; text: unmanagedCard.isBuiltin ? "内置只读" : "只读发现"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                    ActionButton { visible: !unmanagedCard.isBuiltin && unmanagedCard.modelData.target !== "openclaw"; text: "导入本机配置"; symbol: "download"; enabled: !root.busyWrite; onClicked: root.controller.importExtensions(["native"]) }
                 }
             }
         }
@@ -609,26 +689,40 @@ ColumnLayout {
     }
 
     ExtDialog {
-        id: deleteMcpDialog; title: "删除 MCP 服务？"; width: 440
-        contentItem: Label { text: "将从统一台账及所有受管 Agent 原生配置文件中移除 " + root.deleteMcpId + "。"; color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap }
+        id: deleteMcpDialog
+        title: root.deleteMcpIsBuiltin ? "从台账移除自带 MCP？" : "删除 MCP 服务？"
+        width: 440
+        contentItem: Label {
+            text: root.deleteMcpIsBuiltin
+                ? ("将仅从 Orbis 统一台账清理 " + root.deleteMcpId + " 记录，不会修改或删除原 Agent 的自带配置文件。")
+                : ("将从统一台账及所有受管 Agent 原生配置文件中移除 " + root.deleteMcpId + "。")
+            color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap
+        }
         footer: RowLayout {
             spacing: 10; Item { Layout.fillWidth: true }
             ActionButton { text: "取消"; onClicked: deleteMcpDialog.close() }
-            ActionButton { text: "删除"; danger: true; onClicked: { root.controller.deleteExtensionMcp(root.deleteMcpId); deleteMcpDialog.close() } }
+            ActionButton { text: root.deleteMcpIsBuiltin ? "移出台账" : "删除"; danger: !root.deleteMcpIsBuiltin; primary: root.deleteMcpIsBuiltin; onClicked: { root.controller.deleteExtensionMcp(root.deleteMcpId); deleteMcpDialog.close() } }
         }
     }
 
     ExtDialog {
-        id: deleteSkillDialog; title: "移除 Skill？"; width: 460
+        id: deleteSkillDialog
+        title: root.deleteSkillIsBuiltin ? "从台账移除自带 Skill？" : "移除 Skill？"
+        width: 460
         contentItem: ColumnLayout {
             spacing: 10
-            Label { text: "将取消所有已部署 Agent 目录中的受管链接或副本：" + root.deleteSkillId + "。未受管的手动目录不会被删除。"; color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            ExtCheck { id: keepSsotFilesCheck; text: "保留 ~/.agents/skills 中的中央源文件" }
+            Label {
+                text: root.deleteSkillIsBuiltin
+                    ? ("将仅从 Orbis 统一台账清理 " + root.deleteSkillId + " 记录，不会修改或删除原 Agent 的内置技能目录。")
+                    : ("将取消所有已部署 Agent 目录中的受管链接或副本：" + root.deleteSkillId + "。未受管的手动目录不会被删除。")
+                color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap; Layout.fillWidth: true
+            }
+            ExtCheck { visible: !root.deleteSkillIsBuiltin; id: keepSsotFilesCheck; text: "保留 ~/.agents/skills 中的中央源文件" }
         }
         footer: RowLayout {
             spacing: 10; Item { Layout.fillWidth: true }
             ActionButton { text: "取消"; onClicked: deleteSkillDialog.close() }
-            ActionButton { text: "移除"; danger: true; onClicked: { root.controller.deleteExtensionSkill(root.deleteSkillId, keepSsotFilesCheck.checked); deleteSkillDialog.close() } }
+            ActionButton { text: root.deleteSkillIsBuiltin ? "移出台账" : "移除"; danger: !root.deleteSkillIsBuiltin; primary: root.deleteSkillIsBuiltin; onClicked: { root.controller.deleteExtensionSkill(root.deleteSkillId, keepSsotFilesCheck.checked); deleteSkillDialog.close() } }
         }
     }
 }
