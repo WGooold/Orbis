@@ -4499,6 +4499,7 @@ final class HostConnection: ObservableObject {
             guard let path = message["path"] as? String, ["lan", "relay"].contains(path) else { return }
             activePath = path
             pathRTT = (message["rttMs"] as? NSNumber)?.doubleValue
+            updateSyncing()
         case "runtime.git":
             guard let id = message["runtimeId"] as? String, let runtime = runtimes.first(where: { $0.runtimeId == id }),
                   let pending = workingBranches[id], pending.requestId == message["requestId"] as? String,
@@ -4757,6 +4758,7 @@ final class HostConnection: ObservableObject {
             } else {
                 sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("文件暂无法预览")
             }
+            updateSyncing()
         case "host.shared_workspace.write_file.result":
             guard channel != nil else { return }
             let reqId = message["requestId"] as? String ?? ""
@@ -5620,7 +5622,9 @@ final class HostConnection: ObservableObject {
     private func updateSyncing() {
         let syncing = sessionReads.operations.values.contains { $0.owner.historyKey == selectedRuntimeId && $0.kind == .source && $0.phase.active }
         if syncing != isSyncing { isSyncing = syncing }
-        transfers.setInteractive(pendingSyncs.values.contains { !$0.exhausted } || !syncDemands.isEmpty ||
+        let workspaceInteractive = (pathRTT ?? 0) >= 200 || sharedWorkspaceLoading || sharedWorkspacePreviewLoading ||
+            sharedWorkspaceMutating || sharedWorkspacePreviewFile?.tooLarge == true
+        transfers.setInteractive(workspaceInteractive || pendingSyncs.values.contains { !$0.exhausted } || !syncDemands.isEmpty ||
             !runtimeActions.isEmpty || ledger.operations.contains { $0.kind == OperationKinds.queueCancel } || runtimes.contains { $0.status == "running" })
     }
 
@@ -5797,6 +5801,7 @@ final class HostConnection: ObservableObject {
         guard connection == .secured, supportsSharedWorkspace else { return }
         sharedWorkspacePreviewLoading = true
         sharedWorkspaceError = nil
+        updateSyncing()
         let requestId = "shared-ws-read:" + UUID().uuidString
         sharedWorkspaceReadReqId = requestId
         let generation = connectionGeneration
@@ -5960,6 +5965,7 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceReadReqId = nil
         sharedWorkspacePreviewFile = nil
         sharedWorkspacePreviewLoading = false
+        updateSyncing()
     }
 
     func clearSharedWorkspaceHighlight() {

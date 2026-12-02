@@ -57,6 +57,9 @@ internal class PullScheduler(
     private var interactive = false
     private var paused = false
 
+    private val smallChunkMode: Boolean
+        get() = interactive || (bandwidthBytesPerMs > 0.0 && bandwidthBytesPerMs < LOW_BANDWIDTH_BYTES_PER_MS)
+
     val complete: Boolean get() = durableOffset >= size
     val inFlight: Int get() = outstanding.size
 
@@ -80,7 +83,7 @@ internal class PullScheduler(
         if (paused) return
         val nowMs = now()
         retransmitTimedOut(nowMs)
-        val effective = if (interactive) minOf(window, ARTIFACT_CHUNK_BYTES.toLong()) else window
+        val effective = if (smallChunkMode) minOf(window, ARTIFACT_CHUNK_BYTES.toLong()) else window
         while (highestIssued < size && highestIssued - durableOffset < effective) {
             val remainingWindow = effective - (highestIssued - durableOffset)
             val length = minOf(chunkLength(highestIssued).toLong(), remainingWindow).toInt()
@@ -142,10 +145,9 @@ internal class PullScheduler(
     }
 
     private fun chunkLength(offset: Long): Int = minOf(
-        // 交互让路时按更小的粒度取：分片是单条有序字节流上**收不回来**的那一段，一条控制帧
-        // 最多只能等它前面那一帧写完。1 MiB 的分片在多兆带宽上就是几百毫秒的队头阻塞，
-        // 128 KiB 把它压到几十毫秒，而代价只是每字节多一点点请求开销。
-        if (interactive) INTERACTIVE_CHUNK_BYTES.toLong() else ARTIFACT_CHUNK_BYTES.toLong(),
+        // 交互让路或实测极低带宽（< 160 KB/s）时按 128 KiB 小片拉取：在 64–128 KB/s 弱网下，
+        // 1 MiB 分片单块耗时可达 10–22s，容易撞上 5s 默认 RTO 触发重复请求并卡住 0% 进度。
+        if (smallChunkMode) INTERACTIVE_CHUNK_BYTES.toLong() else ARTIFACT_CHUNK_BYTES.toLong(),
         size - offset,
     ).toInt()
 
@@ -206,8 +208,10 @@ internal class PullScheduler(
         const val MIN_WINDOW_BYTES = 1L * 1024 * 1024
         const val MAX_WINDOW_BYTES = 8L * 1024 * 1024
 
-        /** 交互让路时的分片粒度（见 `chunkLength`）。 */
+        /** 交互让路与极低带宽自适应时的分片粒度（见 `chunkLength`）。 */
         const val INTERACTIVE_CHUNK_BYTES = 128 * 1024
+        /** 实测吞吐低于 ~160 KB/s 时自动切小片，避免单块传输超过初始 RTO。 */
+        const val LOW_BANDWIDTH_BYTES_PER_MS = 160.0
 
         // RTT 样本包括分片的序列化与排队时间，慢链路不能被硬截成 2 秒。
         const val MIN_RTO_MS = 1_000L

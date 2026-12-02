@@ -648,7 +648,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun downloadArtifact(artifact: RemoteArtifact): Boolean = active()?.downloadArtifact(artifact) == true
 
-    fun downloadFile(path: String): Boolean = active()?.downloadFile(path) == true
+    fun downloadFile(path: String, fromSharedWorkspace: Boolean = false): Boolean =
+        active()?.downloadFile(path, fromSharedWorkspace) == true
 
     fun cancelDownload(taskId: String) = active()?.cancelDownload(taskId)
 

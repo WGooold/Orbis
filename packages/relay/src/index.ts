@@ -26,6 +26,7 @@ import { createWebHandler } from "./web.js";
 import { RelayBandwidth } from "./bandwidth.js";
 import { RelayTelemetry, USAGE_GRANULARITIES, type UsageGranularity } from "./telemetry.js";
 import { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND } from "./bulk-send-budget.js";
+export { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND };
 import { APNsSender, type APNsConfig } from "./apns.js";
 import { RelayLiveActivities, liveActivityPairingRef, parseLiveActivityUpdate } from "./live-activities.js";
 

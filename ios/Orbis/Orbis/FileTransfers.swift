@@ -77,9 +77,10 @@ final class PullScheduler {
                 guard send(entry.requestId, offset, entry.length) else { paused = true; return }
             }
         }
-        let effective = interactive ? min(window, Int64(Self.chunkBytes)) : window
+        let smallChunkMode = interactive || (bandwidth > 0 && bandwidth < 160.0)
+        let effective = smallChunkMode ? min(window, Int64(Self.chunkBytes)) : window
         while highestIssued < size && highestIssued - durableOffset < effective {
-            let length = Int(min(Int64(interactive ? 131_072 : Self.chunkBytes), size - highestIssued, effective - (highestIssued - durableOffset)))
+            let length = Int(min(Int64(smallChunkMode ? 131_072 : Self.chunkBytes), size - highestIssued, effective - (highestIssued - durableOffset)))
             let offset = highestIssued, id = UUID().uuidString
             if outstanding.isEmpty { retryStarted = instant }
             outstanding[offset] = Outstanding(requestId: id, length: length, sentAt: instant)

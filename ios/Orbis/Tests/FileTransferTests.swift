@@ -205,6 +205,30 @@ struct FileTransferTests {
         #expect(scheduler.complete); #expect(sent.count == 12); #expect(scheduler.inFlight == 0)
     }
 
+    @Test func lowBandwidthLinkKeeps128KiBChunksWithoutDuplicateRetries() {
+        let mib: Int64 = 1_048_576
+        var now: Int64 = 0, sent: [(Int64, Int)] = []
+        let scheduler = PullScheduler(size: 2 * mib, startOffset: 0, send: { _, offset, length in sent.append((offset, length)); return true }, now: { now })
+        scheduler.interactive = true
+        scheduler.tick()
+        var index = 0
+        var durable: Int64 = 0
+        while index < sent.count {
+            now += 2_000 // ~64 KiB/s (128 KiB per 2,000ms = 65.5 bytes/ms < 160 bytes/ms)
+            let current = sent[index]
+            index += 1
+            durable += Int64(current.1)
+            scheduler.onChunk(offset: current.0, length: current.1, durableOffsetAfterWrite: durable)
+            if durable >= 512 * 1024 {
+                scheduler.interactive = false
+            }
+            scheduler.tick()
+        }
+        #expect(scheduler.complete)
+        #expect(sent.count == 16)
+        #expect(sent.allSatisfy { $0.1 == 131_072 })
+    }
+
     @Test func failedDownloadCommandsSurfaceImmediatelyAndMismatchedResumeOffsetsAreRejected() async throws {
         let path = root(); defer { try? FileManager.default.removeItem(at: path) }
         let store = FileTransfers(root: path); store.send = { _ in true }; store.setConnection(host(), connected: true)

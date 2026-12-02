@@ -3370,8 +3370,8 @@ internal class HostConnection(
      * 命令一律发给 Host——能读这个文件的就是它；任务不记录是从哪个会话点开的。
      * 未配对 Host 时直接报错，而不是把请求丢给某个 runtime。
      */
-    fun downloadFile(path: String): Boolean {
-        if (path.isBlank() || isKimiCode(null, mutableState.value.selectedRuntimeId)) return false
+    fun downloadFile(path: String, fromSharedWorkspace: Boolean = false): Boolean {
+        if (path.isBlank() || (!fromSharedWorkspace && isKimiCode(null, mutableState.value.selectedRuntimeId))) return false
         val hostId = mutableState.value.hostId
         if (hostId == null) {
             updateState { it.connectionFailure(FeedbackLevel.F4, L10n.tr("请先配对电脑"), FeedbackCondition.PAIRING) }
@@ -5236,7 +5236,12 @@ internal class HostConnection(
         val interactive = state.sessionSyncCommands.isNotEmpty() ||
             state.sessionSyncRequests.isNotEmpty() ||
             state.pendingCommands.keys.any { it !in downloadCommandIds } ||
-            state.runtimes.values.any { it.status == "running" }
+            state.runtimes.values.any { it.status == "running" } ||
+            (state.pathRttMs != null && state.pathRttMs >= 200L) ||
+            state.sharedWorkspaceLoading ||
+            state.sharedWorkspacePreviewLoading ||
+            state.sharedWorkspaceMutating ||
+            state.sharedWorkspacePreviewFile?.tooLarge == true
         // E2E 没就绪（断线/重握手）时不发 read：否则断线期间的请求全变成对面收不到的噪音。
         val connected = state.e2eReady && state.connection == RelayConnection.ONLINE
         pullDownloads.sync(state.downloads.values, interactive, connected)

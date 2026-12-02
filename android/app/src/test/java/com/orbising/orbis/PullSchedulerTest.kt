@@ -281,4 +281,40 @@ class PullSchedulerTest {
         assertTrue(h.scheduler.complete)
         assertEquals(0, h.scheduler.inFlight)
     }
+
+    @Test
+    fun `low bandwidth 64 KiB per second link downshifts to 128 KiB chunks without storming`() {
+        val h = Harness(size = 2 * mib)
+        h.scheduler.setInteractive(true)
+        h.tick()
+        val queue = java.util.ArrayDeque<Harness.Sent>()
+        val received = sortedMapOf<Long, Int>()
+        var issued = 0
+        var remaining = 0L
+        var durable = 0L
+        for (tick in 0 until 800) {
+            while (issued < h.sent.size) queue.addLast(h.sent[issued++])
+            if (remaining == 0L && queue.isNotEmpty()) remaining = queue.first.length.toLong()
+            h.advance(100)
+            if (queue.isNotEmpty()) {
+                remaining -= 64 * 1024 / 10 // 64 KiB/s
+                if (remaining <= 0L) {
+                    val response = queue.removeFirst()
+                    remaining = 0L
+                    if (response.offset >= durable) received[response.offset] = response.length
+                    while (true) durable += received.remove(durable) ?: break
+                    h.deliver(response.offset, response.length, durable)
+                    if (durable >= 512 * 1024) {
+                        // 即使外部交互标志解除，64 KiB/s (< 160 KB/s) 实测带宽仍应锁住 128 KiB 粒度。
+                        h.scheduler.setInteractive(false)
+                    }
+                }
+            }
+            h.tick()
+            if (h.scheduler.complete) break
+        }
+        assertTrue(h.scheduler.complete)
+        assertTrue(h.sent.all { it.length == PullScheduler.INTERACTIVE_CHUNK_BYTES })
+        assertEquals("64 KiB/s 链路应零重复重传跑完 16 个 128 KiB 分片", 16, h.sent.size)
+    }
 }

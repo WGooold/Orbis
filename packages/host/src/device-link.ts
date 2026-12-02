@@ -184,9 +184,13 @@ class BulkTokenBucket {
   take(bytes: number): boolean {
     if (this.#bytesPerSecond <= 0) return true;
     const now = this.#now();
-    this.#tokens = Math.min(this.#capacity(), this.#tokens + ((now - this.#updatedAt) / 1000) * this.#bytesPerSecond);
+    const capacity = this.#capacity();
+    this.#tokens = Math.min(capacity, this.#tokens + ((now - this.#updatedAt) / 1000) * this.#bytesPerSecond);
     this.#updatedAt = now;
-    if (this.#tokens < bytes) return false;
+    // 单块不可再拆分的分片（如 1 MiB ArtifactChunk）可能大于 1 秒桶容量（如 128 KB/s 限速）：
+    // 与 Relay BulkSendBudget 对齐，满桶无欠账时放行单块并扣成负令牌，靠后续偿还时间维持平均速率，避免永久死锁。
+    const required = Math.min(bytes, capacity);
+    if (this.#tokens < required) return false;
     this.#tokens -= bytes;
     return true;
   }
