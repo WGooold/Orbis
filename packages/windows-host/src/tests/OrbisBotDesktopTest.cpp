@@ -123,7 +123,9 @@ private slots:
         auto *claudeBtn = findVisualItem(botPane, "botAgent_claude");
         auto *headlessBtn = findVisualItem(botPane, "botSpawn_headless");
         auto *delegationBtn = findVisualItem(botPane, "toggleBotDelegationBtn");
-        QVERIFY(claudeBtn && headlessBtn && delegationBtn);
+        auto *autoTidyBtn = findVisualItem(botPane, "toggleBotAutoTidyBtn");
+        auto *lookAroundBtn = findVisualItem(botPane, "toggleBotLookAroundBtn");
+        QVERIFY(claudeBtn && headlessBtn && delegationBtn && autoTidyBtn && lookAroundBtn);
 
         if (controller.hostBot().value("agentKind").toString() != "claude") {
             const int r0 = botPane->property("loadedRevision").toInt();
@@ -145,6 +147,39 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r2 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
+
+        // Default autoTidyUp is true; toggle off then back on
+        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
+        {
+            const int r3 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(autoTidyBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r3 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), false);
+        {
+            const int r4 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(autoTidyBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r4 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
+
+        // Default lookAroundEnabled is false; toggle on and pick 1 小时 (60m)
+        QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), false);
+        {
+            const int r5 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(lookAroundBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r5 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), true);
+
+        auto *iv60Btn = findVisualItem(botPane, "botLookInterval_60");
+        QVERIFY(iv60Btn && iv60Btn->isVisible());
+        {
+            const int r6 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(iv60Btn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r6 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("lookAroundIntervalMinutes").toInt(), 60);
 
         QTest::qWait(120);
         if (!shotDir.isEmpty()) {

@@ -25,6 +25,9 @@ ColumnLayout {
     // Authoritative snapshot-backed fields for instant-save controls
     readonly property bool liveEnabled: snapshot.enabled !== false
     readonly property bool liveAllowDelegation: snapshot.allowApprovalDelegation === true
+    readonly property bool liveAutoTidyUp: snapshot.autoTidyUp !== false
+    readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
+    readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
     readonly property string liveName: snapshot.name || "Orbis Bot"
     readonly property string liveAgent: snapshot.agentKind || (availableAgents.length > 0 ? availableAgents[0] : "codex")
     readonly property string liveSpawnMode: snapshot.spawnMode || "auto"
@@ -879,47 +882,91 @@ ColumnLayout {
 
                 Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.7) }
 
-                // Row 3: Worktree root directory
+                // Row 3: Auto Tidy-up toggle (instant-save, default ON)
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 14
-                    ColumnLayout {
+                    Label {
+                        text: "自动整理记忆"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
                         Layout.fillWidth: true
-                        spacing: 3
-                        Label {
-                            text: "Worktree 根目录"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.Medium
-                        }
-                        Label {
-                            text: root.liveWorktreeRoot.length > 0 ? root.liveWorktreeRoot : "默认"
-                            color: Theme.inkMuted
-                            font.family: root.liveWorktreeRoot.length > 0 ? "monospace" : ""
-                            font.pixelSize: Theme.caption
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
-                        }
                     }
-                    ActionButton {
-                        visible: root.liveWorktreeRoot.length > 0
-                        text: "恢复默认"
-                        implicitHeight: 38
+                    AgentLatch {
+                        objectName: "toggleBotAutoTidyBtn"
+                        powered: root.liveAutoTidyUp
                         enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: root.savePatch({ worktreeRoot: null })
+                        onClicked: root.savePatch({ autoTidyUp: !root.liveAutoTidyUp })
                     }
-                    ActionButton {
-                        objectName: "pickWorktreeRootBtn"
-                        text: "选择目录"
-                        symbol: "folder"
-                        implicitHeight: 38
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: {
-                            const picked = root.controller.pickBotWorktreeRoot(root.liveWorktreeRoot)
-                            if (picked && picked.length > 0) {
-                                root.savePatch({ worktreeRoot: picked })
+                }
+
+                Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.7) }
+
+                // Row 4: Scheduled Look around toggle + interval selector (instant-save, default OFF)
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+                    Label {
+                        text: "定时巡检"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
+                    }
+                    Item { Layout.fillWidth: true }
+                    Item {
+                        visible: root.liveLookAroundEnabled
+                        Layout.preferredHeight: 42
+                        Layout.preferredWidth: lookIntervalRow.implicitWidth + 16
+                        Surface {
+                            anchors.fill: parent
+                            cornerRadius: 16
+                            inset: true
+                            margin: 4
+                            shadowScale: 0.4
+                        }
+                        RowLayout {
+                            id: lookIntervalRow
+                            anchors.centerIn: parent
+                            spacing: 4
+                            Repeater {
+                                model: [
+                                    { mins: 60, label: "1 小时" },
+                                    { mins: 120, label: "2 小时" },
+                                    { mins: 240, label: "4 小时" }
+                                ]
+                                delegate: AbstractButton {
+                                    required property var modelData
+                                    readonly property bool selected: root.liveLookAroundInterval === modelData.mins
+                                    objectName: "botLookInterval_" + modelData.mins
+                                    implicitHeight: 28
+                                    implicitWidth: ivLbl.implicitWidth + 20
+                                    padding: 0
+                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    hoverEnabled: true
+                                    onClicked: if (!selected) root.savePatch({ lookAroundIntervalMinutes: modelData.mins })
+                                    background: Rectangle {
+                                        radius: 14
+                                        color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
+                                    }
+                                    contentItem: Label {
+                                        id: ivLbl
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        text: modelData.label
+                                        color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                    }
+                                }
                             }
                         }
+                    }
+                    AgentLatch {
+                        objectName: "toggleBotLookAroundBtn"
+                        powered: root.liveLookAroundEnabled
+                        enabled: !root.busyWrite && root.loadedRevision >= 0
+                        onClicked: root.savePatch({ lookAroundEnabled: !root.liveLookAroundEnabled })
                     }
                 }
             }

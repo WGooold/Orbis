@@ -490,6 +490,9 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.orbisAppearance) private var appearance
     @State private var selectedAgent: String = ""
     @State private var allowApprovalDelegation: Bool = false
+    @State private var autoTidyUp: Bool = true
+    @State private var lookAroundEnabled: Bool = false
+    @State private var lookAroundIntervalMinutes: Int = 120
     @State private var soulText: String = ""
     @State private var memoryText: String = ""
     @State private var loadedRevision: Int = -1
@@ -534,6 +537,37 @@ struct OrbisBotSettingsSheet: View {
                     .padding(14)
                     .neuSurface(inset: false, radius: OrbisRadius.control)
                     .accessibilityIdentifier("orbis-bot-approval-delegation")
+                    Toggle(isOn: $autoTidyUp) {
+                        Text(L10n.tr("自动整理记忆")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
+                    }
+                    .tint(palette.accent)
+                    .padding(14)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+                    .accessibilityIdentifier("orbis-bot-auto-tidy")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(isOn: $lookAroundEnabled) {
+                            Text(L10n.tr("定时巡检")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
+                        }
+                        .tint(palette.accent)
+                        if lookAroundEnabled {
+                            HStack(spacing: 8) {
+                                ForEach([(60, "1 小时"), (120, "2 小时"), (240, "4 小时")], id: \.0) { mins, label in
+                                    let chosen = lookAroundIntervalMinutes == mins
+                                    Button { lookAroundIntervalMinutes = mins } label: {
+                                        Text(L10n.tr(label))
+                                            .font(.orbisCaption(chosen ? .semibold : .regular))
+                                            .foregroundStyle(chosen ? palette.accent : palette.secondary)
+                                            .padding(.horizontal, 12).padding(.vertical, 8)
+                                            .neuSurface(inset: chosen, radius: OrbisRadius.control)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+                    .accessibilityIdentifier("orbis-bot-look-around")
                     Text(L10n.tr("行事准则")).font(.orbisLabel()).foregroundStyle(palette.secondary)
                     TextEditor(text: $soulText)
                         .font(.orbisBody())
@@ -562,7 +596,7 @@ struct OrbisBotSettingsSheet: View {
                         Button {
                             guard let rev = snap?.revision else { return }
                             pendingSaveFromRevision = rev
-                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText, allowApprovalDelegation: allowApprovalDelegation)
+                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)
                         } label: {
                             Text(L10n.tr("保存 Bot 设置")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
@@ -602,7 +636,7 @@ struct OrbisBotSettingsSheet: View {
         guard let snap, snap.revision != loadedRevision else { return }
         loadedRevision = snap.revision
         selectedAgent = snap.agentKind ?? snap.availableAgents.first ?? ""
-        allowApprovalDelegation = snap.allowApprovalDelegation; soulText = snap.soul
+        allowApprovalDelegation = snap.allowApprovalDelegation; autoTidyUp = snap.autoTidyUp; lookAroundEnabled = snap.lookAroundEnabled; lookAroundIntervalMinutes = snap.lookAroundIntervalMinutes; soulText = snap.soul
         memoryText = snap.memory
     }
 }
