@@ -1418,10 +1418,47 @@ internal class HostConnection(
         }
     }
 
+    @Volatile private var botPendingReqId: String? = null
     fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
     fun refreshHostBot() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, connectionRequestId())) }
-    fun openHostBot(prompt: String? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, connectionRequestId(), prompt))) updateState { it.copy(botBusy = false) } }
-    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null) { val c = mutableState.value; if (!c.e2eReady || !c.supportsHostBot) return; updateState { it.copy(botBusy = true) }; if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, connectionRequestId(), agent, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes))) updateState { it.copy(botBusy = false) } }
+    fun openHostBot(prompt: String? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot) return
+        val reqId = connectionRequestId()
+        val owner = generation
+        botPendingReqId = reqId
+        updateState { it.copy(botBusy = true, botError = null) }
+        if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, reqId, prompt))) {
+            if (botPendingReqId == reqId) botPendingReqId = null
+            updateState { it.copy(botBusy = false, botError = L10n.tr("唤醒 Bot 请求未发送，请重试")) }
+            return
+        }
+        scope.launch {
+            delay(35_000L)
+            if (owner != generation || botPendingReqId != reqId) return@launch
+            botPendingReqId = null
+            updateState { it.copy(botBusy = false, botError = L10n.tr("唤醒 Bot 超时，请重试")) }
+        }
+    }
+    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot) return
+        val reqId = connectionRequestId()
+        val owner = generation
+        botPendingReqId = reqId
+        updateState { it.copy(botBusy = true, botError = null) }
+        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, agent, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes))) {
+            if (botPendingReqId == reqId) botPendingReqId = null
+            updateState { it.copy(botBusy = false) }
+            return
+        }
+        scope.launch {
+            delay(20_000L)
+            if (owner != generation || botPendingReqId != reqId) return@launch
+            botPendingReqId = null
+            updateState { it.copy(botBusy = false) }
+        }
+    }
     fun resetHostBotSession() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, connectionRequestId())) }
     fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) {
         val c = mutableState.value
@@ -3685,9 +3722,14 @@ internal class HostConnection(
                         }
                         "host.bot.snapshot" -> { (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)?.let { b -> updateState { it.copy(botSnapshot = b) } }; continue }
                         "host.bot.result" -> {
+                            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                            if (reqId != null && botPendingReqId == reqId) botPendingReqId = null
+                            val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
+                            val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                             val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
                             val actObj = incomingMessage["activated"] as? JsonObject
                             val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+                            val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("唤醒 Bot 失败，请重试")) else null
                             var shouldDeselectOldBot = false
                             updateState { cur ->
                                 val prevSnap = cur.botSnapshot
@@ -3706,7 +3748,7 @@ internal class HostConnection(
                                         agentKind = actObj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.agentKind,
                                     ))
                                 } else cur.runtimes
-                                cur.copy(botBusy = false, botSnapshot = b ?: cur.botSnapshot, runtimes = nextRuntimes)
+                                cur.copy(botBusy = false, botError = nextBotError, botSnapshot = b ?: cur.botSnapshot, runtimes = nextRuntimes)
                             }
                             if (rt != null) selectRuntime(rt)
                             else if (shouldDeselectOldBot) selectRuntime(null)
@@ -3970,6 +4012,12 @@ internal class HostConnection(
                     }
                     if (settingsType == "protocol.error" && id?.startsWith("agent-extensions:") == true) {
                         receiveAgentExtensionsError(incomingMessage); continue
+                    }
+                    if (settingsType == "protocol.error" && id != null && id == botPendingReqId) {
+                        botPendingReqId = null
+                        val detail = (incomingMessage["message"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("唤醒 Bot 失败，请重试")
+                        updateState { it.copy(botBusy = false, botError = detail) }
+                        continue
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null && incomingMessage.get("type")?.jsonPrimitive?.contentOrNull in setOf("agent.menu.options.page", "protocol.error") && menuOptions.owns(incomingMessage)) {
@@ -4327,10 +4375,12 @@ internal class HostConnection(
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
+                        botPendingReqId = null
                     }
                     updateState { current ->
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
+                            botBusy = if (ready) current.botBusy else false,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,

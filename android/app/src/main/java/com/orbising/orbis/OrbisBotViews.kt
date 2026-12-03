@@ -440,7 +440,9 @@ internal fun OrbisBotWorkspaceScreen(
     val activeDownloadCount = remember(state.downloads) {
         state.downloads.values.count { it.status == "queued" || it.status == "downloading" }
     }
-    val waking = state.botBusy || (state.e2eReady && !snap?.sessionId.isNullOrBlank() && activeBotRuntime == null)
+    val autoWakePending = state.e2eReady && snap?.enabled == true && !snap.sessionId.isNullOrBlank() &&
+        activeBotRuntime == null && state.botError == null && autoWokenSessionKey != snap.sessionId
+    val waking = state.botBusy || autoWakePending
     val canSendCold = state.e2eReady && !state.botBusy && coldInput.isNotBlank() && snap?.enabled != false
 
     fun sendColdMessage() {
@@ -521,6 +523,27 @@ internal fun OrbisBotWorkspaceScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = palette.ink,
                         textAlign = TextAlign.Center,
+                    )
+                } else if (!state.botError.isNullOrBlank()) {
+                    Icon(
+                        OrbisSymbols.Bot,
+                        contentDescription = null,
+                        tint = palette.danger,
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Text(
+                        state.botError,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.danger,
+                        textAlign = TextAlign.Center,
+                    )
+                    NeumorphTextButton(
+                        L10n.tr("重试"),
+                        { model.openHostBot(null) },
+                        modifier = Modifier.testTag("orbis-bot-wake-retry"),
+                        enabled = state.e2eReady && !state.botBusy,
+                        filled = true,
+                        dismissOnClick = false,
                     )
                 } else {
                     Icon(
