@@ -770,7 +770,7 @@ private final class PreviewTransport: OrbisTransport {
         [
             "revision": botRevision,
             "enabled": true,
-            "name": "电脑总管",
+            "name": "Bot",
             "agentKind": botAgentKind,
             "availableAgents": ["claude", "codex", "pi"],
             "spawnMode": "worktree",

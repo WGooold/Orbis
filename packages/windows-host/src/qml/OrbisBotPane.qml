@@ -543,7 +543,7 @@ ColumnLayout {
                     }
                     Label {
                         Layout.alignment: Qt.AlignHCenter
-                        text: "在手机端打开「总管」标签页下达任务后，派发的工作会话会实时同步到这里。"
+                        text: "在手机端打开「Bot」标签页下达任务后，派发的工作会话会实时同步到这里。"
                         color: Theme.inkMuted
                         font.pixelSize: Theme.label
                         horizontalAlignment: Text.AlignHCenter
@@ -727,7 +727,7 @@ ColumnLayout {
                     }
                     Item { Layout.fillWidth: true }
                     Label {
-                        text: "点选立即生效，自动回收旧总管进程"
+                        text: "点选立即生效，自动回收旧 Bot 进程"
                         color: Theme.inkMuted
                         font.pixelSize: Theme.caption
                     }
@@ -819,7 +819,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                         spacing: 3
                         Label {
-                            text: "允许总管代批低风险权限"
+                            text: "允许 Bot 代批低风险权限"
                             color: Theme.ink
                             font.pixelSize: Theme.body
                             font.weight: Font.Medium
@@ -855,7 +855,7 @@ ColumnLayout {
                             font.weight: Font.Medium
                         }
                         Label {
-                            text: "控制总管派发新工作会话时默认使用的运行形态"
+                            text: "控制 Bot 派发新工作会话时默认使用的运行形态"
                             color: Theme.inkMuted
                             font.pixelSize: Theme.caption
                         }
@@ -1092,7 +1092,7 @@ ColumnLayout {
                         color: Theme.ink
                         font.pixelSize: Theme.body
                         background: null
-                        placeholderText: "在这里编写总管的行事准则、派发规则与确认红线…"
+                        placeholderText: "在这里编写 Bot 的行事准则、派发规则与确认红线…"
                         placeholderTextColor: Theme.inkFaint
                     }
                 }
@@ -1190,7 +1190,7 @@ ColumnLayout {
                 Layout.fillWidth: true
             }
             Label {
-                text: "要开启新的总管对话吗？旧总管进程会被自动关闭，行事准则与长期记忆不受影响。"
+                text: "要开启新的 Bot 对话吗？旧 Bot 进程会被自动关闭，行事准则与长期记忆不受影响。"
                 font.pixelSize: Theme.body
                 color: Theme.inkMuted
                 wrapMode: Text.Wrap

@@ -5,7 +5,7 @@ private enum RootTab: String, CaseIterable {
     var title: String {
         switch self {
         case .chat: L10n.tr("聊天")
-        case .bot: L10n.tr("总管")
+        case .bot: "Bot"
         case .providers: "Agent"
         case .settings: L10n.tr("设置")
         }
@@ -13,7 +13,7 @@ private enum RootTab: String, CaseIterable {
     var symbol: String {
         switch self {
         case .chat: "bubble.left"
-        case .bot: "brain.head.profile"
+        case .bot: "cpu"
         case .providers: "slider.horizontal.3"
         case .settings: "gearshape"
         }
@@ -450,8 +450,14 @@ private struct NavigationRoot: View, Equatable {
                         OrbisHaptics.selectionChanged(); selectRoot(tab)
                     } label: {
                         VStack(spacing: 2) {
-                            Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
-                                .font(.system(size: compactHeight ? 20 : 22))
+                            Group {
+                                if tab == .bot {
+                                    OrbisBotGlyph(filled: rootTab == tab, size: compactHeight ? 21 : 23)
+                                } else {
+                                    Image(systemName: tab == .chat && rootTab == tab ? "bubble.left.fill" : tab == .settings && rootTab == tab ? "gearshape.fill" : tab.symbol)
+                                        .font(.system(size: compactHeight ? 20 : 22))
+                                }
+                            }
                                 .overlay(alignment: .topTrailing) {
                                     if tab == .bot, let botBadge {
                                         Circle()

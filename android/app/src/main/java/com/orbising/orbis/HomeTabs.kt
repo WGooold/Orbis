@@ -67,7 +67,7 @@ internal fun HomeTabBar(
             visibleTabs.forEach { tab ->
                 val label = when (tab) {
                     HomeTab.Chat -> L10n.tr("聊天")
-                    HomeTab.Bot -> L10n.tr("总管")
+                    HomeTab.Bot -> "Bot"
                     HomeTab.Providers -> "Agent"
                     HomeTab.Settings -> L10n.tr("设置")
                 }
@@ -93,7 +93,7 @@ internal fun HomeTabBar(
                                 animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.State)), label = "tab-glyph") { filled ->
                                 Icon(when (tab) {
                                     HomeTab.Chat -> if (filled) OrbisSymbols.ChatBubbleFill else OrbisSymbols.ChatBubble
-                                    HomeTab.Bot -> OrbisSymbols.Psychology
+                                    HomeTab.Bot -> if (active) OrbisSymbols.BotFilled else OrbisSymbols.Bot
                                     HomeTab.Providers -> if (filled) OrbisSymbols.TuneFill else OrbisSymbols.Tune
                                     HomeTab.Settings -> if (filled) OrbisSymbols.SettingsFill else OrbisSymbols.Settings
                                 }, contentDescription = null, tint = color, modifier = Modifier.size(22.dp))

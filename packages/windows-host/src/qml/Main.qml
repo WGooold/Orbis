@@ -34,7 +34,7 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "总管"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
     property var sidebarPageOrder: [0, 1, 2, 8, 7, 5, 6, 3, 4]
     property string revokeId: ""
     property string installKind: ""
@@ -1470,7 +1470,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "psychology"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "bot"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -1503,7 +1503,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。", "管理常驻电脑总管的行事准则、长期记忆与派发任务。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。", "管理常驻电脑 Bot 的行事准则、长期记忆与派发任务。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.

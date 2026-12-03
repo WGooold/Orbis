@@ -1,5 +1,42 @@
 import SwiftUI
 
+struct OrbisBotGlyph: View {
+    var filled: Bool = false
+    var size: CGFloat = 22
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 24.0
+            let ox = (canvasSize.width - 24.0 * s) / 2.0
+            let oy = (canvasSize.height - 24.0 * s) / 2.0
+            func rect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat) -> Path {
+                Path(roundedRect: CGRect(x: ox + x * s, y: oy + y * s, width: w * s, height: h * s), cornerRadius: r * s)
+            }
+            ctx.fill(rect(11.25, 4.25, 1.5, 3.0, 0.75), with: .foreground)
+            ctx.fill(Path(ellipseIn: CGRect(x: ox + 10.65 * s, y: oy + 2.0 * s, width: 2.7 * s, height: 2.7 * s)), with: .foreground)
+            ctx.fill(rect(2.4, 11.5, 1.8, 3.5, 0.8), with: .foreground)
+            ctx.fill(rect(19.8, 11.5, 1.8, 3.5, 0.8), with: .foreground)
+            let head = rect(4.0, 7.0, 16.0, 12.5, 3.75)
+            let leftEye = rect(8.3, 11.6, 1.7, 3.1, 0.85)
+            let rightEye = rect(14.0, 11.6, 1.7, 3.1, 0.85)
+            if filled {
+                var mask = head
+                mask.addPath(leftEye)
+                mask.addPath(rightEye)
+                ctx.fill(mask, with: .foreground, style: FillStyle(eoFill: true))
+            } else {
+                var frame = head
+                frame.addPath(rect(5.5, 8.5, 13.0, 9.5, 2.35))
+                ctx.fill(frame, with: .foreground, style: FillStyle(eoFill: true))
+                ctx.fill(leftEye, with: .foreground)
+                ctx.fill(rightEye, with: .foreground)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 struct OrbisBotStatusDot: View {
     let status: String
     let palette: OrbisPalette
@@ -51,7 +88,7 @@ struct OrbisBotTopBar: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     OrbisBotStatusDot(status: snap?.status ?? runtime?.status ?? "idle", palette: palette)
-                    Text(snap?.name ?? L10n.tr("电脑总管"))
+                    Text(snap?.name ?? "Bot")
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .lineLimit(1)
@@ -108,7 +145,7 @@ struct OrbisBotTopBar: View {
                 }
                 OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
                     .accessibilityIdentifier("orbis-bot-downloads")
-                OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("总管设置"), action: onOpenSettings)
+                OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                     .disabled(store.connection != .secured)
                     .accessibilityIdentifier("orbis-bot-settings")
             }
@@ -394,15 +431,15 @@ struct OrbisBotWorkspaceView: View {
             VStack(spacing: 12) {
                 if waking {
                     ProgressView()
-                    Text(L10n.tr("正在唤醒电脑总管…"))
+                    Text(L10n.tr("正在唤醒 Bot…"))
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .multilineTextAlignment(.center)
                 } else {
-                    Image(systemName: "brain.head.profile")
+                    OrbisBotGlyph(filled: false, size: 36)
                         .font(.system(size: 36))
                         .foregroundStyle(palette.secondary)
-                    Text(L10n.tr("发送消息即可唤醒电脑总管"))
+                    Text(L10n.tr("发送消息即可唤醒 Bot"))
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .multilineTextAlignment(.center)
@@ -416,7 +453,7 @@ struct OrbisBotWorkspaceView: View {
             Spacer(minLength: 24)
 
             HStack(alignment: .bottom, spacing: 8) {
-                TextField(L10n.tr("给电脑总管发消息…"), text: $coldInput, axis: .vertical)
+                TextField(L10n.tr("给 Bot 发消息…"), text: $coldInput, axis: .vertical)
                     .lineLimit(1...5)
                     .font(.orbisBody())
                     .focused($coldFocused)
@@ -468,7 +505,7 @@ struct OrbisBotSettingsSheet: View {
         let snap = store.botSnapshot
         VStack(spacing: 16) {
             HStack {
-                Text(L10n.tr("总管设置")).font(.orbisTitle()).foregroundStyle(palette.text)
+                Text(L10n.tr("Bot 设置")).font(.orbisTitle()).foregroundStyle(palette.text)
                 Spacer()
                 OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismiss() }
                     .accessibilityIdentifier("orbis-bot-settings-close")
@@ -496,8 +533,8 @@ struct OrbisBotSettingsSheet: View {
                     }
                     Toggle(isOn: $allowApprovalDelegation) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.tr("允许总管代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
-                            Text(L10n.tr("开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"))
+                            Text(L10n.tr("允许 Bot 代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
+                            Text(L10n.tr("开启后，Bot 可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"))
                                 .font(.orbisCaption()).foregroundStyle(palette.secondary)
                         }
                     }
@@ -535,7 +572,7 @@ struct OrbisBotSettingsSheet: View {
                             pendingSaveFromRevision = rev
                             store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText, allowApprovalDelegation: allowApprovalDelegation)
                         } label: {
-                            Text(L10n.tr("保存总管设置")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
+                            Text(L10n.tr("保存 Bot 设置")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
                         }
                         .buttonStyle(.plain)
@@ -549,14 +586,14 @@ struct OrbisBotSettingsSheet: View {
         .background(palette.base.ignoresSafeArea())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-settings-sheet")
-        .confirmationDialog(snap?.name ?? L10n.tr("电脑总管"), isPresented: $confirmResetOpen, titleVisibility: .visible) {
+        .confirmationDialog(snap?.name ?? "Bot", isPresented: $confirmResetOpen, titleVisibility: .visible) {
             Button(L10n.tr("开启新对话")) {
                 store.resetHostBotSession()
                 dismiss()
             }
             Button(L10n.tr("取消"), role: .cancel) {}
         } message: {
-            Text(L10n.tr("要开启新的总管对话吗？系统会为你创建一个全新的总管会话。"))
+            Text(L10n.tr("要开启新的 Bot 对话吗？系统会为你创建一个全新的 Bot 会话。"))
         }
         .onAppear { syncDraft(snap) }
         .onChange(of: snap?.revision) { _, newRev in

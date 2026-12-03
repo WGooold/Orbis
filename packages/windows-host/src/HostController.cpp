@@ -628,9 +628,9 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         return { "extensions", "正在保存扩展设置" };
     }
     if (method.startsWith("bot.")) {
-        if (method == "bot.read") return { "botRead", "正在读取总管状态" };
-        if (method == "bot.reset") return { "bot", "正在开启新总管对话" };
-        return { "bot", "正在保存总管设置" };
+        if (method == "bot.read") return { "botRead", "正在读取 Bot 状态" };
+        if (method == "bot.reset") return { "bot", "正在开启新 Bot 对话" };
+        return { "bot", "正在保存 Bot 设置" };
     }
     return {};
 }
@@ -2093,8 +2093,8 @@ void HostController::saveBot(const QVariantMap &draft) {
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
         const auto status = res.value("status").toString();
         const auto msg = res.value("message").toString();
-        if (status == "conflict") setMessage(msg.isEmpty() ? "总管配置已在其他端更新，请刷新后重试" : msg);
-        else setMessage(msg.isEmpty() ? "总管设置已保存" : msg);
+        if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
+        else setMessage(msg.isEmpty() ? "Bot 设置已保存" : msg);
     });
 }
 void HostController::resetBotSession() {
@@ -2102,7 +2102,7 @@ void HostController::resetBotSession() {
     command("bot.reset", {}, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
-        setMessage("已开启新的总管对话");
+        setMessage("已开启新的 Bot 对话");
     });
 }
 void HostController::dismissBotItem(const QString &itemId) {

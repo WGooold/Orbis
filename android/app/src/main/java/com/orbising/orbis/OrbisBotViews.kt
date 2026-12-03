@@ -98,7 +98,7 @@ internal fun OrbisBotTopBar(
                                 onClick = onOpenModelConfig,
                             )
                         } else {
-                            Modifier.clickable(onClickLabel = L10n.tr("总管设置"), onClick = onOpenBotSettings)
+                            Modifier.clickable(onClickLabel = L10n.tr("Bot 设置"), onClick = onOpenBotSettings)
                         },
                     ),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -109,7 +109,7 @@ internal fun OrbisBotTopBar(
                 ) {
                     OrbisBotStatusDot(status = snap?.status ?: runtime?.status ?: "idle", palette = palette)
                     Text(
-                        snap?.name ?: L10n.tr("电脑总管"),
+                        snap?.name ?: "Bot",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.ink,
@@ -194,7 +194,7 @@ internal fun OrbisBotTopBar(
             NeumorphIconButton(
                 onClick = onOpenBotSettings,
                 icon = OrbisSymbols.Tune,
-                contentDescription = L10n.tr("总管设置"),
+                contentDescription = L10n.tr("Bot 设置"),
                 enabled = state.e2eReady,
                 size = 40.dp,
                 modifier = Modifier.testTag("orbis-bot-settings"),
@@ -483,7 +483,7 @@ internal fun OrbisBotWorkspaceScreen(
                         value = coldInput,
                         onValueChange = { coldInput = it },
                         modifier = Modifier.weight(1f).testTag("orbis-bot-cold-input"),
-                        placeholder = { Text(L10n.tr("给电脑总管发消息…")) },
+                        placeholder = { Text(L10n.tr("给 Bot 发消息…")) },
                         minLines = 1,
                         maxLines = 5,
                         enabled = state.e2eReady && !state.botBusy,
@@ -516,7 +516,7 @@ internal fun OrbisBotWorkspaceScreen(
                 if (waking) {
                     CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
                     Text(
-                        L10n.tr("正在唤醒电脑总管…"),
+                        L10n.tr("正在唤醒 Bot…"),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.ink,
@@ -524,13 +524,13 @@ internal fun OrbisBotWorkspaceScreen(
                     )
                 } else {
                     Icon(
-                        OrbisSymbols.Psychology,
+                        OrbisSymbols.Bot,
                         contentDescription = null,
                         tint = palette.muted,
                         modifier = Modifier.size(40.dp),
                     )
                     Text(
-                        L10n.tr("发送消息即可唤醒电脑总管"),
+                        L10n.tr("发送消息即可唤醒 Bot"),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.ink,
@@ -581,8 +581,8 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
     if (confirmResetOpen) {
         AlertDialog(
             onDismissRequest = { confirmResetOpen = false },
-            title = { Text(snap?.name ?: L10n.tr("电脑总管"), fontWeight = FontWeight.SemiBold) },
-            text = { Text(L10n.tr("要开启新的总管对话吗？系统会为你创建一个全新的总管会话。")) },
+            title = { Text(snap?.name ?: "Bot", fontWeight = FontWeight.SemiBold) },
+            text = { Text(L10n.tr("要开启新的 Bot 对话吗？系统会为你创建一个全新的 Bot 会话。")) },
             confirmButton = {
                 TextButton(
                     onClick = { confirmResetOpen = false; model.resetHostBotSession(); onDismiss() },
@@ -597,7 +597,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
     OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.92f) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp).testTag("orbis-bot-settings-sheet"), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(L10n.tr("总管设置"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, color = palette.ink, modifier = Modifier.weight(1f))
+                Text(L10n.tr("Bot 设置"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, color = palette.ink, modifier = Modifier.weight(1f))
                 NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭"), compact = true)
             }
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -628,8 +628,8 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(L10n.tr("允许总管代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink)
-                            Text(L10n.tr("开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                            Text(L10n.tr("允许 Bot 代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink)
+                            Text(L10n.tr("开启后，Bot 可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
                         }
                         androidx.compose.material3.Switch(
                             checked = allowApprovalDelegation,
@@ -649,7 +649,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         dismissOnClick = false,
                     )
                     NeumorphTextButton(
-                        L10n.tr("保存总管设置"),
+                        L10n.tr("保存 Bot 设置"),
                         {
                             snap?.let {
                                 pendingSaveFromRevision = it.revision

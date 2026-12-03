@@ -3699,7 +3699,7 @@ internal class HostConnection(
                                 val nextRuntimes = if (rt != null && rt !in cur.runtimes) {
                                     cur.runtimes + (rt to RuntimeSummary(
                                         runtimeId = rt,
-                                        name = b?.name ?: L10n.tr("常驻总管"),
+                                        name = b?.name ?: "Bot",
                                         cwd = actObj["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
                                         status = b?.status ?: "idle",
                                         sessionId = actObj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId,

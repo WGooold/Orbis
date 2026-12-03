@@ -177,7 +177,7 @@ private slots:
         const int revBeforeSave = botPane->property("loadedRevision").toInt();
         QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > revBeforeSave && !controller.busy(), 10000);
-        QCOMPARE(controller.message(), QString("总管设置已保存"));
+        QCOMPARE(controller.message(), QString("Bot 设置已保存"));
         QVERIFY(!botPane->property("docsDirty").toBool());
 
         // Verify real SOUL.md and MEMORY.md persisted on disk inside stateDir/bot/
@@ -202,7 +202,7 @@ private slots:
         const int revBeforeReset = botPane->property("loadedRevision").toInt();
         QVERIFY(QMetaObject::invokeMethod(confirmResetBtn, "clicked"));
         QTRY_VERIFY(!resetPopup->property("visible").toBool());
-        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.message() == QString("已开启新的总管对话"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.message() == QString("已开启新的 Bot 对话"), 10000);
         QVERIFY(botPane->property("loadedRevision").toInt() >= revBeforeReset);
 
         // 4. Switch back to Tab 0 ("任务与状态") and inject rich live dispatched items
