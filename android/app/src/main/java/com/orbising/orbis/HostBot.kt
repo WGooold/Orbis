@@ -181,3 +181,56 @@ internal fun buildHostBotDismissPayload(
     if (!itemId.isNullOrBlank()) put("itemId", itemId)
     if (clearCompleted != null) put("clearCompleted", clearCompleted)
 }
+
+internal data class BotTabSelectionAction(
+    val selectRuntimeId: String?,
+    val applyRuntimeSelection: Boolean,
+    val clearOfflineSession: Boolean,
+)
+
+internal fun resolveBotTabRuntimeSelection(
+    isBotTab: Boolean,
+    explicitTabSwitch: Boolean,
+    activeBotRuntimeId: String?,
+    selectedRuntimeId: String?,
+    selectedOfflineSessionId: String?,
+    viewingBotWorkerOverlay: Boolean,
+    hasBlockingOverlay: Boolean,
+): BotTabSelectionAction {
+    if (!isBotTab || hasBlockingOverlay) {
+        return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
+    }
+    if (explicitTabSwitch) {
+        return BotTabSelectionAction(
+            selectRuntimeId = activeBotRuntimeId,
+            applyRuntimeSelection = selectedRuntimeId != activeBotRuntimeId,
+            clearOfflineSession = selectedOfflineSessionId != null,
+        )
+    }
+    if (viewingBotWorkerOverlay) {
+        return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
+    }
+    if (activeBotRuntimeId != null && (selectedRuntimeId != activeBotRuntimeId || selectedOfflineSessionId != null)) {
+        return BotTabSelectionAction(
+            selectRuntimeId = activeBotRuntimeId,
+            applyRuntimeSelection = selectedRuntimeId != activeBotRuntimeId,
+            clearOfflineSession = selectedOfflineSessionId != null,
+        )
+    }
+    return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
+}
+
+internal fun nextBotAutoWokenSessionKey(
+    currentKey: String?,
+    e2eReady: Boolean,
+    enabled: Boolean,
+    sessionId: String?,
+    activeBotRuntimeId: String?,
+    botBusy: Boolean,
+): Pair<String?, Boolean> {
+    if (!e2eReady || sessionId.isNullOrBlank()) return null to false
+    if (enabled && activeBotRuntimeId == null && !botBusy && currentKey != sessionId) {
+        return sessionId to true
+    }
+    return currentKey to false
+}

@@ -1424,7 +1424,7 @@ internal class HostConnection(
     fun openHostBot(prompt: String? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
-        val reqId = connectionRequestId()
+        val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         botPendingReqId = reqId
         updateState { it.copy(botBusy = true, botError = null) }
@@ -1443,7 +1443,7 @@ internal class HostConnection(
     fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
-        val reqId = connectionRequestId()
+        val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         botPendingReqId = reqId
         updateState { it.copy(botBusy = true, botError = null) }
@@ -1459,7 +1459,25 @@ internal class HostConnection(
             updateState { it.copy(botBusy = false) }
         }
     }
-    fun resetHostBotSession() { val c = mutableState.value; if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, connectionRequestId())) }
+    fun resetHostBotSession() {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot) return
+        val reqId = "host-bot:${connectionRequestId()}"
+        val owner = generation
+        botPendingReqId = reqId
+        updateState { it.copy(botBusy = true, botError = null) }
+        if (!relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, reqId))) {
+            if (botPendingReqId == reqId) botPendingReqId = null
+            updateState { it.copy(botBusy = false) }
+            return
+        }
+        scope.launch {
+            delay(20_000L)
+            if (owner != generation || botPendingReqId != reqId) return@launch
+            botPendingReqId = null
+            updateState { it.copy(botBusy = false) }
+        }
+    }
     fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) {
         val c = mutableState.value
         if (c.e2eReady && c.supportsHostBot) {
@@ -4013,9 +4031,10 @@ internal class HostConnection(
                     if (settingsType == "protocol.error" && id?.startsWith("agent-extensions:") == true) {
                         receiveAgentExtensionsError(incomingMessage); continue
                     }
-                    if (settingsType == "protocol.error" && id != null && id == botPendingReqId) {
-                        botPendingReqId = null
-                        val detail = (incomingMessage["message"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("唤醒 Bot 失败，请重试")
+                    if (settingsType == "protocol.error" && id != null && (id == botPendingReqId || id.startsWith("host-bot:"))) {
+                        if (botPendingReqId == id) botPendingReqId = null
+                        val detail = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)
+                            ?: L10n.tr("唤醒 Bot 失败，请重试")
                         updateState { it.copy(botBusy = false, botError = detail) }
                         continue
                     }

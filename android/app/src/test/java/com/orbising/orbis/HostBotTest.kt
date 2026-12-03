@@ -96,4 +96,117 @@ class HostBotTest {
         assertEquals("host.bot.item.dismiss", dismissReq["type"]?.jsonPrimitive?.content)
         assertEquals("item-1", dismissReq["itemId"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun botTabSelectionConvergesToBotMainRuntimeWithoutClobberingWorkerOverlays() {
+        // Explicit switch to Bot tab replaces previously selected user runtime and clears offline session
+        val explicitToOnlineBot = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = true,
+            activeBotRuntimeId = "rt-bot",
+            selectedRuntimeId = "rt-user",
+            selectedOfflineSessionId = "offline-1",
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = false,
+        )
+        assertTrue(explicitToOnlineBot.applyRuntimeSelection)
+        assertEquals("rt-bot", explicitToOnlineBot.selectRuntimeId)
+        assertTrue(explicitToOnlineBot.clearOfflineSession)
+
+        // Explicit switch to Bot tab while Bot is sleeping clears stale user runtime so Chat overlay doesn't cover cold shell
+        val explicitToColdBot = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = true,
+            activeBotRuntimeId = null,
+            selectedRuntimeId = "rt-user",
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = false,
+        )
+        assertTrue(explicitToColdBot.applyRuntimeSelection)
+        assertNull(explicitToColdBot.selectRuntimeId)
+
+        // Reactive convergence on Bot tab overrides a restored non-Bot runtime once activeBotRuntime is online
+        val reactiveOverride = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "rt-bot",
+            selectedRuntimeId = "rt-user",
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = false,
+        )
+        assertTrue(reactiveOverride.applyRuntimeSelection)
+        assertEquals("rt-bot", reactiveOverride.selectRuntimeId)
+
+        // Opening a Bot worker item (either live runtime or launch:* placeholder) is never clobbered
+        val workerLiveOverlay = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "rt-bot",
+            selectedRuntimeId = "rt-worker-1",
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = true,
+            hasBlockingOverlay = false,
+        )
+        assertFalse(workerLiveOverlay.applyRuntimeSelection)
+
+        val workerLaunchOverlay = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "rt-bot",
+            selectedRuntimeId = "launch:req-worker",
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = true,
+            hasBlockingOverlay = false,
+        )
+        assertFalse(workerLaunchOverlay.applyRuntimeSelection)
+    }
+
+    @Test
+    fun botAutoWakeKeyResetsAcrossDisconnectsSoHostRestartWakesAgain() {
+        val (k1, wake1) = nextBotAutoWokenSessionKey(
+            currentKey = null,
+            e2eReady = true,
+            enabled = true,
+            sessionId = "s-bot",
+            activeBotRuntimeId = null,
+            botBusy = false,
+        )
+        assertEquals("s-bot", k1)
+        assertTrue(wake1)
+
+        val (k2, wake2) = nextBotAutoWokenSessionKey(
+            currentKey = k1,
+            e2eReady = true,
+            enabled = true,
+            sessionId = "s-bot",
+            activeBotRuntimeId = null,
+            botBusy = false,
+        )
+        assertEquals("s-bot", k2)
+        assertFalse(wake2)
+
+        val (kDisconnected, wakeDisconnected) = nextBotAutoWokenSessionKey(
+            currentKey = k2,
+            e2eReady = false,
+            enabled = true,
+            sessionId = "s-bot",
+            activeBotRuntimeId = null,
+            botBusy = false,
+        )
+        assertNull(kDisconnected)
+        assertFalse(wakeDisconnected)
+
+        val (kReconnected, wakeReconnected) = nextBotAutoWokenSessionKey(
+            currentKey = kDisconnected,
+            e2eReady = true,
+            enabled = true,
+            sessionId = "s-bot",
+            activeBotRuntimeId = null,
+            botBusy = false,
+        )
+        assertEquals("s-bot", kReconnected)
+        assertTrue(wakeReconnected)
+    }
 }

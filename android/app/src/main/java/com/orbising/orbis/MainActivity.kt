@@ -419,6 +419,7 @@ internal fun RemoteApp(
     // Keep the directory page's drawer, filters, expansion and scroll position across navigation.
     var extensionsSheetOpen by rememberSaveable { mutableStateOf(false) }
     var botSettingsOpen by rememberSaveable { mutableStateOf(false) }
+    var viewingBotWorkerOverlay by rememberSaveable { mutableStateOf(false) }
     val showBotTab = state.supportsHostBot && state.botSnapshot?.enabled != false
     val botBadgeTone = remember(state.botSnapshot) { botTabBadgeTone(state.botSnapshot) }
     val activeBotRuntime = remember(state.runtimes, state.botSnapshot) {
@@ -426,25 +427,50 @@ internal fun RemoteApp(
     }
     LaunchedEffect(showBotTab) {
         if (!showBotTab && homeTab == HomeTab.Bot) {
+            viewingBotWorkerOverlay = false
             if (state.selectedRuntimeId == activeBotRuntime?.runtimeId) model.selectRuntime(null)
             homeTab = HomeTab.Chat
         }
     }
-    LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, addingHost, allDownloadsOpen, resourcesOpen) {
-        if (homeTab == HomeTab.Bot && activeBotRuntime != null &&
-            (state.selectedRuntimeId == null || state.selectedRuntimeId !in state.runtimes) && state.selectedOfflineSessionId == null &&
-            !addingHost && !allDownloadsOpen && !resourcesOpen
+    LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, addingHost, allDownloadsOpen, resourcesOpen) {
+        if (viewingBotWorkerOverlay &&
+            (homeTab != HomeTab.Bot || (state.selectedRuntimeId == null && state.selectedOfflineSessionId == null) || state.selectedRuntimeId == activeBotRuntime?.runtimeId)
         ) {
-            model.selectRuntime(activeBotRuntime.runtimeId)
+            viewingBotWorkerOverlay = false
         }
+        val botSelection = resolveBotTabRuntimeSelection(
+            isBotTab = homeTab == HomeTab.Bot,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = activeBotRuntime?.runtimeId,
+            selectedRuntimeId = state.selectedRuntimeId,
+            selectedOfflineSessionId = state.selectedOfflineSessionId,
+            viewingBotWorkerOverlay = viewingBotWorkerOverlay,
+            hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen,
+        )
+        if (botSelection.clearOfflineSession) model.selectOfflineSession(null)
+        if (botSelection.applyRuntimeSelection) model.selectRuntime(botSelection.selectRuntimeId)
     }
     fun switchRootTab(nextTab: HomeTab) {
         cancelLaunchIntro()
-        if (homeTab == HomeTab.Bot && nextTab != HomeTab.Bot && state.selectedRuntimeId == activeBotRuntime?.runtimeId) {
+        viewingBotWorkerOverlay = false
+        if (nextTab == HomeTab.Bot) {
+            allDownloadsOpen = false
+            resourcesOpen = false
+            addingHost = false
+            draftOrigin = null
+            val botSelection = resolveBotTabRuntimeSelection(
+                isBotTab = true,
+                explicitTabSwitch = true,
+                activeBotRuntimeId = activeBotRuntime?.runtimeId,
+                selectedRuntimeId = state.selectedRuntimeId,
+                selectedOfflineSessionId = state.selectedOfflineSessionId,
+                viewingBotWorkerOverlay = false,
+                hasBlockingOverlay = false,
+            )
+            if (botSelection.clearOfflineSession) model.selectOfflineSession(null)
+            if (botSelection.applyRuntimeSelection) model.selectRuntime(botSelection.selectRuntimeId)
+        } else if (homeTab == HomeTab.Bot && state.selectedRuntimeId == activeBotRuntime?.runtimeId) {
             model.selectRuntime(null)
-        }
-        if (nextTab == HomeTab.Bot && activeBotRuntime != null && (state.selectedRuntimeId == null || state.selectedRuntimeId !in state.runtimes) && state.selectedOfflineSessionId == null) {
-            model.selectRuntime(activeBotRuntime.runtimeId)
         }
         homeTab = nextTab
     }
@@ -453,13 +479,16 @@ internal fun RemoteApp(
         allDownloadsOpen = false
         val rid = item.runtimeId?.takeIf { it in state.runtimes }
         if (rid != null) {
+            viewingBotWorkerOverlay = true
             model.selectRuntime(rid)
         } else if (!item.sessionId.isNullOrBlank() && state.hostId != null) {
+            viewingBotWorkerOverlay = true
             model.openSession(state.hostId, item.sessionId)
         }
     }
     fun returnFromChatOverlay() {
         draftOrigin = null
+        viewingBotWorkerOverlay = false
         if (homeTab == HomeTab.Bot && activeBotRuntime != null && state.selectedRuntimeId != activeBotRuntime.runtimeId) {
             model.selectRuntime(activeBotRuntime.runtimeId)
         } else {

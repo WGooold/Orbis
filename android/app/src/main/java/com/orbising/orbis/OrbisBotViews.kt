@@ -410,13 +410,16 @@ internal fun OrbisBotWorkspaceScreen(
     }
 
     LaunchedEffect(state.hostId, state.e2eReady, snap?.sessionId, snap?.enabled, activeBotRuntime?.runtimeId, state.botBusy) {
-        val sid = snap?.sessionId
-        if (sid.isNullOrBlank()) {
-            autoWokenSessionKey = null
-            return@LaunchedEffect
-        }
-        if (state.e2eReady && snap.enabled && activeBotRuntime == null && !state.botBusy && autoWokenSessionKey != sid) {
-            autoWokenSessionKey = sid
+        val (nextKey, shouldWake) = nextBotAutoWokenSessionKey(
+            currentKey = autoWokenSessionKey,
+            e2eReady = state.e2eReady,
+            enabled = snap?.enabled == true,
+            sessionId = snap?.sessionId,
+            activeBotRuntimeId = activeBotRuntime?.runtimeId,
+            botBusy = state.botBusy,
+        )
+        autoWokenSessionKey = nextKey
+        if (shouldWake) {
             model.openHostBot(null)
         }
     }

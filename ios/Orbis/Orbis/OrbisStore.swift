@@ -997,6 +997,10 @@ final class HostConnection: ObservableObject {
     }
     @Published private(set) var botBusy = false
     @Published private(set) var botError: String? = nil
+    private var botPendingRequestId: String?
+    private var botRequestTimeout: Task<Void, Never>?
+    var botOpenTimeoutNanoseconds: UInt64 = 35_000_000_000
+    var botControlTimeoutNanoseconds: UInt64 = 20_000_000_000
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
@@ -1063,7 +1067,12 @@ final class HostConnection: ObservableObject {
         botSnapshot = nil
         botBusy = false
         botError = nil
+        botPendingRequestId = nil
+        botRequestTimeout?.cancel()
+        botRequestTimeout = nil
+        let pendingBotCallbacks = Array(botOpenCallbacks.values)
         botOpenCallbacks.removeAll()
+        for cb in pendingBotCallbacks { cb(nil) }
     }
     private var importDeliveryActive = false
     private var importWait: (attempt: ExternalImportAttempt, target: ExternalImportTarget, query: Bool,
@@ -4243,6 +4252,24 @@ final class HostConnection: ObservableObject {
             resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
+        if let requestId, (requestId == botPendingRequestId || requestId.hasPrefix("host-bot")) {
+            if requestId == botPendingRequestId {
+                botRequestTimeout?.cancel()
+                botRequestTimeout = nil
+                botPendingRequestId = nil
+                botBusy = false
+            } else if requestId.hasPrefix("host-bot-open:") || requestId.hasPrefix("host-bot-cfg:") || requestId.hasPrefix("host-bot-rst:") {
+                botBusy = false
+            }
+            if !requestId.hasPrefix("host-bot:") && !requestId.hasPrefix("host-bot-dis:") {
+                let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+                botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? L10n.tr("唤醒 Bot 失败，请重试")
+            }
+            if let cb = botOpenCallbacks.removeValue(forKey: requestId) {
+                cb(nil)
+            }
+            owned = true
+        }
         return owned
     }
 
@@ -4669,6 +4696,12 @@ final class HostConnection: ObservableObject {
         case "host.bot.result":
             guard channel != nil else { return }
             let previousBot = botSnapshot
+            let reqId = message["requestId"] as? String ?? ""
+            if reqId == botPendingRequestId || botPendingRequestId == nil {
+                botRequestTimeout?.cancel()
+                botRequestTimeout = nil
+                botPendingRequestId = nil
+            }
             botBusy = false
             let status = message["status"] as? String
             let errMessage = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4676,14 +4709,30 @@ final class HostConnection: ObservableObject {
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
                 botSnapshot = parsed
             }
-            let reqId = message["requestId"] as? String ?? ""
-            let act = parseHostBotActivated(message["activated"] as? [String: Any])
-            if act == nil, botSnapshot?.runtimeId == nil, let selected = selectedRuntime,
-               (selected.runtimeId == previousBot?.runtimeId || isBotMainRuntime(selected, snapshot: previousBot)) {
+            let rawAct = message["activated"] as? [String: Any]
+            let act = parseHostBotActivated(rawAct)
+            if let actRid = act?.runtimeId, !actRid.isEmpty {
+                if !runtimes.contains(where: { $0.runtimeId == actRid }) {
+                    let snap = botSnapshot
+                    let provisional = reprojectRuntime(RuntimeSummary(
+                        runtimeId: actRid,
+                        name: snap?.name ?? "Bot",
+                        cwd: (rawAct?["cwd"] as? String) ?? snap?.homeDir ?? "",
+                        status: snap?.status ?? "idle",
+                        sessionId: act?.sessionId ?? snap?.sessionId,
+                        agentKind: act?.agentKind ?? snap?.agentKind
+                    ))
+                    runtimes.append(provisional)
+                }
+            } else if act == nil, botSnapshot?.runtimeId == nil, let selected = selectedRuntime,
+                      (selected.runtimeId == previousBot?.runtimeId || isBotMainRuntime(selected, snapshot: previousBot)) {
                 selectedRuntimeId = nil
             }
             if let cb = botOpenCallbacks.removeValue(forKey: reqId) {
                 cb(act?.runtimeId)
+            }
+            if let actRid = act?.runtimeId, !actRid.isEmpty, selectedRuntimeId != actRid {
+                selectRuntime(actRid)
             }
         case "host.resources.snapshot":
             guard channel != nil else { return }
@@ -6064,8 +6113,31 @@ final class HostConnection: ObservableObject {
         _ = transport.send(buildHostBotReadMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot:" + UUID().uuidString))
     }
 
+    private func scheduleBotRequestTimeout(_ reqId: String, nanoseconds: UInt64, timeoutMessage: String?) {
+        if let prev = botPendingRequestId, prev != reqId, let staleCb = botOpenCallbacks.removeValue(forKey: prev) {
+            staleCb(nil)
+        }
+        botPendingRequestId = reqId
+        botRequestTimeout?.cancel()
+        let generation = connectionGeneration
+        botRequestTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanoseconds)
+            guard !Task.isCancelled, let self, self.connectionGeneration == generation, self.botPendingRequestId == reqId else { return }
+            self.botPendingRequestId = nil
+            self.botRequestTimeout = nil
+            self.botBusy = false
+            if let timeoutMessage { self.botError = timeoutMessage }
+            if let cb = self.botOpenCallbacks.removeValue(forKey: reqId) {
+                cb(nil)
+            }
+        }
+    }
+
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) {
-        guard connection == .secured, supportsHostBot else { return }
+        guard connection == .secured, supportsHostBot else {
+            completion?(nil)
+            return
+        }
         botBusy = true
         botError = nil
         let reqId = "host-bot-open:" + UUID().uuidString
@@ -6073,25 +6145,35 @@ final class HostConnection: ObservableObject {
         if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt)) {
             botBusy = false
             botError = L10n.tr("唤醒 Bot 请求未发送，请重试")
-            botOpenCallbacks.removeValue(forKey: reqId)
+            let cb = botOpenCallbacks.removeValue(forKey: reqId)
+            cb?(nil)
+            return
         }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
     func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
+        botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
         if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)) {
             botBusy = false
+            return
         }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
     }
 
     func resetHostBotSession() {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
-        if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rst:" + UUID().uuidString)) {
+        botError = nil
+        let reqId = "host-bot-rst:" + UUID().uuidString
+        if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: reqId)) {
             botBusy = false
+            return
         }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
     }
 
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) {

@@ -384,13 +384,22 @@ struct OrbisBotWorkspaceView: View {
             }
             attemptAutoWake(sessionId: sid)
         }
-        .onChange(of: store.connection) { _, _ in
+        .onChange(of: store.connection) { _, conn in
+            if conn != .secured {
+                autoWokenSessionId = nil
+                return
+            }
             if let sid = snap?.sessionId, !sid.isEmpty {
                 attemptAutoWake(sessionId: sid)
             }
         }
         .onChange(of: activeBotRuntime?.runtimeId, initial: true) { _, rid in
             if let rid, store.selectedRuntimeId != rid {
+                store.selectRuntime(rid)
+            }
+        }
+        .onChange(of: store.selectedRuntimeId) { _, selected in
+            if selected == nil, let rid = activeBotRuntime?.runtimeId {
                 store.selectRuntime(rid)
             }
         }
