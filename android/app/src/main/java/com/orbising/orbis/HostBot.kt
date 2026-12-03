@@ -188,6 +188,30 @@ internal data class BotTabSelectionAction(
     val clearOfflineSession: Boolean,
 )
 
+internal fun isSelectedBotMainRuntime(
+    selectedRuntimeId: String?,
+    activeBotRuntimeId: String?,
+    runtimes: Map<String, RuntimeSummary> = emptyMap(),
+    botSnapshot: HostBotSnapshotUi? = null,
+): Boolean {
+    if (selectedRuntimeId.isNullOrBlank()) return false
+    if (selectedRuntimeId == activeBotRuntimeId) return true
+    val rt = runtimes[selectedRuntimeId] ?: return false
+    return isBotMainRuntime(rt, botSnapshot)
+}
+
+internal fun shouldPresentChatOverlay(
+    selectedRuntimeId: String?,
+    isEmbeddedBotChat: Boolean,
+    activeBotRuntimeId: String?,
+    runtimes: Map<String, RuntimeSummary>,
+    botSnapshot: HostBotSnapshotUi?,
+): Boolean {
+    if (selectedRuntimeId == null || isEmbeddedBotChat) return false
+    if (isSelectedBotMainRuntime(selectedRuntimeId, activeBotRuntimeId, runtimes, botSnapshot)) return false
+    return true
+}
+
 internal fun resolveBotTabRuntimeSelection(
     isBotTab: Boolean,
     explicitTabSwitch: Boolean,
@@ -196,8 +220,15 @@ internal fun resolveBotTabRuntimeSelection(
     selectedOfflineSessionId: String?,
     viewingBotWorkerOverlay: Boolean,
     hasBlockingOverlay: Boolean,
+    isSelectedBotMain: Boolean = selectedRuntimeId != null && selectedRuntimeId == activeBotRuntimeId,
 ): BotTabSelectionAction {
-    if (!isBotTab || hasBlockingOverlay) {
+    if (!isBotTab) {
+        if (isSelectedBotMain) {
+            return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = true, clearOfflineSession = false)
+        }
+        return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
+    }
+    if (hasBlockingOverlay) {
         return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
     }
     if (explicitTabSwitch) {

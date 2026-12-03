@@ -331,4 +331,54 @@ class HostBotTest {
         val futureIncompatible = JsonObject(resultWire + ("protocolVersion" to JsonPrimitive(999)))
         assertNull(reduceHostBotWireMessage(initial, futureIncompatible, "host-bot:open-1", "唤醒失败"))
     }
+
+    @Test
+    fun switchingFromBotTabToChatNeverPopsBotMainOverlayWhileKeepingWorkerAndUserOverlays() {
+        val snap = HostBotSnapshotUi(
+            revision = 10,
+            enabled = true,
+            name = "Orbis Bot",
+            agentKind = "codex",
+            homeDir = "/Users/test/.orbis/bot/home",
+            sessionId = "s-bot",
+            runtimeId = "codex:s-bot",
+            managedRuntimeIds = setOf("codex:s-bot", "codex:s-worker"),
+            managedSessionIds = setOf("s-bot", "s-worker"),
+        )
+        val botMain = RuntimeSummary("codex:s-bot", "Orbis Bot", "/Users/test/.orbis/bot/home", "idle", sessionId = "s-bot", agentKind = "codex")
+        val worker = RuntimeSummary("codex:s-worker", "Worker", "/Users/test/wt", "running", sessionId = "s-worker", agentKind = "codex")
+        val user = RuntimeSummary("claude:s-user", "User", "/Users/test/app", "idle", sessionId = "s-user", agentKind = "claude")
+        val runtimes = mapOf(botMain.runtimeId to botMain, worker.runtimeId to worker, user.runtimeId to user)
+
+        // Frame 0 right after tapping Chat tab: homeTab is already Chat (isEmbeddedBotChat = false),
+        // while StateFlow still holds selectedRuntimeId = "codex:s-bot" for one frame.
+        assertFalse(
+            shouldPresentChatOverlay(
+                selectedRuntimeId = "codex:s-bot",
+                isEmbeddedBotChat = false,
+                activeBotRuntimeId = "codex:s-bot",
+                runtimes = runtimes,
+                botSnapshot = snap,
+            )
+        )
+
+        // Non-Bot tab reactive cleanup also clears any lingering or late-arriving Bot main runtime selection
+        val cleanupOnChatTab = resolveBotTabRuntimeSelection(
+            isBotTab = false,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "codex:s-bot",
+            selectedRuntimeId = "codex:s-bot",
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = false,
+            isSelectedBotMain = isSelectedBotMainRuntime("codex:s-bot", "codex:s-bot", runtimes, snap),
+        )
+        assertTrue(cleanupOnChatTab.applyRuntimeSelection)
+        assertNull(cleanupOnChatTab.selectRuntimeId)
+
+        // Worker runtime, launch:* placeholder, and normal user runtime still present HomeOverlay.Chat
+        assertTrue(shouldPresentChatOverlay("codex:s-worker", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
+        assertTrue(shouldPresentChatOverlay("launch:req-1", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
+        assertTrue(shouldPresentChatOverlay("claude:s-user", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
+    }
 }

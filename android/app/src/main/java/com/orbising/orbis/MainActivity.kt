@@ -446,6 +446,7 @@ internal fun RemoteApp(
             selectedOfflineSessionId = state.selectedOfflineSessionId,
             viewingBotWorkerOverlay = viewingBotWorkerOverlay,
             hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen,
+            isSelectedBotMain = isSelectedBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot),
         )
         if (botSelection.clearOfflineSession) model.selectOfflineSession(null)
         if (botSelection.applyRuntimeSelection) model.selectRuntime(botSelection.selectRuntimeId)
@@ -469,7 +470,7 @@ internal fun RemoteApp(
             )
             if (botSelection.clearOfflineSession) model.selectOfflineSession(null)
             if (botSelection.applyRuntimeSelection) model.selectRuntime(botSelection.selectRuntimeId)
-        } else if (homeTab == HomeTab.Bot && state.selectedRuntimeId == activeBotRuntime?.runtimeId) {
+        } else if (isSelectedBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)) {
             model.selectRuntime(null)
         }
         homeTab = nextTab
@@ -658,7 +659,13 @@ internal fun RemoteApp(
         launchIntro != null -> null
         addingHost -> HomeOverlay.Pairing
         state.selectedRuntimeId == null && state.selectedOfflineSessionId != null -> HomeOverlay.OfflineHistory
-        state.selectedRuntimeId != null && !isEmbeddedBotChat -> HomeOverlay.Chat
+        shouldPresentChatOverlay(
+            selectedRuntimeId = state.selectedRuntimeId,
+            isEmbeddedBotChat = isEmbeddedBotChat,
+            activeBotRuntimeId = activeBotRuntime?.runtimeId,
+            runtimes = state.runtimes,
+            botSnapshot = state.botSnapshot,
+        ) -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
         resourcesOpen -> HomeOverlay.Resources
         else -> null
@@ -807,7 +814,11 @@ internal fun RemoteApp(
                                     onRefresh = model::refreshHostResources,
                                     onRunAction = model::runHostResourceAction,
                                     onDismissError = model::clearHostResourceError,
-                                    onOpenSession = { rid -> resourcesOpen = false; homeTab = HomeTab.Chat; model.selectRuntime(rid) },
+                                    onOpenSession = { rid ->
+                                        resourcesOpen = false
+                                        homeTab = if (isSelectedBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)) HomeTab.Bot else HomeTab.Chat
+                                        model.selectRuntime(rid)
+                                    },
                                 )
                                 null -> Unit
                             }
