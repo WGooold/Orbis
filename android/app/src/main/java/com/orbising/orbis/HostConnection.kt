@@ -3738,40 +3738,6 @@ internal class HostConnection(
                             if (id != null) voiceProviderPending[id]?.takeIf { it.generation == currentGeneration }?.reply?.complete(incomingMessage)
                             continue
                         }
-                        "host.bot.snapshot" -> { (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)?.let { b -> updateState { it.copy(botSnapshot = b) } }; continue }
-                        "host.bot.result" -> {
-                            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
-                            if (reqId != null && botPendingReqId == reqId) botPendingReqId = null
-                            val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
-                            val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                            val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
-                            val actObj = incomingMessage["activated"] as? JsonObject
-                            val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
-                            val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("唤醒 Bot 失败，请重试")) else null
-                            var shouldDeselectOldBot = false
-                            updateState { cur ->
-                                val prevSnap = cur.botSnapshot
-                                val selectedRt = cur.selectedRuntimeId?.let(cur.runtimes::get)
-                                if (actObj == null && b != null && b.runtimeId == null && cur.selectedRuntimeId != null &&
-                                    (cur.selectedRuntimeId == prevSnap?.runtimeId || (selectedRt != null && isBotMainRuntime(selectedRt, prevSnap)))) {
-                                    shouldDeselectOldBot = true
-                                }
-                                val nextRuntimes = if (rt != null && rt !in cur.runtimes) {
-                                    cur.runtimes + (rt to RuntimeSummary(
-                                        runtimeId = rt,
-                                        name = b?.name ?: "Bot",
-                                        cwd = actObj["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
-                                        status = b?.status ?: "idle",
-                                        sessionId = actObj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId,
-                                        agentKind = actObj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.agentKind,
-                                    ))
-                                } else cur.runtimes
-                                cur.copy(botBusy = false, botError = nextBotError, botSnapshot = b ?: cur.botSnapshot, runtimes = nextRuntimes)
-                            }
-                            if (rt != null) selectRuntime(rt)
-                            else if (shouldDeselectOldBot) selectRuntime(null)
-                            continue
-                        }
                         "host.resources.snapshot" -> {
                             val snapObj = incomingMessage["snapshot"] as? JsonObject
                             if (snapObj != null) {
@@ -4014,6 +3980,27 @@ internal class HostConnection(
                         MESSAGE_RENDER_FEATURE !in deviceAgentFeatures(incomingMessage) -> LEGACY_DISPLAY_PROJECTION_VERSION
                         incomingMessage.containsKey("dshDesktop") -> DISPLAY_PROJECTION_VERSION
                         else -> null  // The capability response may still be in flight.
+                    }
+                }
+                val botMsg = incomingMessage
+                if (interactiveChannel != null && botMsg != null && currentGeneration == generation) {
+                    val msgType = (botMsg["type"] as? JsonPrimitive)?.contentOrNull
+                    if ((msgType == "host.bot.snapshot" || msgType == "host.bot.result") && !botMsg.hasUnsupportedProtocolVersion()) {
+                        var selectedBotRt: String? = null
+                        var shouldDeselectOldBot = false
+                        val fallbackErr = L10n.tr("唤醒 Bot 失败，请重试")
+                        updateState { cur ->
+                            val reduced = reduceHostBotWireMessage(cur, botMsg, botPendingReqId, fallbackErr)
+                            if (reduced != null) {
+                                botPendingReqId = reduced.nextPendingReqId
+                                selectedBotRt = reduced.selectRuntimeId
+                                shouldDeselectOldBot = reduced.deselectOldBot
+                                reduced.nextState
+                            } else cur
+                        }
+                        if (selectedBotRt != null) selectRuntime(selectedBotRt)
+                        else if (shouldDeselectOldBot) selectRuntime(null)
+                        continue
                     }
                 }
                 if (interactiveChannel != null && incomingMessage != null) {

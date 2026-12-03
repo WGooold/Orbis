@@ -234,3 +234,74 @@ internal fun nextBotAutoWokenSessionKey(
     }
     return currentKey to false
 }
+
+internal data class HostBotWireReduction(
+    val nextState: RemoteState,
+    val nextPendingReqId: String?,
+    val selectRuntimeId: String?,
+    val deselectOldBot: Boolean,
+)
+
+/**
+ * `@orbis/protocol` defines `host.bot.snapshot` and `host.bot.result` (`HostBotUpdateSchema`)
+ * as strict objects without a `protocolVersion` field (matching `agent.enablement.*` and
+ * `agent.extensions.*`). Accept envelopes that omit `protocolVersion` while still rejecting
+ * any explicit unsupported version literal.
+ */
+internal fun reduceHostBotWireMessage(
+    current: RemoteState,
+    incomingMessage: JsonObject,
+    pendingReqId: String?,
+    defaultWakeError: String,
+): HostBotWireReduction? {
+    if (incomingMessage.hasUnsupportedProtocolVersion()) return null
+    return when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
+        "host.bot.snapshot" -> {
+            val parsed = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+            HostBotWireReduction(
+                nextState = if (parsed != null) current.copy(botSnapshot = parsed) else current,
+                nextPendingReqId = pendingReqId,
+                selectRuntimeId = null,
+                deselectOldBot = false,
+            )
+        }
+        "host.bot.result" -> {
+            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+            val nextPending = if (reqId != null && pendingReqId == reqId) null else if (pendingReqId != null && reqId == null) null else pendingReqId
+            val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
+            val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+            val actObj = incomingMessage["activated"] as? JsonObject
+            val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+            val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError) else null
+            val prevSnap = current.botSnapshot
+            val selectedRt = current.selectedRuntimeId?.let(current.runtimes::get)
+            val shouldDeselectOldBot = actObj == null && b != null && b.runtimeId == null &&
+                current.selectedRuntimeId != null &&
+                (current.selectedRuntimeId == prevSnap?.runtimeId || (selectedRt != null && isBotMainRuntime(selectedRt, prevSnap)))
+            val nextRuntimes = if (rt != null && rt !in current.runtimes) {
+                current.runtimes + (rt to RuntimeSummary(
+                    runtimeId = rt,
+                    name = b?.name ?: "Bot",
+                    cwd = actObj["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
+                    status = b?.status ?: "idle",
+                    sessionId = actObj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId,
+                    agentKind = actObj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.agentKind,
+                ))
+            } else current.runtimes
+            HostBotWireReduction(
+                nextState = current.copy(
+                    botBusy = false,
+                    botError = nextBotError,
+                    botSnapshot = b ?: current.botSnapshot,
+                    runtimes = nextRuntimes,
+                ),
+                nextPendingReqId = nextPending,
+                selectRuntimeId = rt,
+                deselectOldBot = shouldDeselectOldBot,
+            )
+        }
+        else -> null
+    }
+}
+

@@ -209,4 +209,126 @@ class HostBotTest {
         assertEquals("s-bot", kReconnected)
         assertTrue(wakeReconnected)
     }
+
+    @Test
+    fun acceptsAndReducesHostBotWireEnvelopesWithoutProtocolVersion() {
+        val botRt = RuntimeSummary(
+            runtimeId = "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+            name = "Codex",
+            cwd = "/Users/test/.orbis/bot/home",
+            status = "idle",
+            sessionId = "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+            agentKind = "codex",
+        )
+        val userRt = RuntimeSummary(
+            runtimeId = "claude:user-1",
+            name = "App",
+            cwd = "/Users/test/app",
+            status = "idle",
+            sessionId = "user-1",
+            agentKind = "claude",
+        )
+        val initial = RemoteState(
+            deviceId = "dev-1",
+            connection = RelayConnection.ONLINE,
+            e2eReady = true,
+            supportsHostBot = true,
+            botBusy = true,
+            runtimes = mapOf(botRt.runtimeId to botRt, userRt.runtimeId to userRt),
+            homeSnapshot = listOf(HomeRuntimeCard(botRt, "Codex", false), HomeRuntimeCard(userRt, "App", false)),
+        )
+
+        val snapshotWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "host-bot:read-1",
+              "snapshot": {
+                "revision": 10,
+                "enabled": true,
+                "allowApprovalDelegation": true,
+                "autoTidyUp": true,
+                "lookAroundEnabled": false,
+                "lookAroundIntervalMinutes": 120,
+                "name": "Orbis Bot",
+                "agentKind": "codex",
+                "availableAgents": ["codex", "claude"],
+                "spawnMode": "tui",
+                "homeDir": "/Users/test/.orbis/bot/home",
+                "worktreeRoot": null,
+                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "status": "idle",
+                "soul": "# Soul",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+                "managedRuntimeIds": ["codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"],
+                "managedSessionIds": ["01a23ab7-a0af-7e20-aaee-faa2c7f87145"]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val snapReduced = reduceHostBotWireMessage(initial, snapshotWire, "host-bot:open-1", "唤醒失败")
+        assertNotNull(snapReduced)
+        assertNotNull(snapReduced!!.nextState.botSnapshot)
+        assertEquals(listOf("claude:user-1"), snapReduced.nextState.homeCards.map { it.runtime.runtimeId })
+        assertTrue(isBotMainRuntime(botRt, snapReduced.nextState.botSnapshot))
+
+        val resultWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "host-bot:open-1",
+              "status": "applied",
+              "activated": {
+                "agentKind": "codex",
+                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"
+              },
+              "snapshot": {
+                "revision": 10,
+                "enabled": true,
+                "allowApprovalDelegation": true,
+                "autoTidyUp": true,
+                "lookAroundEnabled": false,
+                "lookAroundIntervalMinutes": 120,
+                "name": "Orbis Bot",
+                "agentKind": "codex",
+                "availableAgents": ["codex", "claude"],
+                "spawnMode": "tui",
+                "homeDir": "/Users/test/.orbis/bot/home",
+                "worktreeRoot": null,
+                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "status": "idle",
+                "soul": "# Soul",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+                "managedRuntimeIds": ["codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"],
+                "managedSessionIds": ["01a23ab7-a0af-7e20-aaee-faa2c7f87145"]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val resultReduced = reduceHostBotWireMessage(
+            initial.copy(runtimes = mapOf(userRt.runtimeId to userRt)),
+            resultWire,
+            "host-bot:open-1",
+            "唤醒失败",
+        )
+        assertNotNull(resultReduced)
+        assertFalse(resultReduced!!.nextState.botBusy)
+        assertNull(resultReduced.nextPendingReqId)
+        assertEquals("codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145", resultReduced.selectRuntimeId)
+        assertTrue("codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145" in resultReduced.nextState.runtimes)
+
+        val futureIncompatible = JsonObject(resultWire + ("protocolVersion" to JsonPrimitive(999)))
+        assertNull(reduceHostBotWireMessage(initial, futureIncompatible, "host-bot:open-1", "唤醒失败"))
+    }
 }
