@@ -34,7 +34,9 @@ export interface AcpConnection {
 }
 
 export class AcpUnconfirmedError extends Error {}
-export class AcpCleanupError extends Error {}
+export class AcpCleanupError extends Error {
+  constructor(message: string, readonly pid?: number) { super(message); }
+}
 export class AcpResponseError extends Error {
   constructor(readonly code: number | undefined) { super("Antigravity ACP rejected the request"); }
 }
@@ -226,7 +228,7 @@ export class AcpClient implements AcpConnection {
       for (let i = 0; i < 20 && !exited(); i++) await delay(100);
       if (!exited()) await stopAgentProcess(child);
       for (let i = 0; i < 30 && !exited(); i++) await delay(100);
-      if (!exited()) throw new AcpCleanupError(`${this.label} 子进程未退出`);
+      if (!exited()) throw new AcpCleanupError(`${this.label} 子进程未退出`, child.pid);
     });
   }
 }

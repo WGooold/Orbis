@@ -30,7 +30,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   fs.appendFileSync(path.join(__dirname, "methods.log"), method + "\n");
   const failing = path.join(__dirname, "fail-" + method);
   if (method === "initialize") return out({ id, error: "fixture bridge stays uninitialized" });
-  if (fs.existsSync(failing)) return out({ id, error: method + " failed in fixture" });
+  if (fs.existsSync(failing)) {
+    const code = fs.readFileSync(failing, "utf8").trim();
+    return out({ id, error: method + " failed in fixture", ...(code ? { code } : {}) });
+  }
   if (method === "start") fs.writeFileSync(path.join(__dirname, "start.json"), JSON.stringify(params));
   if (method === "start") { out({ event: "state", state: "connecting" }); out({ event: "state", state: "connected" }); }
   if (method === "stop") out({ event: "state", state: "stopped" });
@@ -286,9 +289,30 @@ rl.on('line', line => {
         host.finishAgySetup({{"source", "none"}, {"installed", true}, {"authMethod", "oauth-personal"}});
         host.m_agyVaultForTest = [](auto, const auto &, const auto &) -> std::optional<QString> { return std::nullopt; };
         const auto verification = [&host] { return host.agySetup().value("verification").toString(); };
+        // AGY-19: pre-login lock and launch failures report their bounded status codes instead of loginFailed.
+        {
+            QFile failStart(root() + "/packages/host/dist/fail-agy.setup.login.start");
+            QVERIFY(failStart.open(QIODevice::WriteOnly)); failStart.write("profileBusy"); failStart.close();
+            host.startAgyLogin("oauth-personal");
+            QTRY_COMPARE(verification(), QString("profileBusy"));
+            QVERIFY(failStart.open(QIODevice::WriteOnly | QIODevice::Truncate)); failStart.write("unlisted-secret-token"); failStart.close();
+            host.startAgyLogin("oauth-personal");
+            QTRY_COMPARE(verification(), QString("loginStartFailed"));
+            QVERIFY(!QJsonDocument(QJsonObject::fromVariantMap(host.agySetup())).toJson().contains("unlisted-secret-token"));
+            QVERIFY(failStart.remove());
+        }
         host.startAgyLogin("oauth-personal");
         QTRY_COMPARE(verification(), QString("loginRequired"));
         QVERIFY(host.agySetup().value("authorizationUrl").toString().startsWith("https://accounts.google.com/"));
+        {
+            QFile failComplete(root() + "/packages/host/dist/fail-agy.setup.login.complete");
+            QVERIFY(failComplete.open(QIODevice::WriteOnly)); failComplete.write("invalidCode"); failComplete.close();
+            host.completeAgyLogin("bad-code");
+            QTRY_COMPARE(verification(), QString("invalidCode"));
+            QVERIFY(failComplete.remove());
+        }
+        host.startAgyLogin("oauth-personal");
+        QTRY_COMPARE(verification(), QString("loginRequired"));
         host.cancelAgyLogin();
         QTRY_COMPARE(verification(), QString("cancelled"));
         QVERIFY(!host.agySetup().contains("authorizationUrl"));

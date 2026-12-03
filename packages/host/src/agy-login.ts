@@ -10,6 +10,12 @@ const MAX_LINE = 16_384;
 const GOOGLE_REDIRECT = "https://antigravity.google/oauth-callback";
 const USER_DEADLINE = 5 * 60_000;
 
+export class AgyLoginStartError extends Error {}
+export class AgyLoginExpiredError extends Error {}
+export class AgyInvalidLoginCodeError extends Error {
+  constructor() { super("Google 登录代码格式无效"); }
+}
+
 function googleAuthorizationUrl(raw: string, kind: "code" | "browser"): URL | undefined {
   if (raw.length > MAX_LINE || /\s/u.test(raw)) return undefined;
   const url = URL.parse(raw);
@@ -54,7 +60,7 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
     child = spawn(invocation.command, invocation.args, { cwd: profile.directory, env: childEnv, shell: false, windowsHide: true,
       ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: ["pipe", "pipe", "ignore"], detached: process.platform !== "win32" });
-  } catch { await owner.close(); throw new Error("无法启动 Antigravity 登录"); }
+  } catch { await owner.close(); throw new AgyLoginStartError("无法启动 Antigravity 登录"); }
 
   let finished = false;
   const exit = new Promise<number | null>(resolve => child.once("close", code => { finished = true; resolve(code); }));
@@ -65,7 +71,8 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
   const stop = () => stopping ??= (async () => {
     if (!finished) await stopAgentProcess(child);
     if (!await Promise.race([exit.then(() => true), delay(3_000, false, { ref: false })])) {
-      throw new AcpCleanupError("Antigravity 登录进程未退出；保留专用目录锁");
+      await owner.preserve(child.pid);
+      throw new AcpCleanupError("Antigravity 登录进程未退出；保留专用目录锁", child.pid);
     }
     await cleaned;
   })();
@@ -85,10 +92,10 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
   let disposeOutput: () => void = () => {};
   try {
     url = await new Promise<URL>((resolveUrl, rejectUrl) => {
-      const timer = setTimeout(() => rejectUrl(new Error("Antigravity 登录链接生成超时")), 30_000);
+      const timer = setTimeout(() => rejectUrl(new AgyLoginStartError("Antigravity 登录链接生成超时")), 30_000);
       const onChunk = (chunk: Buffer) => {
         bytes += chunk.byteLength;
-        if (bytes > 64 * 1024) { rejectUrl(new Error("Antigravity 登录输出超过限制")); return; }
+        if (bytes > 64 * 1024) { rejectUrl(new AgyLoginStartError("Antigravity 登录输出超过限制")); return; }
         buffered += decoder.write(chunk);
         let end: number;
         while ((end = buffered.indexOf("\n")) >= 0) {
@@ -99,7 +106,7 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
       };
       disposeOutput = () => { clearTimeout(timer); child.stdout.off("data", onChunk); child.stdout.resume(); };
       child.stdout.on("data", onChunk);
-      void exit.then(() => rejectUrl(new Error("Antigravity 登录在输出链接前结束")));
+      void exit.then(() => rejectUrl(new AgyLoginStartError("Antigravity 登录在输出链接前结束")));
     });
     options.signal?.throwIfAborted();
   } catch (error) { await stop(); throw error; }
@@ -108,11 +115,11 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
   return {
     authorizationUrl: url.href,
     async complete(value) {
-      if (used || finished || stopping) throw new Error("Antigravity 登录流程已结束，请重新开始");
+      if (used || finished || stopping) throw new AgyLoginExpiredError("Antigravity 登录流程已结束，请重新开始");
       used = true;
       try {
         if (typeof value !== "string" || value.length > 2048 || /[\r\n\0]/u.test(value) || !/^[\w./~-]{1,2048}$/u.test(value.trim())) {
-          throw new Error("Google 登录代码格式无效");
+          throw new AgyInvalidLoginCodeError();
         }
         child.stdin.end(`${value.trim()}\n`);
         const code = await Promise.race([exit, delay(45_000, null, { ref: false })]);
@@ -134,6 +141,7 @@ async function withNativeAgyProfile<T>(stateDir: string, auth: AgyAuthConfig, op
   let client: Awaited<ReturnType<typeof connectAgy>> | undefined;
   let listenerInstalled = false;
   let safeToRelease = true;
+  let unconfirmedChildPid: number | undefined;
   const abort = () => { void client?.stop().catch(() => {}); };
   let result: T;
   try {
@@ -145,19 +153,23 @@ async function withNativeAgyProfile<T>(stateDir: string, auth: AgyAuthConfig, op
     options.signal?.throwIfAborted();
     result = await run(client);
   } catch (error) {
-    if (error instanceof AcpCleanupError) safeToRelease = false;
+    if (error instanceof AcpCleanupError) { safeToRelease = false; unconfirmedChildPid = error.pid ?? client?.pid; }
     if (listenerInstalled) options.signal?.removeEventListener("abort", abort);
     let failure: unknown = error;
     try { await client?.stop(); }
-    catch (cleanupError) { safeToRelease = false; failure = cleanupError; }
-    try { await (safeToRelease ? owner.close() : owner.preserve()); }
+    catch (cleanupError) {
+      safeToRelease = false;
+      unconfirmedChildPid = cleanupError instanceof AcpCleanupError ? cleanupError.pid ?? client?.pid : client?.pid;
+      failure = cleanupError;
+    }
+    try { await (safeToRelease ? owner.close() : owner.preserve(unconfirmedChildPid)); }
     catch (cleanupError) { failure = cleanupError; }
     throw failure;
   }
   if (listenerInstalled) options.signal?.removeEventListener("abort", abort);
   try { await client?.stop(); }
   catch (error) {
-    await owner.preserve();
+    await owner.preserve(error instanceof AcpCleanupError ? error.pid ?? client?.pid : client?.pid);
     throw error;
   }
   await owner.close();
@@ -169,8 +181,8 @@ export async function signInAgyEnterprise(stateDir: string, auth: AgyAuthConfig,
   let observedUrl: string | undefined;
   const onAuthorizationUrl = (raw: string) => {
     const url = parseAgyAuthorizationUrl(raw, "browser");
-    if (!url) throw new Error("Antigravity 返回了无效的 Google 登录链接");
-    if (observedUrl && observedUrl !== url) throw new Error("Antigravity 启动了多个 Google 登录流程");
+    if (!url) throw new AgyLoginStartError("Antigravity 返回了无效的 Google 登录链接");
+    if (observedUrl && observedUrl !== url) throw new AgyLoginStartError("Antigravity 启动了多个 Google 登录流程");
     observedUrl = url;
     options.onAuthorizationUrl?.(url);
   };

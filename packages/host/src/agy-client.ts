@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, mkdir, mkdtemp, open, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readFile, rm, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { AcpCleanupError, AcpClient, AcpResponseError, record, type AcpConnection } from "./acp-client.js";
 import { cliPathDirs } from "./agent-command.js";
 import { meetsMinimumAgentVersion } from "./agent-installation.js";
@@ -20,6 +21,80 @@ export class AgyCredentialRejectedError extends Error {
   constructor() { super("Antigravity CLI 未确认所选认证方式；请在 Host 本机检查登录"); }
 }
 
+export class AgyProfileLockedError extends Error {
+  constructor() { super("Antigravity CLI 专用目录已被占用"); }
+}
+
+export class AgyCliMissingError extends Error {
+  constructor() { super("未找到 Antigravity CLI；请使用 Host 可见的安装路径"); }
+}
+
+export class AgyCliIncompatibleError extends Error {}
+
+const activeProfileLocks = new Set<string>();
+
+function isDeadPid(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  // EPERM still proves the PID exists; only ESRCH means the process is gone.
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+}
+
+function isStaleLockContent(raw: string, lockKey: string): boolean {
+  if (!raw || activeProfileLocks.has(lockKey)) return false;
+  if (/^\d+\s*$/u.test(raw)) {
+    const pid = Number(raw.trim());
+    return pid !== process.pid && isDeadPid(pid);
+  }
+  try {
+    const parsed = record(JSON.parse(raw));
+    const pid = parsed.pid;
+    if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+    if (parsed.preserved === true) {
+      const childPid = parsed.childPid;
+      if (typeof childPid === "number" && Number.isSafeInteger(childPid) && childPid > 0) return isDeadPid(childPid);
+      return pid !== process.pid && isDeadPid(pid);
+    }
+    return pid !== process.pid && isDeadPid(pid);
+  } catch {
+    return false;
+  }
+}
+
+async function reclaimStaleLock(lockPath: string, lockKey: string, expectedRaw: string): Promise<boolean> {
+  const recoverPath = `${lockPath}.recover`;
+  let guard: FileHandle | undefined;
+  for (let attempt = 0; attempt < 2 && !guard; attempt++) {
+    try {
+      guard = await open(recoverPath, "wx", 0o600);
+      await guard.writeFile(`${process.pid}\n`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      const recoverRaw = await readFile(recoverPath, "utf8").catch(() => "");
+      if (/^\d+\s*$/u.test(recoverRaw)) {
+        const recoverPid = Number(recoverRaw.trim());
+        if (recoverPid !== process.pid && isDeadPid(recoverPid)) {
+          await unlink(recoverPath).catch(() => {});
+          continue;
+        }
+      }
+      return false;
+    }
+  }
+  if (!guard) return false;
+  try {
+    const current = await readFile(lockPath, "utf8").catch(() => "");
+    if (current !== expectedRaw || !isStaleLockContent(current, lockKey)) return false;
+    await unlink(lockPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await guard.close().catch(() => {});
+    await unlink(recoverPath).catch(() => {});
+  }
+}
+
 export async function resolveAgy(env: NodeJS.ProcessEnv): Promise<PiCommand> {
   const entry = env.ORBIS_AGY_ENTRY?.trim();
   if (entry && !isAbsolute(entry)) throw new Error("ORBIS_AGY_ENTRY 必须是绝对路径");
@@ -31,7 +106,7 @@ export async function resolveAgy(env: NodeJS.ProcessEnv): Promise<PiCommand> {
     if (await stat(candidate).then(s => s.isFile(), () => false)
       && await access(candidate, constants.X_OK).then(() => true, () => false)) return { command: candidate, prefixArgs: [] };
   }
-  throw new Error("未找到 Antigravity CLI；请使用 Host 可见的安装路径");
+  throw new AgyCliMissingError();
 }
 
 export const findAgy = async (env = process.env): Promise<boolean> => resolveAgy(env).then(() => true, () => false);
@@ -58,9 +133,11 @@ export async function connectAgy(options: AgyProcessOptions & {
       const caps = record(result.agentCapabilities);
       const list = record(caps.sessionCapabilities).list;
       if (!meetsMinimumAgentVersion(record(result.agentInfo).version, AGY_VERSION) || result.protocolVersion !== 1 || caps.loadSession !== true
-        || list === null || typeof list !== "object" || Array.isArray(list)) throw new Error(`需要 Antigravity CLI ${AGY_VERSION} 或更新版本与 ACP v1 list/load 能力`);
+        || list === null || typeof list !== "object" || Array.isArray(list)) {
+        throw new AgyCliIncompatibleError(`需要 Antigravity CLI ${AGY_VERSION} 或更新版本与 ACP v1 list/load 能力`);
+      }
       if (!Array.isArray(result.authMethods) || !result.authMethods.some(method => record(method).id === authMethod)) {
-        throw new Error("Antigravity CLI 未提供所选认证方式");
+        throw new AgyCliIncompatibleError("Antigravity CLI 未提供所选认证方式");
       }
     },
   });
@@ -118,12 +195,67 @@ export function agyEnvironment(env: NodeJS.ProcessEnv, profile: AgyProfile, auth
 export async function lockAgyProfile(profile: AgyProfile, signal?: AbortSignal) {
   signal?.throwIfAborted();
   await Promise.all([profile.home, profile.temp].map(path => mkdir(path, { recursive: true, mode: 0o700 })));
-  const owner = await open(profile.lock, "wx", 0o600).catch(() => { throw new Error("Antigravity CLI 专用目录已被占用"); });
+  const lockKey = resolve(profile.lock);
+  if (activeProfileLocks.has(lockKey)) throw new AgyProfileLockedError();
+  let owner: FileHandle | undefined;
+  for (let attempt = 0; attempt < 2 && !owner; attempt++) {
+    try {
+      owner = await open(profile.lock, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (attempt === 0) {
+        const raw = await readFile(profile.lock, "utf8").catch(() => "");
+        if (isStaleLockContent(raw, lockKey) && await reclaimStaleLock(profile.lock, lockKey, raw)) continue;
+      }
+      throw new AgyProfileLockedError();
+    }
+  }
+  if (!owner) throw new AgyProfileLockedError();
+  const handle = owner;
+  const lockId = randomUUID();
+  activeProfileLocks.add(lockKey);
+  let handleClosed = false;
   let release: Promise<void> | undefined;
-  const close = () => release ??= owner.close().then(() => unlink(profile.lock));
-  try { await owner.writeFile(`${process.pid}\n`); signal?.throwIfAborted(); }
-  catch (error) { await close(); throw error; }
-  return { close, preserve: () => owner.close() };
+  let preserved: Promise<void> | undefined;
+  const closeHandle = async () => {
+    if (handleClosed) return;
+    handleClosed = true;
+    await handle.close();
+  };
+  const unlinkIfOwned = async () => {
+    try {
+      const current = await readFile(profile.lock, "utf8");
+      if (record(JSON.parse(current)).id === lockId) await unlink(profile.lock);
+    } catch { /* Another owner already reclaimed or removed the lock. */ }
+  };
+  const close = () => release ??= (async () => {
+    activeProfileLocks.delete(lockKey);
+    if (preserved) await preserved;
+    else await closeHandle();
+    await unlinkIfOwned();
+  })();
+  const preserve = (childPid?: number) => preserved ??= (async () => {
+    activeProfileLocks.delete(lockKey);
+    if (!handleClosed) {
+      const payload = JSON.stringify({
+        pid: process.pid,
+        ...(typeof childPid === "number" && Number.isSafeInteger(childPid) && childPid > 0 ? { childPid } : {}),
+        preserved: true,
+        id: lockId,
+      }) + "\n";
+      await handle.truncate(0).catch(() => {});
+      await handle.write(payload, 0, "utf8").catch(() => {});
+    }
+    await closeHandle();
+  })();
+  try {
+    await handle.writeFile(`${JSON.stringify({ pid: process.pid, id: lockId })}\n`);
+    signal?.throwIfAborted();
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { close, preserve };
 }
 
 export async function writeAgySettings(profile: AgyProfile, auth: AgyAuthConfig): Promise<void> {
@@ -152,15 +284,20 @@ export async function openAgyProfile(stateDir: string, signal: AbortSignal, opti
     if (verification !== "verified") throw new Error(agyKeyFailure(verification));
   }
   const profile = agyProfile(stateDir, auth.authMethod);
-  const owner = await lockAgyProfile(profile, signal);
+  let owner: Awaited<ReturnType<typeof lockAgyProfile>> | undefined;
   let client: AcpClient | undefined;
   try {
+    owner = await lockAgyProfile(profile, signal);
     await writeAgySettings(profile, auth);
     client = await connectAgy({ cli, env: agyEnvironment(env, profile, auth), cwd: profile.directory,
       geminiDir: profile.geminiDir, appDataDir: profile.appDataDir, authMethod: auth.authMethod, signal });
+    const unlockedOwner = owner;
     const stop = client.stop.bind(client);
     let cleanup: Promise<void> | undefined;
-    client.stop = () => cleanup ??= stop().then(owner.close, async error => { await owner.preserve(); throw error; });
+    client.stop = () => cleanup ??= stop().then(unlockedOwner.close, async error => {
+      await unlockedOwner.preserve(error instanceof AcpCleanupError ? error.pid ?? client?.pid : client?.pid);
+      throw error;
+    });
     const abort = () => { void client?.stop().catch(() => {}); };
     signal.addEventListener("abort", abort, { once: true });
     try {
@@ -174,10 +311,12 @@ export async function openAgyProfile(stateDir: string, signal: AbortSignal, opti
     } finally { signal.removeEventListener("abort", abort); }
   } catch (error) {
     if (client) await client.stop();
-    else if (error instanceof AcpCleanupError) await owner.preserve();
-    else await owner.close();
+    else if (error instanceof AcpCleanupError) await owner?.preserve(error.pid);
+    else await owner?.close();
     if (error instanceof AcpResponseError) throw new AgyCredentialRejectedError();
-    if (error instanceof Error && "code" in error) throw new Error("Antigravity CLI 专用目录或进程不可用");
+    if (error instanceof AgyProfileLockedError || error instanceof AgyCliMissingError || error instanceof AgyCliIncompatibleError || error instanceof AcpCleanupError) throw error;
+    signal.throwIfAborted();
+    if (error instanceof Error && error.name !== "AbortError" && "code" in error) throw new Error("Antigravity CLI 专用目录或进程不可用");
     throw error;
   }
 }
@@ -208,12 +347,19 @@ export async function verifyAgyConnection(value: unknown, options: AgyProcessOpt
       result = Array.isArray(sessions.sessions) ? "verified" : "unavailable";
     } finally { signal.removeEventListener("abort", abort); }
   } catch (error) {
-    result = error instanceof AgyCredentialRejectedError || error instanceof AcpResponseError && error.code === -32000 ? "rejected" : "unavailable";
+    result = error instanceof AgyCredentialRejectedError || error instanceof AcpResponseError && error.code === -32000 ? "rejected"
+      : error instanceof AgyProfileLockedError || error instanceof AcpCleanupError ? "profileBusy"
+      : error instanceof AgyCliMissingError ? "cliMissing"
+      : error instanceof AgyCliIncompatibleError ? "cliIncompatible"
+      : "unavailable";
   } finally {
     try {
       await client?.stop();
       if (temp && !await stat(agyProfile(temp, auth.authMethod).lock).then(() => true, () => false)) await rm(temp, { recursive: true, force: true });
-    } catch { result = "unavailable"; }
+    } catch (cleanupError) {
+      if (!temp && cleanupError instanceof AcpCleanupError) result = "profileBusy";
+      else if (result === "verified") result = "unavailable";
+    }
   }
   signal.throwIfAborted();
   return result;

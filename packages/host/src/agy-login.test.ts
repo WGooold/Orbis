@@ -80,4 +80,22 @@ describe("AGY-16 private CLI sign-in", () => {
       await expect(stat(profile.lock)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { await rm(root, { recursive: true, force: true }); }
   });
+
+  it.skipIf(process.platform === "win32")("reclaims a dead owner.lock before starting personal Google login", async () => {
+    const { spawn } = await import("node:child_process");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const root = await mkdtemp(join(tmpdir(), "orbis-agy-stale-login-lock-"));
+    const profile = agyProfile(root, "oauth-personal");
+    const exited = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = exited.pid!;
+    await new Promise<void>(resolve => exited.once("close", () => resolve()));
+    try {
+      await mkdir(profile.directory, { recursive: true, mode: 0o700 });
+      await writeFile(profile.lock, `${deadPid}\n`, { mode: 0o600 });
+      const login = await startAgyPersonalLogin(root, DEFAULT_AGY_AUTH, { cli: cli(`console.log(${JSON.stringify(validLink)}); setInterval(() => {}, 1000);`) });
+      expect(login.authorizationUrl).toBe(validLink);
+      await login.cancel();
+      await expect(stat(profile.lock)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 });
