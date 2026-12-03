@@ -549,6 +549,9 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
     val snap = state.botSnapshot
     var selectedAgent by rememberSaveable { mutableStateOf("") }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
+    var autoTidyUp by rememberSaveable { mutableStateOf(true) }
+    var lookAroundEnabled by rememberSaveable { mutableStateOf(false) }
+    var lookAroundIntervalMinutes by rememberSaveable { mutableIntStateOf(120) }
     var soulText by rememberSaveable { mutableStateOf("") }
     var memoryText by rememberSaveable { mutableStateOf("") }
     var loadedRevision by rememberSaveable { mutableIntStateOf(-1) }
@@ -568,6 +571,9 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
             if (snap.revision != loadedRevision) {
                 selectedAgent = snap.agentKind ?: snap.availableAgents.firstOrNull().orEmpty()
                 allowApprovalDelegation = snap.allowApprovalDelegation
+                autoTidyUp = snap.autoTidyUp
+                lookAroundEnabled = snap.lookAroundEnabled
+                lookAroundIntervalMinutes = snap.lookAroundIntervalMinutes
                 soulText = snap.soul; memoryText = snap.memory; loadedRevision = snap.revision
             }
         }
@@ -621,15 +627,60 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(L10n.tr("允许 Bot 代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink)
-                            
-                        }
+                        Text(L10n.tr("允许 Bot 代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
                         androidx.compose.material3.Switch(
                             checked = allowApprovalDelegation,
                             onCheckedChange = { allowApprovalDelegation = it },
                             modifier = Modifier.testTag("orbis-bot-approval-delegation"),
                         )
+                    }
+                }
+                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(L10n.tr("自动整理记忆"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
+                        androidx.compose.material3.Switch(
+                            checked = autoTidyUp,
+                            onCheckedChange = { autoTidyUp = it },
+                            modifier = Modifier.testTag("orbis-bot-auto-tidy"),
+                        )
+                    }
+                }
+                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(L10n.tr("定时巡检"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
+                            androidx.compose.material3.Switch(
+                                checked = lookAroundEnabled,
+                                onCheckedChange = { lookAroundEnabled = it },
+                                modifier = Modifier.testTag("orbis-bot-look-around"),
+                            )
+                        }
+                        if (lookAroundEnabled) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(60 to "1 小时", 120 to "2 小时", 240 to "4 小时").forEach { (mins, label) ->
+                                    val chosen = lookAroundIntervalMinutes == mins
+                                    NeumorphSurface(
+                                        Modifier.testTag("orbis-bot-look-interval-$mins").semantics { selected = chosen },
+                                        shape = RemoteUi.ControlShape,
+                                        style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                        shadowScale = 0.45f,
+                                        onClick = { lookAroundIntervalMinutes = mins },
+                                    ) {
+                                        Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                            Text(L10n.tr(label), style = MaterialTheme.typography.labelMedium, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) palette.accent else palette.muted)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 NeumorphTextField(soulText, { soulText = it }, modifier = Modifier.testTag("orbis-bot-soul-input"), label = { Text(L10n.tr("行事准则")) }, minLines = 4, maxLines = 8, enabled = state.e2eReady && !state.botBusy)
@@ -647,7 +698,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         {
                             snap?.let {
                                 pendingSaveFromRevision = it.revision
-                                model.configureHostBot(it.revision, selectedAgent.ifBlank { null }, soulText, memoryText, allowApprovalDelegation)
+                                model.configureHostBot(it.revision, selectedAgent.ifBlank { null }, soulText, memoryText, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes)
                             }
                         },
                         modifier = Modifier.testTag("orbis-bot-save"),

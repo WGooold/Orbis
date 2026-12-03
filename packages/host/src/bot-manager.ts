@@ -3,6 +3,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { type BackgroundRunPower, createBackgroundRunPower } from "./bot-power.js";
+import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import type {
   AgentKind,
   BotDispatchItem,
@@ -63,6 +65,9 @@ type PersistedBotLedger = {
   revision: number;
   enabled: boolean;
   allowApprovalDelegation: boolean;
+  autoTidyUp: boolean;
+  lookAroundEnabled: boolean;
+  lookAroundIntervalMinutes: number;
   name: string;
   agentKind: AgentKind | null;
   spawnMode: BotSpawnMode;
@@ -124,6 +129,10 @@ type PersistedBotInternalState = {
   waits: PersistedBotWait[];
   retiredBotSessionIds: string[];
   retiredBotRuntimeIds: string[];
+  lastTidyUpAt: number | null;
+  lastLookAroundAt: number | null;
+  consecutiveTidyUpFailures: number;
+  consecutiveLookAroundFailures: number;
 };
 
 type CascadeResult = {
@@ -225,6 +234,8 @@ export class BotManager {
   readonly #memoryPath: string;
   readonly #binPath: string;
   readonly #autoReleaseMs: number;
+  readonly #power: BackgroundRunPower;
+  readonly #scheduler: BotBackgroundScheduler;
   #callbacks: BotHostCallbacks | undefined;
   #ledgerCache: PersistedBotLedger | undefined;
   #internalCache: PersistedBotInternalState | undefined;
@@ -237,7 +248,7 @@ export class BotManager {
   readonly #repoRootCache = new Map<string, string | null>();
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
 
-  constructor(stateDir: string, options?: { autoReleaseMs?: number }) {
+  constructor(stateDir: string, options?: { autoReleaseMs?: number; power?: BackgroundRunPower }) {
     this.#stateDir = resolve(stateDir);
     this.#ledgerPath = join(this.#stateDir, LEDGER_FILE);
     this.#internalStatePath = join(this.#stateDir, "bot", INTERNAL_STATE_FILE);
@@ -246,6 +257,15 @@ export class BotManager {
     this.#memoryPath = join(this.#homeDir, "MEMORY.md");
     this.#binPath = join(this.#homeDir, "bin", "orbis-bot");
     this.#autoReleaseMs = Math.max(0, options?.autoReleaseMs ?? DEFAULT_AUTO_RELEASE_MS);
+    this.#power = options?.power ?? createBackgroundRunPower();
+    this.#scheduler = new BotBackgroundScheduler({
+      power: this.#power,
+      readState: () => this.#readBackgroundSchedulerState(),
+      runTidyUp: () => this.#runScheduledTidyUp(),
+      runLookAround: () => this.#runScheduledLookAround(),
+      recordTidyUpOutcome: (outcome) => this.#recordBackgroundOutcome("tidy_up", outcome),
+      recordLookAroundOutcome: (outcome) => this.#recordBackgroundOutcome("look_around", outcome),
+    });
   }
 
   get homeDir(): string {
@@ -258,11 +278,13 @@ export class BotManager {
       this.dispose();
     } else {
       this.#disposed = false;
+      this.#scheduler.start();
     }
   }
 
   dispose(): void {
     this.#disposed = true;
+    this.#scheduler.stop();
     for (const timer of this.#autoReleaseTimers.values()) clearTimeout(timer);
     this.#autoReleaseTimers.clear();
     for (const timer of this.#waitTimers.values()) clearTimeout(timer);
@@ -272,6 +294,90 @@ export class BotManager {
   async warmup(): Promise<void> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     this.#restoreTimers(ledger, internal);
+  }
+
+  async #readBackgroundSchedulerState() {
+    const [ledger, internal, files] = await Promise.all([
+      this.#loadLedger(),
+      this.#loadInternalState(),
+      this.#readHomeFiles(),
+    ]);
+    const cb = this.#callbacks;
+    const rtStatus =
+      cb && ledger.runtimeId && ledger.sessionId
+        ? cb.runtimeStatus(ledger.runtimeId, ledger.sessionId)
+        : "offline";
+    const botIdle = Boolean(cb && ledger.enabled && rtStatus !== "running" && rtStatus !== "needs_you");
+    const memoryLineCount = files.memory
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0).length;
+    const hasPendingItems = ledger.items.some((i) => i.status === "running" || i.status === "needs_you");
+    const hasActionableLookAroundSignals =
+      hasPendingItems || internal.queuedDispatches.length > 0 || internal.waits.length > 0;
+    return {
+      enabled: ledger.enabled,
+      autoTidyUp: ledger.autoTidyUp,
+      lookAroundEnabled: ledger.lookAroundEnabled,
+      lookAroundIntervalMinutes: ledger.lookAroundIntervalMinutes,
+      botIdle,
+      memoryLineCount,
+      lastTidyUpAt: internal.lastTidyUpAt,
+      lastLookAroundAt: internal.lastLookAroundAt,
+      consecutiveTidyUpFailures: internal.consecutiveTidyUpFailures,
+      consecutiveLookAroundFailures: internal.consecutiveLookAroundFailures,
+      hasActionableLookAroundSignals,
+    };
+  }
+
+  async #runScheduledTidyUp(): Promise<boolean> {
+    const prompt =
+      "[Orbis Bot 定时整理记忆] 请运行 `./bin/orbis-bot memory list` 检查长期记忆，将过细的项目条目用 `memory demote` 下沉到专题文件，用 `memory retire` 归档陈旧条目（单次删减不超过 25%）；若无需整理则简短回复“无需整理”。";
+    const res = await this.open({ prompt });
+    return res.status === "applied";
+  }
+
+  async #runScheduledLookAround(): Promise<boolean> {
+    const prompt =
+      "[Orbis Bot 定时巡检] 请只读运行 `./bin/orbis-bot look-around` 检查当前待审批、卡住的子任务与排队接力任务，提炼 1 到 3 条具体可执行的下一步建议；如一切正常则简短回复“当前无待处理事项”。";
+    const res = await this.open({ prompt });
+    return res.status === "applied";
+  }
+
+  async #recordBackgroundOutcome(
+    kind: "tidy_up" | "look_around",
+    outcome: { ok: boolean; slept: boolean; at: number; autoDisabled: boolean },
+  ): Promise<void> {
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    let ledgerChanged = false;
+    if (kind === "tidy_up") {
+      if (outcome.ok) {
+        internal.lastTidyUpAt = outcome.at;
+        internal.consecutiveTidyUpFailures = 0;
+      } else if (!outcome.slept) {
+        internal.consecutiveTidyUpFailures += 1;
+        if (outcome.autoDisabled && ledger.autoTidyUp) {
+          ledger.autoTidyUp = false;
+          ledgerChanged = true;
+        }
+      }
+    } else {
+      if (outcome.ok) {
+        internal.lastLookAroundAt = outcome.at;
+        internal.consecutiveLookAroundFailures = 0;
+      } else if (!outcome.slept) {
+        internal.consecutiveLookAroundFailures += 1;
+        if (outcome.autoDisabled && ledger.lookAroundEnabled) {
+          ledger.lookAroundEnabled = false;
+          ledgerChanged = true;
+        }
+      }
+    }
+    await this.#saveInternalState(internal);
+    if (ledgerChanged) {
+      ledger.revision += 1;
+      await this.#saveLedger(ledger);
+    }
+    this.#notify(await this.read());
   }
 
   ownsBotRuntime(runtimeId: string): boolean {
@@ -297,6 +403,12 @@ export class BotManager {
         revision: Number.isSafeInteger(raw.revision) && raw.revision! >= 0 ? raw.revision! : 0,
         enabled: raw.enabled !== false,
         allowApprovalDelegation: raw.allowApprovalDelegation === true,
+        autoTidyUp: raw.autoTidyUp !== false,
+        lookAroundEnabled: raw.lookAroundEnabled === true,
+        lookAroundIntervalMinutes:
+          typeof raw.lookAroundIntervalMinutes === "number" && Number.isFinite(raw.lookAroundIntervalMinutes)
+            ? Math.min(1440, Math.max(30, Math.round(raw.lookAroundIntervalMinutes)))
+            : 120,
         name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 128) : "Orbis Bot",
         agentKind: typeof raw.agentKind === "string" ? (raw.agentKind as AgentKind) : null,
         spawnMode: raw.spawnMode === "tui" || raw.spawnMode === "headless" ? raw.spawnMode : "auto",
@@ -311,6 +423,9 @@ export class BotManager {
         revision: 0,
         enabled: true,
         allowApprovalDelegation: false,
+        autoTidyUp: true,
+        lookAroundEnabled: false,
+        lookAroundIntervalMinutes: 120,
         name: "Orbis Bot",
         agentKind: null,
         spawnMode: "auto",
@@ -406,6 +521,10 @@ export class BotManager {
         waits,
         retiredBotSessionIds,
         retiredBotRuntimeIds,
+        lastTidyUpAt: typeof raw.lastTidyUpAt === "number" ? raw.lastTidyUpAt : null,
+        lastLookAroundAt: typeof raw.lastLookAroundAt === "number" ? raw.lastLookAroundAt : null,
+        consecutiveTidyUpFailures: typeof raw.consecutiveTidyUpFailures === "number" ? raw.consecutiveTidyUpFailures : 0,
+        consecutiveLookAroundFailures: typeof raw.consecutiveLookAroundFailures === "number" ? raw.consecutiveLookAroundFailures : 0,
       };
     } catch {
       this.#internalCache = {
@@ -418,6 +537,10 @@ export class BotManager {
         waits: [],
         retiredBotSessionIds: [],
         retiredBotRuntimeIds: [],
+        lastTidyUpAt: null,
+        lastLookAroundAt: null,
+        consecutiveTidyUpFailures: 0,
+        consecutiveLookAroundFailures: 0,
       };
     }
     return this.#internalCache;
@@ -792,6 +915,11 @@ export class BotManager {
       revision: ledger.revision,
       enabled: ledger.enabled,
       allowApprovalDelegation: ledger.allowApprovalDelegation,
+      autoTidyUp: ledger.autoTidyUp,
+      lookAroundEnabled: ledger.lookAroundEnabled,
+      lookAroundIntervalMinutes: ledger.lookAroundIntervalMinutes,
+      lastTidyUpAt: internal.lastTidyUpAt,
+      lastLookAroundAt: internal.lastLookAroundAt,
       name: ledger.name,
       agentKind,
       availableAgents,
@@ -816,6 +944,9 @@ export class BotManager {
       expectedRevision?: number;
       enabled?: boolean;
       allowApprovalDelegation?: boolean;
+      autoTidyUp?: boolean;
+      lookAroundEnabled?: boolean;
+      lookAroundIntervalMinutes?: number;
       name?: string;
       agentKind?: AgentKind;
       spawnMode?: BotSpawnMode;
@@ -838,6 +969,24 @@ export class BotManager {
     if (patch.allowApprovalDelegation !== undefined && patch.allowApprovalDelegation !== ledger.allowApprovalDelegation) {
       ledger.allowApprovalDelegation = patch.allowApprovalDelegation;
       changed = true;
+    }
+    if (patch.autoTidyUp !== undefined && patch.autoTidyUp !== ledger.autoTidyUp) {
+      ledger.autoTidyUp = patch.autoTidyUp;
+      changed = true;
+    }
+    if (patch.lookAroundEnabled !== undefined && patch.lookAroundEnabled !== ledger.lookAroundEnabled) {
+      ledger.lookAroundEnabled = patch.lookAroundEnabled;
+      changed = true;
+    }
+    if (
+      patch.lookAroundIntervalMinutes !== undefined &&
+      Number.isFinite(patch.lookAroundIntervalMinutes)
+    ) {
+      const clamped = Math.min(1440, Math.max(30, Math.round(patch.lookAroundIntervalMinutes)));
+      if (clamped !== ledger.lookAroundIntervalMinutes) {
+        ledger.lookAroundIntervalMinutes = clamped;
+        changed = true;
+      }
     }
     if (patch.name !== undefined && patch.name.trim() && patch.name.trim() !== ledger.name) {
       ledger.name = patch.name.trim().slice(0, 128);

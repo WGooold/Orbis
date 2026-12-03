@@ -23,6 +23,9 @@ data class HostBotSnapshotUi(
     val revision: Int = 0,
     val enabled: Boolean = true,
     val allowApprovalDelegation: Boolean = false,
+    val autoTidyUp: Boolean = true,
+    val lookAroundEnabled: Boolean = false,
+    val lookAroundIntervalMinutes: Int = 120,
     val name: String = "Orbis Bot",
     val agentKind: String? = null,
     val availableAgents: List<String> = emptyList(),
@@ -88,6 +91,9 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
     return HostBotSnapshotUi(
         revision = revision, enabled = enabled,
         allowApprovalDelegation = obj["allowApprovalDelegation"]?.jsonPrimitive?.booleanOrNull ?: false,
+        autoTidyUp = obj["autoTidyUp"]?.jsonPrimitive?.booleanOrNull ?: true,
+        lookAroundEnabled = obj["lookAroundEnabled"]?.jsonPrimitive?.booleanOrNull ?: false,
+        lookAroundIntervalMinutes = obj["lookAroundIntervalMinutes"]?.jsonPrimitive?.intOrNull ?: 120,
         name = name,
         agentKind = obj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         availableAgents = (obj["availableAgents"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
@@ -159,8 +165,8 @@ internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomU
     buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId) }
 internal fun buildHostBotOpenPayload(v: Int, reqId: String = "bot-open-${UUID.randomUUID()}", prompt: String? = null): JsonObject =
     buildJsonObject { put("type", "host.bot.open"); put("protocolVersion", v); put("requestId", reqId); if (!prompt.isNullOrBlank()) put("prompt", prompt) }
-internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agentKind: String?, soul: String?, memory: String?, allowApprovalDelegation: Boolean? = null): JsonObject =
-    buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory); if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation) }
+internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agentKind: String?, soul: String?, memory: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null): JsonObject =
+    buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory); if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation); if (autoTidyUp != null) put("autoTidyUp", autoTidyUp); if (lookAroundEnabled != null) put("lookAroundEnabled", lookAroundEnabled); if (lookAroundIntervalMinutes != null) put("lookAroundIntervalMinutes", lookAroundIntervalMinutes) }
 internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}"): JsonObject =
     buildJsonObject { put("type", "host.bot.reset"); put("protocolVersion", v); put("requestId", reqId) }
 internal fun buildHostBotDismissPayload(
