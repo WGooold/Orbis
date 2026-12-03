@@ -60,7 +60,7 @@ import { createLocalKimiRuntime, type KimiRuntime } from "./kimi-runtime.js";
 import { DshRuntime } from "./dsh-runtime.js";
 import { DshDesktopLifecycle, openDshDesktopFromHost } from "./dsh-desktop-lifecycle.js";
 import { DSH_VERSION, resolveDshCommand } from "./dsh-client.js";
-import { ensureDshWebService, restartDshWebServiceAfterUpdate, validateDshWebUrl, type DshWebServiceStage } from "./dsh-web-service.js";
+import { ensureDshWebService, isDshWebServiceBusy, restartDshWebServiceAfterUpdate, validateDshWebUrl, type DshWebServiceStage } from "./dsh-web-service.js";
 import { DshWebClient } from "./dsh-web-client.js";
 import { applyDshWebProvider } from "./dsh-web-provider.js";
 import { resolvePiCommand, defaultExtensionPath } from "./spawner.js";
@@ -134,7 +134,7 @@ export type DesktopEvent = { event: string; [key: string]: unknown };
 type DesktopCliKind = "pi" | "codex" | "dsh" | "claude" | "hermes";
 const desktopCliKinds = ["pi", "codex", "dsh", "claude", "hermes"] as const;
 
-type AgentInstallResult = { entry: string; version: string; restarted?: boolean; restartWarning?: string };
+type AgentInstallResult = { entry: string; version: string; restarted?: boolean; restartWarning?: string; deferredRestart?: boolean };
 
 export function validateDesktopRelay(value: unknown): string {
   if (typeof value !== "string") throw new Error("请填写中继服务器地址");
@@ -233,6 +233,9 @@ export class DesktopRuntime {
   #installationTask: Promise<AgentInstallResult> | undefined;
   #installationCommitted = false;
   #batchCancelled = false;
+  #codexReloadPending = false;
+  #dshReloadPending = false;
+  #reloadingAgent = false;
   #selectionError = false;
   #manualEntries: Partial<Record<DesktopCliKind, string>> = {};
   #entrySettings: Partial<Record<"piEntry" | "codexEntry" | "dshEntry", string>> = {};
@@ -1005,7 +1008,6 @@ export class DesktopRuntime {
     while (this.#starting) await this.#attemptSettled;
     if (this.#desired) throw new Error("Host 已在运行，请先暂停连接");
     await this.#checkExistingHost();
-    if (this.#installation) throw new Error("请等待 Agent 安装完成或取消后再启动 Host");
     this.#legacyDshEnabled ||= settings.dshEnabled === true;
     this.#legacyCodexEnabled ||= settings.codexEnabled === true;
     this.#legacyKimiEnabled ??= settings.kimiCodeEnabled;
@@ -1366,12 +1368,104 @@ export class DesktopRuntime {
 
   /** 停止终端 Codex 后端（app-server 子进程与它的 runtime）。 */
   async #stopCodex(): Promise<void> {
+    this.#codexReloadPending = false;
     this.#codexPrepare?.abort(); this.#codexPending = undefined;
     const codex = this.#codex; const codexRuntime = this.#codexRuntime;
     this.#codex = undefined; this.#codexRuntime = undefined;
     const service = this.#service;
     if (service !== undefined && codexRuntime !== undefined) service.detachCodexRuntime(codexRuntime);
     await (codexRuntime ? codexRuntime.stop() : codex?.stop())?.catch(error => this.log(String(error)));
+  }
+
+  async #adoptCodexSelection(): Promise<{ deferredRestart?: boolean }> {
+    if (!this.#desired || !this.#service) {
+      this.#codexReloadPending = false;
+      return {};
+    }
+    if (this.#codex || this.#codexRuntime) {
+      const idle = !this.#codexRuntime || this.#codexRuntime.isIdleForReload();
+      if (!idle) {
+        this.#codexReloadPending = true;
+        await this.#service.refreshLocalAgentAvailability("codex");
+        this.log("Codex 已更新，当前任务继续运行，空闲后将自动切换到新版本");
+        return { deferredRestart: true };
+      }
+      const reopenOnDemand = !this.#desired.codexEnabled;
+      await this.#stopCodex();
+      await this.#service?.refreshLocalAgentAvailability("codex");
+      if (reopenOnDemand && this.#desired && this.#service) void this.#ensureCodex(this.#desired);
+      return {};
+    }
+    this.#codexReloadPending = false;
+    await this.#service.refreshLocalAgentAvailability("codex");
+    return {};
+  }
+
+  async #restartOrDeferDsh(entry?: string): Promise<{ restarted?: boolean; deferredRestart?: boolean }> {
+    const env = await this.#providers.environment("dsh");
+    const busy = (await this.#dshRuntime?.hasActiveWork()) || (await isDshWebServiceBusy(env));
+    if (busy) {
+      this.#dshReloadPending = true;
+      await this.#service?.refreshLocalAgentAvailability("dsh");
+      this.log("DeepSeek 已更新，当前后台任务继续运行，空闲后将自动切换到新版本");
+      return { deferredRestart: true };
+    }
+    this.#dshReloadPending = false;
+    const hadRuntime = this.#dshRuntime !== undefined;
+    const previous = this.#dshRuntime;
+    if (previous) {
+      this.#dshRuntime = undefined;
+      this.#service?.detachDshRuntime(previous);
+      await previous.stop().catch(() => undefined);
+    }
+    const targetEntry = entry ?? process.env.ORBIS_DSH_ENTRY;
+    const cli = await resolveDshCommand(targetEntry ? { ...env, ORBIS_DSH_ENTRY: targetEntry } : env);
+    const restarted = await restartDshWebServiceAfterUpdate(env, cli);
+    if (restarted) {
+      const service = await ensureDshWebService(env);
+      const client = await DshWebClient.connect({ url: service.url, env, ...(service.cli ? { cli: service.cli } : {}) });
+      try { await applyDshWebProvider(client, env); } finally { await client.stop(); }
+      this.log("DeepSeek Web 已使用新版本自动重启，请从 Host 重新打开网页");
+    }
+    if (this.#desired && this.#service) {
+      await this.#service.refreshLocalAgentAvailability("dsh");
+      if ((restarted || hadRuntime) && !this.#desired.dshEnabled) {
+        await this.#service.prepareDshRuntime().catch(() => undefined);
+      }
+    }
+    return { restarted };
+  }
+
+  async #drainDeferredAgentReloads(): Promise<void> {
+    if ((!this.#codexReloadPending && !this.#dshReloadPending) || this.#reloadingAgent || this.#installation) return;
+    this.#reloadingAgent = true;
+    try {
+      if (this.#codexReloadPending) {
+        if (!this.#desired || !this.#service) this.#codexReloadPending = false;
+        else if (!this.#codexRuntime || this.#codexRuntime.isIdleForReload()) {
+          this.#codexReloadPending = false;
+          const reopenOnDemand = !this.#desired.codexEnabled;
+          await this.#stopCodex();
+          await this.#service?.refreshLocalAgentAvailability("codex");
+          if (reopenOnDemand && this.#desired && this.#service) void this.#ensureCodex(this.#desired);
+          this.log("Codex 空闲，已自动切换到新版本");
+        }
+      }
+      if (this.#dshReloadPending) {
+        const env = await this.#providers.environment("dsh");
+        const busy = (await this.#dshRuntime?.hasActiveWork()) || (await isDshWebServiceBusy(env));
+        if (!busy) {
+          this.#dshReloadPending = false;
+          try {
+            await this.#restartOrDeferDsh();
+          } catch (error) {
+            this.log(`DeepSeek 空闲后自动切换失败：${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+    } finally {
+      this.#reloadingAgent = false;
+    }
   }
 
   async #requireActivation(settings: DesktopSettings): Promise<void> {
@@ -1399,6 +1493,7 @@ export class DesktopRuntime {
 
   status(): void {
     this.#publishCodexDesktopRecovery();
+    void this.#drainDeferredAgentReloads();
     const service = this.#service;
     if (!service) return;
     service.refreshRunningAgentSessions();
@@ -1664,7 +1759,6 @@ export class DesktopRuntime {
     if (selected === "claude") throw new Error("Claude Code 请使用官方安装程序");
     if (!["current", "managed"].includes(mode)) throw new Error("未知安装方式");
     if (selected === "dsh" && version !== "latest" && compareAgentVersions(version, DSH_VERSION) === -1) throw new Error(`Orbis 手机接入需要 DeepSeek Harness ${DSH_VERSION} 或兼容版本`);
-    if (this.#desired) throw new Error("请先暂停 Host，再安装或更新 Agent");
     if (this.#installation) throw new Error("另一个安装正在进行");
     const managed = this.#managedRoot();
     this.log(`正在安装 ${kind} ${version}，下载可能需要几分钟…`);
@@ -1683,35 +1777,52 @@ export class DesktopRuntime {
       const entry = process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] || current?.entry;
       const packageEntry = entry && !(selected === "codex" && /\.[cm]?js$/iu.test(entry))
         ? (await resolveAgentPackage(selected, entry))?.entry ?? entry : entry;
-      const result: AgentInstallResult = await installAgentPackage(selected, version, managed, signal, progress => {
-        // The desktop operation completes only after the persistent backend has adopted the new version.
-        if (progress.stage !== "done") this.#agentInstallProgress(progress);
-      },
-        mode === "current" && packageEntry && installationSource(packageEntry, managed) !== "managed" ? { existingEntry: packageEntry } : {});
+      const inPlaceExternal = mode === "current" && Boolean(packageEntry && installationSource(packageEntry, managed) !== "managed");
+      let releasedIdleCodex = false;
+      if (selected === "codex" && process.platform === "win32" && inPlaceExternal
+        && this.#codex && (!this.#codexRuntime || this.#codexRuntime.isIdleForReload())) {
+        await this.#stopCodex();
+        releasedIdleCodex = true;
+      }
+      let result: AgentInstallResult;
+      try {
+        result = await installAgentPackage(selected, version, managed, signal, progress => {
+          // The desktop operation completes only after the persistent backend has adopted the new version.
+          if (progress.stage !== "done") this.#agentInstallProgress(progress);
+        },
+          inPlaceExternal && packageEntry ? { existingEntry: packageEntry } : {});
+      } catch (error) {
+        if (releasedIdleCodex && this.#desired?.codexEnabled && this.#service) void this.#ensureCodex(this.#desired);
+        throw error;
+      }
       // npm updated the selected installation in place; retain the user's stable launcher.
       if (mode === "current" && entry && packageEntry !== entry) result.entry = entry;
       this.#installationCommitted = true;
       if (selected === "codex") await this.#syncCodexSelection(result.entry);
       this.#entrySettings[`${selected}Entry`] = result.entry;
       delete this.#manualEntries[selected];
+      if (this.#desired) {
+        this.#desired[`${selected}Entry`] = result.entry;
+        if (this.#desired.agentEntryOverrides) delete this.#desired.agentEntryOverrides[selected];
+      }
       process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = result.entry;
       this.#emit({ event: "agentInstalled", kind: selected, entry: result.entry, version: result.version });
       if (selected === "dsh") {
         this.#agentInstallProgress({ kind: selected, stage: "restarting", version: result.version });
         try {
-          const env = await this.#providers.environment("dsh");
-          result.restarted = await restartDshWebServiceAfterUpdate(env, await resolveDshCommand({ ...env, ORBIS_DSH_ENTRY: result.entry }));
-          if (result.restarted) {
-            const service = await ensureDshWebService(env);
-            const client = await DshWebClient.connect({ url: service.url, env, ...(service.cli ? { cli: service.cli } : {}) });
-            try { await applyDshWebProvider(client, env); } finally { await client.stop(); }
-            this.log("DeepSeek Web 已使用新版本自动重启，请从 Host 重新打开网页");
-          }
+          const outcome = await this.#restartOrDeferDsh(result.entry);
+          if (outcome.deferredRestart) result.deferredRestart = true;
+          else if (outcome.restarted !== undefined) result.restarted = outcome.restarted;
         } catch {
           // Installation has committed. Keep its selected entry and distinguish a restart failure from a failed download.
           result.restartWarning = "DeepSeek 已更新，但后台未能自动就绪。请手动重启 DeepSeek Web，再从 Host 重新打开网页；手动配置的服务需更新启动链接。";
           this.log(result.restartWarning);
         }
+      } else if (selected === "codex") {
+        const outcome = await this.#adoptCodexSelection();
+        if (outcome.deferredRestart) result.deferredRestart = true;
+      } else {
+        await this.#service?.refreshLocalAgentAvailability(selected);
       }
       this.#agentInstallProgress({ kind: selected, stage: result.restartWarning ? "restartFailed" : "done", version: result.version });
       this.log(`${kind} ${result.version} 安装完成，已选中新版本`);
@@ -1737,7 +1848,6 @@ export class DesktopRuntime {
   }
 
   async #updateClaude(): Promise<AgentInstallResult> {
-    if (this.#desired) throw new Error("请先暂停 Host，再更新 Claude Code");
     if (this.#installation) throw new Error("另一个安装正在进行");
     const abort = this.#installation = new AbortController();
     this.#installationCommitted = false;
@@ -1753,6 +1863,7 @@ export class DesktopRuntime {
           onStage: stage => this.#agentInstallProgress({ kind: "claude", stage }) });
         this.#installationCommitted = true;
         await this.#detectClaude();
+        await this.#service?.refreshLocalAgentAvailability("claude");
         this.#agentInstallProgress({ kind: "claude", stage: "done", version: result.version });
         return result;
       } catch (error) {
@@ -1768,20 +1879,30 @@ export class DesktopRuntime {
     finally { this.#installation = undefined; this.#installationTask = undefined; this.#installationCommitted = false; }
   }
 
-  async activateInstallation(kind: string, id: string): Promise<{ entry: string; version: string }> {
+  async activateInstallation(kind: string, id: string): Promise<{ entry: string; version: string; deferredRestart?: boolean }> {
     const selected = agentKind(kind);
     await this.#requireAgentEnabled(selected);
     if (selected === "claude") throw new Error("Claude Code 请使用官方安装程序");
-    if (this.#desired || this.#installation) throw new Error("请先暂停 Host，并等待当前安装完成");
+    if (this.#installation) throw new Error("另一个安装正在进行");
     this.#installation = new AbortController();
     const signal = this.#installation.signal;
     this.#installationTask = (async () => {
       await this.#checkExistingHost();
-      const result = await activateManagedAgent(selected, id, this.#managedRoot(), signal);
+      const result: AgentInstallResult = await activateManagedAgent(selected, id, this.#managedRoot(), signal);
       if (selected === "codex") await this.#syncCodexSelection(result.entry);
       this.#entrySettings[`${selected}Entry`] = result.entry;
       delete this.#manualEntries[selected];
+      if (this.#desired) {
+        this.#desired[`${selected}Entry`] = result.entry;
+        if (this.#desired.agentEntryOverrides) delete this.#desired.agentEntryOverrides[selected];
+      }
       process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = result.entry;
+      if (selected === "codex") {
+        const outcome = await this.#adoptCodexSelection();
+        if (outcome.deferredRestart) result.deferredRestart = true;
+      } else {
+        await this.#service?.refreshLocalAgentAvailability(selected);
+      }
       this.#emit({ event: "agentInstalled", kind: selected, entry: result.entry, version: result.version });
       return result;
     })();
@@ -1806,7 +1927,7 @@ export class DesktopRuntime {
     await this.#requireAgentEnabled(selected);
     const lease = this.#agentEnablement.lease(selected);
     const requireCurrent = () => { if (!lease?.isCurrent()) throw new Error("此 Agent 已停用"); };
-    if (this.#desired || this.#installation) throw new Error("请先暂停 Host，再更改 Agent 路径");
+    if (this.#installation) throw new Error("请等待当前安装完成后再更改 Agent 路径");
     await this.#checkExistingHost();
     if (typeof input !== "string") throw new Error("请输入 CLI 的绝对路径");
     const entry = input.trim().replace(/^(["'])(.*)\1$/u, "$2");
@@ -1816,7 +1937,13 @@ export class DesktopRuntime {
       if (selected === "claude") await Promise.all([this.#claudeDetection, this.#claudeIntegrationTask]);
       this.#applyAgentOverrides({ [selected]: "" });
       if (selected === "pi" || selected === "codex" || selected === "dsh") delete this.#entrySettings[`${selected}Entry`];
+      if (this.#desired) {
+        if (selected === "pi" || selected === "codex" || selected === "dsh") delete this.#desired[`${selected}Entry`];
+        if (this.#desired.agentEntryOverrides) this.#desired.agentEntryOverrides[selected] = "";
+      }
       delete process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`];
+      if (selected === "codex") await this.#adoptCodexSelection();
+      else await this.#service?.refreshLocalAgentAvailability(selected);
       return { entry: "" };
     }
     if (!isAbsolute(entry) || /[\0\r\n]/u.test(entry)) throw new Error("请输入 CLI 的绝对路径");
@@ -1833,16 +1960,26 @@ export class DesktopRuntime {
     }
     if (selected === "claude") await Promise.all([this.#claudeDetection, this.#claudeIntegrationTask]);
     this.#applyAgentOverrides({ [selected]: entry });
+    if (this.#desired) {
+      this.#desired.agentEntryOverrides = { ...this.#desired.agentEntryOverrides, [selected]: entry };
+    }
     process.env[`ORBIS_${selected.toUpperCase()}_ENTRY`] = entry;
-    return { entry, version };
+    let deferredRestart: boolean | undefined;
+    if (selected === "codex") deferredRestart = (await this.#adoptCodexSelection()).deferredRestart;
+    else await this.#service?.refreshLocalAgentAvailability(selected);
+    return { entry, version, ...(deferredRestart ? { deferredRestart: true } : {}) };
   }
 
-  async selectCodexEntry(entry: string): Promise<{ entry: string; version?: string }> {
+  async selectCodexEntry(entry: string): Promise<{ entry: string; version?: string; deferredRestart?: boolean }> {
     await this.#requireAgentEnabled("codex");
     if (!(await findAgentCopies("codex", process.env)).some(copy => copy.entry === entry)) throw new Error("Codex 入口未在当前安装中找到");
     const result = await this.selectAgentEntry("codex", entry);
     this.#applyAgentOverrides({ codex: "" });
     this.#entrySettings.codexEntry = result.entry;
+    if (this.#desired) {
+      this.#desired.codexEntry = result.entry;
+      if (this.#desired.agentEntryOverrides) delete this.#desired.agentEntryOverrides.codex;
+    }
     this.#emit({ event: "agentInstalled", kind: "codex", ...result });
     return result;
   }
@@ -1863,7 +2000,6 @@ export class DesktopRuntime {
 
   async installAll(action: string): Promise<{ succeeded: number; failures: string[]; warnings: string[]; cancelled: boolean }> {
     if (!["install", "update"].includes(action)) throw new Error("未知安装操作");
-    if (this.#desired) throw new Error("请先暂停 Host，再安装或更新 Agent");
     this.#batchCancelled = false;
     await this.readAgentEnablement();
     const targets: string[] = (["pi", "codex", "dsh"] as const).flatMap(kind => {
@@ -2295,6 +2431,7 @@ export class DesktopRuntime {
   #dispose(): Promise<void> {
     // HOST-DESKTOP-CANCEL-01: revoke every lifecycle before the first await. A
     // slow service drain cannot leave a Desktop launch or native probe authorized.
+    this.#codexReloadPending = false;
     this.#codexPending = undefined;
     const prepare = this.#codexPrepare; this.#codexPrepare = undefined; prepare?.abort();
     const service = this.#service; this.#service = undefined;

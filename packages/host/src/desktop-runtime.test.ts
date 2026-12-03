@@ -654,8 +654,8 @@ if (process.argv.includes('--login')) {
       expect(events).toContainEqual({ event: "state", state: "connected" });
       const { revision } = await runtime.readAgentEnablement();
       await runtime.setAgentEnablement({ kind: "pi", enabled: true, expectedRevision: revision });
-      await expect(runtime.install("pi")).rejects.toThrow("请先暂停 Host");
-      await expect(runtime.installAll("update")).rejects.toThrow("请先暂停 Host");
+      expect(await runtime.installAll("update")).toEqual({ succeeded: 0, failures: [], warnings: [], cancelled: false });
+      await expect(runtime.renameHost("another")).rejects.toThrow("请先暂停连接");
       const pair = await runtime.pair() as { qr: string; expiresAt: number };
       expect(pair.qr).toMatch(/^data:image\/png;base64,/);
       expect(pair.expiresAt).toBeGreaterThan(Date.now());

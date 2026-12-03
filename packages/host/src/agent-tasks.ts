@@ -27,3 +27,12 @@ export function mergeAgentTaskInventory(
   }
   return agentTaskInventory(previous?.items ?? incoming.items, "unknown");
 }
+
+const inactiveTaskStatuses = new Set<AgentTask["status"]>(["idle", "completed", "failed", "killed"]);
+
+/** Whether a session has any in-flight or unconfirmed background subagent or command. */
+export function hasActiveAgentTasks(inventory: AgentTaskInventory | undefined): boolean {
+  if (!inventory) return false;
+  return inventory.truncated || inventory.items.some(item => !inactiveTaskStatuses.has(item.status));
+}
+

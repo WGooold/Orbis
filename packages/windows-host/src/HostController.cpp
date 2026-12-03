@@ -584,7 +584,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -671,7 +671,6 @@ QString HostController::connectionBlockReason() const {
     if (m_activationIO > 0) return m_systemAuthorizationWait ? "正在等待系统授权" : "正在读取激活信息";
     if (m_relaySelectionPending) return "正在切换中继服务器";
     if (!activated()) return "请先激活这台电脑";
-    if (agentInstalling()) return "正在安装 Agent，完成后会自动连接";
     return {};
 }
 QStringList HostController::checkingProviderIds() const {
@@ -1231,7 +1230,7 @@ QJsonObject HostController::agentSettings() const {
 void HostController::startHost() {
     // HOST-LIVE-02: late change continuations must not claim a restart while
     // command() rejects new work for exit; cleanup failure must remain recoverable.
-    if (m_exiting || m_shutdown || !activated() || !m_bridgeReady || m_desiredRunning || agentInstalling() || m_activationIO > 0 || m_relaySelectionPending) return;
+    if (m_exiting || m_shutdown || !activated() || !m_bridgeReady || m_desiredRunning || m_activationIO > 0 || m_relaySelectionPending) return;
     m_desiredRunning = true; m_resumePending = false; m_state = "connecting"; m_settings.setValue("runHost", true);
     auto params = agentSettings(); params.insert("relayUrl", relayUrl()); params.insert("credential", m_credential); params.insert("codexEnabled", codexEnabled());
     params.insert("dshEnabled", dshEnabled()); params.insert("piIntegrationEnabled", piIntegrationEnabled());
@@ -1711,19 +1710,17 @@ void HostController::detectAgents(bool checkLatest) {
     command("detect", params, [this](const QJsonValue &value) { m_agents = value.toArray().toVariantList(); emit changed(); });
 }
 void HostController::updateAgent(const QString &kind) {
-    if (!m_bridgeReady || busy()) return;
+    if (!m_bridgeReady || agentInstalling()) return;
     m_agentInstallKind = kind; m_agentInstallStage = "queued"; m_agentInstallVersion = kind == "claude" ? "" : "latest"; emit changed();
-    // HOST-LIVE-01: installs need the Agent's files released, so a running Host pauses for them and resumes after.
-    pauseForChange();
     command("updateAgent", {{"kind", kind}}, [this, kind](const QJsonValue &value) {
         const auto result = value.toObject();
         if (kind != "claude") { m_settings.setValue(kind + "Entry", result.value("entry").toString()); m_settings.sync(); }
         const auto warning = result.value("restartWarning").toString();
+        const auto deferred = result.value("deferredRestart").toBool();
         m_agentInstallStage = warning.isEmpty() ? "done" : "restartFailed"; clearDownload(); m_agentInstallVersion = result.value("version").toString();
-        setMessage(kind == "claude" ? "Claude Code 已更新到最新版本 " + result.value("version").toString() + "。请重新打开 Claude Code 会话。" : warning.isEmpty() ? kind + " " + result.value("version").toString() + " 已更新到最新版本" +
-            (result.value("restarted").toBool() ? "，后台已自动重启。请从 Host 重新打开网页。" : "") : warning); detectAgents();
+        setMessage(kind == "claude" ? "Claude Code 已更新到最新版本 " + result.value("version").toString() + "。运行中会话不受影响，新开的会话将使用新版本。" : warning.isEmpty() ? kind + " " + result.value("version").toString() + " 已更新到最新版本" +
+            (deferred ? "，当前后台任务继续运行，空闲后自动切换新版本。" : result.value("restarted").toBool() ? "，后台已自动重启。请从 Host 重新打开网页。" : "") : warning); detectAgents();
     });
-    if (m_resumePending) afterQueuedCommands([this] { resumeAfterChange(); });
 }
 void HostController::cancelInstall() {
     if (!agentInstalling() || m_agentInstallStage == "cancelling" || m_agentInstallStage == "restarting") return;
@@ -1731,9 +1728,8 @@ void HostController::cancelInstall() {
     command("cancelInstall");
 }
 void HostController::installAllAgents(const QString &action) {
-    if (!m_bridgeReady || busy()) return;
+    if (!m_bridgeReady || agentInstalling()) return;
     m_agentInstallStage = "queued"; emit changed();
-    pauseForChange();
     command("installAll", {{"action", action}}, [this](const QJsonValue &value) {
         const auto result = value.toObject();
         const auto failures = result.value("failures").toArray().toVariantList();
@@ -1745,11 +1741,13 @@ void HostController::installAllAgents(const QString &action) {
         setMessage(QString("%1：成功 %2 项，失败 %3 项%4").arg(m_agentInstallStage == "cancelled" ? "批量操作已取消" : "批量操作完成").arg(result.value("succeeded").toInt()).arg(failures.size()).arg(details.isEmpty() ? "" : "\n" + details.join('\n')));
         detectAgents();
     });
-    if (m_resumePending) afterQueuedCommands([this] { resumeAfterChange(); });
 }
 void HostController::activateInstallation(const QString &kind, const QString &id) {
+    if (!m_bridgeReady || agentInstalling()) return;
     command("activateInstallation", {{"kind", kind}, {"id", id}}, [this](const QJsonValue &value) {
-        setMessage("已切换到 Agent " + value.toObject().value("version").toString()); detectAgents();
+        const auto result = value.toObject();
+        const auto deferred = result.value("deferredRestart").toBool();
+        setMessage("已切换到 Agent " + result.value("version").toString() + (deferred ? "，当前后台任务继续运行，空闲后自动生效。" : "")); detectAgents();
     });
 }
 void HostController::piCommand(const QString &action) {
@@ -1774,8 +1772,7 @@ void HostController::setOpenCodeTuiTabs(bool enabled) {
     });
 }
 void HostController::selectAgentEntry(const QString &kind, const QString &entry) {
-    if (!m_bridgeReady || busy() || !manualCliKinds.contains(kind)) return;
-    pauseForChange();
+    if (!m_bridgeReady || agentInstalling() || activityKinds().contains("agentEntry") || !manualCliKinds.contains(kind)) return;
     command("selectAgentEntry", {{"kind", kind}, {"entry", entry}}, [this, kind](const QJsonValue &value) {
         const auto selected = value.toObject().value("entry");
         if (!selected.isString()) { emit agentEntryFinished(kind, "无法确认所选路径"); return; }
@@ -1787,12 +1784,13 @@ void HostController::selectAgentEntry(const QString &kind, const QString &entry)
         emit agentEntryFinished(kind, {});
         detectAgents();
     });
-    if (m_resumePending) afterQueuedCommands([this] { resumeAfterChange(); });
 }
 void HostController::selectCodexEntry(const QString &entry) {
+    if (!m_bridgeReady || agentInstalling()) return;
     command("selectCodexEntry", {{"entry", entry}}, [this](const QJsonValue &value) {
-        m_settings.setValue("codexEntry", value.toObject().value("entry").toString()); m_settings.sync();
-        setMessage("已切换到 Codex " + value.toObject().value("version").toString()); detectAgents();
+        const auto result = value.toObject();
+        m_settings.setValue("codexEntry", result.value("entry").toString()); m_settings.sync();
+        setMessage("已切换到 Codex " + result.value("version").toString() + (result.value("deferredRestart").toBool() ? "，当前后台任务继续运行，空闲后自动生效。" : "")); detectAgents();
     });
 }
 static bool isNativeProviderKind(const QString &kind) {

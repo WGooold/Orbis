@@ -2330,7 +2330,7 @@ ApplicationWindow {
                             }
                             ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(6) }
                             ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
-                            ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent; onClicked: window.showAgentBatch() }
+                            ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent && !host.agentInstalling; onClicked: window.showAgentBatch() }
                         }
                         Hint { visible: host.bridgeReady && !window.agentRows.length; text: "无法读取 Agent 设置，请检查 Host 状态目录后重启 Host。"; Layout.fillWidth: true }
                         RowLayout {
@@ -4131,9 +4131,10 @@ ApplicationWindow {
         objectName: "agentEntryDialog"
         property string kind: ""
         property string error: ""
+        readonly property bool saving: window.activityKinds.indexOf("agentEntry") >= 0
         title: "指定 " + window.agentName(kind) + " 路径"
         anchors.centerIn: parent; modal: true; width: 540
-        closePolicy: window.activityKinds.indexOf("agentEntry") >= 0 ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        closePolicy: saving ? Popup.NoAutoClose : Popup.CloseOnEscape | Popup.CloseOnPressOutside
         onOpened: agentEntryPath.forceActiveFocus()
         Connections {
             target: host
@@ -4149,30 +4150,29 @@ ApplicationWindow {
                 readonly property string cli: agentEntryDialog.kind
                 text: "在终端运行 " + (Qt.platform.os === "windows" ? "where.exe " : "command -v ") + cli + "，粘贴返回的 CLI 绝对路径。"
             }
-            Field { id: agentEntryPath; objectName: "agentEntryPath"; Layout.fillWidth: true; marksProviderDirty: false; placeholderText: "CLI 绝对路径"; enabled: !host.busy; onTextEdited: agentEntryDialog.error = "" }
+            Field { id: agentEntryPath; objectName: "agentEntryPath"; Layout.fillWidth: true; marksProviderDirty: false; placeholderText: "CLI 绝对路径"; enabled: !agentEntryDialog.saving && !host.agentInstalling; onTextEdited: agentEntryDialog.error = "" }
             Hint { visible: !!agentEntryDialog.error; text: agentEntryDialog.error; Layout.fillWidth: true; color: Theme.warning }
-            Hint { visible: host.desiredRunning; text: "应用时会短暂断开 Host。"; Layout.fillWidth: true }
         }
         footer: SoftDialogActions {
             Item { Layout.fillWidth: true }
-            ActionButton { text: "恢复自动检测"; visible: !!host.agentEntryOverrides[agentEntryDialog.kind]; enabled: host.bridgeReady && !host.busy; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, "") } }
-            ActionButton { text: "取消"; enabled: !host.busy; onClicked: agentEntryDialog.close() }
-            ActionButton { text: "验证并保存"; primary: true; enabled: host.bridgeReady && !host.busy && !!agentEntryPath.text.trim(); loading: window.activityKinds.indexOf("agentEntry") >= 0; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, agentEntryPath.text.trim()) } }
+            ActionButton { text: "恢复自动检测"; visible: !!host.agentEntryOverrides[agentEntryDialog.kind]; enabled: host.bridgeReady && !agentEntryDialog.saving && !host.agentInstalling; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, "") } }
+            ActionButton { text: "取消"; enabled: !agentEntryDialog.saving; onClicked: agentEntryDialog.close() }
+            ActionButton { text: "验证并保存"; primary: true; enabled: host.bridgeReady && !agentEntryDialog.saving && !host.agentInstalling && !!agentEntryPath.text.trim(); loading: agentEntryDialog.saving; onClicked: { agentEntryDialog.error = ""; host.selectAgentEntry(agentEntryDialog.kind, agentEntryPath.text.trim()) } }
         }
     }
     SoftDialog {
         id: installDialog; objectName: "agentInstallDialog"; title: (window.installAgentData.installed ? "更新 " : "安装 ") + window.agentName(window.installKind) + " 到最新版本"; anchors.centerIn: parent; modal: true; width: 540
-        footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { objectName: "confirmAgentInstall"; text: (window.installAgentData.installed ? "更新" : "安装") + (host.desiredRunning ? "并重新连接" : "到最新版本"); enabled: !host.busy; primary: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: installDialog.accept(); onRejected: installDialog.reject() }
+        footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { objectName: "confirmAgentInstall"; text: (window.installAgentData.installed ? "更新" : "安装") + "到最新版本"; enabled: !host.agentInstalling; primary: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: installDialog.accept(); onRejected: installDialog.reject() }
         ColumnLayout { width: parent.width; spacing: 12
             Hint { text: "当前 " + (window.installAgentData.version || "未安装") + "，目标 " + (window.installAgentData.recommendedVersion || window.installAgentData.latestVersion || "最新兼容版本"); Layout.fillWidth: true }
             Hint { visible: !!window.installAgentData.compatibilityNote; text: window.installAgentData.compatibilityNote || ""; Layout.fillWidth: true }
-            Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "手机上 " + host.runtimeCount + " 个会话会暂时断开"; Layout.fillWidth: true; color: Theme.warning }
+            Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "当前连接与运行中的后台任务不会中断"; Layout.fillWidth: true }
         }
         onAccepted: host.updateAgent(window.installKind)
     }
     SoftDialog {
         id: batchInstallDialog; title: "全部更新到最新版本"; anchors.centerIn: parent; modal: true; width: 540
-        footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { text: host.desiredRunning ? "全部更新并重新连接" : "全部更新到最新版本"; primary: true; enabled: !host.busy; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: batchInstallDialog.accept(); onRejected: batchInstallDialog.reject() }
+        footer: SoftDialogButtons { ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole } ActionButton { text: "全部更新到最新版本"; primary: true; enabled: !host.agentInstalling; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole } onAccepted: batchInstallDialog.accept(); onRejected: batchInstallDialog.reject() }
         ColumnLayout { width: parent.width; spacing: 12
             Repeater {
                 model: window.batchAgentTargets()
@@ -4183,7 +4183,7 @@ ApplicationWindow {
                     Layout.fillWidth: true
                 }
             }
-            Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "手机上 " + host.runtimeCount + " 个会话会暂时断开"; Layout.fillWidth: true; color: Theme.warning }
+            Hint { visible: host.desiredRunning && host.runtimeCount > 0; text: "当前连接与运行中的后台任务不会中断"; Layout.fillWidth: true }
         }
         onAccepted: host.installAllAgents("update")
     }

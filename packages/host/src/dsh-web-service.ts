@@ -10,6 +10,8 @@ import { dshPackageEntry, record, resolveDshCommand } from "./dsh-client.js";
 import type { PiCommand } from "./spawner.js";
 import { dshWebLaunchEnvironment } from "./dsh-web-provider.js";
 import { agentInvocation, stopAgentProcess } from "./agent-command.js";
+import { DshWebClient } from "./dsh-web-client.js";
+import { listeningPids, processTable, processTree, stopOwnedProcesses } from "./owned-processes.js";
 
 export interface DshWebService {
   /** Private launch URL, including the process token. Never include it in logs. */
@@ -107,6 +109,27 @@ export async function findDshWebService(env: NodeJS.ProcessEnv = process.env): P
   return current ? handle(current.url, current.cli) : undefined;
 }
 
+/** Check whether a running local DSH Web service currently has any active turn before restarting it. */
+export async function isDshWebServiceBusy(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  let service: DshWebService | undefined;
+  try { service = await findDshWebService(env); }
+  catch { return false; }
+  if (!service) return false;
+  try {
+    const client = await DshWebClient.connect({ url: service.url, env, ...(service.cli ? { cli: service.cli } : {}), timeoutMs: 3_000 });
+    try {
+      if (typeof client.request !== "function") return false;
+      const list = record(await client.request("session/list", { _request: {} }));
+      const items = Array.isArray(list.items) ? list.items : Array.isArray(list.sessions) ? list.sessions : [];
+      return items.some(item => record(item).running === true);
+    } finally {
+      await client.stop();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /** Reuse a normal authenticated Web endpoint before starting one persistent local service. */
 export async function ensureDshWebService(env: NodeJS.ProcessEnv = process.env, options: Options = {}): Promise<DshWebService> {
   if (env.ORBIS_DSH_WEB_URL?.trim()) {
@@ -155,19 +178,32 @@ export async function restartDshWebServiceAfterUpdate(env: NodeJS.ProcessEnv, cl
     const port = Number(new URL(current.url).port || "80");
     // Authentication identifies the service; its listening socket also has to belong to this PID.
     // Never kill a recycled descriptor PID, another Host, or an externally started Web service.
-    if (process.platform !== "win32" || current.pid === process.pid) throw new Error("无法安全识别 DeepSeek Web 进程，请手动重启");
-    const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      `$owners = Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess; `
-      + `foreach ($owner in $owners) { $ancestor = [int]$owner; $seen = @{}; `
-      + `while ($ancestor -gt 0 -and !$seen.ContainsKey($ancestor)) { $seen[$ancestor] = $true; Write-Output $ancestor; `
-      + `$item = Get-CimInstance Win32_Process -Filter "ProcessId=$ancestor" -ErrorAction Stop; $ancestor = [int]$item.ParentProcessId } }`],
-    { windowsHide: true, timeout: 10_000 });
-    if (!stdout.trim().split(/\s+/).includes(String(current.pid))) throw new Error("DeepSeek Web 进程记录已失效，请手动重启");
-    onStage?.("stopping");
-    // The recorded root may now be a package-manager launcher. Its authenticated
-    // listening descendant must be in that exact tree before terminating it.
-    await execute(join(env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(current.pid), "/T", "/F"],
+    if (current.pid === process.pid || current.pid === process.ppid) throw new Error("无法安全识别 DeepSeek Web 进程，请手动重启");
+    if (process.platform === "win32") {
+      const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+        `$owners = Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction Stop | Select-Object -ExpandProperty OwningProcess; `
+        + `foreach ($owner in $owners) { $ancestor = [int]$owner; $seen = @{}; `
+        + `while ($ancestor -gt 0 -and !$seen.ContainsKey($ancestor)) { $seen[$ancestor] = $true; Write-Output $ancestor; `
+        + `$item = Get-CimInstance Win32_Process -Filter "ProcessId=$ancestor" -ErrorAction Stop; $ancestor = [int]$item.ParentProcessId } }`],
       { windowsHide: true, timeout: 10_000 });
+      if (!stdout.trim().split(/\s+/).includes(String(current.pid))) throw new Error("DeepSeek Web 进程记录已失效，请手动重启");
+      onStage?.("stopping");
+      // The recorded root may now be a package-manager launcher. Its authenticated
+      // listening descendant must be in that exact tree before terminating it.
+      await execute(join(env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/PID", String(current.pid), "/T", "/F"],
+        { windowsHide: true, timeout: 10_000 });
+    } else {
+      const rows = await processTable();
+      const root = rows.find(row => row.pid === current.pid);
+      if (!root) throw new Error("DeepSeek Web 进程记录已失效，请手动重启");
+      const tree = processTree(rows, root);
+      const listeners = await listeningPids(port);
+      if (!listeners.some(pid => tree.some(row => row.pid === pid))) {
+        throw new Error("DeepSeek Web 进程记录已失效，请手动重启");
+      }
+      onStage?.("stopping");
+      await stopOwnedProcesses(tree);
+    }
     const stoppedBy = Math.min(deadline, Date.now() + 10_000);
     while ((alive(current.pid) || await existsPort(port)) && Date.now() < stoppedBy) await delay(100);
     if (alive(current.pid) || await existsPort(port)) throw new Error("DeepSeek Web 尚未退出或端口未释放，请稍后重试");

@@ -35,6 +35,7 @@ import { orbisEnvironment, messageInputDecision, canDispatchMessage, inputMutati
 import { ToolContentCapture, ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import { CodexToolContentReader } from "./codex-tool-content-reader.js";
 import { CodexAgentTasks, codexChildThread } from "./codex-agent-tasks.js";
+import { hasActiveAgentTasks } from "./agent-tasks.js";
 import { CodexTaskRegistry } from "./codex-task-registry.js";
 import { readCodexTurnConfiguration } from "./codex-turn-configuration.js";
 import { codexToolContents, codexToolContentText, codexToolSummary, isCodexToolItem as isToolItem,
@@ -706,6 +707,15 @@ export class CodexRuntime implements AgentBackend {
     this.#catalogConnection = randomUUID();
     this.#attachServer(server);
     this.markStarted();
+  }
+
+  isIdleForReload(): boolean {
+    return !isDesktopAppServer(this.#server)
+      && this.#activating === 0
+      && this.#permissionUpdates.size === 0
+      && this.#terminalConnections.size === 0
+      && ![...this.#threads.values()].some(thread =>
+        this.#statusOf(thread) !== "idle" || thread.queue.length > 0 || hasActiveAgentTasks(thread.tasks.snapshot()));
   }
 
   async stop(): Promise<void> {

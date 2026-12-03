@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureDshWebService, findDshWebService, restartDshWebServiceAfterUpdate, validateDshWebUrl } from "./dsh-web-service.js";
+import { processTable } from "./owned-processes.js";
 
+const canInspectProcesses = process.platform === "win32" || await processTable().then(() => true, () => false);
 const token = "test-launch-token-with-enough-characters";
 const directories: string[] = [];
 const servers: Server[] = [];
@@ -217,7 +219,7 @@ describe("shared DSH Web lifecycle", () => {
     await expect(readFile(join(directory, "cache", "orbis-web.json.lock"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it.runIf(process.platform === "win32")("restarts an owned service on its original port with the updated CLI and serializes concurrent reuse", async () => {
+  it.runIf(canInspectProcesses)("restarts an owned service on its original port with the updated CLI and serializes concurrent reuse", async () => {
     const directory = await home();
     const env = { ...process.env, DSH_HOME: directory, ORBIS_DSH_WEB_URL: "" };
     const original = await ensureDshWebService(env, { cli: cli(), port: 0 });
@@ -228,6 +230,7 @@ describe("shared DSH Web lifecycle", () => {
     await writeFile(join(directory, "sessions", "retained.jsonl"), "existing history");
     const updatedCli = cli("updated-launch-token-with-enough-characters");
     const restarting = restartDshWebServiceAfterUpdate(env, updatedCli);
+    restarting.catch(() => {});
     // Attaching during restart must wait for the fresh descriptor, not return the soon-to-exit process.
     for (let attempt = 0; attempt < 100; attempt++) {
       if (await readFile(`${path}.lock`).then(() => true, () => false)) break;

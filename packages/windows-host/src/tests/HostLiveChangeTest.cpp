@@ -69,7 +69,10 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "hermes.remote.save") return out({ id, result: { source: "file", host: params.host, port: params.port, profile: params.profile } });
   if (method === "selectAgentEntry") return out({ id, result: { entry: params.entry, version: "2.1.322" } });
   if (method === "detect") return out({ id, result: [] });
-  if (method === "updateAgent") return out({ id, result: { entry: "/fixture/pi", version: "9.9.9" } });
+  if (method === "updateAgent") {
+    const deferred = fs.existsSync(path.join(__dirname, "defer-updateAgent"));
+    return out({ id, result: { entry: "/fixture/" + params.kind, version: "9.9.9", ...(deferred ? { deferredRestart: true } : {}) } });
+  }
   out({ id, result: {} });
 });
 )JS");
@@ -94,7 +97,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         clearMethods(root);
     }
     static void settle(HostController &host) {
-        QTRY_VERIFY_WITH_TIMEOUT(!host.busy() && !host.resumePending(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!host.busy() && !host.resumePending() && !host.agentInstalling() && !host.activityKinds().contains("agentEntry"), 10000);
     }
     std::unique_ptr<QTemporaryDir> m_root;
     std::unique_ptr<HostController> m_host;
@@ -323,14 +326,15 @@ rl.on('line', line => {
     }
 
     // HOST-CLI-DISCOVERY-01: a rejected path keeps the previous choice; a
-    // successful path/reset survives the pause → change → resume boundary.
+    // successful path/reset applies online without disconnecting the running Host.
     void manualEntryIsSavedOnlyOnVerifiedReply() {
         auto &host = *m_host;
         connectHost(host, root());
         QSignalSpy result(&host, &HostController::agentEntryFinished);
         host.selectAgentEntry("codex", "/fixture/custom cli/codex");
         settle(host);
-        QCOMPARE(methods(root()), QStringList({"stop", "selectAgentEntry", "start"}));
+        QCOMPARE(methods(root()), QStringList({"selectAgentEntry"}));
+        QCOMPARE(host.state(), QString("connected"));
         QCOMPARE(host.agentEntryOverrides().value("codex").toString(), QString("/fixture/custom cli/codex"));
         QCOMPARE(result.count(), 1);
         QVERIFY(result.first().at(1).toString().isEmpty());
@@ -551,12 +555,15 @@ rl.on('line', line => {
         QFETCH(QString, kind);
         auto &host = *m_host;
         connectHost(host, root());
+        host.receiveLine({{"event", "status"}, {"runtimeCount", 3}});
         if (fails) { QFile marker(root() + "/packages/host/dist/fail-updateAgent"); QVERIFY(marker.open(QIODevice::WriteOnly)); }
         host.updateAgent(kind);
-        QVERIFY(host.resumePending()); QVERIFY(!host.desiredRunning());
+        QVERIFY(!host.resumePending()); QVERIFY(host.desiredRunning()); QVERIFY(!host.busy());
+        QCOMPARE(host.runtimeCount(), 3);
         settle(host);
-        QCOMPARE(methods(root()), QStringList({"stop", "updateAgent", "start"}));
-        QTRY_COMPARE(host.state(), QString("connected"));
+        QCOMPARE(methods(root()), QStringList({"updateAgent"}));
+        QCOMPARE(host.state(), QString("connected"));
+        QCOMPARE(host.runtimeCount(), 3);
         QVERIFY(host.desiredRunning());
         QCOMPARE(host.agentInstallStage(), QString(fails ? "error" : "done"));
         // HOST-CLAUDE-UPDATE-02: the core now verifies that the original launcher
@@ -564,6 +571,15 @@ rl.on('line', line => {
         if (kind == "claude") {
             QVERIFY(!host.m_settings.contains("claudeEntry"));
             if (!fails) QVERIFY(host.message().contains("已更新到最新版本 9.9.9"));
+        } else if (!fails) {
+            clearMethods(root());
+            QFile defer(root() + "/packages/host/dist/defer-updateAgent");
+            QVERIFY(defer.open(QIODevice::WriteOnly)); defer.close();
+            host.updateAgent("dsh");
+            settle(host);
+            QCOMPARE(methods(root()), QStringList({"updateAgent"}));
+            QVERIFY(host.message().contains("当前后台任务继续运行"));
+            QVERIFY(defer.remove());
         }
     }
     // Latest query errors remain independent of a working installation. A core
@@ -593,7 +609,7 @@ rl.on('line', line => {
         settle(host);
         host.restartDshServer();
         settle(host);
-        QCOMPARE(methods(root()), QStringList({"stop", "installAll", "start", "stop", "restartDshServer", "start"}));
+        QCOMPARE(methods(root()), QStringList({"installAll", "stop", "restartDshServer", "start"}));
         QTRY_COMPARE(host.state(), QString("connected"));
     }
     void pausedHostStaysPaused() {
@@ -690,7 +706,7 @@ rl.on('line', line => {
         QCOMPARE(host.connectionBlockReason(), QString("正在切换中继服务器"));
         host.m_relaySelectionPending = false;
         host.m_agentInstallStage = "downloading";
-        QCOMPARE(host.connectionBlockReason(), QString("正在安装 Agent，完成后会自动连接"));
+        QCOMPARE(host.connectionBlockReason(), QString());
         host.m_agentInstallStage.clear();
         QCOMPARE(host.connectionBlockReason(), QString());
 

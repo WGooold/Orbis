@@ -147,6 +147,10 @@ export class DshAcpRuntime implements AgentBackend {
   isReady(): boolean { return this.#ready; }
   ownsRuntime(runtimeId: string): boolean { return this.#sessions.has(runtimeId); }
   directoryEntries(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => this.#metadata(session)); }
+  hasActiveWork(): Promise<boolean> {
+    return Promise.resolve(this.#activating.size > 0 || this.#approvals.size > 0
+      || [...this.#sessions.values()].some(session => session.running || session.closing));
+  }
   announce(): void {
     for (const session of this.#sessions.values()) session.notifications.announce();
     for (const session of this.#sessions.values()) {
@@ -639,6 +643,7 @@ type DshImplementation = AgentBackend & {
   onArchiveChange?: ((sessionId: string, archived: boolean) => void) | undefined;
   onDiagnostic?: ((event: DshWebTransportDiagnostic) => void) | undefined;
   announce?: () => void;
+  hasActiveWork?: () => Promise<boolean>;
   assertProviderSwitchReady?: () => void | Promise<void>;
   reloadProviderConfiguration?: (env: NodeJS.ProcessEnv, live?: boolean) => Promise<void>;
 };
@@ -755,6 +760,7 @@ export class DshRuntime implements AgentBackend {
       : Promise.resolve({ binding: "dsh-acp", defaults: {}, models: [], permissions: [],
         notice: "此 ACP 版本在创建会话后提供配置选项；可先启动空会话，再选择模型和思考深度。" });
   }
+  hasActiveWork(): Promise<boolean> { return this.#implementation.hasActiveWork?.() ?? Promise.resolve(false); }
   async assertProviderSwitchReady(): Promise<void> { await this.#implementation.assertProviderSwitchReady?.(); }
   async reloadProviderConfiguration(env: NodeJS.ProcessEnv, live = false): Promise<void> {
     if (this.#implementation.reloadProviderConfiguration) {
