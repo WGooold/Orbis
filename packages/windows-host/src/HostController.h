@@ -376,6 +376,7 @@ public:
     Q_INVOKABLE void updateSharedWorkspace(const QString &rootId, const QVariantMap &patch);
     Q_INVOKABLE void removeSharedWorkspace(const QString &rootId);
     Q_INVOKABLE void clearSharedWorkspaceError();
+    Q_INVOKABLE void openSharedWorkspacePath(const QString &path);
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -430,6 +431,7 @@ private:
     friend class HostLiveChangeTest;
     friend class OverviewRowHoverTest;
     friend class OrbisBotDesktopTest;
+    friend class SharedWorkspaceDesktopTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;

@@ -2925,3 +2925,13 @@ void HostController::clearSharedWorkspaceError() {
     m_sharedWorkspaceError.clear();
     emit sharedWorkspacesChanged();
 }
+void HostController::openSharedWorkspacePath(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return;
+    if (!QFileInfo::exists(trimmed)) {
+        m_sharedWorkspaceError = "目录不存在或不可访问：" + trimmed;
+        emit sharedWorkspacesChanged();
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(trimmed));
+}

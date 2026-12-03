@@ -239,6 +239,10 @@ if(BUILD_TESTING)
   target_link_libraries(orbis-bot-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME orbis-bot-desktop COMMAND orbis-bot-desktop-test -o -,txt)
 
+  qt_add_executable(shared-workspace-desktop-test src/tests/SharedWorkspaceDesktopTest.cpp)
+  target_link_libraries(shared-workspace-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
+  add_test(NAME shared-workspace-desktop COMMAND shared-workspace-desktop-test -o -,txt)
+
   qt_add_executable(tray-resource-menu-test src/tests/TrayResourceMenuTest.cpp)
   target_link_libraries(tray-resource-menu-test PRIVATE ${_standard_controller} Qt6::Test)
   add_test(NAME tray-resource-menu COMMAND tray-resource-menu-test -o -,txt)
@@ -247,6 +251,6 @@ if(BUILD_TESTING)
   set_tests_properties(
     host-exit installer-update diagnostic-log motion-text action-button
     provider-model registration-input overview-row-hover mobile-download-layout
-    github-star host-update-prompt orbis-bot-desktop
+    github-star host-update-prompt orbis-bot-desktop shared-workspace-desktop
     PROPERTIES RESOURCE_LOCK gui_window)
 endif()

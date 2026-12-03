@@ -3727,7 +3727,9 @@ ApplicationWindow {
                         active: window.page === 7
                         visible: window.page === 7
                         Layout.fillWidth: true
-                        sourceComponent: SharedWorkspacePane {}
+                        sourceComponent: SharedWorkspacePane {
+                            controller: host
+                        }
                     }
 
                     Loader {
