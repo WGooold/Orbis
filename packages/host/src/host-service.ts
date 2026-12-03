@@ -3311,17 +3311,32 @@ export class HostService {
         }
         if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
         const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
-        const act = await backend.activate(
-          target.type === "new" ? { type: "new", cwd: target.cwd } : { type: "resume", sessionId: target.sessionId },
-          { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode, ...(configuration ? { configuration } : {}) },
-        );
+        const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
+        const effectiveSpawnMode = kind === "codex" && spawnMode === "auto" ? "headless" : spawnMode;
+        let act: BackendActivation;
+        try {
+          act = await backend.activate(
+            activateTarget,
+            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(configuration ? { configuration } : {}) },
+          );
+        } catch (error) {
+          const canFallbackHeadless = effectiveSpawnMode === "tui" && kind !== "claude"
+            && error instanceof ActivationError && error.code === "spawn_failed";
+          if (!canFallbackHeadless) throw error;
+          this.#options.log?.(`Bot ${kind} TUI 启动失败，自动回退无头模式：${describeError(error)}`);
+          act = await backend.activate(
+            activateTarget,
+            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: "headless", ...(configuration ? { configuration } : {}) },
+          );
+        }
         this.#invalidateCatalog();
         const found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
-        if (prompt && found?.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
+        if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
+        if (prompt && found.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
         return {
           agentKind: kind,
-          sessionId: found?.sessionId ?? act.sessionId ?? null,
-          runtimeId: found?.runtimeId ?? null,
+          sessionId: found.sessionId ?? act.sessionId ?? null,
+          runtimeId: found.runtimeId,
         };
       },
       onChanged: snapshot => this.#broadcastBotSnapshot(snapshot),

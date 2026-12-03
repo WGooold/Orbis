@@ -730,6 +730,7 @@ data class RemoteState(
     val supportsHostBot: Boolean = false,
     val botSnapshot: HostBotSnapshotUi? = null,
     val botBusy: Boolean = false,
+    val botError: String? = null,
     val supportsHostResources: Boolean = false,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,
     val hostResourcesLoading: Boolean = false,

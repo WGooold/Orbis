@@ -327,4 +327,97 @@ describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
     expect((replayMsg["event"] as Record<string, unknown>)["type"]).toBe("command.result");
     expect(dispatchedCmds).toHaveLength(1);
   });
+
+  it("wakes Codex Bot in headless mode on auto and falls back to headless when tui terminal launch fails", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-e2e-codex-"));
+    tempDirs.push(stateDir);
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [{ deviceId: "dev-1", devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk), label: "Phone", createdAt: 1, revoked: false }],
+    });
+
+    const bot = new BotManager(stateDir);
+    await bot.warmup();
+
+    const activateCalls: Array<{ type: string; spawnMode?: string }> = [];
+    let codexOnline = false;
+    const codexThreadId = "01a23ab7-a0af-7e20-aaee-faa2c7f87145";
+    const codexRuntime = {
+      kind: "codex" as const,
+      runtimeId: "codex",
+      isReady: () => true,
+      markStarted: () => {},
+      seedDesktopThreads: () => {},
+      setEventSink: () => {},
+      setToolContentStore: () => {},
+      ownsRuntime: (id: string) => id === "codex" || id.startsWith("codex:"),
+      directoryEntries: () => codexOnline
+        ? [{
+            runtimeId: `codex:${codexThreadId}`,
+            name: "Codex",
+            cwd: join(stateDir, "bot", "home"),
+            hostname: "mac",
+            status: "idle" as const,
+            sessionId: codexThreadId,
+            sessionGraphSync: true,
+            sessionLeafId: null,
+          }]
+        : [],
+      catalog: async () => [],
+      activate: async (target: { type: string; sessionId?: string; cwd?: string }, context?: { spawnMode?: string }) => {
+        activateCalls.push({ type: target.type, ...(context?.spawnMode ? { spawnMode: context.spawnMode } : {}) });
+        if (context?.spawnMode === "tui") {
+          const { ActivationError } = await import("./spawner.js");
+          throw new ActivationError("spawn_failed", "无法打开 Codex 终端窗口：AppleScript denied");
+        }
+        codexOnline = true;
+        return { sessionId: codexThreadId, spawnMode: "headless" as const };
+      },
+      dispatchCommand: () => "handled" as const,
+    } as unknown as import("./codex-runtime.js").CodexRuntime;
+
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:1",
+      credential: "host-token",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      codexRuntime,
+      botManager: bot,
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("dev-1", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor((m) => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await phone.waitFor((m) => m.type === "device.ready" && Array.isArray(m["deviceFeatures"]) && (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT));
+
+    // Explicit tui mode fails terminal launch -> automatically falls back to headless without hanging
+    await bot.configure({ agentKind: "codex", spawnMode: "tui" });
+    phone.send({ type: "host.bot.open", requestId: "open-codex-tui" });
+    const openRes = RelayToDeviceMessageSchema.parse(await phone.waitFor((m) => m["requestId"] === "open-codex-tui"));
+    if (openRes.type !== "host.bot.result") throw new Error("expected host.bot.result");
+    expect(openRes.status).toBe("applied");
+    expect(openRes.activated?.runtimeId).toBe(`codex:${codexThreadId}`);
+    expect(activateCalls).toEqual([
+      { type: "new", spawnMode: "tui" },
+      { type: "new", spawnMode: "headless" },
+    ]);
+
+    // Auto mode directly uses headless for Codex Bot
+    codexOnline = false;
+    activateCalls.length = 0;
+    await bot.configure({ spawnMode: "auto" });
+    phone.send({ type: "host.bot.open", requestId: "open-codex-auto" });
+    const autoRes = RelayToDeviceMessageSchema.parse(await phone.waitFor((m) => m["requestId"] === "open-codex-auto"));
+    if (autoRes.type !== "host.bot.result") throw new Error("expected host.bot.result");
+    expect(autoRes.status).toBe("applied");
+    expect(autoRes.activated?.runtimeId).toBe(`codex:${codexThreadId}`);
+    expect(activateCalls).toEqual([{ type: "resume", spawnMode: "headless" }]);
+  });
 });

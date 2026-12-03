@@ -410,7 +410,10 @@ struct OrbisBotWorkspaceView: View {
 
     @ViewBuilder
     private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
-        let waking = store.botBusy || (store.connection == .secured && (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil)
+        let autoWakePending = store.connection == .secured && snap?.enabled == true &&
+            (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil &&
+            store.botError == nil && autoWokenSessionId != snap?.sessionId
+        let waking = store.botBusy || autoWakePending
         let trimmed = coldInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = store.connection == .secured && !store.botBusy && !trimmed.isEmpty && snap?.enabled != false
 
@@ -435,6 +438,28 @@ struct OrbisBotWorkspaceView: View {
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .multilineTextAlignment(.center)
+                } else if let err = store.botError, !err.isEmpty {
+                    OrbisBotGlyph(filled: false, size: 36)
+                        .foregroundStyle(palette.error)
+                    Text(err)
+                        .font(.orbisBody())
+                        .foregroundStyle(palette.error)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        store.openHostBot(prompt: nil) { rid in
+                            if let rid { store.selectRuntime(rid) }
+                        }
+                    } label: {
+                        Text(L10n.tr("重试"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 44)
+                            .neuSurface(inset: false, radius: OrbisRadius.control)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.connection != .secured || store.botBusy)
+                    .accessibilityIdentifier("orbis-bot-wake-retry")
                 } else {
                     OrbisBotGlyph(filled: false, size: 36)
                         .font(.system(size: 36))

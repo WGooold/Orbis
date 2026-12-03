@@ -445,10 +445,11 @@ final class OrbisStore: ObservableObject {
     var supportsHostBot: Bool { activeConnection.supportsHostBot }
     var botSnapshot: HostBotSnapshotUi? { activeConnection.botSnapshot }
     var botBusy: Bool { activeConnection.botBusy }
+    var botError: String? { activeConnection.botError }
     func refreshHostBot() { activeConnection.refreshHostBot() }
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) { activeConnection.openHostBot(prompt: prompt, completion: completion) }
-    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil) {
-        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation)
+    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil) {
+        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) { activeConnection.dismissHostBotItem(itemId: itemId, clearCompleted: clearCompleted) }

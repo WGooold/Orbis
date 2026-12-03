@@ -432,7 +432,7 @@ internal fun RemoteApp(
     }
     LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, addingHost, allDownloadsOpen, resourcesOpen) {
         if (homeTab == HomeTab.Bot && activeBotRuntime != null &&
-            state.selectedRuntimeId == null && state.selectedOfflineSessionId == null &&
+            (state.selectedRuntimeId == null || state.selectedRuntimeId !in state.runtimes) && state.selectedOfflineSessionId == null &&
             !addingHost && !allDownloadsOpen && !resourcesOpen
         ) {
             model.selectRuntime(activeBotRuntime.runtimeId)
@@ -443,7 +443,7 @@ internal fun RemoteApp(
         if (homeTab == HomeTab.Bot && nextTab != HomeTab.Bot && state.selectedRuntimeId == activeBotRuntime?.runtimeId) {
             model.selectRuntime(null)
         }
-        if (nextTab == HomeTab.Bot && activeBotRuntime != null && state.selectedRuntimeId == null && state.selectedOfflineSessionId == null) {
+        if (nextTab == HomeTab.Bot && activeBotRuntime != null && (state.selectedRuntimeId == null || state.selectedRuntimeId !in state.runtimes) && state.selectedOfflineSessionId == null) {
             model.selectRuntime(activeBotRuntime.runtimeId)
         }
         homeTab = nextTab
@@ -468,7 +468,7 @@ internal fun RemoteApp(
     }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
-    val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy)
+    val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy, botError = state.botError)
     val runtimeList: @Composable () -> Unit = {
         runtimeListStateHolder.SaveableStateProvider("runtime-list") {
             RuntimeListScreen(

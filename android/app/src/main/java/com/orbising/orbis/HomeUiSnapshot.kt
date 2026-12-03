@@ -48,7 +48,7 @@ internal class HomeUiWorker {
             unifiedCodexHistory = source.unifiedCodexHistory, supportedAgents = source.supportedAgents,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,
-            supportsHostBot = source.supportsHostBot, botSnapshot = source.botSnapshot, botBusy = source.botBusy,
+            supportsHostBot = source.supportsHostBot, botSnapshot = source.botSnapshot, botBusy = source.botBusy, botError = source.botError,
             sessionActivateRequests = source.sessionActivateRequests, ledger = OperationLedger(connection = source.ledger.connection, operations = source.ledger.operations.filter {
                 it.payload is LedgerPayload.Archive || it.payload is LedgerPayload.Quit
             }))

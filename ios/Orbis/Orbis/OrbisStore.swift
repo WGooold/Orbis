@@ -996,6 +996,7 @@ final class HostConnection: ObservableObject {
         }
     }
     @Published private(set) var botBusy = false
+    @Published private(set) var botError: String? = nil
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
@@ -1061,6 +1062,7 @@ final class HostConnection: ObservableObject {
         supportsHostBot = false
         botSnapshot = nil
         botBusy = false
+        botError = nil
         botOpenCallbacks.removeAll()
     }
     private var importDeliveryActive = false
@@ -4668,6 +4670,9 @@ final class HostConnection: ObservableObject {
             guard channel != nil else { return }
             let previousBot = botSnapshot
             botBusy = false
+            let status = message["status"] as? String
+            let errMessage = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            botError = status == "error" ? (errMessage?.isEmpty == false ? errMessage : L10n.tr("唤醒 Bot 失败，请重试")) : nil
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
                 botSnapshot = parsed
             }
@@ -4678,7 +4683,7 @@ final class HostConnection: ObservableObject {
                 selectedRuntimeId = nil
             }
             if let cb = botOpenCallbacks.removeValue(forKey: reqId) {
-                cb(act?.runtimeId ?? botSnapshot?.runtimeId)
+                cb(act?.runtimeId)
             }
         case "host.resources.snapshot":
             guard channel != nil else { return }
@@ -6062,10 +6067,12 @@ final class HostConnection: ObservableObject {
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
+        botError = nil
         let reqId = "host-bot-open:" + UUID().uuidString
         if let completion { botOpenCallbacks[reqId] = completion }
         if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt)) {
             botBusy = false
+            botError = L10n.tr("唤醒 Bot 请求未发送，请重试")
             botOpenCallbacks.removeValue(forKey: reqId)
         }
     }
