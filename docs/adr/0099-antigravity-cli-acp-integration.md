@@ -97,6 +97,12 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 - 保留 `provider.subscription` 的请求与响应格式；缓存旧能力的已协商客户端收到带原 `requestId` 的不支持响应。登录、ACP 会话和其他 Agent 的订阅配额行为不变。
 - 自动验证：[`host-service.test.ts`](../../packages/host/src/host-service.test.ts) 的加密供应商用例覆盖同版和 `v0.1.27` Relay 对照；AGY 拒绝旧请求，Claude 配额保留成功正对照。发布与用户验收：待完成。
 
+### AGY-19｜残留 Profile 锁回收与本机设置错误分类
+
+- `owner.lock` 记录所属 Host PID、唯一锁标识及未确认退出时的保留子进程 `childPid`。仅当锁文件不属于当前进程活动锁且对应进程确认不存在（`ESRCH`）时，通过独占 `.recover` 守卫重验并回收旧文本锁或已退出的保留子进程锁；存活进程继续受保护并返回 `profileBusy`。文件系统异常统一脱敏，不向外暴露本机路径。
+- 桌面私有桥将 `agy.setup.*` 异常映射为封闭状态码集合（`profileBusy`、`agentEnabled`、`loginBusy`、`cliMissing`、`cliIncompatible`、`loginStartFailed`、`loginExpired`、`invalidCode`、`invalid`、`rejected`、`unavailable`、`loginFailed`、`applyError`），Qt 按白名单接收错误码并展示对应本地原因，不传递原始异常正文。实现见 [`agy-client.ts`](../../packages/host/src/agy-client.ts)、[`agy-login.ts`](../../packages/host/src/agy-login.ts)、[`agy-setup-error.ts`](../../packages/host/src/agy-setup-error.ts)、[`desktop-bridge.ts`](../../packages/host/src/desktop-bridge.ts)、[`desktop-runtime.ts`](../../packages/host/src/desktop-runtime.ts)、[`HostController.cpp`](../../packages/windows-host/src/HostController.cpp)、[`Main.qml`](../../packages/windows-host/src/qml/Main.qml)。
+- 自动验证：[`agy-client.test.ts`](../../packages/host/src/agy-client.test.ts)、[`agy-login.test.ts`](../../packages/host/src/agy-login.test.ts)、[`agy-setup-error.test.ts`](../../packages/host/src/agy-setup-error.test.ts) 及 Qt [`HostLiveChangeTest.cpp`](../../packages/windows-host/src/tests/HostLiveChangeTest.cpp)、[`OverviewRowHoverTest.cpp`](../../packages/windows-host/src/tests/OverviewRowHoverTest.cpp) 通过。部署与用户验收：待完成。
+
 [acp]: https://antigravity.google/docs/ide/extensions/acp/
 [release]: https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.17
 [schema]: https://agentclientprotocol.com/protocol/schema

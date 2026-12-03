@@ -3,6 +3,7 @@ import { DesktopRuntime, type DesktopSettings } from "./desktop-runtime.js";
 import { ExtensionError } from "./extension-manager.js";
 import { BotError } from "./bot-manager.js";
 import { ProviderError } from "./provider-manager.js";
+import { classifyAgySetupError } from "./agy-setup-error.js";
 import { join } from "node:path";
 import { AgentStateRangeRequestSchema } from "@orbis/protocol";
 import { DesktopCommandLanes } from "./desktop-command-lanes.js";
@@ -33,7 +34,10 @@ input.on("line", line => {
     if (method === "agy.setup.login.cancel") {
       agyLoginCancellation += 1;
       const { id } = parsed;
-      void runtime.cancelAgyLogin().then(() => output({ id, result: {} }), () => output({ id, error: "Antigravity CLI 设置失败" }));
+      void runtime.cancelAgyLogin().then(
+        () => output({ id, result: {} }),
+        err => output({ id, error: "Antigravity CLI 设置失败", code: classifyAgySetupError(method, err) }),
+      );
       return;
     }
     if (method === "cancelInstall") {
@@ -172,12 +176,13 @@ input.on("line", line => {
       if (closing) process.exit(0);
     } catch (error) {
       const method = request?.method;
-      const safeError = typeof method === "string" && method.startsWith("agy.setup.") ? "Antigravity CLI 设置失败"
+      const isAgySetup = typeof method === "string" && method.startsWith("agy.setup.");
+      const safeError = isAgySetup ? "Antigravity CLI 设置失败"
         : typeof method === "string" && method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限"
         : typeof method === "string" && method.startsWith("extensions.") && !(error instanceof ExtensionError) ? "扩展操作失败，请检查配置格式与文件权限"
         : typeof method === "string" && method.startsWith("bot.") && !(error instanceof BotError) ? "总管操作失败，请检查配置与文件权限"
         : error instanceof Error ? error.message : String(error);
-      output({ id: request?.id ?? 0, error: safeError });
+      output({ id: request?.id ?? 0, error: safeError, ...(isAgySetup ? { code: classifyAgySetupError(method, error) } : {}) });
     }
   });
 });

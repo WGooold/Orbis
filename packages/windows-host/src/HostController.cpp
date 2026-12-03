@@ -747,8 +747,16 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         if (!isBackgroundRequest(method)) m_busy = qMax(0, m_busy - 1);
         if (m_activity.remove(id)) m_activityOrder.removeAll(id);
         if (line.contains("error") && (method.startsWith("agy.setup.") || method.startsWith("github.star."))) {
-            // Credential operations report a local, fixed status, never arbitrary bridge error text.
-            if (callback) callback(QJsonValue());
+            // Credential operations report a local, fixed status code, never arbitrary bridge error text.
+            static const QStringList kAllowedAgyErrorCodes{
+                QStringLiteral("profileBusy"), QStringLiteral("agentEnabled"), QStringLiteral("loginBusy"),
+                QStringLiteral("cliMissing"), QStringLiteral("cliIncompatible"), QStringLiteral("loginStartFailed"),
+                QStringLiteral("loginExpired"), QStringLiteral("invalidCode"), QStringLiteral("invalid"),
+                QStringLiteral("rejected"), QStringLiteral("unavailable"), QStringLiteral("loginFailed"),
+                QStringLiteral("applyError")
+            };
+            const auto code = method.startsWith("agy.setup.") ? line.value("code").toString() : QString();
+            if (callback) callback(kAllowedAgyErrorCodes.contains(code) ? QJsonValue(QJsonObject{{"errorCode", code}}) : QJsonValue());
         } else if (line.contains("error")) {
             if (method.startsWith("agent.enablement.write")) failAgentChoice();
             else if (method == "agent.enablement.read") m_agentReadPending = false;
@@ -1516,9 +1524,16 @@ void HostController::loadAgyCredential() {
         if (method != "agent-platform" && key->isEmpty()) { finishAgySetup({{"source", "none"}}); return; }
         const auto auth = agyAuthSettings(method, {}, {}, *key);
         const auto id = command("agy.setup.verify", {{"auth", auth}}, [this, auth](const QJsonValue &result) {
-            const auto checked = result.toObject().value("verification").toString();
+            const auto obj = result.toObject();
+            const auto checked = obj.value("verification").toString();
             if (checked == "verified") applyAgyCredential(auth, checked);
-            else finishAgySetup({}, checked == "rejected" || checked == "invalid" ? checked : QStringLiteral("unavailable"));
+            else {
+                static const QStringList kVerifyStates{
+                    QStringLiteral("rejected"), QStringLiteral("invalid"),
+                    QStringLiteral("profileBusy"), QStringLiteral("cliMissing"), QStringLiteral("cliIncompatible")
+                };
+                finishAgySetup({}, kVerifyStates.contains(checked) ? checked : obj.value("errorCode").toString(QStringLiteral("unavailable")));
+            }
         });
         if (id < 0) finishAgySetup({}, "unavailable");
     });
@@ -1526,9 +1541,10 @@ void HostController::loadAgyCredential() {
 
 void HostController::applyAgyCredential(const QJsonValue &auth, const QString &verification) {
     const auto id = command("agy.setup.apply", {{"auth", auth}}, [this, auth, verification](const QJsonValue &result) {
-        if (!result.isObject()) { finishAgySetup({}, "applyError"); return; }
+        const auto obj = result.toObject();
+        if (!result.isObject() || obj.contains("errorCode")) { finishAgySetup({}, obj.value("errorCode").toString(QStringLiteral("applyError"))); return; }
         persistAgyAuth(auth.toObject());
-        finishAgySetup(result.toObject(), verification);
+        finishAgySetup(obj, verification);
     });
     if (id < 0) finishAgySetup({}, "applyError");
 }
@@ -1544,9 +1560,17 @@ void HostController::saveAgyCredential(const QString &key, const QString &authMe
     const auto auth = agyAuthSettings(method, project, location, candidate);
     beginAgySetup();
     const auto id = command("agy.setup.verify", {{"auth", auth}}, [this, auth, candidate](const QJsonValue &result) {
-        const auto checked = result.toObject().value("verification").toString();
+        const auto obj = result.toObject();
+        const auto checked = obj.value("verification").toString();
         if (checked != "verified") {
-            finishAgySetup({}, checked == "rejected" ? "candidateRejected" : checked == "invalid" ? "invalid" : "unavailable");
+            static const QStringList kCandidateStates{
+                QStringLiteral("invalid"), QStringLiteral("profileBusy"),
+                QStringLiteral("cliMissing"), QStringLiteral("cliIncompatible")
+            };
+            const auto reason = checked == "rejected" ? QStringLiteral("candidateRejected")
+                : kCandidateStates.contains(checked) ? checked
+                : obj.value("errorCode").toString(QStringLiteral("unavailable"));
+            finishAgySetup({}, reason);
             return;
         }
         runAgyVault(candidate.isEmpty() ? AgyVaultAction::Remove : AgyVaultAction::Save, candidate, [this, auth](auto saved) {
@@ -1562,7 +1586,11 @@ void HostController::finishAgyLogin(const QJsonValue &result) {
     if (info.value("verification").toString() == "verified" && agyGoogleMethod(info.value("authMethod").toString())) {
         persistAgyAuth(info);
         finishAgySetup(info, "verified");
-    } else finishAgySetup({}, m_agySetup.value("loginCancelling").toBool() ? "cancelled" : "loginFailed");
+    } else if (m_agySetup.value("loginCancelling").toBool()) {
+        finishAgySetup({}, "cancelled");
+    } else {
+        finishAgySetup({}, info.value("errorCode").toString(QStringLiteral("loginFailed")));
+    }
 }
 
 void HostController::startAgyLogin(const QString &method, const QString &project, const QString &location) {
@@ -1575,13 +1603,22 @@ void HostController::startAgyLogin(const QString &method, const QString &project
     beginAgySetup();
     const auto id = command("agy.setup.login.start", {{"auth", agyAuthSettings(method, project, location)}}, [this, method](const QJsonValue &result) {
         const auto info = result.toObject();
+        if (m_agySetup.value("loginCancelling").toBool()) { finishAgySetup({}, "cancelled"); return; }
+        if (info.contains("errorCode")) { finishAgySetup({}, info.value("errorCode").toString()); return; }
         const QUrl url(info.value("authorizationUrl").toString(), QUrl::StrictMode);
-        if (method == "oauth-personal" && !m_agySetup.value("loginCancelling").toBool() && url.isValid() &&
-                url.scheme() == "https" && url.host() == "accounts.google.com" && url.userInfo().isEmpty()) {
-            finishAgySetup(info, "loginRequired");
-        } else finishAgyLogin(result);
+        if (method == "oauth-personal") {
+            if (url.isValid() && url.scheme() == "https" && url.host() == "accounts.google.com" && url.userInfo().isEmpty()) {
+                finishAgySetup(info, "loginRequired");
+            } else {
+                finishAgySetup({}, "loginStartFailed");
+            }
+        } else if (!result.isObject() && m_agySetup.value("verification").toString() != "loginRequired") {
+            finishAgySetup({}, "loginStartFailed");
+        } else {
+            finishAgyLogin(result);
+        }
     });
-    if (id < 0) finishAgySetup({}, "loginFailed");
+    if (id < 0) finishAgySetup({}, "loginStartFailed");
 }
 
 void HostController::completeAgyLogin(const QString &code) {
@@ -1597,7 +1634,9 @@ void HostController::cancelAgyLogin() {
     const bool wasBusy = m_agySetup.value("busy").toBool();
     beginAgySetup();
     const auto id = command("agy.setup.login.cancel", {}, [this, wasBusy](const QJsonValue &result) {
-        if (!wasBusy) finishAgySetup({}, result.isObject() ? "cancelled" : "loginFailed");
+        const auto obj = result.toObject();
+        const bool ok = result.isObject() && !obj.contains("errorCode");
+        if (!wasBusy) finishAgySetup({}, ok ? QStringLiteral("cancelled") : obj.value("errorCode").toString(QStringLiteral("loginFailed")));
         // An in-flight start/complete owns its result, including success that won the race.
     });
     if (id < 0) finishAgySetup({}, "loginFailed");
@@ -1611,8 +1650,14 @@ void HostController::retryAgySetup() {
         (source != "saved" || m_agySetup.value("verification").toString() == "applyError")) { loadAgyCredential(); return; }
     beginAgySetup();
     const auto id = command("agy.setup.retry", {}, [this](const QJsonValue &result) {
-        const auto verified = result.toObject().value("verification").toString();
-        finishAgySetup(result.toObject(), QStringList{"verified", "rejected", "invalid"}.contains(verified) ? verified : QStringLiteral("unavailable"));
+        const auto obj = result.toObject();
+        const auto verified = obj.value("verification").toString();
+        static const QStringList kRetryStates{
+            QStringLiteral("verified"), QStringLiteral("rejected"), QStringLiteral("invalid"),
+            QStringLiteral("profileBusy"), QStringLiteral("cliMissing"), QStringLiteral("cliIncompatible")
+        };
+        const auto status = kRetryStates.contains(verified) ? verified : obj.value("errorCode").toString(QStringLiteral("unavailable"));
+        finishAgySetup(obj.contains("errorCode") ? QJsonObject() : obj, status);
     });
     if (id < 0) finishAgySetup({}, "unavailable");
 }
@@ -1624,7 +1669,9 @@ void HostController::removeAgyCredential() {
     beginAgySetup();
     if (source == "saved" && agyGoogleMethod(m_agySetup.value("authMethod").toString())) {
         const auto id = command("agy.setup.logout", {}, [this](const QJsonValue &result) {
-            finishAgySetup(result.toObject(), result.isObject() ? "removed" : "applyError");
+            const auto obj = result.toObject();
+            const bool ok = result.isObject() && !obj.contains("errorCode");
+            finishAgySetup(ok ? obj : QJsonObject(), ok ? QStringLiteral("removed") : obj.value("errorCode").toString(QStringLiteral("applyError")));
         });
         if (id < 0) finishAgySetup({}, "applyError");
     } else runAgyVault(AgyVaultAction::Remove, {}, [this](auto removed) {

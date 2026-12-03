@@ -32,7 +32,7 @@ import { BotError, BotManager } from "./bot-manager.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
-import { AGY_VERSION, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
+import { AGY_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
 import { agyAuthIssue, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
 import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
@@ -464,7 +464,11 @@ export class DesktopRuntime {
     const signal = AbortSignal.any([login.abort.signal, this.#agySetupAbort.signal]);
     try {
       await login.code.complete(code);
-      if (await this.agyCredentialVerifier(login.auth, { signal, stateDir: this.#stateDir }) !== "verified") {
+      const check = await this.agyCredentialVerifier(login.auth, { signal, stateDir: this.#stateDir });
+      if (check !== "verified") {
+        if (check === "profileBusy") throw new AgyProfileLockedError();
+        if (check === "cliMissing") throw new AgyCliMissingError();
+        if (check === "cliIncompatible") throw new AgyCliIncompatibleError("本机 Antigravity CLI 版本或认证方式不兼容");
         throw new Error("Antigravity CLI 未确认已登录，请重新检测");
       }
       return await this.#finishAgyLogin(login.auth, signal);

@@ -597,6 +597,13 @@ private slots:
         auto *enable = findVisualItem(window->contentItem(), "agentDetailEnable");
         QVERIFY(enable && enable->isVisible() && !enable->isEnabled());
         QCOMPARE(field->property("echoMode").toInt(), 2); // TextInput.Password
+        auto *agyCard = findVisualItem(window->contentItem(), "agySetupCard");
+        QVERIFY(agyCard);
+        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.5.17"}}, "profileBusy");
+        QCOMPARE(agyCard->property("credentialMessage").toString(), QString("Antigravity CLI 专用目录正被占用，请关闭其他实例后重试。"));
+        controller.finishAgySetup({{"source", "none"}, {"installed", true}, {"requiredVersion", "1.5.17"}}, "loginStartFailed");
+        QCOMPARE(agyCard->property("credentialMessage").toString(), QString("无法启动 Google 登录，请检查本机 Antigravity CLI 后重试。"));
+        controller.finishAgySetup({{"source", "none"}, {"installed", false}, {"requiredVersion", "1.5.17"}});
         field->setProperty("text", "fixture-only-not-a-key");
         QVERIFY(save->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(save, "clicked"));

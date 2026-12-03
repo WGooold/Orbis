@@ -140,4 +140,62 @@ describe("Antigravity ACP process", () => {
       }
     } finally { await rm(root, { recursive: true, force: true }); }
   });
+
+  // AGY-19: reclaim owner.lock left behind by a dead Host or an exited preserved child,
+  // keep live owners protected, sanitize filesystem lock errors, and preserve AbortError.
+  it.skipIf(process.platform === "win32")("reclaims stale legacy and exited-child profile locks while protecting live owners", async () => {
+    const { root, lock, env, connect } = await nativeFixture();
+    const { spawn } = await import("node:child_process");
+    const { mkdir } = await import("node:fs/promises");
+    const signal = new AbortController().signal;
+    const shortLived = spawn(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = shortLived.pid!;
+    await new Promise<void>(resolve => shortLived.once("close", () => resolve()));
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+    try {
+      await mkdir(join(root, "agy-acp"), { recursive: true, mode: 0o700 });
+      await writeFile(lock, `${deadPid}\n`, { mode: 0o600 });
+      const first = await connect(signal);
+      await first.stop();
+      await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+
+      const { agyProfile } = await import("./agy-auth.js");
+      const personal = agyProfile(root, "oauth-personal");
+      await mkdir(personal.directory, { recursive: true, mode: 0o700 });
+      await writeFile(personal.lock, `${JSON.stringify({ pid: process.pid, childPid: deadPid, preserved: true, id: "dead-child" })}\n`, { mode: 0o600 });
+      expect(await verifyAgyConnection({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" }, {
+        stateDir: root, env, cli: { command: process.execPath, prefixArgs: ["-e", `
+          require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+            const { id, method } = JSON.parse(line);
+            if (method === 'initialize') console.log(JSON.stringify({jsonrpc:'2.0',id,result:{protocolVersion:1,agentInfo:{version:'${AGY_VERSION}'},agentCapabilities:{loadSession:true,sessionCapabilities:{list:{}}},authMethods:[{id:'oauth-personal'}]}}));
+            if (method === 'session/list') console.log(JSON.stringify({jsonrpc:'2.0',id,result:{sessions:[]}}));
+          });`, "--"] },
+      })).toBe("verified");
+      await expect(stat(personal.lock)).rejects.toMatchObject({ code: "ENOENT" });
+
+      await writeFile(personal.lock, `${JSON.stringify({ pid: process.pid, childPid: sleeper.pid, preserved: true, id: "live-child" })}\n`, { mode: 0o600 });
+      expect(await verifyAgyConnection({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" }, {
+        stateDir: root, env, cli: { command: env.ORBIS_AGY_ENTRY, prefixArgs: [] },
+      })).toBe("profileBusy");
+
+      // Non-EEXIST filesystem failure during profile lock must not leak local paths.
+      const blockedRoot = join(root, "not-a-directory");
+      await writeFile(blockedRoot, "file", { mode: 0o600 });
+      const err = await openAgyProfile(blockedRoot, signal, { key: isolatedKey, env, verify: verified }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe("Antigravity CLI 专用目录或进程不可用");
+      expect((err as Error).message).not.toContain(blockedRoot);
+
+      // AbortError raised inside openAgyProfile must preserve its AbortError identity.
+      const midAbort = new AbortController();
+      const abortingCli = { command: process.execPath, prefixArgs: ["-e", "setInterval(() => {}, 1000);", "--"] };
+      const pendingOpen = openAgyProfile(root, midAbort.signal, { key: isolatedKey, env, cli: abortingCli, verify: verified });
+      setTimeout(() => midAbort.abort(), 50);
+      await expect(pendingOpen).rejects.toMatchObject({ name: "AbortError" });
+      await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      sleeper.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
