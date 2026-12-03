@@ -1,8 +1,33 @@
 import { readFileSync } from "node:fs";
-import { runInNewContext } from "node:vm";
+import { createContext, runInContext } from "node:vm";
 import { expect, it } from "vitest";
 
-const flow = runInNewContext(`${readFileSync(new URL("../packages/windows-host/src/qml/ProviderFlow.js", import.meta.url), "utf8")}\n({applyDiscoveredModels, newModel, defaultReasoningEfforts, reasoningMode, editReasoningEffort})`);
+function stripQmlDirectives(source) {
+  return source.replace(/^\.(?:pragma|import)\b.*$/gm, "");
+}
+
+const catalog = JSON.parse(readFileSync(new URL("../shared/agent-catalog.json", import.meta.url), "utf8"));
+const vmContext = createContext({});
+runInContext(stripQmlDirectives(readFileSync(new URL("../packages/windows-host/src/qml/AgentCatalog.js", import.meta.url), "utf8")), vmContext);
+const agentCatalogExports = runInContext("({ ...globalThis })", vmContext);
+const flowContext = createContext({ AgentCatalog: agentCatalogExports });
+const flow = runInContext(
+  `${stripQmlDirectives(readFileSync(new URL("../packages/windows-host/src/qml/ProviderFlow.js", import.meta.url), "utf8"))}\n({nativeKinds, nativeFile, applyDiscoveredModels, newModel, defaultReasoningEfforts, reasoningMode, editReasoningEffort})`,
+  flowContext,
+);
+
+it("keeps ProviderFlow native kinds, config filenames, and model defaults aligned with shared/agent-catalog.json", () => {
+  expect(flow.nativeKinds).toEqual(catalog.providerFlow.nativeAdditiveKinds);
+  for (const [kind, filename] of Object.entries(catalog.providerFlow.nativeConfigFiles)) {
+    expect(flow.nativeFile(kind)).toBe(filename);
+  }
+  expect(flow.nativeFile("pi")).toBe("models.json");
+  expect(flow.nativeFile("unknown")).toBe("models.json");
+  expect(flow.newModel("dsh").contextWindow).toBe(catalog.providerFlow.modelDefaults.dsh.contextWindow);
+  expect(flow.newModel("dsh").maxTokens).toBe(catalog.providerFlow.modelDefaults.dsh.maxTokens);
+  expect(flow.newModel("kimiCode").contextWindow).toBe(catalog.providerFlow.modelDefaults.kimiCode.contextWindow);
+  expect(flow.newModel("kimiCode").maxTokens).toBe("");
+});
 
 it("uses Pi defaults and editable thinking depth defaults for new DSH models", () => {
   expect(flow.newModel("pi")).toMatchObject({

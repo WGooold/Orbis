@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
+import "AgentCatalog.js" as AgentCatalog
 
 ColumnLayout {
     id: root
@@ -31,24 +32,13 @@ ColumnLayout {
 
     onBusyWriteChanged: if (!busyWrite) pendingToggleKey = ""
 
-    readonly property var managedTargets: [
-        { id: "claude", label: "Claude Code", shortLabel: "Claude", mark: "claude" },
-        { id: "codex", label: "Codex", shortLabel: "Codex", mark: "codex" },
-        { id: "dsh", label: "DeepSeek", shortLabel: "DSH", mark: "dsh" },
-        { id: "pi", label: "Pi", shortLabel: "Pi", mark: "pi" },
-        { id: "opencode", label: "OpenCode", shortLabel: "OC", mark: "opencode" },
-        { id: "kimiCode", label: "Kimi Code", shortLabel: "Kimi", mark: "kimiCode" },
-        { id: "hermes", label: "Hermes", shortLabel: "Hermes", mark: "hermes" },
-        { id: "agy", label: "Antigravity", shortLabel: "AGY", mark: "agy" }
-    ]
+    readonly property var managedTargets: AgentCatalog.managedExtensionTargets
 
     function isBuiltinItem(item) {
         return !!(item && item.origin === "builtin")
     }
     function targetLabel(target) {
-        if (target === "openclaw") return "OpenClaw"
-        const hit = managedTargets.find(t => t.id === target)
-        return hit ? hit.label : target
+        return AgentCatalog.extensionTargetLabel(target)
     }
     function targetInfoFor(target) {
         return targetInfos.find(t => t.target === target) || null

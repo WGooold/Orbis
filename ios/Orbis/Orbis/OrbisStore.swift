@@ -33,7 +33,7 @@ enum HomePresentation: Equatable {
 func legacyAgentDialKinds(supported: [String]?, launchable: [String]?) -> [String]? {
     guard supported != nil || launchable != nil else { return nil }
     let announced = Set((supported ?? []) + (launchable ?? []))
-    return ["codex", "claude", "dsh", "pi", "agy"].filter(announced.contains)
+    return AgentCatalog.dialProviderGroups.filter(announced.contains)
 }
 
 /// 首页同步进度。首版快照发布前由列表区域显示，发布后由连接胶囊显示，不再占用单独一行。
@@ -318,8 +318,8 @@ final class HostConnection: ObservableObject {
         let rows = raw.compactMap { row -> AgentEnablementRow? in
             guard let id = row["kind"] as? String, (1...64).contains(id.count),
                   let label = row["label"] as? String, (1...128).contains(label.count), let enabled = row["enabled"] as? Bool else { return nil }
-            // Keep the product name stable when an older Host sends a translated label.
-            let displayLabel = AgentIdentity.desktopTitle(for: id) ?? label
+            // Keep the product name stable when an older Host sends a translated or legacy CLI label.
+            let displayLabel = AgentCatalog.dialDisplayLabel(kind: id, wireLabel: label)
             return AgentEnablementRow(id: id, label: displayLabel, enabled: enabled)
         }
         guard rows.count == raw.count, Set(rows.map(\.id)).count == rows.count else { return }

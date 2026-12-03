@@ -1,6 +1,7 @@
 pragma Singleton
 import QtQuick
 import QtCore
+import "AgentCatalog.js" as AgentCatalog
 
 QtObject {
     id: theme
@@ -35,18 +36,17 @@ QtObject {
     readonly property color success: dark ? (sage ? "#8fddb8" : "#84d6b3") : "#1a6a4d"
     readonly property color warning: dark ? "#f2c26b" : "#845000"
     readonly property color danger: dark ? "#ffb4ab" : "#ad241c"
-    readonly property color agentPi: dark ? "#f0a9d3" : "#8c3870"
-    readonly property color agentCodex: dark ? "#77d6c7" : "#00655d"
-    readonly property color agentDeepseek: dark ? "#a9bbff" : "#3550cf"
-    readonly property color agentClaude: dark ? "#f0b48c" : "#9a4521"
+    readonly property color agentPi: AgentCatalog.brandColor("pi", dark, ink)
+    readonly property color agentCodex: AgentCatalog.brandColor("codex", dark, ink)
+    readonly property color agentDeepseek: AgentCatalog.brandColor("dsh", dark, ink)
+    readonly property color agentClaude: AgentCatalog.brandColor("claude", dark, ink)
+    readonly property color agentKimi: AgentCatalog.brandColor("kimiCode", dark, ink)
+    readonly property color agentOpenclaw: AgentCatalog.brandColor("openclaw", dark, ink)
+    readonly property color agentHermes: AgentCatalog.brandColor("hermes", dark, ink)
+    readonly property color agentAgy: AgentCatalog.brandColor("agy", dark, ink)
+    readonly property color agentOpencode: AgentCatalog.brandColor("opencode", dark, ink)
     function agent(kind) {
-        switch (kind) {
-        case "pi": return agentPi
-        case "codex": case "codexDesktop": return agentCodex
-        case "dsh": case "dshDesktop": return agentDeepseek
-        case "claude": return agentClaude
-        default: return ink
-        }
+        return AgentCatalog.brandColor(kind, dark, ink)
     }
     readonly property real highlightOpacity: dark ? (sage ? 0.7 : 0.8) : (sage ? 0.8 : 0.9)
     readonly property real shadeOpacity: dark ? 0.7 : (sage ? 0.65 : 0.55)

@@ -1,8 +1,9 @@
+import { LIVE_ACTIVITY_EXTENDED_KINDS, LIVE_ACTIVITY_V1_WIRE_KINDS } from "./agent-catalog.js";
 import type { AgentKind } from "./agent-kind.js";
 
 /** LA-COMPAT-01: v1 summaries reach released Relays and widgets without negotiation. */
-export const LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop"] as const satisfies readonly AgentKind[];
-export const LIVE_ACTIVITY_AGENT_KINDS = [...LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS, "opencode"] as const satisfies readonly AgentKind[];
+export const LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS = LIVE_ACTIVITY_V1_WIRE_KINDS satisfies readonly AgentKind[];
+export const LIVE_ACTIVITY_AGENT_KINDS = LIVE_ACTIVITY_EXTENDED_KINDS satisfies readonly AgentKind[];
 export type LiveActivityAgentKind = typeof LIVE_ACTIVITY_V1_WIRE_AGENT_KINDS[number];
 
 export function liveActivitySupportsAgent(kind: unknown): boolean {

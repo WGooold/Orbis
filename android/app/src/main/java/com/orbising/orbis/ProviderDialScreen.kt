@@ -833,8 +833,14 @@ private fun BoxScope.DialAgentBadges(kind: String, showStatusDot: Boolean, statu
     if (variant != null) {
         NeumorphSurface(Modifier.align(Alignment.BottomEnd).padding(2.dp).size(14.dp), CircleShape, shadowScale = 0.25f) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Icon(if (variant == "terminal") OrbisSymbols.Terminal else OrbisSymbols.Computer,
-                    null, Modifier.size(9.dp), tint = secondary)
+                Icon(
+                    when (variant) {
+                        "terminal" -> OrbisSymbols.Terminal
+                        "web" -> Icons.Rounded.Language
+                        else -> OrbisSymbols.Computer
+                    },
+                    null, Modifier.size(9.dp), tint = secondary,
+                )
             }
         }
     }

@@ -42,11 +42,19 @@ export default tseslint.config(
   {
     files: ["packages/windows-host/src/qml/**/*.js"],
     // Qt library scripts export their top-level variables to QML. Blank the
-    // Qt-only directive without moving diagnostics or autofix offsets.
+    // Qt-only directives (preserving line/column offsets) and stub .import aliases.
     processor: {
       preprocess(source) {
-        return [source.replace(/^[\t ]*\.pragma[\t ]+library[\t ]*\r?$/gm,
-          directive => directive.replace(/[^\r\n]/g, " "))];
+        return [
+          source
+            .replace(/^[\t ]*\.pragma[\t ]+library[\t ]*\r?$/gm,
+              directive => directive.replace(/[^\r\n]/g, " "))
+            .replace(/^([\t ]*)\.import[\t ]+(?:"[^"\r\n]+"|[A-Za-z0-9_.]+(?:[\t ]+[0-9]+\.[0-9]+)?)[\t ]+as[\t ]+([A-Za-z_$][\w$]*)([\t ]*\r?)$/gm,
+              (directive, indent, alias, tail) => {
+                const stub = `${indent}var ${alias}`;
+                return stub + " ".repeat(Math.max(0, directive.length - tail.length - stub.length)) + tail;
+              }),
+        ];
       },
       postprocess(messages) {
         return messages.flat();
@@ -55,6 +63,7 @@ export default tseslint.config(
     },
     languageOptions: { sourceType: "script" },
     rules: {
+      "no-var": "off",
       "@typescript-eslint/no-unused-vars": ["error", { vars: "local" }],
     },
   },

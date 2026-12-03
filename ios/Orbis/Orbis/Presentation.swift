@@ -402,16 +402,9 @@ struct ManagedExtensionTarget: Identifiable, Equatable {
     let label: String
 }
 
-let managedExtensionTargets: [ManagedExtensionTarget] = [
-    .init(id: "claude", label: "Claude Code"),
-    .init(id: "codex", label: "Codex"),
-    .init(id: "dsh", label: "DeepSeek"),
-    .init(id: "pi", label: "Pi"),
-    .init(id: "opencode", label: "OpenCode"),
-    .init(id: "kimiCode", label: "Kimi Code"),
-    .init(id: "hermes", label: "Hermes"),
-    .init(id: "agy", label: "Antigravity"),
-]
+let managedExtensionTargets: [ManagedExtensionTarget] = AgentCatalog.managedExtensionTargets.map {
+    .init(id: $0.id, label: $0.label)
+}
 
 struct ExtensionTargetsSummary: Equatable {
     let enabledTargets: [String]
@@ -550,11 +543,10 @@ func hasNegotiatedKimiCodeDesktop(_ ready: [String: Any]) -> Bool {
 
 func resolvedKimiCodeKind(kind: String?, id: String?) -> String? {
     if kind == kimiCodeDesktopKind { return kimiCodeDesktopKind }
-    if id?.hasPrefix("kimi-code-desktop:") == true { return kimiCodeDesktopKind }
     if kind == kimiCodeKind { return kimiCodeKind }
-    if id?.hasPrefix("kimi-code:desktop-") == true { return kimiCodeDesktopKind }
-    if id?.hasPrefix("kimi-code:") == true { return kimiCodeKind }
-    return nil
+    guard let id, let resolved = AgentCatalog.runtimeAgentKind(id),
+          resolved == kimiCodeKind || resolved == kimiCodeDesktopKind else { return nil }
+    return resolved
 }
 
 func supportsKimiCode(kind: String?, id: String? = nil, web: Bool, desktop: Bool) -> Bool {
@@ -574,18 +566,7 @@ func kimiSpawnMode(_ kind: String?, otherwise mode: String = "tui") -> String {
 }
 
 func runtimeAgentKind(_ runtimeId: String) -> String? {
-    func owned(by prefix: String) -> Bool { runtimeId == prefix || runtimeId.hasPrefix(prefix + ":") }
-    if owned(by: "codex-desktop") { return "codexDesktop" }
-    if owned(by: "codex") { return "codex" }
-    if runtimeId.hasPrefix("hermes:") { return "hermes" }
-    if runtimeId.hasPrefix("dsh-desktop:") { return "dshDesktop" }
-    if runtimeId.hasPrefix("dsh:") { return "dsh" }
-    if runtimeId.hasPrefix("claude:") { return "claude" }
-    if let kimi = resolvedKimiCodeKind(kind: nil, id: runtimeId) { return kimi }
-    if runtimeId.hasPrefix("openclaw:") { return "openclaw" }
-    if runtimeId.hasPrefix("opencode:") { return "opencode" }
-    if runtimeId.hasPrefix("agy:") { return "agy" }
-    return nil
+    AgentCatalog.runtimeAgentKind(runtimeId)
 }
 
 struct MarkdownBlock: Identifiable, Equatable {

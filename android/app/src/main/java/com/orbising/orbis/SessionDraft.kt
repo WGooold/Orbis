@@ -102,7 +102,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     LaunchedEffect(open, kind, cwd, state.e2eReady, state.supportsSessionConfiguration(kind), canUseSelectedAgent) {
         if (open && state.e2eReady && state.supportsSessionConfiguration(kind) && cwd.isNotBlank() && canUseSelectedAgent) onLoadConfiguration(kind, cwd)
     }
-    val kinds = listOf("codex", "claude", "dsh", "openclaw", "pi", KIMI_CODE_KIND, "hermes", "opencode", AGY_KIND).filter {
+    val kinds = AgentCatalog.draftFamilyOrder.filter {
         (enabledAgentKinds == null || agentVariants(it).any(enabledAgentKinds::contains)) && when (it) {
             "opencode" -> showOpenCode
             AGY_KIND -> state.canLaunchAgy()
@@ -197,7 +197,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             modifier = Modifier.weight(1f).testTag("draft-agent-name"), style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.End,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (hasVariants) Icon(when (kind) { "codexDesktop", "dshDesktop" -> OrbisSymbols.Computer; "dsh" -> Icons.Rounded.Language; else -> Icons.Rounded.Terminal },
+                        if (hasVariants) Icon(when (AgentCatalog.variantBadge(kind)) { "desktop" -> OrbisSymbols.Computer; "web" -> Icons.Rounded.Language; else -> Icons.Rounded.Terminal },
                             null, Modifier.size(18.dp).testTag(if (family == "codex") "draft-codex-mode-icon" else "draft-$family-mode-icon"), tint = MaterialTheme.colorScheme.primary)
                     }
                 }
@@ -409,21 +409,10 @@ private fun DraftConfigurationButton(label: String, value: String?, panel: Strin
     }
 }
 
-/** Agents with a second native entry keep one emblem; the entry is a version beside it (ADR-0022, ADR-0076). */
-internal fun agentFamily(kind: String): String = when (kind) { "codexDesktop" -> "codex"; "dshDesktop" -> "dsh"; KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_KIND; else -> kind }
-internal fun agentVariants(family: String): List<String> = when (family) {
-    "codex" -> listOf("codex", "codexDesktop")
-    "dsh" -> listOf("dsh", "dshDesktop")
-    KIMI_CODE_KIND -> listOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND)
-    else -> listOf(family)
-}
+/** Agents with a second native entry keep one emblem; the entry is a version beside it (ADR-0022, ADR-0076, ADR-0106). */
+internal fun agentFamily(kind: String): String = AgentCatalog.family(kind)
+internal fun agentVariants(family: String): List<String> = AgentCatalog.variants(family)
 internal fun agentVariantTitle(kind: String): String = when (kind) {
-    "codex" -> "Codex CLI"
-    "codexDesktop" -> CODEX_DESKTOP_LABEL
-    "dsh" -> "DeepSeek Web"
-    "dshDesktop" -> DEEPSEEK_DESKTOP_LABEL
     KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
-    KIMI_CODE_DESKTOP_KIND -> agentTitle(kind)
-    "openclaw" -> "OpenClaw"
-    else -> agentTitle(kind)
+    else -> AgentCatalog.variantTitle(kind) ?: agentTitle(kind)
 }

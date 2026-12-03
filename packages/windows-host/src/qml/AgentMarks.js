@@ -1,4 +1,5 @@
 .pragma library
+.import "AgentCatalog.js" as AgentCatalog
 // Agent identity marks shared with the mobile apps. See THIRD-PARTY-NOTICES.md.
 // Existing monochrome marks take their theme tone; multicolor artwork keeps its own ink.
 var marks = {
@@ -40,14 +41,10 @@ var marks = {
 }
 
 function source(kind, tint, dark) {
-    switch (kind) {
-    case "codexDesktop": kind = "codex"; break
-    case "dshDesktop": kind = "dsh"; break
-    case "kimiCodeDesktop":
-    case "kimiCode": return "qrc:/agent-marks/kimi-code.svg"
-    case "opencode": return "qrc:/agent-marks/opencode-" + (dark ? "dark" : "light") + ".svg"
-    case "hermes": return "qrc:/agent-marks/hermes-" + (dark ? "dark" : "light") + ".svg"
-    }
+    var spec = AgentCatalog.qmlMarkSpec(kind)
+    if (!spec) return ""
+    if (spec.type === "qrc") return dark ? spec.dark : spec.light
+    kind = spec.key
     if (!Object.prototype.hasOwnProperty.call(marks, kind)) return ""
     var mark = marks[kind]
     var body = mark.paths.map(function (path) {

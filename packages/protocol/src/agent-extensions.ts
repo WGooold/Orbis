@@ -1,32 +1,14 @@
 import { z } from "zod";
+import { ALL_AGENT_EXTENSION_TARGETS, MANAGED_AGENT_EXTENSION_TARGETS } from "./agent-catalog.js";
 import { AgentKindSchema } from "./agent-kind.js";
 
 /** ADR-0101 / ADR-0064: negotiated Host <-> paired-device unified Skill & MCP management. */
 export const AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1" as const;
 
-export const AgentExtensionTargetSchema = z.enum([
-  "pi",
-  "claude",
-  "codex",
-  "dsh",
-  "opencode",
-  "kimiCode",
-  "hermes",
-  "agy",
-  "openclaw",
-]);
+export const AgentExtensionTargetSchema = z.enum(ALL_AGENT_EXTENSION_TARGETS);
 export type AgentExtensionTarget = z.infer<typeof AgentExtensionTargetSchema>;
 
-export const ManagedExtensionTargetSchema = z.enum([
-  "pi",
-  "claude",
-  "codex",
-  "dsh",
-  "opencode",
-  "kimiCode",
-  "hermes",
-  "agy",
-]);
+export const ManagedExtensionTargetSchema = z.enum(MANAGED_AGENT_EXTENSION_TARGETS);
 export type ManagedExtensionTarget = z.infer<typeof ManagedExtensionTargetSchema>;
 
 export const SkillDeployModeSchema = z.enum(["auto", "symlink", "copy"]);

@@ -1,9 +1,11 @@
+.pragma library
+.import "AgentCatalog.js" as AgentCatalog
 // Shared by the QML editor and its behavioral tests. No Host/native writes.
-var nativeKinds = ["opencode", "openclaw", "hermes", "kimiCode"]
+var nativeKinds = AgentCatalog.nativeAdditiveKinds
 function isNative(kind) { return nativeKinds.indexOf(kind) >= 0 }
 // The provider's identifier is its key in the Agent's own file, next to other enabled providers.
 function ownsKey(kind) { return kind === "pi" || isNative(kind) }
-function nativeFile(kind) { return ({opencode: "opencode.json", openclaw: "openclaw.json", hermes: "config.yaml", kimiCode: "config.toml"})[kind] || "models.json" }
+function nativeFile(kind) { return AgentCatalog.nativeConfigFile(kind) }
 function hasMaxTokens(kind) { return kind !== "hermes" && kind !== "codex" }
 function apiFormats(kind) {
     var common = ["openai-completions", "openai-responses", "anthropic-messages"]
@@ -15,7 +17,13 @@ function apiFormats(kind) {
 
 function newModel(kind, id, name) {
     var defaultVision = kind === "codex" && id ? !/^(deepseek-(chat|reasoner)|qwq-32b)$/i.test(String(id).split("/").pop()) : false
-    var model = {id: id || "", name: name || id || "", input: defaultVision ? ["text", "image"] : ["text"], contextWindow: kind === "dsh" ? 262144 : kind === "kimiCode" ? 131072 : "", maxTokens: kind === "dsh" ? 32768 : ""}
+    var model = {
+        id: id || "",
+        name: name || id || "",
+        input: defaultVision ? ["text", "image"] : ["text"],
+        contextWindow: AgentCatalog.modelDefaultContextWindow(kind),
+        maxTokens: AgentCatalog.modelDefaultMaxTokens(kind)
+    }
     if (kind === "dsh") model.reasoningEfforts = defaultReasoningEfforts()
     else model.reasoning = kind === "codex"
     return model

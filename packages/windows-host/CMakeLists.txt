@@ -93,13 +93,14 @@ set_source_files_properties(src/qml/Symbols.js PROPERTIES QT_RESOURCE_ALIAS Symb
 set_source_files_properties(src/qml/AgentLatch.qml PROPERTIES QT_RESOURCE_ALIAS AgentLatch.qml)
 set_source_files_properties(src/qml/AgentMark.qml PROPERTIES QT_RESOURCE_ALIAS AgentMark.qml)
 set_source_files_properties(src/qml/AgentMarks.js PROPERTIES QT_RESOURCE_ALIAS AgentMarks.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
+set_source_files_properties(src/qml/AgentCatalog.js PROPERTIES QT_RESOURCE_ALIAS AgentCatalog.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 set_source_files_properties(src/qml/ExtensionsPane.qml PROPERTIES QT_RESOURCE_ALIAS ExtensionsPane.qml)
 set_source_files_properties(src/qml/SharedWorkspacePane.qml PROPERTIES QT_RESOURCE_ALIAS SharedWorkspacePane.qml)
 set_source_files_properties(src/qml/OrbisBotPane.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotPane.qml)
 set(_orbis_host_qml_files
   src/qml/StatusDot.qml src/qml/StatusLabel.qml src/qml/ThemePreview.qml src/qml/Theme.qml src/qml/Surface.qml
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
-  src/qml/AgentMarks.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/SharedWorkspacePane.qml src/qml/OrbisBotPane.qml
+  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/SharedWorkspacePane.qml src/qml/OrbisBotPane.qml
   src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
@@ -177,7 +178,7 @@ if(BUILD_TESTING)
   qt_add_executable(diagnostic-log-test src/tests/DiagnosticLogTest.cpp)
   target_link_libraries(diagnostic-log-test PRIVATE orbis-host-support orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   # The production module's qmldir resolves its singleton from this resource URL.
-  qt_add_resources(diagnostic-log-test diagnostic_log_theme PREFIX "/qt/qml/Orbis/Host" FILES src/qml/Theme.qml)
+  qt_add_resources(diagnostic-log-test diagnostic_log_theme PREFIX "/qt/qml/Orbis/Host" FILES src/qml/Theme.qml src/qml/AgentCatalog.js)
   target_compile_definitions(diagnostic-log-test PRIVATE ORBIS_LOG_VIEW="${CMAKE_CURRENT_SOURCE_DIR}/src/qml/DiagnosticLogView.qml")
   add_test(NAME diagnostic-log COMMAND diagnostic-log-test -o diagnostic-log.txt,txt)
 
@@ -190,7 +191,7 @@ if(BUILD_TESTING)
   qt_add_executable(action-button-test src/tests/ActionButtonTest.cpp)
   add_dependencies(action-button-test OrbisHost)
   target_link_libraries(action-button-test PRIVATE orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
-  qt_add_resources(action-button-test action_button_qml PREFIX "/qt/qml/Orbis/Host" FILES "${CMAKE_CURRENT_BINARY_DIR}/Orbis/Host/qmldir" src/qml/Theme.qml src/qml/Surface.qml src/qml/AgentMark.qml src/qml/AgentMarks.js src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/MotionText.qml src/qml/Motion.js)
+  qt_add_resources(action-button-test action_button_qml PREFIX "/qt/qml/Orbis/Host" FILES "${CMAKE_CURRENT_BINARY_DIR}/Orbis/Host/qmldir" src/qml/Theme.qml src/qml/AgentCatalog.js src/qml/Surface.qml src/qml/AgentMark.qml src/qml/AgentMarks.js src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/MotionText.qml src/qml/Motion.js)
   qt_add_resources(action-button-test test_agent_marks PREFIX "/agent-marks" BASE ${agent_mark_dir} FILES ${agent_mark_files})
   target_compile_definitions(action-button-test PRIVATE ORBIS_ACTION_BUTTON_QML="${CMAKE_CURRENT_SOURCE_DIR}/src/qml/ActionButton.qml")
   add_test(NAME action-button COMMAND action-button-test -o -,txt)

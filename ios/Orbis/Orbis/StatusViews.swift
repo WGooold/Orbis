@@ -389,7 +389,7 @@ struct AgentProvidersView: View {
     let onBack: () -> Void
     private var owner: HostConnection { store.activeConnection }
     private var online: Bool { owner.connection == .secured }
-    private let groups = ["codex", "claude", "dsh", "pi", "agy"]
+    private let groups = AgentCatalog.dialProviderGroups
     private var rows: [HostConnection.AgentEnablementRow] { owner.agentDialCached ?? owner.agentEnablementRows }
     private var managed: Bool { owner.agentEnablementAvailable || owner.agentDialCached != nil }
     private var legacyKinds: [String]? { legacyAgentDialKinds(supported: owner.supportedAgents, launchable: owner.launchableAgents) }
@@ -398,7 +398,7 @@ struct AgentProvidersView: View {
     }
     private var kind: String { kinds.contains(chosenKind) ? chosenKind : (kinds.first ?? "") }
     // DeepSeek Desktop has a separate, read-only native catalog (ADR-0076).
-    private var group: String? { kind == "codexDesktop" ? "codex" : groups.contains(kind) ? kind : nil }
+    private var group: String? { AgentCatalog.dialProviderGroup(for: kind) }
     private var row: HostConnection.AgentEnablementRow? { rows.first { $0.id == kind } }
     private var label: String { (row?.label).map { L10n.tr($0) } ?? (kind.isEmpty ? "" : agentTitle(kind)) }
     private var powered: Bool { !managed || row?.enabled == true }
@@ -1530,8 +1530,7 @@ private struct OrbisDialKeyboardBridge: UIViewRepresentable {
 
 
 private func extensionTargetTitle(_ target: String) -> String {
-    if target == "openclaw" { return "OpenClaw" }
-    return managedExtensionTargets.first { $0.id == target }?.label ?? target
+    AgentCatalog.extensionTargetLabel(target)
 }
 
 private func extensionSyncLabel(_ state: String) -> String {

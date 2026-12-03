@@ -3,7 +3,7 @@ package com.orbising.orbis
 import kotlinx.serialization.json.*
 
 internal const val AGENT_DIAL_REVIEW_FEATURE = "agent.enablement.review.v1"
-internal val DIAL_PROVIDER_GROUPS = listOf("codex", "claude", "dsh", "pi", "agy")
+internal val DIAL_PROVIDER_GROUPS = AgentCatalog.dialProviderGroups
 
 /** Legacy Hosts have no enablement directory; only show provider groups they actually announce. */
 internal fun legacyAgentDialKinds(supported: Set<String>?, launchable: Set<String>?): List<String>? {
@@ -12,29 +12,14 @@ internal fun legacyAgentDialKinds(supported: Set<String>?, launchable: Set<Strin
     return DIAL_PROVIDER_GROUPS.filter(announced::contains)
 }
 
-internal fun agentDialProviderGroup(kind: String): String? = when (kind) {
-    "codexDesktop" -> "codex"
-    in DIAL_PROVIDER_GROUPS -> kind
-    else -> null
-}
+internal fun agentDialProviderGroup(kind: String): String? = AgentCatalog.dialProviderGroup(kind)
 
-internal fun agentDialVariant(kind: String): String? = when (kind) {
-    "codex", "dsh" -> "terminal"
-    "codexDesktop", "dshDesktop" -> "desktop"
-    else -> null
-}
+internal fun agentDialVariant(kind: String): String? = AgentCatalog.variantBadge(kind)
 
-internal fun agentDialInfoHint(statusLabel: String): String? = when (statusLabel) {
-    "未安装" -> "在电脑上的 Orbis 里安装，完成后自动接入。"
-    "待配置" -> "在电脑上的 Orbis 里填写连接配置。"
-    else -> null
-}
+internal fun agentDialInfoHint(statusLabel: String): String? = AgentCatalog.dialInfoHint(statusLabel)
 
-internal fun agentDialPinReleaseHint(effectiveEnabled: Boolean, activeSessions: Int): String = when {
-    !effectiveEnabled -> "松手启用"
-    activeSessions > 0 -> "松手后确认停用"
-    else -> "松手停用"
-}
+internal fun agentDialPinReleaseHint(effectiveEnabled: Boolean, activeSessions: Int): String =
+    AgentCatalog.dialPinReleaseHint(effectiveEnabled, activeSessions)
 
 data class AgentDialReview(val kind: String, val revision: Long, val sessions: List<String>, val total: Int?, val token: String?)
 data class AgentDialChoice(val kind: String, val target: Boolean, val previous: Boolean, val review: AgentDialReview? = null, val expectedRevision: Long? = null)
@@ -92,8 +77,8 @@ internal fun parseAgentDialSnapshot(snapshot: JsonObject?): AgentDialSnapshot? {
         val kind = (row["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.length in 1..64 } ?: return null
         val label = (row["label"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.length in 1..128 } ?: return null
         val enabled = (row["enabled"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: return null
-        // Keep the product name stable when an older Host sends a translated label.
-        AgentEnablementRow(kind, desktopAgentTitle(kind) ?: label, enabled)
+        // Keep the product name stable when an older Host sends a translated or legacy CLI label.
+        AgentEnablementRow(kind, AgentCatalog.dialDisplayLabel(kind, label), enabled)
     }
     return AgentDialSnapshot(revision, rows).takeIf { rows.map { it.kind }.toSet().size == rows.size }
 }

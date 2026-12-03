@@ -78,7 +78,7 @@ internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
     if (snap.needsYouCount > 0) return L10n.tr("{0} 个等待审批", snap.needsYouCount)
     if (snap.runningCount > 0) return L10n.tr("在途任务 {0} 项", snap.runningCount)
     if (snap.status == "running") return L10n.tr("运行中")
-    return snap.agentKind ?: L10n.tr("空闲")
+    return snap.agentKind?.takeIf(String::isNotBlank)?.let(AgentCatalog::botDisplayName) ?: L10n.tr("空闲")
 }
 
 @Composable
@@ -424,7 +424,7 @@ internal fun OrbisBotTaskStrip(
                             item.status == "needs_you" -> item.pendingPrompt ?: L10n.tr("等待审批")
                             item.status == "running" -> L10n.tr("运行中")
                             !item.summary.isNullOrBlank() -> item.summary
-                            else -> item.agentKind
+                            else -> AgentCatalog.botDisplayName(item.agentKind)
                         }
                         Row(
                             modifier = Modifier
@@ -458,7 +458,7 @@ internal fun OrbisBotTaskStrip(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
-                                        item.agentKind,
+                                        AgentCatalog.botDisplayName(item.agentKind),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = palette.muted,
                                         maxLines = 1,
@@ -805,7 +805,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         AgentIcon(brand, Modifier.size(16.dp))
-                                        Text(brand.title, style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
+                                        Text(AgentCatalog.botDisplayName(kind), style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
                                     }
                                 }
                             }

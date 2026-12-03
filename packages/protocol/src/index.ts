@@ -45,6 +45,7 @@ import { ToolSummarySchema, ToolContentReadRequestSchema, ToolContentCancelSchem
   ToolReadFailureSchema, ToolInventoryReadRequestSchema, ToolInventoryPageSchema,
   ToolInventoryPatchSchema, ToolInventoryChangedSchema, ToolInventoryProducedSchema, ToolInventoryReferenceSchema,
   ToolInventoryOpenRequestSchema, ToolInventoryOpenedSchema } from "./tool-activity.js";
+export * from "./agent-catalog.js";
 export * from "./notifications.js";
 export * from "./live-activity.js";
 export * from "./subscription-quota.js";

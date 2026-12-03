@@ -490,7 +490,7 @@ final class HostState: ObservableObject {
     }
 
     func loadProviders(_ kind: String) {
-        guard ["pi", "codex", "dsh", "claude", "agy"].contains(kind), !changingProvider else { return }
+        guard AgentCatalog.dialProviderGroups.contains(kind), !changingProvider else { return }
         providerKind = kind; providerError = nil; providerNotice = nil
         refresh(["providers"])
     }

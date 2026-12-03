@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
+import "AgentCatalog.js" as AgentCatalog
 import "ProviderFlow.js" as ProviderFlow
 import "Motion.js" as Motion
 
@@ -287,7 +288,7 @@ ApplicationWindow {
         else if (kind === "pi" || kind === "codex" || kind === "claude") host.openAgentTui(kind)
         else host.openAgent(kind)
     }
-    function agentName(kind) { return ({pi:"Pi", codex:"Codex", claude:"Claude Code", dsh:"DeepSeek", hermes:"Hermes Agent", kimiCode:"Kimi Code Web", kimiCodeDesktop:"Kimi Code Desktop"})[kind] || kind }
+    function agentName(kind) { return AgentCatalog.hostAgentName(kind) }
     // Codex Desktop 接入卡只是把 Host 下发的分档换成人话；文案本身全部来自 Host，
     // 两个客户端不各自拼，免得同一件事在电脑和手机上说法不一。
     function codexDesktopState() { return (host.codexDesktop && host.codexDesktop.state) ? host.codexDesktop.state : "" }
@@ -321,8 +322,10 @@ ApplicationWindow {
     property string previewProviderId: ""
     property var agentFeedback: ({})
     // The Host details page names this entry by its Web UI; keep the shared wire catalog unchanged for older clients.
-    readonly property var agentRows: (host.agentEnablement.agents || []).map(row =>
-        row.kind === "dsh" ? Object.assign({}, row, {label: "DeepSeek Web"}) : row)
+    readonly property var agentRows: (host.agentEnablement.agents || []).map(row => {
+        const nextLabel = AgentCatalog.hostDisplayLabel(row.kind, row.label)
+        return nextLabel !== row.label ? Object.assign({}, row, {label: nextLabel}) : row
+    })
     readonly property int enabledAgentCount: agentRows.filter(row => row.enabled).length
     readonly property var selectedAgentRow: agentRows.find(row => row.kind === selectedAgent) || agentRows[0] || null
     readonly property string detailKind: selectedAgentRow ? selectedAgentRow.kind : ""
@@ -514,27 +517,17 @@ ApplicationWindow {
         return data ? (data.recommendedVersion || data.latestVersion || "") : ""
     }
     function providerGroup(kind) {
-        return kind === "codexDesktop" ? "codex"
-            : kind === "dshDesktop" ? "dsh"
-            : kind === "kimiCodeDesktop" ? "kimiCode"
-            // A remote Agent reads its own computer's configuration, not this one's.
-            : kind === "hermes" && !!host.hermesRemote.host ? ""
-            : kind === "openclaw" && !!host.openClaw.url && !/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/.test(host.openClaw.url) ? ""
-            : ["codex", "claude", "pi", "dsh"].concat(ProviderFlow.nativeKinds).includes(kind) ? kind : ""
+        // A remote Agent reads its own computer's configuration, not this one's.
+        if (kind === "hermes" && !!host.hermesRemote.host) return ""
+        if (kind === "openclaw" && !!host.openClaw.url && !/^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/.test(host.openClaw.url)) return ""
+        return AgentCatalog.hostProviderGroup(kind)
     }
     function twinKind(kind) {
-        return ({codex: "codexDesktop", codexDesktop: "codex", dsh: "dshDesktop", dshDesktop: "dsh"})[kind] || ""
+        return AgentCatalog.twinKind(kind)
     }
     function variantSymbol(kind) {
-        switch (kind) {
-        case "codex":
-        case "dsh": return "terminal"
-        case "codexDesktop":
-        case "dshDesktop":
-        case "kimiCodeDesktop": return "computer"
-        case "kimiCode": return "web"
-        default: return ""
-        }
+        const badge = AgentCatalog.variantBadge(kind)
+        return badge === "desktop" ? "computer" : badge
     }
     function runningSessionsFor(kind) {
         return window.hostOnline && window.agentEnabled(kind) && host.activeAgentSessions[kind]?.total > 0
@@ -545,9 +538,10 @@ ApplicationWindow {
     }
     function groupSessionCount(group) {
         if (!group) return 0
-        if (group === "codex") return (host.activeAgentSessions["codex"]?.total || 0) + (host.activeAgentSessions["codexDesktop"]?.total || 0)
-        if (group === "dsh") return (host.activeAgentSessions["dsh"]?.total || 0) + (host.activeAgentSessions["dshDesktop"]?.total || 0)
-        return host.activeAgentSessions[group]?.total || 0
+        const kinds = AgentCatalog.kindsForHostProviderGroup(group)
+        let total = 0
+        for (let i = 0; i < kinds.length; ++i) total += host.activeAgentSessions[kinds[i]]?.total || 0
+        return total
     }
     function applyAgentSettings(overrides) {
         const o = overrides || ({})
@@ -2383,9 +2377,9 @@ ApplicationWindow {
                                                     border.color: Theme.accent; border.width: railRow.multi || railRow.chosen && agentRail.activeFocus ? 1.5 : 0
                                                 }
                                                 Rectangle {
-                                                    x: 2; y: railRow.kind === "codex" || railRow.kind === "dsh" ? parent.height / 2 : 0
+                                                    x: 2; y: AgentCatalog.isPrimaryTwin(railRow.kind) ? parent.height / 2 : 0
                                                     radius: 1; width: 2; height: parent.height / 2 + 1; color: Theme.hairline
-                                                    visible: ["codex", "codexDesktop", "dsh", "dshDesktop"].includes(railRow.kind)
+                                                    visible: AgentCatalog.hasTwin(railRow.kind)
                                                 }
                                                 HoverHandler { id: rowHover }
                                                 TapHandler { acceptedButtons: Qt.RightButton; onTapped: { window.chooseAgent(railRow.kind, 0); agentMenu.popup() } }

@@ -32,16 +32,9 @@ import androidx.compose.ui.unit.dp
 
 internal data class ExtensionTargetMeta(val id: String, val label: String)
 
-internal val MANAGED_EXTENSION_TARGETS = listOf(
-    ExtensionTargetMeta("claude", "Claude Code"),
-    ExtensionTargetMeta("codex", "Codex"),
-    ExtensionTargetMeta("dsh", "DeepSeek"),
-    ExtensionTargetMeta("pi", "Pi"),
-    ExtensionTargetMeta("opencode", "OpenCode"),
-    ExtensionTargetMeta("kimiCode", "Kimi Code"),
-    ExtensionTargetMeta("hermes", "Hermes"),
-    ExtensionTargetMeta("agy", "Antigravity"),
-)
+internal val MANAGED_EXTENSION_TARGETS = AgentCatalog.managedExtensionTargets.map {
+    ExtensionTargetMeta(it.id, it.label)
+}
 
 internal data class ExtensionTargetsSummary(
     val enabledTargets: List<String>,
@@ -126,9 +119,7 @@ internal fun filterAndGroupUnmanagedItems(
     return thirdParty to builtin
 }
 
-private fun extensionTargetLabel(target: String): String =
-    if (target == "openclaw") "OpenClaw"
-    else MANAGED_EXTENSION_TARGETS.firstOrNull { it.id == target }?.label ?: target
+private fun extensionTargetLabel(target: String): String = AgentCatalog.extensionTargetLabel(target)
 
 @Composable
 private fun extensionSyncColor(state: String): Color {

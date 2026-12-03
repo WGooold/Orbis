@@ -16,17 +16,21 @@ class AgentDialStateTest {
         agentDial = AgentDialSync(cached = AgentDialSnapshot(revision, rows), synchronized = true, scoped = true),
     )
 
-    // Published Hosts can send translated labels; display names still follow the known wire kinds.
-    @Test fun olderHostLabelsDoNotChangeDesktopProductNames() {
+    // Published Hosts can send translated or legacy CLI labels; display names follow the unified catalog.
+    @Test fun olderHostLabelsDoNotChangeDesktopOrDshWebProductNames() {
         val snapshot = Json.parseToJsonElement("""{"revision":1,"agents":[
             {"kind":"codexDesktop","label":"Codex 桌面版","enabled":true},
+            {"kind":"dsh","label":"DeepSeek 网页版","enabled":true},
             {"kind":"dshDesktop","label":"DeepSeek 桌面版","enabled":false},
             {"kind":"kimiCodeDesktop","label":"Kimi Code 桌面版","enabled":true},
             {"kind":"futureAgent","label":"Future Agent","enabled":false}
         ]}""").jsonObject
         val rows = requireNotNull(parseAgentDialSnapshot(snapshot)).rows
-        assertEquals(listOf("Codex Desktop", "DeepSeek Desktop", "Kimi Code Desktop", "Future Agent"), rows.map { it.label })
-        assertEquals(listOf(true, false, true, false), rows.map { it.enabled })
+        assertEquals(listOf("Codex Desktop", "DeepSeek Web", "DeepSeek Desktop", "Kimi Code Desktop", "Future Agent"), rows.map { it.label })
+        assertEquals("DeepSeek Web", AgentCatalog.dialDisplayLabel("dsh", "DeepSeek CLI"))
+        assertEquals("Claude Code", AgentCatalog.botDisplayName("claude"))
+        assertEquals("Kimi Code", AgentCatalog.botDisplayName("kimi"))
+        assertEquals(listOf(true, true, false, true, false), rows.map { it.enabled })
     }
 
     @Test fun legacyRosterUsesOnlyHostAnnouncedProviderGroupsInStableDialOrder() {
@@ -102,9 +106,11 @@ class AgentDialStateTest {
 
     @Test fun variantBadgesInfoHintsAndActiveSessionPinReleaseHintsMatchDialSpec() {
         assertEquals("terminal", agentDialVariant("codex"))
-        assertEquals("terminal", agentDialVariant("dsh"))
+        assertEquals("web", agentDialVariant("dsh"))
+        assertEquals("web", agentDialVariant("kimiCode"))
         assertEquals("desktop", agentDialVariant("codexDesktop"))
         assertEquals("desktop", agentDialVariant("dshDesktop"))
+        assertEquals("desktop", agentDialVariant("kimiCodeDesktop"))
         assertNull(agentDialVariant("claude"))
         assertEquals("在电脑上的 Orbis 里安装，完成后自动接入。", agentDialInfoHint("未安装"))
         assertEquals("在电脑上的 Orbis 里填写连接配置。", agentDialInfoHint("待配置"))

@@ -49,11 +49,8 @@ private fun JsonObject.strings(key: String): List<String> = (get(key) as? JsonAr
 
 internal fun kimiKind(kind: String?, id: String?): String? = when {
     kind == KIMI_CODE_DESKTOP_KIND -> KIMI_CODE_DESKTOP_KIND
-    id?.startsWith("kimi-code-desktop:") == true -> KIMI_CODE_DESKTOP_KIND
     kind == KIMI_CODE_KIND -> KIMI_CODE_KIND
-    id?.startsWith("kimi-code:desktop-") == true -> KIMI_CODE_DESKTOP_KIND
-    id?.startsWith("kimi-code:") == true -> KIMI_CODE_KIND
-    else -> null
+    else -> AgentCatalog.runtimeAgentKind(id)?.takeIf { it == KIMI_CODE_KIND || it == KIMI_CODE_DESKTOP_KIND }
 }
 internal fun isKimiCode(kind: String?, id: String?): Boolean = kimiKind(kind, id) != null
 internal fun isKimiCodeDesktop(kind: String?, id: String? = null): Boolean = kimiKind(kind, id) == KIMI_CODE_DESKTOP_KIND

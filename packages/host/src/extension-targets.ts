@@ -2,37 +2,21 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type {
-  AgentExtensionReloadEffect,
-  AgentExtensionTarget,
-  AgentExtensionTargetInfo,
-  AgentKind,
-  ManagedExtensionTarget,
-  McpTransportKind,
+import {
+  AGENT_EXTENSION_TARGET_META,
+  ALL_AGENT_EXTENSION_TARGETS,
+  MANAGED_AGENT_EXTENSION_TARGETS,
+  type AgentExtensionReloadEffect,
+  type AgentExtensionTarget,
+  type AgentExtensionTargetInfo,
+  type AgentKind,
+  type ManagedExtensionTarget,
+  type McpTransportKind,
 } from "@orbis/protocol";
 
-export const ALL_EXTENSION_TARGETS: readonly AgentExtensionTarget[] = [
-  "pi",
-  "claude",
-  "codex",
-  "dsh",
-  "opencode",
-  "kimiCode",
-  "hermes",
-  "agy",
-  "openclaw",
-] as const;
+export const ALL_EXTENSION_TARGETS: readonly AgentExtensionTarget[] = ALL_AGENT_EXTENSION_TARGETS;
 
-export const MANAGED_EXTENSION_TARGETS: readonly ManagedExtensionTarget[] = [
-  "pi",
-  "claude",
-  "codex",
-  "dsh",
-  "opencode",
-  "kimiCode",
-  "hermes",
-  "agy",
-] as const;
+export const MANAGED_EXTENSION_TARGETS: readonly ManagedExtensionTarget[] = MANAGED_AGENT_EXTENSION_TARGETS;
 
 export function isManagedExtensionTarget(value: string): value is ManagedExtensionTarget {
   return (MANAGED_EXTENSION_TARGETS as readonly string[]).includes(value);
@@ -110,7 +94,7 @@ export async function resolveAllTargetPaths(
   return {
     pi: {
       target: "pi",
-      agentKinds: ["pi"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.pi.agentKinds,
       rootDir: piRoot,
       skillsDir: join(piRoot, "skills"),
       mcpConfigPath: join(piRoot, "mcp.json"),
@@ -122,7 +106,7 @@ export async function resolveAllTargetPaths(
     },
     claude: {
       target: "claude",
-      agentKinds: ["claude"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.claude.agentKinds,
       rootDir: claudeRoot,
       skillsDir: join(claudeRoot, "skills"),
       mcpConfigPath: claudeMcpPath,
@@ -135,7 +119,7 @@ export async function resolveAllTargetPaths(
     },
     codex: {
       target: "codex",
-      agentKinds: ["codex", "codexDesktop"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.codex.agentKinds,
       rootDir: codexRoot,
       skillsDir: join(codexRoot, "skills"),
       mcpConfigPath: join(codexRoot, "config.toml"),
@@ -147,7 +131,7 @@ export async function resolveAllTargetPaths(
     },
     dsh: {
       target: "dsh",
-      agentKinds: ["dsh", "dshDesktop"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.dsh.agentKinds,
       rootDir: dshRoot,
       skillsDir: join(dshRoot, "skills"),
       mcpConfigPath: join(dshRoot, "profiles", "web", "cordis.patch.yml"),
@@ -159,7 +143,7 @@ export async function resolveAllTargetPaths(
     },
     opencode: {
       target: "opencode",
-      agentKinds: ["opencode"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.opencode.agentKinds,
       rootDir: opencodeRoot,
       skillsDir: join(opencodeRoot, "skills"),
       mcpConfigPath: opencodeMcpPath,
@@ -171,7 +155,7 @@ export async function resolveAllTargetPaths(
     },
     kimiCode: {
       target: "kimiCode",
-      agentKinds: ["kimiCode", "kimiCodeDesktop"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.kimiCode.agentKinds,
       rootDir: kimiRoot,
       skillsDir: join(kimiRoot, "skills"),
       mcpConfigPath: join(kimiRoot, "mcp.json"),
@@ -183,7 +167,7 @@ export async function resolveAllTargetPaths(
     },
     hermes: {
       target: "hermes",
-      agentKinds: ["hermes"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.hermes.agentKinds,
       rootDir: hermesRoot,
       skillsDir: join(hermesRoot, "skills"),
       mcpConfigPath: join(hermesRoot, "config.yaml"),
@@ -195,7 +179,7 @@ export async function resolveAllTargetPaths(
     },
     agy: {
       target: "agy",
-      agentKinds: ["agy"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.agy.agentKinds,
       rootDir: agyRoot,
       skillsDir: join(agyRoot, "skills"),
       mcpConfigPath: join(agyRoot, "mcp_config.json"),
@@ -207,7 +191,7 @@ export async function resolveAllTargetPaths(
     },
     openclaw: {
       target: "openclaw",
-      agentKinds: ["openclaw"],
+      agentKinds: AGENT_EXTENSION_TARGET_META.openclaw.agentKinds,
       rootDir: openclawRoot,
       skillsDir: join(openclawRoot, "skills"),
       supportsMcp: false,

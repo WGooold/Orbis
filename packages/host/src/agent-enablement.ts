@@ -1,24 +1,11 @@
-import { AgentEnablementChoiceSchema, AgentEnablementRevisionSchema, AgentKindSchema, type AgentKind, type AgentDisableReview } from "@orbis/protocol";
+import { AGENT_ENABLEMENT_CATALOG, AGENT_ENABLEMENT_ORDER, AgentEnablementChoiceSchema, AgentEnablementRevisionSchema, AgentKindSchema, type AgentKind, type AgentDisableReview } from "@orbis/protocol";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
 /** The exhaustive Host-side catalog. Clients render rows, not per-Agent settings implementations. */
-export const agentEnablementCatalog = {
-  codex: { label: "Codex CLI" },
-  codexDesktop: { label: "Codex Desktop" },
-  claude: { label: "Claude Code" },
-  dsh: { label: "DeepSeek CLI" },
-  dshDesktop: { label: "DeepSeek Desktop" },
-  pi: { label: "Pi" },
-  kimiCode: { label: "Kimi Code Web" },
-  kimiCodeDesktop: { label: "Kimi Code Desktop" },
-  opencode: { label: "OpenCode" },
-  agy: { label: "Antigravity CLI" },
-  hermes: { label: "Hermes Agent" },
-  openclaw: { label: "OpenClaw" },
-} as const satisfies Record<AgentKind, { label: string }>;
+export const agentEnablementCatalog = AGENT_ENABLEMENT_CATALOG satisfies Record<AgentKind, { label: string }>;
 
 const fileName = "agent-enablement.json";
 const fileSchema = z.strictObject({
@@ -34,7 +21,7 @@ export class AgentDisableConfirmationRequired extends Error {
 }
 
 // Keep sibling sources adjacent without changing the shared AgentKind wire enum.
-export const agentEnablementOrder = Object.keys(agentEnablementCatalog) as AgentKind[];
+export const agentEnablementOrder: AgentKind[] = [...AGENT_ENABLEMENT_ORDER];
 
 const changeSchema = AgentEnablementChoiceSchema.extend({ kind: AgentKindSchema });
 // Desktop bridge only. The paired protocol keeps its negotiated single-source write.

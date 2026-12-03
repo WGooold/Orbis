@@ -88,27 +88,37 @@ import androidx.compose.ui.unit.dp
 
 internal enum class DrawerAgentFilter(
     val key: String,
-    private val labelKey: String,
     private val kind: String?,
 ) {
-    All("all", "全部", null),
-    Pi("pi", "Pi", "pi"),
-    Codex("codex", "Codex CLI", "codex"),
-    CodexDesktop("codexDesktop", CODEX_DESKTOP_LABEL, "codexDesktop"),
-    DeepSeek("dsh", "DeepSeek", "dsh"),
-    DeepSeekDesktop("dshDesktop", DEEPSEEK_DESKTOP_LABEL, "dshDesktop"),
-    Claude("claude", "Claude Code", "claude"),
-    Kimi(KIMI_CODE_KIND, "Kimi Code Web", KIMI_CODE_KIND),
-    KimiDesktop(KIMI_CODE_DESKTOP_KIND, KIMI_CODE_DESKTOP_LABEL, KIMI_CODE_DESKTOP_KIND),
-    OpenClaw("openclaw", "OpenClaw", "openclaw"),
-    Hermes("hermes", "Hermes Agent", "hermes"),
-    Agy(AGY_KIND, "Antigravity CLI", AGY_KIND),
-    OpenCode("opencode", "OpenCode", "opencode");
+    All("all", null),
+    Pi("pi", "pi"),
+    Codex("codex", "codex"),
+    CodexDesktop("codexDesktop", "codexDesktop"),
+    DeepSeek("dsh", "dsh"),
+    DeepSeekDesktop("dshDesktop", "dshDesktop"),
+    Claude("claude", "claude"),
+    OpenClaw("openclaw", "openclaw"),
+    Kimi(KIMI_CODE_KIND, KIMI_CODE_KIND),
+    KimiDesktop(KIMI_CODE_DESKTOP_KIND, KIMI_CODE_DESKTOP_KIND),
+    Hermes("hermes", "hermes"),
+    OpenCode("opencode", "opencode"),
+    Agy(AGY_KIND, AGY_KIND);
 
     fun matches(row: CachedSessionRow): Boolean = kind == null ||
         if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) kimiKind(row.agentKind, row.sessionId) == kind else row.agentKind == kind
-    val label: String get() = L10n.tr(labelKey)
+    val label: String get() = when (kind) {
+        null -> L10n.tr("全部")
+        KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")
+        else -> L10n.tr(AgentCatalog.drawerFilterTitle(kind) ?: agentTitle(kind))
+    }
     val hasProviderFilter: Boolean get() = this == Codex || this == CodexDesktop
+
+    companion object {
+        val orderedEntries: List<DrawerAgentFilter> by lazy {
+            val byKey = entries.associateBy { it.key }
+            listOf(All) + AgentCatalog.drawerFilterOrder.mapNotNull(byKey::get)
+        }
+    }
 }
 
 internal fun drawerAgentFilter(key: String): DrawerAgentFilter =
@@ -169,7 +179,7 @@ private fun DrawerAgentFilterMenu(
                 }
             } else {
             // The Desktop entry is listed only where this Host offers it (ADR-0076).
-            DrawerAgentFilter.values().filter { filter ->
+            DrawerAgentFilter.orderedEntries.filter { filter ->
                 if (filter != DrawerAgentFilter.All && enabledAgentKinds?.contains(filter.key) == false) return@filter false
                 if (unifiedCodex && filter == DrawerAgentFilter.CodexDesktop) return@filter false
                 when (filter) {

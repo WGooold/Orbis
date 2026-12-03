@@ -15,9 +15,8 @@ struct OrbisLiveActivityState: Codable, Hashable, Sendable {
     var outcome: String?
     var sessionCount: Int?
 
-    // Mirror of @orbis/protocol LIVE_ACTIVITY_AGENT_KINDS. A cross-target
-    // conformance test checks the same wire allowlist for older Apps and new producers.
-    static let agentKinds: Set<String> = ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"]
+    // Mirror of @orbis/protocol LIVE_ACTIVITY_AGENT_KINDS (generated from shared/agent-catalog.json).
+    static let agentKinds: Set<String> = AgentCatalog.liveActivityAgentKinds
     static let freshness: TimeInterval = 600
 
     static func isDigest(_ value: String) -> Bool {

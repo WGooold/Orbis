@@ -387,7 +387,7 @@ struct SessionDrawerView: View, Equatable {
 
     private var filterMenuItems: [OrbisMenuItem] {
         [OrbisMenuItem(title: L10n.tr("全部"), symbol: "line.3.horizontal.decrease", checked: filterKind == nil) { selectFilter(nil) }]
-        + ["pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", kimiCodeKind, kimiCodeDesktopKind, "hermes", "opencode", "agy"].filter { kind in
+        + AgentCatalog.drawerFilterOrder.filter { kind in
             guard enabledAgentKinds?.contains(kind) != false, !unifiedCodex || kind != "codexDesktop" else { return false }
             if kind == "opencode", store.activeConnection.openCodeAvailability != nil { return true }
             if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }
@@ -603,37 +603,20 @@ private struct DirectoryRowStyle: ButtonStyle {
 }
 
 private func filterTitle(_ kind: String) -> String {
-    switch kind {
-    case "codex": return "Codex CLI"
-    case "codexDesktop": return AgentIdentity.codexDesktopTitle
-    case "dsh": return "DeepSeek"
-    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
-    case "hermes": return "Hermes Agent"
-    case "claude": return "Claude Code"
-    case kimiCodeKind: return L10n.tr("Kimi Code Web")
-    case kimiCodeDesktopKind: return agentTitle(kind)
-    case "openclaw": return "OpenClaw"
-    default: return "Pi"
-    }
+    if kind == kimiCodeKind { return L10n.tr("Kimi Code Web") }
+    return AgentCatalog.drawerFilterTitle(for: kind) ?? agentTitle(kind)
 }
 
 /// Agents with a second native entry: the emblem stays one family, the variant is chosen beside it.
 private func agentFamily(_ kind: String) -> String {
-    switch kind { case "codexDesktop": return "codex"; case "dshDesktop": return "dsh"; case kimiCodeDesktopKind: return kimiCodeKind; default: return kind }
+    AgentCatalog.family(for: kind)
 }
 private func agentVariants(_ family: String) -> [String] {
-    switch family { case "codex": return ["codex", "codexDesktop"]; case "dsh": return ["dsh", "dshDesktop"]; case kimiCodeKind: return [kimiCodeKind, kimiCodeDesktopKind]; default: return [family] }
+    AgentCatalog.variants(for: family)
 }
 private func agentVariantTitle(_ kind: String) -> String {
-    switch kind {
-    case "codex": return "Codex CLI"
-    case "codexDesktop": return AgentIdentity.codexDesktopTitle
-    case "dsh": return "DeepSeek Web"
-    case "dshDesktop": return AgentIdentity.deepSeekDesktopTitle
-    case kimiCodeKind: return L10n.tr("Kimi Code Web")
-    case kimiCodeDesktopKind: return agentTitle(kind)
-    default: return agentTitle(kind)
-    }
+    if kind == kimiCodeKind { return L10n.tr("Kimi Code Web") }
+    return AgentCatalog.variantTitle(for: kind) ?? agentTitle(kind)
 }
 
 /// A local draft is the first step of creating a session. Nothing is sent to the
@@ -688,11 +671,15 @@ struct SessionDraftView: View {
     private var showsOpenCode: Bool { openCode != nil || (owner.connection == .secured && allowed.contains("opencode")) }
     private var openClawDiagnostic: String? { owner.openClawDraftDiagnostic() }
     private var agentChoices: [String] {
-        let available = [kimiCodeKind, "openclaw", "hermes", "agy"].filter { kind in
-            allowed.contains(kind) || (kind == kimiCodeKind && agentVariants(kind).contains(where: allowed.contains)) ||
-                (kind == "openclaw" && openClawDiagnostic != nil)
+        let all = AgentCatalog.draftFamilyOrder.filter { kind in
+            switch kind {
+            case "opencode": return showsOpenCode
+            case kimiCodeKind: return agentVariants(kind).contains(where: allowed.contains)
+            case "openclaw": return allowed.contains(kind) || openClawDiagnostic != nil
+            case "hermes", "agy": return allowed.contains(kind)
+            default: return true
+            }
         }
-        let all = ["codex", "claude", "dsh", "pi"] + available + (showsOpenCode ? ["opencode"] : [])
         guard let enabled = owner.enabledAgentKinds else { return all }
         return all.filter { agentVariants($0).contains(where: enabled.contains) }
     }
@@ -942,9 +929,10 @@ struct SessionDraftView: View {
             EmptyView()
         } else if agentVariants(family).count > 1 {
             OrbisMotionButton { showVariantChoices(family, from: codexLabelFrame) } label: {
+                let badge = AgentCatalog.variantBadge(for: agent)
                 HStack(spacing: 6) {
                     Text(agentTitle(agent)).font(.orbisLabel(.semibold)).lineLimit(1)
-                    Image(systemName: agent == "codexDesktop" || agent == "dshDesktop" || agent == kimiCodeDesktopKind ? "desktopcomputer" : agent == "dsh" || agent == kimiCodeKind ? "globe" : "terminal")
+                    Image(systemName: badge == "desktop" ? "desktopcomputer" : badge == "web" ? "globe" : "terminal")
                         .font(.system(size: 18)).accessibilityHidden(true)
                 }.foregroundStyle(p.agent(agent)).frame(maxWidth: .infinity, minHeight: 48, alignment: .trailing)
                     .contentShape(Rectangle())

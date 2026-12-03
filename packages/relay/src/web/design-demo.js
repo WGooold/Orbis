@@ -60,7 +60,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
   const agents = [
     { id: "pi", kind: "pi", name: "Pi", icon: "pi.svg" },
     { id: "codex", kind: "codex", name: "Codex", icon: "codex.svg" },
-    { id: "deepseek", kind: "dsh", name: "DeepSeek CLI", icon: "deepseek.svg" },
+    { id: "deepseek", kind: "dsh", name: "DeepSeek Web", icon: "deepseek.svg" },
     { id: "claude", kind: "claude", name: "Claude Code", icon: "lobe-claudecode-color.svg" },
     { id: "deepseek", kind: "dshDesktop", name: "DeepSeek 桌面版", icon: "deepseek.svg" },
     { id: "kimi", kind: "kimiCode", name: "Kimi Code Web", icon: "kimi-code.svg" },
@@ -81,7 +81,7 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { kind: "codex", brand: "codex", title: "Codex", label: "Codex CLI", icon: "codex.svg", variant: "terminal", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["配置 iOS 应用 TestFlight 上传", "修复重连后的历史停顿"] },
     { kind: "codexDesktop", brand: "codex", title: "Codex Desktop", label: "Codex Desktop", icon: "codex.svg", variant: "desktop", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["核对下载页与动效参数"] },
     { kind: "claude", brand: "claude", title: "Claude Code", label: "Claude Code", icon: "lobe-claudecode-color.svg", variant: null, group: "claude", enabled: true, status: "已连接", tone: "success", sessions: ["新拟物菜单栏设计稿实现"] },
-    { kind: "dsh", brand: "deepseek", title: "DeepSeek", label: "DeepSeek CLI", icon: "deepseek.svg", variant: "terminal", group: "dsh", enabled: true, status: "可启动", tone: "neutral", sessions: [] },
+    { kind: "dsh", brand: "deepseek", title: "DeepSeek", label: "DeepSeek Web", icon: "deepseek.svg", variant: "web", group: "dsh", enabled: true, status: "可启动", tone: "neutral", sessions: [] },
     { kind: "dshDesktop", brand: "deepseek", title: "DeepSeek Desktop", label: "DeepSeek Desktop", icon: "deepseek.svg", variant: "desktop", group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "pi", brand: "pi", title: "Pi", label: "Pi", icon: "pi.svg", variant: null, group: "pi", enabled: true, status: "已连接", tone: "success", sessions: ["整理下载记录与回收空间"] },
     { kind: "kimiCode", brand: "kimi", title: "Kimi Code Web", label: "Kimi Code Web", icon: "kimi-code.svg", variant: "web", group: null, enabled: true, status: "可启动", tone: "neutral", sessions: [] },

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
+import "AgentCatalog.js" as AgentCatalog
 
 ColumnLayout {
     id: root
@@ -80,20 +81,7 @@ ColumnLayout {
     spacing: 16
 
     function agentDisplayName(kind) {
-        switch (kind) {
-        case "claude": return "Claude Code"
-        case "codex": return "Codex"
-        case "codexDesktop": return "Codex Desktop"
-        case "pi": return "Pi"
-        case "dsh": return "DeepSeek"
-        case "dshDesktop": return "DeepSeek Desktop"
-        case "opencode": return "OpenCode"
-        case "hermes": return "Hermes"
-        case "openclaw": return "OpenClaw"
-        case "agy": return "Antigravity"
-        case "kimi": return "Kimi Code"
-        default: return kind || "Agent"
-        }
+        return AgentCatalog.botDisplayName(kind)
     }
 
     function shortPath(path) {

@@ -118,7 +118,8 @@ func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
     if snap.needsYouCount > 0 { return L10n.tr("{0} 个等待审批", "\(snap.needsYouCount)") }
     if snap.runningCount > 0 { return L10n.tr("在途任务 {0} 项", "\(snap.runningCount)") }
     if snap.status == "running" { return L10n.tr("运行中") }
-    return snap.agentKind ?? L10n.tr("空闲")
+    if let kind = snap.agentKind, !kind.isEmpty { return AgentCatalog.botDisplayName(for: kind) }
+    return L10n.tr("空闲")
 }
 
 struct OrbisBotTopBar: View {
@@ -309,7 +310,7 @@ struct OrbisBotTaskStrip: View {
                                     if item.status == "needs_you" { return item.pendingPrompt ?? L10n.tr("等待审批") }
                                     if item.status == "running" { return L10n.tr("运行中") }
                                     if let sum = item.summary, !sum.isEmpty { return sum }
-                                    return item.agentKind
+                                    return AgentCatalog.botDisplayName(for: item.agentKind)
                                 }()
                                 HStack(spacing: 8) {
                                     Button {
@@ -324,7 +325,7 @@ struct OrbisBotTaskStrip: View {
                                                         .foregroundStyle(palette.text)
                                                         .lineLimit(1)
                                                     Spacer(minLength: 4)
-                                                    Text(item.agentKind)
+                                                    Text(AgentCatalog.botDisplayName(for: item.agentKind))
                                                         .font(.orbisCaption())
                                                         .foregroundStyle(palette.secondary)
                                                         .lineLimit(1)
@@ -677,7 +678,7 @@ struct OrbisBotSettingsSheet: View {
                                     Button { selectedAgent = kind } label: {
                                         HStack(spacing: 6) {
                                             AgentEmblem(kind: kind, size: 16, recessed: false)
-                                            Text(agentTitle(kind))
+                                            Text(AgentCatalog.botDisplayName(for: kind))
                                                 .font(.orbisLabel(selectedAgent == kind ? .semibold : .regular))
                                                 .foregroundStyle(selectedAgent == kind ? botAccent : palette.secondary)
                                         }
