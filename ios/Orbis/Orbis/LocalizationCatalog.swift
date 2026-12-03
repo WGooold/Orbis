@@ -1118,6 +1118,7 @@ enum LocalizationCatalog {
         "思考级别": "Reasoning level",
         "思考过程": "Reasoning",
         "总管": "Bot",
+        "将创建一个新的 Bot 对话。": "A new Bot conversation will be started.",
         "Bot 设置": "Bot settings",
         "保存 Bot 设置": "Save Bot settings",
         "允许 Bot 代批权限": "Allow Bot to approve permissions",

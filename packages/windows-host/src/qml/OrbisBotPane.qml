@@ -541,15 +541,7 @@ ColumnLayout {
                         font.pixelSize: Theme.body
                         font.weight: Font.Medium
                     }
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: "在手机端打开「Bot」标签页下达任务后，派发的工作会话会实时同步到这里。"
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.label
-                        horizontalAlignment: Text.AlignHCenter
-                        wrapMode: Text.WordWrap
-                        Layout.fillWidth: true
-                    }
+
                 }
 
                 // Task cards
@@ -717,20 +709,11 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 10
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label {
-                        text: "承载 Agent"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.DemiBold
-                    }
-                    Item { Layout.fillWidth: true }
-                    Label {
-                        text: "点选立即生效，自动回收旧 Bot 进程"
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.caption
-                    }
+                Label {
+                    text: "承载 Agent"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.DemiBold
                 }
 
                 GridLayout {
@@ -815,22 +798,12 @@ ColumnLayout {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 14
-                    ColumnLayout {
+                    Label {
+                        text: "允许 Bot 代批低风险权限"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
                         Layout.fillWidth: true
-                        spacing: 3
-                        Label {
-                            text: "允许 Bot 代批低风险权限"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.Medium
-                        }
-                        Label {
-                            text: "仅自动放行只读检索与安全测试命令，破坏性改动仍需你在手机端确认"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                            wrapMode: Text.WordWrap
-                            Layout.fillWidth: true
-                        }
                     }
                     AgentLatch {
                         objectName: "toggleBotDelegationBtn"
@@ -846,19 +819,11 @@ ColumnLayout {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 14
-                    ColumnLayout {
-                        spacing: 3
-                        Label {
-                            text: "子任务默认启动方式"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.Medium
-                        }
-                        Label {
-                            text: "控制 Bot 派发新工作会话时默认使用的运行形态"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                        }
+                    Label {
+                        text: "子任务默认启动方式"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
                     }
 
                     Item { Layout.fillWidth: true }
@@ -928,7 +893,7 @@ ColumnLayout {
                             font.weight: Font.Medium
                         }
                         Label {
-                            text: root.liveWorktreeRoot.length > 0 ? root.liveWorktreeRoot : "默认（由各项目仓库自行决定）"
+                            text: root.liveWorktreeRoot.length > 0 ? root.liveWorktreeRoot : "默认"
                             color: Theme.inkMuted
                             font.family: root.liveWorktreeRoot.length > 0 ? "monospace" : ""
                             font.pixelSize: Theme.caption
@@ -1092,7 +1057,7 @@ ColumnLayout {
                         color: Theme.ink
                         font.pixelSize: Theme.body
                         background: null
-                        placeholderText: "在这里编写 Bot 的行事准则、派发规则与确认红线…"
+                        placeholderText: "SOUL.md"
                         placeholderTextColor: Theme.inkFaint
                     }
                 }
@@ -1120,7 +1085,7 @@ ColumnLayout {
                         color: Theme.ink
                         font.pixelSize: Theme.body
                         background: null
-                        placeholderText: "记录跨项目偏好、常用仓库与长期上下文…"
+                        placeholderText: "MEMORY.md"
                         placeholderTextColor: Theme.inkFaint
                     }
                 }
@@ -1136,7 +1101,7 @@ ColumnLayout {
                     idle: !root.docsDirty
                 }
                 Label {
-                    text: root.docsDirty ? "有未保存更改（可按 Cmd+S 保存）" : "已与电脑端文件同步"
+                    text: root.docsDirty ? "未保存" : "已同步"
                     color: root.docsDirty ? Theme.warning : Theme.inkMuted
                     font.pixelSize: Theme.label
                 }
@@ -1190,7 +1155,7 @@ ColumnLayout {
                 Layout.fillWidth: true
             }
             Label {
-                text: "要开启新的 Bot 对话吗？旧 Bot 进程会被自动关闭，行事准则与长期记忆不受影响。"
+                text: "旧对话进程会关闭，准则与记忆保留。"
                 font.pixelSize: Theme.body
                 color: Theme.inkMuted
                 wrapMode: Text.Wrap

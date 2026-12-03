@@ -536,12 +536,6 @@ internal fun OrbisBotWorkspaceScreen(
                         color = palette.ink,
                         textAlign = TextAlign.Center,
                     )
-                    Text(
-                        L10n.tr("直接交代跨仓库任务、代码排查或巡检安排，子任务进度会收纳在顶部任务条中"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = palette.muted,
-                        textAlign = TextAlign.Center,
-                    )
                 }
             }
         }
@@ -582,7 +576,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
         AlertDialog(
             onDismissRequest = { confirmResetOpen = false },
             title = { Text(snap?.name ?: "Bot", fontWeight = FontWeight.SemiBold) },
-            text = { Text(L10n.tr("要开启新的 Bot 对话吗？系统会为你创建一个全新的 Bot 会话。")) },
+            text = { Text(L10n.tr("将创建一个新的 Bot 对话。")) },
             confirmButton = {
                 TextButton(
                     onClick = { confirmResetOpen = false; model.resetHostBotSession(); onDismiss() },
@@ -629,7 +623,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(L10n.tr("允许 Bot 代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink)
-                            Text(L10n.tr("开启后，Bot 可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                            
                         }
                         androidx.compose.material3.Switch(
                             checked = allowApprovalDelegation,

@@ -443,10 +443,6 @@ struct OrbisBotWorkspaceView: View {
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .multilineTextAlignment(.center)
-                    Text(L10n.tr("直接交代跨仓库任务、代码排查或巡检安排，子任务进度会收纳在顶部任务条中"))
-                        .font(.orbisLabel())
-                        .foregroundStyle(palette.secondary)
-                        .multilineTextAlignment(.center)
                 }
             }
             .padding(.horizontal, 32)
@@ -532,11 +528,7 @@ struct OrbisBotSettingsSheet: View {
                         }
                     }
                     Toggle(isOn: $allowApprovalDelegation) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.tr("允许 Bot 代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
-                            Text(L10n.tr("开启后，Bot 可替子会话单次批准权限请求；你仍可在手机端亲自拍板。"))
-                                .font(.orbisCaption()).foregroundStyle(palette.secondary)
-                        }
+                        Text(L10n.tr("允许 Bot 代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
                     }
                     .tint(palette.accent)
                     .padding(14)
@@ -593,7 +585,7 @@ struct OrbisBotSettingsSheet: View {
             }
             Button(L10n.tr("取消"), role: .cancel) {}
         } message: {
-            Text(L10n.tr("要开启新的 Bot 对话吗？系统会为你创建一个全新的 Bot 会话。"))
+            Text(L10n.tr("将创建一个新的 Bot 对话。"))
         }
         .onAppear { syncDraft(snap) }
         .onChange(of: snap?.revision) { _, newRev in

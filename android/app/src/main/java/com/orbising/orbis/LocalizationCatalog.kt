@@ -1152,6 +1152,7 @@ internal object LocalizationCatalog {
         "思考级别" to "Reasoning level",
         "思考过程" to "Reasoning",
         "总管" to "Bot",
+        "将创建一个新的 Bot 对话。" to "A new Bot conversation will be started.",
         "Bot 设置" to "Bot settings",
         "保存 Bot 设置" to "Save Bot settings",
         "允许 Bot 代批权限" to "Allow Bot to approve permissions",
