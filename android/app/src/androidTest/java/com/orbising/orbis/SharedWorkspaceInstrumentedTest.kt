@@ -414,7 +414,7 @@ class SharedWorkspaceInstrumentedTest {
             // 2. Open half-screen bottom sheet in Grid mode
             compose.onNodeWithContentDescription("共享工作区").performClick()
             compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("电脑已授权的共享文件夹").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("共享工作区").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onAllNodesWithText("设计稿").onFirst().assertIsDisplayed()
             compose.onNodeWithText("可读写").assertIsDisplayed()
@@ -437,7 +437,7 @@ class SharedWorkspaceInstrumentedTest {
             compose.onNodeWithText("spec").performTextClearance()
             compose.onNodeWithContentDescription("切换为网格").performClick()
             compose.onNodeWithText("home-preview.png").performClick()
-            compose.onNodeWithText("放大 1.75x").assertIsDisplayed()
+            compose.onNodeWithText("1.75x").assertIsDisplayed()
             compose.onNodeWithText("围绕此文件提问").assertIsDisplayed()
             capture("sw-android-05-image-preview").recycle()
 
@@ -559,7 +559,7 @@ class SharedWorkspaceInstrumentedTest {
             // Open docked right-hand split pane on >=840dp wide viewport
             compose.onNodeWithContentDescription("共享工作区").performClick()
             compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("电脑已授权的共享文件夹").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("共享工作区").fetchSemanticsNodes().isNotEmpty()
             }
             // Verify NO modal bottom sheet dialog was opened (it is docked side-by-side!)
             compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
@@ -570,7 +570,7 @@ class SharedWorkspaceInstrumentedTest {
 
             // Open image preview inside the docked right pane while chat remains open on the left
             compose.onNodeWithText("home-preview.png").performClick()
-            compose.onNodeWithText("放大 1.75x").assertIsDisplayed()
+            compose.onNodeWithText("1.75x").assertIsDisplayed()
             compose.onAllNodesWithText("请帮我把新版首页拟态卡片预览图和设计规范输出到共享目录").onFirst().assertIsDisplayed()
             capture("sw-android-12-tablet-split-preview").recycle()
         } finally {

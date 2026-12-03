@@ -585,6 +585,7 @@ struct SharedWorkspaceSheetView: View {
             if newCount > oldCount, let last = connection.messages.last, last.role == "assistant" {
                 if !isDockedSplit && !isAgentWorking {
                     hasUnreadReply = true
+                    feedbackMessage = nil
                 }
                 refreshCurrentFolderSilently()
             }
@@ -689,27 +690,22 @@ struct SharedWorkspaceSheetView: View {
     // MARK: - Browser View
 
     private var browserView: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             // Header
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text(L10n.tr("共享工作区"))
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(palette.text)
-                        if let root = activeRoot {
-                            Text(L10n.tr(root.readOnly ? "仅查看" : "可读写"))
-                                .font(.orbisCaption(.medium))
-                                .foregroundStyle(root.readOnly ? palette.secondary : accent)
-                        }
-                        if connection.sharedWorkspaceLoading && !connection.sharedWorkspaceEntries.isEmpty {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
+                HStack(spacing: 8) {
+                    Text(L10n.tr("共享工作区"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                    if let root = activeRoot {
+                        Text(L10n.tr(root.readOnly ? "仅查看" : "可读写"))
+                            .font(.orbisCaption(.medium))
+                            .foregroundStyle(root.readOnly ? palette.secondary : accent)
                     }
-                    Text(L10n.tr("电脑已授权的共享文件夹"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
+                    if connection.sharedWorkspaceLoading && !connection.sharedWorkspaceEntries.isEmpty {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
                 }
                 Spacer(minLength: 4)
 
@@ -1106,7 +1102,7 @@ struct SharedWorkspaceSheetView: View {
         let thumbnail = connection.sharedWorkspaceThumbnails[thumbKey]
         let highlighted = connection.sharedWorkspaceHighlightedRelPath == entry.relPath
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 12) {
             Button {
                 handleEntryTap(entry)
             } label: {
@@ -1153,23 +1149,32 @@ struct SharedWorkspaceSheetView: View {
                             .foregroundStyle(palette.secondary)
                     }
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 56)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(NeuButtonStyle(selected: highlighted, radius: OrbisRadius.control))
-            .overlay {
-                if highlighted {
-                    RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
-                        .strokeBorder(accent, lineWidth: 1.5)
-                }
-            }
+            .buttonStyle(.plain)
 
             if !entry.isDirectory, let root = activeRoot {
-                OrbisTextButton(title: L10n.tr("引用")) {
+                Button {
                     let hostPath = root.fullHostPath(for: entry.relPath)
                     onInsertReference(hostPath)
                     showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+                } label: {
+                    Text(L10n.tr("引用"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(accent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
                 }
+                .buttonStyle(NeuButtonStyle(radius: 10))
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 56)
+        .neuSurface(inset: highlighted, radius: OrbisRadius.control, intensity: 0.5, concentric: false)
+        .overlay {
+            if highlighted {
+                RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
+                    .strokeBorder(accent, lineWidth: 1.5)
             }
         }
         .contextMenu { entryContextMenu(entry: entry) }
@@ -1394,10 +1399,26 @@ struct SharedWorkspaceSheetView: View {
                             }
                         }
                         .padding(12)
+                        .overlay(alignment: .bottomTrailing) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
+                                }
+                            } label: {
+                                Text(imageZoom > 1.05 ? "1x" : "1.75x")
+                                    .font(.orbisCaption(.semibold, mono: true).monospacedDigit())
+                                    .foregroundStyle(imageZoom > 1.05 ? accent : palette.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(NeuButtonStyle(radius: 999))
+                            .accessibilityLabel(imageZoom > 1.05 ? L10n.tr("还原 1x") : L10n.tr("放大 1.75x"))
+                            .padding(14)
+                        }
                         .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65, concentric: false)
 
-                        HStack(spacing: 10) {
-                            if let idx = currentIdx, siblingImages.count > 1 {
+                        if let idx = currentIdx, siblingImages.count > 1 {
+                            HStack(spacing: 10) {
                                 OrbisTextButton(title: L10n.tr("上一张")) {
                                     let prev = siblingImages[idx - 1]
                                     imageZoom = 1.0
@@ -1419,12 +1440,6 @@ struct SharedWorkspaceSheetView: View {
                                     connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: next.relPath)
                                 }
                                 .disabled(idx >= siblingImages.count - 1)
-                            } else {
-                                OrbisTextButton(title: imageZoom > 1.05 ? L10n.tr("还原 1x") : L10n.tr("放大 1.75x")) {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        imageZoom = imageZoom > 1.05 ? 1.0 : 1.75
-                                    }
-                                }
                             }
                         }
                     }
@@ -1538,13 +1553,15 @@ struct SharedWorkspaceSheetView: View {
                             }
                         }
 
-                        HStack(spacing: 8) {
-                            TextField(L10n.tr("直接发给 {0}，无需切回聊天", agentDisplayTitle), text: $quickAskText)
+                        HStack(alignment: .bottom, spacing: 8) {
+                            TextField(L10n.tr("直接发给 {0}，无需切回聊天", agentDisplayTitle), text: $quickAskText, axis: .vertical)
+                                .lineLimit(1...4)
                                 .font(.orbisLabel())
                                 .foregroundStyle(palette.text)
                                 .focused($quickAskFocused)
                                 .onSubmit { submitQuickAsk(file: file) }
                                 .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
                                 .frame(minHeight: 46)
                                 .orbisField(focused: quickAskFocused, radius: 14)
 
@@ -1564,11 +1581,10 @@ struct SharedWorkspaceSheetView: View {
                                 quickAskFocused = true
                             }
                         } label: {
-                            HStack(spacing: 8) {
-                                Text("@\(file.name)")
-                                    .font(.orbisCaption(.semibold, mono: true))
+                            HStack(spacing: 6) {
+                                Text("@")
+                                    .font(.orbisLabel(.semibold, mono: true))
                                     .foregroundStyle(accent)
-                                    .lineLimit(1)
                                 Text(L10n.tr("围绕此文件提问"))
                                     .font(.orbisLabel())
                                     .foregroundStyle(palette.secondary)

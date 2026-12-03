@@ -78,9 +78,17 @@ final class OrbisUITests: XCTestCase {
         settle()
         capture("sw-06-quick-ask", app: app)
         app.buttons["发送"].tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已发给")).firstMatch.waitForExistence(timeout: 4))
-        // 等待 1.2s 触发模拟后台回复横幅
-        _ = XCTWaiter.wait(for: [XCTestExpectation(description: "wait reply")], timeout: 1.4)
+        // 发送后会出现「已发给」轻提示，1.2s 后后台回复横幅到达并自动清除旧轻提示避免双重叠加
+        let sentOrReplied = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "已发给", "已回复")
+        ).firstMatch
+        XCTAssertTrue(sentOrReplied.waitForExistence(timeout: 4), "发送快捷提问后应出现已发给提示或回复横幅")
+        let repliedBanner = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已回复")).firstMatch
+        XCTAssertTrue(repliedBanner.waitForExistence(timeout: 3), "后台模拟回复横幅应出现")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已发给")).firstMatch.exists,
+            "回复横幅出现后应自动清除旧的已发给轻提示避免双重叠加"
+        )
         capture("sw-07-quick-ask-sent-and-banner", app: app)
 
         // 6. 返回目录 → Markdown 预览

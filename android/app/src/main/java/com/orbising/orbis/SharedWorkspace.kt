@@ -689,7 +689,10 @@ fun SharedWorkspaceSheetContent(
 
     LaunchedEffect(messageCount) {
         if (messageCount > lastMessageCount) {
-            if (!isDockedSplit && !isAgentWorking) hasUnreadReply = true
+            if (!isDockedSplit && !isAgentWorking) {
+                hasUnreadReply = true
+                feedbackToast = null
+            }
             activeRoot?.let {
                 val trimmed = searchQuery.trim()
                 if (trimmed.isNotEmpty() && onSearchDirectory != null) onSearchDirectory(it.id, currentRelPath, trimmed)
@@ -1137,15 +1140,42 @@ fun SharedWorkspaceSheetContent(
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
+
+                                    NeumorphSurface(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(6.dp),
+                                        shape = CircleShape,
+                                        shadowScale = 0.4f,
+                                        onClick = {
+                                            if (imageScale > 1.05f) {
+                                                imageScale = 1f
+                                                imageOffset = Offset.Zero
+                                            } else {
+                                                imageScale = 1.75f
+                                            }
+                                        },
+                                    ) {
+                                        Text(
+                                            text = if (imageScale > 1.05f) "1x" else "1.75x",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                            color = if (imageScale > 1.05f) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        )
+                                    }
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                if (currentIdx >= 0 && siblingImages.size > 1) {
+                            if (currentIdx >= 0 && siblingImages.size > 1) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     NeumorphTextButton(
                                         text = L10n.tr("上一张"),
                                         enabled = currentIdx > 0,
@@ -1172,19 +1202,6 @@ fun SharedWorkspaceSheetContent(
                                             imageScale = 1f
                                             imageOffset = Offset.Zero
                                             onOpenFile(previewFile.rootId, siblingImages[currentIdx + 1].relPath)
-                                        },
-                                    )
-                                } else {
-                                    NeumorphTextButton(
-                                        text = if (imageScale > 1.05f) L10n.tr("还原 1x") else L10n.tr("放大 1.75x"),
-                                        dismissOnClick = false,
-                                        onClick = {
-                                            if (imageScale > 1.05f) {
-                                                imageScale = 1f
-                                                imageOffset = Offset.Zero
-                                            } else {
-                                                imageScale = 1.75f
-                                            }
                                         },
                                     )
                                 }
@@ -1360,7 +1377,8 @@ fun SharedWorkspaceSheetContent(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                         },
-                                        singleLine = true,
+                                        singleLine = false,
+                                        maxLines = 4,
                                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                         keyboardActions = KeyboardActions(onSend = { submitQuickQuestion() }),
                                         modifier = Modifier.weight(1f),
@@ -1396,16 +1414,15 @@ fun SharedWorkspaceSheetContent(
                                         .fillMaxWidth()
                                         .padding(horizontal = 14.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text(
-                                        "@${previewFile.name}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
+                                        "@",
+                                        style = MaterialTheme.typography.labelLarge.copy(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.SemiBold,
                                         ),
                                         color = accent,
-                                        maxLines = 1,
                                     )
                                     Text(
                                         L10n.tr("围绕此文件提问"),
@@ -1446,45 +1463,39 @@ fun SharedWorkspaceSheetContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = if (isDockedSplit) 8.dp else 2.dp),
+                        .padding(horizontal = 16.dp, vertical = if (isDockedSplit) 6.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                L10n.tr("共享工作区"),
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            )
-                            if (activeRoot != null) {
-                                Text(
-                                    L10n.tr(if (activeRoot.readOnly) "仅查看" else "可读写"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                    color = if (activeRoot.readOnly) MaterialTheme.colorScheme.onSurfaceVariant else accent,
-                                )
-                            }
-                            if (loading && entries.isNotEmpty()) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(13.dp),
-                                    strokeWidth = 1.8.dp,
-                                    color = accent,
-                                )
-                            }
-                        }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
-                            L10n.tr("电脑已授权的共享文件夹"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            L10n.tr("共享工作区"),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         )
+                        if (activeRoot != null) {
+                            Text(
+                                L10n.tr(if (activeRoot.readOnly) "仅查看" else "可读写"),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = if (activeRoot.readOnly) MaterialTheme.colorScheme.onSurfaceVariant else accent,
+                            )
+                        }
+                        if (loading && entries.isNotEmpty()) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.8.dp,
+                                color = accent,
+                            )
+                        }
                     }
 
                     if (activeRoot != null && !activeRoot.readOnly) {
@@ -2126,104 +2137,103 @@ private fun SharedWorkspaceListRow(
     }
 
     Box {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        NeumorphSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 56.dp)
+                .then(
+                    if (highlighted) Modifier.border(BorderStroke(1.5.dp, accent), RemoteUi.ControlShape)
+                    else Modifier,
+                ),
+            shape = RemoteUi.ControlShape,
+            style = if (highlighted) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+            shadowScale = 0.5f,
+            onClick = onTap,
+            onLongClick = { menuOpen = true },
         ) {
-            NeumorphSurface(
+            Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 56.dp)
-                    .then(
-                        if (highlighted) Modifier.border(BorderStroke(1.5.dp, accent), RemoteUi.ControlShape)
-                        else Modifier,
-                    ),
-                shape = RemoteUi.ControlShape,
-                style = if (highlighted) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                shadowScale = 0.5f,
-                onClick = onTap,
-                onLongClick = { menuOpen = true },
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                NeumorphSurface(
+                    modifier = Modifier.size(40.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    style = NeumorphStyle.Pressed,
+                    shadowScale = 0.4f,
                 ) {
-                    NeumorphSurface(
-                        modifier = Modifier.size(40.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        style = NeumorphStyle.Pressed,
-                        shadowScale = 0.4f,
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            if (thumbnail != null) {
-                                Image(
-                                    bitmap = thumbnail,
-                                    contentDescription = entry.name,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(10.dp)),
-                                )
-                            } else {
-                                Icon(
-                                    sharedEntryIcon(entry),
-                                    contentDescription = null,
-                                    tint = if (entry.isDirectory) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                    }
-
-                    Column(Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                entry.name,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (thumbnail != null) {
+                            Image(
+                                bitmap = thumbnail,
+                                contentDescription = entry.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(10.dp)),
                             )
-                            if (entry.isRecentlyGenerated()) {
-                                Text(
-                                    L10n.tr("新生成"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = accent,
-                                )
-                            }
+                        } else {
+                            Icon(
+                                sharedEntryIcon(entry),
+                                contentDescription = null,
+                                tint = if (entry.isDirectory) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                        Text(
-                            sharedEntrySubtitle(entry),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
                     }
+                }
 
-                    if (entry.isDirectory) {
-                        Icon(
-                            OrbisSymbols.ChevronRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp),
+                Column(Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            entry.name,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (entry.isRecentlyGenerated()) {
+                            Text(
+                                L10n.tr("新生成"),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = accent,
+                            )
+                        }
+                    }
+                    Text(
+                        sharedEntrySubtitle(entry),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+
+                if (entry.isDirectory) {
+                    Icon(
+                        OrbisSymbols.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                } else if (root != null) {
+                    NeumorphSurface(
+                        shape = RoundedCornerShape(10.dp),
+                        shadowScale = 0.35f,
+                        onClick = onInsertReference,
+                    ) {
+                        Text(
+                            L10n.tr("引用"),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                 }
-            }
-
-            if (!entry.isDirectory && root != null) {
-                NeumorphTextButton(
-                    text = L10n.tr("引用"),
-                    dismissOnClick = false,
-                    onClick = onInsertReference,
-                )
             }
         }
 
