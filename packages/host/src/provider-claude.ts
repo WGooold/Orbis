@@ -5,9 +5,9 @@ type Obj = Record<string, unknown>;
 const object = (value: unknown): Obj => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {};
 export const claudeProtocolSelectors = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"];
 const ownedEnv = (key: string): boolean => ["ANTHROPIC_", "AWS_", "VERTEX_REGION_"].some(prefix => key.startsWith(prefix)) || claudeProtocolSelectors.includes(key) ||
-  ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLOUD_ML_REGION", "GOOGLE_APPLICATION_CREDENTIALS"].includes(key) ||
+  ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "CLAUDE_CODE_EFFORT_LEVEL", "CLOUD_ML_REGION", "GOOGLE_APPLICATION_CREDENTIALS"].includes(key) ||
   (key.startsWith("CLAUDE_CODE_SKIP_") && key.endsWith("_AUTH"));
-const ownedSettings = ["model", "availableModels", "apiKeyHelper", "apiBaseUrl", "primaryModel", "smallFastModel", "apiKey", "fallbackModel", "modelOverrides", "modelPicker", "advisorModel", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "forceLoginMethod", "forceLoginOrgUUID"];
+const ownedSettings = ["model", "effortLevel", "availableModels", "apiKeyHelper", "apiBaseUrl", "primaryModel", "smallFastModel", "apiKey", "fallbackModel", "modelOverrides", "modelPicker", "advisorModel", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "forceLoginMethod", "forceLoginOrgUUID"];
 const sharedSettings = new Set(["env", "$schema", "hooks", "permissions", "mcpServers", "enabledPlugins", "extraKnownMarketplaces", "statusLine"]);
 const profileKeys = (template: Obj): string[] => [...new Set([...ownedSettings, ...Object.keys(template).filter(key => !sharedSettings.has(key))])];
 

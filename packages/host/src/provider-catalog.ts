@@ -12,6 +12,15 @@ const text = (value: unknown): string => typeof value === "string" ? value : "";
 const positive = (value: unknown): number | undefined => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : undefined;
 const levels: Record<string, string> = { none: "Disable Thinking", minimal: "Minimal reasoning", low: "Fast responses with lighter reasoning", medium: "Balances speed and reasoning depth for everyday tasks", high: "Greater reasoning depth for complex problems", xhigh: "Extra high reasoning depth for complex problems", max: "Maximum reasoning depth for the hardest problems", ultra: "Ultra reasoning depth" };
 export const catalogFilename = "orbis-model-catalog.json";
+export const managedCatalogFilenames = [catalogFilename, "cc-switch-model-catalog.json"] as const;
+export function managedCatalogPath(config: string, dir: string): string | null {
+  const pointer = parse(config).model_catalog_json;
+  if (typeof pointer !== "string") return null;
+  const name = basename(pointer);
+  if (!managedCatalogFilenames.includes(name as (typeof managedCatalogFilenames)[number])) return null;
+  const resolved = resolve(dir, pointer);
+  return resolved.toLowerCase() === resolve(dir, name).toLowerCase() ? resolved : null;
+}
 export function ownedCatalog(config: string, dir: string): boolean {
   const pointer = parse(config).model_catalog_json;
   return typeof pointer === "string" && basename(pointer) === catalogFilename && resolve(dir, pointer).toLowerCase() === resolve(dir, catalogFilename).toLowerCase();
@@ -55,7 +64,7 @@ function catalogEntry(row: Obj, index: number, config: string): Obj {
 export function prepareCatalog(settings: Obj, config: string, dir: string): { config: string; catalog: Obj | null } {
   const specs = catalogSpecs(settings); const doc = parse(config);
   const pointer = text(doc.model_catalog_json);
-  const own = ownedCatalog(config, dir);
+  const own = managedCatalogPath(config, dir) !== null;
   if (pointer && !own) return { config, catalog: null }; // User-owned external catalogs remain native.
   if (!specs.length) {
     if (own) config = setToml(config, ["model_catalog_json"], undefined);

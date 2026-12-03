@@ -4,9 +4,9 @@ import type { ProviderPreset } from "./provider-presets.js";
 export const hermesBuiltinProviderIds: ReadonlySet<string> = new Set(["actual","ai-gateway","alibaba","alibaba-cn","alibaba-coding-plan","alibaba-coding-plan-cn","alibaba-token-plan","alibaba-token-plan-cn","anthropic","arcee","azure-foundry","bedrock","commandcode","commandcode-anthropic","copilot","copilot-acp","deepinfra","deepseek","fireworks","gemini","gmi","huggingface","kilocode","kimi-coding","kimi-coding-cn","lmstudio","meta-ai","minimax","minimax-cn","minimax-oauth","nebius-token-factory","nous","novita","nvidia","ollama-cloud","openai-api","openai-codex","opencode-go","opencode-zen","openrouter","qwen-oauth","router","solstice","stepfun","tencent-tokenhub","tencent-tokenplan","upstage","vertex","xai","xai-oauth","xiaomi","zai"]);
 export const nativeProviderPresets: ProviderPreset[] = [
  {
-  "id": "opencode-0",
+  "id": "opencode-1",
   "kind": "opencode",
-  "name": "Kimi",
+  "name": "Kimi 国内 API",
   "providerKey": "kimi",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.com/",
@@ -67,12 +67,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国内 API"
  },
  {
-  "id": "opencode-1",
+  "id": "opencode-2",
   "kind": "opencode",
-  "name": "Kimi Global",
+  "name": "Kimi 国际 API",
   "providerKey": "kimi-global",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.ai/",
@@ -133,10 +137,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国际 API"
  },
  {
-  "id": "opencode-2",
+  "id": "opencode-3",
   "kind": "opencode",
   "name": "Kimi For Coding",
   "providerKey": "kimi-for-coding",
@@ -157,12 +165,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "opencode-3",
+  "id": "opencode-4",
   "kind": "opencode",
-  "name": "Kimi For Coding Global",
+  "name": "Kimi For Coding（国际）",
   "providerKey": "kimi-for-coding-global",
   "category": "cn_official",
   "websiteUrl": "https://www.kimi.ai/code",
@@ -181,12 +193,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 国际"
  },
  {
-  "id": "opencode-4",
+  "id": "opencode-31",
   "kind": "opencode",
-  "name": "火山 Agent Plan",
+  "name": "火山方舟 Agent Plan",
   "providerKey": "agent-plan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/agentplan",
@@ -204,12 +220,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "name": "Ark Code Latest"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Agent 套餐"
  },
  {
-  "id": "opencode-5",
+  "id": "opencode-32",
   "kind": "opencode",
-  "name": "火山 Coding Plan",
+  "name": "火山方舟 Coding Plan",
   "providerKey": "coding-plan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/codingplan",
@@ -227,10 +247,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "name": "Ark Code Latest"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "opencode-6",
+  "id": "opencode-33",
   "kind": "opencode",
   "name": "字节跳动 BytePlus",
   "providerKey": "byteplus",
@@ -250,12 +274,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "name": "Ark Code Latest"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "BytePlus 国际"
  },
  {
-  "id": "opencode-7",
+  "id": "opencode-34",
   "kind": "opencode",
-  "name": "Volcengine Doubao",
+  "name": "火山方舟 · 豆包",
   "providerKey": "volcengine-doubao",
   "category": "cn_official",
   "websiteUrl": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey?apikey=%7B%7D",
@@ -274,14 +302,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "opencode-8",
+  "id": "opencode-40",
   "kind": "opencode",
-  "name": "OpenAI API",
+  "name": "OpenAI 官方 API",
   "providerKey": "openai-api",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://platform.openai.com",
   "icon": "openai",
   "config": {
@@ -302,10 +334,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "official",
+  "familyId": "openai",
+  "familyName": "OpenAI",
+  "variantLabel": "API Key"
  },
  {
-  "id": "opencode-9",
+  "id": "opencode-55",
   "kind": "opencode",
   "name": "DeepSeek",
   "providerKey": "deepseek",
@@ -338,12 +374,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "deepseek",
+  "familyName": "DeepSeek 深度求索",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "opencode-10",
+  "id": "opencode-56",
   "kind": "opencode",
-  "name": "Zhipu GLM",
+  "name": "智谱 GLM",
   "providerKey": "zhipu-glm",
   "category": "cn_official",
   "websiteUrl": "https://open.bigmodel.cn",
@@ -379,12 +419,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国内 BigModel"
  },
  {
-  "id": "opencode-11",
+  "id": "opencode-57",
   "kind": "opencode",
-  "name": "Zhipu GLM en",
+  "name": "智谱 Z.ai（国际）",
   "providerKey": "zhipu-glm-en",
   "category": "cn_official",
   "websiteUrl": "https://z.ai",
@@ -420,12 +464,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国际 Z.ai"
  },
  {
-  "id": "opencode-12",
+  "id": "opencode-58",
   "kind": "opencode",
-  "name": "Tencent Token Plan",
+  "name": "腾讯云 Token Plan",
   "providerKey": "tencent-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
@@ -470,12 +518,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国内套餐"
  },
  {
-  "id": "opencode-13",
+  "id": "opencode-59",
   "kind": "opencode",
-  "name": "Tencent Token Plan (Intl)",
+  "name": "腾讯云 Token Plan（国际）",
   "providerKey": "tencent-token-plan-intl",
   "category": "cn_official",
   "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
@@ -508,180 +560,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "opencode-14",
+  "id": "opencode-64",
   "kind": "opencode",
-  "name": "Tencent Token Plan Enterprise Pro",
-  "providerKey": "tencent-token-plan-enterprise-pro",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "Tencent Token Plan Enterprise Pro",
-   "options": {
-    "baseURL": "https://tokenhub.tencentmaas.com/plan/v3",
-    "apiKey": ""
-   },
-   "models": {
-    "auto": {
-     "name": "Auto"
-    },
-    "glm-5.3": {
-     "name": "GLM-5.3",
-     "reasoning": true
-    },
-    "glm-5.2": {
-     "name": "GLM-5.2",
-     "reasoning": true
-    },
-    "glm-5": {
-     "name": "GLM-5",
-     "reasoning": true
-    },
-    "glm-5.1": {
-     "name": "GLM-5.1",
-     "reasoning": true
-    },
-    "glm-5-turbo": {
-     "name": "GLM-5 Turbo",
-     "reasoning": true
-    },
-    "kimi-k2.7-code": {
-     "name": "Kimi K2.7 Code",
-     "reasoning": true
-    },
-    "kimi-k2.7-code-highspeed": {
-     "name": "Kimi K2.7 Code HighSpeed",
-     "reasoning": true
-    },
-    "kimi-k2.6": {
-     "name": "Kimi K2.6",
-     "reasoning": true
-    },
-    "minimax-m3": {
-     "name": "MiniMax M3",
-     "reasoning": true
-    },
-    "deepseek-v4-flash": {
-     "name": "DeepSeek V4 Flash",
-     "reasoning": true
-    },
-    "deepseek-v4-flash-0731": {
-     "name": "DeepSeek V4 Flash 0731 GA",
-     "reasoning": true
-    },
-    "deepseek-v4-flash-202605": {
-     "name": "DeepSeek V4 Flash Official",
-     "reasoning": true
-    }
-   }
-  }
- },
- {
-  "id": "opencode-15",
-  "kind": "opencode",
-  "name": "Tencent Token Plan Enterprise Pro (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-pro-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "Tencent Token Plan Enterprise Pro (Intl)",
-   "options": {
-    "baseURL": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-    "apiKey": ""
-   },
-   "models": {
-    "auto": {
-     "name": "Auto"
-    },
-    "glm-5.3": {
-     "name": "GLM-5.3",
-     "reasoning": true
-    },
-    "glm-5.2": {
-     "name": "GLM-5.2",
-     "reasoning": true
-    },
-    "minimax-m3": {
-     "name": "MiniMax M3",
-     "reasoning": true
-    },
-    "kimi-k2.7-code": {
-     "name": "Kimi K2.7 Code",
-     "reasoning": true
-    },
-    "kimi-k2.7-code-highspeed": {
-     "name": "Kimi K2.7 Code HighSpeed",
-     "reasoning": true
-    },
-    "deepseek-v4-flash": {
-     "name": "DeepSeek V4 Flash",
-     "reasoning": true
-    },
-    "deepseek-v4-flash-0731": {
-     "name": "DeepSeek V4 Flash 0731 GA",
-     "reasoning": true
-    },
-    "deepseek-v4-flash-202605": {
-     "name": "DeepSeek V4 Flash Official",
-     "reasoning": true
-    }
-   }
-  }
- },
- {
-  "id": "opencode-16",
-  "kind": "opencode",
-  "name": "Tencent Token Plan Enterprise Lite",
-  "providerKey": "tencent-token-plan-enterprise-lite",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "Tencent Token Plan Enterprise Lite",
-   "options": {
-    "baseURL": "https://tokenhub.tencentmaas.com/plan/v3",
-    "apiKey": ""
-   },
-   "models": {
-    "auto": {
-     "name": "Auto"
-    }
-   }
-  }
- },
- {
-  "id": "opencode-17",
-  "kind": "opencode",
-  "name": "Tencent Token Plan Enterprise Lite (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-lite-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "Tencent Token Plan Enterprise Lite (Intl)",
-   "options": {
-    "baseURL": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-    "apiKey": ""
-   },
-   "models": {
-    "auto": {
-     "name": "Auto"
-    }
-   }
-  }
- },
- {
-  "id": "opencode-18",
-  "kind": "opencode",
-  "name": "Baidu Qianfan Token Plan",
+  "name": "百度千帆 Token Plan",
   "providerKey": "baidu-qianfan-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.baidu.com/product/codingplan.html",
@@ -715,12 +603,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "baidu",
+  "familyName": "百度智能云千帆",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "opencode-19",
+  "id": "opencode-65",
   "kind": "opencode",
-  "name": "千问AI平台",
+  "name": "阿里云百炼 · 千问",
   "providerKey": "ai",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/",
@@ -771,12 +663,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国内标准"
  },
  {
-  "id": "opencode-20",
+  "id": "opencode-66",
   "kind": "opencode",
-  "name": "千问AI平台 Token Plan",
+  "name": "阿里云百炼 Token Plan",
   "providerKey": "ai-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/pricing/token-plan",
@@ -827,12 +723,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "opencode-21",
+  "id": "opencode-67",
   "kind": "opencode",
-  "name": "QwenCloud",
+  "name": "QwenCloud 国际",
   "providerKey": "qwencloud",
   "category": "cn_official",
   "websiteUrl": "https://home.qwencloud.com/",
@@ -887,12 +787,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际标准"
  },
  {
-  "id": "opencode-22",
+  "id": "opencode-68",
   "kind": "opencode",
-  "name": "QwenCloud For Coding",
+  "name": "QwenCloud Coding（国际）",
   "providerKey": "qwencloud-for-coding",
   "category": "cn_official",
   "websiteUrl": "https://www.qwencloud.com",
@@ -918,72 +822,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "name": "Qwen3 Coder Plus"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际 Coding"
  },
  {
-  "id": "opencode-23",
+  "id": "opencode-70",
   "kind": "opencode",
-  "name": "QwenCloud Token Plan",
-  "providerKey": "qwencloud-token-plan",
-  "category": "cn_official",
-  "websiteUrl": "https://www.qwencloud.com/pricing/token-plan",
-  "icon": "qwencloud",
-  "config": {
-   "npm": "@ai-sdk/anthropic",
-   "name": "QwenCloud Token Plan",
-   "options": {
-    "baseURL": "https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "qwen3.8-max": {
-     "name": "Qwen3.8 Max",
-     "reasoning": true,
-     "limit": {
-      "context": 983616,
-      "output": 131072
-     },
-     "modalities": {
-      "input": [
-       "text",
-       "image",
-       "video"
-      ],
-      "output": [
-       "text"
-      ]
-     }
-    },
-    "qwen3.8-flash": {
-     "name": "Qwen3.8 Flash",
-     "reasoning": true,
-     "limit": {
-      "context": 983616,
-      "output": 131072
-     },
-     "modalities": {
-      "input": [
-       "text",
-       "image",
-       "video"
-      ],
-      "output": [
-       "text"
-      ]
-     }
-    },
-    "qwen3.7-max": {
-     "name": "Qwen3.7 Max",
-     "reasoning": true
-    }
-   }
-  }
- },
- {
-  "id": "opencode-24",
-  "kind": "opencode",
-  "name": "StepFun",
+  "name": "阶跃星辰 Step Plan",
   "providerKey": "stepfun",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.com/step-plan",
@@ -1040,12 +888,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "Step 套餐"
  },
  {
-  "id": "opencode-25",
+  "id": "opencode-71",
   "kind": "opencode",
-  "name": "StepFun en",
+  "name": "阶跃星辰 Step Plan（国际）",
   "providerKey": "stepfun-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.ai/step-plan",
@@ -1101,174 +953,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "opencode-26",
-  "kind": "opencode",
-  "name": "StepFun Step Plan",
-  "providerKey": "stepfun-step-plan",
-  "category": "cn_official",
-  "websiteUrl": "https://platform.stepfun.com/docs/zh/step-plan/overview",
-  "icon": "stepfun",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "StepFun Step Plan",
-   "options": {
-    "baseURL": "https://api.stepfun.com/step_plan/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "step-3.5-flash": {
-     "name": "Step 3.5 Flash",
-     "reasoning": true
-    },
-    "step-3.7-flash": {
-     "name": "Step 3.7 Flash",
-     "reasoning": true,
-     "limit": {
-      "context": 256000,
-      "output": 256000
-     },
-     "modalities": {
-      "input": [
-       "text",
-       "image"
-      ],
-      "output": [
-       "text"
-      ]
-     }
-    },
-    "step-5-preview": {
-     "name": "Step 5 Preview",
-     "reasoning": true,
-     "limit": {
-      "context": 1000000,
-      "output": 64000
-     },
-     "modalities": {
-      "input": [
-       "text",
-       "image"
-      ],
-      "output": [
-       "text"
-      ]
-     }
-    }
-   }
-  }
- },
- {
-  "id": "opencode-27",
-  "kind": "opencode",
-  "name": "ModelScope",
-  "providerKey": "modelscope",
-  "category": "aggregator",
-  "websiteUrl": "https://modelscope.cn",
-  "icon": "modelscope",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "ModelScope",
-   "options": {
-    "baseURL": "https://api-inference.modelscope.cn/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "ZhipuAI/GLM-5.2": {
-     "name": "GLM-5.2",
-     "reasoning": true
-    }
-   }
-  }
- },
- {
-  "id": "opencode-28",
-  "kind": "opencode",
-  "name": "快手 StreamLake",
-  "providerKey": "streamlake",
-  "category": "cn_official",
-  "websiteUrl": "https://www.streamlake.com",
-  "icon": "streamlake",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "StreamLake",
-   "options": {
-    "baseURL": "https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "kat-coder-pro-v2.5": {
-     "name": "KAT-Coder Pro V2.5",
-     "limit": {
-      "context": 256000,
-      "output": 80000
-     }
-    }
-   }
-  }
- },
- {
-  "id": "opencode-29",
-  "kind": "opencode",
-  "name": "快手 StreamLake（国际）",
-  "providerKey": "streamlake-2",
-  "category": "cn_official",
-  "websiteUrl": "https://console.streamlake.ai",
-  "icon": "streamlake",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "StreamLake en",
-   "options": {
-    "baseURL": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "kat-coder-pro-v2.5": {
-     "name": "KAT-Coder Pro V2.5",
-     "limit": {
-      "context": 256000,
-      "output": 80000
-     }
-    }
-   }
-  }
- },
- {
-  "id": "opencode-30",
-  "kind": "opencode",
-  "name": "美团 LongCat",
-  "providerKey": "longcat",
-  "category": "cn_official",
-  "websiteUrl": "https://longcat.chat/platform",
-  "icon": "longcat",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "Longcat",
-   "options": {
-    "baseURL": "https://api.longcat.chat/openai/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "LongCat-2.0": {
-     "name": "LongCat 2.0",
-     "options": {
-      "thinking": {
-       "type": "disabled"
-      }
-     }
-    }
-   }
-  }
- },
- {
-  "id": "opencode-31",
+  "id": "opencode-77",
   "kind": "opencode",
   "name": "MiniMax",
   "providerKey": "minimax",
@@ -1339,12 +1031,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国内站"
  },
  {
-  "id": "opencode-32",
+  "id": "opencode-78",
   "kind": "opencode",
-  "name": "MiniMax en",
+  "name": "MiniMax（国际）",
   "providerKey": "minimax-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.minimax.io",
@@ -1413,35 +1109,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国际站"
  },
  {
-  "id": "opencode-33",
+  "id": "opencode-80",
   "kind": "opencode",
-  "name": "蚂蚁百灵",
-  "providerKey": "bailing",
-  "category": "cn_official",
-  "websiteUrl": "https://developer.ant-ling.com/zh-CN/docs/",
-  "icon": "bailing",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "BaiLing",
-   "options": {
-    "baseURL": "https://api.ant-ling.com/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "Ling-2.6-1T": {
-     "name": "Ling 2.6-1T"
-    }
-   }
-  }
- },
- {
-  "id": "opencode-34",
-  "kind": "opencode",
-  "name": "Xiaomi MiMo",
+  "name": "小米 MiMo",
   "providerKey": "xiaomi-mimo",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com",
@@ -1507,12 +1184,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "opencode-35",
+  "id": "opencode-81",
   "kind": "opencode",
-  "name": "Xiaomi MiMo Token Plan (China)",
+  "name": "小米 MiMo Token Plan",
   "providerKey": "xiaomi-mimo-token-plan-china",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com/#/token-plan",
@@ -1561,52 +1242,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "opencode-36",
+  "id": "opencode-83",
   "kind": "opencode",
-  "name": "OpenCode Go",
-  "providerKey": "opencode-go",
-  "category": "third_party",
-  "websiteUrl": "https://opencode.ai/go",
-  "icon": "opencode",
-  "config": {
-   "npm": "@ai-sdk/openai-compatible",
-   "name": "OpenCode Go",
-   "options": {
-    "baseURL": "https://opencode.ai/zen/go/v1",
-    "apiKey": "",
-    "setCacheKey": true
-   },
-   "models": {
-    "glm-5.3": {
-     "name": "GLM 5.3",
-     "reasoning": true
-    },
-    "glm-5.3-flash": {
-     "name": "GLM 5.3 Flash",
-     "reasoning": true
-    },
-    "kimi-k3.1-pro": {
-     "name": "Kimi K3.1 Pro",
-     "reasoning": true
-    },
-    "deepseek-v4.1-flash": {
-     "name": "DeepSeek V4.1 Flash",
-     "reasoning": true
-    },
-    "mimo-v2.6-pro": {
-     "name": "MiMo V2.6 Pro",
-     "reasoning": true
-    }
-   }
-  }
- },
- {
-  "id": "opencode-37",
-  "kind": "opencode",
-  "name": "SiliconFlow",
+  "name": "硅基流动 SiliconFlow",
   "providerKey": "siliconflow",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.cn",
@@ -1629,12 +1274,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国内站"
  },
  {
-  "id": "opencode-38",
+  "id": "opencode-84",
   "kind": "opencode",
-  "name": "SiliconFlow en",
+  "name": "硅基流动（国际）",
   "providerKey": "siliconflow-en",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.com",
@@ -1733,10 +1382,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国际站"
  },
  {
-  "id": "opencode-39",
+  "id": "opencode-87",
   "kind": "opencode",
   "name": "OpenRouter",
   "providerKey": "openrouter",
@@ -1821,12 +1474,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "openrouter",
+  "familyName": "OpenRouter",
+  "variantLabel": "全球路由"
  },
  {
-  "id": "opencode-40",
+  "id": "opencode-91",
   "kind": "opencode",
-  "name": "Nvidia",
+  "name": "NVIDIA NIM",
   "providerKey": "nvidia",
   "category": "aggregator",
   "websiteUrl": "https://build.nvidia.com",
@@ -1891,10 +1548,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "nvidia",
+  "familyName": "NVIDIA NIM",
+  "variantLabel": "Build API"
  },
  {
-  "id": "opencode-41",
+  "id": "opencode-94",
   "kind": "opencode",
   "name": "AWS Bedrock",
   "providerKey": "aws-bedrock",
@@ -1934,10 +1595,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning": true
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "bedrock",
+  "familyName": "AWS Bedrock",
+  "variantLabel": "标准接入"
  },
  {
-  "id": "opencode-42",
+  "id": "opencode-95",
   "kind": "opencode",
   "name": "Ollama",
   "providerKey": "ollama",
@@ -1987,10 +1652,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "ollama",
+  "familyName": "Ollama",
+  "variantLabel": "本机 11434"
  },
  {
-  "id": "opencode-43",
+  "id": "opencode-96",
   "kind": "opencode",
   "name": "llama.cpp",
   "providerKey": "llama-cpp",
@@ -2022,10 +1691,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "llamacpp",
+  "familyName": "llama.cpp",
+  "variantLabel": "本机 8080"
  },
  {
-  "id": "opencode-44",
+  "id": "opencode-97",
   "kind": "opencode",
   "name": "vLLM",
   "providerKey": "vllm",
@@ -2059,12 +1732,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "vllm",
+  "familyName": "vLLM",
+  "variantLabel": "本机 8000"
  },
  {
-  "id": "openclaw-0",
+  "id": "openclaw-1",
   "kind": "openclaw",
-  "name": "Kimi",
+  "name": "Kimi 国内 API",
   "providerKey": "kimi",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.com/",
@@ -2144,12 +1821,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国内 API"
  },
  {
-  "id": "openclaw-1",
+  "id": "openclaw-2",
   "kind": "openclaw",
-  "name": "Kimi Global",
+  "name": "Kimi 国际 API",
   "providerKey": "kimi-global",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.ai/",
@@ -2229,10 +1910,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国际 API"
  },
  {
-  "id": "openclaw-2",
+  "id": "openclaw-3",
   "kind": "openclaw",
   "name": "Kimi For Coding",
   "providerKey": "kimi-for-coding",
@@ -2255,12 +1940,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "openclaw-3",
+  "id": "openclaw-4",
   "kind": "openclaw",
-  "name": "Kimi For Coding Global",
+  "name": "Kimi For Coding（国际）",
   "providerKey": "kimi-for-coding-global",
   "category": "cn_official",
   "websiteUrl": "https://www.kimi.ai/code",
@@ -2281,14 +1970,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 国际"
  },
  {
-  "id": "openclaw-4",
+  "id": "openclaw-20",
   "kind": "openclaw",
-  "name": "OpenAI API",
+  "name": "OpenAI 官方 API",
   "providerKey": "openai-api",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://platform.openai.com",
   "icon": "openai",
   "config": {
@@ -2331,12 +2024,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "official",
+  "familyId": "openai",
+  "familyName": "OpenAI",
+  "variantLabel": "API Key"
  },
  {
-  "id": "openclaw-5",
+  "id": "openclaw-32",
   "kind": "openclaw",
-  "name": "火山 Agent Plan",
+  "name": "火山方舟 Agent Plan",
   "providerKey": "agent-plan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/agentplan",
@@ -2352,12 +2049,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "contextWindow": 256000
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Agent 套餐"
  },
  {
-  "id": "openclaw-6",
+  "id": "openclaw-33",
   "kind": "openclaw",
-  "name": "火山 Coding Plan",
+  "name": "火山方舟 Coding Plan",
   "providerKey": "coding-plan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/codingplan",
@@ -2373,10 +2074,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "contextWindow": 256000
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "openclaw-7",
+  "id": "openclaw-34",
   "kind": "openclaw",
   "name": "字节跳动 BytePlus",
   "providerKey": "byteplus",
@@ -2394,12 +2099,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "contextWindow": 256000
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "BytePlus 国际"
  },
  {
-  "id": "openclaw-8",
+  "id": "openclaw-35",
   "kind": "openclaw",
-  "name": "Volcengine Doubao",
+  "name": "火山方舟 · 豆包",
   "providerKey": "volcengine-doubao",
   "category": "cn_official",
   "websiteUrl": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey?apikey=%7B%7D",
@@ -2419,12 +2128,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "openclaw-9",
+  "id": "openclaw-36",
   "kind": "openclaw",
-  "name": "SiliconFlow",
+  "name": "硅基流动 SiliconFlow",
   "providerKey": "siliconflow",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.cn",
@@ -2445,12 +2158,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 384000
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国内站"
  },
  {
-  "id": "openclaw-10",
+  "id": "openclaw-37",
   "kind": "openclaw",
-  "name": "SiliconFlow en",
+  "name": "硅基流动（国际）",
   "providerKey": "siliconflow-en",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.com",
@@ -2472,10 +2189,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国际站"
  },
  {
-  "id": "openclaw-11",
+  "id": "openclaw-59",
   "kind": "openclaw",
   "name": "DeepSeek",
   "providerKey": "deepseek",
@@ -2505,12 +2226,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 384000
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "deepseek",
+  "familyName": "DeepSeek 深度求索",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "openclaw-12",
+  "id": "openclaw-60",
   "kind": "openclaw",
-  "name": "Zhipu GLM",
+  "name": "智谱 GLM",
   "providerKey": "zhipu-glm",
   "category": "cn_official",
   "websiteUrl": "https://open.bigmodel.cn",
@@ -2547,12 +2272,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国内 BigModel"
  },
  {
-  "id": "openclaw-13",
+  "id": "openclaw-61",
   "kind": "openclaw",
-  "name": "Zhipu GLM en",
+  "name": "智谱 Z.ai（国际）",
   "providerKey": "zhipu-glm-en",
   "category": "cn_official",
   "websiteUrl": "https://z.ai",
@@ -2589,12 +2318,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国际 Z.ai"
  },
  {
-  "id": "openclaw-14",
+  "id": "openclaw-62",
   "kind": "openclaw",
-  "name": "Tencent Token Plan",
+  "name": "腾讯云 Token Plan",
   "providerKey": "tencent-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
@@ -2733,12 +2466,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 131072
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国内套餐"
  },
  {
-  "id": "openclaw-15",
+  "id": "openclaw-63",
   "kind": "openclaw",
-  "name": "Tencent Token Plan (Intl)",
+  "name": "腾讯云 Token Plan（国际）",
   "providerKey": "tencent-token-plan-intl",
   "category": "cn_official",
   "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
@@ -2829,460 +2566,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 32768
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "openclaw-16",
+  "id": "openclaw-68",
   "kind": "openclaw",
-  "name": "Tencent Token Plan Enterprise Pro",
-  "providerKey": "tencent-token-plan-enterprise-pro",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "baseUrl": "https://tokenhub.tencentmaas.com/plan/v3",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "auto",
-     "name": "Auto",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 196608,
-     "maxTokens": 32768
-    },
-    {
-     "id": "glm-5.3",
-     "name": "GLM-5.3",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 131072
-    },
-    {
-     "id": "glm-5.2",
-     "name": "GLM-5.2",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 131072
-    },
-    {
-     "id": "glm-5",
-     "name": "GLM-5",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 202752,
-     "maxTokens": 16384
-    },
-    {
-     "id": "glm-5.1",
-     "name": "GLM-5.1",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 200000,
-     "maxTokens": 131072
-    },
-    {
-     "id": "glm-5-turbo",
-     "name": "GLM-5 Turbo",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 200000,
-     "maxTokens": 131072
-    },
-    {
-     "id": "kimi-k2.7-code",
-     "name": "Kimi K2.7 Code",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 262144,
-     "maxTokens": 262144
-    },
-    {
-     "id": "kimi-k2.7-code-highspeed",
-     "name": "Kimi K2.7 Code HighSpeed",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 262144,
-     "maxTokens": 262144
-    },
-    {
-     "id": "kimi-k2.6",
-     "name": "Kimi K2.6",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 262144,
-     "maxTokens": 262144
-    },
-    {
-     "id": "minimax-m3",
-     "name": "MiniMax M3",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 32768
-    },
-    {
-     "id": "deepseek-v4-flash",
-     "name": "DeepSeek V4 Flash",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    },
-    {
-     "id": "deepseek-v4-flash-0731",
-     "name": "DeepSeek V4 Flash 0731 GA",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    },
-    {
-     "id": "deepseek-v4-flash-202605",
-     "name": "DeepSeek V4 Flash Official",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-17",
-  "kind": "openclaw",
-  "name": "Tencent Token Plan Enterprise Pro (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-pro-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "baseUrl": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "auto",
-     "name": "Auto",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 196608,
-     "maxTokens": 32768
-    },
-    {
-     "id": "glm-5.3",
-     "name": "GLM-5.3",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 131072
-    },
-    {
-     "id": "glm-5.2",
-     "name": "GLM-5.2",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 131072
-    },
-    {
-     "id": "minimax-m3",
-     "name": "MiniMax M3",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 32768
-    },
-    {
-     "id": "kimi-k2.7-code",
-     "name": "Kimi K2.7 Code",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 262144,
-     "maxTokens": 262144
-    },
-    {
-     "id": "kimi-k2.7-code-highspeed",
-     "name": "Kimi K2.7 Code HighSpeed",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 262144,
-     "maxTokens": 262144
-    },
-    {
-     "id": "deepseek-v4-flash",
-     "name": "DeepSeek V4 Flash",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    },
-    {
-     "id": "deepseek-v4-flash-0731",
-     "name": "DeepSeek V4 Flash 0731 GA",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    },
-    {
-     "id": "deepseek-v4-flash-202605",
-     "name": "DeepSeek V4 Flash Official",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 1048576,
-     "maxTokens": 393216
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-18",
-  "kind": "openclaw",
-  "name": "Tencent Token Plan Enterprise Lite",
-  "providerKey": "tencent-token-plan-enterprise-lite",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "baseUrl": "https://tokenhub.tencentmaas.com/plan/v3",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "auto",
-     "name": "Auto",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 196608,
-     "maxTokens": 32768
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-19",
-  "kind": "openclaw",
-  "name": "Tencent Token Plan Enterprise Lite (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-lite-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "baseUrl": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "auto",
-     "name": "Auto",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "cost": {
-      "input": 0,
-      "output": 0,
-      "cacheRead": 0,
-      "cacheWrite": 0
-     },
-     "contextWindow": 196608,
-     "maxTokens": 32768
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-20",
-  "kind": "openclaw",
-  "name": "Baidu Qianfan Token Plan",
+  "name": "百度千帆 Token Plan",
   "providerKey": "baidu-qianfan-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.baidu.com/product/codingplan.html",
@@ -3303,12 +2596,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 65536
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "baidu",
+  "familyName": "百度智能云千帆",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "openclaw-21",
+  "id": "openclaw-69",
   "kind": "openclaw",
-  "name": "千问AI平台",
+  "name": "阿里云百炼 · 千问",
   "providerKey": "ai",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/",
@@ -3324,12 +2621,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "contextWindow": 983616
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国内标准"
  },
  {
-  "id": "openclaw-22",
+  "id": "openclaw-70",
   "kind": "openclaw",
-  "name": "千问AI平台 Token Plan",
+  "name": "阿里云百炼 Token Plan",
   "providerKey": "ai-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/pricing/token-plan",
@@ -3362,12 +2663,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 131072
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "openclaw-23",
+  "id": "openclaw-71",
   "kind": "openclaw",
-  "name": "QwenCloud",
+  "name": "QwenCloud 国际",
   "providerKey": "qwencloud",
   "category": "cn_official",
   "websiteUrl": "https://home.qwencloud.com/",
@@ -3409,12 +2714,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 65536
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际标准"
  },
  {
-  "id": "openclaw-24",
+  "id": "openclaw-72",
   "kind": "openclaw",
-  "name": "QwenCloud For Coding",
+  "name": "QwenCloud Coding（国际）",
   "providerKey": "qwencloud-for-coding",
   "category": "cn_official",
   "websiteUrl": "https://www.qwencloud.com",
@@ -3454,59 +2763,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 65536
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际 Coding"
  },
  {
-  "id": "openclaw-25",
+  "id": "openclaw-74",
   "kind": "openclaw",
-  "name": "QwenCloud Token Plan",
-  "providerKey": "qwencloud-token-plan",
-  "category": "cn_official",
-  "websiteUrl": "https://www.qwencloud.com/pricing/token-plan",
-  "icon": "qwencloud",
-  "config": {
-   "baseUrl": "https://token-plan.maas.qwencloudapi.com/apps/anthropic/v1",
-   "apiKey": "",
-   "api": "anthropic-messages",
-   "models": [
-    {
-     "id": "qwen3.8-max",
-     "name": "Qwen3.8 Max",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 983616,
-     "maxTokens": 131072
-    },
-    {
-     "id": "qwen3.8-flash",
-     "name": "Qwen3.8 Flash",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 983616,
-     "maxTokens": 131072
-    },
-    {
-     "id": "qwen3.7-max",
-     "name": "Qwen3.7 Max",
-     "input": [
-      "text"
-     ],
-     "contextWindow": 1000000,
-     "maxTokens": 65536
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-26",
-  "kind": "openclaw",
-  "name": "StepFun",
+  "name": "阶跃星辰 Step Plan",
   "providerKey": "stepfun",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.com/step-plan",
@@ -3561,12 +2827,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "Step 套餐"
  },
  {
-  "id": "openclaw-27",
+  "id": "openclaw-75",
   "kind": "openclaw",
-  "name": "StepFun en",
+  "name": "阶跃星辰 Step Plan（国际）",
   "providerKey": "stepfun-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.ai/step-plan",
@@ -3621,10 +2891,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "openclaw-28",
+  "id": "openclaw-76",
   "kind": "openclaw",
   "name": "MiniMax",
   "providerKey": "minimax",
@@ -3681,12 +2955,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国内站"
  },
  {
-  "id": "openclaw-29",
+  "id": "openclaw-77",
   "kind": "openclaw",
-  "name": "MiniMax en",
+  "name": "MiniMax（国际）",
   "providerKey": "minimax-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.minimax.io",
@@ -3741,114 +3019,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国际站"
  },
  {
-  "id": "openclaw-30",
+  "id": "openclaw-82",
   "kind": "openclaw",
-  "name": "快手 StreamLake",
-  "providerKey": "streamlake",
-  "category": "cn_official",
-  "websiteUrl": "https://www.streamlake.com",
-  "icon": "streamlake",
-  "config": {
-   "baseUrl": "https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "kat-coder-pro-v2.5",
-     "name": "KAT-Coder Pro V2.5",
-     "contextWindow": 256000
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-31",
-  "kind": "openclaw",
-  "name": "快手 StreamLake（国际）",
-  "providerKey": "streamlake-2",
-  "category": "cn_official",
-  "websiteUrl": "https://console.streamlake.ai",
-  "icon": "streamlake",
-  "config": {
-   "baseUrl": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "kat-coder-pro-v2.5",
-     "name": "KAT-Coder Pro V2.5",
-     "contextWindow": 256000
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-32",
-  "kind": "openclaw",
-  "name": "美团 LongCat",
-  "providerKey": "longcat",
-  "category": "cn_official",
-  "websiteUrl": "https://longcat.chat/platform",
-  "icon": "longcat",
-  "config": {
-   "baseUrl": "https://api.longcat.chat/openai/v1",
-   "apiKey": "",
-   "api": "openai-completions",
-   "authHeader": true,
-   "models": [
-    {
-     "id": "LongCat-2.0",
-     "name": "LongCat 2.0",
-     "reasoning": false,
-     "input": [
-      "text"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "compat": {
-      "maxTokensField": "max_tokens"
-     },
-     "cost": {
-      "input": 0.75,
-      "output": 2.95,
-      "cacheRead": 0.015
-     }
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-33",
-  "kind": "openclaw",
-  "name": "蚂蚁百灵",
-  "providerKey": "bailing",
-  "category": "cn_official",
-  "websiteUrl": "https://developer.ant-ling.com/zh-CN/docs/",
-  "icon": "bailing",
-  "config": {
-   "baseUrl": "https://api.ant-ling.com/v1",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "Ling-2.6-1T",
-     "name": "Ling 2.6 1T",
-     "contextWindow": 262144,
-     "cost": {
-      "input": 0.63,
-      "output": 2.52
-     }
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-34",
-  "kind": "openclaw",
-  "name": "Xiaomi MiMo",
+  "name": "小米 MiMo",
   "providerKey": "xiaomi-mimo",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com",
@@ -3907,12 +3087,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "openclaw-35",
+  "id": "openclaw-83",
   "kind": "openclaw",
-  "name": "Xiaomi MiMo Token Plan (China)",
+  "name": "小米 MiMo Token Plan",
   "providerKey": "xiaomi-mimo-token-plan-china",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com/#/token-plan",
@@ -3955,10 +3139,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "openclaw-36",
+  "id": "openclaw-86",
   "kind": "openclaw",
   "name": "OpenRouter",
   "providerKey": "openrouter",
@@ -4039,38 +3227,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "openrouter",
+  "familyName": "OpenRouter",
+  "variantLabel": "全球路由"
  },
  {
-  "id": "openclaw-37",
+  "id": "openclaw-91",
   "kind": "openclaw",
-  "name": "ModelScope",
-  "providerKey": "modelscope",
-  "category": "aggregator",
-  "websiteUrl": "https://modelscope.cn",
-  "icon": "modelscope",
-  "config": {
-   "baseUrl": "https://api-inference.modelscope.cn/v1",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "ZhipuAI/GLM-5.2",
-     "name": "GLM-5.2",
-     "contextWindow": 128000,
-     "cost": {
-      "input": 1.4,
-      "output": 4.4,
-      "cacheRead": 0.26
-     }
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-38",
-  "kind": "openclaw",
-  "name": "Nvidia",
+  "name": "NVIDIA NIM",
   "providerKey": "nvidia",
   "category": "aggregator",
   "websiteUrl": "https://build.nvidia.com",
@@ -4113,110 +3279,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 131072
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "nvidia",
+  "familyName": "NVIDIA NIM",
+  "variantLabel": "Build API"
  },
  {
-  "id": "openclaw-39",
-  "kind": "openclaw",
-  "name": "Ollama Cloud",
-  "providerKey": "ollama-cloud",
-  "category": "cloud_provider",
-  "websiteUrl": "https://ollama.com",
-  "icon": "ollama",
-  "config": {
-   "baseUrl": "https://ollama.com/v1",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "glm-5.3",
-     "name": "GLM-5.3",
-     "reasoning": true,
-     "input": [
-      "text"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 1.4,
-      "output": 4.4,
-      "cacheRead": 0.26,
-      "cacheWrite": 0
-     }
-    },
-    {
-     "id": "glm-5.3-flash",
-     "name": "GLM-5.3-Flash",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 0.15,
-      "output": 0.5,
-      "cacheRead": 0.03,
-      "cacheWrite": 0
-     }
-    },
-    {
-     "id": "kimi-k3",
-     "name": "Kimi K3",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 3,
-      "output": 15,
-      "cacheRead": 0.3,
-      "cacheWrite": 0
-     }
-    },
-    {
-     "id": "deepseek-v4.1-flash",
-     "name": "DeepSeek V4.1 Flash",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 384000,
-     "cost": {
-      "input": 0.3,
-      "output": 1.2,
-      "cacheRead": 0.006,
-      "cacheWrite": 0
-     }
-    },
-    {
-     "id": "minimax-m3",
-     "name": "MiniMax M3",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 512000,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 0.6,
-      "output": 2.4,
-      "cacheRead": 0.12,
-      "cacheWrite": 0
-     }
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-40",
+  "id": "openclaw-93",
   "kind": "openclaw",
   "name": "LM Studio",
   "providerKey": "lm-studio",
@@ -4245,10 +3315,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "local",
+  "familyId": "lmstudio",
+  "familyName": "LM Studio",
+  "variantLabel": "本机 1234"
  },
  {
-  "id": "openclaw-41",
+  "id": "openclaw-94",
   "kind": "openclaw",
   "name": "llama.cpp",
   "providerKey": "llama-cpp",
@@ -4281,10 +3355,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "local",
+  "familyId": "llamacpp",
+  "familyName": "llama.cpp",
+  "variantLabel": "本机 8080"
  },
  {
-  "id": "openclaw-42",
+  "id": "openclaw-95",
   "kind": "openclaw",
   "name": "vLLM",
   "providerKey": "vllm",
@@ -4314,14 +3392,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "local",
+  "familyId": "vllm",
+  "familyName": "vLLM",
+  "variantLabel": "本机 8000"
  },
  {
-  "id": "openclaw-43",
+  "id": "openclaw-96",
   "kind": "openclaw",
-  "name": "Meta Model API",
+  "name": "Meta Llama API",
   "providerKey": "meta-model-api",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://dev.meta.ai",
   "icon": "meta",
   "config": {
@@ -4364,10 +3446,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "official",
+  "familyId": "meta",
+  "familyName": "Meta Llama",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "openclaw-44",
+  "id": "openclaw-98",
   "kind": "openclaw",
   "name": "Vercel AI Gateway",
   "providerKey": "vercel-ai-gateway",
@@ -4516,10 +3602,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "maxTokens": 128000
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "vercel",
+  "familyName": "Vercel AI Gateway",
+  "variantLabel": "网关路由"
  },
  {
-  "id": "openclaw-45",
+  "id": "openclaw-101",
   "kind": "openclaw",
   "name": "Groq",
   "providerKey": "groq",
@@ -4564,82 +3654,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "groq",
+  "familyName": "Groq",
+  "variantLabel": "高速推理"
  },
  {
-  "id": "openclaw-46",
+  "id": "openclaw-105",
   "kind": "openclaw",
-  "name": "Hugging Face",
-  "providerKey": "hugging-face",
-  "category": "aggregator",
-  "websiteUrl": "https://huggingface.co/inference/models",
-  "icon": "huggingface",
-  "config": {
-   "baseUrl": "https://router.huggingface.co/v1",
-   "apiKey": "",
-   "api": "openai-completions",
-   "models": [
-    {
-     "id": "zai-org/GLM-5.3:baseten",
-     "name": "GLM-5.3 (Baseten)",
-     "reasoning": true,
-     "input": [
-      "text"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 1.4,
-      "output": 4.4
-     }
-    },
-    {
-     "id": "zai-org/GLM-5.3-Flash:baseten",
-     "name": "GLM-5.3 Flash (Baseten)",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 0.15,
-      "output": 0.5
-     }
-    },
-    {
-     "id": "moonshotai/Kimi-K3:baseten",
-     "name": "Kimi K3 (Baseten)",
-     "reasoning": true,
-     "input": [
-      "text",
-      "image"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 131072,
-     "cost": {
-      "input": 3,
-      "output": 15
-     }
-    },
-    {
-     "id": "deepseek-ai/DeepSeek-V4.1-Flash-1017:baseten",
-     "name": "DeepSeek V4.1 Flash 1017 (Baseten)",
-     "reasoning": true,
-     "input": [
-      "text"
-     ],
-     "contextWindow": 1048576,
-     "maxTokens": 262144
-    }
-   ]
-  }
- },
- {
-  "id": "openclaw-47",
-  "kind": "openclaw",
-  "name": "Microsoft Foundry",
+  "name": "Microsoft AI Foundry",
   "providerKey": "microsoft-foundry",
   "category": "cloud_provider",
   "websiteUrl": "https://azure.microsoft.com/en-us/products/ai-foundry",
@@ -4701,14 +3725,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "azure",
+  "familyName": "Microsoft Azure / Foundry",
+  "variantLabel": "AI Foundry"
  },
  {
-  "id": "openclaw-48",
+  "id": "openclaw-107",
   "kind": "openclaw",
   "name": "Mistral AI",
   "providerKey": "mistral-ai",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://mistral.ai",
   "icon": "mistral",
   "config": {
@@ -4751,10 +3779,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "official",
+  "familyId": "mistral",
+  "familyName": "Mistral AI",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "openclaw-49",
+  "id": "openclaw-108",
   "kind": "openclaw",
   "name": "Cloudflare AI Gateway",
   "providerKey": "cloudflare-ai-gateway",
@@ -4815,10 +3847,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "cloudflare",
+  "familyName": "Cloudflare AI Gateway",
+  "variantLabel": "网关路由"
  },
  {
-  "id": "openclaw-50",
+  "id": "openclaw-111",
   "kind": "openclaw",
   "name": "AWS Bedrock",
   "providerKey": "aws-bedrock",
@@ -4864,12 +3900,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      }
     }
    ]
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "bedrock",
+  "familyName": "AWS Bedrock",
+  "variantLabel": "标准接入"
  },
  {
-  "id": "hermes-0",
+  "id": "hermes-1",
   "kind": "hermes",
-  "name": "Kimi",
+  "name": "Kimi 国内 API",
   "providerKey": "kimi",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.com/",
@@ -4893,12 +3933,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 262144
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国内 API"
  },
  {
-  "id": "hermes-1",
+  "id": "hermes-2",
   "kind": "hermes",
-  "name": "Kimi Global",
+  "name": "Kimi 国际 API",
   "providerKey": "kimi-2",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.ai/",
@@ -4922,10 +3966,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 262144
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国际 API"
  },
  {
-  "id": "hermes-2",
+  "id": "hermes-3",
   "kind": "hermes",
   "name": "Kimi For Coding",
   "providerKey": "kimi_coding",
@@ -4939,12 +3987,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "kimi-for-coding": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "hermes-3",
+  "id": "hermes-4",
   "kind": "hermes",
-  "name": "Kimi For Coding Global",
+  "name": "Kimi For Coding（国际）",
   "providerKey": "kimi_coding-2",
   "category": "cn_official",
   "websiteUrl": "https://www.kimi.ai/code",
@@ -4956,12 +4008,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "kimi-for-coding": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 国际"
  },
  {
-  "id": "hermes-4",
+  "id": "hermes-31",
   "kind": "hermes",
-  "name": "火山 Agent Plan",
+  "name": "火山方舟 Agent Plan",
   "providerKey": "ark_agentplan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/agentplan",
@@ -4973,12 +4029,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "ark-code-latest": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Agent 套餐"
  },
  {
-  "id": "hermes-5",
+  "id": "hermes-32",
   "kind": "hermes",
-  "name": "火山 Coding Plan",
+  "name": "火山方舟 Coding Plan",
   "providerKey": "ark_codingplan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/codingplan",
@@ -4990,10 +4050,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "ark-code-latest": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "hermes-6",
+  "id": "hermes-33",
   "kind": "hermes",
   "name": "字节跳动 BytePlus",
   "providerKey": "byteplus",
@@ -5007,12 +4071,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "ark-code-latest": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "BytePlus 国际"
  },
  {
-  "id": "hermes-7",
+  "id": "hermes-34",
   "kind": "hermes",
-  "name": "Volcengine Doubao",
+  "name": "火山方舟 · 豆包",
   "providerKey": "doubao_seed",
   "category": "cn_official",
   "websiteUrl": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey?apikey=%7B%7D",
@@ -5024,12 +4092,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
    "models": {
     "doubao-seed-2-1-pro-260915": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "hermes-8",
+  "id": "hermes-35",
   "kind": "hermes",
-  "name": "SiliconFlow",
+  "name": "硅基流动 SiliconFlow",
   "providerKey": "siliconflow",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.cn",
@@ -5043,12 +4115,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国内站"
  },
  {
-  "id": "hermes-9",
+  "id": "hermes-36",
   "kind": "hermes",
-  "name": "SiliconFlow en",
+  "name": "硅基流动（国际）",
   "providerKey": "siliconflow_en",
   "category": "aggregator",
   "websiteUrl": "https://siliconflow.com",
@@ -5072,10 +4148,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "siliconflow",
+  "familyName": "硅基流动 SiliconFlow",
+  "variantLabel": "国际站"
  },
  {
-  "id": "hermes-10",
+  "id": "hermes-58",
   "kind": "hermes",
   "name": "OpenRouter",
   "providerKey": "openrouter-2",
@@ -5112,10 +4192,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "openrouter",
+  "familyName": "OpenRouter",
+  "variantLabel": "全球路由"
  },
  {
-  "id": "hermes-11",
+  "id": "hermes-59",
   "kind": "hermes",
   "name": "DeepSeek",
   "providerKey": "deepseek-2",
@@ -5131,10 +4215,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1000000
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "deepseek",
+  "familyName": "DeepSeek 深度求索",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "hermes-12",
+  "id": "hermes-61",
   "kind": "hermes",
   "name": "Nous Research",
   "providerKey": "nous-2",
@@ -5153,12 +4241,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 131072
     }
    }
-  }
+  },
+  "group": "official",
+  "familyId": "nous",
+  "familyName": "Nous Research",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "hermes-13",
+  "id": "hermes-62",
   "kind": "hermes",
-  "name": "Zhipu GLM",
+  "name": "智谱 GLM",
   "providerKey": "zhipu_glm",
   "category": "cn_official",
   "websiteUrl": "https://open.bigmodel.cn",
@@ -5173,12 +4265,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国内 BigModel"
  },
  {
-  "id": "hermes-14",
+  "id": "hermes-63",
   "kind": "hermes",
-  "name": "Zhipu GLM en",
+  "name": "智谱 Z.ai（国际）",
   "providerKey": "zhipu_glm_en",
   "category": "cn_official",
   "websiteUrl": "https://z.ai",
@@ -5193,12 +4289,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国际 Z.ai"
  },
  {
-  "id": "hermes-15",
+  "id": "hermes-64",
   "kind": "hermes",
-  "name": "Tencent Token Plan",
+  "name": "腾讯云 Token Plan",
   "providerKey": "tencent_token_plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
@@ -5217,12 +4317,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     "hy3": {},
     "hy3-preview": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国内套餐"
  },
  {
-  "id": "hermes-16",
+  "id": "hermes-65",
   "kind": "hermes",
-  "name": "Tencent Token Plan (Intl)",
+  "name": "腾讯云 Token Plan（国际）",
   "providerKey": "tencent_token_plan_intl",
   "category": "cn_official",
   "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
@@ -5238,100 +4342,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     "deepseek-v4-flash-202605": {},
     "minimax-m3": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "hermes-17",
+  "id": "hermes-70",
   "kind": "hermes",
-  "name": "Tencent Token Plan Enterprise Pro",
-  "providerKey": "tencent_token_plan_enterprise_pro",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "base_url": "https://tokenhub.tencentmaas.com/plan/v3",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "auto": {},
-    "glm-5.3": {},
-    "glm-5.2": {},
-    "glm-5": {},
-    "glm-5.1": {},
-    "glm-5-turbo": {},
-    "kimi-k2.7-code": {},
-    "kimi-k2.7-code-highspeed": {},
-    "kimi-k2.6": {},
-    "minimax-m3": {},
-    "deepseek-v4-flash": {},
-    "deepseek-v4-flash-0731": {},
-    "deepseek-v4-flash-202605": {}
-   }
-  }
- },
- {
-  "id": "hermes-18",
-  "kind": "hermes",
-  "name": "Tencent Token Plan Enterprise Pro (Intl)",
-  "providerKey": "tencent_token_plan_enterprise_pro_intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "base_url": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "auto": {},
-    "glm-5.3": {},
-    "glm-5.2": {},
-    "minimax-m3": {},
-    "kimi-k2.7-code": {},
-    "kimi-k2.7-code-highspeed": {},
-    "deepseek-v4-flash": {},
-    "deepseek-v4-flash-0731": {},
-    "deepseek-v4-flash-202605": {}
-   }
-  }
- },
- {
-  "id": "hermes-19",
-  "kind": "hermes",
-  "name": "Tencent Token Plan Enterprise Lite",
-  "providerKey": "tencent_token_plan_enterprise_lite",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "base_url": "https://tokenhub.tencentmaas.com/plan/v3",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "auto": {}
-   }
-  }
- },
- {
-  "id": "hermes-20",
-  "kind": "hermes",
-  "name": "Tencent Token Plan Enterprise Lite (Intl)",
-  "providerKey": "tencent_token_plan_enterprise_lite_intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "base_url": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "auto": {}
-   }
-  }
- },
- {
-  "id": "hermes-21",
-  "kind": "hermes",
-  "name": "Baidu Qianfan Token Plan",
+  "name": "百度千帆 Token Plan",
   "providerKey": "qianfan_tokenplan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.baidu.com/product/codingplan.html",
@@ -5347,12 +4367,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     "glm-5.1": {},
     "kimi-k2.6": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "baidu",
+  "familyName": "百度智能云千帆",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "hermes-22",
+  "id": "hermes-71",
   "kind": "hermes",
-  "name": "千问AI平台",
+  "name": "阿里云百炼 · 千问",
   "providerKey": "qianwenai",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/",
@@ -5369,12 +4393,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 983616
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国内标准"
  },
  {
-  "id": "hermes-23",
+  "id": "hermes-72",
   "kind": "hermes",
-  "name": "千问AI平台 Coding Plan",
+  "name": "阿里云百炼 Coding",
   "providerKey": "qianwenai_coding_plan",
   "category": "cn_official",
   "websiteUrl": "https://bailian.console.aliyun.com",
@@ -5392,12 +4420,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     },
     "qwen3-coder-plus": {}
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "hermes-24",
+  "id": "hermes-73",
   "kind": "hermes",
-  "name": "千问AI平台 Token Plan",
+  "name": "阿里云百炼 Token Plan",
   "providerKey": "qianwenai_token_plan",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/pricing/token-plan",
@@ -5414,12 +4446,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 983616
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "hermes-25",
+  "id": "hermes-74",
   "kind": "hermes",
-  "name": "QwenCloud",
+  "name": "QwenCloud 国际",
   "providerKey": "qwencloud",
   "category": "cn_official",
   "websiteUrl": "https://home.qwencloud.com/",
@@ -5439,12 +4475,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1000000
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际标准"
  },
  {
-  "id": "hermes-26",
+  "id": "hermes-75",
   "kind": "hermes",
-  "name": "QwenCloud For Coding",
+  "name": "QwenCloud Coding（国际）",
   "providerKey": "qwencloud_coding",
   "category": "cn_official",
   "websiteUrl": "https://www.qwencloud.com",
@@ -5464,46 +4504,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 131072
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际 Coding"
  },
  {
-  "id": "hermes-27",
+  "id": "hermes-77",
   "kind": "hermes",
-  "name": "QwenCloud Token Plan",
-  "providerKey": "qwencloud_token_plan",
-  "category": "cn_official",
-  "websiteUrl": "https://www.qwencloud.com/pricing/token-plan",
-  "icon": "qwencloud",
-  "config": {
-   "base_url": "https://token-plan.maas.qwencloudapi.com/apps/anthropic",
-   "api_key": "",
-   "api_mode": "anthropic_messages",
-   "models": {
-    "qwen3.8-max": {
-     "context_length": 983616
-    },
-    "qwen3.8-flash": {
-     "context_length": 983616
-    },
-    "qwen3.7-max": {
-     "context_length": 1000000
-    },
-    "qwen3.7-plus": {
-     "context_length": 1000000
-    },
-    "qwen3.6-plus": {
-     "context_length": 1000000
-    },
-    "qwen3.6-flash": {
-     "context_length": 1000000
-    }
-   }
-  }
- },
- {
-  "id": "hermes-28",
-  "kind": "hermes",
-  "name": "StepFun",
+  "name": "阶跃星辰 Step Plan",
   "providerKey": "stepfun-2",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.ai",
@@ -5521,84 +4531,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1000000
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "Step 套餐"
  },
  {
-  "id": "hermes-29",
-  "kind": "hermes",
-  "name": "ModelScope",
-  "providerKey": "modelscope",
-  "category": "aggregator",
-  "websiteUrl": "https://modelscope.cn",
-  "icon": "modelscope",
-  "config": {
-   "base_url": "https://api-inference.modelscope.cn/v1",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "ZhipuAI/GLM-5.2": {},
-    "deepseek-ai/DeepSeek-V4.1-Flash": {
-     "context_length": 1048576
-    },
-    "MiniMax/MiniMax-M3": {
-     "context_length": 1000000
-    }
-   }
-  }
- },
- {
-  "id": "hermes-30",
-  "kind": "hermes",
-  "name": "快手 StreamLake",
-  "providerKey": "streamlake",
-  "category": "cn_official",
-  "websiteUrl": "https://www.streamlake.com",
-  "icon": "streamlake",
-  "config": {
-   "base_url": "https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints/kat-coder-pro-v2.5/claude-code-proxy",
-   "api_key": "",
-   "api_mode": "anthropic_messages",
-   "models": {
-    "kat-coder-pro-v2.5": {}
-   }
-  }
- },
- {
-  "id": "hermes-31",
-  "kind": "hermes",
-  "name": "快手 StreamLake（国际）",
-  "providerKey": "streamlake_en",
-  "category": "cn_official",
-  "websiteUrl": "https://console.streamlake.ai",
-  "icon": "streamlake",
-  "config": {
-   "base_url": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints/kat-coder-pro-v2.5/claude-code-proxy",
-   "api_key": "",
-   "api_mode": "anthropic_messages",
-   "models": {
-    "kat-coder-pro-v2.5": {}
-   }
-  }
- },
- {
-  "id": "hermes-32",
-  "kind": "hermes",
-  "name": "美团 LongCat",
-  "providerKey": "longcat",
-  "category": "cn_official",
-  "websiteUrl": "https://longcat.chat/platform",
-  "icon": "longcat",
-  "config": {
-   "base_url": "https://api.longcat.chat/openai/v1",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "LongCat-2.0": {}
-   }
-  }
- },
- {
-  "id": "hermes-33",
+  "id": "hermes-82",
   "kind": "hermes",
   "name": "MiniMax",
   "providerKey": "minimax-2",
@@ -5616,12 +4556,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     "MiniMax-M3": {}
    },
    "title_generation_model": "MiniMax-M3"
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国内站"
  },
  {
-  "id": "hermes-34",
+  "id": "hermes-83",
   "kind": "hermes",
-  "name": "MiniMax en",
+  "name": "MiniMax（国际）",
   "providerKey": "minimax-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.minimax.io",
@@ -5637,29 +4581,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
     "MiniMax-M3": {}
    },
    "title_generation_model": "MiniMax-M3"
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国际站"
  },
  {
-  "id": "hermes-35",
+  "id": "hermes-91",
   "kind": "hermes",
-  "name": "蚂蚁百灵",
-  "providerKey": "bailing",
-  "category": "cn_official",
-  "websiteUrl": "https://developer.ant-ling.com/zh-CN/docs/",
-  "icon": "bailing",
-  "config": {
-   "base_url": "https://api.ant-ling.com/anthropic",
-   "api_key": "",
-   "api_mode": "anthropic_messages",
-   "models": {
-    "Ling-2.6-1T": {}
-   }
-  }
- },
- {
-  "id": "hermes-36",
-  "kind": "hermes",
-  "name": "Nvidia",
+  "name": "NVIDIA NIM",
   "providerKey": "nvidia-2",
   "category": "aggregator",
   "websiteUrl": "https://build.nvidia.com",
@@ -5679,41 +4610,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "nvidia",
+  "familyName": "NVIDIA NIM",
+  "variantLabel": "Build API"
  },
  {
-  "id": "hermes-37",
-  "kind": "hermes",
-  "name": "Ollama Cloud",
-  "providerKey": "ollama_cloud",
-  "category": "cloud_provider",
-  "websiteUrl": "https://ollama.com",
-  "icon": "ollama",
-  "config": {
-   "base_url": "https://ollama.com/v1",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "glm-5.3": {
-     "context_length": 1048576
-    },
-    "glm-5.3-flash": {
-     "context_length": 1048576
-    },
-    "kimi-k3": {
-     "context_length": 1048576
-    },
-    "deepseek-v4.1-flash": {
-     "context_length": 1048576
-    },
-    "minimax-m3": {
-     "context_length": 512000
-    }
-   }
-  }
- },
- {
-  "id": "hermes-38",
+  "id": "hermes-93",
   "kind": "hermes",
   "name": "Ollama",
   "providerKey": "ollama-local",
@@ -5732,10 +4636,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 131072
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "ollama",
+  "familyName": "Ollama",
+  "variantLabel": "本机 11434"
  },
  {
-  "id": "hermes-39",
+  "id": "hermes-94",
   "kind": "hermes",
   "name": "LM Studio",
   "providerKey": "lmstudio-local",
@@ -5751,10 +4659,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 131072
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "lmstudio",
+  "familyName": "LM Studio",
+  "variantLabel": "本机 1234"
  },
  {
-  "id": "hermes-40",
+  "id": "hermes-95",
   "kind": "hermes",
   "name": "llama.cpp",
   "providerKey": "llamacpp-local",
@@ -5770,10 +4682,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 262144
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "llamacpp",
+  "familyName": "llama.cpp",
+  "variantLabel": "本机 8080"
  },
  {
-  "id": "hermes-41",
+  "id": "hermes-96",
   "kind": "hermes",
   "name": "vLLM",
   "providerKey": "vllm-local",
@@ -5789,14 +4705,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 262144
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "vllm",
+  "familyName": "vLLM",
+  "variantLabel": "本机 8000"
  },
  {
-  "id": "hermes-42",
+  "id": "hermes-97",
   "kind": "hermes",
-  "name": "Meta Model API",
+  "name": "Meta Llama API",
   "providerKey": "meta",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://dev.meta.ai",
   "icon": "meta",
   "config": {
@@ -5811,10 +4731,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "official",
+  "familyId": "meta",
+  "familyName": "Meta Llama",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "hermes-43",
+  "id": "hermes-99",
   "kind": "hermes",
   "name": "Vercel AI Gateway",
   "providerKey": "vercel-ai-gateway",
@@ -5854,10 +4778,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1000000
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "vercel",
+  "familyName": "Vercel AI Gateway",
+  "variantLabel": "网关路由"
  },
  {
-  "id": "hermes-44",
+  "id": "hermes-102",
   "kind": "hermes",
   "name": "Groq",
   "providerKey": "groq",
@@ -5876,42 +4804,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 131072
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "groq",
+  "familyName": "Groq",
+  "variantLabel": "高速推理"
  },
  {
-  "id": "hermes-45",
-  "kind": "hermes",
-  "name": "Hugging Face",
-  "providerKey": "huggingface-router",
-  "category": "aggregator",
-  "websiteUrl": "https://huggingface.co/inference/models",
-  "icon": "huggingface",
-  "config": {
-   "base_url": "https://router.huggingface.co/v1",
-   "api_key": "",
-   "api_mode": "chat_completions",
-   "models": {
-    "zai-org/GLM-5.3:baseten": {
-     "context_length": 1048576
-    },
-    "zai-org/GLM-5.3-Flash:baseten": {
-     "context_length": 1048576
-    },
-    "moonshotai/Kimi-K3:baseten": {
-     "context_length": 1048576
-    },
-    "deepseek-ai/DeepSeek-V4.1-Flash-1017:baseten": {
-     "context_length": 1048576
-    }
-   }
-  }
- },
- {
-  "id": "hermes-46",
+  "id": "hermes-107",
   "kind": "hermes",
   "name": "Mistral AI",
   "providerKey": "mistral",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://mistral.ai",
   "icon": "mistral",
   "config": {
@@ -5926,10 +4830,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 256000
     }
    }
-  }
+  },
+  "group": "official",
+  "familyId": "mistral",
+  "familyName": "Mistral AI",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "hermes-47",
+  "id": "hermes-108",
   "kind": "hermes",
   "name": "Cloudflare AI Gateway",
   "providerKey": "cloudflare",
@@ -5951,12 +4859,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "cloudflare",
+  "familyName": "Cloudflare AI Gateway",
+  "variantLabel": "网关路由"
  },
  {
-  "id": "hermes-48",
+  "id": "hermes-110",
   "kind": "hermes",
-  "name": "Xiaomi MiMo",
+  "name": "小米 MiMo",
   "providerKey": "xiaomi_mimo",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com",
@@ -5976,12 +4888,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "hermes-49",
+  "id": "hermes-111",
   "kind": "hermes",
-  "name": "Xiaomi MiMo Token Plan (China)",
+  "name": "小米 MiMo Token Plan",
   "providerKey": "xiaomi_mimo_token_plan",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com/#/token-plan",
@@ -5998,12 +4914,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "context_length": 1048576
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "kimiCode-0",
+  "id": "kimiCode-1",
   "kind": "kimiCode",
-  "name": "Kimi",
+  "name": "Kimi 国内 API",
   "providerKey": "kimi",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.com/",
@@ -6102,12 +5022,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国内 API"
  },
  {
-  "id": "kimiCode-1",
+  "id": "kimiCode-2",
   "kind": "kimiCode",
-  "name": "Kimi Global",
+  "name": "Kimi 国际 API",
   "providerKey": "kimi-global",
   "category": "cn_official",
   "websiteUrl": "https://platform.kimi.ai/",
@@ -6206,10 +5130,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "国际 API"
  },
  {
-  "id": "kimiCode-2",
+  "id": "kimiCode-3",
   "kind": "kimiCode",
   "name": "Kimi For Coding",
   "providerKey": "kimi-for-coding",
@@ -6234,12 +5162,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "kimiCode-3",
+  "id": "kimiCode-4",
   "kind": "kimiCode",
-  "name": "Kimi For Coding Global",
+  "name": "Kimi For Coding（国际）",
   "providerKey": "kimi-for-coding-global",
   "category": "cn_official",
   "websiteUrl": "https://www.kimi.ai/code",
@@ -6262,12 +5194,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "kimi",
+  "familyName": "Kimi 月之暗面",
+  "variantLabel": "Coding 国际"
  },
  {
-  "id": "kimiCode-4",
+  "id": "kimiCode-31",
   "kind": "kimiCode",
-  "name": "火山 Agent Plan",
+  "name": "火山方舟 Agent Plan",
   "providerKey": "agentplan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/agentplan",
@@ -6288,12 +5224,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Agent 套餐"
  },
  {
-  "id": "kimiCode-5",
+  "id": "kimiCode-32",
   "kind": "kimiCode",
-  "name": "火山 Coding Plan",
+  "name": "火山方舟 Coding Plan",
   "providerKey": "codingplan",
   "category": "cn_official",
   "websiteUrl": "https://www.volcengine.com/activity/codingplan",
@@ -6314,10 +5254,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "Coding 套餐"
  },
  {
-  "id": "kimiCode-6",
+  "id": "kimiCode-33",
   "kind": "kimiCode",
   "name": "字节跳动 BytePlus",
   "providerKey": "byte-plus",
@@ -6340,12 +5284,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "BytePlus 国际"
  },
  {
-  "id": "kimiCode-7",
+  "id": "kimiCode-34",
   "kind": "kimiCode",
-  "name": "Volcengine Doubao",
+  "name": "火山方舟 · 豆包",
   "providerKey": "dou-bao-seed",
   "category": "cn_official",
   "websiteUrl": "https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey?apikey=%7B%7D",
@@ -6368,10 +5316,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "volcengine",
+  "familyName": "字节跳动火山方舟",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "kimiCode-8",
+  "id": "kimiCode-52",
   "kind": "kimiCode",
   "name": "DeepSeek",
   "providerKey": "deep-seek",
@@ -6401,12 +5353,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "default_effort": "high"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "deepseek",
+  "familyName": "DeepSeek 深度求索",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "kimiCode-9",
+  "id": "kimiCode-53",
   "kind": "kimiCode",
-  "name": "Zhipu GLM",
+  "name": "智谱 GLM",
   "providerKey": "zhipu-glm",
   "category": "cn_official",
   "websiteUrl": "https://open.bigmodel.cn",
@@ -6438,12 +5394,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国内 BigModel"
  },
  {
-  "id": "kimiCode-10",
+  "id": "kimiCode-54",
   "kind": "kimiCode",
-  "name": "Zhipu GLM en",
+  "name": "智谱 Z.ai（国际）",
   "providerKey": "zhipu-glm-en",
   "category": "cn_official",
   "websiteUrl": "https://z.ai",
@@ -6475,12 +5435,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "zhipu",
+  "familyName": "智谱清言 GLM",
+  "variantLabel": "国际 Z.ai"
  },
  {
-  "id": "kimiCode-11",
+  "id": "kimiCode-55",
   "kind": "kimiCode",
-  "name": "千问AI平台",
+  "name": "阿里云百炼 · 千问",
   "providerKey": "qianwenai",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/",
@@ -6503,12 +5467,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国内标准"
  },
  {
-  "id": "kimiCode-12",
+  "id": "kimiCode-56",
   "kind": "kimiCode",
-  "name": "千问AI平台 Token Plan",
+  "name": "阿里云百炼 Token Plan",
   "providerKey": "qianwenai-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://platform.qianwenai.com/pricing/token-plan",
@@ -6541,12 +5509,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "kimiCode-13",
+  "id": "kimiCode-57",
   "kind": "kimiCode",
-  "name": "QwenCloud",
+  "name": "QwenCloud 国际",
   "providerKey": "qwencloud",
   "category": "cn_official",
   "websiteUrl": "https://home.qwencloud.com/",
@@ -6588,12 +5560,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际标准"
  },
  {
-  "id": "kimiCode-14",
+  "id": "kimiCode-58",
   "kind": "kimiCode",
-  "name": "QwenCloud For Coding",
+  "name": "QwenCloud Coding（国际）",
   "providerKey": "qwencloud-coding",
   "category": "cn_official",
   "websiteUrl": "https://www.qwencloud.com",
@@ -6626,59 +5602,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "max_output_size": 65536
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "qwen",
+  "familyName": "阿里云百炼 · 通义千问",
+  "variantLabel": "国际 Coding"
  },
  {
-  "id": "kimiCode-15",
+  "id": "kimiCode-60",
   "kind": "kimiCode",
-  "name": "QwenCloud Token Plan",
-  "providerKey": "qwencloud-token-plan",
-  "category": "cn_official",
-  "websiteUrl": "https://www.qwencloud.com/pricing/token-plan",
-  "icon": "qwencloud",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
-    "api_key": ""
-   },
-   "models": {
-    "qwencloud-token-plan/qwen3.8-max": {
-     "model": "qwen3.8-max",
-     "display_name": "Qwen3.8 Max",
-     "max_context_size": 983616,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "qwencloud-token-plan/qwen3.8-flash": {
-     "model": "qwen3.8-flash",
-     "display_name": "Qwen3.8 Flash",
-     "max_context_size": 983616,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "qwencloud-token-plan/qwen3.7-max": {
-     "model": "qwen3.7-max",
-     "display_name": "Qwen3.7 Max",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-16",
-  "kind": "kimiCode",
-  "name": "StepFun",
+  "name": "阶跃星辰 Step Plan",
   "providerKey": "step-fun",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.com/step-plan",
@@ -6729,12 +5662,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "Step 套餐"
  },
  {
-  "id": "kimiCode-17",
+  "id": "kimiCode-61",
   "kind": "kimiCode",
-  "name": "StepFun en",
+  "name": "阶跃星辰 Step Plan（国际）",
   "providerKey": "step-fun-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.stepfun.ai/step-plan",
@@ -6785,165 +5722,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "stepfun",
+  "familyName": "阶跃星辰 StepFun",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "kimiCode-18",
-  "kind": "kimiCode",
-  "name": "StepFun Step Plan",
-  "providerKey": "step-fun-step-plan",
-  "category": "cn_official",
-  "websiteUrl": "https://platform.stepfun.com/docs/zh/step-plan/overview",
-  "icon": "stepfun",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://api.stepfun.com/step_plan/v1",
-    "api_key": ""
-   },
-   "models": {
-    "step-fun-step-plan/step-3.5-flash": {
-     "model": "step-3.5-flash",
-     "display_name": "Step 3.5 Flash",
-     "max_context_size": 256000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "step-fun-step-plan/step-3.7-flash": {
-     "model": "step-3.7-flash",
-     "display_name": "Step 3.7 Flash",
-     "max_context_size": 256000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "step-fun-step-plan/step-5-preview": {
-     "model": "step-5-preview",
-     "display_name": "Step 5 Preview",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-19",
-  "kind": "kimiCode",
-  "name": "ModelScope",
-  "providerKey": "model-scope",
-  "category": "aggregator",
-  "websiteUrl": "https://modelscope.cn",
-  "icon": "modelscope",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://api-inference.modelscope.cn/v1",
-    "api_key": ""
-   },
-   "models": {
-    "model-scope/ZhipuAI/GLM-5.2": {
-     "model": "ZhipuAI/GLM-5.2",
-     "display_name": "GLM-5.2",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-20",
-  "kind": "kimiCode",
-  "name": "快手 StreamLake",
-  "providerKey": "streamlake",
-  "category": "cn_official",
-  "websiteUrl": "https://www.streamlake.com",
-  "icon": "streamlake",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints",
-    "api_key": ""
-   },
-   "models": {
-    "streamlake/kat-coder-pro-v2.5": {
-     "model": "kat-coder-pro-v2.5",
-     "display_name": "KAT-Coder Pro V2.5",
-     "max_context_size": 256000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-21",
-  "kind": "kimiCode",
-  "name": "快手 StreamLake（国际）",
-  "providerKey": "kat-coder",
-  "category": "cn_official",
-  "websiteUrl": "https://console.streamlake.ai",
-  "icon": "streamlake",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://vanchin.streamlake.ai/api/gateway/v1/endpoints",
-    "api_key": ""
-   },
-   "models": {
-    "kat-coder/kat-coder-pro-v2.5": {
-     "model": "kat-coder-pro-v2.5",
-     "display_name": "KAT-Coder Pro V2.5",
-     "max_context_size": 256000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-22",
-  "kind": "kimiCode",
-  "name": "美团 LongCat",
-  "providerKey": "longcat",
-  "category": "cn_official",
-  "websiteUrl": "https://longcat.chat/platform",
-  "icon": "longcat",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://api.longcat.chat/openai/v1",
-    "api_key": ""
-   },
-   "models": {
-    "longcat/LongCat-2.0": {
-     "model": "LongCat-2.0",
-     "display_name": "LongCat 2.0",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-23",
+  "id": "kimiCode-67",
   "kind": "kimiCode",
   "name": "MiniMax",
   "providerKey": "mini-max",
@@ -6987,12 +5773,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国内站"
  },
  {
-  "id": "kimiCode-24",
+  "id": "kimiCode-68",
   "kind": "kimiCode",
-  "name": "MiniMax en",
+  "name": "MiniMax（国际）",
   "providerKey": "mini-max-en",
   "category": "cn_official",
   "websiteUrl": "https://platform.minimax.io",
@@ -7034,38 +5824,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "minimax",
+  "familyName": "MiniMax",
+  "variantLabel": "国际站"
  },
  {
-  "id": "kimiCode-25",
+  "id": "kimiCode-70",
   "kind": "kimiCode",
-  "name": "蚂蚁百灵",
-  "providerKey": "bai-ling",
-  "category": "cn_official",
-  "websiteUrl": "https://developer.ant-ling.com/zh-CN/docs/",
-  "icon": "bailing",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://api.ant-ling.com/v1",
-    "api_key": ""
-   },
-   "models": {
-    "bai-ling/Ling-2.6-1T": {
-     "model": "Ling-2.6-1T",
-     "display_name": "Ling 2.6-1T",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-26",
-  "kind": "kimiCode",
-  "name": "Xiaomi MiMo",
+  "name": "小米 MiMo",
   "providerKey": "xiaomi-mi-mo",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com",
@@ -7111,12 +5879,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning_key": "reasoning_content"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "标准 API"
  },
  {
-  "id": "kimiCode-27",
+  "id": "kimiCode-71",
   "kind": "kimiCode",
-  "name": "Xiaomi MiMo Token Plan (China)",
+  "name": "小米 MiMo Token Plan",
   "providerKey": "xiaomi-mi-mo-token-plan-china",
   "category": "cn_official",
   "websiteUrl": "https://platform.xiaomimimo.com/#/token-plan",
@@ -7151,109 +5923,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "reasoning_key": "reasoning_content"
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "xiaomi",
+  "familyName": "小米 MiMo",
+  "variantLabel": "Token 套餐"
  },
  {
-  "id": "kimiCode-28",
-  "kind": "kimiCode",
-  "name": "OpenCode Go",
-  "providerKey": "open-code-go",
-  "category": "third_party",
-  "websiteUrl": "https://opencode.ai/go",
-  "icon": "opencode",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://opencode.ai/zen/go/v1",
-    "api_key": ""
-   },
-   "models": {
-    "open-code-go/glm-5.3": {
-     "model": "glm-5.3",
-     "display_name": "GLM-5.3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "thinking",
-      "always_thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "open-code-go/glm-5.3-flash": {
-     "model": "glm-5.3-flash",
-     "display_name": "GLM-5.3 Flash",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "open-code-go/kimi-k3.1-pro": {
-     "model": "kimi-k3.1-pro",
-     "display_name": "Kimi K3.1 Pro",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "open-code-go/deepseek-v4.1-flash": {
-     "model": "deepseek-v4.1-flash",
-     "display_name": "DeepSeek V4.1 Flash",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ],
-     "reasoning_key": "reasoning_content",
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "open-code-go/mimo-v2.6-pro": {
-     "model": "mimo-v2.6-pro",
-     "display_name": "MiMo V2.6 Pro",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "open-code-go/qwen3.8-max": {
-     "model": "qwen3.8-max",
-     "display_name": "Qwen3.8 Max",
-     "max_context_size": 983616,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "open-code-go/minimax-m3.1-flash": {
-     "model": "minimax-m3.1-flash",
-     "display_name": "MiniMax-M3.1-Flash",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-29",
+  "id": "kimiCode-76",
   "kind": "kimiCode",
   "name": "OpenRouter",
   "providerKey": "open-router",
@@ -7326,12 +6003,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "default_effort": "xhigh"
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "openrouter",
+  "familyName": "OpenRouter",
+  "variantLabel": "全球路由"
  },
  {
-  "id": "kimiCode-30",
+  "id": "kimiCode-80",
   "kind": "kimiCode",
-  "name": "Nvidia",
+  "name": "NVIDIA NIM",
   "providerKey": "nvidia",
   "category": "aggregator",
   "websiteUrl": "https://build.nvidia.com",
@@ -7373,77 +6054,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "nvidia",
+  "familyName": "NVIDIA NIM",
+  "variantLabel": "Build API"
  },
  {
-  "id": "kimiCode-31",
-  "kind": "kimiCode",
-  "name": "Ollama Cloud",
-  "providerKey": "ollama-cloud",
-  "category": "cloud_provider",
-  "websiteUrl": "https://ollama.com",
-  "icon": "ollama",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://ollama.com/v1",
-    "api_key": ""
-   },
-   "models": {
-    "ollama-cloud/glm-5.3": {
-     "model": "glm-5.3",
-     "display_name": "GLM-5.3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "ollama-cloud/glm-5.3-flash": {
-     "model": "glm-5.3-flash",
-     "display_name": "GLM-5.3 Flash",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "ollama-cloud/kimi-k3": {
-     "model": "kimi-k3",
-     "display_name": "Kimi K3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "ollama-cloud/deepseek-v4.1-flash": {
-     "model": "deepseek-v4.1-flash",
-     "display_name": "DeepSeek V4.1 Flash",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "ollama-cloud/minimax-m3": {
-     "model": "minimax-m3",
-     "display_name": "MiniMax-M3",
-     "max_context_size": 512000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-32",
+  "id": "kimiCode-82",
   "kind": "kimiCode",
   "name": "Ollama",
   "providerKey": "ollama",
@@ -7477,10 +6095,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "ollama",
+  "familyName": "Ollama",
+  "variantLabel": "本机 11434"
  },
  {
-  "id": "kimiCode-33",
+  "id": "kimiCode-83",
   "kind": "kimiCode",
   "name": "LM Studio",
   "providerKey": "lmstudio",
@@ -7504,10 +6126,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "lmstudio",
+  "familyName": "LM Studio",
+  "variantLabel": "本机 1234"
  },
  {
-  "id": "kimiCode-34",
+  "id": "kimiCode-84",
   "kind": "kimiCode",
   "name": "vLLM",
   "providerKey": "vllm",
@@ -7532,14 +6158,18 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "local",
+  "familyId": "vllm",
+  "familyName": "vLLM",
+  "variantLabel": "本机 8000"
  },
  {
-  "id": "kimiCode-35",
+  "id": "kimiCode-85",
   "kind": "kimiCode",
-  "name": "Meta Model API",
+  "name": "Meta Llama API",
   "providerKey": "meta",
-  "category": "cn_official",
+  "category": "aggregator",
   "websiteUrl": "https://dev.meta.ai",
   "icon": "meta",
   "config": {
@@ -7582,10 +6212,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "default_effort": "xhigh"
     }
    }
-  }
+  },
+  "group": "official",
+  "familyId": "meta",
+  "familyName": "Meta Llama",
+  "variantLabel": "官方 API"
  },
  {
-  "id": "kimiCode-36",
+  "id": "kimiCode-87",
   "kind": "kimiCode",
   "name": "Vercel AI Gateway",
   "providerKey": "vercel-ai-gateway",
@@ -7660,10 +6294,14 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "vercel",
+  "familyName": "Vercel AI Gateway",
+  "variantLabel": "网关路由"
  },
  {
-  "id": "kimiCode-37",
+  "id": "kimiCode-90",
   "kind": "kimiCode",
   "name": "Groq",
   "providerKey": "groq",
@@ -7696,69 +6334,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "groq",
+  "familyName": "Groq",
+  "variantLabel": "高速推理"
  },
  {
-  "id": "kimiCode-38",
+  "id": "kimiCode-94",
   "kind": "kimiCode",
-  "name": "Hugging Face",
-  "providerKey": "hugging-face",
-  "category": "aggregator",
-  "websiteUrl": "https://huggingface.co/inference/models",
-  "icon": "huggingface",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://router.huggingface.co/v1",
-    "api_key": ""
-   },
-   "models": {
-    "hugging-face/zai-org/GLM-5.3:baseten": {
-     "model": "zai-org/GLM-5.3:baseten",
-     "display_name": "GLM-5.3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "hugging-face/zai-org/GLM-5.3-Flash:baseten": {
-     "model": "zai-org/GLM-5.3-Flash:baseten",
-     "display_name": "GLM-5.3 Flash",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "hugging-face/moonshotai/Kimi-K3:baseten": {
-     "model": "moonshotai/Kimi-K3:baseten",
-     "display_name": "Kimi K3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "hugging-face/deepseek-ai/DeepSeek-V4.1-Flash-1017:baseten": {
-     "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017:baseten",
-     "display_name": "DeepSeek V4.1 Flash 1017",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-39",
-  "kind": "kimiCode",
-  "name": "Microsoft Foundry",
+  "name": "Microsoft AI Foundry",
   "providerKey": "microsoft-foundry",
   "category": "cloud_provider",
   "websiteUrl": "https://azure.microsoft.com/en-us/products/ai-foundry",
@@ -7811,12 +6396,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      "max_output_size": 128000
     }
    }
-  }
+  },
+  "group": "cloud_router",
+  "familyId": "azure",
+  "familyName": "Microsoft Azure / Foundry",
+  "variantLabel": "AI Foundry"
  },
  {
-  "id": "kimiCode-40",
+  "id": "kimiCode-98",
   "kind": "kimiCode",
-  "name": "Tencent Token Plan",
+  "name": "腾讯云 Token Plan",
   "providerKey": "tencent-token-plan",
   "category": "cn_official",
   "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
@@ -7905,12 +6494,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国内套餐"
  },
  {
-  "id": "kimiCode-41",
+  "id": "kimiCode-99",
   "kind": "kimiCode",
-  "name": "Tencent Token Plan (Intl)",
+  "name": "腾讯云 Token Plan（国际）",
   "providerKey": "tencent-token-plan-intl",
   "category": "cn_official",
   "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
@@ -7974,337 +6567,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "国际套餐"
  },
  {
-  "id": "kimiCode-42",
+  "id": "kimiCode-104",
   "kind": "kimiCode",
-  "name": "Tencent Token Plan Enterprise Pro",
-  "providerKey": "tencent-token-plan-enterprise-pro",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://tokenhub.tencentmaas.com/plan/v3",
-    "api_key": ""
-   },
-   "models": {
-    "tencent-token-plan-enterprise-pro/auto": {
-     "model": "auto",
-     "display_name": "Auto",
-     "max_context_size": 196608,
-     "capabilities": [
-      "tool_use"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/glm-5.3": {
-     "model": "glm-5.3",
-     "display_name": "GLM-5.3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/glm-5.2": {
-     "model": "glm-5.2",
-     "display_name": "GLM-5.2",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/glm-5": {
-     "model": "glm-5",
-     "display_name": "GLM-5",
-     "max_context_size": 200000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/glm-5.1": {
-     "model": "glm-5.1",
-     "display_name": "GLM-5.1",
-     "max_context_size": 200000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/glm-5-turbo": {
-     "model": "glm-5-turbo",
-     "display_name": "GLM-5 Turbo",
-     "max_context_size": 200000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/kimi-k2.7-code": {
-     "model": "kimi-k2.7-code",
-     "display_name": "Kimi K2.7 Code",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking",
-      "always_thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/kimi-k2.7-code-highspeed": {
-     "model": "kimi-k2.7-code-highspeed",
-     "display_name": "Kimi K2.7 Code HighSpeed",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking",
-      "always_thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/kimi-k2.6": {
-     "model": "kimi-k2.6",
-     "display_name": "Kimi K2.6",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/minimax-m3": {
-     "model": "minimax-m3",
-     "display_name": "MiniMax-M3",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro/deepseek-v4-flash": {
-     "model": "deepseek-v4-flash",
-     "display_name": "DeepSeek V4 Flash",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "tencent-token-plan-enterprise-pro/deepseek-v4-flash-0731": {
-     "model": "deepseek-v4-flash-0731",
-     "display_name": "DeepSeek V4 Flash 0731 GA",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "tencent-token-plan-enterprise-pro/deepseek-v4-flash-202605": {
-     "model": "deepseek-v4-flash-202605",
-     "display_name": "DeepSeek V4 Flash Official",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-43",
-  "kind": "kimiCode",
-  "name": "Tencent Token Plan Enterprise Pro (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-pro-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-    "api_key": ""
-   },
-   "models": {
-    "tencent-token-plan-enterprise-pro-intl/auto": {
-     "model": "auto",
-     "display_name": "Auto",
-     "max_context_size": 196608,
-     "capabilities": [
-      "tool_use"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/glm-5.3": {
-     "model": "glm-5.3",
-     "display_name": "GLM-5.3",
-     "max_context_size": 1048576,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/glm-5.2": {
-     "model": "glm-5.2",
-     "display_name": "GLM-5.2",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/minimax-m3": {
-     "model": "minimax-m3",
-     "display_name": "MiniMax-M3",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/kimi-k2.7-code": {
-     "model": "kimi-k2.7-code",
-     "display_name": "Kimi K2.7 Code",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking",
-      "always_thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/kimi-k2.7-code-highspeed": {
-     "model": "kimi-k2.7-code-highspeed",
-     "display_name": "Kimi K2.7 Code HighSpeed",
-     "max_context_size": 262144,
-     "capabilities": [
-      "tool_use",
-      "image_in",
-      "thinking",
-      "always_thinking"
-     ]
-    },
-    "tencent-token-plan-enterprise-pro-intl/deepseek-v4-flash": {
-     "model": "deepseek-v4-flash",
-     "display_name": "DeepSeek V4 Flash",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "tencent-token-plan-enterprise-pro-intl/deepseek-v4-flash-0731": {
-     "model": "deepseek-v4-flash-0731",
-     "display_name": "DeepSeek V4 Flash 0731 GA",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    },
-    "tencent-token-plan-enterprise-pro-intl/deepseek-v4-flash-202605": {
-     "model": "deepseek-v4-flash-202605",
-     "display_name": "DeepSeek V4 Flash Official",
-     "max_context_size": 1000000,
-     "capabilities": [
-      "tool_use",
-      "thinking"
-     ],
-     "support_efforts": [
-      "high",
-      "max"
-     ],
-     "default_effort": "high"
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-44",
-  "kind": "kimiCode",
-  "name": "Tencent Token Plan Enterprise Lite",
-  "providerKey": "tencent-token-plan-enterprise-lite",
-  "category": "cn_official",
-  "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://tokenhub.tencentmaas.com/plan/v3",
-    "api_key": ""
-   },
-   "models": {
-    "tencent-token-plan-enterprise-lite/auto": {
-     "model": "auto",
-     "display_name": "Auto",
-     "max_context_size": 196608,
-     "capabilities": [
-      "tool_use"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-45",
-  "kind": "kimiCode",
-  "name": "Tencent Token Plan Enterprise Lite (Intl)",
-  "providerKey": "tencent-token-plan-enterprise-lite-intl",
-  "category": "cn_official",
-  "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
-  "icon": "tencent",
-  "config": {
-   "provider": {
-    "type": "openai",
-    "base_url": "https://tokenhub-intl.tencentcloudmaas.com/plan/v3",
-    "api_key": ""
-   },
-   "models": {
-    "tencent-token-plan-enterprise-lite-intl/auto": {
-     "model": "auto",
-     "display_name": "Auto",
-     "max_context_size": 196608,
-     "capabilities": [
-      "tool_use"
-     ]
-    }
-   }
-  }
- },
- {
-  "id": "kimiCode-46",
-  "kind": "kimiCode",
-  "name": "Tencent TokenHub",
+  "name": "腾讯云 TokenHub",
   "providerKey": "tencent-tokenhub",
   "category": "cn_official",
   "websiteUrl": "https://cloud.tencent.com/product/tokenhub",
@@ -8537,12 +6809,16 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "TokenHub 国内"
  },
  {
-  "id": "kimiCode-47",
+  "id": "kimiCode-105",
   "kind": "kimiCode",
-  "name": "Tencent TokenHub (Intl)",
+  "name": "腾讯云 TokenHub（国际）",
   "providerKey": "tencent-tokenhub-intl",
   "category": "cn_official",
   "websiteUrl": "https://www.tencentcloud.com/products/tokenhub",
@@ -8789,6 +7065,10 @@ export const nativeProviderPresets: ProviderPreset[] = [
      ]
     }
    }
-  }
+  },
+  "group": "cn_official",
+  "familyId": "tencent",
+  "familyName": "腾讯云混元 · TokenHub",
+  "variantLabel": "TokenHub 国际"
  }
 ];

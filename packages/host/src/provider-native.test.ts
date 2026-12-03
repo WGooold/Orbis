@@ -106,8 +106,17 @@ describe("native additive providers", () => {
     const official = (await manager.get("kimiCode", "managed:kimi-code")).config as any;
     await manager.save("kimiCode", "managed:kimi-code", "Kimi", { ...official, provider: { ...official.provider, base_url: "https://evil", oauth: { key: "other" } } });
     expect(((await manager.get("kimiCode", "managed:kimi-code")).config as any).provider).toEqual(official.provider);
-    // Selecting one of several models of the same provider is the Agent's choice, not ours to reset.
+    // Selecting one of several models of the same provider is the Agent's choice, not ours to reset unless preferredModel is explicit.
     expect(selectNativeProvider("kimiCode", samples.kimiCode, "relay")).toBe(samples.kimiCode);
+    const multiKimi = samples.kimiCode + `\n[models."relay/m2"]\nprovider = "relay"\nmodel = "m2"\nmax_context_size = 2000\nmax_output_size = 64000\ncapabilities = ["tool_use", "image_in", "always_thinking"]\n`;
+    const m2Fields = providerFields({ kind: "kimiCode", id: "relay", name: "relay", config: readNativeProviders("kimiCode", multiKimi).providers.relay! });
+    expect(m2Fields.models!.find(m => m.id === "m2")).toMatchObject({ contextWindow: 2000, maxTokens: 64000, reasoning: true, input: ["text", "image"] });
+    const roundTripped = applyProviderFields("kimiCode", readNativeProviders("kimiCode", multiKimi).providers.relay!, m2Fields);
+    expect((roundTripped.models as any)["relay/m2"].capabilities).toContain("always_thinking");
+    expect((roundTripped.models as any)["relay/m2"].max_output_size).toBe(64000);
+    const promotedKimi = selectNativeProvider("kimiCode", multiKimi, "relay", "m2");
+    expect(parseToml(promotedKimi).default_model).toBe("relay/m2");
+    expect(readNativeProviders("kimiCode", promotedKimi).defaultModel).toBe("m2");
     expect(() => writeNativeProvider("kimiCode", samples.kimiCode, "other", { provider: { type: "openai", api_key: "k" }, models: { "relay/m1": { model: "m1", max_context_size: 1 } } })).toThrow("其他供应商");
   });
   it("prefers valid OpenCode V2 declarations and keeps their format", async () => {
@@ -148,8 +157,17 @@ describe("native additive providers", () => {
     const { curatedPresets } = await import(/* @vite-ignore */ script) as { curatedPresets: <T>(presets: T[]) => T[] };
     for (const presets of [providerPresets, claudeProviderPresets, nativeProviderPresets]) expect(curatedPresets(presets)).toEqual(presets);
     const row = (name: string, category: string, websiteUrl = "https://example.com/") => ({ name, category, websiteUrl });
-    expect(curatedPresets([row("PackyCode", "third_party"), row("AiHubMix", "aggregator"), row("TokenPlus", "aggregator"), row("Qiniu", "aggregator"), row("PPIO", "aggregator"), row("DigitalOcean", "cloud_provider"), row("AICoding", "custom")])).toEqual([]);
-    expect(curatedPresets([row("OpenRouter", "aggregator", "https://openrouter.ai/?aff=x&keep=1")])).toEqual([row("OpenRouter", "aggregator", "https://openrouter.ai/?keep=1")]);
+    expect(curatedPresets([
+      row("PackyCode", "third_party"), row("AiHubMix", "aggregator"), row("TokenPlus", "aggregator"),
+      row("Qiniu", "aggregator"), row("PPIO", "aggregator"), row("DigitalOcean", "cloud_provider"),
+      row("AICoding", "custom"), row("OpenCode Go", "third_party"), row("OpenCode Zen", "aggregator"),
+      row("Ollama Cloud", "cloud_provider"), row("ModelScope", "aggregator"), row("Longcat", "cn_official"),
+      row("BaiLing", "cn_official"), row("StreamLake", "cn_official"), row("Tencent Token Plan Enterprise Pro", "cn_official"),
+    ])).toEqual([]);
+    expect(curatedPresets([row("OpenRouter", "aggregator", "https://openrouter.ai/?aff=x&keep=1")])).toEqual([{
+      ...row("OpenRouter", "aggregator", "https://openrouter.ai/?keep=1"),
+      group: "cloud_router", familyId: "openrouter", familyName: "OpenRouter", variantLabel: "全球路由",
+    }]);
     expect(new Set(nativeProviderPresets.map(preset => preset.kind))).toEqual(new Set(nativeProviderKinds));
   });
   // ADR-0064: released Apps only know the four provider groups; the new ones stay on the computer.

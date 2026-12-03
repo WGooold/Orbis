@@ -156,10 +156,9 @@ async function runHostUntilShutdown(
   const enablement = cliEnablement(stateDir, { ...(codexEnabled ? { codex: true } : {}), ...(dshEnabled ? { dsh: true } : {}),
     ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agy: true } : {}),
     ...(config.kimiCodeEnabled || kimiCodeFlag ? { [kimiKind]: true } : {}) });
-  const liveApply = (kind: AgentKind, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
   const providers = new ProviderManager(stateDir, undefined, {
-    beforeApply: async (kind, hotSwitch, liveEdit) => { if (!hotSwitch && !liveApply(kind, liveEdit)) await service?.assertProviderSwitchReady(kind); },
-    afterApply: async (kind, hotSwitch, liveEdit) => { if (!hotSwitch) await service?.reloadProviderConfiguration(kind, await providers.environment(kind), liveApply(kind, liveEdit)); },
+    beforeApply: async (kind, hotSwitch) => { if (!hotSwitch) service?.assertProviderLaunchGateReady(kind); },
+    afterApply: async (kind, hotSwitch) => { if (!hotSwitch) await service?.reloadProviderConfiguration(kind, await providers.environment(kind), true); },
   });
 
   let codexRuntime: CodexRuntime | undefined, codexPending: Promise<CodexRuntime | undefined> | undefined;

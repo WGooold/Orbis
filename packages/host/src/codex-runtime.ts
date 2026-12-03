@@ -691,11 +691,14 @@ export class CodexRuntime implements AgentBackend {
   }
 
   async reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
-    this.assertProviderSwitchReady();
+    this.#modelListCache = undefined;
+    if (!this.#started || isDesktopAppServer(this.#server) || this.#activating > 0 || this.#permissionUpdates.size > 0 || this.#terminalConnections.size > 0
+      || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
+      return;
+    }
     const old = this.#server;
     await old.stop();
     old.onExit?.(0);
-    this.#modelListCache = undefined;
     if (!current()) return;
     const server = await CodexAppServer.create({ ...(this.#options.log ? { log: this.#options.log } : {}) });
     if (!current()) { await server.stop(); return; }
