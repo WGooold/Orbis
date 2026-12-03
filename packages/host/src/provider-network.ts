@@ -406,27 +406,39 @@ export async function responseJson(response: Response, limit = 2_000_000): Promi
 export async function checkProviderEndpoint(baseUrl: string): Promise<{ status: "operational" | "degraded" | "failed"; latencyMs: number; httpStatus?: number }> {
   const url = providerUrl(baseUrl); const started = performance.now();
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(8_000), redirect: "manual", headers: { accept: "*/*", "accept-encoding": "identity" } });
+    const response = await proxyFetch(url, { signal: AbortSignal.timeout(8_000), redirect: "manual", headers: { accept: "*/*", "accept-encoding": "identity" } });
     const latencyMs = Math.round(performance.now() - started);
     await response.body?.cancel();
     return { status: latencyMs > 1500 ? "degraded" : "operational", latencyMs, httpStatus: response.status };
   } catch { return { status: "failed", latencyMs: Math.round(performance.now() - started) }; }
 }
+function resolveFetchCredential(raw: string): string {
+  const trimmed = raw.trim();
+  const ocMatch = trimmed.match(/^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/);
+  const shMatch = trimmed.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/);
+  const envName = ocMatch?.[1] ?? shMatch?.[1];
+  if (!envName) return raw;
+  const resolved = process.env[envName]?.trim();
+  if (!resolved) throw new ProviderError(`环境变量 ${envName} 未在当前环境设置，请在表单填入凭据或配置环境变量后再获取模型`);
+  return resolved;
+}
 export async function fetchProviderModels(fields: ProviderFields): Promise<{ id: string; name: string }[]> {
   const url = providerUrl(fields.baseUrl);
   if (fields.api === "bedrock-converse-stream") throw new ProviderError("Bedrock 使用 AWS 认证，请手动配置模型");
   if (fields.apiKey.startsWith("!")) throw new ProviderError("模型发现不执行 Pi 命令表达式，请手动配置模型");
+  const cred = resolveFetchCredential(fields.apiKey);
   const path = url.pathname.replace(/\/+$/, "");
   // Only Anthropic's SDK adds /v1 to its API root. OpenAI-compatible transports
   // append to the configured base URL verbatim, including a root with no version.
   url.pathname = fields.api === "anthropic-messages" && !path.endsWith("/v1") ? `${path}/v1/models` : `${path}/models`;
   const headers = new Headers(fields.headers);
   if (fields.api === "anthropic-messages") {
-    headers.set("x-api-key", fields.apiKey); headers.set("anthropic-version", "2023-06-01");
-  } else if (fields.api === "google-generative-ai") headers.set("x-goog-api-key", fields.apiKey);
-  else if (fields.apiKey && !headers.has("authorization")) headers.set("authorization", `Bearer ${fields.apiKey}`);
+    headers.set("x-api-key", cred); headers.set("anthropic-version", "2023-06-01");
+    if (cred && !headers.has("authorization")) headers.set("authorization", `Bearer ${cred}`);
+  } else if (fields.api === "google-generative-ai") headers.set("x-goog-api-key", cred);
+  else if (cred && !headers.has("authorization")) headers.set("authorization", `Bearer ${cred}`);
   let response: Response;
-  try { response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) }); }
+  try { response = await proxyFetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(15_000) }); }
   catch { throw new ProviderError("获取模型失败，请检查端点、网络和认证方式"); }
   if (!response.ok) {
     await response.body?.cancel();

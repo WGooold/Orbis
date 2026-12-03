@@ -1,4 +1,6 @@
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QJsonDocument>
@@ -131,6 +133,63 @@ Item {
         QVERIFY(QMetaObject::invokeMethod(view.get(), "editName"));
         QCOMPARE(serialized().value("name").toString(), QString("Edited"));
         QCOMPARE(serialized().value("future").toString(), QString("preserved"));
+    }
+
+    void providerFlowSupportsCodexCatalogVisionContextAndDefaultPromotion() {
+        QFile flowFile(QFileInfo(QStringLiteral(ORBIS_MAIN_QML)).dir().filePath(QStringLiteral("ProviderFlow.js")));
+        QVERIFY(flowFile.open(QIODevice::ReadOnly));
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        const QUrl baseUrl = QUrl::fromLocalFile(QFileInfo(QStringLiteral(ORBIS_MAIN_QML)).absoluteFilePath());
+        const QString qml = QStringLiteral(R"(
+import QtQuick
+import "ProviderFlow.js" as ProviderFlow
+Item {
+    function verifyAll() {
+        var initialCatalog = [
+            {model: "gpt-6.2-astra", displayName: "Astra", contextWindow: 272000, inputModalities: ["text", "image"], future: 1},
+            {model: "gpt-6.2-sol", displayName: "Sol", contextWindow: 572000, inputModalities: ["text", "image"]}
+        ]
+        var rows = ProviderFlow.codexCatalogToModels(initialCatalog)
+        var discovered = ProviderFlow.applyDiscoveredModels("codex", rows, [{id: "gpt-6.1-sol", name: "GPT 6.1 Sol"}, {id: "deepseek-reasoner", name: "DS R1"}], "gpt-6.2-sol", -1)
+        var edited = discovered.models
+        edited[0].contextWindow = "400000"
+        edited[0].input = ["text"]
+        edited[2].reasoning = false
+        var back = ProviderFlow.modelsToCodexCatalog(edited)
+        var kimiPromoted = ProviderFlow.promoteModel([{id: "m1"}, {id: "m2"}, {id: "m3"}], 2)
+        return JSON.stringify({
+            hasMaxCodex: ProviderFlow.hasMaxTokens("codex"),
+            hasMaxKimi: ProviderFlow.hasMaxTokens("kimiCode"),
+            hasMaxHermes: ProviderFlow.hasMaxTokens("hermes"),
+            count: back.length,
+            firstCtx: back[0].contextWindow,
+            firstInput: back[0].inputModalities,
+            firstFuture: back[0].future,
+            thirdLevels: back[2].reasoningLevels,
+            dsInput: back[3].inputModalities,
+            promotedFirst: kimiPromoted[0].id
+        })
+    }
+}
+)");
+        component.setData(qml.toUtf8(), baseUrl);
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> view(component.create());
+        QVERIFY2(view != nullptr, qPrintable(component.errorString()));
+        QVariant raw;
+        QVERIFY(QMetaObject::invokeMethod(view.get(), "verifyAll", Q_RETURN_ARG(QVariant, raw)));
+        const auto obj = QJsonDocument::fromJson(raw.toString().toUtf8()).object();
+        QCOMPARE(obj.value("hasMaxCodex").toBool(), false);
+        QCOMPARE(obj.value("hasMaxKimi").toBool(), true);
+        QCOMPARE(obj.value("hasMaxHermes").toBool(), false);
+        QCOMPARE(obj.value("count").toInt(), 4);
+        QCOMPARE(obj.value("firstCtx").toInt(), 400000);
+        QCOMPARE(obj.value("firstInput").toArray().size(), 1);
+        QCOMPARE(obj.value("firstFuture").toInt(), 1);
+        QCOMPARE(obj.value("thirdLevels").toArray().first().toString(), QString("none"));
+        QCOMPARE(obj.value("dsInput").toArray().size(), 1);
+        QCOMPARE(obj.value("promotedFirst").toString(), QString("m3"));
     }
 };
 QTEST_MAIN(ProviderModelTest)

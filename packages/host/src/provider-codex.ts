@@ -101,7 +101,14 @@ export function prepareCodex(config: Obj, category: string | undefined, preferen
   if (key && (!id || reserved.has(id) || !Object.keys(route).length)) throw new ProviderError("Codex 第三方配置需要自定义 model_providers 条目承载 API 密钥");
   const authorizationHeader = [route.http_headers, route.env_http_headers].some(headers => Object.keys(object(headers)).some(name => name.toLowerCase() === "authorization"));
   const ownAuth = route.auth !== undefined || route.aws !== undefined || route.env_key !== undefined || (route.requires_openai_auth !== true && authorizationHeader);
-  const fallsBack = route.requires_openai_auth === true && route.env_key === undefined && route.experimental_bearer_token === undefined;
+  const baseHost = (() => { try { return new URL(text(route.base_url || doc.openai_base_url)).hostname.replace(/^\[|\]$/g, "").toLowerCase(); } catch { return ""; } })();
+  const loopback = baseHost === "localhost" || baseHost === "::1" || baseHost.startsWith("127.");
+  if (!key && loopback && id && !reserved.has(id)) {
+    result = setToml(result, ["model_providers", id, "requires_openai_auth"], false);
+    doc = parse(result);
+  }
+  const updatedRoute = object(object(doc.model_providers)[id]);
+  const fallsBack = updatedRoute.requires_openai_auth === true && updatedRoute.env_key === undefined && updatedRoute.experimental_bearer_token === undefined;
   if (!key && (fallsBack || ((!id || id === "openai") && doc.openai_base_url))) throw new ProviderError("此第三方配置会回退使用官方登录；请填写 API 密钥或移除 requires_openai_auth");
   if (key && !ownAuth) result = setToml(result, ["model_providers", id, "experimental_bearer_token"], key);
   if (route.env_key !== undefined || route.experimental_bearer_token !== undefined || (key && !ownAuth)) result = setToml(result, ["model_providers", id, "requires_openai_auth"], preferences.preserveOfficialLogin);

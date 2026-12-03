@@ -14,7 +14,7 @@ type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
 const object = (value: unknown): Obj => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Obj : {};
 const dshDefaultSelection = (rows: Obj[]): Obj => object((rows.find(row => row.id === "agent-default-model") ?? rows.find(row => row.id === "acp"))?.config);
-export type ProviderFields = { baseUrl: string; apiKey: string; model: string; api: string; providerKey: string; headers?: Record<string, string>; compat?: Obj; models?: Obj[]; catalog?: Obj[]; reasoningEffort?: string; routing?: Obj; claude?: { apiKeyField: string; haiku: string; sonnet: string; opus: string } };
+export type ProviderFields = { baseUrl: string; apiKey: string; model: string; api: string; providerKey: string; headers?: Record<string, string>; compat?: Obj; models?: Obj[]; catalog?: Obj[]; reasoningEffort?: string; routing?: Obj; claude?: { apiKeyField: string; haiku: string; sonnet: string; opus: string; subagent?: string; effort?: string } };
 export function providerFields(profile: ProviderProfile, allowIncomplete = false): ProviderFields {
   const config = profile.config;
   if (isNativeProviderKind(profile.kind)) return nativeProviderFields(profile.kind, profile.id, config);
@@ -23,7 +23,7 @@ export function providerFields(profile: ProviderProfile, allowIncomplete = false
     const apiKeyField = Object.hasOwn(env, "ANTHROPIC_API_KEY") ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN";
     return { providerKey: "anthropic", baseUrl: String(env.ANTHROPIC_BASE_URL ?? ""), apiKey: String(env[apiKeyField] ?? ""),
       model: String(env.ANTHROPIC_MODEL ?? config.model ?? ""), api: "anthropic-messages",
-      claude: { apiKeyField, haiku: String(env.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? ""), sonnet: String(env.ANTHROPIC_DEFAULT_SONNET_MODEL ?? ""), opus: String(env.ANTHROPIC_DEFAULT_OPUS_MODEL ?? "") } };
+      claude: { apiKeyField, haiku: String(env.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? ""), sonnet: String(env.ANTHROPIC_DEFAULT_SONNET_MODEL ?? ""), opus: String(env.ANTHROPIC_DEFAULT_OPUS_MODEL ?? ""), subagent: String(env.CLAUDE_CODE_SUBAGENT_MODEL ?? ""), effort: String(config.effortLevel ?? env.CLAUDE_CODE_EFFORT_LEVEL ?? "") } };
   }
   if (profile.kind === "codex") {
     const toml = parse(String(config.config ?? ""));
@@ -46,7 +46,9 @@ export function providerFields(profile: ProviderProfile, allowIncomplete = false
 export function applyProviderFields(kind: AgentKind, previous: Obj, fields: ProviderFields, create = false, validateRequired = true): Obj {
   if (!isObject(previous) || !isObject(fields) || [fields.model, fields.providerKey, fields.baseUrl, fields.apiKey, fields.api].some(value => typeof value !== "string")) throw new ProviderError("供应商表单格式无效");
   if (fields.headers !== undefined && (!isObject(fields.headers) || !Object.values(fields.headers).every(value => typeof value === "string"))) throw new ProviderError("请求头必须是字符串映射");
-  const official = (kind === "codex" && codexOfficial(previous) && fields.providerKey === "openai") || (kind === "claude" && claudeOfficial(previous));
+  const hasCustomEndpoint = Boolean(fields.baseUrl.trim() || Object.entries(fields).some(([k, v]) => k.endsWith("Key") && k !== "providerKey" && typeof v === "string" && v.trim().length > 0));
+  const official = !hasCustomEndpoint && ((kind === "codex" && codexOfficial(previous) && fields.providerKey === "openai") || (kind === "claude" && claudeOfficial(previous)));
+  if (!official && kind === "codex" && fields.providerKey === "openai") fields = { ...fields, providerKey: "custom" };
   if (validateRequired && kind !== "pi" && kind !== "claude" && !isNativeProviderKind(kind) && !official && !fields.model.trim()) throw new ProviderError("请填写供应商支持的模型 ID");
   if ((validateRequired && !fields.providerKey.trim()) || fields.providerKey.length > 128 || ["__proto__", "prototype", "constructor"].includes(fields.providerKey)) throw new ProviderError("请填写有效的供应商标识");
   if (fields.baseUrl) {
@@ -74,10 +76,21 @@ export function applyProviderFields(kind: AgentKind, previous: Obj, fields: Prov
       delete config.model;
       if (fields.model) env.ANTHROPIC_MODEL = fields.model; else delete env.ANTHROPIC_MODEL;
     }
-    if (fields.claude) for (const [alias, key] of [["haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"], ["sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"], ["opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"]] as const) {
-      const value = fields.claude[alias];
-      if (typeof value !== "string") throw new ProviderError("Claude Code 模型映射必须是字符串");
-      if (value) env[key] = value; else delete env[key];
+    if (fields.claude) {
+      for (const [alias, key] of [["haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"], ["sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"], ["opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"]] as const) {
+        const value = fields.claude[alias];
+        if (typeof value !== "string") throw new ProviderError("Claude Code 模型映射必须是字符串");
+        if (value) env[key] = value; else delete env[key];
+      }
+      if (fields.claude.subagent !== undefined) {
+        if (typeof fields.claude.subagent !== "string") throw new ProviderError("Claude Code 子代理模型必须是字符串");
+        if (fields.claude.subagent) env.CLAUDE_CODE_SUBAGENT_MODEL = fields.claude.subagent; else delete env.CLAUDE_CODE_SUBAGENT_MODEL;
+      }
+      if (fields.claude.effort !== undefined) {
+        if (!["", "low", "medium", "high", "max"].includes(fields.claude.effort)) throw new ProviderError("Claude Code 思考强度无效");
+        if (fields.claude.effort) { config.effortLevel = fields.claude.effort; delete env.CLAUDE_CODE_EFFORT_LEVEL; }
+        else if (fields.claude.effort !== (initial.claude?.effort ?? "")) { delete config.effortLevel; delete env.CLAUDE_CODE_EFFORT_LEVEL; }
+      }
     }
     config.env = env;
   } else if (kind === "codex") {

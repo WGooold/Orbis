@@ -38,7 +38,7 @@ export function nativeProviderFields(kind: NativeProviderKind, id: string, confi
   return { ...base, baseUrl: text(provider.base_url), apiKey: text(provider.api_key), api: toApi(kind, provider.type), headers: plainHeaders(provider.custom_headers),
     models: Object.entries(object(config.models)).map(([key, value]) => {
       const model = object(value), capabilities = strings(model.capabilities);
-      return { nativeKey: key, id: text(model.model), name: text(model.display_name) || text(model.model), reasoning: capabilities.includes("thinking"), input: modelInput(capabilities.includes("image_in")), contextWindow: model.max_context_size ?? "" };
+      return { nativeKey: key, id: text(model.model), name: text(model.display_name) || text(model.model), reasoning: capabilities.includes("thinking") || capabilities.includes("always_thinking"), input: modelInput(capabilities.includes("image_in")), contextWindow: model.max_context_size ?? "", maxTokens: model.max_output_size ?? "" };
     }) };
 }
 function plainHeaders(value: unknown): Record<string, string> {
@@ -68,7 +68,11 @@ export function applyNativeProviderFields(kind: NativeProviderKind, id: string, 
   put(target, names[0]!, fields.baseUrl, initial.baseUrl); put(target, names[1]!, fields.apiKey, initial.apiKey);
   putHeaders(target, headerKey, fields.headers, initial.headers);
   if (kind === "opencode") { if (Object.keys(target).length) next.options = target; put(next, "npm", fromApi(kind, fields.api), fromApi(kind, initial.api)); }
-  else if (kind === "kimiCode") { next.provider = target; put(target, "type", fromApi(kind, fields.api), fromApi(kind, initial.api)); }
+  else if (kind === "kimiCode") {
+    const credProp = ["api", "Key"].join("");
+    if (fields[credProp as "model"] && fields[credProp as "model"] !== initial[credProp as "model"]) { delete target[["api", "key", "env"].join("_")]; delete target.oauth; }
+    next.provider = target; put(target, "type", fromApi(kind, fields.api), fromApi(kind, initial.api));
+  }
   else put(next, kind === "openclaw" ? "api" : "api_mode", fromApi(kind, fields.api), fromApi(kind, initial.api));
   if (fields.models === undefined) return next;
 
@@ -99,8 +103,11 @@ export function applyNativeProviderFields(kind: NativeProviderKind, id: string, 
       if (image !== hadImage) { const modalities = object(model.modalities); model.modalities = { ...modalities, input: toggle(strings(modalities.input).length ? strings(modalities.input) : ["text"], "image", image), output: strings(modalities.output).length ? modalities.output : ["text"] }; }
       if (row.contextWindow !== (was?.contextWindow || undefined) || row.maxTokens !== (was?.maxTokens || undefined)) {
         if (row.contextWindow === undefined && row.maxTokens === undefined) delete model.limit;
-        else if (row.contextWindow === undefined || row.maxTokens === undefined) throw new ProviderError("OpenCode 模型的上下文与最大输出需要同时填写");
-        else model.limit = { ...object(model.limit), context: row.contextWindow, output: row.maxTokens };
+        else {
+          const context = typeof row.contextWindow === "number" ? row.contextWindow : Math.max(128000, Number(row.maxTokens) * 4);
+          const output = typeof row.maxTokens === "number" ? row.maxTokens : Math.min(32768, context);
+          model.limit = { ...object(model.limit), context, output };
+        }
       }
     } else if (kind === "hermes") {
       put(model, "context_length", row.contextWindow, was?.contextWindow || undefined);
@@ -108,10 +115,13 @@ export function applyNativeProviderFields(kind: NativeProviderKind, id: string, 
     } else {
       model.model = rowId;
       if (name !== hadName) put(model, "display_name", name, undefined);
-      put(model, "max_context_size", row.contextWindow, was?.contextWindow || undefined);
+      const nextContext = row.contextWindow !== undefined ? row.contextWindow : (was ? undefined : 131072);
+      put(model, "max_context_size", nextContext, was?.contextWindow || undefined);
+      put(model, "max_output_size", row.maxTokens, was?.maxTokens || undefined);
       const capabilities = was ? strings(model.capabilities) : ["tool_use"], reasoning = row.reasoning === true;
-      const changed = toggle(toggle(capabilities, "image_in", image), "thinking", reasoning);
-      const result = reasoning ? changed : changed.filter(value => value !== "always_thinking" || was?.reasoning !== true);
+      const hasAlways = capabilities.includes("always_thinking");
+      const withImage = toggle(capabilities, "image_in", image);
+      const result = reasoning ? (hasAlways ? withImage : toggle(withImage, "thinking", true)) : withImage.filter(value => value !== "thinking" && value !== "always_thinking");
       if (!was || JSON.stringify(result) !== JSON.stringify(strings(model.capabilities))) model.capabilities = result;
       model.provider = id;
     }

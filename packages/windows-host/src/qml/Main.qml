@@ -646,14 +646,17 @@ ApplicationWindow {
         if (row.enabled) {
             if (ProviderFlow.isNative(detailProviderGroup)) { if (row.canSetDefault) host.setDefaultProvider(row.id) }
             else if (row.mode === "additive") { window.removeProviderId = row.id; removeProviderDialog.open() }
-        } else if (row.mode === "additive" || window.groupSessionCount(detailProviderGroup) === 0) host.switchProvider(row.id, true)
-        else { agentProviderConfirm.profile = row; agentProviderConfirm.group = detailProviderGroup; agentProviderConfirm.open() }
+        } else host.switchProvider(row.id, true)
     }
+    property string presetGroupFilter: "all"
     property bool providerFormDirty: false
     property bool loadingProviderDraft: false
     property string pendingPresetId: ""
     property string draggedProviderId: ""
-    readonly property bool officialProvider: ["codex", "claude", "kimiCode"].indexOf(providerDraft.kind) >= 0 && providerDraft.official === true
+    property string modelRequestSlot: ""
+    property string providerActiveModel: ""
+    property string promotedNativeModel: ""
+    readonly property bool officialProvider: ["codex", "claude", "kimiCode"].indexOf(providerDraft.kind) >= 0 && providerDraft.official === true && !customEndpointToggle.checked
     readonly property var visibleProviders: host.providers.filter(function(p) { return ProviderFlow.matchesProvider(p, providerSearch.text) })
     function changePreset(id) { if (id === (providerDraft.presetId || "custom")) { presetExpanded.checked = false; return } if (providerFormDirty) { pendingPresetId = id; changePresetDialog.open() } else host.presetProvider(id) }
     function isDefaultProvider(id) { return (host.providerKind === "pi" && host.piDefaultProvider === id) || host.providers.some(row => row.id === id && row.globalDefault === true) }
@@ -666,13 +669,19 @@ ApplicationWindow {
         var selected = fetchedModels.filter(function(model) { return model.selected })
         if (!selected.length) return
         if (modelRequestConfig !== modelQueryConfig()) { providerFormError = "接口或模型行已修改，请重新获取模型列表。"; return }
-        if (modelRequestIndex === -2) providerModel.text = selected[0].id
-        else {
+        if (modelRequestIndex === -2) {
+            var picked = selected[0].id
+            if (modelRequestSlot === "haiku") claudeHaiku.text = picked
+            else if (modelRequestSlot === "sonnet") claudeSonnet.text = picked
+            else if (modelRequestSlot === "opus") claudeOpus.text = picked
+            else if (modelRequestSlot === "subagent") claudeSubagent.text = picked
+            else providerModel.text = picked
+        } else {
             var result = ProviderFlow.applyDiscoveredModels(providerDraft.kind, providerModels, selected, providerModel.text, modelRequestIndex)
             if (result.error) { providerFormError = result.error; return }
             providerModels = result.models
             explicitProviderModels = true
-            if (providerDraft.kind === "dsh") providerModel.text = result.defaultModel
+            if (providerDraft.kind === "dsh" || providerDraft.kind === "codex") providerModel.text = result.defaultModel
         }
         providerFormDirty = true
     }
@@ -686,12 +695,13 @@ ApplicationWindow {
     property var fetchedModels: []
     property string modelRequestConfig: ""
     property int modelRequestIndex: -1
-    readonly property bool singleModelSelection: providerDraft.kind === "codex" || modelRequestIndex !== -1
+    readonly property bool singleModelSelection: modelRequestIndex !== -1
     function modelQueryConfig() { return JSON.stringify([providerUrl.text, providerApiKey.text, providerApi.currentText, piHeaders.text, modelRequestIndex >= 0 ? providerModels : null]) }
-    function requestProviderModels(index) {
+    function requestProviderModels(index, slot) {
         var draft = window.buildProviderDraft(true)
         if (draft !== null) {
-            modelRequestIndex = providerDraft.kind === "codex" ? -2 : typeof index === "number" ? index : -1
+            modelRequestSlot = slot || ""
+            modelRequestIndex = typeof index === "number" ? index : -1
             modelRequestConfig = modelQueryConfig()
             host.fetchProviderModels(draft)
         }
@@ -712,25 +722,42 @@ ApplicationWindow {
     function deleteProviderModel(index) {
         var next = providerModels.slice(); var removed = next.splice(index, 1)[0]
         providerModels = next
-        if (providerDraft.kind === "dsh" && removed && providerModel.text === removed.id) providerModel.text = next.length ? next[0].id : ""
+        if ((providerDraft.kind === "dsh" || providerDraft.kind === "codex") && removed && providerModel.text === removed.id) providerModel.text = next.length ? next[0].id : ""
+        providerFormDirty = true
+    }
+    function promoteProviderModel(index) {
+        if (index < 0 || index >= providerModels.length) return
+        var row = providerModels[index]
+        if (ProviderFlow.ownsKey(providerDraft.kind)) {
+            var targetId = row && row.id ? row.id : ""
+            providerModels = ProviderFlow.promoteModel(providerModels, index)
+            providerActiveModel = targetId
+            promotedNativeModel = targetId
+        } else if (row && row.id) providerModel.text = row.id
+        explicitProviderModels = true
         providerFormDirty = true
     }
     function loadProviderFields(draft) {
+        if (!window.providerTargetAdvanced && (!window.providerDraft.id || draft.id !== window.providerDraft.id || draft.presetId !== window.providerDraft.presetId)) customEndpointToggle.checked = false
         providerKey.text = draft.fields.providerKey
         providerUrl.text = draft.fields.baseUrl; providerApiKey.text = draft.fields.apiKey
-        providerModel.text = draft.fields.model || (window.providerDraft.kind === "codex" ? "gpt-5.6-sol" : "")
+        providerModel.text = draft.fields.model || ""
         providerApi.model = window.providerDraft.kind === "claude" ? ["anthropic-messages"] : window.providerDraft.kind === "codex" ? ["openai-responses", "openai-completions", "anthropic-messages"] : ProviderFlow.apiFormats(window.providerDraft.kind)
         if (providerApi.find(draft.fields.api) < 0) providerApi.model = providerApi.model.concat([draft.fields.api])
         providerApi.currentIndex = Math.max(0, providerApi.find(draft.fields.api))
         var claude = draft.fields.claude || {}
-        claudeCredential.currentIndex = claude.apiKeyField === "ANTHROPIC_API_KEY" ? 1 : 0
-        claudeHaiku.text = claude.haiku || ""; claudeSonnet.text = claude.sonnet || ""; claudeOpus.text = claude.opus || ""
+        claudeCredential.currentIndex = claude.apiKeyField && claude.apiKeyField.indexOf("API_KEY") >= 0 ? 1 : 0
+        claudeHaiku.text = claude.haiku || ""; claudeSonnet.text = claude.sonnet || ""; claudeOpus.text = claude.opus || ""; claudeSubagent.text = claude.subagent || ""
+        claudeEffort.currentIndex = Math.max(0, claudeEffort.find(claude.effort || ""))
         piHeaders.text = JSON.stringify(draft.fields.headers || {}, null, 2)
         piCompat.text = JSON.stringify(draft.fields.compat || {}, null, 2)
         // Qt QVariant-backed rows do not retain nested in-place edits when serialized.
         // Keep an independent JS draft, just like rows created by addProviderModel().
         window.providerModels = window.providerDraft.kind === "codex" ? [] : JSON.parse(JSON.stringify(draft.fields.models || []))
-        window.explicitProviderModels = draft.fields.models !== undefined
+        if (window.providerDraft.kind === "codex") window.providerModels = ProviderFlow.codexCatalogToModels(draft.fields.catalog || [])
+        window.explicitProviderModels = draft.fields.models !== undefined || (window.providerDraft.kind === "codex" && Array.isArray(draft.fields.catalog))
+        window.providerActiveModel = draft.activeModel || draft.fields.model || (window.providerModels.length ? window.providerModels[0].id : "")
+        window.promotedNativeModel = ""
         if (draft.create && ProviderFlow.ownsKey(window.providerDraft.kind)) window.providerModels = window.providerModels.map(function(model) { return !model.id ? Object.assign(ProviderFlow.newModel(window.providerDraft.kind), model) : model })
         codexReasoning.currentIndex = Math.max(0, codexReasoning.find(draft.fields.reasoningEffort || "high"))
         providerJson.text = JSON.stringify(draft.config, null, 2)
@@ -792,14 +819,18 @@ ApplicationWindow {
     function buildProviderDraft(basic) {
         var configText = basic ? providerJson.text : window.advancedConfigText()
         if (configText === null) return null
-        var draft = {kind: window.providerDraft.kind, id: ProviderFlow.ownsKey(window.providerDraft.kind) ? providerKey.text.trim() : window.providerDraft.id, name: providerName.text, config: configText, create: !!window.providerDraft.create, addToLive: providerAddToLive.checked,
+        var draft = {kind: window.providerDraft.kind, id: ProviderFlow.ownsKey(window.providerDraft.kind) ? providerKey.text.trim() : window.providerDraft.id, name: providerName.text, config: configText, create: !!window.providerDraft.create, addToLive: providerAddToLive.checked, activateNow: providerAddToLive.checked,
             metadata: {category: window.officialProvider ? "official" : providerCategory.text, notes: providerNotes.text, websiteUrl: providerWebsite.text, icon: providerIcon.text, sortIndex: Number(providerOrder.text || "0"), commonConfigEnabled: providerCommon.checked}}
         if (draft.kind === "codex") draft.metadata.authBinding = providerAccount.currentValue ? {source:"managed_account",authProvider:"codex_oauth",accountId:providerAccount.currentValue === "$default" ? "" : providerAccount.currentValue} : null
         if (basic) {
             draft.fields = {providerKey: providerKey.text.trim(), baseUrl: providerUrl.text.trim(), apiKey: providerApiKey.text, model: providerModel.text.trim(), api: providerApi.currentText}
-            if (draft.kind === "claude") draft.fields.claude = {apiKeyField: claudeCredential.currentText, haiku: claudeHaiku.text.trim(), sonnet: claudeSonnet.text.trim(), opus: claudeOpus.text.trim()}
-            if (draft.kind === "codex") draft.fields.reasoningEffort = codexReasoning.currentText
+            if (draft.kind === "claude") draft.fields.claude = {apiKeyField: claudeCredential.currentText, haiku: claudeHaiku.text.trim(), sonnet: claudeSonnet.text.trim(), opus: claudeOpus.text.trim(), subagent: claudeSubagent.text.trim(), effort: claudeEffort.currentText}
+            if (draft.kind === "codex") {
+                draft.fields.reasoningEffort = codexReasoning.currentText
+                if (!window.officialProvider) draft.fields.catalog = ProviderFlow.modelsToCodexCatalog(window.providerModels)
+            }
             if (ProviderFlow.ownsKey(draft.kind) || (draft.kind === "dsh" && window.explicitProviderModels)) draft.fields.models = window.providerModels
+            if (ProviderFlow.ownsKey(draft.kind) && window.promotedNativeModel) draft.defaultModel = window.promotedNativeModel
             if (ProviderFlow.ownsKey(draft.kind) || draft.kind === "codex") {
                 try {
                     draft.fields.headers = JSON.parse(piHeaders.text || "{}")
@@ -2861,8 +2892,9 @@ ApplicationWindow {
                                                             Keys.onReturnPressed: window.askProvider(modelData)
                                                             Rectangle {
                                                                 anchors.fill: parent; radius: Theme.radiusSm
-                                                                color: providerRow.engaged ? Theme.surfaceLift : "transparent"
-                                                                border.width: inlineProviderColumn.dragTarget === providerRow.modelData.id ? 2 : providerRow.activeFocus ? 1 : 0; border.color: Theme.accent
+                                                                color: providerRow.engaged ? Theme.surfaceLift : providerRow.modelData.enabled && !providerRow.additive ? Qt.alpha(Theme.agent(window.detailKind), 0.08) : "transparent"
+                                                                border.width: inlineProviderColumn.dragTarget === providerRow.modelData.id ? 2 : providerRow.activeFocus || (providerRow.modelData.enabled && !providerRow.additive) ? 1 : 0
+                                                                border.color: inlineProviderColumn.dragTarget === providerRow.modelData.id || providerRow.activeFocus ? Theme.accent : Qt.alpha(Theme.agent(window.detailKind), 0.32)
                                                             }
                                                             HoverHandler { id: providerHover }
                                                             TapHandler { onTapped: window.previewProviderId = providerRow.modelData.id; onDoubleTapped: window.askProvider(providerRow.modelData) }
@@ -4163,19 +4195,79 @@ ApplicationWindow {
             clip: true
             contentWidth: availableWidth
             ColumnLayout { width: providerDialog.width - 48; spacing: 14
-                ColumnLayout { visible: !!window.providerDraft.create && window.providerDraft.kind !== "dsh"; Layout.fillWidth: true; spacing: 10
-                    RowLayout { Layout.fillWidth: true
-                        Heading { text: "选择预设或自定义"; font.pixelSize: Theme.body; Layout.fillWidth: true }
-                        ActionButton { text: presetExpanded.checked ? "收起预设" : "更换预设"; onClicked: presetExpanded.checked = !presetExpanded.checked }
+                ColumnLayout {
+                    id: presetSelectorSection
+                    visible: !!window.providerDraft.create && window.providerDraft.kind !== "dsh"
+                    Layout.fillWidth: true; spacing: 10
+                    readonly property var activeFamily: ProviderFlow.familyForPreset(host.providerPresets, window.providerDraft.presetId)
+                    readonly property var visibleFamilies: ProviderFlow.presetFamilies(host.providerPresets, window.presetGroupFilter, presetSearch.text)
+                    RowLayout { Layout.fillWidth: true; spacing: 8
+                        Heading { text: presetExpanded.checked ? "选择知名厂商预设" : (presetSelectorSection.activeFamily ? "当前预设：" + presetSelectorSection.activeFamily.familyName : "当前预设：自定义配置"); font.pixelSize: Theme.body; Layout.fillWidth: true }
+                        ActionButton {
+                            visible: !!presetSelectorSection.activeFamily && !!presetSelectorSection.activeFamily.websiteUrl
+                            text: "获取密钥"; symbol: "open_in_new"
+                            onClicked: Qt.openUrlExternally(presetSelectorSection.activeFamily.websiteUrl)
+                        }
+                        ActionButton { objectName: "togglePresetPicker"; text: presetExpanded.checked ? "收起预设" : "更换厂商"; onClicked: presetExpanded.checked = !presetExpanded.checked }
                     }
                     SoftSwitch { id: presetExpanded; marksProviderDirty: false; visible: false }
-                    Hint { visible: !presetExpanded.checked; text: window.providerDraft.presetId === "custom" ? "当前：自定义" : "当前：" + window.providerDraft.name; Layout.fillWidth: true }
-                    Field { id: presetSearch; marksProviderDirty: false; visible: presetExpanded.checked; Layout.fillWidth: true; placeholderText: "搜索供应商预设" }
-                    ScrollView { id: presetPicker; visible: presetExpanded.checked; Layout.fillWidth: true; Layout.preferredHeight: 158; clip: true; contentWidth: availableWidth; ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                        Flow { width: presetPicker.availableWidth; spacing: 10
-                            ActionButton { text: "自定义"; primary: window.providerDraft.presetId === "custom"; enabled: !host.busy; onClicked: window.changePreset("custom") }
-                            Repeater { model: host.providerPresets.filter(function(p) { return ProviderFlow.matchesProvider(p, presetSearch.text) })
-                                delegate: ActionButton { required property var modelData; text: modelData.name; primary: window.providerDraft.presetId === modelData.id; enabled: !host.busy && !modelData.requiresOAuth; onClicked: window.changePreset(modelData.id); ToolTip.visible: hovered; ToolTip.text: modelData.requiresOAuth ? "此预设需要尚未接入的登录方式" : modelData.requiresProxy ? "需要已配置的 Codex 本地 API 转换" : (modelData.category || "自定义") }
+                    Flow {
+                        visible: !presetExpanded.checked && !!presetSelectorSection.activeFamily && presetSelectorSection.activeFamily.variants.length > 1
+                        Layout.fillWidth: true; spacing: 8
+                        Repeater {
+                            model: presetSelectorSection.activeFamily ? presetSelectorSection.activeFamily.variants : []
+                            delegate: ActionButton {
+                                required property var modelData
+                                text: modelData.variantLabel || modelData.name
+                                primary: window.providerDraft.presetId === modelData.id
+                                enabled: !host.busy
+                                onClicked: window.changePreset(modelData.id)
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: presetExpanded.checked; Layout.fillWidth: true; spacing: 6
+                        Repeater {
+                            model: [
+                                { id: "all", label: "全部" },
+                                { id: "official", label: "官方与国际" },
+                                { id: "cn_official", label: "国内大厂" },
+                                { id: "cloud_router", label: "云与路由" },
+                                { id: "local", label: "本地引擎" }
+                            ]
+                            delegate: ActionButton {
+                                required property var modelData
+                                text: modelData.label
+                                primary: window.presetGroupFilter === modelData.id
+                                onClicked: window.presetGroupFilter = modelData.id
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Field { id: presetSearch; marksProviderDirty: false; visible: presetExpanded.checked; Layout.fillWidth: true; placeholderText: "搜索厂商名称（如 DeepSeek、Kimi、千问、OpenAI、Ollama）" }
+                    ScrollView {
+                        id: presetPicker; visible: presetExpanded.checked; Layout.fillWidth: true; Layout.preferredHeight: 212; clip: true
+                        contentWidth: availableWidth; ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                        Flow {
+                            width: presetPicker.availableWidth; spacing: 8
+                            ActionButton {
+                                width: Math.max(150, Math.floor((presetPicker.availableWidth - 16) / 3))
+                                text: "自定义配置"
+                                primary: window.providerDraft.presetId === "custom"
+                                enabled: !host.busy
+                                onClicked: window.changePreset("custom")
+                            }
+                            Repeater {
+                                model: presetSelectorSection.visibleFamilies
+                                delegate: ActionButton {
+                                    required property var modelData
+                                    width: Math.max(150, Math.floor((presetPicker.availableWidth - 16) / 3))
+                                    readonly property bool selectedFamily: !!presetSelectorSection.activeFamily && presetSelectorSection.activeFamily.familyId === modelData.familyId
+                                    text: modelData.variants.length > 1 ? modelData.familyName + " · " + modelData.variants.length + " 线路" : modelData.familyName
+                                    primary: selectedFamily
+                                    enabled: !host.busy
+                                    onClicked: window.changePreset(modelData.variants[0].id)
+                                }
                             }
                         }
                     }
@@ -4211,7 +4303,7 @@ ApplicationWindow {
                     Field { id: providerWebsite; Layout.fillWidth: true; placeholderText: "供应商网站" }
                     Field { id: providerNotes; Layout.fillWidth: true; placeholderText: "备注"; maximumLength: 4000 }
                 }
-                SoftSwitch { id: providerAddToLive; text: ProviderFlow.ownsKey(window.providerDraft.kind) ? "保存后立即启用" : "没有当前供应商时自动启用"; visible: !!window.providerDraft.create }
+                SoftSwitch { id: providerAddToLive; text: ProviderFlow.ownsKey(window.providerDraft.kind) ? "保存后立即写入配置启用" : "保存后立即切换启用"; visible: !!window.providerDraft.create }
                 RowLayout { visible: window.providerDraft.kind === "codex"; Layout.fillWidth: true
                     SoftSwitch { id: providerCommon; text: "使用 Codex 通用配置" }
                     Item { Layout.fillWidth: true }
@@ -4224,21 +4316,42 @@ ApplicationWindow {
                 } }
                 Hint { visible: !!window.providerDraft.nativeOnly; text: "原生专有字段或 YAML 标签，只能在原生编辑器修改"; Layout.fillWidth: true }
                 ColumnLayout { visible: !advancedProvider.checked; Layout.fillWidth: true; spacing: 12
+                    SoftSwitch { id: customEndpointToggle; objectName: "customEndpointToggle"; marksProviderDirty: false; visible: ["codex", "claude"].indexOf(window.providerDraft.kind) >= 0 && window.providerDraft.official === true; text: "配置自定义兼容 API 地址与凭据" }
                     Label { text: "API 地址"; visible: !window.officialProvider; color: Theme.inkMuted }
                     Field { id: providerUrl; objectName: "providerUrl"; visible: !window.officialProvider; Layout.fillWidth: true; placeholderText: "例如 https://api.example.com/v1" }
                     Label { text: "API Key / 凭据"; visible: !window.officialProvider; color: Theme.inkMuted }
-                    Field { id: providerApiKey; objectName: "providerApiKey"; visible: !window.officialProvider; Layout.fillWidth: true; placeholderText: "API Key；已有环境变量认证会保留"; echoMode: TextInput.PasswordEchoOnEdit }
-                    ColumnLayout { visible: window.providerDraft.kind === "claude"; Layout.fillWidth: true; spacing: 8
-                        Label { text: "认证字段"; visible: !window.officialProvider; color: Theme.inkMuted }
-                        ProviderComboBox { id: claudeCredential; visible: !window.officialProvider; Layout.fillWidth: true; model: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] }
-                        Field { id: claudeHaiku; Layout.fillWidth: true; placeholderText: "Haiku 模型 ID（留空使用原生默认）" }
-                        Field { id: claudeSonnet; Layout.fillWidth: true; placeholderText: "Sonnet 模型 ID（留空使用原生默认）" }
-                        Field { id: claudeOpus; Layout.fillWidth: true; placeholderText: "Opus 模型 ID（留空使用原生默认）" }
-                    }
+                    Field { id: providerApiKey; objectName: "providerApiKey"; visible: !window.officialProvider; Layout.fillWidth: true; placeholderText: "API Key；已有环境变量或密钥库认证会自动保留"; echoMode: TextInput.PasswordEchoOnEdit }
                     Label { text: "默认模型"; visible: !ProviderFlow.ownsKey(window.providerDraft.kind); color: Theme.inkMuted }
                     RowLayout { visible: !ProviderFlow.ownsKey(window.providerDraft.kind); Layout.fillWidth: true; spacing: 12
                         Field { id: providerModel; objectName: "providerDefaultModel"; Layout.fillWidth: true; placeholderText: "填写模型 ID，或从模型列表选择" }
-                        ActionButton { objectName: "fetchDefaultModel"; text: host.providerModelsLoading ? "获取中…" : "获取模型列表"; visible: window.providerDraft.kind === "codex" && !window.officialProvider; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2) }
+                        ActionButton { objectName: "fetchDefaultModel"; text: host.providerModelsLoading ? "获取中…" : "获取模型列表"; visible: !ProviderFlow.ownsKey(window.providerDraft.kind) && !window.officialProvider; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2, "default") }
+                    }
+                    ColumnLayout { visible: window.providerDraft.kind === "claude"; Layout.fillWidth: true; spacing: 8
+                        RowLayout { visible: !window.officialProvider; Layout.fillWidth: true; spacing: 8
+                            Label { text: "认证头字段"; color: Theme.inkMuted }
+                            ProviderComboBox { id: claudeCredential; Layout.fillWidth: true; model: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] }
+                            ActionButton { text: "同步默认模型到各档"; enabled: providerModel.text.trim().length > 0; onClicked: { var m = providerModel.text.trim(); claudeHaiku.text = m; claudeSonnet.text = m; claudeOpus.text = m; claudeSubagent.text = m; window.providerFormDirty = true } }
+                        }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Field { id: claudeHaiku; Layout.fillWidth: true; placeholderText: "Haiku 模型 ID（留空使用原生默认）" }
+                            ActionButton { visible: !window.officialProvider; text: "选择"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2, "haiku") }
+                        }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Field { id: claudeSonnet; Layout.fillWidth: true; placeholderText: "Sonnet 模型 ID（留空使用原生默认）" }
+                            ActionButton { visible: !window.officialProvider; text: "选择"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2, "sonnet") }
+                        }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Field { id: claudeOpus; Layout.fillWidth: true; placeholderText: "Opus 模型 ID（留空使用原生默认）" }
+                            ActionButton { visible: !window.officialProvider; text: "选择"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2, "opus") }
+                        }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Field { id: claudeSubagent; Layout.fillWidth: true; placeholderText: "子代理模型 ID（CLAUDE_CODE_SUBAGENT_MODEL，可留空）" }
+                            ActionButton { visible: !window.officialProvider; text: "选择"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-2, "subagent") }
+                        }
+                        RowLayout { Layout.fillWidth: true; spacing: 8
+                            Label { text: "思考强度"; color: Theme.inkMuted }
+                            ProviderComboBox { id: claudeEffort; Layout.fillWidth: true; model: ["", "low", "medium", "high", "max"] }
+                        }
                     }
                     RowLayout { visible: window.providerDraft.kind === "codex"; Layout.fillWidth: true
                         Label { text: "思考档位"; color: Theme.inkMuted }
@@ -4246,7 +4359,7 @@ ApplicationWindow {
                     }
                     Label { text: "接口格式"; visible: !window.officialProvider; color: Theme.inkMuted }
                     ProviderComboBox { id: providerApi; visible: !window.officialProvider; Layout.fillWidth: true; model: [] }
-                    Hint { visible: window.providerDraft.kind === "codex" && !window.officialProvider && providerApi.currentText !== "openai-responses"; text: "需要已有的 Codex 本地 API 转换配置"; Layout.fillWidth: true }
+                    Hint { visible: window.providerDraft.kind === "codex" && !window.officialProvider && providerApi.currentText !== "openai-responses"; text: "启用时将自动开启本机协议转换路由，无需手动配置或重启会话"; Layout.fillWidth: true }
                     SoftSwitch { id: providerProxyDetails; marksProviderDirty: false; text: "接口兼容与推理参数"; visible: window.providerDraft.kind === "codex" && !window.officialProvider }
                     ColumnLayout { visible: window.providerDraft.kind === "codex" && providerProxyDetails.checked; Layout.fillWidth: true; spacing: 8
                         SoftSwitch { id: providerFullUrl; text: "使用完整 API 端点地址" }
@@ -4273,20 +4386,21 @@ ApplicationWindow {
                     SoftSwitch { id: providerTransportDetails; marksProviderDirty: false; text: "请求头与兼容配置"; visible: !window.officialProvider && (window.providerDraft.kind === "codex" || ProviderFlow.ownsKey(window.providerDraft.kind)) }
                     Label { text: "请求头（JSON 对象）"; visible: providerTransportDetails.visible && providerTransportDetails.checked; color: Theme.inkMuted }
                     SoftTextArea { id: piHeaders; visible: providerTransportDetails.visible && providerTransportDetails.checked; Layout.fillWidth: true; Layout.preferredHeight: 64; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
-                    ColumnLayout { visible: ProviderFlow.ownsKey(window.providerDraft.kind) || window.providerDraft.kind === "dsh"; Layout.fillWidth: true; spacing: 8
+                    ColumnLayout { visible: ProviderFlow.ownsKey(window.providerDraft.kind) || window.providerDraft.kind === "dsh" || (window.providerDraft.kind === "codex" && !window.officialProvider); Layout.fillWidth: true; spacing: 8
                         Label { text: "兼容参数（JSON 对象）"; visible: window.providerDraft.kind === "pi" && providerTransportDetails.checked; color: Theme.inkMuted }
                         SoftTextArea { id: piCompat; visible: window.providerDraft.kind === "pi" && providerTransportDetails.checked; Layout.fillWidth: true; Layout.preferredHeight: 64; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
                         RowLayout { Layout.fillWidth: true
                             Label { text: "模型目录"; color: Theme.inkMuted; font.bold: true }
                             Item { Layout.fillWidth: true }
                             ActionButton { objectName: "fetchCatalogModels"; text: host.providerModelsLoading ? "获取中…" : "获取模型列表"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(-1) }
-                            ActionButton { text: "添加模型"; symbol: "add"; enabled: !host.providerModelsLoading; onClicked: window.addProviderModel() }
+                            ActionButton { objectName: "addCatalogModel"; text: "添加模型"; symbol: "add"; enabled: !host.providerModelsLoading; onClicked: window.addProviderModel() }
                         }
                         Repeater { model: window.providerModels
                             delegate: ColumnLayout {
                                 id: modelEditor
                                 required property var modelData
                                 required property int index
+                                readonly property bool isPrimaryModel: ProviderFlow.ownsKey(window.providerDraft.kind) ? (window.providerActiveModel ? modelIdField.text === window.providerActiveModel : index === 0) && !!modelIdField.text : providerModel.text === modelIdField.text && !!modelIdField.text
                                 property var reasoningMapping: modelData.reasoningEfforts
                                 function saveReasoningMapping(value) {
                                     reasoningMapping = value
@@ -4294,19 +4408,19 @@ ApplicationWindow {
                                 }
                                 Layout.fillWidth: true; spacing: 6
                                 RowLayout { Layout.fillWidth: true
-                                    Field { id: modelIdField; Layout.fillWidth: true; text: modelData.id || ""; placeholderText: "模型 ID"; onTextEdited: window.updateProviderModel(index, "id", text) }
+                                    Field { id: modelIdField; objectName: "catalogModelId-" + index; Layout.fillWidth: true; text: modelData.id || ""; placeholderText: "模型 ID"; onTextEdited: window.updateProviderModel(index, "id", text) }
                                     ActionButton { objectName: "selectCatalogModel-" + index; text: "从列表选择"; enabled: !host.busy && !host.providerModelsLoading && providerUrl.text.trim().length > 0; onClicked: window.requestProviderModels(index) }
-                                    Field { Layout.fillWidth: true; text: modelData.name || modelIdField.text; placeholderText: "显示名称（默认同模型 ID）"; onTextEdited: window.updateProviderModel(index, "name", text) }
-                                    ActionButton { text: providerModel.text === modelIdField.text && !!modelIdField.text ? "默认" : "设为默认"; visible: window.providerDraft.kind === "dsh"; enabled: !!modelIdField.text && providerModel.text !== modelIdField.text; onClicked: { providerModel.text = modelIdField.text; window.providerFormDirty = true } }
-                                    ActionButton { text: "删除"; danger: true; enabled: !host.providerModelsLoading; onClicked: window.deleteProviderModel(index) }
+                                    Field { objectName: "catalogModelName-" + index; Layout.fillWidth: true; text: modelData.name || modelIdField.text; placeholderText: "显示名称（默认同模型 ID）"; onTextEdited: window.updateProviderModel(index, "name", text) }
+                                    ActionButton { objectName: "setDefaultCatalogModel-" + index; text: modelEditor.isPrimaryModel ? "默认" : "设为默认"; enabled: !!modelIdField.text && !modelEditor.isPrimaryModel; onClicked: window.promoteProviderModel(index) }
+                                    ActionButton { objectName: "deleteCatalogModel-" + index; text: "删除"; danger: true; enabled: !host.providerModelsLoading; onClicked: window.deleteProviderModel(index) }
                                 }
                                 RowLayout { Layout.fillWidth: true
-                                    SoftCheckBox { text: "推理"; visible: ProviderFlow.ownsKey(window.providerDraft.kind) && window.providerDraft.kind !== "hermes"; checked: modelData.reasoning === true; onToggled: window.updateProviderModel(index, "reasoning", checked) }
-                                    SoftCheckBox { text: "图像输入"; checked: Array.isArray(modelData.input) && modelData.input.indexOf("image") >= 0; onToggled: window.updateProviderModel(index, "input", checked ? ["text", "image"] : ["text"]) }
+                                    SoftCheckBox { objectName: "catalogModelReasoning-" + index; text: "推理"; visible: (ProviderFlow.ownsKey(window.providerDraft.kind) && window.providerDraft.kind !== "hermes") || window.providerDraft.kind === "codex"; checked: modelData.reasoning === true; onToggled: window.updateProviderModel(index, "reasoning", checked) }
+                                    SoftCheckBox { objectName: "catalogModelVision-" + index; text: "图像输入"; checked: Array.isArray(modelData.input) && modelData.input.indexOf("image") >= 0; onToggled: window.updateProviderModel(index, "input", checked ? ["text", "image"] : ["text"]) }
                                     Label { text: "上下文"; color: Theme.inkMuted }
-                                    Field { Layout.fillWidth: true; text: modelData.contextWindow === undefined ? "" : String(modelData.contextWindow); placeholderText: window.providerDraft.kind === "pi" ? "128000" : window.providerDraft.kind === "dsh" ? "262144" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "contextWindow", text) }
+                                    Field { objectName: "catalogModelContext-" + index; Layout.fillWidth: true; text: modelData.contextWindow === undefined ? "" : String(modelData.contextWindow); placeholderText: window.providerDraft.kind === "pi" || window.providerDraft.kind === "codex" ? "128000" : window.providerDraft.kind === "dsh" ? "262144" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "contextWindow", text) }
                                     Label { text: "最大输出"; visible: ProviderFlow.hasMaxTokens(window.providerDraft.kind); color: Theme.inkMuted }
-                                    Field { visible: ProviderFlow.hasMaxTokens(window.providerDraft.kind); Layout.fillWidth: true; text: modelData.maxTokens === undefined ? "" : String(modelData.maxTokens); placeholderText: window.providerDraft.kind === "pi" ? "16384" : window.providerDraft.kind === "dsh" ? "32768" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "maxTokens", text) }
+                                    Field { objectName: "catalogModelMaxTokens-" + index; visible: ProviderFlow.hasMaxTokens(window.providerDraft.kind); Layout.fillWidth: true; text: modelData.maxTokens === undefined ? "" : String(modelData.maxTokens); placeholderText: window.providerDraft.kind === "pi" ? "16384" : window.providerDraft.kind === "dsh" ? "32768" : "继承原生默认"; inputMethodHints: Qt.ImhDigitsOnly; onTextEdited: window.updateProviderModel(index, "maxTokens", text) }
                                 }
                                 SoftTextArea { visible: window.providerDraft.kind === "pi"; Layout.fillWidth: true; Layout.preferredHeight: 58; placeholderText: "思考档位映射（留空使用 Pi 默认值）"; text: modelData.thinkingLevelMap === undefined ? "" : JSON.stringify(modelData.thinkingLevelMap); selectByMouse: true; wrapMode: TextEdit.Wrap; onTextChanged: if (activeFocus) window.updateProviderModel(index, "thinkingLevelMap", text) }
                                 ColumnLayout { visible: window.providerDraft.kind === "dsh"; Layout.fillWidth: true; spacing: 6
@@ -4619,16 +4733,17 @@ ApplicationWindow {
         }
     }
     SoftDialog {
-        id: codexPreferencesDialog; title: "Codex 通用配置"; anchors.centerIn: parent; modal: true; width: 660; height: 480
+        id: codexPreferencesDialog; title: "Codex 通用配置"; anchors.centerIn: parent; modal: true; width: 660; height: 520
         ColumnLayout { width: parent.width; spacing: 12
-            SoftTextArea { id: codexCommonText; Layout.fillWidth: true; Layout.preferredHeight: 230; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
+            SoftTextArea { id: codexCommonText; Layout.fillWidth: true; Layout.preferredHeight: 220; selectByMouse: true; wrapMode: TextEdit.Wrap; font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas" }
             SoftSwitch { id: preserveCodexLogin; text: "切换第三方供应商时保留官方登录" }
+            SoftSwitch { id: codexProxyRouting; text: "启用本地代理热切换路由（运行中会话即时切换上游）" }
             Hint { text: host.message; visible: text.length > 0; Layout.fillWidth: true; color: Theme.danger }
         }
         footer: SoftDialogActions {
             Item { Layout.fillWidth: true }
             ActionButton { text: "取消"; enabled: !host.busy; onClicked: codexPreferencesDialog.reject() }
-            ActionButton { text: "保存"; primary: true; enabled: !host.busy; onClicked: host.saveCodexPreferences({ commonConfig: codexCommonText.text, preserveOfficialLogin: preserveCodexLogin.checked }) }
+            ActionButton { text: "保存"; primary: true; enabled: !host.busy; onClicked: host.saveCodexPreferences({ commonConfig: codexCommonText.text, preserveOfficialLogin: preserveCodexLogin.checked, proxyEnabled: codexProxyRouting.checked }) }
         }
     }
     SoftDialog {
@@ -4694,10 +4809,12 @@ ApplicationWindow {
         function onChanged() { window.syncModalHostState() }
         function onProviderDraftReady(draft) {
             window.loadingProviderDraft = true
-            if (!providerDialog.visible) { presetSearch.text = ""; presetExpanded.checked = draft.create === true && (!draft.presetId || draft.presetId === "custom") }
+            if (!providerDialog.visible) { presetSearch.text = ""; window.presetGroupFilter = "all"; presetExpanded.checked = draft.create === true && (!draft.presetId || draft.presetId === "custom") }
             else presetExpanded.checked = false
             window.providerDraft = draft; host.clearMessage()
             window.providerFormError = ""
+            var isOfficialName = !draft.name || /官方|Official|ChatGPT/i.test(draft.name)
+            customEndpointToggle.checked = draft.official === true && !draft.create && !isOfficialName
             providerName.text = draft.name
             providerAccount.model = window.accountOptions(draft.accounts || [])
             providerAccount.currentIndex = Math.max(0, providerAccount.indexOfValue(draft.authBinding ? (draft.authBinding.accountId || "$default") : ""))
@@ -4720,12 +4837,13 @@ ApplicationWindow {
             advancedProvider.checked = window.providerTargetAdvanced
             window.loadingProviderDraft = false
         }
-        function onCodexPreferencesReady(preferences) { codexCommonText.text = preferences.commonConfig; preserveCodexLogin.checked = preferences.preserveOfficialLogin; host.clearMessage(); codexPreferencesDialog.open() }
+        function onCodexPreferencesReady(preferences) { codexCommonText.text = preferences.commonConfig; preserveCodexLogin.checked = preferences.preserveOfficialLogin; codexProxyRouting.checked = preferences.proxyEnabled === true; host.clearMessage(); codexPreferencesDialog.open() }
         function onCodexPreferencesSaved() { codexPreferencesDialog.close() }
         function onProviderModelsReady(models) {
             if (!providerDialog.visible) return
             if (window.modelRequestConfig !== window.modelQueryConfig()) { window.providerFormError = "接口或凭据已修改，请重新获取模型列表。"; return }
-            var selectedId = window.singleModelSelection ? (window.modelRequestIndex >= 0 ? window.providerModels[window.modelRequestIndex].id : providerModel.text) : ""
+            var slotText = window.modelRequestSlot === "haiku" ? claudeHaiku.text : window.modelRequestSlot === "sonnet" ? claudeSonnet.text : window.modelRequestSlot === "opus" ? claudeOpus.text : window.modelRequestSlot === "subagent" ? claudeSubagent.text : providerModel.text
+            var selectedId = window.singleModelSelection ? (window.modelRequestIndex >= 0 ? window.providerModels[window.modelRequestIndex].id : slotText) : ""
             window.fetchedModels = models.map(function(model) { return {id: model.id, name: model.name, selected: model.id === selectedId} }); fetchedModelsDialog.open()
         }
         function onOauthAccountResult(operation, value) {

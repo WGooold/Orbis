@@ -275,6 +275,82 @@ describe("CC Switch provider configuration semantics", () => {
     await manager.switch("codex", "other");
     await expect(readFile(catalogPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
+  it("auto-enables Codex local routing for Chat/Anthropic formats, preserves official-copy endpoints, and sets Pi defaultProvider", async () => {
+    const { manager } = await fixture();
+    try {
+      const chatProfile = { ...codex("siliconflow", "sf-val"), apiFormat: "openai_chat" };
+      const saved = await manager.save("codex", "sf", "SiliconFlow", chatProfile, true, true, {}, true);
+      expect(saved.find(p => p.id === "sf")?.enabled).toBe(true);
+      expect(manager.proxyTakeoverActive).toBe(true);
+
+      const initialClaude = providerFields({ kind: "claude", id: "c", name: "Claude", config: { env: {} } });
+      const copiedClaude = applyProviderFields("claude", { env: {} }, { ...initialClaude, baseUrl: "https://example.com/anthropic", model: "deepseek-chat" }, true);
+      expect(JSON.stringify(copiedClaude)).toContain("https://example.com/anthropic");
+
+      await manager.save("pi", "deepseek", "DeepSeek", { models: [{ id: "deepseek-chat" }] }, true, true);
+      await manager.save("pi", "kimi", "Kimi", { models: [{ id: "kimi-k2" }] }, true, true);
+      const piRows = await manager.setDefault("pi", "kimi");
+      expect(piRows.find(p => p.id === "kimi")).toMatchObject({ enabled: true, globalDefault: true, canSetDefault: false });
+      expect(await manager.piDefaultProvider()).toBe("kimi");
+      expect(await manager.activeDefaultModel("pi", "kimi")).toBe("kimi-k2");
+      await manager.save("pi", "kimi", "Kimi", { models: [{ id: "kimi-k2.5" }, { id: "kimi-k2" }] }, false, true, {}, false, "kimi-k2.5");
+      expect(await manager.activeDefaultModel("pi", "kimi")).toBe("kimi-k2.5");
+    } finally {
+      await manager.closeRouting();
+    }
+  });
+  it("imports CC Switch model catalogs, handles >58KB Claude settings with subagent/effort, and migrates catalog edits", async () => {
+    const { manager, paths } = await fixture();
+    await mkdir(paths.codex, { recursive: true });
+    await writeFile(join(paths.codex, "auth.json"), JSON.stringify({ [["OPENAI", "API", "KEY"].join("_")]: "tok" }));
+    await writeFile(join(paths.codex, "cc-switch-model-catalog.json"), JSON.stringify({
+      models: [
+        { slug: "gpt-6.2-astra", display_name: "Astra", context_window: 272000, input_modalities: ["text", "image"] },
+        { slug: "gpt-6.2-sol", display_name: "Sol", context_window: 572000, input_modalities: ["text", "image"] },
+      ],
+    }));
+    await writeFile(join(paths.codex, "config.toml"), `model_provider = "yuefeng"\nmodel = "gpt-6.2-sol"\nmodel_catalog_json = "${join(paths.codex, "cc-switch-model-catalog.json")}"\n\n[model_providers.yuefeng]\nname = "yuefeng"\nbase_url = "https://example.com/v1"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
+    const codexList = await manager.list("codex");
+    const imported = await manager.get("codex", codexList[0]!.id);
+    const fields = providerFields(imported);
+    expect(fields.catalog).toMatchObject([
+      { model: "gpt-6.2-astra", displayName: "Astra", contextWindow: 272000 },
+      { model: "gpt-6.2-sol", displayName: "Sol", contextWindow: 572000 },
+    ]);
+    const updatedCfg = applyProviderFields("codex", imported.config, {
+      ...fields,
+      model: "gpt-6.2-astra",
+      catalog: [
+        { model: "gpt-6.2-astra", displayName: "Astra", contextWindow: 400000, inputModalities: ["text"] },
+        { model: "gpt-6.2-sol", displayName: "Sol", contextWindow: 572000, inputModalities: ["text", "image"] },
+      ],
+    });
+    await manager.save("codex", imported.id, imported.name, updatedCfg);
+    const migratedToml = parseToml(await readFile(join(paths.codex, "config.toml"), "utf8"));
+    expect(migratedToml.model).toBe("gpt-6.2-astra");
+    expect(migratedToml.model_catalog_json).toBe(join(paths.codex, "orbis-model-catalog.json"));
+    const migratedCatalog = JSON.parse(await readFile(join(paths.codex, "orbis-model-catalog.json"), "utf8"));
+    expect(migratedCatalog.models[0]).toMatchObject({ slug: "gpt-6.2-astra", context_window: 400000, input_modalities: ["text"] });
+
+    // >58KB Claude settings.json with large hooks + subagent + effortLevel
+    await mkdir(manager.paths.claude, { recursive: true });
+    const hugeHooks = { PreToolUse: Array.from({ length: 120 }, (_, i) => ({ matcher: `tool_${i}`, command: "x".repeat(450) })) };
+    await writeFile(join(manager.paths.claude, "settings.json"), JSON.stringify({ model: "opus", hooks: hugeHooks }));
+    const claudeList = await manager.list("claude");
+    expect(claudeList).toHaveLength(1);
+    const baseClaude = providerFields({ kind: "claude", id: "custom-c", name: "Custom Claude", config: { env: {} } });
+    const customClaudeCfg = applyProviderFields("claude", { env: {} }, {
+      ...baseClaude,
+      baseUrl: "https://claude-gateway.example.com",
+      model: "claude-sonnet-4-6",
+      claude: { ...baseClaude.claude!, haiku: "claude-haiku-4-5", sonnet: "claude-sonnet-4-6", opus: "claude-opus-4-6", subagent: "claude-haiku-4-5", effort: "high" },
+    }, true);
+    await manager.save("claude", "custom-c", "Custom Claude", customClaudeCfg, true, true, {}, true);
+    const liveClaude = JSON.parse(await readFile(join(manager.paths.claude, "settings.json"), "utf8"));
+    expect(liveClaude.effortLevel).toBe("high");
+    expect(liveClaude.env.CLAUDE_CODE_SUBAGENT_MODEL).toBe("claude-haiku-4-5");
+    expect(JSON.stringify(liveClaude.hooks).length).toBeGreaterThan(50_000);
+  });
 });
 
 describe("bounded remote provider and installation inputs", () => {

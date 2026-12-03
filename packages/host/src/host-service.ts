@@ -1790,9 +1790,16 @@ export class HostService {
     } catch (error) { throw new ProviderError(error instanceof Error ? error.message : "Agent 正在工作"); }
   }
 
+  assertProviderLaunchGateReady(kind: AgentKind): void {
+    if (this.#providerGate.busy(providerGroup(kind))) throw new ProviderError("有会话正在启动，请等启动完成后再切换供应商");
+  }
+
   async reloadProviderConfiguration(kind: AgentKind, env: NodeJS.ProcessEnv, live = false): Promise<void> {
     if (kind === "codex" && !this.#disabledSources.has("codex")) await this.#options.codexRuntime?.reloadProviderConfiguration(this.#sourceCurrent("codex"));
-    if (kind === "dsh" && !this.#disabledSources.has("dsh")) await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live);
+    if (kind === "dsh" && !this.#disabledSources.has("dsh")) {
+      try { await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live); }
+      catch (error) { if (!live) throw error; }
+    }
     this.#invalidateCatalog();
   }
 
@@ -1802,19 +1809,14 @@ export class HostService {
     // PROVIDER-NATIVE-01: these kinds are managed on the computer only; older Apps never receive them as provider groups.
     const publicKind = isNativeProviderKind(kind) ? null : kind;
     const operationId = this.#beginSharedOperation("provider.change", publicKind);
-    // Changes stay ordered among themselves; the gate only holds back new launches of this provider group.
+    // ADR-0105: provider writes never require shutting down running sessions or Desktop apps.
     const result = this.#providerMutation.then(() => this.#providerGate.exclusive(providerGroup(kind), async () => {
       this.#providerChanging = kind;
       this.#settleSharedOperation(operationId, "running");
       void this.refreshProviderFacts();
       try {
         requireCurrent();
-        const desktopReady = this.#backends.some(backend => backend.kind === "codexDesktop" && backend.isReady());
-        // DSH saves defer readiness to ProviderManager: only an actual activation
-        // needs idle; editing the active provider is validated by live reload.
-        if (!(kind === "dsh" && mode === "save") && !(kind === "codex" && this.#options.providers?.proxyTakeoverActive && !desktopReady)) {
-          await this.assertProviderSwitchReady(kind);
-        }
+        if (mode === "switch") this.assertProviderLaunchGateReady(kind);
         requireCurrent();
         const value = await operation();
         this.#settleSharedOperation(operationId, "succeeded");

@@ -10,7 +10,7 @@ import { claudeSubscriptionCredentials, codexSubscriptionCredentials, querySubsc
 import { ProviderError } from "./provider-error.js";
 import { backfillCodex, codexOfficial, defaultCodexPreferences, extractCodexCommon, prepareCodex, type CodexPreferences } from "./provider-codex.js";
 import { validateUsageScript, type UsageScript } from "./provider-usage.js";
-import { backfillCatalog, catalogFilename, catalogSpecs, ownedCatalog, prepareCatalog } from "./provider-catalog.js";
+import { backfillCatalog, catalogFilename, catalogSpecs, managedCatalogPath, prepareCatalog } from "./provider-catalog.js";
 import { CodexOAuthAccounts, managedAuthMarker, tokenClaims, type ManagedAuthMarker } from "./provider-oauth.js";
 import { CodexProxy, type ProxySnapshot } from "./codex-proxy.js";
 import { defaultProxyPreferences, proxyPreferences, proxyRoute, projectProxy, restoreProxy, upstreamFormat, validateCodexRouting, type ProxyPreferences, type ProxyTakeover } from "./provider-proxy-config.js";
@@ -111,7 +111,7 @@ function parseObject(text: string | null, label: string): ObjectValue {
   throw new ProviderError(`${label} 必须是有效的 JSON 对象`);
 }
 function validateConfig(kind: AgentKind, config: unknown): asserts config is ObjectValue {
-  if (!object(config) || Buffer.byteLength(json(config)) > 48_000) throw new ProviderError("配置必须是 JSON 对象，且不能超过 48 KB");
+  if (!object(config) || Buffer.byteLength(json(config)) > 1_048_576) throw new ProviderError("配置必须是 JSON 对象，且不能超过 1 MB");
   if (kind === "codex") {
     if (!(config.auth === null || object(config.auth)) || typeof config.config !== "string") throw new ProviderError("Codex 配置需要 auth 对象（或 null）与 config TOML 文本");
     try { parseToml(config.config); } catch { throw new ProviderError("Codex config.toml 格式无效，请检查高级配置"); }
@@ -229,8 +229,9 @@ export class ProviderManager {
       if (takeover) config = restoreProxy(config, takeover);
       const value: ObjectValue = { auth: auth === null ? null : parseObject(auth, "Codex auth.json"), config };
       validateConfig(kind, value);
-      if (ownedCatalog(config, this.paths.codex)) {
-        const catalog = await readNative(join(this.paths.codex, catalogFilename));
+      const catalogPath = managedCatalogPath(config, this.paths.codex);
+      if (catalogPath !== null) {
+        const catalog = await readNative(catalogPath);
         if (catalog !== null) value.nativeCatalog = parseObject(catalog, "Codex 模型目录");
       }
       return value;
@@ -282,7 +283,7 @@ export class ProviderManager {
         if (active.authBinding) config.auth = {};
         active.config = config;
       }
-      else if (active && kind === "claude") { active.config = backfillClaude(live, active.config); active.category = claudeOfficial(live) ? "official" : "custom"; }
+      else if (active && kind === "claude") { active.config = backfillClaude(live, active.config); active.category = claudeOfficial(live) ? "official" : (active.category && active.category !== "official" ? active.category : "custom"); }
       else if (active) active.config = { ...live, env: active.config.env };
       else if (kind === "claude" || (kind === "codex" && (live.config !== "" || live.auth !== null)) || (kind === "dsh" && live.patch !== "")) {
         const profile: ProviderProfile = { id: randomUUID(), kind, name: "已导入的本机配置", config: live };
@@ -310,7 +311,7 @@ export class ProviderManager {
       official: officialProvider(p),
       subscriptionSupported: store.current[kind] === p.id && subscriptionSupported(p),
       globalDefault: native ? p.id === native.defaultId : kind === "pi" && p.id === this.#piDefault,
-      ...(native ? { canSetDefault: p.id !== native.defaultId, readOnly: native.readOnly.includes(p.id) } : {}),
+      ...(native ? { canSetDefault: p.id !== native.defaultId, readOnly: native.readOnly.includes(p.id) } : kind === "pi" ? { canSetDefault: p.id !== this.#piDefault } : {}),
     }));
   }
   list(kind: AgentKind): Promise<ProviderSummary[]> {
@@ -417,7 +418,31 @@ export class ProviderManager {
     requireCurrent();
     return querySubscriptionQuota("codex", managed.auth);
   }
-  save(kind: AgentKind, id: string, name: string, config: unknown, create = false, addToLive = true, metadata: ProviderMetadata = {}): Promise<ProviderSummary[]> {
+  activeDefaultModel(kind: AgentKind, id: string): Promise<string> {
+    return this.#run(async () => {
+      const store = await this.#load(); const live = await this.#sync(store, kind);
+      const profile = store.providers.find(p => p.kind === kind && p.id === id);
+      if (!profile) return "";
+      if (isNativeProviderKind(kind)) {
+        const native = live as NativeLive;
+        if (native.defaultId === id && native.defaultModel) return native.defaultModel;
+        const models = kind === "openclaw" ? profile.config.models : Object.entries(object(profile.config.models) ? profile.config.models : {}).map(([k, v]) => ({ id: kind === "kimiCode" ? String(object(v) ? v.model ?? k : k) : k }));
+        return Array.isArray(models) && object(models[0]) && typeof models[0].id === "string" ? models[0].id : "";
+      }
+      if (kind === "pi") {
+        const models = Array.isArray(profile.config.models) ? profile.config.models.filter(object) : [];
+        if (this.#piDefault === id) {
+          try {
+            const settings = parseObject(await read(join(this.paths.pi, "settings.json")), "Pi settings.json");
+            if (typeof settings.defaultModel === "string" && models.some(m => m.id === settings.defaultModel)) return settings.defaultModel;
+          } catch { /* ignore */ }
+        }
+        return typeof models[0]?.id === "string" ? models[0].id : "";
+      }
+      return "";
+    });
+  }
+  save(kind: AgentKind, id: string, name: string, config: unknown, create = false, addToLive = true, metadata: ProviderMetadata = {}, activateNow = false, defaultModel?: string): Promise<ProviderSummary[]> {
     validateConfig(kind, config);
     metadata = providerMetadata(metadata);
     if (!id.trim() || id.length > 128 || !name.trim() || name.length > 80 || ["__proto__", "constructor", "prototype"].includes(id)) throw new ProviderError("请填写供应商标识（1–128 字符）与名称（1–80 字符）");
@@ -435,11 +460,11 @@ export class ProviderManager {
         profile.config.auth = {}; profile.category = "official";
       }
       if (kind === "codex" && !profile.category) profile.category = codexOfficial(config) ? "official" : "custom";
-      if (kind === "claude") profile.category = claudeOfficial(config) ? "official" : "custom";
+      if (kind === "claude") profile.category = claudeOfficial(config) ? "official" : (profile.category && profile.category !== "official" ? profile.category : "custom");
       if (kind === "codex" && store.proxyPreferences?.queue.includes(profile.id)) proxyRoute(profile);
       if ((kind === "pi" || kind === "opencode") && (create || Object.hasOwn(profile.config, "name"))) profile.config.name = name.trim();
       if (existing) Object.assign(existing, profile); else store.providers.push(profile);
-      if (active || (create && addToLive && (additive(kind) || !store.current[kind]))) await this.#apply(store, profile, live, true, active === true);
+      if (active || (create && addToLive && (additive(kind) || !store.current[kind] || activateNow))) await this.#apply(store, profile, live, true, active === true, activateNow && additive(kind), defaultModel);
       else await atomicWrite(this.#file, json(store));
       return this.#summaries(store, kind, await this.#live(kind));
     });
@@ -565,7 +590,7 @@ export class ProviderManager {
     catch { return ""; }
   }
   saveCodexPreferences(preferences: CodexPreferences): Promise<CodexPreferences> {
-    if (typeof preferences.commonConfig !== "string" || Buffer.byteLength(preferences.commonConfig) > 48_000 || typeof preferences.preserveOfficialLogin !== "boolean") throw new ProviderError("Codex 通用配置格式无效");
+    if (typeof preferences.commonConfig !== "string" || Buffer.byteLength(preferences.commonConfig) > 256_000 || typeof preferences.preserveOfficialLogin !== "boolean") throw new ProviderError("Codex 通用配置格式无效");
     try { parseToml(preferences.commonConfig); } catch { throw new ProviderError("Codex 通用配置必须是有效 TOML"); }
     return this.#run(async () => {
       const store = await this.#load(); const live = await this.#sync(store, "codex");
@@ -638,7 +663,7 @@ export class ProviderManager {
   /** Enable a provider if needed, then make it the one the Agent uses by default. */
   setDefault(kind: AgentKind, id: string): Promise<ProviderSummary[]> {
     return this.#run(async () => {
-      if (!isNativeProviderKind(kind)) throw new ProviderError("此 Agent 不支持设置默认供应商");
+      if (!isNativeProviderKind(kind) && kind !== "pi") throw new ProviderError("此 Agent 不支持设置默认供应商");
       const store = await this.#load(); const live = await this.#sync(store, kind);
       const profile = store.providers.find(p => p.kind === kind && p.id === id);
       if (!profile) throw new ProviderError("供应商不存在，请刷新列表");
@@ -651,31 +676,46 @@ export class ProviderManager {
     const env = store.providers.find(p => p.kind === kind && p.id === store.current[kind])?.config.env;
     return kind === "dsh" ? { ...process.env, ...(object(env) ? env as Record<string, string> : {}), DSH_HOME: this.paths.dsh, ORBIS_DSH_PROVIDER_ENV: JSON.stringify(object(env) ? env : {}) } : { ...process.env };
   }
-  async #apply(store: Store, profile: ProviderProfile, live: ObjectValue, enabled: boolean, liveEdit = false, asDefault = false): Promise<void> {
+  async #apply(store: Store, profile: ProviderProfile, live: ObjectValue, enabled: boolean, liveEdit = false, asDefault = false, defaultModel?: string): Promise<void> {
     const running = this.#proxy.running;
-    try { await this.#applyTransaction(store, profile, live, enabled, liveEdit, asDefault); }
+    try { await this.#applyTransaction(store, profile, live, enabled, liveEdit, asDefault, defaultModel); }
     catch (error) { if (!running) await this.#proxy.stop(); throw error; }
   }
-  async #applyTransaction(store: Store, profile: ProviderProfile, live: ObjectValue, enabled: boolean, liveEdit: boolean, asDefault: boolean): Promise<void> {
+  async #applyTransaction(store: Store, profile: ProviderProfile, live: ObjectValue, enabled: boolean, liveEdit: boolean, asDefault: boolean, defaultModel?: string): Promise<void> {
     if (enabled) validateConfig(profile.kind, profile.config);
+    const autoProxyNeeded = profile.kind === "codex" && enabled && !codexOfficial(profile.config) && !this.#suspending && upstreamFormat(profile.config) !== "responses";
+    const autoEnablingProxy = autoProxyNeeded && store.proxyPreferences?.enabled !== true;
+    if (autoEnablingProxy) store.proxyPreferences = { ...(store.proxyPreferences ?? defaultProxyPreferences()), enabled: true };
     const takeover = profile.kind === "codex" && store.proxyPreferences?.enabled === true && !codexOfficial(profile.config) && !this.#suspending;
     const hotSwitch = !!(takeover && store.proxyTakeover && this.#proxy.running);
-    if (profile.kind === "codex" && upstreamFormat(profile.config) !== "responses" && !takeover && !this.#suspending) throw new ProviderError("Enable Codex local routing before activating this API format");
     await this.#hooks.beforeApply?.(profile.kind, hotSwitch, liveEdit);
     const desired: { path: string; after: string | null }[] = [];
     if (isNativeProviderKind(profile.kind)) {
       const kind = profile.kind, path = nativeProviderFile(kind, this.paths[kind]);
       const before = this.#revisions.get(path) ?? null, present = Object.hasOwn((live as NativeLive).providers, profile.id);
-      // Choosing a default must not rewrite a node the Agent or the user already owns.
-      const source = asDefault && present ? before
+      const isGlobalDefault = (live as NativeLive).defaultId === profile.id;
+      // Choosing a default without editing the node must not rewrite a node the Agent or the user already owns.
+      const source = asDefault && !liveEdit && !defaultModel && present ? before
         : writeNativeProvider(kind, before, profile.id, enabled ? profile.config : undefined, profile.nativeFormat === "v2");
-      const after = asDefault ? selectNativeProvider(kind, source, profile.id) : source;
+      const shouldSelect = enabled && (asDefault || (!!defaultModel && isGlobalDefault));
+      const after = shouldSelect ? selectNativeProvider(kind, source, profile.id, defaultModel) : source;
       if (kind === "opencode" && enabled && !present && openCodeV2(profile.config)) profile.nativeFormat = "v2";
       if (after !== before) desired.push({ path, after });
     } else if (profile.kind === "pi") {
       const providers = { ...(object(live.providers) ? live.providers : {}) };
       if (enabled) Object.defineProperty(providers, profile.id, { value: profile.config, enumerable: true, configurable: true, writable: true }); else delete providers[profile.id];
       desired.push({ path: join(this.paths.pi, "models.json"), after: json({ ...live, providers }) });
+      if (enabled && (asDefault || (!!defaultModel && this.#piDefault === profile.id))) {
+        const settingsPath = join(this.paths.pi, "settings.json");
+        const settings = parseObject(await read(settingsPath), "Pi settings.json");
+        const modelIds = Array.isArray(profile.config.models) ? profile.config.models.filter(object).map(m => String(m.id ?? "")).filter(Boolean) : [];
+        const chosenModel = defaultModel && modelIds.includes(defaultModel) ? defaultModel
+          : typeof settings.defaultModel === "string" && modelIds.includes(settings.defaultModel) ? settings.defaultModel
+          : modelIds[0];
+        const nextSettings: ObjectValue = { ...settings, defaultProvider: profile.id, ...(chosenModel ? { defaultModel: chosenModel } : {}) };
+        desired.push({ path: settingsPath, after: json(nextSettings) });
+        this.#piDefault = profile.id;
+      }
     } else if (profile.kind === "codex") {
       const prepared = prepareCodex(profile.config, profile.category, store.codexPreferences ?? defaultCodexPreferences(), profile.commonConfigEnabled === true, live);
       if (profile.authBinding) {
@@ -688,7 +728,11 @@ export class ProviderManager {
       if (takeover) {
         proxyRoute(profile);
         store.proxyToken ??= randomUUID() + randomUUID();
-        await this.#proxy.start(store.proxyPreferences!.port, store.proxyToken);
+        try { await this.#proxy.start(store.proxyPreferences!.port, store.proxyToken); }
+        catch (err) {
+          if (autoEnablingProxy && !this.#proxy.running) await this.#proxy.start(0, store.proxyToken);
+          else throw err;
+        }
         store.proxyPreferences!.port = Number(new URL(this.#proxy.baseUrl).port);
         store.proxyTakeover = projectProxy(projection.config, this.#proxy.baseUrl, store.proxyToken);
         projection.config = store.proxyTakeover.projected;
@@ -706,8 +750,9 @@ export class ProviderManager {
       store.current.dsh = profile.id;
     }
     desired.push({ path: this.#file, after: json(store) });
-    const changes: FileChange[] = await Promise.all(desired.map(async item => ({ ...item, before: this.#revisions.has(item.path) ? this.#revisions.get(item.path)! : await read(item.path) })));
-    for (const [path, revision] of this.#revisions) if (await read(path) !== revision) throw new ProviderError("配置已被外部修改，请刷新后重试");
+    const targetPaths = new Set(desired.map(item => item.path));
+    const changes: FileChange[] = (await Promise.all(desired.map(async item => ({ ...item, before: this.#revisions.has(item.path) ? this.#revisions.get(item.path)! : await read(item.path) })))).filter(item => item.after !== item.before);
+    for (const [path, revision] of this.#revisions) if (targetPaths.has(path) && await read(path) !== revision) throw new ProviderError("配置已被外部修改，请刷新后重试");
     for (const change of changes) if (await read(change.path) !== change.before) throw new ProviderError("配置已被外部修改，请刷新后重试");
     await atomicWrite(this.#journal, json(changes));
     try {

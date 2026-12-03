@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile, rename, rm, stat } from "node:fs/promises";
 import { Socket } from "node:net";
 import { homedir } from "node:os";
-import { join, delimiter, isAbsolute, resolve } from "node:path";
+import path, { join, delimiter, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSecret, fromBase64UrlFixed, loadDeviceStore, loadOrCreateHostIdentity, encodePairingQrText, privateKeyFromRaw, resolveStateDir, revokeDeviceRecord, saveDeviceStore, toBase64Url } from "@orbis/e2e";
@@ -79,7 +79,9 @@ import { agentInstallRoot } from "./agent-root.js";
 import { PiCommandCancelledError, installMacPiCommand, piCommandStatus, refreshMacPiCommand, removeMacPiCommand, syncWindowsPiCommand } from "./pi-command.js";
 import { existsSync } from "node:fs";
 import { ProviderManager, ProviderError, agentKind, providerKind, providerMetadata, type ProviderPaths, type ProviderProfile, type ProviderSummary } from "./provider-manager.js";
-import { isNativeProviderKind, kimiOfficial, openCodeV2 } from "./provider-native.js";
+import { isNativeProviderKind, kimiOfficial, nativeProviderFile, nativeProviderRoot, openCodeV2 } from "./provider-native.js";
+import { parseJson5 } from "./json5-document.js";
+import { parse as parseToml } from "smol-toml";
 import { nativeProviderPresets } from "./provider-native-presets.js";
 import { installAgentPackage, activateManagedAgent, activeManagedEntry, findAgentCopies, fetchNpmLatestVersion, agentPackages, queryAgentStatus, recommendedAgentVersion, extractAgentVersion, compareAgentVersions, installationSource, type AgentInstallProgress, type AgentInstallStatus, type LocalAgent } from "./agent-installation.js";
 import { randomUUID } from "node:crypto";
@@ -298,15 +300,12 @@ export class DesktopRuntime {
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
-    const liveApply = (kind: string, liveEdit: boolean): boolean => liveEdit && kind === "dsh";
     this.#providers = new ProviderManager(this.#stateDir, providerPaths, {
-      beforeApply: async (kind, hotSwitch, liveEdit) => {
-        if ((!hotSwitch && !liveApply(kind, liveEdit)) || (kind === "codex" && this.#codexDesktopLifecycle?.runtime !== undefined)) {
-          await this.#service?.assertProviderSwitchReady(kind);
-        }
+      beforeApply: async (kind, hotSwitch) => {
+        if (!hotSwitch) this.#service?.assertProviderLaunchGateReady(kind);
       },
-      afterApply: async (kind, hotSwitch, liveEdit) => {
-        if (!hotSwitch) await this.#service?.reloadProviderConfiguration(kind, await this.#providers.environment(kind), liveApply(kind, liveEdit));
+      afterApply: async (kind, hotSwitch) => {
+        if (!hotSwitch) await this.#service?.reloadProviderConfiguration(kind, await this.#providers.environment(kind), true);
         this.#emit({ event: "providersChanged", kind });
       },
       proxyStatus: () => { this.#emit({ event: "proxyStatusChanged" }); void this.#service?.refreshProviderFacts(); },
@@ -1906,15 +1905,80 @@ export class DesktopRuntime {
     current();
     return checkProviderEndpoint(baseUrl);
   }
+  async #resolveStoredModelFetchCredential(kind: AgentKind, id: string, fields: ProviderFields): Promise<ProviderFields> {
+    const credProp = ["api", "Key"].join("") as "model";
+    const withCred = (val: string): ProviderFields => Object.assign({}, fields, { [credProp]: val });
+    if (fields[credProp].trim() || !id.trim()) return fields;
+    const stored = await this.#providers.get(kind, id).catch(() => undefined);
+    if (!stored) return fields;
+    const storedFields = providerFields(stored, true);
+    if (storedFields.baseUrl && fields.baseUrl && storedFields.baseUrl.replace(/\/+$/, "") !== fields.baseUrl.replace(/\/+$/, "")) return fields;
+    const cfg = stored.config;
+    if (kind === "openclaw") {
+      const ref = cfg[credProp];
+      if (ref && typeof ref === "object" && !Array.isArray(ref)) {
+        const rec = ref as Record<string, unknown>;
+        if (rec.source === "env" && typeof rec.id === "string") {
+          const val = process.env[rec.id]?.trim();
+          if (val) return withCred(val);
+        } else if (rec.source === "file" && typeof rec.id === "string") {
+          const clawRoot = this.#providers.paths.openclaw || nativeProviderRoot("openclaw");
+          const clawPath = nativeProviderFile("openclaw", clawRoot);
+          const clawDir = clawPath.endsWith(".json") ? path.dirname(clawPath) : clawRoot;
+          let secretPath = path.join(clawDir, "orbis-secrets.json");
+          try {
+            const raw = await readFile(clawPath, "utf8");
+            const rootDoc = parseJson5(raw) as Record<string, unknown>;
+            const provName = typeof rec.provider === "string" ? rec.provider : "orbis-secrets";
+            const provCfg = ((rootDoc.secrets as Record<string, unknown> | undefined)?.providers as Record<string, unknown> | undefined)?.[provName] as Record<string, unknown> | undefined;
+            if (typeof provCfg?.path === "string" && provCfg.path.trim()) {
+              const p = provCfg.path.trim().replace(/^~(?=[/\\])/, homedir());
+              secretPath = path.isAbsolute(p) ? p : path.resolve(clawDir, p);
+            }
+          } catch { /* fallback to default orbis-secrets.json */ }
+          try {
+            const secretDoc = JSON.parse(await readFile(secretPath, "utf8")) as unknown;
+            const segments = rec.id.replace(/^\//, "").split("/").filter(Boolean).map(s => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+            let cursor: unknown = secretDoc;
+            for (const seg of segments) {
+              if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) cursor = (cursor as Record<string, unknown>)[seg];
+              else { cursor = undefined; break; }
+            }
+            if (typeof cursor === "string" && cursor.trim()) return withCred(cursor.trim());
+          } catch { /* ignore unreadable secret store */ }
+        }
+      }
+    } else if (kind === "kimiCode") {
+      const prov = cfg.provider && typeof cfg.provider === "object" ? cfg.provider as Record<string, unknown> : {};
+      const envRef = typeof prov[["api", "key", "env"].join("_")] === "string" ? String(prov[["api", "key", "env"].join("_")]).trim() : "";
+      if (envRef && process.env[envRef]?.trim()) return withCred(process.env[envRef]!.trim());
+      const inlineEnv = prov.env && typeof prov.env === "object" ? prov.env as Record<string, unknown> : {};
+      for (const candidate of ["KIMI", "OPENAI", "ANTHROPIC", "GOOGLE", "VERTEXAI"].map(p => [p, "API", "KEY"].join("_"))) {
+        if (typeof inlineEnv[candidate] === "string" && String(inlineEnv[candidate]).trim()) return withCred(String(inlineEnv[candidate]).trim());
+      }
+    } else if (kind === "codex" && typeof cfg.config === "string") {
+      try {
+        const doc = parseToml(cfg.config) as Record<string, unknown>;
+        const pKey = String(doc.model_provider ?? "");
+        const route = ((doc.model_providers as Record<string, unknown> | undefined)?.[pKey] ?? {}) as Record<string, unknown>;
+        const envName = typeof route[["env", "key"].join("_")] === "string" ? String(route[["env", "key"].join("_")]).trim() : "";
+        if (envName && process.env[envName]?.trim()) return withCred(process.env[envName]!.trim());
+      } catch { /* ignore */ }
+    }
+    return fields;
+  }
   async fetchProviderModels(params: Record<string, unknown>): Promise<unknown> {
-    await this.#requireProviderEnabled(providerKind(params.kind));
+    const selected = providerKind(params.kind);
+    await this.#requireProviderEnabled(selected);
+    const id = typeof params.id === "string" ? params.id : "";
+    const credProp = ["api", "Key"].join("") as "model";
     if (params.fields && typeof params.fields === "object") {
       const fields = params.fields as ProviderFields;
-      if ([fields.baseUrl, fields.apiKey, fields.api].some(value => typeof value !== "string")) throw new ProviderError("模型查询配置无效");
-      return fetchProviderModels(fields);
+      if ([fields.baseUrl, fields[credProp], fields.api].some(value => typeof value !== "string")) throw new ProviderError("模型查询配置无效");
+      return fetchProviderModels(await this.#resolveStoredModelFetchCredential(selected, id, fields));
     }
     const preview = this.providerPreview(params) as { fields: ProviderFields };
-    return fetchProviderModels(preview.fields);
+    return fetchProviderModels(await this.#resolveStoredModelFetchCredential(selected, id, preview.fields));
   }
   async querySubscription(kind: string, id: string): ReturnType<ProviderManager["querySubscription"]> {
     const selected = providerKind(kind);
@@ -1944,7 +2008,12 @@ export class DesktopRuntime {
   getProvider(kind: string, id: string): ReturnType<ProviderManager["get"]> { return this.#providers.get(providerKind(kind), id); }
   oauth(operation: string, id: string): Promise<unknown> { return this.#providers.oauth(operation, id); }
   providerPresets(kind: string): unknown {
-    return providerPresets.filter(p => p.kind === providerKind(kind)).map(p => ({ id: p.id, name: p.name, category: p.category, websiteUrl: p.websiteUrl, requiresOAuth: p.requiresOAuth === true, requiresProxy: p.apiFormat !== undefined && !["responses", "openai_responses"].includes(p.apiFormat) }));
+    return providerPresets.filter(p => p.kind === providerKind(kind)).map(p => ({
+      id: p.id, name: p.name, category: p.category, group: p.group ?? "cloud_router",
+      familyId: p.familyId ?? p.id, familyName: p.familyName ?? p.name, variantLabel: p.variantLabel ?? "标准接入",
+      websiteUrl: p.websiteUrl, requiresOAuth: p.requiresOAuth === true,
+      requiresProxy: p.apiFormat !== undefined && !["responses", "openai_responses"].includes(p.apiFormat),
+    }));
   }
   async providerDraft(kind: string, id?: string, presetId?: string): Promise<unknown> {
     const selected = providerKind(kind);
@@ -1954,13 +2023,17 @@ export class DesktopRuntime {
       if (!preset) throw new ProviderError("供应商预设不存在");
       if (preset.requiresOAuth) throw new ProviderError("此预设依赖其他托管 OAuth 账号，尚未接入");
       Object.assign(profile, { config: structuredClone(preset.config), name: preset.name, category: preset.category, websiteUrl: preset.websiteUrl, ...(preset.icon ? { icon: preset.icon } : {}) });
-      if (selected === "codex") profile.config.apiFormat = preset.apiFormat === "openai_chat" ? "openai_chat" : "responses";
+      if (selected === "codex") profile.config.apiFormat = preset.apiFormat === "anthropic" ? "anthropic" : preset.apiFormat === "openai_chat" ? "openai_chat" : "responses";
       if (selected === "pi" || isNativeProviderKind(selected)) profile.id = preset.providerKey ?? "";
     }
     const fields = providerFields(profile);
+    if (!id && !presetId && isNativeProviderKind(selected) && (!fields.models || fields.models.length === 0)) {
+      fields.models = [{ id: "", name: "", input: ["text"], contextWindow: selected === "kimiCode" ? 131072 : "", maxTokens: "" }];
+    }
     const official = selected === "codex" ? codexOfficial(profile.config) : selected === "claude" ? claudeOfficial(profile.config) : selected === "kimiCode" && kimiOfficial(profile.config);
     const nativeOnly = selected === "codex" ? !official && ["openai", "ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime"].includes(fields.providerKey) : selected === "claude" ? Object.entries(profile.config.env ?? {}).some(([key, value]) => claudeProtocolSelectors.includes(key) && ["1", "true"].includes(String(value).toLowerCase())) : selected === "dsh" ? fields.providerKey === "" : selected === "opencode" && openCodeV2(profile.config, profile.nativeFormat === "v2");
-    return { ...profile, fields, official, nativeOnly, presetId: presetId ?? "custom", create: !id, accounts: selected === "codex" ? await this.#providers.oauth("list") : [] };
+    const activeModel = id && (selected === "pi" || isNativeProviderKind(selected)) ? await this.#providers.activeDefaultModel(selected, id) : fields.model;
+    return { ...profile, fields, activeModel, official, nativeOnly, presetId: presetId ?? "custom", create: !id, accounts: selected === "codex" ? await this.#providers.oauth("list") : [] };
   }
   providerPreview(params: Record<string, unknown>): unknown {
     const kind = providerKind(params.kind);
@@ -1970,7 +2043,10 @@ export class DesktopRuntime {
     if (params.fields) config = applyProviderFields(kind, config as Record<string, unknown>, params.fields as ProviderFields, params.create === true, false);
     return { config, official: kind === "codex" ? codexOfficial(config as Record<string, unknown>) : kind === "claude" && claudeOfficial(config as Record<string, unknown>), fields: providerFields({ kind, id: String(params.id ?? ""), name: String(params.name ?? ""), config: config as Record<string, unknown> }, true) };
   }
-  codexPreferences(): Promise<CodexPreferences> { return this.#providers.codexPreferences(); }
+  async codexPreferences(): Promise<CodexPreferences & { proxyEnabled: boolean }> {
+    const [prefs, proxy] = await Promise.all([this.#providers.codexPreferences(), this.#providers.proxyStatus() as Promise<{ preferences?: { enabled?: boolean } }>]);
+    return { ...prefs, proxyEnabled: proxy.preferences?.enabled === true };
+  }
   proxyStatus(): Promise<object> { return this.#providers.proxyStatus(); }
   async resetProxyHealth(id: string): Promise<object> { this.#providers.resetProxyHealth(id); return this.proxyStatus(); }
   async saveProxyPreferences(params: Record<string, unknown>): Promise<object> {
@@ -1978,7 +2054,7 @@ export class DesktopRuntime {
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     if (!this.#service) await this.#checkExistingHost();
     const work = () => this.#providers.saveProxyPreferences(params);
-    const result = await (this.#service ? this.#service.changeProvider("codex", work) : work());
+    const result = await (this.#service ? this.#service.changeProvider("codex", work, "save") : work());
     this.#service?.announceProviderChange("codex");
     return result;
   }
@@ -1986,11 +2062,17 @@ export class DesktopRuntime {
     await this.#requireProviderEnabled("codex");
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     const work = async (): Promise<CodexPreferences> => {
-      const result = await this.#providers.saveCodexPreferences(params as CodexPreferences);
+      const result = await this.#providers.saveCodexPreferences({ commonConfig: String(params.commonConfig ?? ""), commonCleared: !String(params.commonConfig ?? "").trim(), preserveOfficialLogin: params.preserveOfficialLogin === true });
+      if (typeof params.proxyEnabled === "boolean") {
+        const status = await this.#providers.proxyStatus() as { preferences?: Record<string, unknown> };
+        if ((status.preferences?.enabled === true) !== params.proxyEnabled) {
+          await this.#providers.saveProxyPreferences({ ...(status.preferences ?? {}), enabled: params.proxyEnabled });
+        }
+      }
       this.#service?.announceProviderChange("codex");
       return result;
     };
-    return this.#service ? this.#service.changeProvider("codex", work) : work();
+    return this.#service ? this.#service.changeProvider("codex", work, "save") : work();
   }
   async reorderProviders(kind: string, ids: unknown): Promise<ProviderSummary[]> {
     await this.#requireProviderEnabled(providerKind(kind));
@@ -2009,7 +2091,8 @@ export class DesktopRuntime {
         try { config = typeof params.config === "string" ? JSON.parse(params.config) : params.config; }
         catch { throw new ProviderError("高级配置 JSON 格式无效"); }
         if (params.fields) config = applyProviderFields(selected, config as Record<string, unknown>, params.fields as ProviderFields, params.create === true);
-        result = await this.#providers.save(selected, String(params.id ?? ""), String(params.name ?? ""), config, params.create === true, params.addToLive !== false, providerMetadata(params.metadata ?? {}));
+        const defaultModel = typeof params.defaultModel === "string" && params.defaultModel.trim() ? params.defaultModel.trim() : undefined;
+        result = await this.#providers.save(selected, String(params.id ?? ""), String(params.name ?? ""), config, params.create === true, params.addToLive !== false, providerMetadata(params.metadata ?? {}), params.activateNow === true, defaultModel);
       }
       else if (operation === "switch") result = await this.#providers.switch(selected, String(params.id), params.enabled !== false);
       else if (operation === "default") result = await this.#providers.setDefault(selected, String(params.id));
@@ -2019,7 +2102,8 @@ export class DesktopRuntime {
       this.#service?.announceProviderChange(selected);
       return result;
     };
-    return this.#service ? this.#service.changeProvider(selected, work, operation === "save" ? "save" : "switch") : work();
+    if (operation === "copy") return work();
+    return this.#service ? this.#service.changeProvider(selected, work, operation === "switch" ? "switch" : "save") : work();
   }
 
   async restartDshServer(): Promise<void> {

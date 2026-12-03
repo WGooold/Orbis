@@ -4325,19 +4325,20 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     }
   });
 
-  it("lets DSH saves reach provider validation while busy, but still blocks switches", async () => {
+  it("allows non-blocking provider saves and switches even when background sessions are active", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-dsh-save-gate-"));
     relay = await startRelayLocal(stateDir);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
       sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false });
     const guard = vi.spyOn(host, "assertProviderSwitchReady").mockRejectedValue(new Error("browser session running"));
     const save = vi.fn(async () => "saved");
+    const activate = vi.fn(async () => "switched");
     await expect(host.changeProvider("dsh", save, "save")).resolves.toBe("saved");
+    await expect(host.changeProvider("dsh", activate, "switch")).resolves.toBe("switched");
+    await expect(host.changeProvider("codex", save, "save")).resolves.toBe("saved");
+    await expect(host.changeProvider("codex", activate, "switch")).resolves.toBe("switched");
+    await expect(host.changeProvider("claude", activate, "switch")).resolves.toBe("switched");
     expect(guard).not.toHaveBeenCalled();
-    const activate = vi.fn(async () => {});
-    await expect(host.changeProvider("dsh", activate)).rejects.toThrow("browser session running");
-    expect(activate).not.toHaveBeenCalled();
-    await expect(host.changeProvider("codex", save, "save")).rejects.toThrow("browser session running");
     // A failed transaction must not block the next queued save.
     await expect(host.changeProvider("dsh", async () => { throw new Error("invalid config"); }, "save")).rejects.toThrow("invalid config");
     await expect(host.changeProvider("dsh", save, "save")).resolves.toBe("saved");
@@ -5945,7 +5946,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
         providers: { proxyTakeoverActive: true } as ProviderManager });
       await host.start();
       await vi.waitFor(() => expect(desktop.directoryEntries().map(item => item.runtimeId)).toEqual(["codex-desktop:desktop-thread"]));
-      await expect(host.changeProvider("codex", async () => {})).rejects.toThrow("共享后端");
+      await expect(host.changeProvider("codex", async () => "ok")).resolves.toBe("ok");
       const connected = await readyDeviceCapturing({ host, relay });
       device = connected.device;
       expect(connected.ready).toMatchObject({ agents: ["pi", "codex", "codexDesktop"] });

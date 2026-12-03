@@ -25,6 +25,7 @@ export type NativeLive = {
   /** OpenCode V2 (`providers`) declarations, which take precedence over V1 (`provider`). */
   v2: string[];
   defaultId: string;
+  defaultModel?: string;
 };
 const object = (value: unknown): value is Obj => value !== null && typeof value === "object" && !Array.isArray(value);
 const asObject = (value: unknown): Obj => object(value) ? value : {};
@@ -121,7 +122,7 @@ function readHermes(source: string | null): NativeLive {
     if (!name || Object.hasOwn(providers, name)) continue;
     define(providers, name, hermesConfig(entry)); readOnly.push(name);
   }
-  return { providers, readOnly, v2: [], defaultId: object(root.model) ? text(root.model.provider) : "" };
+  return { providers, readOnly, v2: [], defaultId: object(root.model) ? text(root.model.provider) : "", defaultModel: object(root.model) ? text(root.model.default) : typeof root.model === "string" ? text(root.model) : "" };
 }
 /** Keep `auxiliary.title_generation.model` on the active card's declared model; never touch a user's own choice. */
 function syncHermesTitle(source: string, wanted: string, released: string): string {
@@ -177,8 +178,9 @@ function readKimi(source: string | null): NativeLive {
     for (const [key, model] of Object.entries(models)) if (asObject(model).provider === id) define(owned, key, model);
     define(providers, id, structuredClone({ provider, models: owned }));
   }
-  const id = text(asObject(own(models, text(root.default_model))).provider);
-  return { providers, readOnly: [], v2: [], defaultId: Object.hasOwn(providers, id) ? id : "" };
+  const selectedEntry = asObject(own(models, text(root.default_model)));
+  const id = text(selectedEntry.provider);
+  return { providers, readOnly: [], v2: [], defaultId: Object.hasOwn(providers, id) ? id : "", defaultModel: text(selectedEntry.model) };
 }
 function validateKimi(id: string, config: Obj): void {
   const provider = asObject(config.provider);
@@ -260,7 +262,7 @@ function readOpenCode(source: string | null): NativeLive {
   for (const [id, value] of Object.entries(section(root, "provider", "opencode"))) if (object(value)) define(providers, id, value);
   for (const [id, value] of Object.entries(section(root, "providers", "opencode"))) if (v2Provider(value)) { define(providers, id, value); v2.push(id); }
   const model = text(root.model);
-  return { providers, readOnly: [], v2, defaultId: model.includes("/") ? model.slice(0, model.indexOf("/")) : "" };
+  return { providers, readOnly: [], v2, defaultId: model.includes("/") ? model.slice(0, model.indexOf("/")) : "", defaultModel: model.includes("/") ? model.slice(model.indexOf("/") + 1) : "" };
 }
 function writeOpenCode(source: string, id: string, config: Obj | undefined, savedV2: boolean): string {
   const live = readOpenCode(source), base = source.trim() ? source : '{\n  "$schema": "https://opencode.ai/config.json"\n}\n';
@@ -283,7 +285,7 @@ function readOpenClaw(source: string | null): NativeLive {
   const root = json5(source), providers: Record<string, Obj> = {};
   for (const [id, value] of Object.entries(section(section(root, "models", "openclaw"), "providers", "openclaw"))) if (object(value)) define(providers, id, value);
   const model = asObject(asObject(root.agents).defaults).model, primary = text(object(model) ? model.primary : model);
-  return { providers, readOnly: [], v2: [], defaultId: primary.includes("/") ? primary.slice(0, primary.indexOf("/")) : "" };
+  return { providers, readOnly: [], v2: [], defaultId: primary.includes("/") ? primary.slice(0, primary.indexOf("/")) : "", defaultModel: primary.includes("/") ? primary.slice(primary.indexOf("/") + 1) : "" };
 }
 
 // ---- Shared entry points -----------------------------------------------------------------------------------------
@@ -313,11 +315,12 @@ export function firstNativeModel(kind: NativeProviderKind, config: Obj): string 
   return kind === "openclaw" ? text(asObject((config.models as unknown[] | undefined)?.[0]).id) : Object.keys(kind === "hermes" ? hermesModels(config.models) : asObject(config.models))[0] ?? "";
 }
 /** Make a provider already present in the file the one the Agent uses by default. */
-export function selectNativeProvider(kind: NativeProviderKind, source: string | null, id: string): string {
+export function selectNativeProvider(kind: NativeProviderKind, source: string | null, id: string, preferredModel?: string): string {
   return guarded(kind, () => {
     const current = source ?? "", config = own(readNativeProviders(kind, source).providers, id);
     if (!object(config)) throw new ProviderError("请先启用此供应商");
-    const model = firstNativeModel(kind, config);
+    const wanted = text(preferredModel);
+    const model = wanted || firstNativeModel(kind, config);
     if (kind === "hermes") {
       const previous = yamlRoot(current).model;
       const next: Obj = object(previous) ? { ...previous } : typeof previous === "string" && previous ? { default: previous } : {};
@@ -331,8 +334,10 @@ export function selectNativeProvider(kind: NativeProviderKind, source: string | 
     }
     if (!model) throw new ProviderError("该供应商没有配置模型");
     if (kind === "kimiCode") {
-      const root = kimiRoot(current), selected = text(root.default_model);
-      return asObject(own(root.models, selected)).provider === id ? current : setToml(current, ["default_model"], model);
+      const root = kimiRoot(current), models = asObject(root.models), selected = text(root.default_model);
+      if (!wanted && asObject(own(models, selected)).provider === id) return current;
+      const matchedKey = wanted ? Object.entries(models).find(([key, item]) => asObject(item).provider === id && (text(asObject(item).model) === wanted || key === wanted))?.[0] : undefined;
+      return setToml(current, ["default_model"], matchedKey || firstNativeModel(kind, config));
     }
     const primary = `${id}/${model}`;
     if (kind === "opencode") return setJson5(current, ["model"], primary);

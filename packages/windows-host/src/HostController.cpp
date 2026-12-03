@@ -1904,27 +1904,45 @@ void HostController::openProvider(const QString &id) {
     }
     command("provider.open", params, [this](const QJsonValue &) { setMessage("供应商已启用，已打开 Agent。Pi 请使用 /model 选择模型。"); });
 }
+static QString providerEffectiveHint(const QString &kind, bool active) {
+    if (!active) return QStringLiteral("供应商已保存至备用列表，可随时一键切换启用");
+    if (kind == "claude") return QStringLiteral("供应商已生效；环境变量热更新即时应用，新开会话完整应用全部字段");
+    if (kind == "dsh") return QStringLiteral("供应商已热更新生效，无需关闭后台服务或进行中的会话");
+    if (kind == "codex") return QStringLiteral("供应商已切换；新请求按最新路由发送，运行中的桌面端或终端重开后刷新模型目录");
+    if (kind == "pi") return QStringLiteral("Pi 供应商已更新；新终端即时可用，运行中终端输入 /reload 即可刷新");
+    return QStringLiteral("供应商已写入配置文件；新会话即时生效，无需关闭当前连接");
+}
 void HostController::saveProvider(const QVariantMap &draft) {
     const auto kind = draft.value("kind").toString();
-    command("provider.save", QJsonObject::fromVariantMap(draft), [this, kind](const QJsonValue &value) {
+    const auto targetId = draft.value("id").toString();
+    command("provider.save", QJsonObject::fromVariantMap(draft), [this, kind, targetId](const QJsonValue &value) {
         if (kind != m_providerKind) return;
-        setProviders(value.toArray().toVariantList()); emit providerSaved(); setMessage("供应商已保存；已启用配置会同步到 Agent");
+        const auto list = value.toArray().toVariantList();
+        setProviders(list);
+        bool active = false;
+        for (const auto &item : list) {
+            const auto row = item.toMap();
+            if (row.value("id").toString() == targetId && row.value("enabled").toBool()) active = true;
+        }
+        emit providerSaved();
+        setMessage(providerEffectiveHint(kind, active));
     });
 }
 void HostController::switchProvider(const QString &id, bool enabled) {
     const auto kind = m_providerKind;
-    command("provider.switch", {{"kind", kind}, {"id", id}, {"enabled", enabled}}, [this, kind](const QJsonValue &value) {
+    command("provider.switch", {{"kind", kind}, {"id", id}, {"enabled", enabled}}, [this, kind, enabled](const QJsonValue &value) {
         if (kind != m_providerKind) return;
         setProviders(value.toArray().toVariantList());
-        setMessage(isNativeProviderKind(kind) ? "供应商已更新。请重新打开会话；已运行的服务可能需要重启。" : kind == "pi" ? "Pi 显式供应商已更新；已有 Pi 请重新打开，再用 /model 选择模型。" : "供应商已切换。请重新打开会话；独立终端也需重启。");
+        setMessage(enabled ? providerEffectiveHint(kind, true) : QStringLiteral("已从配置文件移出，卡片仍保留在列表中"));
     });
 }
 void HostController::setDefaultProvider(const QString &id) {
     const auto kind = m_providerKind;
-    command("provider.default", {{"kind", kind}, {"id", id}}, [this, kind](const QJsonValue &value) {
+    command("provider.default", {{"kind", kind}, {"id", id}}, [this, kind, id](const QJsonValue &value) {
         if (kind != m_providerKind) return;
         setProviders(value.toArray().toVariantList());
-        setMessage("默认供应商已更新。请重新打开会话；已运行的服务可能需要重启。");
+        if (kind == "pi") { m_piDefaultProvider = id; emit changed(); }
+        setMessage(kind == "pi" ? QStringLiteral("已设为 Pi 默认供应商；运行中终端输入 /reload 后生效") : QStringLiteral("默认供应商已更新，新会话自动生效"));
     });
 }
 void HostController::removeProvider(const QString &id) {
