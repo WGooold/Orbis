@@ -82,7 +82,7 @@ private slots:
 
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         QVERIFY(window);
-        window->resize(1180, 880);
+        window->resize(1180, 860);
         QVERIFY(QTest::qWaitForWindowExposed(window));
 
         // Wait for REAL desktop-bridge.js + BotManager initialization
@@ -106,39 +106,79 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() >= 0 && !controller.busy(), 10000);
 
         auto *headerCard = findVisualItem(botPane, "botHeaderCard");
+        auto *dispatchCard = findVisualItem(botPane, "botDispatchCard");
+        QVERIFY(headerCard && dispatchCard);
+        QVERIFY2(headerCard->height() >= 60 && dispatchCard->height() >= 140,
+                 qPrintable(QString("Cards collapsed! header=%1 dispatch=%2").arg(headerCard->height()).arg(dispatchCard->height())));
+
+        // 1. Switch to Tab 1 ("运行配置") and verify instant-save agent + spawnMode + delegation
+        auto *configTabBtn = findVisualItem(botPane, "botTab_config");
+        QVERIFY(configTabBtn);
+        QVERIFY(QMetaObject::invokeMethod(configTabBtn, "clicked"));
+        QTRY_COMPARE(botPane->property("activeTab").toInt(), 1);
+
         auto *configCard = findVisualItem(botPane, "botConfigCard");
-        QVERIFY(headerCard && configCard);
-        QVERIFY2(headerCard->height() >= 70 && configCard->height() >= 400,
-                 qPrintable(QString("Cards collapsed! header=%1 config=%2").arg(headerCard->height()).arg(configCard->height())));
+        QVERIFY(configCard && configCard->isVisible() && configCard->height() >= 300);
+
+        auto *claudeBtn = findVisualItem(botPane, "botAgent_claude");
+        auto *headlessBtn = findVisualItem(botPane, "botSpawn_headless");
+        auto *delegationBtn = findVisualItem(botPane, "toggleBotDelegationBtn");
+        QVERIFY(claudeBtn && headlessBtn && delegationBtn);
+
+        if (controller.hostBot().value("agentKind").toString() != "claude") {
+            const int r0 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r0 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("agentKind").toString(), QString("claude"));
+
+        {
+            const int r1 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(headlessBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r1 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("spawnMode").toString(), QString("headless"));
+
+        {
+            const int r2 = botPane->property("loadedRevision").toInt();
+            QVERIFY(QMetaObject::invokeMethod(delegationBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r2 && !controller.busy(), 10000);
+        }
+        QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
 
         QTest::qWait(120);
         if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/01-qt-bot-light-initial.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/02-qt-bot-config-light.png"));
         }
 
-        // Edit agent, spawnMode, SOUL.md, MEMORY.md and click Save against REAL BotManager
-        auto *claudeBtn = findVisualItem(botPane, "botAgent_claude");
-        auto *headlessBtn = findVisualItem(botPane, "botSpawn_headless");
+        // 2. Switch to Tab 2 ("准则与记忆"), edit SOUL.md & MEMORY.md, verify dirty bar and Save
+        auto *docsTabBtn = findVisualItem(botPane, "botTab_docs");
+        QVERIFY(docsTabBtn);
+        QVERIFY(QMetaObject::invokeMethod(docsTabBtn, "clicked"));
+        QTRY_COMPARE(botPane->property("activeTab").toInt(), 2);
+
         auto *soulEditor = findVisualItem(botPane, "botSoulEditor");
         auto *memoryEditor = findVisualItem(botPane, "botMemoryEditor");
         auto *saveBtn = findVisualItem(botPane, "saveBotBtn");
-        QVERIFY(claudeBtn && headlessBtn && soulEditor && memoryEditor && saveBtn);
+        QVERIFY(soulEditor && memoryEditor && saveBtn);
 
-        QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
-        QVERIFY(QMetaObject::invokeMethod(headlessBtn, "clicked"));
-        const QString customSoul = "# Orbis 总管准则\n- 先分析根因，再派发独立 Git Worktree 子任务\n- 关键写操作必须请求手机端确认";
-        const QString customMem = "# 跨项目长期记忆\n- 主力仓库：/Volumes/WD1TB/Orbis/worktrees/orbis-bot\n- 偏好语言：简体中文";
+        const QString customSoul = "## 角色定位\n- 你是这台电脑的常驻工程总管，负责把手机端指令拆解并派发给合适的项目会话。\n\n## 派发原则\n- 先分析根因，再在独立 Git Worktree 执行修改并附带验证摘要。\n- 遇到破坏性命令或外部发布动作必须先向用户确认。";
+        const QString customMem = "## 跨项目长期记忆\n- 主力仓库：/Volumes/WD1TB/Orbis/orbis\n- 偏好语言：简体中文\n- 本地覆盖安装不保留历史备份";
         soulEditor->setProperty("text", customSoul);
         memoryEditor->setProperty("text", customMem);
+        QTRY_VERIFY(botPane->property("docsDirty").toBool());
+        QVERIFY(saveBtn->isEnabled());
+
+        QTest::qWait(120);
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/03-qt-bot-docs-light.png"));
+        }
 
         const int revBeforeSave = botPane->property("loadedRevision").toInt();
-        QVERIFY(saveBtn->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));
-
         QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > revBeforeSave && !controller.busy(), 10000);
         QCOMPARE(controller.message(), QString("总管设置已保存"));
-        QCOMPARE(controller.hostBot().value("agentKind").toString(), QString("claude"));
-        QCOMPARE(controller.hostBot().value("spawnMode").toString(), QString("headless"));
+        QVERIFY(!botPane->property("docsDirty").toBool());
 
         // Verify real SOUL.md and MEMORY.md persisted on disk inside stateDir/bot/
         QFile soulFile(stateDir + "/bot/home/SOUL.md");
@@ -148,12 +188,7 @@ private slots:
         QVERIFY(QString::fromUtf8(soulFile.readAll()).contains("先分析根因"));
         QVERIFY(QString::fromUtf8(memFile.readAll()).contains("简体中文"));
 
-        QTest::qWait(120);
-        if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/02-qt-bot-light-saved.png"));
-        }
-
-        // Exercise "开启新对话" -> F5 confirmation dialog -> confirm -> real bot.reset
+        // 3. Exercise "开启新对话" -> F5 confirmation dialog -> confirm -> real bot.reset
         auto *resetBtn = findVisualItem(botPane, "resetBotBtn");
         QVERIFY(resetBtn && resetBtn->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(resetBtn, "clicked"));
@@ -161,10 +196,6 @@ private slots:
         auto *resetPopup = window->findChild<QObject *>("confirmResetBotPopup");
         QVERIFY(resetPopup);
         QTRY_VERIFY(resetPopup->property("visible").toBool());
-        QTest::qWait(100);
-        if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/03-qt-bot-reset-confirm.png"));
-        }
 
         auto *confirmResetBtn = resetPopup->findChild<QObject *>("confirmResetBotBtn");
         QVERIFY(confirmResetBtn);
@@ -173,9 +204,13 @@ private slots:
         QTRY_VERIFY(!resetPopup->property("visible").toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.message() == QString("已开启新的总管对话"), 10000);
         QVERIFY(botPane->property("loadedRevision").toInt() >= revBeforeReset);
-        QCOMPARE(controller.message(), QString("已开启新的总管对话"));
 
-        // Inject live dispatched items snapshot (1 needs_you + 1 running) & verify UI + scroll + dark theme
+        // 4. Switch back to Tab 0 ("任务与状态") and inject rich live dispatched items
+        auto *tasksTabBtn = findVisualItem(botPane, "botTab_tasks");
+        QVERIFY(tasksTabBtn);
+        QVERIFY(QMetaObject::invokeMethod(tasksTabBtn, "clicked"));
+        QTRY_COMPARE(botPane->property("activeTab").toInt(), 0);
+
         QJsonObject liveSnap = QJsonObject::fromVariantMap(controller.hostBot());
         liveSnap.insert("revision", liveSnap.value("revision").toInt() + 1);
         liveSnap.insert("status", "needs_you");
@@ -184,53 +219,65 @@ private slots:
         liveSnap.insert("items", QJsonArray{
             QJsonObject{
                 {"id", "disp-1"},
-                {"title", "重构移动端连接握手与错误提示"},
-                {"agentKind", "claude"},
+                {"title", "修复移动端握手超时与重连提示"},
+                {"agentKind", "codex"},
+                {"repoPath", "/Volumes/WD1TB/Orbis/orbis"},
                 {"cwd", "/Volumes/WD1TB/Orbis/worktrees/handshake"},
-                {"branch", "bot/handshake-fix"},
+                {"branch", "feat/auth-retry"},
                 {"status", "needs_you"},
+                {"pendingPrompt", "是否允许将重连退避上限从 15 秒调整为 30 秒？"},
+                {"summary", QJsonValue::Null},
                 {"createdAt", 1764547200000LL},
                 {"updatedAt", 1764547260000LL}
             },
             QJsonObject{
                 {"id", "disp-2"},
                 {"title", "补充 Host 协议层回归测试覆盖"},
-                {"agentKind", "codex"},
+                {"agentKind", "claude"},
+                {"repoPath", "/Volumes/WD1TB/Orbis/orbis"},
                 {"cwd", "/Volumes/WD1TB/Orbis/worktrees/proto-tests"},
                 {"branch", "bot/proto-tests"},
                 {"status", "running"},
+                {"pendingPrompt", QJsonValue::Null},
+                {"summary", QJsonValue::Null},
                 {"createdAt", 1764547210000LL},
                 {"updatedAt", 1764547270000LL}
+            },
+            QJsonObject{
+                {"id", "disp-3"},
+                {"title", "整理本周变更日志与发布说明"},
+                {"agentKind", "pi"},
+                {"repoPath", "/Volumes/WD1TB/Orbis/orbis"},
+                {"cwd", "/Volumes/WD1TB/Orbis/worktrees/changelog"},
+                {"branch", "docs/changelog"},
+                {"status", "completed"},
+                {"pendingPrompt", QJsonValue::Null},
+                {"summary", "已汇总 14 项变更并同步写入 CHANGELOG.md，所有链接校验通过。"},
+                {"createdAt", 1764547100000LL},
+                {"updatedAt", 1764547250000LL}
             }
         });
         controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
 
         auto *statusLabel = findVisualItem(botPane, "botStatusLabel");
-        auto *dispatchCard = findVisualItem(botPane, "botDispatchCard");
-        QTRY_VERIFY(statusLabel && dispatchCard && dispatchCard->isVisible());
+        auto *clearBtn = findVisualItem(botPane, "clearCompletedBotBtn");
+        QTRY_VERIFY(statusLabel && clearBtn && clearBtn->isVisible());
         QCOMPARE(statusLabel->property("text").toString(), QString("1 个等待审批"));
 
-        // Scroll down to show dispatched items card clearly
-        auto *scroll = window->findChild<QObject *>("pageScroll");
-        auto *viewport = scroll ? qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>()) : nullptr;
-        QVERIFY(viewport);
-        const qreal maxScroll = qMax(0.0, viewport->property("contentHeight").toReal() - viewport->height());
-        viewport->setProperty("contentY", maxScroll);
-        QTest::qWait(120);
+        QTest::qWait(150);
         if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/04-qt-bot-light-dispatched.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/01-qt-bot-tasks-light.png"));
         }
 
-        // Switch Theme to Dark mode and capture dark appearance screenshot
+        // 5. Capture Dark mode screenshot of Tab 0
         auto *theme = engine.singletonInstance<QObject *>("Orbis.Host", "Theme");
         QVERIFY(theme);
         auto *prefs = theme->property("preferences").value<QObject *>();
         QVERIFY(prefs);
         prefs->setProperty("mode", "dark");
-        viewport->setProperty("contentY", 0.0);
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/05-qt-bot-dark-overview.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/04-qt-bot-tasks-dark.png"));
         }
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));

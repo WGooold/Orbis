@@ -2114,6 +2114,31 @@ void HostController::dismissBotItem(const QString &itemId) {
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
     });
 }
+void HostController::clearCompletedBotItems() {
+    if (!m_bridgeReady) return;
+    QJsonObject params{{"clearCompleted", true}};
+    if (m_hostBot.contains("revision")) params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
+    command("bot.item.dismiss", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+    });
+}
+void HostController::openBotPath(const QString &path) {
+    const QString trimmed = path.trimmed();
+    if (trimmed.isEmpty()) return;
+    if (!QFileInfo::exists(trimmed)) {
+        setMessage("路径尚未创建：" + trimmed);
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(trimmed));
+}
+QString HostController::pickBotWorktreeRoot(const QString &currentPath) {
+    const QString initial = !currentPath.trimmed().isEmpty() && QDir(currentPath.trimmed()).exists()
+        ? currentPath.trimmed()
+        : QDir::homePath();
+    const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择 Worktree 根目录", initial);
+    return dir.trimmed();
+}
 QString HostController::pickSkillDirectory() {
     const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择本地目录",
         m_settings.value("lastSkillSourceDir", QDir::homePath()).toString());

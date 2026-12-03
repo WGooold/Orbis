@@ -338,6 +338,9 @@ public:
     Q_INVOKABLE void saveBot(const QVariantMap &draft);
     Q_INVOKABLE void resetBotSession();
     Q_INVOKABLE void dismissBotItem(const QString &itemId);
+    Q_INVOKABLE void clearCompletedBotItems();
+    Q_INVOKABLE void openBotPath(const QString &path);
+    Q_INVOKABLE QString pickBotWorktreeRoot(const QString &currentPath = {});
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
     Q_INVOKABLE void openAgentTui(const QString &kind);
