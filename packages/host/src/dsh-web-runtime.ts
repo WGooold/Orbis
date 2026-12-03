@@ -24,6 +24,7 @@ import { dshPermissionManagement } from "./permission-management.js";
 import { ActivationError } from "./spawner.js";
 import { applyDshWebProvider, prepareDshWebModelCatalog } from "./dsh-web-provider.js";
 import { DshWebDiscovery, type DshLiveSession } from "./dsh-web-discovery.js";
+import { hasActiveAgentTasks } from "./agent-tasks.js";
 
 type Obj = Record<string, unknown>;
 /**
@@ -336,6 +337,20 @@ export class DshWebRuntime implements AgentBackend {
   /** Web initializes a fresh profile's account default (DSH-ACCOUNT-01); Desktop's profile belongs to Desktop. */
   async #prepareModelCatalog(): Promise<Obj> {
     return this.#flavor.managesProvider ? await prepareDshWebModelCatalog(this.#client) : object(await this.#client.request("session/modelCatalog", {}));
+  }
+  async hasActiveWork(): Promise<boolean> {
+    if (this.#activating.size > 0 || this.#approvals.size > 0
+      || [...this.#sessions.values()].some(session => session.running || session.closing || hasActiveAgentTasks(session.tasks))) {
+      return true;
+    }
+    if (typeof this.#client.request !== "function") return false;
+    try {
+      const list = object(await this.#client.request("session/list", { _request: {} }));
+      const items = Array.isArray(list.items) ? list.items : Array.isArray(list.sessions) ? list.sessions : [];
+      return arrayObjects(items).some(session => session.running === true);
+    } catch {
+      return false;
+    }
   }
   async assertProviderSwitchReady(): Promise<void> {
     if (this.#activating.size || [...this.#sessions.values()].some(session => session.running || session.closing) || this.#approvals.size > 0) throw new Error(`${this.#flavor.product} 正在工作或等待审批，请结束任务后切换供应商`);

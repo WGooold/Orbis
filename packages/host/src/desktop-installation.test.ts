@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const installation = vi.hoisted(() => ({ run: vi.fn() }));
-const web = vi.hoisted(() => ({ restart: vi.fn(), ensure: vi.fn(), connect: vi.fn(), apply: vi.fn(), stop: vi.fn() }));
+const web = vi.hoisted(() => ({ restart: vi.fn(), ensure: vi.fn(), connect: vi.fn(), apply: vi.fn(), stop: vi.fn(), busy: vi.fn() }));
 vi.mock("./agent-installation.js", async original => ({
   ...await original<typeof import("./agent-installation.js")>(), installAgentPackage: installation.run,
 }));
@@ -13,7 +13,10 @@ vi.mock("./codex-shim-install.js", async original => ({
   codexShimStatus: shim.status, installCodexShim: shim.install, ensureCodexShimWinsPath: shim.elevate,
 }));
 vi.mock("./dsh-web-service.js", async original => ({
-  ...await original<typeof import("./dsh-web-service.js")>(), restartDshWebServiceAfterUpdate: web.restart, ensureDshWebService: web.ensure,
+  ...await original<typeof import("./dsh-web-service.js")>(),
+  restartDshWebServiceAfterUpdate: web.restart,
+  ensureDshWebService: web.ensure,
+  isDshWebServiceBusy: web.busy,
 }));
 vi.mock("./dsh-web-client.js", () => ({ DshWebClient: { connect: web.connect } }));
 vi.mock("./dsh-web-provider.js", async original => ({
@@ -45,6 +48,7 @@ beforeEach(() => {
   web.ensure.mockReset().mockResolvedValue({ url: "http://127.0.0.1:3080/?token=test-updated-service-token" });
   web.connect.mockReset().mockResolvedValue({ stop: web.stop });
   web.apply.mockReset().mockResolvedValue(undefined);
+  web.busy.mockReset().mockResolvedValue(false);
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -487,6 +491,24 @@ describe("desktop Agent installation commands", () => {
     expect(await runtime.install("dsh", "2.0.0", "managed")).toMatchObject({ restarted: false });
     expect(web.ensure).not.toHaveBeenCalled();
     expect(web.connect).not.toHaveBeenCalled();
+    await runtime.close();
+  });
+
+  it("preserves active DSH background tasks during update and restarts automatically once idle", async () => {
+    const { runtime, prefix, events } = await fixture();
+    await runtime.detect();
+    const entry = join(prefix, "node_modules", agentPackages.dsh, agentEntries.dsh);
+    installation.run.mockResolvedValue({ entry, version: "2.0.0" });
+    web.busy.mockResolvedValue(true);
+    web.restart.mockResolvedValue(true);
+    const updated = await runtime.updateAgent("dsh");
+    expect(updated).toEqual({ entry, version: "2.0.0", deferredRestart: true });
+    expect(web.restart).not.toHaveBeenCalled();
+    expect(events.filter(event => event.event === "agentInstall" && event.kind === "dsh").map(event => event.stage)).toEqual(["restarting", "done"]);
+    web.busy.mockResolvedValue(false);
+    runtime.status();
+    await vi.waitFor(() => expect(web.restart).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(web.apply).toHaveBeenCalledOnce());
     await runtime.close();
   });
 });

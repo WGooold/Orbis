@@ -2552,6 +2552,32 @@ export class HostService {
     this.#broadcastDeviceReady();
   }
 
+  /** Re-probe a single local Agent's CLI/launchability in place after an online install, update, or entry switch. */
+  async refreshLocalAgentAvailability(kind: "pi" | "codex" | "dsh" | "claude" | "hermes"): Promise<void> {
+    if (this.#providerFactsClosing || this.#serviceClosed || this.#disabledSources.has(kind)) return;
+    const lease = this.#managedPolicy ? this.#managedAgents.lease(kind) : undefined;
+    if (this.#managedPolicy && !lease) return;
+    const isCurrent = lease ? lease.isCurrent : () => !this.#providerFactsClosing && !this.#serviceClosed;
+    if (kind === "claude") {
+      await this.#startClaudeBridge(isCurrent);
+    } else if (kind === "codex" && lease) {
+      const launchable = await this.#options.prepareManagedCodex?.("codex", lease);
+      if (!lease.isCurrent()) return;
+      if (launchable) this.#managedCodexLaunchable.add("codex");
+      else this.#managedCodexLaunchable.delete("codex");
+    } else if (kind === "dsh" && lease) {
+      const launchable = await this.#options.prepareManagedDsh?.("dsh", lease);
+      if (!lease.isCurrent()) return;
+      if (launchable) this.#managedDshLaunchable.add("dsh");
+      else this.#managedDshLaunchable.delete("dsh");
+    } else if (kind === "hermes") {
+      await this.#hermes?.discover().catch(() => undefined);
+    }
+    if (!isCurrent()) return;
+    this.#invalidateCatalog();
+    this.#broadcastDeviceReady(kind);
+  }
+
   #stopClaudeBridge(): void {
     if (this.#claudeModsSweep !== undefined) clearInterval(this.#claudeModsSweep);
     this.#claudeModsSweep = undefined;

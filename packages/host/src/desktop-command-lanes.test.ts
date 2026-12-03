@@ -17,11 +17,12 @@ const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0
 // HOST-LANE-01 (ADR-0081 §5-2): the bridge used to run every command in one queue, so a 25 s Agent
 // detection held Connect, Pause and Add phone. These cases pin which commands may now pass which.
 describe("desktop command lanes", () => {
-  it("classifies only read-only probes as background and connection commands as lifecycle", () => {
+  it("classifies only read-only probes as background, Agent installs on their own lane, and connection commands as lifecycle", () => {
     expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get"].map(desktopCommandLane)).toEqual(Array(7).fill("background"));
+    expect(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"].map(desktopCommandLane)).toEqual(Array(5).fill("install"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);
-    for (const method of ["initialize", "updateAgent", "installAll", "provider.save", "extensions.mcp.save", "extensions.mcp.toggle", "extensions.skill.install", "extensions.skill.toggle", "extensions.import", "extensions.resync", "rename", "revoke", "restartDshServer", "unknown"]) {
+    for (const method of ["initialize", "provider.save", "extensions.mcp.save", "extensions.mcp.toggle", "extensions.skill.install", "extensions.skill.toggle", "extensions.import", "extensions.resync", "rename", "revoke", "restartDshServer", "unknown"]) {
       expect(desktopCommandLane(method)).toBe("exclusive");
     }
   });
@@ -54,25 +55,50 @@ describe("desktop command lanes", () => {
   // HOST-LIVE-01 relies on stop → change → start ordering; an exclusive change must not interleave.
   it("keeps exclusive changes ordered against both lanes", async () => {
     const lanes = new DesktopCommandLanes(); const log: string[] = [];
-    const detect = gate(log, "detect"); const stop = gate(log, "stop"); const install = gate(log, "install"); const start = gate(log, "start");
+    const detect = gate(log, "detect"); const stop = gate(log, "stop"); const restart = gate(log, "restartDsh"); const start = gate(log, "start");
     const later = gate(log, "laterDetect");
     void lanes.enqueue("detect", detect.task);
     void lanes.enqueue("stop", stop.task);
-    void lanes.enqueue("updateAgent", install.task);
+    void lanes.enqueue("restartDshServer", restart.task);
     void lanes.enqueue("start", start.task);
     void lanes.enqueue("detect", later.task);
     await settle();
-    expect(install.started()).toBe(false);
+    expect(restart.started()).toBe(false);
     stop.release(); await settle();
-    expect(install.started()).toBe(false);
+    expect(restart.started()).toBe(false);
     detect.release(); await settle();
-    expect(install.started()).toBe(true);
+    expect(restart.started()).toBe(true);
     expect(start.started()).toBe(false);
     expect(later.started()).toBe(false);
-    install.release(); await settle();
+    restart.release(); await settle();
     expect(start.started()).toBe(true);
     expect(later.started()).toBe(true);
     start.release(); later.release(); await lanes.drain();
+  });
+
+  it("serializes Agent installs without blocking Host lifecycle or exclusive edits, and drains on shutdown", async () => {
+    const lanes = new DesktopCommandLanes(); const log: string[] = [];
+    const firstInstall = gate(log, "install1"); const secondInstall = gate(log, "install2");
+    const start = gate(log, "start"); const save = gate(log, "save"); const shutdown = gate(log, "shutdown");
+    void lanes.enqueue("updateAgent", firstInstall.task);
+    void lanes.enqueue("installAll", secondInstall.task);
+    void lanes.enqueue("start", start.task);
+    void lanes.enqueue("provider.save", save.task);
+    await settle();
+    expect(firstInstall.started() && start.started()).toBe(true);
+    expect(secondInstall.started()).toBe(false);
+    start.release(); await settle();
+    expect(save.started()).toBe(true);
+    save.release(); await settle();
+    void lanes.enqueue("shutdown", shutdown.task);
+    await settle();
+    expect(shutdown.started()).toBe(false);
+    firstInstall.release(); await settle();
+    expect(secondInstall.started()).toBe(true);
+    expect(shutdown.started()).toBe(false);
+    secondInstall.release(); await settle();
+    expect(shutdown.started()).toBe(true);
+    shutdown.release(); await lanes.drain();
   });
 
   it("waits for exclusive work before pausing, and for background writes before shutting down", async () => {
