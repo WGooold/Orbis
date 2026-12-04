@@ -1,9 +1,41 @@
 import SwiftUI
 
-func orbisBotAccent(_ scheme: ColorScheme) -> Color {
-    scheme == .dark
-        ? Color(red: 0xA3 / 255.0, green: 0xA7 / 255.0, blue: 0xFF / 255.0)
-        : Color(red: 0x4A / 255.0, green: 0x43 / 255.0, blue: 0xA8 / 255.0)
+func orbisBotAccent(_ palette: OrbisPalette) -> Color {
+    palette.accent
+}
+
+private func normalizeBotPersona(_ agentKind: String?) -> String {
+    switch (agentKind ?? "").trimmingCharacters(in: .whitespacesAndNewlines) {
+    case "claude": return "claude"
+    case "codex", "codexDesktop": return "codex"
+    case "pi": return "pi"
+    case "dsh", "dshDesktop": return "dsh"
+    case "opencode": return "opencode"
+    case "hermes": return "hermes"
+    case "agy": return "agy"
+    default: return "default"
+    }
+}
+
+private func personaEyeColor(_ persona: String, scheme: ColorScheme, sage: Bool) -> Color {
+    switch persona {
+    case "claude": return Color(red: 0xF6 / 255.0, green: 0xC4 / 255.0, blue: 0x9E / 255.0)
+    case "codex": return Color(red: 0x8B / 255.0, green: 0xE4 / 255.0, blue: 0xD4 / 255.0)
+    case "pi": return Color(red: 0xF2 / 255.0, green: 0xB6 / 255.0, blue: 0xDC / 255.0)
+    case "dsh": return Color(red: 0xA0 / 255.0, green: 0xC4 / 255.0, blue: 0xFF / 255.0)
+    case "opencode": return Color(red: 0xC6 / 255.0, green: 0xBE / 255.0, blue: 0xFF / 255.0)
+    case "hermes": return Color(red: 0xF4 / 255.0, green: 0xDE / 255.0, blue: 0x98 / 255.0)
+    case "agy": return Color(red: 0xA4 / 255.0, green: 0xCC / 255.0, blue: 0xFF / 255.0)
+    default:
+        if sage {
+            return scheme == .dark
+                ? Color(red: 0xC2 / 255.0, green: 0xF0 / 255.0, blue: 0xD5 / 255.0)
+                : Color(red: 0xA8 / 255.0, green: 0xE6 / 255.0, blue: 0xB8 / 255.0)
+        }
+        return scheme == .dark
+            ? Color(red: 0xC4 / 255.0, green: 0xDC / 255.0, blue: 0xF5 / 255.0)
+            : Color(red: 0x9A / 255.0, green: 0xD2 / 255.0, blue: 0xFF / 255.0)
+    }
 }
 
 struct OrbisBotGlyph: View {
@@ -47,44 +79,190 @@ struct OrbisBotAvatarBadge: View {
     let status: String
     let palette: OrbisPalette
     let scheme: ColorScheme
-    var size: CGFloat = 38
+    var agentKind: String? = nil
+    var size: CGFloat = 40
+    @Environment(\.orbisAppearance) private var appearance
 
     var body: some View {
-        let botAccent = orbisBotAccent(scheme)
-        let dotColor: Color = status == "needs_you"
+        let sage = (OrbisAppearance(rawValue: appearance) ?? .mist) == .sage
+        let dark = scheme == .dark
+        let persona = normalizeBotPersona(agentKind)
+        let isOffline = status == "offline"
+        let isNeedsYou = status == "needs_you"
+        let isFailed = status == "failed"
+
+        let accentCol: Color = isNeedsYou
             ? palette.warning
-            : (status == "running" || status == "completed")
-                ? palette.success
-                : status == "failed"
-                    ? palette.error
-                    : botAccent.opacity(0.65)
-        let radius = size * 0.32
-        ZStack(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [botAccent.opacity(0.20), botAccent.opacity(0.09)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .strokeBorder(botAccent.opacity(0.30), lineWidth: 1)
+            : isFailed
+                ? palette.error
+                : isOffline
+                    ? palette.faint
+                    : (persona == "default" ? palette.accent : palette.agent(agentKind))
+
+        let eyeCol: Color = isNeedsYou
+            ? (dark ? Color(red: 0xF5 / 255.0, green: 0xCC / 255.0, blue: 0x7D / 255.0) : Color(red: 0xF5 / 255.0, green: 0xB8 / 255.0, blue: 0x41 / 255.0))
+            : isFailed
+                ? palette.error
+                : isOffline
+                    ? palette.faint
+                    : personaEyeColor(persona, scheme: scheme, sage: sage)
+
+        let bodyTop = sage
+            ? (dark ? Color(red: 0x45 / 255.0, green: 0x50 / 255.0, blue: 0x54 / 255.0) : Color(red: 0xF4 / 255.0, green: 0xF8 / 255.0, blue: 0xF2 / 255.0))
+            : (dark ? Color(red: 0x3C / 255.0, green: 0x43 / 255.0, blue: 0x52 / 255.0) : Color(red: 0xF7 / 255.0, green: 0xF9 / 255.0, blue: 0xFD / 255.0))
+        let bodyBottom = sage
+            ? (dark ? Color(red: 0x32 / 255.0, green: 0x3B / 255.0, blue: 0x3E / 255.0) : Color(red: 0xD5 / 255.0, green: 0xE0 / 255.0, blue: 0xD4 / 255.0))
+            : (dark ? Color(red: 0x29 / 255.0, green: 0x2E / 255.0, blue: 0x39 / 255.0) : Color(red: 0xDC / 255.0, green: 0xE3 / 255.0, blue: 0xEF / 255.0))
+        let bodyBorder = sage
+            ? (dark ? Color(red: 0x58 / 255.0, green: 0x66 / 255.0, blue: 0x69 / 255.0) : Color(red: 0xB8 / 255.0, green: 0xC7 / 255.0, blue: 0xB6 / 255.0))
+            : (dark ? Color(red: 0x4F / 255.0, green: 0x58 / 255.0, blue: 0x6B / 255.0) : Color(red: 0xBC / 255.0, green: 0xC7 / 255.0, blue: 0xD9 / 255.0))
+        let armColor = sage
+            ? (dark ? Color(red: 0x3F / 255.0, green: 0x4A / 255.0, blue: 0x4E / 255.0) : Color(red: 0xC8 / 255.0, green: 0xD6 / 255.0, blue: 0xC7 / 255.0))
+            : (dark ? Color(red: 0x35 / 255.0, green: 0x3C / 255.0, blue: 0x4A / 255.0) : Color(red: 0xCD / 255.0, green: 0xD7 / 255.0, blue: 0xE8 / 255.0))
+        let screenBg = sage
+            ? (dark ? Color(red: 0x15 / 255.0, green: 0x1C / 255.0, blue: 0x19 / 255.0) : Color(red: 0x1F / 255.0, green: 0x2E / 255.0, blue: 0x25 / 255.0))
+            : (dark ? Color(red: 0x13 / 255.0, green: 0x17 / 255.0, blue: 0x20 / 255.0) : Color(red: 0x1E / 255.0, green: 0x27 / 255.0, blue: 0x36 / 255.0))
+        let screenBorder = sage
+            ? (dark ? Color(red: 0x2B / 255.0, green: 0x36 / 255.0, blue: 0x32 / 255.0) : Color(red: 0x33 / 255.0, green: 0x47 / 255.0, blue: 0x3A / 255.0))
+            : (dark ? Color(red: 0x27 / 255.0, green: 0x2E / 255.0, blue: 0x3D / 255.0) : Color(red: 0x32 / 255.0, green: 0x3F / 255.0, blue: 0x54 / 255.0))
+
+        Canvas { ctx, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 48.0
+            ctx.scaleBy(x: s, y: s)
+
+            // Shadow
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: 13, y: 41.4, width: 22, height: 3.2)),
+                with: .color(dark ? Color.black.opacity(0.34) : Color(red: 42 / 255, green: 51 / 255, blue: 68 / 255).opacity(0.14))
+            )
+
+            ctx.translateBy(x: 24, y: 27)
+            if isOffline { ctx.rotate(by: .degrees(-3)) }
+
+            func rrect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat, _ r: CGFloat) -> Path {
+                Path(roundedRect: CGRect(x: x, y: y, width: w, height: h), cornerRadius: r)
+            }
+
+            // 1. Headgear
+            switch persona {
+            case "claude":
+                var stem = Path()
+                stem.move(to: CGPoint(x: 0, y: -13.5))
+                stem.addLine(to: CGPoint(x: 0, y: -19.5))
+                ctx.stroke(stem, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 1.9, lineCap: .round))
+                if !isOffline {
+                    ctx.fill(Path(ellipseIn: CGRect(x: -4.6, y: -24.1, width: 9.2, height: 9.2)), with: .color(accentCol.opacity(0.22)))
                 }
-                .overlay {
-                    OrbisBotGlyph(filled: true, size: size * 0.56)
-                        .foregroundStyle(botAccent)
+                for i in 0..<4 {
+                    let ang = Double(i) * .pi / 4.0
+                    let r: CGFloat = (i % 2 == 0) ? 3.5 : 2.7
+                    var ray = Path()
+                    ray.move(to: CGPoint(x: -cos(ang) * r, y: -19.5 - sin(ang) * r))
+                    ray.addLine(to: CGPoint(x: cos(ang) * r, y: -19.5 + sin(ang) * r))
+                    ctx.stroke(ray, with: .color(accentCol), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
                 }
-            Circle()
-                .fill(palette.base)
-                .frame(width: 12, height: 12)
-                .overlay {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 8, height: 8)
+                ctx.fill(Path(ellipseIn: CGRect(x: -1.3, y: -20.8, width: 2.6, height: 2.6)), with: .color(accentCol))
+            case "codex":
+                for bx in [-6.2, 6.2] as [CGFloat] {
+                    var stem = Path()
+                    stem.move(to: CGPoint(x: bx, y: -13.5))
+                    stem.addLine(to: CGPoint(x: bx, y: -18.8))
+                    ctx.stroke(stem, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                    ctx.fill(rrect(bx - 1.8, -20.6, 3.6, 3.6, 1.0), with: .color(accentCol))
                 }
-                .offset(x: 2, y: 2)
+            case "pi":
+                var legs = Path()
+                legs.move(to: CGPoint(x: -3.2, y: -13.6)); legs.addLine(to: CGPoint(x: -3.2, y: -18.2))
+                legs.move(to: CGPoint(x: 3.2, y: -13.6)); legs.addLine(to: CGPoint(x: 3.2, y: -18.2))
+                ctx.stroke(legs, with: .color(accentCol), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                var bar = Path()
+                bar.move(to: CGPoint(x: -6.8, y: -18.4)); bar.addLine(to: CGPoint(x: 6.8, y: -18.4))
+                ctx.stroke(bar, with: .color(accentCol), style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
+            case "dsh":
+                var stem = Path()
+                stem.move(to: CGPoint(x: 0, y: -13.5)); stem.addLine(to: CGPoint(x: 0, y: -18.2))
+                ctx.stroke(stem, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 1.9, lineCap: .round))
+                var fin = Path()
+                fin.move(to: CGPoint(x: 0, y: -17.6))
+                fin.addQuadCurve(to: CGPoint(x: -5.0, y: -21.4), control: CGPoint(x: -2.6, y: -18.6))
+                fin.addQuadCurve(to: CGPoint(x: 0, y: -19.5), control: CGPoint(x: -2.0, y: -21.1))
+                fin.addQuadCurve(to: CGPoint(x: 5.0, y: -21.4), control: CGPoint(x: 2.0, y: -21.1))
+                fin.addQuadCurve(to: CGPoint(x: 0, y: -17.6), control: CGPoint(x: 2.6, y: -18.6))
+                fin.closeSubpath()
+                ctx.fill(fin, with: .color(accentCol))
+            case "opencode":
+                var frame = Path()
+                frame.move(to: CGPoint(x: -5.6, y: -13.5)); frame.addLine(to: CGPoint(x: -5.6, y: -18.2)); frame.addLine(to: CGPoint(x: -2.6, y: -18.2))
+                frame.move(to: CGPoint(x: 5.6, y: -13.5)); frame.addLine(to: CGPoint(x: 5.6, y: -18.2)); frame.addLine(to: CGPoint(x: 2.6, y: -18.2))
+                ctx.stroke(frame, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
+                ctx.fill(rrect(-1.9, -20.1, 3.8, 3.8, 1.0), with: .color(accentCol))
+            case "hermes":
+                var stem = Path()
+                stem.move(to: CGPoint(x: 0, y: -13.5)); stem.addLine(to: CGPoint(x: 0, y: -18.8))
+                ctx.stroke(stem, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                var diamond = Path()
+                diamond.move(to: CGPoint(x: 0, y: -21.6))
+                diamond.addLine(to: CGPoint(x: 2.4, y: -18.8))
+                diamond.addLine(to: CGPoint(x: 0, y: -16.4))
+                diamond.addLine(to: CGPoint(x: -2.4, y: -18.8))
+                diamond.closeSubpath()
+                ctx.fill(diamond, with: .color(accentCol))
+                // Mini boxy wings
+                ctx.fill(rrect(-20.0, -9.6, 6.8, 2.9, 1.1), with: .color(accentCol))
+                ctx.fill(rrect(-18.5, -6.6, 5.3, 2.4, 1.0), with: .color(accentCol.opacity(0.85)))
+                ctx.fill(rrect(13.2, -9.6, 6.8, 2.9, 1.1), with: .color(accentCol))
+                ctx.fill(rrect(13.2, -6.6, 5.3, 2.4, 1.0), with: .color(accentCol.opacity(0.85)))
+            case "agy":
+                ctx.fill(rrect(-5.8, -19.8, 11.6, 2.4, 1.2), with: .color(accentCol))
+            default:
+                var stem = Path()
+                stem.move(to: CGPoint(x: 0, y: -13.5)); stem.addLine(to: CGPoint(x: 0, y: -19.5))
+                ctx.stroke(stem, with: .color(bodyBorder), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                if !isOffline {
+                    ctx.fill(Path(ellipseIn: CGRect(x: -4.2, y: -23.7, width: 8.4, height: 8.4)), with: .color(accentCol.opacity(0.22)))
+                }
+                ctx.fill(Path(ellipseIn: CGRect(x: -2.3, y: -21.8, width: 4.6, height: 4.6)), with: .color(accentCol))
+            }
+
+            // 2. Arms & Feet
+            ctx.fill(rrect(-17.4, 0, 4.2, 8.6, 1.8), with: .color(armColor))
+            ctx.fill(rrect(13.2, 0, 4.2, 8.6, 1.8), with: .color(armColor))
+            ctx.fill(rrect(-9.5, 11.2, 6.2, 3.6, 1.2), with: .color(armColor))
+            ctx.fill(rrect(3.3, 11.2, 6.2, 3.6, 1.2), with: .color(armColor))
+
+            // 3. Chassis
+            let body = rrect(-14, -14, 28, 26.5, 5.5)
+            ctx.fill(body, with: .linearGradient(Gradient(colors: [bodyTop, bodyBottom]), startPoint: CGPoint(x: 0, y: -14), endPoint: CGPoint(x: 0, y: 13)))
+            ctx.stroke(body, with: .color(bodyBorder), lineWidth: 1.25)
+
+            // 4. Visor
+            let visor = rrect(-10.6, -9.6, 21.2, 16.4, 3.2)
+            ctx.fill(visor, with: .color(screenBg))
+            ctx.stroke(visor, with: .color(screenBorder), lineWidth: 1.0)
+
+            if persona == "codex" {
+                ctx.fill(rrect(-6.5, -11.9, 13.0, 1.4, 0.7), with: .color(accentCol.opacity(isOffline ? 0.35 : 0.85)))
+            }
+
+            // 5. Eyes & Mouth
+            if isOffline {
+                ctx.fill(rrect(-6.8, -2.2, 4.2, 1.5, 0.7), with: .color(eyeCol))
+                ctx.fill(rrect(2.6, -2.2, 4.2, 1.5, 0.7), with: .color(eyeCol))
+            } else {
+                ctx.fill(rrect(-6.4, -4.3, 3.6, 4.2, 1.0), with: .color(eyeCol))
+                ctx.fill(rrect(2.8, -4.3, 3.6, 4.2, 1.0), with: .color(eyeCol))
+            }
+
+            if isNeedsYou {
+                ctx.stroke(Path(ellipseIn: CGRect(x: -1.5, y: 1.5, width: 3.0, height: 3.0)), with: .color(eyeCol), lineWidth: 1.45)
+            } else {
+                var mouth = Path()
+                mouth.move(to: CGPoint(x: -2.6, y: 3.1)); mouth.addLine(to: CGPoint(x: 2.6, y: 3.1))
+                ctx.stroke(mouth, with: .color(eyeCol), style: StrokeStyle(lineWidth: 1.45, lineCap: .round))
+            }
+
+            // Chin LED
+            ctx.fill(Path(ellipseIn: CGRect(x: 8.55, y: 8.35, width: 2.5, height: 2.5)), with: .color(accentCol))
         }
         .frame(width: size, height: size)
     }
@@ -125,39 +303,42 @@ func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
 struct OrbisBotTopBar: View {
     @ObservedObject var store: OrbisStore
     let runtime: RuntimeSummary?
-    let onHistory: (() -> Void)?
-    let onDownloads: () -> Void
     let onOpenSettings: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
-    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let botAccent = orbisBotAccent(scheme)
         let snap = store.botSnapshot
         let kind = snap?.agentKind ?? runtime?.agentKind
-        let effectiveStatus = snap?.status ?? runtime?.status ?? "idle"
+        let effectiveStatus: String = {
+            if snap?.enabled == false { return "offline" }
+            if (snap?.needsYouCount ?? 0) > 0 || snap?.status == "needs_you" { return "needs_you" }
+            if (snap?.runningCount ?? 0) > 0 || snap?.status == "running" || runtime?.status == "running" { return "running" }
+            return runtime?.status ?? snap?.status ?? "idle"
+        }()
 
         VStack(spacing: 0) {
             OrbisHeader {
                 EmptyView()
             } title: {
                 HStack(spacing: 10) {
-                    OrbisBotAvatarBadge(status: effectiveStatus, palette: palette, scheme: scheme, size: 38)
+                    OrbisBotAvatarBadge(status: effectiveStatus, palette: palette, scheme: scheme, agentKind: kind, size: 40)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(snap?.name ?? "Bot")
+                            Text(snap?.name ?? "Orbis Bot")
                                 .font(.orbisBody(.semibold))
                                 .foregroundStyle(palette.text)
                                 .lineLimit(1)
-                            Text(L10n.tr("总管"))
-                                .font(.orbisCaption(.semibold))
-                                .foregroundStyle(botAccent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(botAccent.opacity(0.13)))
-                                .lineLimit(1)
+                            if let kind, !kind.isEmpty {
+                                Text(AgentCatalog.botDisplayName(for: kind))
+                                    .font(.orbisCaption(.medium))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.accentSoft))
+                                    .lineLimit(1)
+                            }
                         }
                         if let runtime {
                             RuntimeStatusLabel(status: runtime.presentationStatus, title: runtime.presentationTitle)
@@ -171,49 +352,16 @@ struct OrbisBotTopBar: View {
                     }
                 }
             } trailing: {
-                HStack(spacing: 4) {
-                    if store.activeConnection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
-                        OrbisIconButton(
-                            symbol: wsState.isOpen ? "folder.fill" : "folder",
-                            label: L10n.tr("共享工作区"),
-                            tint: wsState.isOpen ? botAccent : nil
-                        ) {
-                            wsState.toggle()
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if wsState.hasUnreadTurnBadge && !wsState.isOpen {
-                                Circle()
-                                    .fill(botAccent)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: -8, y: 8)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .accessibilityIdentifier("orbis-bot-shared-workspace")
-                    }
-                    if let onHistory {
-                        OrbisIconButton(symbol: "clock.arrow.circlepath", label: L10n.tr("历史与分支"), action: onHistory)
-                    }
-                    OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
-                        .accessibilityIdentifier("orbis-bot-downloads")
-                    OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), tint: botAccent, action: onOpenSettings)
-                        .disabled(store.connection != .secured)
-                        .accessibilityIdentifier("orbis-bot-settings")
-                }
+                OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
+                    .disabled(store.connection != .secured)
+                    .accessibilityIdentifier("orbis-bot-settings")
             }
 
             Rectangle()
-                .fill(botAccent.opacity(0.14))
+                .fill(palette.outline)
                 .frame(height: 1)
         }
-        .background(
-            LinearGradient(
-                colors: [botAccent.opacity(0.09), botAccent.opacity(0.025)],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea(edges: .top)
-        )
+        .background(palette.base.ignoresSafeArea(edges: .top))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-topbar")
     }
@@ -235,7 +383,6 @@ struct OrbisBotTaskStrip: View {
             EmptyView()
         } else {
             let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-            let botAccent = orbisBotAccent(scheme)
             let needsYou = snap?.needsYouCount ?? 0
             let activeCount = items.filter { $0.status == "running" || $0.status == "needs_you" }.count
             let finishedCount = items.filter { $0.status == "completed" || $0.status == "failed" }.count
@@ -278,7 +425,7 @@ struct OrbisBotTaskStrip: View {
                         } label: {
                             Text(L10n.tr("清理已完成"))
                                 .font(.orbisCaption(.medium))
-                                .foregroundStyle(botAccent)
+                                .foregroundStyle(palette.accent)
                                 .padding(.horizontal, 8)
                                 .frame(minHeight: 36)
                         }
@@ -365,7 +512,7 @@ struct OrbisBotTaskStrip: View {
             .neuSurface(inset: false, radius: 14, intensity: 0.45)
             .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(botAccent.opacity(0.22), lineWidth: 1)
+                    .strokeBorder(needsYou > 0 ? palette.warning.opacity(0.42) : palette.outline, lineWidth: 1)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -419,8 +566,6 @@ struct OrbisBotWorkspaceView: View {
                            OrbisBotTopBar(
                                store: store,
                                runtime: rt,
-                               onHistory: onHistory,
-                               onDownloads: onDownloads,
                                onOpenSettings: {
                                    store.refreshHostBot()
                                    settingsOpen = true
@@ -497,7 +642,6 @@ struct OrbisBotWorkspaceView: View {
 
     @ViewBuilder
     private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
-        let botAccent = orbisBotAccent(scheme)
         let autoWakePending = store.connection == .secured && snap?.enabled == true &&
             (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil &&
             store.botError == nil && autoWokenSessionId != snap?.sessionId
@@ -514,8 +658,6 @@ struct OrbisBotWorkspaceView: View {
             OrbisBotTopBar(
                 store: store,
                 runtime: nil,
-                onHistory: nil,
-                onDownloads: onDownloads,
                 onOpenSettings: {
                     store.refreshHostBot()
                     settingsOpen = true
@@ -526,14 +668,14 @@ struct OrbisBotWorkspaceView: View {
             Spacer(minLength: 24)
             VStack(spacing: 14) {
                 if waking {
-                    OrbisBotAvatarBadge(status: "running", palette: palette, scheme: scheme, size: 60)
-                    ProgressView().tint(botAccent)
+                    OrbisBotAvatarBadge(status: "running", palette: palette, scheme: scheme, agentKind: snap?.agentKind, size: 68)
+                    ProgressView().tint(palette.accent)
                     Text(L10n.tr("正在唤醒 {0}…", snap?.name ?? "Bot"))
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
                         .multilineTextAlignment(.center)
                 } else if let err = store.botError, !err.isEmpty {
-                    OrbisBotAvatarBadge(status: "failed", palette: palette, scheme: scheme, size: 60)
+                    OrbisBotAvatarBadge(status: "failed", palette: palette, scheme: scheme, agentKind: snap?.agentKind, size: 68)
                     Text(err)
                         .font(.orbisBody())
                         .foregroundStyle(palette.error)
@@ -545,7 +687,7 @@ struct OrbisBotWorkspaceView: View {
                     } label: {
                         Text(L10n.tr("重试"))
                             .font(.orbisLabel(.semibold))
-                            .foregroundStyle(botAccent)
+                            .foregroundStyle(palette.accent)
                             .padding(.horizontal, 20)
                             .frame(minHeight: 44)
                             .neuSurface(inset: false, radius: OrbisRadius.control)
@@ -554,7 +696,7 @@ struct OrbisBotWorkspaceView: View {
                     .disabled(store.connection != .secured || store.botBusy)
                     .accessibilityIdentifier("orbis-bot-wake-retry")
                 } else {
-                    OrbisBotAvatarBadge(status: "idle", palette: palette, scheme: scheme, size: 64)
+                    OrbisBotAvatarBadge(status: "idle", palette: palette, scheme: scheme, agentKind: snap?.agentKind, size: 72)
                     VStack(spacing: 4) {
                         Text(snap?.name ?? "Orbis Bot")
                             .font(.orbisTitle())
@@ -578,7 +720,7 @@ struct OrbisBotWorkspaceView: View {
                                         .neuSurface(inset: false, radius: 14, intensity: 0.35)
                                         .overlay {
                                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .strokeBorder(botAccent.opacity(0.16), lineWidth: 1)
+                                                .strokeBorder(palette.outline, lineWidth: 1)
                                         }
                                 }
                                 .buttonStyle(.plain)
@@ -591,56 +733,37 @@ struct OrbisBotWorkspaceView: View {
             .padding(.horizontal, 28)
             Spacer(minLength: 24)
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(L10n.tr("向 {0} 交代任务或提问…", snap?.name ?? "Bot"), text: $coldInput, axis: .vertical)
-                    .lineLimit(1...5)
-                    .font(.orbisBody())
-                    .focused($coldFocused)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 48)
-                    .orbisField(focused: coldFocused)
-                    .disabled(store.connection != .secured || store.botBusy)
-                    .accessibilityIdentifier("orbis-bot-cold-input")
+            VStack(spacing: 0) {
+                Rectangle().fill(palette.outline).frame(height: 1)
+                HStack(alignment: .bottom, spacing: 8) {
+                    TextField(L10n.tr("向 {0} 交代任务或提问…", snap?.name ?? "Bot"), text: $coldInput, axis: .vertical)
+                        .lineLimit(1...5)
+                        .font(.orbisBody())
+                        .focused($coldFocused)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .frame(minHeight: 48)
+                        .orbisField(focused: coldFocused)
+                        .disabled(store.connection != .secured || store.botBusy)
+                        .accessibilityIdentifier("orbis-bot-cold-input")
 
-                OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: botAccent) {
-                    let prompt = trimmed
-                    guard !prompt.isEmpty else { return }
-                    coldInput = ""
-                    sendColdPrompt(prompt)
+                    OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: palette.accent) {
+                        let prompt = trimmed
+                        guard !prompt.isEmpty else { return }
+                        coldInput = ""
+                        sendColdPrompt(prompt)
+                    }
+                    .disabled(!canSend)
+                    .accessibilityIdentifier("orbis-bot-cold-send")
                 }
-                .disabled(!canSend)
-                .accessibilityIdentifier("orbis-bot-cold-send")
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 12)
-            .background(
-                UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                    .fill(palette.base)
-                    .overlay {
-                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                            .fill(botAccent.opacity(0.055))
-                    }
-                    .overlay(alignment: .top) {
-                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                            .strokeBorder(botAccent.opacity(0.16), lineWidth: 1)
-                    }
-                    .ignoresSafeArea(edges: .bottom)
-            )
+            .background(palette.base.ignoresSafeArea(edges: .bottom))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            ZStack {
-                palette.base
-                LinearGradient(
-                    colors: [botAccent.opacity(0.055), Color.clear],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .ignoresSafeArea()
-        )
+        .background(palette.base.ignoresSafeArea())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-workspace")
     }
@@ -659,7 +782,6 @@ struct OrbisBotSettingsSheet: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let botAccent = orbisBotAccent(scheme)
         let snap = store.botSnapshot
         VStack(spacing: 16) {
             HStack {
@@ -680,7 +802,7 @@ struct OrbisBotSettingsSheet: View {
                                             AgentEmblem(kind: kind, size: 16, recessed: false)
                                             Text(AgentCatalog.botDisplayName(for: kind))
                                                 .font(.orbisLabel(selectedAgent == kind ? .semibold : .regular))
-                                                .foregroundStyle(selectedAgent == kind ? botAccent : palette.secondary)
+                                                .foregroundStyle(selectedAgent == kind ? palette.accent : palette.secondary)
                                         }
                                         .padding(.horizontal, 14)
                                         .frame(minHeight: 44)
@@ -714,7 +836,7 @@ struct OrbisBotSettingsSheet: View {
                             pendingSaveFromRevision = rev
                             store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText)
                         } label: {
-                            Text(L10n.tr("保存")).font(.orbisLabel(.semibold)).foregroundStyle(botAccent)
+                            Text(L10n.tr("保存")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
                         }
                         .buttonStyle(.plain)

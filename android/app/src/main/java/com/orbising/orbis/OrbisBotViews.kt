@@ -1,7 +1,11 @@
 package com.orbising.orbis
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,10 +35,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -45,32 +56,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import com.orbising.orbis.NeumorphDialog as AlertDialog
 import com.orbising.orbis.OrbisActionIcon as Icon
 
-/** Distinct concierge accent for Orbis Bot, separate from per-CLI coding agent accents. */
-internal fun orbisBotAccent(darkTheme: Boolean): Color =
-    if (darkTheme) Color(0xFFA3A7FF) else Color(0xFF4A43A8)
+/** Uses Orbis's native Mist / Sage ceramic accent instead of a clashing purple tint. */
+@Composable
+internal fun rememberOrbisBotAccent(): Color = LocalOrbisPalette.current.accent
 
 @Composable
-internal fun rememberOrbisBotAccent(): Color = orbisBotAccent(LocalOrbisDarkTheme.current)
-
-@Composable
-internal fun OrbisBotTheme(brand: AgentBrand, content: @Composable () -> Unit) {
-    val dark = LocalOrbisDarkTheme.current
-    val botAccent = orbisBotAccent(dark)
-    AgentTheme(brand) {
-        val colors = MaterialTheme.colorScheme
-        MaterialTheme(
-            colorScheme = colors.copy(
-                primary = botAccent,
-                onPrimary = if (dark) Color(0xFF17192B) else Color.White,
-                primaryContainer = lerp(colors.surface, botAccent, 0.14f),
-                onPrimaryContainer = botAccent,
-            ),
-            content = content,
-        )
-    }
+internal fun OrbisBotTheme(
+    @Suppress("UNUSED_PARAMETER") brand: AgentBrand,
+    content: @Composable () -> Unit,
+) {
+    OrbisMaterialTheme(content = content)
 }
 
 internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
@@ -79,6 +80,32 @@ internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
     if (snap.runningCount > 0) return L10n.tr("在途任务 {0} 项", snap.runningCount)
     if (snap.status == "running") return L10n.tr("运行中")
     return snap.agentKind?.takeIf(String::isNotBlank)?.let(AgentCatalog::botDisplayName) ?: L10n.tr("空闲")
+}
+
+private fun normalizeBotPersona(agentKind: String?): String = when (agentKind?.trim()) {
+    "claude" -> "claude"
+    "codex", "codexDesktop" -> "codex"
+    "pi" -> "pi"
+    "dsh", "dshDesktop" -> "dsh"
+    "opencode" -> "opencode"
+    "hermes" -> "hermes"
+    "agy" -> "agy"
+    else -> "default"
+}
+
+private fun personaEyeColor(persona: String, dark: Boolean, sage: Boolean): Color = when (persona) {
+    "claude" -> Color(0xFFF6C49E)
+    "codex" -> Color(0xFF8BE4D4)
+    "pi" -> Color(0xFFF2B6DC)
+    "dsh" -> Color(0xFFA0C4FF)
+    "opencode" -> Color(0xFFC6BEFF)
+    "hermes" -> Color(0xFFF4DE98)
+    "agy" -> Color(0xFFA4CCFF)
+    else -> if (sage) {
+        if (dark) Color(0xFFC2F0D5) else Color(0xFFA8E6B8)
+    } else {
+        if (dark) Color(0xFFC4DCF5) else Color(0xFF9AD2FF)
+    }
 }
 
 @Composable
@@ -98,55 +125,316 @@ internal fun OrbisBotStatusDot(status: String, palette: OrbisPalette) {
     }
 }
 
+/**
+ * Boxy ceramic Orbis Bot mascot that adapts its headgear, micro-emblem, and visor tint
+ * to the backing agent engine while staying faithful to Orbis's calm Mist/Sage palette.
+ */
 @Composable
 internal fun OrbisBotAvatarBadge(
     status: String,
     palette: OrbisPalette,
     size: Dp = 38.dp,
+    agentKind: String? = null,
     modifier: Modifier = Modifier,
 ) {
-    val botAccent = rememberOrbisBotAccent()
-    val dotColor = when (status) {
-        "needs_you" -> palette.warning
-        "running", "completed" -> palette.success
-        "failed" -> palette.danger
-        else -> botAccent.copy(alpha = 0.65f)
+    val dark = LocalOrbisDarkTheme.current
+    val sage = AppAppearance.material == OrbisMaterial.Sage
+    val persona = remember(agentKind) { normalizeBotPersona(agentKind) }
+    val brandAccent = if (persona == "default") palette.accent else agentBrand(agentKind).accent()
+    val isOffline = status == "offline"
+    val isRunning = status == "running"
+    val isNeedsYou = status == "needs_you"
+    val isFailed = status == "failed"
+
+    val accentCol = when {
+        isNeedsYou -> palette.warning
+        isFailed -> palette.danger
+        isOffline -> palette.faint
+        else -> brandAccent
     }
-    val shape = RoundedCornerShape(size * 0.32f)
-    Box(modifier.size(size), contentAlignment = Alignment.Center) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(shape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(
-                            botAccent.copy(alpha = 0.20f),
-                            botAccent.copy(alpha = 0.09f),
-                        ),
-                    ),
-                )
-                .border(1.dp, botAccent.copy(alpha = 0.30f), shape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                OrbisSymbols.Bot,
-                contentDescription = null,
-                tint = botAccent,
-                modifier = Modifier.size(size * 0.56f),
-            )
-        }
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .offset(x = 2.dp, y = 2.dp)
-                .size(12.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(2.dp)
-                .clip(CircleShape)
-                .background(dotColor),
+    val eyeCol = when {
+        isNeedsYou -> if (dark) Color(0xFFF5CC7D) else Color(0xFFF5B841)
+        isFailed -> palette.danger
+        isOffline -> palette.faint
+        else -> personaEyeColor(persona, dark, sage)
+    }
+
+    val motion = android.animation.ValueAnimator.areAnimatorsEnabled()
+    val bobY = if (motion && !isOffline) {
+        val transition = rememberInfiniteTransition(label = "bot-mascot-bob")
+        val anim by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = if (isRunning || isNeedsYou) -1.2f else -0.5f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(if (isRunning || isNeedsYou) 420 else 1500),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "bot-mascot-bob-y",
         )
+        anim
+    } else 0f
+
+    val bodyTop = if (sage) {
+        if (dark) Color(0xFF455054) else Color(0xFFF4F8F2)
+    } else {
+        if (dark) Color(0xFF3C4352) else Color(0xFFF7F9FD)
+    }
+    val bodyBottom = if (sage) {
+        if (dark) Color(0xFF323B3E) else Color(0xFFD5E0D4)
+    } else {
+        if (dark) Color(0xFF292E39) else Color(0xFFDCE3EF)
+    }
+    val bodyBorder = if (sage) {
+        if (dark) Color(0xFF586669) else Color(0xFFB8C7B6)
+    } else {
+        if (dark) Color(0xFF4F586B) else Color(0xFFBCC7D9)
+    }
+    val armColor = if (sage) {
+        if (dark) Color(0xFF3F4A4E) else Color(0xFFC8D6C7)
+    } else {
+        if (dark) Color(0xFF353C4A) else Color(0xFFCDD7E8)
+    }
+    val screenBg = if (sage) {
+        if (dark) Color(0xFF151C19) else Color(0xFF1F2E25)
+    } else {
+        if (dark) Color(0xFF131720) else Color(0xFF1E2736)
+    }
+    val screenBorder = if (sage) {
+        if (dark) Color(0xFF2B3632) else Color(0xFF33473A)
+    } else {
+        if (dark) Color(0xFF272E3D) else Color(0xFF323F54)
+    }
+
+    Canvas(modifier.size(size)) {
+        val s = minOf(this.size.width, this.size.height) / 48f
+        withTransform({
+            scale(s, s, pivot = Offset.Zero)
+        }) {
+            // Subtle shadow
+            drawOval(
+                color = if (dark) Color(0x55000000) else Color(0x222A3344),
+                topLeft = Offset(13f, 41.4f),
+                size = Size(22f, 3.2f),
+            )
+
+            withTransform({
+                translate(24f, 27f + bobY * 1.6f)
+                if (isOffline) rotate(-3f, pivot = Offset.Zero)
+            }) {
+                // 1. Persona headgear
+                drawBotHeadgear(persona, accentCol, bodyBorder, isOffline)
+
+                // 1b. Hermes shoulder wings
+                if (persona == "hermes") {
+                    for (side in listOf(-1f, 1f)) {
+                        withTransform({
+                            translate(side * 13.8f, -6.8f)
+                            rotate(side * (-12f - bobY * 8f), pivot = Offset.Zero)
+                        }) {
+                            drawRoundRect(
+                                color = accentCol,
+                                topLeft = Offset(if (side > 0) -0.5f else -6.3f, -2.8f),
+                                size = Size(6.8f, 2.9f),
+                                cornerRadius = CornerRadius(1.1f, 1.1f),
+                            )
+                            drawRoundRect(
+                                color = accentCol.copy(alpha = 0.85f),
+                                topLeft = Offset(if (side > 0) -0.5f else -4.8f, 0.2f),
+                                size = Size(5.3f, 2.4f),
+                                cornerRadius = CornerRadius(1.0f, 1.0f),
+                            )
+                        }
+                    }
+                }
+
+                // 2. Stubby boxy arms
+                drawRoundRect(
+                    color = armColor,
+                    topLeft = Offset(-17.4f, 0f),
+                    size = Size(4.2f, 8.6f),
+                    cornerRadius = CornerRadius(1.8f, 1.8f),
+                )
+                drawRoundRect(
+                    color = armColor,
+                    topLeft = Offset(13.2f, 0f),
+                    size = Size(4.2f, 8.6f),
+                    cornerRadius = CornerRadius(1.8f, 1.8f),
+                )
+
+                // 3. Tiny boxy feet
+                drawRoundRect(
+                    color = armColor,
+                    topLeft = Offset(-9.5f, 11.2f),
+                    size = Size(6.2f, 3.6f),
+                    cornerRadius = CornerRadius(1.2f, 1.2f),
+                )
+                drawRoundRect(
+                    color = armColor,
+                    topLeft = Offset(3.3f, 11.2f),
+                    size = Size(6.2f, 3.6f),
+                    cornerRadius = CornerRadius(1.2f, 1.2f),
+                )
+
+                // 4. Ceramic boxy chassis
+                drawRoundRect(
+                    brush = Brush.verticalGradient(listOf(bodyTop, bodyBottom), startY = -14f, endY = 13f),
+                    topLeft = Offset(-14f, -14f),
+                    size = Size(28f, 26.5f),
+                    cornerRadius = CornerRadius(5.5f, 5.5f),
+                )
+                drawRoundRect(
+                    color = bodyBorder,
+                    topLeft = Offset(-14f, -14f),
+                    size = Size(28f, 26.5f),
+                    cornerRadius = CornerRadius(5.5f, 5.5f),
+                    style = Stroke(width = 1.25f),
+                )
+
+                // Top bevel highlight
+                drawLine(
+                    color = if (dark) Color(0x22FFFFFF) else Color(0xD9FFFFFF),
+                    start = Offset(-9.5f, -12.6f),
+                    end = Offset(9.5f, -12.6f),
+                    strokeWidth = 1.1f,
+                    cap = StrokeCap.Round,
+                )
+
+                // 5. Recessed dark visor
+                drawRoundRect(
+                    color = screenBg,
+                    topLeft = Offset(-10.6f, -9.6f),
+                    size = Size(21.2f, 16.4f),
+                    cornerRadius = CornerRadius(3.2f, 3.2f),
+                )
+                drawRoundRect(
+                    color = screenBorder,
+                    topLeft = Offset(-10.6f, -9.6f),
+                    size = Size(21.2f, 16.4f),
+                    cornerRadius = CornerRadius(3.2f, 3.2f),
+                    style = Stroke(width = 1.0f),
+                )
+
+                // 5b. Codex brow bar / DSH side vents
+                if (persona == "codex") {
+                    drawRoundRect(
+                        color = accentCol.copy(alpha = if (isOffline) 0.35f else 0.85f),
+                        topLeft = Offset(-6.5f, -11.9f),
+                        size = Size(13f, 1.4f),
+                        cornerRadius = CornerRadius(0.7f, 0.7f),
+                    )
+                } else if (persona == "dsh") {
+                    val ventColor = accentCol.copy(alpha = if (isOffline) 0.3f else 0.75f)
+                    drawRoundRect(ventColor, Offset(-12.9f, -4f), Size(1.4f, 3.2f), CornerRadius(0.6f, 0.6f))
+                    drawRoundRect(ventColor, Offset(-12.9f, 0.2f), Size(1.4f, 3.2f), CornerRadius(0.6f, 0.6f))
+                    drawRoundRect(ventColor, Offset(11.5f, -4f), Size(1.4f, 3.2f), CornerRadius(0.6f, 0.6f))
+                    drawRoundRect(ventColor, Offset(11.5f, 0.2f), Size(1.4f, 3.2f), CornerRadius(0.6f, 0.6f))
+                }
+
+                // 6. Deadpan expressive face
+                if (isOffline) {
+                    drawRoundRect(eyeCol, Offset(-6.8f, -2.2f), Size(4.2f, 1.5f), CornerRadius(0.7f, 0.7f))
+                    drawRoundRect(eyeCol, Offset(2.6f, -2.2f), Size(4.2f, 1.5f), CornerRadius(0.7f, 0.7f))
+                } else {
+                    drawRoundRect(eyeCol, Offset(-6.4f, -4.3f), Size(3.6f, 4.2f), CornerRadius(1.0f, 1.0f))
+                    drawRoundRect(eyeCol, Offset(2.8f, -4.3f), Size(3.6f, 4.2f), CornerRadius(1.0f, 1.0f))
+                }
+
+                if (isNeedsYou) {
+                    drawCircle(color = eyeCol, radius = 1.5f, center = Offset(0f, 3.0f), style = Stroke(width = 1.45f))
+                } else {
+                    drawLine(
+                        color = eyeCol,
+                        start = Offset(-2.6f, 3.1f),
+                        end = Offset(2.6f, 3.1f),
+                        strokeWidth = 1.45f,
+                        cap = StrokeCap.Round,
+                    )
+                }
+
+                // Chin power LED tinted by persona/status
+                drawCircle(
+                    color = accentCol,
+                    radius = 1.25f,
+                    center = Offset(9.8f, 9.6f),
+                )
+            }
+        }
+    }
+}
+
+private fun DrawScope.drawBotHeadgear(
+    persona: String,
+    accentCol: Color,
+    bodyBorder: Color,
+    isOffline: Boolean,
+) {
+    when (persona) {
+        "claude" -> {
+            drawLine(bodyBorder, Offset(0f, -13.5f), Offset(0f, -19.5f), strokeWidth = 1.9f, cap = StrokeCap.Round)
+            if (!isOffline) drawCircle(accentCol.copy(alpha = 0.22f), radius = 4.6f, center = Offset(0f, -19.5f))
+            for (i in 0 until 4) {
+                val ang = i * PI / 4.0
+                val r = if (i % 2 == 0) 3.5f else 2.7f
+                val dx = (cos(ang) * r).toFloat()
+                val dy = (sin(ang) * r).toFloat()
+                drawLine(accentCol, Offset(-dx, -19.5f - dy), Offset(dx, -19.5f + dy), strokeWidth = 1.6f, cap = StrokeCap.Round)
+            }
+            drawCircle(accentCol, radius = 1.3f, center = Offset(0f, -19.5f))
+        }
+        "codex" -> {
+            for (bx in listOf(-6.2f, 6.2f)) {
+                drawLine(bodyBorder, Offset(bx, -13.5f), Offset(bx, -18.8f), strokeWidth = 1.8f, cap = StrokeCap.Round)
+                if (!isOffline) drawCircle(accentCol.copy(alpha = 0.20f), radius = 3.2f, center = Offset(bx, -18.8f))
+                drawRoundRect(accentCol, Offset(bx - 1.8f, -20.6f), Size(3.6f, 3.6f), CornerRadius(1.0f, 1.0f))
+            }
+        }
+        "pi" -> {
+            drawLine(accentCol, Offset(-3.2f, -13.6f), Offset(-3.2f, -18.2f), strokeWidth = 2.0f, cap = StrokeCap.Round)
+            drawLine(accentCol, Offset(3.2f, -13.6f), Offset(3.2f, -18.2f), strokeWidth = 2.0f, cap = StrokeCap.Round)
+            drawLine(accentCol, Offset(-6.8f, -18.4f), Offset(6.8f, -18.4f), strokeWidth = 2.4f, cap = StrokeCap.Round)
+        }
+        "dsh" -> {
+            drawLine(bodyBorder, Offset(0f, -13.5f), Offset(0f, -18.2f), strokeWidth = 1.9f, cap = StrokeCap.Round)
+            val fin = Path().apply {
+                moveTo(0f, -17.6f)
+                quadraticTo(-2.6f, -18.6f, -5.0f, -21.4f)
+                quadraticTo(-2.0f, -21.1f, 0f, -19.5f)
+                quadraticTo(2.0f, -21.1f, 5.0f, -21.4f)
+                quadraticTo(2.6f, -18.6f, 0f, -17.6f)
+                close()
+            }
+            drawPath(fin, color = accentCol)
+        }
+        "opencode" -> {
+            val left = Path().apply {
+                moveTo(-5.6f, -13.5f); lineTo(-5.6f, -18.2f); lineTo(-2.6f, -18.2f)
+            }
+            val right = Path().apply {
+                moveTo(5.6f, -13.5f); lineTo(5.6f, -18.2f); lineTo(2.6f, -18.2f)
+            }
+            drawPath(left, bodyBorder, style = Stroke(width = 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawPath(right, bodyBorder, style = Stroke(width = 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            if (!isOffline) drawCircle(accentCol.copy(alpha = 0.22f), radius = 3.5f, center = Offset(0f, -18.2f))
+            drawRoundRect(accentCol, Offset(-1.9f, -20.1f), Size(3.8f, 3.8f), CornerRadius(1.0f, 1.0f))
+        }
+        "hermes" -> {
+            drawLine(bodyBorder, Offset(0f, -13.5f), Offset(0f, -18.8f), strokeWidth = 1.8f, cap = StrokeCap.Round)
+            val diamond = Path().apply {
+                moveTo(0f, -21.6f); lineTo(2.4f, -18.8f); lineTo(0f, -16.4f); lineTo(-2.4f, -18.8f); close()
+            }
+            drawPath(diamond, color = accentCol)
+        }
+        "agy" -> {
+            if (!isOffline) {
+                drawRoundRect(accentCol.copy(alpha = 0.22f), Offset(-7.2f, -21.0f), Size(14.4f, 4.8f), CornerRadius(2.4f, 2.4f))
+            }
+            drawRoundRect(accentCol, Offset(-5.8f, -19.8f), Size(11.6f, 2.4f), CornerRadius(1.2f, 1.2f))
+        }
+        else -> {
+            drawLine(bodyBorder, Offset(0f, -13.5f), Offset(0f, -19.5f), strokeWidth = 2.0f, cap = StrokeCap.Round)
+            if (!isOffline) drawCircle(accentCol.copy(alpha = 0.22f), radius = 4.2f, center = Offset(0f, -19.5f))
+            drawCircle(accentCol, radius = 2.3f, center = Offset(0f, -19.5f))
+        }
     }
 }
 
@@ -158,34 +446,23 @@ internal fun OrbisBotTopBar(
     modelLabel: String? = null,
     thinkingLevel: String? = null,
     isChatSyncing: Boolean = false,
-    sharedWorkspaceOpen: Boolean = false,
-    sharedWorkspaceUnreadBadge: Boolean = false,
-    onToggleSharedWorkspace: (() -> Unit)? = null,
-    onOpenHistory: (() -> Unit)? = null,
-    onOpenDownloads: () -> Unit = {},
-    activeDownloadCount: Int = 0,
-    downloadModifier: Modifier = Modifier,
     onOpenModelConfig: (() -> Unit)? = null,
     onOpenBotSettings: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    val botAccent = rememberOrbisBotAccent()
     val snap = state.botSnapshot
     val agentKind = snap?.agentKind ?: runtime?.agentKind
-    val brand = agentBrand(agentKind)
-    val effectiveStatus = snap?.status ?: runtime?.status ?: "idle"
+    val effectiveStatus = when {
+        snap?.enabled == false -> "offline"
+        (snap?.needsYouCount ?: 0) > 0 || snap?.status == "needs_you" -> "needs_you"
+        (snap?.runningCount ?: 0) > 0 || snap?.status == "running" || runtime?.status == "running" -> "running"
+        else -> runtime?.status ?: snap?.status ?: "idle"
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        botAccent.copy(alpha = 0.09f),
-                        botAccent.copy(alpha = 0.025f),
-                    ),
-                ),
-            ),
+            .background(palette.material.base),
     ) {
         TopAppBar(
             colors = TopAppBarDefaults.topAppBarColors(
@@ -209,31 +486,38 @@ internal fun OrbisBotTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    OrbisBotAvatarBadge(status = effectiveStatus, palette = palette, size = 38.dp)
+                    OrbisBotAvatarBadge(
+                        status = effectiveStatus,
+                        palette = palette,
+                        size = 40.dp,
+                        agentKind = agentKind,
+                    )
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                snap?.name ?: "Bot",
+                                snap?.name ?: "Orbis Bot",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.ink,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                L10n.tr("总管"),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = botAccent,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(botAccent.copy(alpha = 0.13f))
-                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                                maxLines = 1,
-                            )
+                            if (!agentKind.isNullOrBlank()) {
+                                Text(
+                                    AgentCatalog.botDisplayName(agentKind),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.accent,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(palette.accentSoft)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                    maxLines = 1,
+                                )
+                            }
                         }
                         if (runtime != null) {
                             ChatRuntimeStatus(
@@ -257,53 +541,18 @@ internal fun OrbisBotTopBar(
                 }
             },
             actions = {
-                if (state.supportsSharedWorkspace && onToggleSharedWorkspace != null) {
-                    Box {
-                        NeumorphIconButton(
-                            onClick = onToggleSharedWorkspace,
-                            icon = if (sharedWorkspaceOpen) OrbisSymbols.FolderFill else OrbisSymbols.Folder,
-                            contentDescription = L10n.tr("共享工作区"),
-                            tint = if (sharedWorkspaceOpen) botAccent else null,
-                            size = 40.dp,
-                        )
-                        if (sharedWorkspaceUnreadBadge && !sharedWorkspaceOpen) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(top = 8.dp, end = 8.dp)
-                                    .size(8.dp)
-                                    .background(botAccent, CircleShape),
-                            )
-                        }
-                    }
-                }
-                if (onOpenHistory != null) {
-                    NeumorphIconButton(
-                        onClick = onOpenHistory,
-                        icon = OrbisSymbols.History,
-                        contentDescription = L10n.tr("历史与分支"),
-                        size = 40.dp,
-                    )
-                }
-                DownloadStatusButton(
-                    activeCount = activeDownloadCount,
-                    enabled = state.hostId != null,
-                    onClick = onOpenDownloads,
-                    modifier = downloadModifier.testTag("orbis-bot-downloads"),
-                )
                 NeumorphIconButton(
                     onClick = onOpenBotSettings,
                     icon = OrbisSymbols.Tune,
                     contentDescription = L10n.tr("Bot 设置"),
                     enabled = state.e2eReady,
-                    tint = botAccent,
                     size = 40.dp,
                     modifier = Modifier.testTag("orbis-bot-settings"),
                 )
             },
         )
 
-        HorizontalDivider(thickness = 1.dp, color = botAccent.copy(alpha = 0.14f))
+        HorizontalDivider(thickness = 1.dp, color = palette.hairline)
     }
 }
 
@@ -320,7 +569,6 @@ internal fun OrbisBotTaskStrip(
     if (items.isEmpty()) return
 
     val palette = LocalOrbisPalette.current
-    val botAccent = rememberOrbisBotAccent()
     var expanded by rememberSaveable { mutableStateOf(snap.needsYouCount > 0) }
     var lastNeedsYou by rememberSaveable { mutableIntStateOf(snap.needsYouCount) }
     LaunchedEffect(snap.needsYouCount) {
@@ -342,12 +590,13 @@ internal fun OrbisBotTaskStrip(
         animationSpec = androidx.compose.animation.core.tween(InteractionMotion.duration(InteractionMotion.Collapse)),
         label = "bot-task-strip-chevron",
     )
+    val stripBorder = if (snap.needsYouCount > 0) palette.warning.copy(alpha = 0.42f) else palette.hairline
 
     NeumorphSurface(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .border(1.dp, botAccent.copy(alpha = 0.22f), RoundedCornerShape(14.dp))
+            .border(1.dp, stripBorder, RoundedCornerShape(14.dp))
             .testTag("orbis-bot-task-strip"),
         shape = RoundedCornerShape(14.dp),
         shadowScale = 0.35f,
@@ -398,7 +647,7 @@ internal fun OrbisBotTaskStrip(
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                             .testTag("orbis-bot-clear-completed"),
                         style = MaterialTheme.typography.labelMedium,
-                        color = botAccent,
+                        color = palette.accent,
                         maxLines = 1,
                     )
                 }
@@ -501,11 +750,10 @@ internal fun OrbisBotWorkspaceScreen(
     onFirstDraftSend: () -> Unit = {},
     onAbandonLaunch: (String) -> Unit = {},
     onOpenBotSettings: () -> Unit,
-    onOpenDownloads: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onOpenDownloads: () -> Unit,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    val botAccent = rememberOrbisBotAccent()
     val snap = state.botSnapshot
     var autoWokenSessionKey by rememberSaveable(state.hostId) { mutableStateOf<String?>(null) }
     var coldInput by rememberSaveable(state.hostId) { mutableStateOf("") }
@@ -547,9 +795,6 @@ internal fun OrbisBotWorkspaceScreen(
         return
     }
 
-    val activeDownloadCount = remember(state.downloads) {
-        state.downloads.values.count { it.status == "queued" || it.status == "downloading" }
-    }
     val autoWakePending = state.e2eReady && snap?.enabled == true && !snap.sessionId.isNullOrBlank() &&
         activeBotRuntime == null && state.botError == null && autoWokenSessionKey != snap.sessionId
     val waking = state.botBusy || autoWakePending
@@ -562,19 +807,15 @@ internal fun OrbisBotWorkspaceScreen(
         model.openHostBot(trimmed)
     }
 
-    val dockShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-    val dockColor = lerp(MaterialTheme.colorScheme.surface, botAccent, 0.055f)
-
     OrbisBotTheme(agentBrand(snap?.agentKind)) {
         Scaffold(
             modifier = Modifier.fillMaxSize().testTag("orbis-bot-workspace"),
+            containerColor = palette.material.base,
             topBar = {
                 Column {
                     OrbisBotTopBar(
                         state = state,
                         runtime = null,
-                        onOpenDownloads = onOpenDownloads,
-                        activeDownloadCount = activeDownloadCount,
                         onOpenBotSettings = onOpenBotSettings,
                     )
                     OrbisBotTaskStrip(
@@ -588,37 +829,38 @@ internal fun OrbisBotWorkspaceScreen(
             bottomBar = {
                 Surface(
                     modifier = Modifier.imePadding(),
-                    shape = dockShape,
-                    color = dockColor,
-                    border = BorderStroke(1.dp, botAccent.copy(alpha = 0.16f)),
+                    color = MaterialTheme.colorScheme.surface,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        NeumorphTextField(
-                            value = coldInput,
-                            onValueChange = { coldInput = it },
-                            modifier = Modifier.weight(1f).testTag("orbis-bot-cold-input"),
-                            placeholder = { Text(L10n.tr("向 {0} 交代任务或提问…", snap?.name ?: "Bot")) },
-                            minLines = 1,
-                            maxLines = 5,
-                            enabled = state.e2eReady && !state.botBusy,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { sendColdMessage() }),
-                        )
-                        NeumorphIconButton(
-                            onClick = { sendColdMessage() },
-                            icon = OrbisSymbols.ArrowUpward,
-                            contentDescription = L10n.tr("发送"),
-                            enabled = canSendCold,
-                            tint = if (canSendCold) botAccent else palette.faint,
-                            modifier = Modifier.padding(bottom = 4.dp).testTag("orbis-bot-cold-send"),
-                        )
+                    Column {
+                        HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            NeumorphTextField(
+                                value = coldInput,
+                                onValueChange = { coldInput = it },
+                                modifier = Modifier.weight(1f).testTag("orbis-bot-cold-input"),
+                                placeholder = { Text(L10n.tr("向 {0} 交代任务或提问…", snap?.name ?: "Bot")) },
+                                minLines = 1,
+                                maxLines = 5,
+                                enabled = state.e2eReady && !state.botBusy,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { sendColdMessage() }),
+                            )
+                            NeumorphIconButton(
+                                onClick = { sendColdMessage() },
+                                icon = OrbisSymbols.ArrowUpward,
+                                contentDescription = L10n.tr("发送"),
+                                enabled = canSendCold,
+                                tint = if (canSendCold) palette.accent else palette.faint,
+                                modifier = Modifier.padding(bottom = 4.dp).testTag("orbis-bot-cold-send"),
+                            )
+                        }
                     }
                 }
             },
@@ -626,14 +868,6 @@ internal fun OrbisBotWorkspaceScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                botAccent.copy(alpha = 0.055f),
-                                Color.Transparent,
-                            ),
-                        ),
-                    )
                     .padding(innerPadding)
                     .padding(horizontal = 24.dp),
                 contentAlignment = Alignment.Center,
@@ -643,11 +877,16 @@ internal fun OrbisBotWorkspaceScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     if (waking) {
-                        OrbisBotAvatarBadge(status = "running", palette = palette, size = 60.dp)
+                        OrbisBotAvatarBadge(
+                            status = "running",
+                            palette = palette,
+                            size = 68.dp,
+                            agentKind = snap?.agentKind,
+                        )
                         CircularProgressIndicator(
                             modifier = Modifier.size(22.dp),
                             strokeWidth = 2.5.dp,
-                            color = botAccent,
+                            color = palette.accent,
                         )
                         Text(
                             L10n.tr("正在唤醒 {0}…", snap?.name ?: "Bot"),
@@ -657,7 +896,12 @@ internal fun OrbisBotWorkspaceScreen(
                             textAlign = TextAlign.Center,
                         )
                     } else if (!state.botError.isNullOrBlank()) {
-                        OrbisBotAvatarBadge(status = "failed", palette = palette, size = 60.dp)
+                        OrbisBotAvatarBadge(
+                            status = "failed",
+                            palette = palette,
+                            size = 68.dp,
+                            agentKind = snap?.agentKind,
+                        )
                         Text(
                             state.botError,
                             style = MaterialTheme.typography.bodyMedium,
@@ -673,7 +917,12 @@ internal fun OrbisBotWorkspaceScreen(
                             dismissOnClick = false,
                         )
                     } else {
-                        OrbisBotAvatarBadge(status = "idle", palette = palette, size = 64.dp)
+                        OrbisBotAvatarBadge(
+                            status = "idle",
+                            palette = palette,
+                            size = 72.dp,
+                            agentKind = snap?.agentKind,
+                        )
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -707,7 +956,7 @@ internal fun OrbisBotWorkspaceScreen(
                                     NeumorphSurface(
                                         modifier = Modifier
                                             .fillMaxWidth(0.88f)
-                                            .border(1.dp, botAccent.copy(alpha = 0.16f), RoundedCornerShape(14.dp)),
+                                            .border(1.dp, palette.hairline, RoundedCornerShape(14.dp)),
                                         shape = RoundedCornerShape(14.dp),
                                         shadowScale = 0.35f,
                                         onClick = { sendColdMessage(promptText) },
@@ -735,7 +984,6 @@ internal fun OrbisBotWorkspaceScreen(
 @Composable
 internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, onDismiss: () -> Unit) {
     val palette = LocalOrbisPalette.current
-    val botAccent = rememberOrbisBotAccent()
     val snap = state.botSnapshot
     var selectedAgent by rememberSaveable { mutableStateOf("") }
     var soulText by rememberSaveable { mutableStateOf("") }
@@ -805,7 +1053,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         AgentIcon(brand, Modifier.size(16.dp))
-                                        Text(AgentCatalog.botDisplayName(kind), style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
+                                        Text(AgentCatalog.botDisplayName(kind), style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) palette.accent else palette.muted)
                                     }
                                 }
                             }

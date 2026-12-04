@@ -208,7 +208,7 @@ struct ChatComposerView: View, Equatable {
     private var claudeComposer: Bool { kind == "claude" }
     private var kimiComposer: Bool { isKimiCode(kind: kind, id: runtime.runtimeId) }
     private var textOnly: Bool { kimiComposer || kind == "openclaw" }
-    private var accent: Color { isBotMainChat ? orbisBotAccent(scheme) : OrbisPalette(scheme).agent(kind) }
+    private var accent: Color { isBotMainChat ? OrbisPalette(scheme).accent : OrbisPalette(scheme).agent(kind) }
     /// PERF-12 / IOS-CHAT-01: typed text belongs to the editor subtree and persists without
     /// invalidating the transcript owner. A store-originated draft (command result, restored copy,
     /// launch) advances `draftRevision` and replaces it.
@@ -283,33 +283,50 @@ struct ChatComposerView: View, Equatable {
                     OrbisActionButton(title: deliveryTitle("steer"), tint: accent) { submit(delivery: "steer") }
                 }.padding(.horizontal, 16).padding(.top, 10)
             }
-            if !slash && !isBotMainChat {
-                // One line of session context between the transcript and the field: directory,
-                // branch, permissions. The path gives way first; the branch keeps its name.
-                HStack(spacing: 12) {
-                    HStack(spacing: 12) {
-                        Label(runtime.cwd, systemImage: "folder").lineLimit(1).truncationMode(.middle)
-                        OrbisMotionButton {
-                            guard actions.isCurrent else { return }
-                            ChatDebugProbes.advanceViewport()
-                            actions.refreshWorkingBranch()
-                        } label: {
-                            Label { Text(branchTitle) } icon: { OrbisActionSymbol(systemName: "point.3.connected.trianglepath.dotted") }.lineLimit(1)
-                        }.buttonStyle(.plain).layoutPriority(1).accessibilityLabel(L10n.tr("刷新 Git 工作分支，") + branchTitle)
-                    }.font(.orbisCaption(mono: true)).foregroundStyle(p.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            if !slash {
+                if isBotMainChat {
                     if let permissions = runtime.permissionManagement {
-                        OrbisMotionButton { composerFocus.focused = false; permissionsOpen = true } label: {
-                            HStack(spacing: 5) {
-                                OrbisActionSymbol(systemName: "shield.lefthalf.filled")
-                                Text(L10n.hostSummary(permissions.summary)).lineLimit(1)
-                                OrbisActionSymbol(systemName: "chevron.right").imageScale(.small)
-                            }.font(.orbisCaption()).frame(minHeight: 32)
-                                .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
-                                .contentShape(Rectangle().inset(by: -6))
-                        }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                        HStack {
+                            Spacer(minLength: 0)
+                            OrbisMotionButton { composerFocus.focused = false; permissionsOpen = true } label: {
+                                HStack(spacing: 5) {
+                                    OrbisActionSymbol(systemName: "shield.lefthalf.filled")
+                                    Text(L10n.hostSummary(permissions.summary)).lineLimit(1)
+                                    OrbisActionSymbol(systemName: "chevron.right").imageScale(.small)
+                                }.font(.orbisCaption()).frame(minHeight: 32)
+                                    .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
+                                    .contentShape(Rectangle().inset(by: -6))
+                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                        }.frame(minHeight: 32).padding(.horizontal, 20).padding(.top, 6)
                     }
-                }.frame(minHeight: 32).padding(.horizontal, 20).padding(.top, 6)
+                } else {
+                    // One line of session context between the transcript and the field: directory,
+                    // branch, permissions. The path gives way first; the branch keeps its name.
+                    HStack(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Label(runtime.cwd, systemImage: "folder").lineLimit(1).truncationMode(.middle)
+                            OrbisMotionButton {
+                                guard actions.isCurrent else { return }
+                                ChatDebugProbes.advanceViewport()
+                                actions.refreshWorkingBranch()
+                            } label: {
+                                Label { Text(branchTitle) } icon: { OrbisActionSymbol(systemName: "point.3.connected.trianglepath.dotted") }.lineLimit(1)
+                            }.buttonStyle(.plain).layoutPriority(1).accessibilityLabel(L10n.tr("刷新 Git 工作分支，") + branchTitle)
+                        }.font(.orbisCaption(mono: true)).foregroundStyle(p.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let permissions = runtime.permissionManagement {
+                            OrbisMotionButton { composerFocus.focused = false; permissionsOpen = true } label: {
+                                HStack(spacing: 5) {
+                                    OrbisActionSymbol(systemName: "shield.lefthalf.filled")
+                                    Text(L10n.hostSummary(permissions.summary)).lineLimit(1)
+                                    OrbisActionSymbol(systemName: "chevron.right").imageScale(.small)
+                                }.font(.orbisCaption()).frame(minHeight: 32)
+                                    .foregroundStyle(permissions.tone == "problem" ? p.error : accent)
+                                    .contentShape(Rectangle().inset(by: -6))
+                            }.buttonStyle(.plain).accessibilityLabel(L10n.tr("会话权限：{0}", L10n.hostSummary(permissions.summary)))
+                        }
+                    }.frame(minHeight: 32).padding(.horizontal, 20).padding(.top, 6)
+                }
             }
             if let error = facts.inputError {
                 Label(error, systemImage: "exclamationmark.circle").font(.orbisCaption()).foregroundStyle(p.error)
@@ -454,23 +471,7 @@ struct ChatComposerView: View, Equatable {
                     }.disabled(!canSubmit)
                 }
             }.padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
-        }.padding(.top, isBotMainChat ? 6 : 4).background {
-            if isBotMainChat {
-                UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                    .fill(p.base)
-                    .overlay {
-                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                            .fill(orbisBotAccent(scheme).opacity(0.055))
-                    }
-                    .overlay {
-                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
-                            .strokeBorder(orbisBotAccent(scheme).opacity(0.16), lineWidth: 1)
-                    }
-                    .ignoresSafeArea(edges: .bottom)
-            } else {
-                p.base
-            }
-        }
+        }.padding(.top, 4).background(p.base)
             .fileImporter(isPresented: $filePickerOpen, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 guard !textOnly, let selection = fileSelection else { fileSelection = nil; return }
                 fileSelection = nil

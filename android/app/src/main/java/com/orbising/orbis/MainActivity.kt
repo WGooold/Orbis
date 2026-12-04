@@ -2661,20 +2661,6 @@ internal fun ChatScreen(
                     modelLabel = sessionModel.model,
                     thinkingLevel = sessionModel.thinking,
                     isChatSyncing = displayReadPending,
-                    sharedWorkspaceOpen = sharedWorkspaceOpen,
-                    sharedWorkspaceUnreadBadge = sharedWorkspaceUnreadBadge,
-                    onToggleSharedWorkspace = {
-                        sharedWorkspaceUnreadBadge = false
-                        if (!sharedWorkspaceOpen) sharedWorkspaceFullScreen = false
-                        sharedWorkspaceOpen = !sharedWorkspaceOpen
-                    },
-                    onOpenHistory = {
-                        historyActionError = null
-                        historyOpen = true
-                    },
-                    onOpenDownloads = { downloadManagerOpen = true },
-                    activeDownloadCount = activeDownloadCount,
-                    downloadModifier = Modifier.downloadFlightTarget(chatFlight),
                     onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
                 )
@@ -2780,13 +2766,9 @@ internal fun ChatScreen(
             }
         },
         bottomBar = {
-            // 输入区坐在底板上：普通聊天保持平贴地面；Bot 总管页用圆角微染控制台底栏做明显区分。
-            val botDockAccent = rememberOrbisBotAccent()
             Surface(
                 modifier = Modifier.imePadding(),
-                shape = if (isBotMainChat) RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) else androidx.compose.ui.graphics.RectangleShape,
-                color = if (isBotMainChat) androidx.compose.ui.graphics.lerp(MaterialTheme.colorScheme.surface, botDockAccent, 0.055f) else MaterialTheme.colorScheme.surface,
-                border = if (isBotMainChat) androidx.compose.foundation.BorderStroke(1.dp, botDockAccent.copy(alpha = 0.16f)) else null,
+                color = MaterialTheme.colorScheme.surface,
             ) {
                 val feedbackGeometry = LocalFeedbackGeometry.current
                 Column(Modifier.onGloballyPositioned { feedbackGeometry.composerTop = it.boundsInWindow().top }) {
@@ -2866,23 +2848,46 @@ internal fun ChatScreen(
                     ComposerContextNotice(composerStatus(runtime))
                     // 目录、分支和权限组成同一组会话信息；附件属于待发送消息，紧贴输入框。
                     // 输入斜杠命令时让位给命令列表，命令紧贴输入框（与 iOS 一致）。
-                    if (!input.trimStart().startsWith("/") && !isBotMainChat) {
-                        ComposerSessionInfo(
-                            path = runtime?.cwd,
-                            branch = runtime?.let { current ->
-                                state.workingBranches[runtimeId]?.takeIf {
-                                    it.cwd == current.cwd && it.sessionId == current.sessionId
+                    if (!input.trimStart().startsWith("/")) {
+                        if (isBotMainChat) {
+                            if (runtime?.permissionManagement != null) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp)
+                                        .padding(top = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    androidx.compose.runtime.key(runtimeId, sessionId) {
+                                        RuntimePermissionsStatus(
+                                            permissionManagement = runtime.permissionManagement,
+                                            connected = state.e2eReady && runtime.domainAvailability["permissions"] == "ready",
+                                            idle = runtime.status == "idle" && conversation.interactions.isEmpty() && conversation.queuedMessages.isEmpty(),
+                                            commandResults = state.commandResults,
+                                            onApply = model::updatePermissions,
+                                        )
+                                    }
                                 }
-                            },
-                        ) {
-                            androidx.compose.runtime.key(runtimeId, sessionId) {
-                                RuntimePermissionsStatus(
-                                    permissionManagement = runtime?.permissionManagement,
-                                    connected = state.e2eReady && runtime?.domainAvailability?.get("permissions") == "ready",
-                                    idle = runtime?.status == "idle" && conversation.interactions.isEmpty() && conversation.queuedMessages.isEmpty(),
-                                    commandResults = state.commandResults,
-                                    onApply = model::updatePermissions,
-                                )
+                            }
+                        } else {
+                            ComposerSessionInfo(
+                                path = runtime?.cwd,
+                                branch = runtime?.let { current ->
+                                    state.workingBranches[runtimeId]?.takeIf {
+                                        it.cwd == current.cwd && it.sessionId == current.sessionId
+                                    }
+                                },
+                            ) {
+                                androidx.compose.runtime.key(runtimeId, sessionId) {
+                                    RuntimePermissionsStatus(
+                                        permissionManagement = runtime?.permissionManagement,
+                                        connected = state.e2eReady && runtime?.domainAvailability?.get("permissions") == "ready",
+                                        idle = runtime?.status == "idle" && conversation.interactions.isEmpty() && conversation.queuedMessages.isEmpty(),
+                                        commandResults = state.commandResults,
+                                        onApply = model::updatePermissions,
+                                    )
+                                }
                             }
                         }
                     }
@@ -3169,21 +3174,9 @@ internal fun ChatScreen(
                 },
             )
         }
-        val botCanvasAccent = rememberOrbisBotAccent()
         Box(
             Modifier
                 .fillMaxSize()
-                .then(
-                    if (isBotMainChat) {
-                        Modifier.background(
-                            androidx.compose.ui.graphics.Brush.verticalGradient(
-                                listOf(botCanvasAccent.copy(alpha = 0.055f), Color.Transparent),
-                            ),
-                        )
-                    } else {
-                        Modifier
-                    },
-                )
                 .padding(padding),
         ) {
         Box(Modifier.fillMaxSize()) {
