@@ -362,7 +362,9 @@ export class OpenClawBackend implements AgentBackend {
       const response = openClawRecord(await this.#transport.request("sessions.messages.unsubscribe", {
         key: session.ref.key, subscriptionId, ...(session.ref.agentId ? { agentId: session.ref.agentId } : {}),
       }));
-      if (response?.unsubscribed !== true || response.key !== session.ref.key) throw new Error("OpenClaw Gateway did not confirm the view detach");
+      if ((response?.subscribed !== false && response?.unsubscribed !== true) || response.key !== session.ref.key) {
+        throw new Error("OpenClaw Gateway did not confirm the view detach");
+      }
     } catch (error) {
       if (this.#sessions.get(session.id) === session) this.callbacks.event(session.id, { type: "command.result", commandId, ok: false,
         status: error instanceof Error && error.message.includes("confirm") ? "failure" : "unconfirmed", error: "OpenClaw 未确认退订" });

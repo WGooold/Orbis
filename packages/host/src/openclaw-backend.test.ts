@@ -22,7 +22,7 @@ async function fixture(rpc: (method: OpenClawMethod, args: Record<string, unknow
   const request = vi.fn(async (method: OpenClawMethod, params: object, options?: { onSent?: () => void }) => {
     options?.onSent?.();
     if (method === "sessions.subscribe" || method === "sessions.messages.subscribe") return { subscribed: true, key };
-    if (method === "sessions.messages.unsubscribe") return { unsubscribed: true, key };
+    if (method === "sessions.messages.unsubscribe") return { subscribed: false, key };
     return await rpc(method, params as Record<string, unknown>);
   });
   const backend = await OpenClawBackend.create({ url: "ws://127.0.0.1:18789" }, "/unused", "host-a", {
