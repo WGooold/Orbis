@@ -36,7 +36,79 @@ ApplicationWindow {
     }
     property int page: 0
     property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
-    property var sidebarPageOrder: [0, 1, 2, 7, 5, 6, 3, 4]
+    // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口。
+    property var sidebarPageOrder: [0, 1, 2, 7, 6, 3, 4]
+    property var expandedOverviewAgents: ({})
+    property var overviewResourceConfirm: null
+    function formatResourceBytes(bytes) {
+        var n = Number(bytes || 0)
+        if (!isFinite(n) || n <= 0) return "0 MB"
+        var gb = 1024 * 1024 * 1024
+        var mb = 1024 * 1024
+        if (n >= gb) return (n / gb).toFixed(n >= 10 * gb ? 1 : 2) + " GB"
+        if (n >= mb) return Math.round(n / mb) + " MB"
+        return Math.max(1, Math.round(n / 1024)) + " KB"
+    }
+    function formatResourceCpu(pct) {
+        var n = Number(pct || 0)
+        if (!isFinite(n) || n <= 0) return "0.0%"
+        return n.toFixed(1) + "%"
+    }
+    function shortWorkspaceName(cwd) {
+        var raw = String(cwd || "").replace(/\\/g, "/").replace(/\/+$/, "")
+        if (!raw || raw === "/") return ""
+        var idx = raw.lastIndexOf("/")
+        return idx >= 0 ? raw.slice(idx + 1) : raw
+    }
+    function overviewResourceGroups() {
+        var snap = host.resourceSnapshot || ({})
+        if (Array.isArray(snap.agents)) return snap.agents
+        var byKind = ({})
+        var svcs = snap.sharedServices || []
+        for (var i = 0; i < svcs.length; ++i) {
+            var svc = svcs[i]
+            var k = String(svc.agentKind || "codex")
+            if (!byKind[k]) byKind[k] = { id: "agent:" + k, agentKind: k, label: AgentCatalog.hostAgentName(k), isTerminalGroup: false, cpuPercent: 0, memoryBytes: 0, services: [], sessions: [], processes: [] }
+            byKind[k].services.push(svc)
+            byKind[k].memoryBytes += Number(svc.memoryBytes || 0)
+            byKind[k].cpuPercent += Number(svc.cpuPercent || 0)
+        }
+        var wss = snap.workspaces || []
+        for (var w = 0; w < wss.length; ++w) {
+            var sessions = wss[w].sessions || []
+            for (var s = 0; s < sessions.length; ++s) {
+                var sess = sessions[s]
+                var sk = String(sess.agentKind || "pi")
+                if (!byKind[sk]) byKind[sk] = { id: "agent:" + sk, agentKind: sk, label: AgentCatalog.hostAgentName(sk), isTerminalGroup: false, cpuPercent: 0, memoryBytes: 0, services: [], sessions: [], processes: [] }
+                byKind[sk].sessions.push(sess)
+                if (sess.pid) {
+                    byKind[sk].memoryBytes += Number(sess.memoryBytes || 0)
+                    byKind[sk].cpuPercent += Number(sess.cpuPercent || 0)
+                }
+            }
+        }
+        var out = []
+        var keys = Object.keys(byKind)
+        for (var idx = 0; idx < keys.length; ++idx) out.push(byKind[keys[idx]])
+        return out
+    }
+    function overviewAgentResource(kind) {
+        var groups = window.overviewResourceGroups()
+        for (var i = 0; i < groups.length; ++i) {
+            if (!groups[i].isTerminalGroup && groups[i].agentKind === kind) return groups[i]
+        }
+        return null
+    }
+    function isOverviewAgentExpanded(kind) { return Boolean(window.expandedOverviewAgents[kind]) }
+    function toggleOverviewAgentExpand(kind) {
+        var next = Object.assign({}, window.expandedOverviewAgents)
+        next[kind] = !next[kind]
+        window.expandedOverviewAgents = next
+    }
+    function askOverviewResourceConfirm(title, detail, actionPayload, destructive) {
+        window.overviewResourceConfirm = { title: title, detail: detail, action: actionPayload, destructive: destructive !== false }
+        overviewResourceConfirmDialog.open()
+    }
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -1462,6 +1534,43 @@ ApplicationWindow {
         NumberAnimation { target: themeOverlay; property: "opacity"; from: 1; to: 0; duration: Theme.durPanel; easing.type: Easing.OutCubic }
         ScriptAction { script: { themeOverlay.visible = false; themeOverlay.source = ""; themeSnapshot = null } }
     }
+    // ADR-0104: 仅在窗口可见、激活且位于概览页时以低频 5 秒轮询资源摘要，隐藏或切页立即停止。
+    Timer {
+        id: overviewResourceTimer
+        interval: 5000
+        repeat: true
+        running: window.visible && window.active && window.page === 0 && host.bridgeReady
+        triggeredOnStart: true
+        onTriggered: host.refreshResources(false)
+    }
+    SoftDialog {
+        id: overviewResourceConfirmDialog
+        objectName: "overviewResourceConfirmDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true; width: 420
+        title: window.overviewResourceConfirm ? window.overviewResourceConfirm.title : ""
+        onClosed: window.overviewResourceConfirm = null
+        Hint {
+            width: parent.width
+            text: window.overviewResourceConfirm ? window.overviewResourceConfirm.detail : ""
+        }
+        footer: SoftDialogButtons {
+            ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            ActionButton {
+                text: window.overviewResourceConfirm && window.overviewResourceConfirm.destructive ? "确认结束" : "确认重启"
+                danger: Boolean(window.overviewResourceConfirm && window.overviewResourceConfirm.destructive)
+                primary: Boolean(window.overviewResourceConfirm && !window.overviewResourceConfirm.destructive)
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            onAccepted: {
+                var payload = window.overviewResourceConfirm ? window.overviewResourceConfirm.action : null
+                overviewResourceConfirmDialog.accept()
+                if (payload) host.runResourceAction(payload)
+            }
+            onRejected: overviewResourceConfirmDialog.reject()
+        }
+    }
     RowLayout {
         id: mainLayout
         anchors.fill: parent
@@ -1670,6 +1779,13 @@ ApplicationWindow {
                         Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。", "管理本机 Bot 的配置、记忆与派发任务。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
+                    ActionButton {
+                        id: resourceBackToOverview
+                        objectName: "resourceBackToOverview"
+                        visible: window.page === 5
+                        text: "返回概览"
+                        onClicked: window.selectPage(0)
+                    }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
                     Button {
                         id: githubStarButton
@@ -2025,6 +2141,87 @@ ApplicationWindow {
                             }
                         }
                         Card {
+                            id: overviewResourceStrip
+                            objectName: "overviewResourceStrip"
+                            visible: host.bridgeReady
+                            Layout.fillWidth: true
+                            padding: 16
+                            readonly property var snap: host.resourceSnapshot || ({})
+                            readonly property var summary: snap.summary || null
+                            readonly property var ownerSplit: (summary && summary.ownerSplit) ? summary.ownerSplit : ({ hostBytes: 0, agentBytes: 0, terminalBytes: 0 })
+                            readonly property int orphanCount: Number(snap.orphanCount || 0)
+                            RowLayout {
+                                anchors.fill: parent; spacing: 14
+                                SymbolIcon { name: "memory"; color: Theme.inkMuted; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm }
+                                Heading { text: "资源" }
+                                Label {
+                                    objectName: "overviewResourceMemory"
+                                    visible: overviewResourceStrip.summary !== null
+                                    text: overviewResourceStrip.summary ? window.formatResourceBytes(overviewResourceStrip.summary.trackedBytes) : ""
+                                    font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 })
+                                    color: Theme.ink
+                                }
+                                Label {
+                                    objectName: "overviewResourceCpu"
+                                    visible: overviewResourceStrip.summary !== null
+                                    text: overviewResourceStrip.summary ? ("CPU " + window.formatResourceCpu(overviewResourceStrip.summary.totalCpuPercent)) : ""
+                                    font.pixelSize: Theme.label; font.features: ({ "tnum": 1 })
+                                    color: Theme.inkMuted
+                                }
+                                Rectangle {
+                                    visible: overviewResourceStrip.summary !== null
+                                    Layout.preferredWidth: 108; Layout.preferredHeight: 6; radius: 3
+                                    color: Theme.surfaceBase; clip: true
+                                    HoverHandler { id: ownerBarHover }
+                                    ToolTip {
+                                        visible: ownerBarHover.hovered && overviewResourceStrip.summary !== null
+                                        delay: 200
+                                        text: "Host " + window.formatResourceBytes(overviewResourceStrip.ownerSplit.hostBytes)
+                                            + " · Agent " + window.formatResourceBytes(overviewResourceStrip.ownerSplit.agentBytes)
+                                            + " · 终端 " + window.formatResourceBytes(overviewResourceStrip.ownerSplit.terminalBytes)
+                                    }
+                                    Row {
+                                        anchors.fill: parent; spacing: 1
+                                        readonly property real totalSplit: Math.max(1, (overviewResourceStrip.ownerSplit.hostBytes || 0) + (overviewResourceStrip.ownerSplit.agentBytes || 0) + (overviewResourceStrip.ownerSplit.terminalBytes || 0))
+                                        Rectangle {
+                                            height: parent.height; radius: 3; color: Theme.accent
+                                            width: (overviewResourceStrip.ownerSplit.hostBytes || 0) > 0 ? Math.max(4, parent.width * ((overviewResourceStrip.ownerSplit.hostBytes || 0) / parent.totalSplit)) : 0
+                                        }
+                                        Rectangle {
+                                            height: parent.height; radius: 3; color: Theme.success
+                                            width: (overviewResourceStrip.ownerSplit.agentBytes || 0) > 0 ? Math.max(4, parent.width * ((overviewResourceStrip.ownerSplit.agentBytes || 0) / parent.totalSplit)) : 0
+                                        }
+                                        Rectangle {
+                                            height: parent.height; radius: 3; color: Theme.warning
+                                            width: (overviewResourceStrip.ownerSplit.terminalBytes || 0) > 0 ? Math.max(4, parent.width * ((overviewResourceStrip.ownerSplit.terminalBytes || 0) / parent.totalSplit)) : 0
+                                        }
+                                    }
+                                }
+                                Label {
+                                    visible: overviewResourceStrip.summary === null
+                                    text: host.resourcesLoading ? "正在读取资源占用…" : "查看进程、内存与 CPU 占用"
+                                    font.pixelSize: Theme.label; color: Theme.inkMuted
+                                }
+                                Rectangle {
+                                    visible: overviewResourceStrip.orphanCount > 0
+                                    implicitHeight: 24; implicitWidth: orphanPillLabel.implicitWidth + 16; radius: 12
+                                    color: Qt.alpha(Theme.warning, 0.14)
+                                    Label {
+                                        id: orphanPillLabel; anchors.centerIn: parent
+                                        text: overviewResourceStrip.orphanCount + " 个孤儿"
+                                        font.pixelSize: Theme.caption; font.weight: Font.DemiBold; color: Theme.warning
+                                    }
+                                }
+                                Item { Layout.fillWidth: true }
+                                ActionButton {
+                                    id: overviewResourceDetailsButton
+                                    objectName: "overviewResourceDetailsButton"
+                                    text: "进程明细"
+                                    onClicked: window.selectPage(5)
+                                }
+                            }
+                        }
+                        Card {
                             objectName: "overviewAgents"
                             Layout.fillWidth: true
                             ColumnLayout {
@@ -2042,141 +2239,314 @@ ApplicationWindow {
                                 }
                                 Repeater {
                                     model: overviewRows.keys
-                                    delegate: Item {
-                                        id: agentRow
-                                        objectName: "overviewAgentRow-" + modelData
+                                    delegate: ColumnLayout {
+                                        id: agentRowWrapper
                                         required property string modelData
-                                        readonly property var agent: overviewRows.row(modelData) || ({kind: modelData, name: ""})
-                                        readonly property var backend: window.backendFor(agent.kind)
-                                        readonly property int sessions: window.hostOnline && backend ? backend.runtimeCount : 0
-                                        readonly property bool reachable: window.agentReachable(agent)
-                                        readonly property string cliHint: window.agentCliHint(agent)
-                                        // CODEX-DESKTOP-MAC-RECOVERY-01: local opening remains available even without phone attachment.
-                                        readonly property bool desktopNotice: agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention
-                                        readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[agent.kind]
-                                        readonly property bool installable: agent.data !== undefined
-                                        Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8
-                                        implicitWidth: overviewRowContent.implicitWidth
-                                        implicitHeight: Math.max(Theme.controlHeight + 8, overviewRowContent.implicitHeight)
-                                        Accessible.role: Accessible.ListItem
-                                        Accessible.name: agent.name + "，" + window.agentPhoneState(agent, sessions)
-                                        Accessible.onPressAction: window.goAgent(agentRow.agent.kind)
-                                        activeFocusOnTab: true
-                                        HoverHandler { id: overviewRowHover }
-                                        TapHandler {
-                                            onTapped: point => {
-                                                const x = point.position.x
-                                                const statusX = overviewRowContent.x + overviewAgentStatus.x
-                                                const actionX = overviewRowContent.x + overviewAgentAction.x
-                                                if (x < statusX || (x > statusX + overviewAgentStatus.width && (!overviewAgentAction.visible || x < actionX))) window.goAgent(agentRow.agent.kind)
+                                        readonly property var resGroup: window.overviewAgentResource(modelData)
+                                        readonly property var resServices: resGroup && resGroup.services ? resGroup.services : []
+                                        readonly property var resSessions: resGroup && resGroup.sessions ? resGroup.sessions : []
+                                        readonly property var resProcesses: resGroup && resGroup.processes ? resGroup.processes : []
+                                        readonly property bool hasLocalMetrics: Boolean(resGroup && ((resGroup.memoryBytes || 0) > 0 || (resGroup.cpuPercent || 0) > 0))
+                                        readonly property bool canExpandResource: resServices.length > 0 || resSessions.length > 0 || resProcesses.length > 0
+                                        readonly property bool hasResourceChip: hasLocalMetrics || canExpandResource
+                                        readonly property bool resExpanded: canExpandResource && window.isOverviewAgentExpanded(modelData)
+                                        Layout.fillWidth: true; spacing: 0
+
+                                        Item {
+                                            id: agentRow
+                                            objectName: "overviewAgentRow-" + agentRowWrapper.modelData
+                                            readonly property var agent: overviewRows.row(agentRowWrapper.modelData) || ({kind: agentRowWrapper.modelData, name: ""})
+                                            readonly property var backend: window.backendFor(agent.kind)
+                                            readonly property int sessions: window.hostOnline && backend ? backend.runtimeCount : 0
+                                            readonly property bool reachable: window.agentReachable(agent)
+                                            readonly property string cliHint: window.agentCliHint(agent)
+                                            // CODEX-DESKTOP-MAC-RECOVERY-01: local opening remains available even without phone attachment.
+                                            readonly property bool desktopNotice: agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention
+                                            readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[agent.kind]
+                                            readonly property bool installable: agent.data !== undefined
+                                            Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8
+                                            implicitWidth: overviewRowContent.implicitWidth
+                                            implicitHeight: Math.max(Theme.controlHeight + 8, overviewRowContent.implicitHeight)
+                                            Accessible.role: Accessible.ListItem
+                                            Accessible.name: agent.name + "，" + window.agentPhoneState(agent, sessions)
+                                            Accessible.onPressAction: window.goAgent(agentRow.agent.kind)
+                                            activeFocusOnTab: true
+                                            HoverHandler { id: overviewRowHover }
+                                            TapHandler {
+                                                onTapped: point => {
+                                                    const x = point.position.x
+                                                    const resX = overviewRowContent.x + overviewAgentResourceChip.x
+                                                    const statusX = overviewRowContent.x + overviewAgentStatus.x
+                                                    const actionX = overviewRowContent.x + overviewAgentAction.x
+                                                    const inRes = overviewAgentResourceChip.visible && x >= resX && x <= resX + overviewAgentResourceChip.width
+                                                    const inStatus = x >= statusX && x <= statusX + overviewAgentStatus.width
+                                                    const inAction = overviewAgentAction.visible && x >= actionX
+                                                    if (!inRes && !inStatus && !inAction) window.goAgent(agentRow.agent.kind)
+                                                }
                                             }
-                                        }
-                                        Keys.onReturnPressed: window.goAgent(agentRow.agent.kind)
-                                        Keys.onSpacePressed: window.goAgent(agentRow.agent.kind)
-                                        // Keep the hover pill out of the RowLayout; a direct child with anchors.fill
-                                        // turns into a layout column on hover and squeezes the row content sideways.
-                                        Rectangle {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: -8; anchors.rightMargin: -8
-                                            radius: Theme.radiusSm
-                                            color: Theme.surfaceLift
-                                            visible: overviewRowHover.hovered || agentRow.activeFocus
-                                        }
-                                        RowLayout {
-                                            id: overviewRowContent
-                                            anchors.fill: parent; spacing: 14
-                                            Item {
-                                                Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
+                                            Keys.onReturnPressed: window.goAgent(agentRow.agent.kind)
+                                            Keys.onSpacePressed: window.goAgent(agentRow.agent.kind)
+                                            // Keep the hover pill out of the RowLayout; a direct child with anchors.fill
+                                            // turns into a layout column on hover and squeezes the row content sideways.
+                                            Rectangle {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: -8; anchors.rightMargin: -8
+                                                radius: Theme.radiusSm
+                                                color: Theme.surfaceLift
+                                                visible: overviewRowHover.hovered || agentRow.activeFocus
+                                            }
+                                            RowLayout {
+                                                id: overviewRowContent
+                                                anchors.fill: parent; spacing: 14
                                                 Item {
-                                                    anchors.fill: parent
-                                                    opacity: agentRow.agent.installed === false ? 0.4 : 1
-                                                    AgentMark {
-                                                        id: overviewMark
-                                                        objectName: "overviewAgentMark-" + agentRow.agent.kind
-                                                        anchors.fill: parent; kind: agentRow.agent.kind; visible: hasMark
-                                                    }
-                                                    SymbolIcon { anchors.fill: parent; visible: !overviewMark.hasMark; name: "chat_bubble"; color: Theme.inkMuted }
-                                                }
-                                                VariantBadge {
-                                                    x: parent.width - 9; y: parent.height - 9
-                                                    width: 13; height: 13; iconSize: 8
-                                                    kind: agentRow.agent.kind
-                                                    active: agentRow.agent.installed !== false
-                                                }
-                                            }
-                                            Label { text: agentRow.agent.name; color: agentRow.agent.installed === false ? Theme.inkFaint : Theme.ink; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
-                                            Item {
-                                                id: overviewAgentStatus
-                                                Layout.preferredWidth: Math.max(72, agentStatusRow.implicitWidth); Layout.preferredHeight: Theme.touchTarget
-                                                RowLayout {
-                                                    id: agentStatusRow
-                                                    anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-                                                    SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
-                                                    MotionText { objectName: "overviewAgentSessions-" + agentRow.agent.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
-                                                    Label {
-                                                        objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
-                                                        visible: agentRow.desktopNotice
-                                                        text: visible ? window.codexDesktopLabel() : ""
-                                                        color: window.codexDesktopColor(); font.pixelSize: Theme.label
-                                                    }
-                                                    Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.agent, 0); color: window.agentPhoneStateColor(agentRow.agent); font.pixelSize: Theme.label }
+                                                    Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd
                                                     Item {
-                                                        id: agentState
-                                                        objectName: "overviewAgentState-" + agentRow.agent.kind
-                                                        readonly property bool hintVisible: agentHint.visible
-                                                        readonly property bool preparing: window.preparing(agentRow.agent.kind)
-                                                        readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.agent.kind)
-                                                        readonly property bool canAct: canEdit || agentRow.desktopNotice
-                                                        readonly property string detail: agentRow.desktopNotice ? window.codexDesktopReason()
-                                                            : agentRow.cliHint || window.agentPhoneState(agentRow.agent, agentRow.sessions)
-                                                                + (agentRow.pathAction && canEdit ? "。点击圆点管理 CLI 路径。" : "")
-                                                        function activate() {
-                                                            if (agentRow.desktopNotice) window.goAgent("codexDesktop")
-                                                            else if (canEdit) window.showAgentEntry(agentRow.agent)
+                                                        anchors.fill: parent
+                                                        opacity: agentRow.agent.installed === false ? 0.4 : 1
+                                                        AgentMark {
+                                                            id: overviewMark
+                                                            objectName: "overviewAgentMark-" + agentRow.agent.kind
+                                                            anchors.fill: parent; kind: agentRow.agent.kind; visible: hasMark
                                                         }
-                                                        Layout.preferredWidth: Theme.touchTarget; Layout.preferredHeight: Theme.touchTarget
-                                                        activeFocusOnTab: canAct
-                                                        Accessible.role: canAct ? Accessible.Button : Accessible.StaticText
-                                                        Accessible.name: agentRow.agent.name + "，" + detail
-                                                        Accessible.description: agentRow.desktopNotice ? "查看 Agent 接入情况" : canEdit && !agentRow.cliHint ? "管理手动指定的 CLI 路径" : ""
-                                                        Accessible.onPressAction: agentState.activate()
-                                                        ToolTip {
-                                                            id: agentHint
-                                                            objectName: "overviewAgentHint-" + agentRow.agent.kind
-                                                            visible: dotHover.hovered || (agentState.canAct && agentState.activeFocus)
-                                                            delay: 300; width: Math.min(implicitWidth, 320); text: agentState.detail
+                                                        SymbolIcon { anchors.fill: parent; visible: !overviewMark.hasMark; name: "chat_bubble"; color: Theme.inkMuted }
+                                                    }
+                                                    VariantBadge {
+                                                        x: parent.width - 9; y: parent.height - 9
+                                                        width: 13; height: 13; iconSize: 8
+                                                        kind: agentRow.agent.kind
+                                                        active: agentRow.agent.installed !== false
+                                                    }
+                                                }
+                                                Label { text: agentRow.agent.name; color: agentRow.agent.installed === false ? Theme.inkFaint : Theme.ink; font.pixelSize: Theme.body; elide: Text.ElideRight; Layout.fillWidth: true }
+                                                AbstractButton {
+                                                    id: overviewAgentResourceChip
+                                                    objectName: "overviewAgentResource-" + agentRow.agent.kind
+                                                    visible: agentRowWrapper.hasResourceChip
+                                                    implicitHeight: 28
+                                                    implicitWidth: resChipRow.implicitWidth + 16
+                                                    hoverEnabled: true
+                                                    Accessible.name: agentRow.agent.name + " 资源占用"
+                                                    onClicked: {
+                                                        if (agentRowWrapper.canExpandResource) window.toggleOverviewAgentExpand(agentRow.agent.kind)
+                                                        else window.selectPage(5)
+                                                    }
+                                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                    background: Rectangle {
+                                                        radius: 14
+                                                        color: overviewAgentResourceChip.hovered || agentRowWrapper.resExpanded ? Theme.surfaceTop : Qt.alpha(Theme.surfaceBase, 0.7)
+                                                        border.width: overviewAgentResourceChip.activeFocus ? 1 : 0
+                                                        border.color: Theme.accent
+                                                    }
+                                                    contentItem: RowLayout {
+                                                        id: resChipRow
+                                                        anchors.centerIn: parent; spacing: 4
+                                                        Label {
+                                                            text: agentRowWrapper.hasLocalMetrics
+                                                                ? (window.formatResourceBytes(agentRowWrapper.resGroup.memoryBytes)
+                                                                    + ((agentRowWrapper.resGroup.cpuPercent || 0) >= 1.0 ? (" · " + window.formatResourceCpu(agentRowWrapper.resGroup.cpuPercent)) : ""))
+                                                                : (agentRowWrapper.resSessions.length > 0 ? (agentRowWrapper.resSessions.length + " 会话") : "已运行")
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 })
+                                                            color: Theme.inkMuted
                                                         }
-                                                        HoverHandler { id: dotHover; cursorShape: agentState.canAct ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                                                        TapHandler { enabled: agentState.canAct; onTapped: agentState.activate() }
-                                                        Keys.onReturnPressed: agentState.activate()
-                                                        Keys.onSpacePressed: agentState.activate()
-                                                        Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: "transparent"; border.color: Theme.accent; visible: agentState.activeFocus && agentState.canAct }
-                                                        StatusDot {
-                                                            anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                                            color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
-                                                            idle: !agentRow.desktopNotice && !agentRow.agent.broken && !agentRow.reachable && (agentRow.agent.installed === false || agentRow.agent.installed === true && !window.hostLinking && !agentState.preparing)
-                                                            syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.agent.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.agent.kind))
+                                                        SymbolIcon {
+                                                            visible: agentRowWrapper.canExpandResource
+                                                            name: "keyboard_arrow_down"
+                                                            color: Theme.inkMuted
+                                                            Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                                                            rotation: agentRowWrapper.resExpanded ? 180 : 0
+                                                            Behavior on rotation { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durPanel; easing.type: Easing.OutCubic } }
                                                         }
                                                     }
                                                 }
+                                                Item {
+                                                    id: overviewAgentStatus
+                                                    Layout.preferredWidth: Math.max(72, agentStatusRow.implicitWidth); Layout.preferredHeight: Theme.touchTarget
+                                                    RowLayout {
+                                                        id: agentStatusRow
+                                                        anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
+                                                        SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
+                                                        MotionText { objectName: "overviewAgentSessions-" + agentRow.agent.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
+                                                        Label {
+                                                            objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
+                                                            visible: agentRow.desktopNotice
+                                                            text: visible ? window.codexDesktopLabel() : ""
+                                                            color: window.codexDesktopColor(); font.pixelSize: Theme.label
+                                                        }
+                                                        Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.agent, 0); color: window.agentPhoneStateColor(agentRow.agent); font.pixelSize: Theme.label }
+                                                        Item {
+                                                            id: agentState
+                                                            objectName: "overviewAgentState-" + agentRow.agent.kind
+                                                            readonly property bool hintVisible: agentHint.visible
+                                                            readonly property bool preparing: window.preparing(agentRow.agent.kind)
+                                                            readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.agent.kind)
+                                                            readonly property bool canAct: canEdit || agentRow.desktopNotice
+                                                            readonly property string detail: agentRow.desktopNotice ? window.codexDesktopReason()
+                                                                : agentRow.cliHint || window.agentPhoneState(agentRow.agent, agentRow.sessions)
+                                                                    + (agentRow.pathAction && canEdit ? "。点击圆点管理 CLI 路径。" : "")
+                                                            function activate() {
+                                                                if (agentRow.desktopNotice) window.goAgent("codexDesktop")
+                                                                else if (canEdit) window.showAgentEntry(agentRow.agent)
+                                                            }
+                                                            Layout.preferredWidth: Theme.touchTarget; Layout.preferredHeight: Theme.touchTarget
+                                                            activeFocusOnTab: canAct
+                                                            Accessible.role: canAct ? Accessible.Button : Accessible.StaticText
+                                                            Accessible.name: agentRow.agent.name + "，" + detail
+                                                            Accessible.description: agentRow.desktopNotice ? "查看 Agent 接入情况" : canEdit && !agentRow.cliHint ? "管理手动指定的 CLI 路径" : ""
+                                                            Accessible.onPressAction: agentState.activate()
+                                                            ToolTip {
+                                                                id: agentHint
+                                                                objectName: "overviewAgentHint-" + agentRow.agent.kind
+                                                                visible: dotHover.hovered || (agentState.canAct && agentState.activeFocus)
+                                                                delay: 300; width: Math.min(implicitWidth, 320); text: agentState.detail
+                                                            }
+                                                            HoverHandler { id: dotHover; cursorShape: agentState.canAct ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                            TapHandler { enabled: agentState.canAct; onTapped: agentState.activate() }
+                                                            Keys.onReturnPressed: agentState.activate()
+                                                            Keys.onSpacePressed: agentState.activate()
+                                                            Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: "transparent"; border.color: Theme.accent; visible: agentState.activeFocus && agentState.canAct }
+                                                            StatusDot {
+                                                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                                                color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
+                                                                idle: !agentRow.desktopNotice && !agentRow.agent.broken && !agentRow.reachable && (agentRow.agent.installed === false || agentRow.agent.installed === true && !window.hostLinking && !agentState.preparing)
+                                                                syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.agent.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.agent.kind))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                Item { visible: agentRow.agent.passive === true && !overviewAgentAction.visible; Layout.preferredWidth: 112 }
+                                                ActionButton {
+                                                    id: overviewAgentAction
+                                                    objectName: "overviewAgent-" + agentRow.agent.kind
+                                                    visible: agentRow.agent.passive !== true || window.startActionVisible(agentRow.agent.kind)
+                                                        || window.openCodeTerminalAvailable(agentRow.agent.kind)
+                                                    Layout.preferredWidth: 112
+                                                    text: window.overviewAgentActionText(agentRow.agent, agentRow.installable)
+                                                    primary: window.overviewAgentActionPrimary(agentRow.agent, agentRow.installable)
+                                                    enabled: window.overviewAgentActionEnabled(agentRow.agent, agentRow.installable)
+                                                    loading: host.agentInstalling && host.agentInstallKind === agentRow.agent.kind
+                                                        || agentRow.agent.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
+                                                        || window.startingAgent(agentRow.agent.kind)
+                                                    Accessible.name: text + " " + agentRow.agent.name
+                                                    onClicked: {
+                                                        if (agentRow.installable && (agentRow.agent.installed === false || agentRow.agent.broken)) window.showAgentInstaller(agentRow.agent.data)
+                                                        else window.openOverviewAgent(agentRow.agent.kind)
+                                                    }
+                                                }
                                             }
-                                            Item { visible: agentRow.agent.passive === true && !overviewAgentAction.visible; Layout.preferredWidth: 112 }
-                                            ActionButton {
-                                                id: overviewAgentAction
-                                                objectName: "overviewAgent-" + agentRow.agent.kind
-                                                visible: agentRow.agent.passive !== true || window.startActionVisible(agentRow.agent.kind)
-                                                    || window.openCodeTerminalAvailable(agentRow.agent.kind)
-                                                Layout.preferredWidth: 112
-                                                text: window.overviewAgentActionText(agentRow.agent, agentRow.installable)
-                                                primary: window.overviewAgentActionPrimary(agentRow.agent, agentRow.installable)
-                                                enabled: window.overviewAgentActionEnabled(agentRow.agent, agentRow.installable)
-                                                loading: host.agentInstalling && host.agentInstallKind === agentRow.agent.kind
-                                                    || agentRow.agent.kind === "dshDesktop" && host.dshDesktopOpen !== "idle"
-                                                    || window.startingAgent(agentRow.agent.kind)
-                                                Accessible.name: text + " " + agentRow.agent.name
-                                                onClicked: {
-                                                    if (agentRow.installable && (agentRow.agent.installed === false || agentRow.agent.broken)) window.showAgentInstaller(agentRow.agent.data)
-                                                    else window.openOverviewAgent(agentRow.agent.kind)
+                                        }
+
+                                        // Inline per-Agent resource drawer (sessions / shared services / processes)
+                                        Item {
+                                            objectName: "overviewAgentResourceDrawer-" + agentRowWrapper.modelData
+                                            visible: agentRowWrapper.resExpanded
+                                            Layout.fillWidth: true
+                                            Layout.leftMargin: 36; Layout.rightMargin: 2; Layout.topMargin: 2; Layout.bottomMargin: 8
+                                            implicitHeight: drawerCol.implicitHeight + 16
+                                            Surface {
+                                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.35
+                                            }
+                                            ColumnLayout {
+                                                id: drawerCol
+                                                x: 12; y: 8; width: parent.width - 24; spacing: 6
+                                                Repeater {
+                                                    model: agentRowWrapper.resServices
+                                                    delegate: RowLayout {
+                                                        required property var modelData
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        StatusDot { color: modelData.status === "running" || modelData.status === "attached" ? Theme.accent : Theme.inkFaint; idle: false }
+                                                        Label {
+                                                            text: String(modelData.label || "后台服务")
+                                                                + (modelData.status === "attached" ? " · 桌面托管" : "")
+                                                                + (modelData.pid ? (" · PID " + modelData.pid) : "")
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.ink
+                                                            elide: Text.ElideRight; Layout.fillWidth: true
+                                                        }
+                                                        Label {
+                                                            visible: Boolean(modelData.pid)
+                                                            text: window.formatResourceBytes(modelData.memoryBytes) + " · " + window.formatResourceCpu(modelData.cpuPercent)
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
+                                                        }
+                                                        ActionButton {
+                                                            text: "重启"; implicitHeight: 30; font.pixelSize: Theme.caption
+                                                            visible: Boolean(modelData.canRestart)
+                                                            enabled: !host.resourceActionBusy
+                                                            onClicked: window.askOverviewResourceConfirm(
+                                                                "重启 " + String(modelData.label) + "？",
+                                                                "重启期间相关会话连接会短暂中断并自动重连。",
+                                                                { kind: "restart_service", serviceId: modelData.id },
+                                                                false
+                                                            )
+                                                        }
+                                                        ActionButton {
+                                                            text: "结束"; danger: true; implicitHeight: 30; font.pixelSize: Theme.caption
+                                                            visible: Boolean(modelData.canTerminate)
+                                                            enabled: !host.resourceActionBusy
+                                                            onClicked: window.askOverviewResourceConfirm(
+                                                                "结束 " + String(modelData.label) + "？",
+                                                                "由 Orbis 托管的后台服务将被停止，后续会话请求会按需重新拉起。",
+                                                                { kind: "terminate_service", serviceId: modelData.id },
+                                                                true
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Repeater {
+                                                    model: agentRowWrapper.resSessions
+                                                    delegate: RowLayout {
+                                                        required property var modelData
+                                                        readonly property string wsName: window.shortWorkspaceName(modelData.cwd)
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        StatusDot { color: modelData.status === "running" ? Theme.success : Theme.inkFaint; idle: modelData.status !== "running" }
+                                                        Label {
+                                                            text: String(modelData.title || modelData.agentKind) + (wsName.length > 0 ? (" · " + wsName) : "")
+                                                            font.pixelSize: Theme.caption; color: Theme.ink
+                                                            elide: Text.ElideRight; Layout.fillWidth: true
+                                                        }
+                                                        Label {
+                                                            text: modelData.pid ? window.formatResourceBytes(modelData.memoryBytes) : (modelData.serviceId ? "共享服务" : "远程")
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
+                                                        }
+                                                        ActionButton {
+                                                            text: "结束"; danger: true; implicitHeight: 30; font.pixelSize: Theme.caption
+                                                            visible: Boolean(modelData.canTerminate)
+                                                            enabled: !host.resourceActionBusy
+                                                            onClicked: window.askOverviewResourceConfirm(
+                                                                "结束会话 " + String(modelData.title || modelData.agentKind) + "？",
+                                                                "会话进程将被终止，已保存的历史对话仍会保留。",
+                                                                { kind: "terminate_session", sessionItemId: modelData.id, runtimeId: modelData.runtimeId || null, pid: modelData.pid || null },
+                                                                true
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Repeater {
+                                                    model: agentRowWrapper.resProcesses
+                                                    delegate: RowLayout {
+                                                        required property var modelData
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        StatusDot { color: modelData.isOrphan ? Theme.warning : Theme.success; idle: false }
+                                                        Label {
+                                                            text: String(modelData.label || "process") + " (PID " + modelData.pid + ")"
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.ink
+                                                            elide: Text.ElideRight; Layout.fillWidth: true
+                                                        }
+                                                        Label {
+                                                            text: window.formatResourceBytes(modelData.memoryBytes)
+                                                            font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
+                                                        }
+                                                        ActionButton {
+                                                            text: "结束"; danger: true; implicitHeight: 30; font.pixelSize: Theme.caption
+                                                            visible: Boolean(modelData.canTerminate)
+                                                            enabled: !host.resourceActionBusy
+                                                            onClicked: window.askOverviewResourceConfirm(
+                                                                "结束进程 " + String(modelData.label) + " (PID " + modelData.pid + ")？",
+                                                                "将终止该进程及其派生子进程。",
+                                                                { kind: "terminate_process", targetId: modelData.id, pid: modelData.pid },
+                                                                true
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

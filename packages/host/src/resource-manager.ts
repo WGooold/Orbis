@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import type {
-  AgentKind,
-  HostResourceAction,
-  HostResourceSnapshot,
-  HostResourcesActionResultMessage,
-  HostSelfSlice,
-  ManagedProcessItem,
-  ManagedProcessKind,
-  SessionResourceItem,
-  SharedServiceResourceItem,
-  WorkspaceResourceGroup,
+import {
+  AGENT_CATALOG_ENTRIES,
+  type AgentKind,
+  type AgentResourceGroup,
+  type HostResourceAction,
+  type HostResourceSnapshot,
+  type HostResourcesActionResultMessage,
+  type HostSelfSlice,
+  type ManagedProcessItem,
+  type ManagedProcessKind,
+  type SessionResourceItem,
+  type SharedServiceResourceItem,
+  type WorkspaceResourceGroup,
 } from "@orbis/protocol";
 import { preserveDshDesktop } from "./desktop-shutdown.js";
 import {
@@ -29,12 +31,19 @@ import {
 import type { SessionSpawner } from "./spawner.js";
 
 const UNATTRIBUTED_WORKSPACE_ID = "__unattributed__";
+const TERMINAL_AGENT_GROUP_ID = "__terminals__";
 const HISTORY_LIMIT = 20;
 const MAX_WORKSPACES = 64;
+const MAX_AGENT_GROUPS = 64;
+const MAX_SERVICES_PER_AGENT = 8;
 const MAX_SESSIONS_PER_WORKSPACE = 64;
 const MAX_PROCESSES_PER_WORKSPACE = 64;
 const MAX_FLAT_PROCESSES = 128;
 const MAX_SHARED_SERVICES = 24;
+
+function agentDisplayLabel(kind: AgentKind): string {
+  return AGENT_CATALOG_ENTRIES[kind]?.hostDisplayLabel ?? kind;
+}
 
 export type ResourceRuntimeSource = {
   runtimeId: string;
@@ -192,6 +201,7 @@ export class HostResourceManager {
   readonly #ownedRoots = new Map<number, OwnedRootRecord>();
   readonly #commandCache = new Map<string, string>();
   readonly #workspaceHistory = new Map<string, number[]>();
+  readonly #agentHistory = new Map<string, number[]>();
   readonly #hostHistory = new Map<string, number[]>();
 
   constructor(options: HostResourceManagerOptions = {}) {
@@ -521,10 +531,18 @@ export class HostResourceManager {
 
     // 2. Build Shared Services list.
     const activeServicePids = new Set<number>();
+    const serviceIdByPid = new Map<number, string>();
+    const serviceIdByKind = new Map<AgentKind, string>();
     const sharedServices: SharedServiceResourceItem[] = [];
     for (const svc of serviceSources.slice(0, MAX_SHARED_SERVICES)) {
       const hasLivePid = svc.pid !== null && byPid.has(svc.pid);
-      if (hasLivePid && svc.pid !== null) activeServicePids.add(svc.pid);
+      if (hasLivePid && svc.pid !== null) {
+        activeServicePids.add(svc.pid);
+        serviceIdByPid.set(svc.pid, svc.id);
+      }
+      if (!serviceIdByKind.has(svc.agentKind)) {
+        serviceIdByKind.set(svc.agentKind, svc.id);
+      }
       const otherRoots = new Set<number>();
       for (const candidate of nonHostRootPids) {
         if (candidate !== svc.pid) otherRoots.add(candidate);
@@ -584,6 +602,11 @@ export class HostResourceManager {
       }
       // Do not fold a shared daemon's whole memory into every thread running inside that shared daemon.
       const isSharedDaemonPid = pid !== null && activeServicePids.has(pid);
+      const serviceId = isSharedDaemonPid && pid !== null
+        ? (serviceIdByPid.get(pid) ?? serviceIdByKind.get(rt.agentKind) ?? null)
+        : pid === null
+          ? (serviceIdByKind.get(rt.agentKind) ?? null)
+          : null;
       const metrics = pid !== null && !isSharedDaemonPid
         ? computeSubtree(pid, byPid, childrenByPid, otherRoots)
         : { pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
@@ -600,6 +623,7 @@ export class HostResourceManager {
           runtimeId: rt.runtimeId,
           sessionId: rt.sessionId,
           agentKind: rt.agentKind,
+          ...(serviceId ? { serviceId } : {}),
           title: (rt.title.trim() || rt.agentKind).slice(0, 256),
           cwd: rt.cwd || "/",
           status: rt.status,
@@ -788,6 +812,132 @@ export class HostResourceManager {
       if (!workspaceKeys.has(key)) this.#workspaceHistory.delete(key);
     }
 
+    // 5b. Assemble AgentResourceGroup[] (per-Agent breakdown combining shared services + sessions + terminal group).
+    const servicesByAgent = new Map<AgentKind, SharedServiceResourceItem[]>();
+    for (const svc of sharedServices) {
+      const list = servicesByAgent.get(svc.agentKind) ?? [];
+      if (list.length < MAX_SERVICES_PER_AGENT) { list.push(svc); servicesByAgent.set(svc.agentKind, list); }
+    }
+    const sessionsByAgent = new Map<AgentKind, SessionResourceItem[]>();
+    for (const wsSessions of sessionsByWorkspace.values()) {
+      for (const s of wsSessions) {
+        const list = sessionsByAgent.get(s.agentKind) ?? [];
+        if (list.length < MAX_SESSIONS_PER_WORKSPACE) { list.push(s); sessionsByAgent.set(s.agentKind, list); }
+      }
+    }
+    const terminalProcesses: ManagedProcessItem[] = [];
+    for (const wsProcs of processesByWorkspace.values()) {
+      for (const p of wsProcs) terminalProcesses.push(p);
+    }
+    const agentKinds = new Set<AgentKind>([...servicesByAgent.keys(), ...sessionsByAgent.keys()]);
+    const agentHistoryKeys = new Set<string>();
+    const agents: AgentResourceGroup[] = [];
+
+    for (const kind of agentKinds) {
+      const services = servicesByAgent.get(kind) ?? [];
+      const sessions = (sessionsByAgent.get(kind) ?? []).sort((a, b) => {
+        if ((a.status === "running") !== (b.status === "running")) return a.status === "running" ? -1 : 1;
+        if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+        return a.title.localeCompare(b.title);
+      });
+      if (services.length === 0 && sessions.length === 0) continue;
+
+      let cpuPercent = 0;
+      let memoryBytes = 0;
+      let privateBytes = 0;
+      let hasPrivate = false;
+      const countedPids = new Set<number>();
+
+      for (const svc of services) {
+        if (svc.pid !== null) {
+          if (countedPids.has(svc.pid)) continue;
+          countedPids.add(svc.pid);
+        }
+        cpuPercent += svc.cpuPercent;
+        memoryBytes += svc.memoryBytes;
+        if (svc.privateBytes !== undefined) {
+          privateBytes += svc.privateBytes;
+          hasPrivate = true;
+        }
+      }
+      for (const s of sessions) {
+        if (s.pid !== null) {
+          if (countedPids.has(s.pid)) continue;
+          countedPids.add(s.pid);
+        }
+        cpuPercent += s.cpuPercent;
+        memoryBytes += s.memoryBytes;
+        if (s.privateBytes !== undefined) {
+          privateBytes += s.privateBytes;
+          hasPrivate = true;
+        }
+      }
+
+      const historyKey = `agent:${kind}`;
+      agentHistoryKeys.add(historyKey);
+      agents.push({
+        id: historyKey,
+        agentKind: kind,
+        label: agentDisplayLabel(kind),
+        isTerminalGroup: false,
+        cpuPercent: roundCpu(cpuPercent),
+        memoryBytes,
+        ...(hasPrivate ? { privateBytes } : {}),
+        history: pushHistory(this.#agentHistory, historyKey, memoryBytes),
+        services,
+        sessions,
+        processes: [],
+      });
+    }
+
+    if (terminalProcesses.length > 0) {
+      terminalProcesses.sort((a, b) => {
+        if (a.isOrphan !== b.isOrphan) return a.isOrphan ? -1 : 1;
+        if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+        return b.cpuPercent - a.cpuPercent;
+      });
+      let cpuPercent = 0;
+      let memoryBytes = 0;
+      let privateBytes = 0;
+      let hasPrivate = false;
+      const countedPids = new Set<number>();
+      for (const p of terminalProcesses) {
+        if (countedPids.has(p.pid)) continue;
+        countedPids.add(p.pid);
+        cpuPercent += p.cpuPercent;
+        memoryBytes += p.memoryBytes;
+        if (p.privateBytes !== undefined) {
+          privateBytes += p.privateBytes;
+          hasPrivate = true;
+        }
+      }
+      agentHistoryKeys.add(TERMINAL_AGENT_GROUP_ID);
+      agents.push({
+        id: TERMINAL_AGENT_GROUP_ID,
+        agentKind: null,
+        label: "终端与孤儿进程",
+        isTerminalGroup: true,
+        cpuPercent: roundCpu(cpuPercent),
+        memoryBytes,
+        ...(hasPrivate ? { privateBytes } : {}),
+        history: pushHistory(this.#agentHistory, TERMINAL_AGENT_GROUP_ID, memoryBytes),
+        services: [],
+        sessions: [],
+        processes: terminalProcesses.slice(0, MAX_PROCESSES_PER_WORKSPACE),
+      });
+    }
+
+    agents.sort((a, b) => {
+      if (a.isTerminalGroup !== b.isTerminalGroup) return a.isTerminalGroup ? 1 : -1;
+      if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+      if (b.cpuPercent !== a.cpuPercent) return b.cpuPercent - a.cpuPercent;
+      return a.label.localeCompare(b.label);
+    });
+
+    for (const key of this.#agentHistory.keys()) {
+      if (!agentHistoryKeys.has(key)) this.#agentHistory.delete(key);
+    }
+
     // 6. Compute Owner Split & System Memory Summary (Orca 3-way split: Host / Agent / Terminal).
     const hostBytes = hostSelf.total.memoryBytes;
     let agentBytes = 0;
@@ -838,7 +988,9 @@ export class HostResourceManager {
     const usedBytes = Math.max(0, sample.totalBytes - sample.availableBytes);
     const usedRatio = Math.max(0, Math.min(1, sample.totalBytes > 0 ? usedBytes / sample.totalBytes : 0));
 
-    const truncated = workspaces.length > MAX_WORKSPACES || allManagedProcesses.length > MAX_FLAT_PROCESSES;
+    const truncated = workspaces.length > MAX_WORKSPACES
+      || agents.length > MAX_AGENT_GROUPS
+      || allManagedProcesses.length > MAX_FLAT_PROCESSES;
 
     return {
       timestamp: sample.timestamp,
@@ -861,6 +1013,7 @@ export class HostResourceManager {
         },
       },
       hostSelf,
+      agents: agents.slice(0, MAX_AGENT_GROUPS),
       workspaces: workspaces.slice(0, MAX_WORKSPACES),
       sharedServices,
       processes: allManagedProcesses.slice(0, MAX_FLAT_PROCESSES),

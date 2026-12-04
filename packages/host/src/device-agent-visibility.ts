@@ -119,10 +119,22 @@ function projectResourceSnapshot(view: AgentView, snap: Obj): Obj {
         return [{ ...ws, sessions, processes: wsProcesses }];
       })
     : snap.workspaces;
+  const agents = Array.isArray(snap.agents)
+    ? snap.agents.flatMap(agentRaw => {
+        const group = object(agentRaw);
+        if (!group) return [];
+        if (group.agentKind !== null && group.agentKind !== undefined && !allowsAgent(view, group.agentKind)) return [];
+        const services = Array.isArray(group.services) ? group.services.filter(row => safeIdentity(view, row)) : [];
+        const sessions = Array.isArray(group.sessions) ? group.sessions.filter(row => safeIdentity(view, row)) : [];
+        const groupProcesses = Array.isArray(group.processes) ? group.processes.filter(row => safeIdentity(view, row)) : [];
+        if (services.length === 0 && sessions.length === 0 && groupProcesses.length === 0) return [];
+        return [{ ...group, services, sessions, processes: groupProcesses }];
+      })
+    : snap.agents;
   const orphanCount = Array.isArray(processes)
     ? processes.filter(row => object(row)?.isOrphan === true).length
     : snap.orphanCount;
-  return { ...snap, workspaces, sharedServices, processes, orphanCount };
+  return { ...snap, ...(agents === undefined ? {} : { agents }), workspaces, sharedServices, processes, orphanCount };
 }
 
 export function projectBackendDomain(view: AgentView, domain: string, value: unknown): unknown {

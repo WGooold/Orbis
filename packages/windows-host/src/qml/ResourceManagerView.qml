@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
+import "AgentCatalog.js" as AgentCatalog
 
 ColumnLayout {
     id: root
@@ -53,29 +54,157 @@ ColumnLayout {
         return "RSS"
     }
 
-    function sortedWorkspaces() {
-        var list = (snapshot.workspaces || []).slice()
+    function workspaceShortName(cwd) {
+        var raw = String(cwd || "").replace(/\\/g, "/").replace(/\/+$/, "")
+        if (!raw || raw === "/") return ""
+        var idx = raw.lastIndexOf("/")
+        return idx >= 0 ? raw.slice(idx + 1) : raw
+    }
+
+    function resolvedAgentGroups() {
+        if (Array.isArray(snapshot.agents)) {
+            return snapshot.agents.slice()
+        }
+        // Fallback synthesis when connected to an older Host snapshot without `agents`.
+        var byKind = ({})
+        var terminalProcs = []
+        var svcs = snapshot.sharedServices || []
+        for (var i = 0; i < svcs.length; ++i) {
+            var svc = svcs[i]
+            var k = String(svc.agentKind || "codex")
+            if (!byKind[k]) {
+                byKind[k] = {
+                    id: "agent:" + k,
+                    agentKind: k,
+                    label: AgentCatalog.hostAgentName(k),
+                    isTerminalGroup: false,
+                    cpuPercent: 0,
+                    memoryBytes: 0,
+                    history: [],
+                    services: [],
+                    sessions: [],
+                    processes: []
+                }
+            }
+            byKind[k].services.push(svc)
+            byKind[k].memoryBytes += Number(svc.memoryBytes || 0)
+            byKind[k].cpuPercent += Number(svc.cpuPercent || 0)
+        }
+        var wss = snapshot.workspaces || []
+        for (var w = 0; w < wss.length; ++w) {
+            var ws = wss[w]
+            var sessions = ws.sessions || []
+            for (var s = 0; s < sessions.length; ++s) {
+                var sess = sessions[s]
+                var sk = String(sess.agentKind || "pi")
+                if (!byKind[sk]) {
+                    byKind[sk] = {
+                        id: "agent:" + sk,
+                        agentKind: sk,
+                        label: AgentCatalog.hostAgentName(sk),
+                        isTerminalGroup: false,
+                        cpuPercent: 0,
+                        memoryBytes: 0,
+                        history: [],
+                        services: [],
+                        sessions: [],
+                        processes: []
+                    }
+                }
+                byKind[sk].sessions.push(sess)
+                if (sess.pid) {
+                    byKind[sk].memoryBytes += Number(sess.memoryBytes || 0)
+                    byKind[sk].cpuPercent += Number(sess.cpuPercent || 0)
+                }
+            }
+            var procs = ws.processes || []
+            for (var p = 0; p < procs.length; ++p) terminalProcs.push(procs[p])
+        }
+        var out = []
+        var keys = Object.keys(byKind)
+        for (var idx = 0; idx < keys.length; ++idx) out.push(byKind[keys[idx]])
+        if (terminalProcs.length > 0) {
+            var tMem = 0, tCpu = 0
+            for (var t = 0; t < terminalProcs.length; ++t) {
+                tMem += Number(terminalProcs[t].memoryBytes || 0)
+                tCpu += Number(terminalProcs[t].cpuPercent || 0)
+            }
+            out.push({
+                id: "__terminals__",
+                agentKind: null,
+                label: "终端与孤儿进程",
+                isTerminalGroup: true,
+                cpuPercent: tCpu,
+                memoryBytes: tMem,
+                history: [],
+                services: [],
+                sessions: [],
+                processes: terminalProcs
+            })
+        }
+        return out
+    }
+
+    function sortedAgentGroups() {
+        var list = resolvedAgentGroups()
         list.sort(function(a, b) {
-            if (Boolean(a.isUnattributed) !== Boolean(b.isUnattributed)) return a.isUnattributed ? 1 : -1
+            if (Boolean(a.isTerminalGroup) !== Boolean(b.isTerminalGroup)) return a.isTerminalGroup ? 1 : -1
             if (root.sortKey === "cpu") {
                 if ((b.cpuPercent || 0) !== (a.cpuPercent || 0)) return (b.cpuPercent || 0) - (a.cpuPercent || 0)
             } else if (root.sortKey === "name") {
-                return String(a.name || "").localeCompare(String(b.name || ""))
+                return String(a.label || "").localeCompare(String(b.label || ""))
             }
             if ((b.memoryBytes || 0) !== (a.memoryBytes || 0)) return (b.memoryBytes || 0) - (a.memoryBytes || 0)
-            return (b.cpuPercent || 0) - (a.cpuPercent || 0)
+            if ((b.cpuPercent || 0) !== (a.cpuPercent || 0)) return (b.cpuPercent || 0) - (a.cpuPercent || 0)
+            return String(a.label || "").localeCompare(String(b.label || ""))
         })
         return list
     }
 
-    function isWorkspaceExpanded(id) {
+    function groupHasLocalMetrics(group) {
+        if ((group.memoryBytes || 0) > 0 || (group.cpuPercent || 0) > 0) return true
+        var svcs = group.services || []
+        for (var i = 0; i < svcs.length; ++i) if (svcs[i].pid) return true
+        var sessions = group.sessions || []
+        for (var j = 0; j < sessions.length; ++j) if (sessions[j].pid) return true
+        return (group.processes || []).length > 0
+    }
+
+    function primaryService(group) {
+        var svcs = group.services || []
+        return svcs.length > 0 ? svcs[0] : null
+    }
+
+    function groupSubtitle(group) {
+        var parts = []
+        if (group.isTerminalGroup) {
+            var procs = group.processes || []
+            var orphans = 0
+            for (var i = 0; i < procs.length; ++i) if (procs[i].isOrphan) orphans += 1
+            if (orphans > 0) parts.push(orphans + " 个孤儿进程")
+            if (procs.length > orphans) parts.push((procs.length - orphans) + " 个终端进程")
+            return parts.join(" · ")
+        }
+        var svc = primaryService(group)
+        if (svc) {
+            if (svc.status === "attached") parts.push("桌面端托管")
+            else if (svc.status === "starting") parts.push("启动中")
+            if (svc.pid) parts.push("PID " + svc.pid)
+        }
+        var sessions = group.sessions || []
+        if (sessions.length > 0) parts.push(sessions.length + " 个会话")
+        else if (svc) parts.push("空闲")
+        return parts.join(" · ")
+    }
+
+    function isGroupExpanded(id) {
         if (expandedWorkspaces[id] !== undefined) return Boolean(expandedWorkspaces[id])
         return true
     }
 
-    function toggleWorkspace(id) {
+    function toggleGroup(id) {
         var next = Object.assign({}, expandedWorkspaces)
-        next[id] = !isWorkspaceExpanded(id)
+        next[id] = !isGroupExpanded(id)
         expandedWorkspaces = next
     }
 
@@ -394,7 +523,7 @@ ColumnLayout {
             ActionButton {
                 text: "结束全部受管会话"
                 danger: true
-                visible: (snapshot.workspaces || []).length > 0
+                visible: root.sortedAgentGroups().length > 0
                 enabled: !host.resourceActionBusy
                 onClicked: root.askConfirm(
                     "结束全部受管会话与终端进程？",
@@ -405,120 +534,170 @@ ColumnLayout {
             }
         }
 
-        // Workspaces Tree Card
+        // Per-Agent Resource Groups Card
         Card {
             Layout.fillWidth: true
             ColumnLayout {
                 anchors.fill: parent; spacing: 12
                 RowLayout {
                     Layout.fillWidth: true
-                    Label { text: "工作区与会话"; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink }
+                    Label { text: "Agent 与进程"; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink }
                     Item { Layout.fillWidth: true }
                     Label {
-                        text: (snapshot.workspaces || []).length === 0 ? "当前无活跃会话" : ((snapshot.workspaces || []).length + " 个分组")
+                        readonly property int groupCount: root.sortedAgentGroups().length
+                        text: groupCount === 0 ? "当前无活跃 Agent" : (groupCount + " 个分组")
                         font.pixelSize: Theme.caption; color: Theme.inkMuted
                     }
                 }
 
                 Label {
-                    visible: (snapshot.workspaces || []).length === 0
-                    text: "暂无活跃的 Agent 会话或受管终端进程。"
+                    visible: root.sortedAgentGroups().length === 0
+                    text: "暂无活跃的 Agent 会话、后台服务或受管终端进程。"
                     font.pixelSize: Theme.body
                     color: Theme.inkMuted
                     Layout.topMargin: 4; Layout.bottomMargin: 4
                 }
 
                 Repeater {
-                    model: root.sortedWorkspaces()
+                    model: root.sortedAgentGroups()
                     delegate: Rectangle {
                         required property var modelData
+                        readonly property var groupService: root.primaryService(modelData)
+                        readonly property bool hasChildren: (modelData.sessions || []).length > 0 || (modelData.processes || []).length > 0
+                        readonly property bool hasMetrics: root.groupHasLocalMetrics(modelData)
                         Layout.fillWidth: true
                         radius: Theme.radiusSm
                         color: Theme.surfaceLift
-                        implicitHeight: wsCol.implicitHeight + 20
+                        implicitHeight: groupCol.implicitHeight + 20
 
                         ColumnLayout {
-                            id: wsCol
+                            id: groupCol
                             anchors.fill: parent; anchors.margins: 10; spacing: 8
 
-                            // Workspace Header Row
-                            MouseArea {
+                            // Agent Group Header Row
+                            RowLayout {
                                 Layout.fillWidth: true
-                                implicitHeight: 40
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: root.toggleWorkspace(modelData.id)
-                                RowLayout {
-                                    anchors.fill: parent; spacing: 10
-                                    SymbolIcon {
-                                        name: root.isWorkspaceExpanded(modelData.id) ? "keyboard_arrow_down" : "chevron_right"
-                                        color: Theme.inkMuted
-                                        Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
-                                    }
-                                    SymbolIcon {
-                                        name: modelData.isUnattributed ? "terminal" : "folder"
-                                        color: modelData.isUnattributed ? Theme.warning : Theme.accent
-                                        Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
-                                    }
-                                    ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 2
+                                Layout.minimumHeight: 42
+                                spacing: 10
+
+                                MouseArea {
+                                    Layout.fillWidth: true
+                                    implicitHeight: 42
+                                    cursorShape: hasChildren ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: if (hasChildren) root.toggleGroup(modelData.id)
+                                    RowLayout {
+                                        anchors.fill: parent; spacing: 10
+                                        SymbolIcon {
+                                            visible: hasChildren
+                                            name: root.isGroupExpanded(modelData.id) ? "keyboard_arrow_down" : "chevron_right"
+                                            color: Theme.inkMuted
+                                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                        }
+                                        Item {
+                                            visible: !hasChildren
+                                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                        }
+                                        AgentMark {
+                                            visible: !modelData.isTerminalGroup && Boolean(modelData.agentKind)
+                                            kind: String(modelData.agentKind || "pi")
+                                            Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                                        }
+                                        SymbolIcon {
+                                            visible: Boolean(modelData.isTerminalGroup)
+                                            name: "terminal"
+                                            color: Theme.warning
+                                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                        }
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 2
+                                            Label {
+                                                text: String(modelData.label || "")
+                                                font.pixelSize: Theme.body
+                                                font.weight: Font.DemiBold
+                                                color: Theme.ink
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                            Label {
+                                                readonly property string sub: root.groupSubtitle(modelData)
+                                                visible: sub.length > 0
+                                                text: sub
+                                                font.pixelSize: Theme.caption
+                                                font.features: ({ "tnum": 1 })
+                                                color: Theme.inkMuted
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                            }
+                                        }
+                                        SparklineCanvas {
+                                            visible: hasMetrics
+                                            values: modelData.history || []
+                                            strokeColor: modelData.isTerminalGroup ? Theme.warning : Theme.accent
+                                        }
                                         Label {
-                                            text: modelData.isUnattributed ? "未关联会话的终端进程" : String(modelData.name || "")
+                                            visible: hasMetrics
+                                            text: root.formatCpu(modelData.cpuPercent)
+                                            font.pixelSize: Theme.label
+                                            font.features: ({ "tnum": 1 })
+                                            color: Theme.inkMuted
+                                            Layout.preferredWidth: 56
+                                            horizontalAlignment: Text.AlignRight
+                                        }
+                                        Label {
+                                            text: hasMetrics ? root.formatBytes(modelData.memoryBytes) : (groupService && groupService.status === "attached" ? "桌面托管" : "远程")
                                             font.pixelSize: Theme.body
                                             font.weight: Font.DemiBold
-                                            color: Theme.ink
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            visible: !modelData.isUnattributed && String(modelData.cwd || "").length > 0
-                                            text: String(modelData.cwd || "")
-                                            font.pixelSize: Theme.caption
-                                            color: Theme.inkFaint
-                                            elide: Text.ElideMiddle
-                                            Layout.fillWidth: true
+                                            font.features: ({ "tnum": 1 })
+                                            color: hasMetrics ? Theme.ink : Theme.inkMuted
+                                            Layout.preferredWidth: 84
+                                            horizontalAlignment: Text.AlignRight
                                         }
                                     }
-                                    SparklineCanvas {
-                                        values: modelData.history || []
-                                        strokeColor: modelData.isUnattributed ? Theme.warning : Theme.accent
-                                    }
-                                    Label {
-                                        text: root.formatCpu(modelData.cpuPercent)
-                                        font.pixelSize: Theme.label
-                                        font.features: ({ "tnum": 1 })
-                                        color: Theme.inkMuted
-                                        Layout.preferredWidth: 56
-                                        horizontalAlignment: Text.AlignRight
-                                    }
-                                    Label {
-                                        text: root.formatBytes(modelData.memoryBytes)
-                                        font.pixelSize: Theme.body
-                                        font.weight: Font.DemiBold
-                                        font.features: ({ "tnum": 1 })
-                                        color: Theme.ink
-                                        Layout.preferredWidth: 84
-                                        horizontalAlignment: Text.AlignRight
-                                    }
+                                }
+
+                                ActionButton {
+                                    text: "重启"
+                                    visible: Boolean(groupService && groupService.canRestart)
+                                    enabled: !host.resourceActionBusy
+                                    onClicked: root.askConfirm(
+                                        "重启 " + String(groupService.label) + "？",
+                                        "重启期间相关会话连接会短暂中断并自动重连。",
+                                        { kind: "restart_service", serviceId: groupService.id },
+                                        false
+                                    )
+                                }
+                                ActionButton {
+                                    text: "结束"
+                                    danger: true
+                                    visible: Boolean(groupService && groupService.canTerminate)
+                                    enabled: !host.resourceActionBusy
+                                    onClicked: root.askConfirm(
+                                        "结束 " + String(groupService.label) + "？",
+                                        "由 Orbis 托管的后台服务将被停止，后续会话请求会按需重新拉起。",
+                                        { kind: "terminate_service", serviceId: groupService.id },
+                                        true
+                                    )
                                 }
                             }
 
                             // Expanded Sessions & Processes
                             ColumnLayout {
-                                visible: root.isWorkspaceExpanded(modelData.id)
+                                visible: hasChildren && root.isGroupExpanded(modelData.id)
                                 Layout.fillWidth: true
-                                Layout.leftMargin: 24
+                                Layout.leftMargin: 28
                                 spacing: 6
 
                                 Repeater {
                                     model: modelData.sessions || []
                                     delegate: RowLayout {
                                         required property var modelData
+                                        readonly property string wsName: root.workspaceShortName(modelData.cwd)
                                         Layout.fillWidth: true
-                                        Layout.minimumHeight: 44
+                                        Layout.minimumHeight: 42
                                         spacing: 10
-                                        AgentMark {
-                                            kind: String(modelData.agentKind || "pi")
-                                            Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                                        StatusDot {
+                                            color: modelData.status === "running" ? Theme.success : Theme.inkFaint
+                                            idle: modelData.status !== "running"
                                         }
                                         ColumnLayout {
                                             Layout.fillWidth: true; spacing: 2
@@ -532,10 +711,13 @@ ColumnLayout {
                                             }
                                             Label {
                                                 text: (modelData.status === "running" ? "运行中" : modelData.status === "starting" ? "启动中" : "空闲")
-                                                    + (modelData.pid ? ("  PID " + modelData.pid) : "")
+                                                    + (wsName.length > 0 ? (" · " + wsName) : "")
+                                                    + (modelData.pid ? (" · PID " + modelData.pid) : "")
                                                 font.pixelSize: Theme.caption
                                                 font.features: ({ "tnum": 1 })
                                                 color: modelData.status === "running" ? Theme.success : Theme.inkFaint
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
                                             }
                                         }
                                         Label {
@@ -548,7 +730,8 @@ ColumnLayout {
                                             horizontalAlignment: Text.AlignRight
                                         }
                                         Label {
-                                            text: modelData.pid ? root.formatBytes(modelData.memoryBytes) : (modelData.agentKind === "openclaw" || modelData.agentKind === "hermes" ? "—" : "共享服务")
+                                            visible: Boolean(modelData.pid)
+                                            text: root.formatBytes(modelData.memoryBytes)
                                             font.pixelSize: Theme.label
                                             font.features: ({ "tnum": 1 })
                                             color: Theme.ink
@@ -580,7 +763,7 @@ ColumnLayout {
                                     delegate: RowLayout {
                                         required property var modelData
                                         Layout.fillWidth: true
-                                        Layout.minimumHeight: 44
+                                        Layout.minimumHeight: 42
                                         spacing: 10
                                         StatusDot {
                                             color: modelData.isOrphan ? Theme.warning : Theme.success
@@ -597,7 +780,7 @@ ColumnLayout {
                                                 Layout.fillWidth: true
                                             }
                                             Label {
-                                                text: (modelData.isOrphan ? "孤儿进程  " : "") + String(modelData.command || "")
+                                                text: (modelData.isOrphan ? "孤儿进程  " : "") + String(modelData.cwd || modelData.command || "")
                                                 font.pixelSize: Theme.caption
                                                 color: modelData.isOrphan ? Theme.warning : Theme.inkFaint
                                                 elide: Text.ElideMiddle
@@ -634,74 +817,6 @@ ColumnLayout {
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Shared Agent Services Card
-        Card {
-            visible: sharedServices.length > 0
-            Layout.fillWidth: true
-            ColumnLayout {
-                anchors.fill: parent; spacing: 10
-                Label { text: "共享 Agent 后台服务"; font.pixelSize: Theme.title; font.weight: Font.DemiBold; color: Theme.ink }
-                Repeater {
-                    model: sharedServices
-                    delegate: Rectangle {
-                        required property var modelData
-                        Layout.fillWidth: true
-                        radius: Theme.radiusSm
-                        color: Theme.surfaceLift
-                        implicitHeight: 54
-                        RowLayout {
-                            anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12; spacing: 10
-                            AgentMark { kind: String(modelData.agentKind || "codex"); Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
-                            ColumnLayout {
-                                Layout.fillWidth: true; spacing: 2
-                                Label { text: String(modelData.label || ""); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
-                                Label {
-                                    text: (modelData.status === "attached" ? "桌面端托管" : modelData.status === "starting" ? "启动中" : "运行中")
-                                        + (modelData.pid ? ("  PID " + modelData.pid) : "")
-                                    font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
-                                }
-                            }
-                            Label {
-                                visible: Boolean(modelData.pid)
-                                text: root.formatCpu(modelData.cpuPercent)
-                                font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
-                                Layout.preferredWidth: 56; horizontalAlignment: Text.AlignRight
-                            }
-                            Label {
-                                visible: Boolean(modelData.pid)
-                                text: root.formatBytes(modelData.memoryBytes)
-                                font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink
-                                Layout.preferredWidth: 84; horizontalAlignment: Text.AlignRight
-                            }
-                            ActionButton {
-                                text: "重启"
-                                visible: Boolean(modelData.canRestart)
-                                enabled: !host.resourceActionBusy
-                                onClicked: root.askConfirm(
-                                    "重启 " + String(modelData.label) + "？",
-                                    "重启期间相关会话连接会短暂中断并自动重连。",
-                                    { kind: "restart_service", serviceId: modelData.id },
-                                    false
-                                )
-                            }
-                            ActionButton {
-                                text: "结束"
-                                danger: true
-                                visible: Boolean(modelData.canTerminate)
-                                enabled: !host.resourceActionBusy
-                                onClicked: root.askConfirm(
-                                    "结束 " + String(modelData.label) + "？",
-                                    "由 Orbis 托管的后台服务将被停止，后续会话请求会按需重新拉起。",
-                                    { kind: "terminate_service", serviceId: modelData.id },
-                                    true
-                                )
                             }
                         }
                     }

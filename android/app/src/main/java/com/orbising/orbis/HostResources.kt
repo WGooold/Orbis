@@ -68,6 +68,7 @@ data class SessionResourceItemUi(
     val runtimeId: String?,
     val sessionId: String?,
     val agentKind: String,
+    val serviceId: String? = null,
     val title: String,
     val cwd: String,
     val status: String,
@@ -122,16 +123,101 @@ data class SharedServiceResourceItemUi(
     val canRestart: Boolean,
 )
 
+data class AgentResourceGroupUi(
+    val id: String,
+    val agentKind: String?,
+    val label: String,
+    val isTerminalGroup: Boolean,
+    val cpuPercent: Double,
+    val memoryBytes: Long,
+    val history: List<Long>,
+    val services: List<SharedServiceResourceItemUi>,
+    val sessions: List<SessionResourceItemUi>,
+    val processes: List<ManagedProcessItemUi>,
+) {
+    val primaryService: SharedServiceResourceItemUi? get() = services.firstOrNull()
+    val hasLocalMetrics: Boolean
+        get() = memoryBytes > 0L || cpuPercent > 0.0
+            || services.any { it.pid != null }
+            || sessions.any { it.pid != null }
+            || processes.isNotEmpty()
+}
+
 data class HostResourceSnapshotUi(
     val timestamp: Long = 0L,
     val platform: String = "other",
     val summary: HostMemorySummaryUi = HostMemorySummaryUi(),
     val hostSelf: HostSelfResourceGroupUi = HostSelfResourceGroupUi(),
+    val agents: List<AgentResourceGroupUi>? = null,
     val workspaces: List<WorkspaceResourceGroupUi> = emptyList(),
     val sharedServices: List<SharedServiceResourceItemUi> = emptyList(),
     val processes: List<ManagedProcessItemUi> = emptyList(),
     val orphanCount: Int = 0,
-)
+) {
+    /** Uses Host-computed per-Agent groups when present, or synthesizes them from legacy snapshots. */
+    fun resolvedAgentGroups(): List<AgentResourceGroupUi> {
+        if (agents != null) return agents
+        val servicesByKind = sharedServices.groupBy { it.agentKind }
+        val sessionsByKind = workspaces.flatMap { it.sessions }.groupBy { it.agentKind }
+        val terminalProcs = workspaces.flatMap { it.processes }
+        val kinds = (servicesByKind.keys + sessionsByKind.keys).toSet()
+        val groups = mutableListOf<AgentResourceGroupUi>()
+        for (kind in kinds) {
+            val svcs = servicesByKind[kind].orEmpty()
+            val sess = sessionsByKind[kind].orEmpty()
+            var mem = 0L
+            var cpu = 0.0
+            val seenPids = mutableSetOf<Int>()
+            for (sv in svcs) {
+                val p = sv.pid
+                if (p != null && !seenPids.add(p)) continue
+                mem += sv.memoryBytes
+                cpu += sv.cpuPercent
+            }
+            for (s in sess) {
+                val p = s.pid
+                if (p != null && !seenPids.add(p)) continue
+                mem += s.memoryBytes
+                cpu += s.cpuPercent
+            }
+            groups += AgentResourceGroupUi(
+                id = "agent:$kind",
+                agentKind = kind,
+                label = AgentCatalog.variantTitle(kind) ?: kind,
+                isTerminalGroup = false,
+                cpuPercent = cpu,
+                memoryBytes = mem,
+                history = emptyList(),
+                services = svcs,
+                sessions = sess,
+                processes = emptyList(),
+            )
+        }
+        if (terminalProcs.isNotEmpty()) {
+            var mem = 0L
+            var cpu = 0.0
+            val seenPids = mutableSetOf<Int>()
+            for (p in terminalProcs) {
+                if (!seenPids.add(p.pid)) continue
+                mem += p.memoryBytes
+                cpu += p.cpuPercent
+            }
+            groups += AgentResourceGroupUi(
+                id = "__terminals__",
+                agentKind = null,
+                label = "终端与孤儿进程",
+                isTerminalGroup = true,
+                cpuPercent = cpu,
+                memoryBytes = mem,
+                history = emptyList(),
+                services = emptyList(),
+                sessions = emptyList(),
+                processes = terminalProcs,
+            )
+        }
+        return groups.sortedWith(compareBy<AgentResourceGroupUi> { it.isTerminalGroup }.thenByDescending { it.memoryBytes }.thenBy { it.label.lowercase(Locale.ROOT) })
+    }
+}
 
 internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi {
     fun JsonObject.str(k: String, def: String = ""): String = (this[k] as? JsonPrimitive)?.contentOrNull ?: def
@@ -202,29 +288,56 @@ internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi 
         canTerminate = o.bool("canTerminate"),
     )
 
+    fun parseSession(s: JsonObject) = SessionResourceItemUi(
+        id = s.str("id"),
+        runtimeId = s.strNull("runtimeId"),
+        sessionId = s.strNull("sessionId"),
+        agentKind = s.str("agentKind", "pi"),
+        serviceId = s.strNull("serviceId"),
+        title = s.str("title", "Session"),
+        cwd = s.str("cwd"),
+        status = s.str("status", "idle"),
+        pid = s.intNull("pid"),
+        pidCount = s.int("pidCount"),
+        cpuPercent = s.dbl("cpuPercent"),
+        memoryBytes = s.long("memoryBytes"),
+        canTerminate = s.bool("canTerminate"),
+        terminateMode = s.str("terminateMode", "none"),
+    )
+
+    fun parseService(sv: JsonObject) = SharedServiceResourceItemUi(
+        id = sv.str("id"),
+        agentKind = sv.str("agentKind", "codex"),
+        label = sv.str("label"),
+        pid = sv.intNull("pid"),
+        pidCount = sv.int("pidCount"),
+        status = sv.str("status", "running"),
+        cpuPercent = sv.dbl("cpuPercent"),
+        memoryBytes = sv.long("memoryBytes"),
+        canTerminate = sv.bool("canTerminate"),
+        canRestart = sv.bool("canRestart"),
+    )
+
+    val agents = (obj["agents"] as? JsonArray)?.mapNotNull { gEl ->
+        val g = gEl as? JsonObject ?: return@mapNotNull null
+        AgentResourceGroupUi(
+            id = g.str("id"),
+            agentKind = g.strNull("agentKind"),
+            label = g.str("label"),
+            isTerminalGroup = g.bool("isTerminalGroup"),
+            cpuPercent = g.dbl("cpuPercent"),
+            memoryBytes = g.long("memoryBytes"),
+            history = parseHistory(g["history"]),
+            services = (g["services"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseService) },
+            sessions = (g["sessions"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseSession) },
+            processes = (g["processes"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseProcess) },
+        )
+    }
+
     val workspaces = (obj["workspaces"] as? JsonArray).orEmpty().mapNotNull { wsEl ->
         val w = wsEl as? JsonObject ?: return@mapNotNull null
-        val sessions = (w["sessions"] as? JsonArray).orEmpty().mapNotNull { sEl ->
-            val s = sEl as? JsonObject ?: return@mapNotNull null
-            SessionResourceItemUi(
-                id = s.str("id"),
-                runtimeId = s.strNull("runtimeId"),
-                sessionId = s.strNull("sessionId"),
-                agentKind = s.str("agentKind", "pi"),
-                title = s.str("title", "Session"),
-                cwd = s.str("cwd"),
-                status = s.str("status", "idle"),
-                pid = s.intNull("pid"),
-                pidCount = s.int("pidCount"),
-                cpuPercent = s.dbl("cpuPercent"),
-                memoryBytes = s.long("memoryBytes"),
-                canTerminate = s.bool("canTerminate"),
-                terminateMode = s.str("terminateMode", "none"),
-            )
-        }
-        val procs = (w["processes"] as? JsonArray).orEmpty().mapNotNull { pEl ->
-            (pEl as? JsonObject)?.let(::parseProcess)
-        }
+        val sessions = (w["sessions"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseSession) }
+        val procs = (w["processes"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseProcess) }
         WorkspaceResourceGroupUi(
             id = w.str("id"),
             cwd = w.str("cwd"),
@@ -238,31 +351,15 @@ internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi 
         )
     }
 
-    val services = (obj["sharedServices"] as? JsonArray).orEmpty().mapNotNull { svEl ->
-        val sv = svEl as? JsonObject ?: return@mapNotNull null
-        SharedServiceResourceItemUi(
-            id = sv.str("id"),
-            agentKind = sv.str("agentKind", "codex"),
-            label = sv.str("label"),
-            pid = sv.intNull("pid"),
-            pidCount = sv.int("pidCount"),
-            status = sv.str("status", "running"),
-            cpuPercent = sv.dbl("cpuPercent"),
-            memoryBytes = sv.long("memoryBytes"),
-            canTerminate = sv.bool("canTerminate"),
-            canRestart = sv.bool("canRestart"),
-        )
-    }
-
-    val processes = (obj["processes"] as? JsonArray).orEmpty().mapNotNull { pEl ->
-        (pEl as? JsonObject)?.let(::parseProcess)
-    }
+    val services = (obj["sharedServices"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseService) }
+    val processes = (obj["processes"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.let(::parseProcess) }
 
     return HostResourceSnapshotUi(
         timestamp = obj.long("timestamp"),
         platform = obj.str("platform", "other"),
         summary = summary,
         hostSelf = hostSelf,
+        agents = agents,
         workspaces = workspaces,
         sharedServices = services,
         processes = processes,
@@ -557,6 +654,7 @@ fun ResourceManagerScreen(
             }
 
             if (activeTab == "resources") {
+                val agentGroups = remember(snap) { snap.resolvedAgentGroups() }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     listOf("memory" to L10n.tr("内存"), "cpu" to "CPU", "name" to L10n.tr("名称")).forEach { (key, label) ->
                         FilterChip(
@@ -567,7 +665,7 @@ fun ResourceManagerScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    if (snap.workspaces.isNotEmpty()) {
+                    if (agentGroups.isNotEmpty()) {
                         TextButton(
                             enabled = !actionBusy,
                             onClick = {
@@ -584,66 +682,139 @@ fun ResourceManagerScreen(
                     }
                 }
 
-                val sortedWorkspaces = remember(snap.workspaces, sortKey) {
-                    snap.workspaces.sortedWith { a, b ->
-                        if (a.isUnattributed != b.isUnattributed) {
-                            if (a.isUnattributed) 1 else -1
+                val sortedGroups = remember(agentGroups, sortKey) {
+                    agentGroups.sortedWith { a, b ->
+                        if (a.isTerminalGroup != b.isTerminalGroup) {
+                            if (a.isTerminalGroup) 1 else -1
                         } else when (sortKey) {
                             "cpu" -> b.cpuPercent.compareTo(a.cpuPercent)
-                            "name" -> a.name.compareTo(b.name, ignoreCase = true)
+                            "name" -> a.label.compareTo(b.label, ignoreCase = true)
                             else -> b.memoryBytes.compareTo(a.memoryBytes)
                         }
                     }
                 }
 
-                SettingsGroup(L10n.tr("工作区与会话")) {
+                SettingsGroup(L10n.tr("Agent 与进程")) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                        if (sortedWorkspaces.isEmpty()) {
+                        if (sortedGroups.isEmpty()) {
                             Text(
-                                L10n.tr("当前无活跃会话或受管终端进程"),
+                                L10n.tr("当前无活跃 Agent 会话或受管终端进程"),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             )
                         }
-                        sortedWorkspaces.forEach { ws ->
-                            val expanded = expandedIds[ws.id] ?: true
+                        sortedGroups.forEach { group ->
+                            val hasChildren = group.sessions.isNotEmpty() || group.processes.isNotEmpty()
+                            val expanded = expandedIds[group.id] ?: true
+                            val svc = group.primaryService
+                            val hasMetrics = group.hasLocalMetrics
+                            val subtitle = remember(group) {
+                                buildList {
+                                    if (group.isTerminalGroup) {
+                                        val orphans = group.processes.count { it.isOrphan }
+                                        if (orphans > 0) add("$orphans ${L10n.tr("个孤儿进程")}")
+                                        val rest = group.processes.size - orphans
+                                        if (rest > 0) add("$rest ${L10n.tr("个终端进程")}")
+                                    } else {
+                                        if (svc != null) {
+                                            if (svc.status == "attached") add(L10n.tr("桌面端托管"))
+                                            else if (svc.status == "starting") add(L10n.tr("启动中"))
+                                            if (svc.pid != null) add("PID ${svc.pid}")
+                                        }
+                                        if (group.sessions.isNotEmpty()) add("${group.sessions.size} ${L10n.tr("个会话")}")
+                                        else if (svc != null) add(L10n.tr("空闲"))
+                                    }
+                                }.joinToString(" · ")
+                            }
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
-                                        .clickable { expandedIds = expandedIds + (ws.id to !expanded) },
+                                        .let { m -> if (hasChildren) m.clickable { expandedIds = expandedIds + (group.id to !expanded) } else m },
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Icon(
-                                        if (ws.isUnattributed) OrbisSymbols.Terminal else OrbisSymbols.Folder,
+                                        if (group.isTerminalGroup) OrbisSymbols.Terminal else OrbisSymbols.Computer,
                                         contentDescription = null,
-                                        tint = if (ws.isUnattributed) palette.warning else MaterialTheme.colorScheme.primary,
+                                        tint = if (group.isTerminalGroup) palette.warning else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(18.dp),
                                     )
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            if (ws.isUnattributed) L10n.tr("未关联会话的终端进程") else ws.name,
+                                            if (group.isTerminalGroup) L10n.tr("终端与孤儿进程") else group.label,
                                             style = MaterialTheme.typography.titleSmall,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
-                                        if (!ws.isUnattributed && ws.cwd.isNotEmpty()) {
-                                            Text(ws.cwd, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (subtitle.isNotEmpty()) {
+                                            Text(
+                                                subtitle,
+                                                style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                         }
                                     }
-                                    ResourceSparkline(ws.history, if (ws.isUnattributed) palette.warning else MaterialTheme.colorScheme.primary)
+                                    if (hasMetrics) {
+                                        ResourceSparkline(group.history, if (group.isTerminalGroup) palette.warning else MaterialTheme.colorScheme.primary)
+                                    }
                                     Column(horizontalAlignment = Alignment.End) {
-                                        Text(formatResourceBytes(ws.memoryBytes), style = MaterialTheme.typography.labelLarge.merge(tabularStyle), fontWeight = FontWeight.SemiBold)
-                                        Text(formatResourceCpu(ws.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if (hasMetrics) {
+                                            Text(formatResourceBytes(group.memoryBytes), style = MaterialTheme.typography.labelLarge.merge(tabularStyle), fontWeight = FontWeight.SemiBold)
+                                            Text(formatResourceCpu(group.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        } else {
+                                            Text(
+                                                if (svc?.status == "attached") L10n.tr("桌面托管") else L10n.tr("远程"),
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    if (svc != null && svc.canRestart) {
+                                        TextButton(
+                                            enabled = !actionBusy,
+                                            onClick = {
+                                                pendingConfirm = PendingResourceConfirmation(
+                                                    title = L10n.tr("重启 {0}？", svc.label),
+                                                    detail = L10n.tr("重启期间相关会话连接会短暂重连。"),
+                                                    action = buildJsonObject {
+                                                        put("kind", "restart_service")
+                                                        put("serviceId", svc.id)
+                                                    },
+                                                    destructive = false,
+                                                )
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) { Text(L10n.tr("重启")) }
+                                    }
+                                    if (svc != null && svc.canTerminate) {
+                                        TextButton(
+                                            enabled = !actionBusy,
+                                            onClick = {
+                                                pendingConfirm = PendingResourceConfirmation(
+                                                    title = L10n.tr("结束 {0}？", svc.label),
+                                                    detail = L10n.tr("停止后将在下次打开会话时按需启动。"),
+                                                    action = buildJsonObject {
+                                                        put("kind", "terminate_service")
+                                                        put("serviceId", svc.id)
+                                                    },
+                                                )
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp),
+                                        ) { Text(L10n.tr("结束"), color = palette.danger) }
                                     }
                                 }
 
-                                if (expanded) {
+                                if (hasChildren && expanded) {
                                     Column(Modifier.padding(start = 24.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        ws.sessions.forEach { sess ->
+                                        group.sessions.forEach { sess ->
+                                            val wsName = remember(sess.cwd) {
+                                                sess.cwd.replace('\\', '/').trimEnd('/').substringAfterLast('/', "")
+                                            }
                                             Row(
                                                 Modifier
                                                     .fillMaxWidth()
@@ -655,23 +826,26 @@ fun ResourceManagerScreen(
                                                 NeumorphStatusDot(if (sess.status == "running") palette.success else MaterialTheme.colorScheme.outline, sess.status == "running")
                                                 Column(Modifier.weight(1f)) {
                                                     Text(sess.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    val statusLabel = when (sess.status) {
+                                                        "running" -> L10n.tr("运行中")
+                                                        "starting" -> L10n.tr("启动中")
+                                                        else -> L10n.tr("空闲")
+                                                    }
                                                     Text(
-                                                        buildString {
-                                                            append(sess.agentKind)
-                                                            if (sess.pid != null) append("  PID ${sess.pid}")
-                                                        },
+                                                        buildList {
+                                                            add(statusLabel)
+                                                            if (wsName.isNotEmpty()) add(wsName)
+                                                            if (sess.pid != null) add("PID ${sess.pid}")
+                                                        }.joinToString(" · "),
                                                         style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
                                                     )
                                                 }
-                                                Column(horizontalAlignment = Alignment.End) {
-                                                    val memText = when {
-                                                        sess.pid != null -> formatResourceBytes(sess.memoryBytes)
-                                                        sess.agentKind == "openclaw" || sess.agentKind == "hermes" -> "—"
-                                                        else -> L10n.tr("共享服务")
-                                                    }
-                                                    Text(memText, style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
-                                                    if (sess.pid != null) {
+                                                if (sess.pid != null) {
+                                                    Column(horizontalAlignment = Alignment.End) {
+                                                        Text(formatResourceBytes(sess.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
                                                         Text(formatResourceCpu(sess.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                     }
                                                 }
@@ -696,7 +870,7 @@ fun ResourceManagerScreen(
                                             }
                                         }
 
-                                        ws.processes.forEach { proc ->
+                                        group.processes.forEach { proc ->
                                             Row(
                                                 Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -705,7 +879,13 @@ fun ResourceManagerScreen(
                                                 NeumorphStatusDot(if (proc.isOrphan) palette.warning else palette.success, false)
                                                 Column(Modifier.weight(1f)) {
                                                     Text("${proc.label} (PID ${proc.pid})", style = MaterialTheme.typography.bodyMedium.merge(tabularStyle), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text(proc.command, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(
+                                                        (if (proc.isOrphan) "${L10n.tr("孤儿进程")}  " else "") + (proc.cwd ?: proc.command),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (proc.isOrphan) palette.warning else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
                                                 }
                                                 Column(horizontalAlignment = Alignment.End) {
                                                     Text(formatResourceBytes(proc.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
@@ -730,68 +910,6 @@ fun ResourceManagerScreen(
                                                 }
                                             }
                                         }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (snap.sharedServices.isNotEmpty()) {
-                    SettingsGroup(L10n.tr("共享后台服务")) {
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            snap.sharedServices.forEach { svc ->
-                                Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(svc.label, style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            if (svc.pid != null) "PID ${svc.pid}" else L10n.tr("桌面应用托管"),
-                                            style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (svc.pid != null) {
-                                        Column(horizontalAlignment = Alignment.End) {
-                                            Text(formatResourceBytes(svc.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
-                                            Text(formatResourceCpu(svc.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                    }
-                                    if (svc.canRestart) {
-                                        TextButton(
-                                            enabled = !actionBusy,
-                                            onClick = {
-                                                pendingConfirm = PendingResourceConfirmation(
-                                                    title = L10n.tr("重启 {0}？", svc.label),
-                                                    detail = L10n.tr("重启期间相关会话连接会短暂重连。"),
-                                                    action = buildJsonObject {
-                                                        put("kind", "restart_service")
-                                                        put("serviceId", svc.id)
-                                                    },
-                                                    destructive = false,
-                                                )
-                                            },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text(L10n.tr("重启")) }
-                                    }
-                                    if (svc.canTerminate) {
-                                        TextButton(
-                                            enabled = !actionBusy,
-                                            onClick = {
-                                                pendingConfirm = PendingResourceConfirmation(
-                                                    title = L10n.tr("结束 {0}？", svc.label),
-                                                    detail = L10n.tr("停止后将在下次打开会话时按需启动。"),
-                                                    action = buildJsonObject {
-                                                        put("kind", "terminate_service")
-                                                        put("serviceId", svc.id)
-                                                    },
-                                                )
-                                            },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text(L10n.tr("结束"), color = palette.danger) }
                                     }
                                 }
                             }

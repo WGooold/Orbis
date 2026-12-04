@@ -127,6 +127,17 @@ describe("HostResourceManager attribution, orphan detection & safe termination",
         ownedProcess: true,
         canCloseSession: true,
       },
+      {
+        runtimeId: "codex:thread-1",
+        sessionId: "thread-1",
+        agentKind: "codex",
+        title: "Codex 共享会话",
+        cwd: "/Users/test/Orbis",
+        status: "running",
+        pid: 30,
+        ownedProcess: false,
+        canCloseSession: true,
+      },
     ];
 
     const services: ResourceSharedServiceSource[] = [
@@ -182,10 +193,25 @@ describe("HostResourceManager attribution, orphan detection & safe termination",
     expect(snap.sharedServices).toHaveLength(1);
     expect(snap.sharedServices[0]).toMatchObject({ id: "service:codex", pid: 30, memoryBytes: 143 * mb });
 
-    // Claude session includes child zsh (40 + 41 = 238M + 29M = 267M)
+    // Claude session includes child zsh (40 + 41 = 210M + 29M = 239M)
     const orbisWs = snap.workspaces.find(ws => ws.name === "Orbis");
     expect(orbisWs).toBeDefined();
-    expect(orbisWs?.sessions[0]).toMatchObject({ pid: 40, pidCount: 2, memoryBytes: (210 + 29) * mb });
+    expect(orbisWs?.sessions.find(s => s.agentKind === "claude")).toMatchObject({ pid: 40, pidCount: 2, memoryBytes: (210 + 29) * mb });
+
+    // Per-Agent grouping merges Codex App Server (143M) + its shared session into one group without double counting
+    const codexGroup = snap.agents?.find(g => g.agentKind === "codex");
+    expect(codexGroup).toMatchObject({ id: "agent:codex", label: "Codex CLI", memoryBytes: 143 * mb });
+    expect(codexGroup?.services).toHaveLength(1);
+    expect(codexGroup?.sessions).toHaveLength(1);
+    expect(codexGroup?.sessions[0]).toMatchObject({ pid: null, serviceId: "service:codex", memoryBytes: 0 });
+
+    const claudeGroup = snap.agents?.find(g => g.agentKind === "claude");
+    expect(claudeGroup).toMatchObject({ id: "agent:claude", label: "Claude Code", memoryBytes: (210 + 29) * mb });
+    expect(claudeGroup?.sessions).toHaveLength(1);
+
+    const terminalGroup = snap.agents?.find(g => g.isTerminalGroup);
+    expect(terminalGroup).toMatchObject({ id: "__terminals__", memoryBytes: 57 * mb });
+    expect(terminalGroup?.processes).toHaveLength(1);
 
     // Orphan Pi process in LegacyRepo
     expect(snap.orphanCount).toBe(1);

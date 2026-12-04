@@ -246,25 +246,38 @@ void TrayResourceMenu::syncFromController() {
     m_systemAction->setText(sysText);
 
     std::vector<ActiveEntry> activeEntries;
-    activeEntries.reserve(static_cast<size_t>(workspaces.size() + sharedServices.size()));
-    for (const auto &wsVar : workspaces) {
-        const auto ws = wsVar.toMap();
-        const double mem = ws.value(QStringLiteral("memoryBytes")).toDouble();
-        const double cpu = ws.value(QStringLiteral("cpuPercent")).toDouble();
-        if (mem <= 0 && cpu <= 0) continue;
-        const bool unattributed = ws.value(QStringLiteral("isUnattributed")).toBool();
-        const QString name = unattributed
-            ? QStringLiteral("未关联终端进程")
-            : (QStringLiteral("工作区 ") + ws.value(QStringLiteral("name")).toString());
-        activeEntries.push_back(ActiveEntry{name, mem, cpu});
-    }
-    for (const auto &svcVar : sharedServices) {
-        const auto svc = svcVar.toMap();
-        const double mem = svc.value(QStringLiteral("memoryBytes")).toDouble();
-        const double cpu = svc.value(QStringLiteral("cpuPercent")).toDouble();
-        if (mem <= 0 && cpu <= 0) continue;
-        const QString label = svc.value(QStringLiteral("label")).toString();
-        activeEntries.push_back(ActiveEntry{label, mem, cpu});
+    const auto agents = snapshot.value(QStringLiteral("agents")).toList();
+    if (!agents.isEmpty()) {
+        activeEntries.reserve(static_cast<size_t>(agents.size()));
+        for (const auto &agentVar : agents) {
+            const auto group = agentVar.toMap();
+            const double mem = group.value(QStringLiteral("memoryBytes")).toDouble();
+            const double cpu = group.value(QStringLiteral("cpuPercent")).toDouble();
+            if (mem <= 0 && cpu <= 0) continue;
+            const QString label = group.value(QStringLiteral("label")).toString();
+            activeEntries.push_back(ActiveEntry{label, mem, cpu});
+        }
+    } else {
+        activeEntries.reserve(static_cast<size_t>(workspaces.size() + sharedServices.size()));
+        for (const auto &wsVar : workspaces) {
+            const auto ws = wsVar.toMap();
+            const double mem = ws.value(QStringLiteral("memoryBytes")).toDouble();
+            const double cpu = ws.value(QStringLiteral("cpuPercent")).toDouble();
+            if (mem <= 0 && cpu <= 0) continue;
+            const bool unattributed = ws.value(QStringLiteral("isUnattributed")).toBool();
+            const QString name = unattributed
+                ? QStringLiteral("未关联终端进程")
+                : (QStringLiteral("工作区 ") + ws.value(QStringLiteral("name")).toString());
+            activeEntries.push_back(ActiveEntry{name, mem, cpu});
+        }
+        for (const auto &svcVar : sharedServices) {
+            const auto svc = svcVar.toMap();
+            const double mem = svc.value(QStringLiteral("memoryBytes")).toDouble();
+            const double cpu = svc.value(QStringLiteral("cpuPercent")).toDouble();
+            if (mem <= 0 && cpu <= 0) continue;
+            const QString label = svc.value(QStringLiteral("label")).toString();
+            activeEntries.push_back(ActiveEntry{label, mem, cpu});
+        }
     }
     std::sort(activeEntries.begin(), activeEntries.end(), [](const ActiveEntry &a, const ActiveEntry &b) {
         if (a.memoryBytes != b.memoryBytes) return a.memoryBytes > b.memoryBytes;

@@ -132,6 +132,27 @@ private slots:
         QVERIFY(!tray.detailActions()[3]->isVisible());
         QCOMPARE(tray.detailActions(), initialSlots);
 
+        // 1b. When `agents` per-Agent breakdown is present, Top 4 ranks by Agent groups
+        QVariantList agentGroups;
+        QVariantMap codexDesktopGroup;
+        codexDesktopGroup.insert(QStringLiteral("id"), QStringLiteral("agent:codexDesktop"));
+        codexDesktopGroup.insert(QStringLiteral("label"), QStringLiteral("Codex Desktop"));
+        codexDesktopGroup.insert(QStringLiteral("memoryBytes"), 80 * kMb);
+        codexDesktopGroup.insert(QStringLiteral("cpuPercent"), 2.1);
+        agentGroups.append(codexDesktopGroup);
+        QVariantMap claudeGroup;
+        claudeGroup.insert(QStringLiteral("id"), QStringLiteral("agent:claude"));
+        claudeGroup.insert(QStringLiteral("label"), QStringLiteral("Claude Code"));
+        claudeGroup.insert(QStringLiteral("memoryBytes"), 45 * kMb);
+        claudeGroup.insert(QStringLiteral("cpuPercent"), 0.8);
+        agentGroups.append(claudeGroup);
+        host.m_resourceSnapshot.insert(QStringLiteral("agents"), agentGroups);
+        emit host.resourcesChanged();
+        QVERIFY(tray.detailActions()[0]->text().contains(QStringLiteral("Codex Desktop：80 MB")));
+        QVERIFY(tray.detailActions()[1]->text().contains(QStringLiteral("Claude Code：45 MB")));
+        QVERIFY(!tray.detailActions()[2]->isVisible());
+        host.m_resourceSnapshot.remove(QStringLiteral("agents"));
+
         // 2. Windows Working Set + committedBytes
         QVariantMap winSummary = host.m_resourceSnapshot.value(QStringLiteral("summary")).toMap();
         winSummary.insert(QStringLiteral("metricKind"), QStringLiteral("workingSet"));

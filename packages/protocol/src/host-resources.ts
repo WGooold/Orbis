@@ -58,6 +58,7 @@ export const SessionResourceItemSchema = z.strictObject({
   runtimeId: z.string().min(1).max(128).nullable(),
   sessionId: z.string().min(1).max(256).nullable(),
   agentKind: AgentKindSchema,
+  serviceId: z.string().min(1).max(128).nullable().optional(),
   title: z.string().min(1).max(256),
   cwd: z.string().min(1).max(4096),
   status: z.enum(["idle", "running", "starting", "error"]),
@@ -125,11 +126,27 @@ export const SharedServiceResourceItemSchema = z.strictObject({
 });
 export type SharedServiceResourceItem = z.infer<typeof SharedServiceResourceItemSchema>;
 
+export const AgentResourceGroupSchema = z.strictObject({
+  id: z.string().min(1).max(128),
+  agentKind: AgentKindSchema.nullable(),
+  label: z.string().min(1).max(128),
+  isTerminalGroup: z.boolean(),
+  cpuPercent: z.number().nonnegative().max(1_000_000),
+  memoryBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  privateBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  history: z.array(z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER)).max(24),
+  services: z.array(SharedServiceResourceItemSchema).max(8),
+  sessions: z.array(SessionResourceItemSchema).max(64),
+  processes: z.array(ManagedProcessItemSchema).max(64),
+});
+export type AgentResourceGroup = z.infer<typeof AgentResourceGroupSchema>;
+
 export const HostResourceSnapshotSchema = z.strictObject({
   timestamp: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   platform: HostResourcePlatformSchema,
   summary: HostMemorySummarySchema,
   hostSelf: HostSelfResourceGroupSchema,
+  agents: z.array(AgentResourceGroupSchema).max(64).optional(),
   workspaces: z.array(WorkspaceResourceGroupSchema).max(64),
   sharedServices: z.array(SharedServiceResourceItemSchema).max(24),
   processes: z.array(ManagedProcessItemSchema).max(128),

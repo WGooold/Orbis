@@ -121,10 +121,58 @@ struct HostResourcesTests {
         #expect(parsed != nil)
         #expect(parsed?.platform == "darwin")
         #expect(parsed?.workspaces.first?.name == "Orbis")
+        #expect(parsed?.resolvedAgentGroups.first?.agentKind == "pi")
+        #expect(parsed?.resolvedAgentGroups.first?.memoryBytes == 268_435_456)
         #expect(parsed?.orphanCount == 1)
         #expect(formatResourceBytes(536_870_912) == "512 MB")
         #expect(formatResourceBytes(17_179_869_184) == "16.0 GB")
         #expect(formatResourceCpu(12.4) == "12.4%")
+
+        // Legacy fallback merges Codex Desktop shared service and its workspace session into one Agent group
+        var legacyCodex = Self.sampleSnapshotRaw
+        legacyCodex["sharedServices"] = [[
+            "id": "service:codexDesktop",
+            "agentKind": "codexDesktop",
+            "label": "Codex Desktop",
+            "pid": 9001,
+            "pidCount": 3,
+            "status": "attached",
+            "cpuPercent": 4.2,
+            "memoryBytes": Int64(400_000_000),
+            "canTerminate": false,
+            "canRestart": false,
+        ]]
+        legacyCodex["workspaces"] = [[
+            "id": "/Users/dev/Orbis",
+            "cwd": "/Users/dev/Orbis",
+            "name": "Orbis",
+            "isUnattributed": false,
+            "cpuPercent": 0.0,
+            "memoryBytes": Int64(0),
+            "history": [],
+            "sessions": [[
+                "id": "session:codex-desktop:1",
+                "runtimeId": "codex-desktop:1",
+                "sessionId": "t-1",
+                "agentKind": "codexDesktop",
+                "title": "Fix Layout",
+                "cwd": "/Users/dev/Orbis",
+                "status": "running",
+                "pid": NSNull(),
+                "pidCount": 0,
+                "cpuPercent": 0.0,
+                "memoryBytes": Int64(0),
+                "canTerminate": false,
+                "terminateMode": "none",
+            ]],
+            "processes": [],
+        ]]
+        let merged = parseHostResourceSnapshot(legacyCodex)?.resolvedAgentGroups
+        #expect(merged?.count == 1)
+        #expect(merged?.first?.agentKind == "codexDesktop")
+        #expect(merged?.first?.memoryBytes == 400_000_000)
+        #expect(merged?.first?.sessions.count == 1)
+        #expect(merged?.first?.services.count == 1)
 
         let msg = buildHostResourcesActionMessage(protocolVersion: 19, requestId: "conn:1", action: ["kind": "cleanup_orphans"])
         #expect(msg["type"] as? String == "host.resources.action")

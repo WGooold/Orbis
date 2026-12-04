@@ -46,6 +46,7 @@ struct SessionResourceItemUi: Identifiable, Equatable {
     let runtimeId: String?
     let sessionId: String?
     let agentKind: String
+    let serviceId: String?
     let title: String
     let cwd: String
     let status: String
@@ -100,15 +101,112 @@ struct SharedServiceResourceItemUi: Identifiable, Equatable {
     let canRestart: Bool
 }
 
+struct AgentResourceGroupUi: Identifiable, Equatable {
+    let id: String
+    let agentKind: String?
+    let label: String
+    let isTerminalGroup: Bool
+    let cpuPercent: Double
+    let memoryBytes: Int64
+    let history: [Int64]
+    let services: [SharedServiceResourceItemUi]
+    let sessions: [SessionResourceItemUi]
+    let processes: [ManagedProcessItemUi]
+
+    var primaryService: SharedServiceResourceItemUi? { services.first }
+    var hasLocalMetrics: Bool {
+        memoryBytes > 0 || cpuPercent > 0
+            || services.contains(where: { $0.pid != nil })
+            || sessions.contains(where: { $0.pid != nil })
+            || !processes.isEmpty
+    }
+}
+
 struct HostResourceSnapshotUi: Equatable {
     let timestamp: Int64
     let platform: String
     let summary: HostMemorySummaryUi
     let hostSelf: HostSelfResourceGroupUi
+    let agents: [AgentResourceGroupUi]?
     let workspaces: [WorkspaceResourceGroupUi]
     let sharedServices: [SharedServiceResourceItemUi]
     let processes: [ManagedProcessItemUi]
     let orphanCount: Int
+
+    /// Uses Host-computed per-Agent groups when present, or synthesizes them from legacy snapshots.
+    var resolvedAgentGroups: [AgentResourceGroupUi] {
+        if let agents { return agents }
+        var servicesByKind: [String: [SharedServiceResourceItemUi]] = [:]
+        for svc in sharedServices {
+            servicesByKind[svc.agentKind, default: []].append(svc)
+        }
+        var sessionsByKind: [String: [SessionResourceItemUi]] = [:]
+        var terminalProcs: [ManagedProcessItemUi] = []
+        for ws in workspaces {
+            for sess in ws.sessions {
+                sessionsByKind[sess.agentKind, default: []].append(sess)
+            }
+            terminalProcs.append(contentsOf: ws.processes)
+        }
+        let kinds = Set(servicesByKind.keys).union(sessionsByKind.keys)
+        var groups: [AgentResourceGroupUi] = []
+        for kind in kinds {
+            let svcs = servicesByKind[kind] ?? []
+            let sess = sessionsByKind[kind] ?? []
+            var mem: Int64 = 0
+            var cpu = 0.0
+            var seenPids = Set<Int>()
+            for sv in svcs {
+                if let p = sv.pid { if !seenPids.insert(p).inserted { continue } }
+                mem += sv.memoryBytes
+                cpu += sv.cpuPercent
+            }
+            for s in sess {
+                if let p = s.pid { if !seenPids.insert(p).inserted { continue } }
+                mem += s.memoryBytes
+                cpu += s.cpuPercent
+            }
+            groups.append(AgentResourceGroupUi(
+                id: "agent:\(kind)",
+                agentKind: kind,
+                label: AgentCatalog.variantTitle(for: kind) ?? kind,
+                isTerminalGroup: false,
+                cpuPercent: cpu,
+                memoryBytes: mem,
+                history: [],
+                services: svcs,
+                sessions: sess,
+                processes: []
+            ))
+        }
+        if !terminalProcs.isEmpty {
+            var mem: Int64 = 0
+            var cpu = 0.0
+            var seenPids = Set<Int>()
+            for p in terminalProcs {
+                if !seenPids.insert(p.pid).inserted { continue }
+                mem += p.memoryBytes
+                cpu += p.cpuPercent
+            }
+            groups.append(AgentResourceGroupUi(
+                id: "__terminals__",
+                agentKind: nil,
+                label: "终端与孤儿进程",
+                isTerminalGroup: true,
+                cpuPercent: cpu,
+                memoryBytes: mem,
+                history: [],
+                services: [],
+                sessions: [],
+                processes: terminalProcs
+            ))
+        }
+        return groups.sorted { a, b in
+            if a.isTerminalGroup != b.isTerminalGroup { return !a.isTerminalGroup }
+            if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+            return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
+        }
+    }
 }
 
 private func resInt64(_ any: Any?, default def: Int64 = 0) -> Int64 {
@@ -201,42 +299,28 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
         )
     }
 
-    let workspaces = (raw["workspaces"] as? [[String: Any]] ?? []).compactMap { w -> WorkspaceResourceGroupUi? in
-        guard let id = w["id"] as? String else { return nil }
-        let sessions = (w["sessions"] as? [[String: Any]] ?? []).compactMap { s -> SessionResourceItemUi? in
-            guard let sid = s["id"] as? String else { return nil }
-            let pidVal = s["pid"] == nil || s["pid"] is NSNull ? nil : resInt(s["pid"])
-            return SessionResourceItemUi(
-                id: sid,
-                runtimeId: s["runtimeId"] as? String,
-                sessionId: s["sessionId"] as? String,
-                agentKind: s["agentKind"] as? String ?? "pi",
-                title: s["title"] as? String ?? "Session",
-                cwd: s["cwd"] as? String ?? "",
-                status: s["status"] as? String ?? "idle",
-                pid: pidVal,
-                pidCount: resInt(s["pidCount"]),
-                cpuPercent: resDouble(s["cpuPercent"]),
-                memoryBytes: resInt64(s["memoryBytes"]),
-                canTerminate: s["canTerminate"] as? Bool ?? false,
-                terminateMode: s["terminateMode"] as? String ?? "none"
-            )
-        }
-        let procs = (w["processes"] as? [[String: Any]] ?? []).compactMap(parseProcess)
-        return WorkspaceResourceGroupUi(
-            id: id,
-            cwd: w["cwd"] as? String ?? "",
-            name: w["name"] as? String ?? "",
-            isUnattributed: w["isUnattributed"] as? Bool ?? false,
-            cpuPercent: resDouble(w["cpuPercent"]),
-            memoryBytes: resInt64(w["memoryBytes"]),
-            history: parseHistory(w["history"]),
-            sessions: sessions,
-            processes: procs
+    func parseSession(_ s: [String: Any]) -> SessionResourceItemUi? {
+        guard let sid = s["id"] as? String else { return nil }
+        let pidVal = s["pid"] == nil || s["pid"] is NSNull ? nil : resInt(s["pid"])
+        return SessionResourceItemUi(
+            id: sid,
+            runtimeId: s["runtimeId"] as? String,
+            sessionId: s["sessionId"] as? String,
+            agentKind: s["agentKind"] as? String ?? "pi",
+            serviceId: s["serviceId"] as? String,
+            title: s["title"] as? String ?? "Session",
+            cwd: s["cwd"] as? String ?? "",
+            status: s["status"] as? String ?? "idle",
+            pid: pidVal,
+            pidCount: resInt(s["pidCount"]),
+            cpuPercent: resDouble(s["cpuPercent"]),
+            memoryBytes: resInt64(s["memoryBytes"]),
+            canTerminate: s["canTerminate"] as? Bool ?? false,
+            terminateMode: s["terminateMode"] as? String ?? "none"
         )
     }
 
-    let services = (raw["sharedServices"] as? [[String: Any]] ?? []).compactMap { sv -> SharedServiceResourceItemUi? in
+    func parseService(_ sv: [String: Any]) -> SharedServiceResourceItemUi? {
         guard let id = sv["id"] as? String else { return nil }
         let pidVal = sv["pid"] == nil || sv["pid"] is NSNull ? nil : resInt(sv["pid"])
         return SharedServiceResourceItemUi(
@@ -253,6 +337,40 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
         )
     }
 
+    let agents: [AgentResourceGroupUi]? = (raw["agents"] as? [[String: Any]])?.compactMap { g -> AgentResourceGroupUi? in
+        guard let id = g["id"] as? String else { return nil }
+        return AgentResourceGroupUi(
+            id: id,
+            agentKind: g["agentKind"] as? String,
+            label: g["label"] as? String ?? "",
+            isTerminalGroup: g["isTerminalGroup"] as? Bool ?? false,
+            cpuPercent: resDouble(g["cpuPercent"]),
+            memoryBytes: resInt64(g["memoryBytes"]),
+            history: parseHistory(g["history"]),
+            services: (g["services"] as? [[String: Any]] ?? []).compactMap(parseService),
+            sessions: (g["sessions"] as? [[String: Any]] ?? []).compactMap(parseSession),
+            processes: (g["processes"] as? [[String: Any]] ?? []).compactMap(parseProcess)
+        )
+    }
+
+    let workspaces = (raw["workspaces"] as? [[String: Any]] ?? []).compactMap { w -> WorkspaceResourceGroupUi? in
+        guard let id = w["id"] as? String else { return nil }
+        let sessions = (w["sessions"] as? [[String: Any]] ?? []).compactMap(parseSession)
+        let procs = (w["processes"] as? [[String: Any]] ?? []).compactMap(parseProcess)
+        return WorkspaceResourceGroupUi(
+            id: id,
+            cwd: w["cwd"] as? String ?? "",
+            name: w["name"] as? String ?? "",
+            isUnattributed: w["isUnattributed"] as? Bool ?? false,
+            cpuPercent: resDouble(w["cpuPercent"]),
+            memoryBytes: resInt64(w["memoryBytes"]),
+            history: parseHistory(w["history"]),
+            sessions: sessions,
+            processes: procs
+        )
+    }
+
+    let services = (raw["sharedServices"] as? [[String: Any]] ?? []).compactMap(parseService)
     let processes = (raw["processes"] as? [[String: Any]] ?? []).compactMap(parseProcess)
 
     return HostResourceSnapshotUi(
@@ -260,6 +378,7 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
         platform: raw["platform"] as? String ?? "other",
         summary: summary,
         hostSelf: hostSelf,
+        agents: agents,
         workspaces: workspaces,
         sharedServices: services,
         processes: processes,

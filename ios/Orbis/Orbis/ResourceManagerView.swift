@@ -240,6 +240,7 @@ struct ResourceManagerView: View {
 
     @ViewBuilder
     private func resourcesContent(snap: HostResourceSnapshotUi, palette: OrbisPalette) -> some View {
+        let groups = snap.resolvedAgentGroups
         HStack(spacing: 8) {
             ForEach([("memory", L10n.tr("内存")), ("cpu", "CPU"), ("name", L10n.tr("名称"))], id: \.0) { key, title in
                 modePill(title: title, selected: sortKey == key, palette: palette) {
@@ -247,7 +248,7 @@ struct ResourceManagerView: View {
                 }
             }
             Spacer()
-            if !snap.workspaces.isEmpty {
+            if !groups.isEmpty {
                 Button {
                     pendingConfirm = PendingResourceConfirmUi(
                         title: L10n.tr("结束全部受管会话？"),
@@ -266,61 +267,118 @@ struct ResourceManagerView: View {
             }
         }
 
-        let sorted = snap.workspaces.sorted { a, b in
-            if a.isUnattributed != b.isUnattributed { return !a.isUnattributed }
+        let sorted = groups.sorted { a, b in
+            if a.isTerminalGroup != b.isTerminalGroup { return !a.isTerminalGroup }
             switch sortKey {
             case "cpu": return a.cpuPercent > b.cpuPercent
-            case "name": return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            case "name": return a.label.localizedCaseInsensitiveCompare(b.label) == .orderedAscending
             default: return a.memoryBytes > b.memoryBytes
             }
         }
 
-        StatusSection(title: L10n.tr("工作区与会话")) {
+        StatusSection(title: L10n.tr("Agent 与进程")) {
             if sorted.isEmpty {
-                Text(L10n.tr("当前无活跃会话或受管终端进程"))
+                Text(L10n.tr("当前无活跃 Agent 会话或受管终端进程"))
                     .font(.orbisBody())
                     .foregroundStyle(palette.secondary)
                     .padding(.vertical, 12)
             }
-            ForEach(sorted) { ws in
-                let expanded = expandedIds[ws.id] ?? true
+            ForEach(sorted) { group in
+                let hasChildren = !group.sessions.isEmpty || !group.processes.isEmpty
+                let expanded = expandedIds[group.id] ?? true
+                let svc = group.primaryService
+                let hasMetrics = group.hasLocalMetrics
                 VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        expandedIds[ws.id] = !expanded
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                .font(.orbisCaption(.semibold))
-                                .foregroundStyle(palette.secondary)
-                            Image(systemName: ws.isUnattributed ? "terminal" : "folder")
-                                .font(.system(size: 16))
-                                .foregroundStyle(ws.isUnattributed ? palette.warning : palette.accent)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(ws.isUnattributed ? L10n.tr("未关联会话的终端进程") : ws.name)
-                                    .font(.orbisBody(.semibold))
-                                    .foregroundStyle(palette.text)
-                                    .lineLimit(1)
-                                if !ws.isUnattributed && !ws.cwd.isEmpty {
-                                    Text(ws.cwd).font(.orbisCaption()).foregroundStyle(palette.faint).lineLimit(1)
+                    HStack(spacing: 8) {
+                        Button {
+                            if hasChildren { expandedIds[group.id] = !expanded }
+                        } label: {
+                            HStack(spacing: 10) {
+                                if hasChildren {
+                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                        .font(.orbisCaption(.semibold))
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                Image(systemName: group.isTerminalGroup ? "terminal" : "cpu")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(group.isTerminalGroup ? palette.warning : palette.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.isTerminalGroup ? L10n.tr("终端与孤儿进程") : group.label)
+                                        .font(.orbisBody(.semibold))
+                                        .foregroundStyle(palette.text)
+                                        .lineLimit(1)
+                                    let subtitle = agentGroupSubtitle(group)
+                                    if !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(palette.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if hasMetrics {
+                                    SparklineShape(values: group.history)
+                                        .stroke(group.isTerminalGroup ? palette.warning : palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                                        .frame(width: 56, height: 18)
+                                }
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    if hasMetrics {
+                                        Text(formatResourceBytes(group.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
+                                        Text(formatResourceCpu(group.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                    } else {
+                                        Text(svc?.status == "attached" ? L10n.tr("桌面托管") : L10n.tr("远程"))
+                                            .font(.orbisCaption(.semibold))
+                                            .foregroundStyle(palette.secondary)
+                                    }
                                 }
                             }
-                            Spacer()
-                            SparklineShape(values: ws.history)
-                                .stroke(ws.isUnattributed ? palette.warning : palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                                .frame(width: 56, height: 18)
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(formatResourceBytes(ws.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
-                                Text(formatResourceCpu(ws.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
-                            }
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: 52)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
 
-                    if expanded {
+                        if let svc, svc.canRestart {
+                            Button {
+                                pendingConfirm = PendingResourceConfirmUi(
+                                    title: L10n.tr("重启 {0}？", svc.label),
+                                    detail: L10n.tr("重启期间相关会话连接会短暂重连。"),
+                                    action: ["kind": "restart_service", "serviceId": svc.id],
+                                    destructive: false
+                                )
+                            } label: {
+                                Text(L10n.tr("重启"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 6)
+                                    .frame(minHeight: 48)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.resourceActionBusy)
+                        }
+                        if let svc, svc.canTerminate {
+                            Button {
+                                pendingConfirm = PendingResourceConfirmUi(
+                                    title: L10n.tr("结束 {0}？", svc.label),
+                                    detail: L10n.tr("停止后将在下次打开会话时按需启动。"),
+                                    action: ["kind": "terminate_service", "serviceId": svc.id],
+                                    destructive: true
+                                )
+                            } label: {
+                                Text(L10n.tr("结束"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(palette.error)
+                                    .padding(.horizontal, 6)
+                                    .frame(minHeight: 48)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.resourceActionBusy)
+                        }
+                    }
+
+                    if hasChildren && expanded {
                         VStack(alignment: .leading, spacing: 4) {
-                            ForEach(ws.sessions) { sess in
+                            ForEach(group.sessions) { sess in
+                                let wsName = shortWorkspaceName(sess.cwd)
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(sess.status == "running" ? palette.success : palette.faint)
@@ -330,22 +388,24 @@ struct ResourceManagerView: View {
                                     } label: {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(sess.title).font(.orbisLabel(.semibold)).foregroundStyle(palette.text).lineLimit(1)
-                                            Text(sess.pid != nil ? "\(sess.agentKind)  PID \(sess.pid!)" : sess.agentKind)
+                                            let statusText = sess.status == "running" ? L10n.tr("运行中") : sess.status == "starting" ? L10n.tr("启动中") : L10n.tr("空闲")
+                                            let meta = [statusText, wsName.isEmpty ? nil : wsName, sess.pid.map { "PID \($0)" }]
+                                                .compactMap { $0 }
+                                                .joined(separator: " · ")
+                                            Text(meta)
                                                 .font(.orbisCaption())
                                                 .foregroundStyle(palette.secondary)
+                                                .lineLimit(1)
                                         }
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(sess.runtimeId == nil || onOpenSession == nil)
 
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        let memText = sess.pid != nil
-                                            ? formatResourceBytes(sess.memoryBytes)
-                                            : (sess.agentKind == "openclaw" || sess.agentKind == "hermes" ? "—" : L10n.tr("共享服务"))
-                                        Text(memText)
-                                            .font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
-                                        if sess.pid != nil {
+                                    if sess.pid != nil {
+                                        VStack(alignment: .trailing, spacing: 2) {
+                                            Text(formatResourceBytes(sess.memoryBytes))
+                                                .font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
                                             Text(formatResourceCpu(sess.cpuPercent))
                                                 .font(.orbisCaption()).foregroundStyle(palette.secondary)
                                         }
@@ -375,14 +435,17 @@ struct ResourceManagerView: View {
                                 .padding(.leading, 22)
                             }
 
-                            ForEach(ws.processes) { proc in
+                            ForEach(group.processes) { proc in
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(proc.isOrphan ? palette.warning : palette.success)
                                         .frame(width: 8, height: 8)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(verbatim: "\(proc.label) (PID \(proc.pid))").font(.orbisLabel()).foregroundStyle(palette.text).lineLimit(1)
-                                        Text(proc.command).font(.orbisCaption()).foregroundStyle(palette.secondary).lineLimit(1)
+                                        Text((proc.isOrphan ? "\(L10n.tr("孤儿进程"))  " : "") + (proc.cwd ?? proc.command))
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(proc.isOrphan ? palette.warning : palette.secondary)
+                                            .lineLimit(1)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     VStack(alignment: .trailing, spacing: 2) {
@@ -414,54 +477,6 @@ struct ResourceManagerView: View {
                     }
                 }
                 .padding(.vertical, 4)
-            }
-        }
-
-        if !snap.sharedServices.isEmpty {
-            StatusSection(title: L10n.tr("共享后台服务")) {
-                ForEach(snap.sharedServices) { svc in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(svc.label).font(.orbisBody(.semibold)).foregroundStyle(palette.text)
-                            Text(svc.pid != nil ? "PID \(svc.pid!)" : L10n.tr("桌面应用托管"))
-                                .font(.orbisCaption()).foregroundStyle(palette.secondary)
-                        }
-                        Spacer()
-                        if svc.pid != nil {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(formatResourceBytes(svc.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
-                                Text(formatResourceCpu(svc.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
-                            }
-                        }
-                        if svc.canRestart {
-                            Button {
-                                pendingConfirm = PendingResourceConfirmUi(
-                                    title: L10n.tr("重启 {0}？", svc.label),
-                                    detail: L10n.tr("重启期间相关会话连接会短暂重连。"),
-                                    action: ["kind": "restart_service", "serviceId": svc.id],
-                                    destructive: false
-                                )
-                            } label: {
-                                Text(L10n.tr("重启")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent).frame(minHeight: 48)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        if svc.canTerminate {
-                            Button {
-                                pendingConfirm = PendingResourceConfirmUi(
-                                    title: L10n.tr("结束 {0}？", svc.label),
-                                    detail: L10n.tr("停止后将在下次打开会话时按需启动。"),
-                                    action: ["kind": "terminate_service", "serviceId": svc.id],
-                                    destructive: true
-                                )
-                            } label: {
-                                Text(L10n.tr("结束")).font(.orbisLabel(.semibold)).foregroundStyle(palette.error).frame(minHeight: 48)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .frame(minHeight: 52)
-                }
             }
         }
 
@@ -500,6 +515,62 @@ struct ResourceManagerView: View {
                 .padding(.bottom, 8)
             }
         }
+    }
+
+    private func shortWorkspaceName(_ cwd: String) -> String {
+        let normalized = cwd.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalized.isEmpty { return "" }
+        return normalized.split(separator: "/").last.map(String.init) ?? normalized
+    }
+
+    private func agentGroupSubtitle(_ group: AgentResourceGroupUi) -> String {
+        var parts: [String] = []
+        if group.isTerminalGroup {
+            let orphans = group.processes.filter(\.isOrphan).count
+            if orphans > 0 { parts.append("\(orphans) \(L10n.tr("个孤儿进程"))") }
+            let rest = group.processes.count - orphans
+            if rest > 0 { parts.append("\(rest) \(L10n.tr("个终端进程"))") }
+            return parts.joined(separator: " · ")
+        }
+        if let svc = group.primaryService {
+            if svc.status == "attached" { parts.append(L10n.tr("桌面端托管")) }
+            else if svc.status == "starting" { parts.append(L10n.tr("启动中")) }
+            if let pid = svc.pid { parts.append("PID \(pid)") }
+        }
+        if !group.sessions.isEmpty {
+            parts.append("\(group.sessions.count) \(L10n.tr("个会话"))")
+        } else if group.primaryService != nil {
+            parts.append(L10n.tr("空闲"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func shortWorkspaceName(_ cwd: String) -> String {
+        let normalized = cwd.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalized.isEmpty { return "" }
+        return normalized.split(separator: "/").last.map(String.init) ?? normalized
+    }
+
+    private func agentGroupSubtitle(_ group: AgentResourceGroupUi) -> String {
+        var parts: [String] = []
+        if group.isTerminalGroup {
+            let orphans = group.processes.filter(\.isOrphan).count
+            if orphans > 0 { parts.append("\(orphans) \(L10n.tr("个孤儿进程"))") }
+            let rest = group.processes.count - orphans
+            if rest > 0 { parts.append("\(rest) \(L10n.tr("个终端进程"))") }
+            return parts.joined(separator: " · ")
+        }
+        if let svc = group.primaryService {
+            if svc.status == "attached" { parts.append(L10n.tr("桌面端托管")) }
+            else if svc.status == "starting" { parts.append(L10n.tr("启动中")) }
+            if let pid = svc.pid { parts.append("PID \(pid)") }
+        }
+        if !group.sessions.isEmpty {
+            parts.append("\(group.sessions.count) \(L10n.tr("个会话"))")
+        } else if group.primaryService != nil {
+            parts.append(L10n.tr("空闲"))
+        }
+        return parts.joined(separator: " · ")
     }
 
     @ViewBuilder

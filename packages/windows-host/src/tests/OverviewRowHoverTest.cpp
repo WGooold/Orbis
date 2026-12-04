@@ -1436,11 +1436,13 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(extShortcut, "clicked"));
         QCOMPARE(window->property("page").toInt(), 6);
 
-        auto *resourceSidebarButton = findVisualItem(window->contentItem(), "page-button-5");
-        QVERIFY(resourceSidebarButton && resourceSidebarButton->isVisible());
-        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 5)));
-        auto *resourceView = findVisualItem(window->contentItem(), "resourceManagerView");
-        QTRY_VERIFY(resourceView && resourceView->isVisible());
+        // Resource Manager is fused into Overview; page-button-5 is removed from the sidebar,
+        // and page 5 is reached via Overview's "进程明细" button (or tray menu).
+        QVERIFY(findVisualItem(window->contentItem(), "page-button-5") == nullptr);
+        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 0)));
+        auto *overviewResStrip = findVisualItem(window->contentItem(), "overviewResourceStrip");
+        auto *overviewResBtn = findVisualItem(window->contentItem(), "overviewResourceDetailsButton");
+        QTRY_VERIFY(overviewResStrip && overviewResStrip->isVisible() && overviewResBtn && overviewResBtn->isVisible());
 
         const QString snapPath = qEnvironmentVariable("ORBIS_RESOURCE_MANAGER_SNAPSHOT_FILE");
         if (!snapPath.isEmpty()) {
@@ -1483,14 +1485,41 @@ private slots:
                 {"command", "node worker.js"}, {"kind", "orphan"}, {"isOrphan", true},
                 {"cpuPercent", 1.8}, {"memoryBytes", 67108864LL}, {"canTerminate", true},
             };
+            QVariantMap piAgentGroup{
+                {"id", "agent:pi"}, {"agentKind", "pi"}, {"label", "Pi"}, {"isTerminalGroup", false},
+                {"cpuPercent", 10.4}, {"memoryBytes", 268435456LL},
+                {"history", QVariantList{250000000LL, 268435456LL}},
+                {"services", QVariantList{}}, {"sessions", QVariantList{sessionItem}}, {"processes", QVariantList{}},
+            };
             controller.m_resourceSnapshot = QVariantMap{
                 {"timestamp", 1700000000000LL}, {"platform", "darwin"}, {"summary", summary},
                 {"hostSelf", hostSelf}, {"workspaces", QVariantList{workspace}},
-                {"sharedServices", QVariantList{}}, {"processes", QVariantList{procItem}}, {"orphanCount", 1},
+                {"sharedServices", QVariantList{}}, {"agents", QVariantList{piAgentGroup}},
+                {"processes", QVariantList{procItem}}, {"orphanCount", 1},
             };
         }
         emit controller.resourcesChanged();
         QCoreApplication::processEvents();
+
+        auto *overviewResMem = findVisualItem(overviewResStrip, "overviewResourceMemory");
+        QTRY_VERIFY(overviewResMem && overviewResMem->isVisible() && !overviewResMem->property("text").toString().isEmpty());
+        if (snapPath.isEmpty()) {
+            auto *piResChip = findVisualItem(window->contentItem(), "overviewAgentResource-pi");
+            auto *piResDrawer = findVisualItem(window->contentItem(), "overviewAgentResourceDrawer-pi");
+            QTRY_VERIFY(piResChip && piResChip->isVisible() && piResDrawer && !piResDrawer->isVisible());
+            QVERIFY(QMetaObject::invokeMethod(piResChip, "clicked"));
+            QTRY_VERIFY(piResDrawer->isVisible());
+            QVERIFY(QMetaObject::invokeMethod(piResChip, "clicked"));
+            QTRY_VERIFY(!piResDrawer->isVisible());
+        }
+
+        // Clicking "进程明细" drills down to page 5, which offers "返回概览".
+        QVERIFY(QMetaObject::invokeMethod(overviewResBtn, "clicked"));
+        QCOMPARE(window->property("page").toInt(), 5);
+        auto *backBtn = findVisualItem(window->contentItem(), "resourceBackToOverview");
+        QTRY_VERIFY(backBtn && backBtn->isVisible());
+        auto *resourceView = findVisualItem(window->contentItem(), "resourceManagerView");
+        QTRY_VERIFY(resourceView && resourceView->isVisible());
         QCOMPARE(resourceView->property("hasSnapshot").toBool(), true);
         QVERIFY(resourceView->property("orphanCount").toInt() >= 1);
 

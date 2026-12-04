@@ -99,9 +99,90 @@ class HostResourcesTest {
         assertEquals("footprint", snap.summary.metricKind)
         assertEquals(1, snap.orphanCount)
         assertEquals("Orbis", snap.workspaces.single().name)
+        assertEquals("pi", snap.resolvedAgentGroups().single().agentKind)
+        assertEquals(268435456L, snap.resolvedAgentGroups().single().memoryBytes)
         assertEquals("512 MB", formatResourceBytes(snap.summary.trackedBytes))
         assertEquals("16.0 GB", formatResourceBytes(snap.summary.totalBytes))
         assertEquals("14.5%", formatResourceCpu(snap.summary.totalCpuPercent))
+
+        // Verify legacy fallback merges Codex Desktop service + its session into one Agent group
+        val codexRaw = Json.parseToJsonElement(
+            """
+            {
+              "timestamp": 1700000000000,
+              "platform": "darwin",
+              "summary": {
+                "metricKind": "footprint",
+                "trackedBytes": 400000000,
+                "totalBytes": 17179869184,
+                "availableBytes": 8589934592,
+                "usedBytes": 8589934592,
+                "usedRatio": 0.5,
+                "cpuCores": 8,
+                "totalCpuPercent": 4.2,
+                "loadAvg1m": 1.0,
+                "ownerSplit": { "hostBytes": 0, "agentBytes": 400000000, "terminalBytes": 0 }
+              },
+              "hostSelf": {
+                "total": { "pidCount": 1, "cpuPercent": 0.0, "memoryBytes": 0 },
+                "history": [],
+                "core": { "pid": 200, "pidCount": 1, "cpuPercent": 0.0, "memoryBytes": 0 },
+                "helpers": { "pidCount": 0, "cpuPercent": 0.0, "memoryBytes": 0 }
+              },
+              "workspaces": [
+                {
+                  "id": "/Users/dev/Orbis",
+                  "cwd": "/Users/dev/Orbis",
+                  "name": "Orbis",
+                  "isUnattributed": false,
+                  "cpuPercent": 0.0,
+                  "memoryBytes": 0,
+                  "history": [],
+                  "sessions": [
+                    {
+                      "id": "session:codex-desktop:1",
+                      "runtimeId": "codex-desktop:1",
+                      "sessionId": "t-1",
+                      "agentKind": "codexDesktop",
+                      "title": "Fix Layout",
+                      "cwd": "/Users/dev/Orbis",
+                      "status": "running",
+                      "pid": null,
+                      "pidCount": 0,
+                      "cpuPercent": 0.0,
+                      "memoryBytes": 0,
+                      "canTerminate": false,
+                      "terminateMode": "none"
+                    }
+                  ],
+                  "processes": []
+                }
+              ],
+              "sharedServices": [
+                {
+                  "id": "service:codexDesktop",
+                  "agentKind": "codexDesktop",
+                  "label": "Codex Desktop",
+                  "pid": 9001,
+                  "pidCount": 3,
+                  "status": "attached",
+                  "cpuPercent": 4.2,
+                  "memoryBytes": 400000000,
+                  "canTerminate": false,
+                  "canRestart": false
+                }
+              ],
+              "processes": [],
+              "orphanCount": 0
+            }
+            """.trimIndent()
+        ).jsonObject
+        val mergedGroups = parseHostResourceSnapshot(codexRaw).resolvedAgentGroups()
+        assertEquals(1, mergedGroups.size)
+        assertEquals("codexDesktop", mergedGroups.single().agentKind)
+        assertEquals(400000000L, mergedGroups.single().memoryBytes)
+        assertEquals(1, mergedGroups.single().sessions.size)
+        assertEquals(1, mergedGroups.single().services.size)
 
         val actMsg = buildHostResourcesActionPayload(19, buildJsonObject { put("kind", "cleanup_orphans") }, "conn:test")
         assertEquals("host.resources.action", actMsg["type"]?.toString()?.trim('"'))
