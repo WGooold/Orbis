@@ -701,7 +701,7 @@ int main(int argc, char *argv[]) {
                 QTimer::singleShot(page * 350 + (parser.isSet("smoke-motion") ? 400 : 0), &app, [&, page] {
                     QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, page));
 #ifdef ORBIS_SMOKE_INTERACTION
-                    if (parser.isSet("smoke-motion")) QTimer::singleShot(65, &app, [&, page] {
+                    if (parser.isSet("smoke-motion") && page <= 3) QTimer::singleShot(65, &app, [&, page] {
                         auto *button = findVisualItem(window->contentItem(), QString("page-button-%1").arg(page));
                         if (!button) { app.exit(51); return; }
                         const auto p = button->property("selectionProgress").toDouble();

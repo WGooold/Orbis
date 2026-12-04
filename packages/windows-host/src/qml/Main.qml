@@ -36,8 +36,10 @@ ApplicationWindow {
     }
     property int page: 0
     property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
-    // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口。
-    property var sidebarPageOrder: [0, 1, 2, 7, 6, 3, 4]
+    // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
+    // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口。
+    property var sidebarPageOrder: [0, 1, 2, 7, 6]
+    Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
     function formatResourceBytes(bytes) {
@@ -958,7 +960,6 @@ ApplicationWindow {
     function pageHasUpdate(index) {
         if (index === 1) return window.androidUpdatesAvailable()
         if (index === 2) return window.agentUpdatesAvailable()
-        if (index === 3) return host.hostUpdateAvailable
         return false
     }
     function availableUpdatesText() {
@@ -1755,15 +1756,119 @@ ApplicationWindow {
                 }
                 Item { Layout.fillHeight: true }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                StatusLabel {
-                    objectName: "hostConnectionStatus"
-                    Layout.topMargin: 14; Layout.fillWidth: true
-                    text: window.stateText(); font.pixelSize: Theme.caption
-                    dotColor: window.hostOnline ? Theme.success : window.hostLinking ? Theme.warning : Theme.inkFaint
-                    idle: host.state === "stopped" && !host.resumePending
-                    syncing: window.hostLinking
+                RowLayout {
+                    Layout.topMargin: 10; Layout.bottomMargin: 6; Layout.fillWidth: true; spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 4
+                        StatusLabel {
+                            objectName: "hostConnectionStatus"
+                            Layout.fillWidth: true
+                            text: window.stateText(); font.pixelSize: Theme.caption
+                            dotColor: window.hostOnline ? Theme.success : window.hostLinking ? Theme.warning : Theme.inkFaint
+                            idle: host.state === "stopped" && !host.resumePending
+                            syncing: window.hostLinking
+                        }
+                        AbstractButton {
+                            id: sidebarVersionButton
+                            objectName: "sidebarVersionButton"
+                            Layout.fillWidth: true
+                            Layout.leftMargin: -8
+                            implicitHeight: 28
+                            leftPadding: 8; rightPadding: 8
+                            topPadding: 0; bottomPadding: 0
+                            hoverEnabled: true
+                            enabled: !host.hostUpdating && !host.exiting && !host.hostCheckingUpdates
+                            readonly property string baseVersionText: (Qt.platform.os === "osx" ? "macOS v" : Qt.platform.os === "linux" ? "Linux v" : "Windows v") + host.version
+                            Accessible.name: host.hostUpdateAvailable ? baseVersionText + "，升级到 v" + host.hostUpdateVersion : baseVersionText
+                            ToolTip.visible: hovered; ToolTip.delay: 350
+                            ToolTip.text: host.hostUpdating ? "正在升级到 v" + host.hostUpdateVersion
+                                : host.hostUpdateAvailable ? "升级到 v" + host.hostUpdateVersion
+                                : host.hostCheckingUpdates ? "正在自动检查更新…"
+                                : "后台自动检测更新 · 点击立即复查"
+                            HoverHandler { cursorShape: sidebarVersionButton.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: {
+                                if (host.hostUpdateAvailable) host.updateHost()
+                                else host.checkUpdates()
+                            }
+                            contentItem: Item {
+                                scale: sidebarVersionButton.down ? 0.96 : 1
+                                opacity: sidebarVersionButton.down ? 0.85 : 1
+                                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: sidebarVersionButton.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                                RowLayout {
+                                    anchors.fill: parent
+                                    spacing: 6
+                                    Label {
+                                        objectName: "sidebarVersionText"
+                                        text: host.hostUpdating ? "正在升级…"
+                                            : host.hostCheckingUpdates ? sidebarVersionButton.baseVersionText + " · 检查中"
+                                            : sidebarVersionButton.baseVersionText
+                                        color: sidebarVersionButton.hovered && sidebarVersionButton.enabled ? Theme.ink : Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        elide: Text.ElideRight
+                                        Layout.maximumWidth: parent.width - (sidebarUpdateHostIcon.visible ? 20 : 0)
+                                    }
+                                    SymbolIcon {
+                                        id: sidebarUpdateHostIcon
+                                        objectName: "sidebarUpdateHostButton"
+                                        visible: host.hostUpdateAvailable && !host.hostUpdating
+                                        name: "download"
+                                        color: Theme.warning
+                                        Layout.preferredWidth: 14
+                                        Layout.preferredHeight: 14
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+                            }
+                            background: Item {
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                    cornerRadius: Theme.radiusSm; shadowScale: 0.45; inset: false
+                                    opacity: (sidebarVersionButton.hovered || sidebarVersionButton.activeFocus) && sidebarVersionButton.enabled && !sidebarVersionButton.down ? 1 : 0
+                                    focused: sidebarVersionButton.activeFocus
+                                    Behavior on opacity { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
+                                }
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                    cornerRadius: Theme.radiusSm; shadowScale: 0.45; inset: true
+                                    opacity: sidebarVersionButton.down ? 1 : 0
+                                    focused: sidebarVersionButton.activeFocus
+                                    Behavior on opacity { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                                }
+                            }
+                        }
+                    }
+                    Button {
+                        id: settingsEntryButton
+                        objectName: "page-button-3"
+                        readonly property bool active: window.page === 3 || window.page === 4
+                        property real selectionProgress: active || down ? 1 : 0
+                        Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: Theme.touchTarget; implicitHeight: Theme.touchTarget
+                        hoverEnabled: true
+                        Accessible.role: Accessible.PageTab
+                        Accessible.name: "设置"
+                        Accessible.selected: active
+                        ToolTip.visible: hovered; ToolTip.delay: 350; ToolTip.text: "设置"
+                        onClicked: window.selectPage(3)
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        contentItem: Item {
+                            SymbolIcon {
+                                anchors.centerIn: parent
+                                width: Theme.iconMd; height: Theme.iconMd
+                                name: settingsEntryButton.active ? "settings.fill" : "settings"
+                                color: settingsEntryButton.active ? Theme.accent : settingsEntryButton.hovered ? Theme.ink : Theme.inkMuted
+                                scale: settingsEntryButton.down ? 0.94 : 1
+                                opacity: settingsEntryButton.down ? 0.82 : 1
+                                Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: settingsEntryButton.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                            }
+                        }
+                        background: Item {
+                            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: false; opacity: (settingsEntryButton.hovered || settingsEntryButton.activeFocus ? 1 : 0) * (1 - settingsEntryButton.selectionProgress); focused: settingsEntryButton.activeFocus }
+                            Surface { anchors.fill: parent; anchors.margins: -8; margin: 8; cornerRadius: Theme.radiusMd; inset: true; opacity: settingsEntryButton.selectionProgress; focused: settingsEntryButton.activeFocus }
+                        }
+                    }
                 }
-                Label { text: (Qt.platform.os === "osx" ? "macOS v" : Qt.platform.os === "linux" ? "Linux v" : "Windows v") + host.version; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.bottomMargin: 10 }
             }
         }
         ColumnLayout {
@@ -1773,6 +1878,14 @@ ApplicationWindow {
                 Rectangle { anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom; height: 1; color: Theme.hairline }
                 RowLayout {
                     anchors.fill: parent; anchors.leftMargin: 40; anchors.rightMargin: 40; spacing: 12
+                    SoftToolButton {
+                        objectName: "diagnosticsBackButton"
+                        visible: window.page === 4
+                        symbol: "arrow_back"
+                        Accessible.name: "返回设置"
+                        ToolTip.visible: hovered; ToolTip.delay: 350; ToolTip.text: "返回设置"
+                        onClicked: window.selectPage(3)
+                    }
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
@@ -4573,27 +4686,18 @@ ApplicationWindow {
                                     onClicked: host.starOnGitHub(false)
                                 }
                             }
+
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            Heading { text: "版本与更新"; Layout.topMargin: 8 }
+                            Heading { text: "诊断"; Layout.topMargin: 8 }
                             RowLayout {
-                                Layout.fillWidth: true; spacing: 10
-                                ActionButton { objectName: "settingsCheckUpdateButton"; text: "检查更新"; enabled: !host.hostUpdating && !host.exiting; onClicked: host.checkUpdates() }
+                                Layout.fillWidth: true; spacing: 12
+                                Label { text: "连接诊断与本次运行日志"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
                                 ActionButton {
-                                    objectName: "settingsUpdateHostButton"
-                                    visible: host.hostUpdateAvailable
-                                    primary: true
-                                    loading: host.hostUpdating
-                                    enabled: !host.hostUpdating && !host.exiting
-                                    text: host.hostUpdating ? "正在升级…" : "立即升级 v" + host.hostUpdateVersion
-                                    onClicked: host.updateHost()
+                                    objectName: "page-button-4"
+                                    text: "打开诊断"
+                                    symbol: "chevron_right"
+                                    onClicked: window.selectPage(4)
                                 }
-                                ActionButton { text: "打开下载页"; onClicked: host.openDownloads() }
-                                Hint {
-                                    objectName: "settingsHostVersionHint"
-                                    text: host.hostUpdateAvailable ? "v" + host.version + " → v" + host.hostUpdateVersion : "v" + host.version
-                                    color: host.hostUpdateAvailable ? Theme.warning : Theme.inkMuted
-                                }
-                                Item { Layout.fillWidth: true }
                             }
                         }
                     }

@@ -182,6 +182,21 @@ private slots:
         }
         QCOMPARE(controller.hostBot().value("lookAroundIntervalMinutes").toInt(), 60);
 
+        // 1c. Verify Settings (3) and Diagnostics (4) are not flattened into the main sidebar list,
+        // and Diagnostics is reachable one level deeper from Settings with a back button returning to Settings.
+        const QVariantList sidebarOrder = window->property("sidebarPageOrder").toList();
+        QVERIFY2(!sidebarOrder.contains(QVariant(3)) && !sidebarOrder.contains(QVariant(4)),
+                 "Settings (3) and Diagnostics (4) must not be flattened in sidebarPageOrder");
+        auto *diagEntryBtn = findVisualItem(window->contentItem(), "page-button-4");
+        QVERIFY2(diagEntryBtn && diagEntryBtn->isVisible(), "Diagnostics entry button inside Settings must be visible");
+        QVERIFY(QMetaObject::invokeMethod(diagEntryBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 4);
+        QVERIFY2(settingsNavBtn->property("active").toBool(), "Footer settings button should stay active on Diagnostics sub-page");
+        auto *diagBackBtn = findVisualItem(window->contentItem(), "diagnosticsBackButton");
+        QVERIFY2(diagBackBtn && diagBackBtn->isVisible(), "Back button to Settings must be visible on Diagnostics page");
+        QVERIFY(QMetaObject::invokeMethod(diagBackBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 3);
+
         // Open 准则与记忆 modal workbench from Settings page, edit SOUL.md & MEMORY.md, and Save
         QVERIFY(QMetaObject::invokeMethod(openDocsBtn, "clicked"));
         auto *docsPopup = window->findChild<QObject *>("botDocsPopup");

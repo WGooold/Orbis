@@ -2390,6 +2390,7 @@ void HostController::checkUpdatesInternal(bool announce) {
     if (m_updateCheckPending && !announce) return;
     m_updateCheckPending = true;
     m_updateCheckTicks = 0;
+    emit changed();
     const QUrl siteUrl(m_siteUrl);
     QNetworkRequest request(siteUrl); request.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION); request.setTransferTimeout(15000);
     auto *reply = m_network.get(request);
@@ -2401,10 +2402,12 @@ void HostController::checkUpdatesInternal(bool announce) {
         const auto result = document.object();
         if (reply->error() != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300)) || !document.isObject()) {
             if (announce) setMessage("暂时无法获取公开版本信息，请在下载页查看发布状态");
+            emit changed();
         }
         else {
             m_lastUpdateCheckAt = QDateTime::currentMSecsSinceEpoch();
             applySiteUpdateDocument(result, announce);
+            emit changed();
         }
         reply->deleteLater();
     });

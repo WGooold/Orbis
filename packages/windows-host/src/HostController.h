@@ -43,6 +43,7 @@ class HostController : public QObject {
     Q_PROPERTY(QString hostUpdateVersion READ hostUpdateVersion NOTIFY changed)
     Q_PROPERTY(bool hostUpdatePromptVisible READ hostUpdatePromptVisible NOTIFY changed)
     Q_PROPERTY(bool hostUpdating READ hostUpdating NOTIFY changed)
+    Q_PROPERTY(bool hostCheckingUpdates READ hostCheckingUpdates NOTIFY changed)
     Q_PROPERTY(QString dshWebUrl READ dshWebUrl NOTIFY changed)
     Q_PROPERTY(bool activated READ activated NOTIFY changed)
     Q_PROPERTY(bool verificationRequired READ verificationRequired NOTIFY changed)
@@ -172,6 +173,7 @@ public:
     QString hostUpdateVersion() const { return m_updateVersion; }
     bool hostUpdatePromptVisible() const { return m_hostUpdatePromptVisible; }
     bool hostUpdating() const { return m_updating; }
+    bool hostCheckingUpdates() const { return m_updateCheckPending; }
     QVariantMap agentEntryOverrides() const;
     QString claudeCliIssue() const { return m_claudeCliIssue; }
     QVariantMap hermesCli() const { return m_hermesCli; }

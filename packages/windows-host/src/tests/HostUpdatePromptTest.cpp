@@ -116,6 +116,13 @@ private slots:
         QTRY_VERIFY(updateCard->isVisible());
         QVERIFY(!starCard->isVisible());
 
+        const QString shotDir = qEnvironmentVariable("ORBIS_UPDATE_SHOT_DIR");
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(shotDir + "/01-update-detected-with-prompt.png"));
+        }
+
         // Repeated background checks for the same version do not spam tray notifications.
         controller.applySiteUpdateDocument(buildSiteObject(QStringLiteral("99.1.0")), false);
         QCOMPARE(notifications.size(), 1);
@@ -130,13 +137,18 @@ private slots:
         QCOMPARE(controller.m_settings.value("updateNagVersion").toString(), QString("99.1.0"));
         QVERIFY(controller.m_settings.value("updateNagDeferredUntil", 0).toLongLong() > QDateTime::currentMSecsSinceEpoch());
 
-        // Even while floating prompt is snoozed, Settings page still exposes one-click upgrade button!
-        QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 3)));
-        QTRY_COMPARE(window->property("page").toInt(), 3);
-        auto *settingsUpgradeBtn = findVisualItem(window->contentItem(), "settingsUpdateHostButton");
-        QVERIFY(settingsUpgradeBtn);
-        QTRY_VERIFY(settingsUpgradeBtn->isVisible());
-        QCOMPARE(settingsUpgradeBtn->property("text").toString(), QString("立即升级 v99.1.0"));
+        // Even while floating prompt is snoozed, the outermost bottom-left version control shows a compact
+        // download icon across pages without opening Settings or manually clicking "Check for updates".
+        auto *sidebarVersionBtn = findVisualItem(window->contentItem(), "sidebarVersionButton");
+        auto *sidebarUpgradeIcon = findVisualItem(window->contentItem(), "sidebarUpdateHostButton");
+        QVERIFY(sidebarVersionBtn && sidebarUpgradeIcon);
+        QTRY_VERIFY(sidebarUpgradeIcon->isVisible());
+        QVERIFY(findVisualItem(window->contentItem(), "settingsUpdateHostButton") == nullptr);
+        QVERIFY(findVisualItem(window->contentItem(), "settingsCheckUpdateButton") == nullptr);
+        if (!shotDir.isEmpty()) {
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(shotDir + "/02-update-sidebar-only.png"));
+        }
 
         // When an even newer version (99.2.0) is published, the proactive card and notification re-appear automatically!
         controller.applySiteUpdateDocument(buildSiteObject(QStringLiteral("99.2.0")), false);
