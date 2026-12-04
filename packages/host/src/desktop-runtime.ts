@@ -29,6 +29,7 @@ import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotManager } from "./bot-manager.js";
+import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
@@ -243,6 +244,7 @@ export class DesktopRuntime {
   #detected = new Map<string, AgentInstallStatus>();
   readonly #providers: ProviderManager;
   readonly #usage: ProviderUsageCache;
+  readonly #loopbackPids = new LoopbackPidCache();
   readonly #pausedResources: HostResourceManager;
 
   readonly #agentEnablement: AgentEnablementController;
@@ -1577,12 +1579,14 @@ export class DesktopRuntime {
     const services: ResourceSharedServiceSource[] = [];
     if (this.#codex) {
       const owned = this.#codex.mode === "owned";
+      const codexEndpoint = this.#codex.endpoint;
       services.push({
         id: "service:codex",
         agentKind: "codex",
         label: "Codex App Server",
         pid: this.#codex.pid ?? null,
         status: this.#codexRuntime?.isReady() ? "running" : "starting",
+        locality: codexEndpoint && !isLoopbackEndpoint(codexEndpoint) ? "remote" : "local",
         ownedProcess: owned,
         canTerminate: owned,
         canRestart: owned && this.#desired !== undefined,
@@ -1594,6 +1598,7 @@ export class DesktopRuntime {
         label: "Codex App Server",
         pid: null,
         status: "starting",
+        locality: "local",
         ownedProcess: true,
         canTerminate: false,
         canRestart: false,
@@ -1606,21 +1611,26 @@ export class DesktopRuntime {
         label: "Codex Desktop",
         pid: this.#codexDesktopLifecycle.runtime.pid ?? null,
         status: "attached",
+        locality: "local",
         ownedProcess: false,
         canTerminate: false,
         canRestart: false,
       });
     }
-    const dshPid = await this.#readOwnedDshWebPid();
+    const ownedDshPid = await this.#readOwnedDshWebPid();
+    const dshUrl = this.#dshRuntime?.endpointUrl ?? process.env.ORBIS_DSH_WEB_URL?.trim();
+    const dshRemote = Boolean(dshUrl && !isLoopbackEndpoint(dshUrl));
+    const dshPid = ownedDshPid ?? (!dshRemote && dshUrl && this.#dshRuntime?.isReady() ? await this.#loopbackPids.resolveUrl(dshUrl) : null);
     if (dshPid !== null || this.#dshRuntime?.isReady()) {
       const externalUrl = Boolean(process.env.ORBIS_DSH_WEB_URL?.trim());
-      const owned = !externalUrl && dshPid !== null;
+      const owned = !externalUrl && ownedDshPid !== null;
       services.push({
         id: "service:dsh",
         agentKind: "dsh",
         label: "DeepSeek Web 服务",
         pid: dshPid,
         status: "running",
+        locality: dshRemote ? "remote" : "local",
         ownedProcess: owned,
         canTerminate: false,
         canRestart: !externalUrl && !this.#desired && process.platform === "win32",
@@ -1631,8 +1641,9 @@ export class DesktopRuntime {
         id: "service:dshDesktop",
         agentKind: "dshDesktop",
         label: "DeepSeek Desktop",
-        pid: null,
+        pid: this.#dshDesktopLifecycle?.pid ?? null,
         status: "attached",
+        locality: "local",
         ownedProcess: false,
         canTerminate: false,
         canRestart: false,

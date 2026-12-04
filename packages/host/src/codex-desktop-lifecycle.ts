@@ -19,12 +19,12 @@ export type CodexDesktopLifecycleOptions = {
    * 提供了它就进入「端点模式」：接入靠端点存在与否，不再依赖 `codex app-server proxy`
    * 的守护进程控制套接字——后者在 Windows 上永远不成立（见 ADR-0022 的 Known limitation）。
    */
-  resolveEndpoint?: () => Promise<string | undefined>;
+  resolveEndpoint?: () => Promise<string | { url: string; pid?: number | undefined } | undefined>;
   /** Persisted wrapper recovery; retrying markers wait for an endpoint during launch. */
   resolveStartupFailure?: (duringStartup?: boolean) => CodexDesktopAttach | undefined;
   launchApp?: (signal?: AbortSignal) => Promise<void>;
   createServer?: () => Promise<CodexAppServer>;
-  createExternal?: (endpoint: string) => Promise<CodexAppServer>;
+  createExternal?: (endpoint: string, pid?: number) => Promise<CodexAppServer>;
   onReady?: (runtime: CodexRuntime) => Promise<void> | void;
   onOffline?: (runtime: CodexRuntime) => Promise<void> | void;
   /** 接入分档真的变了才回调（每 2s 的探测不会重复触发）。 */
@@ -62,6 +62,7 @@ const NO_ENDPOINT_REASON = "Codex Desktop 正在运行，但没有可接入的 a
 /** Owns the GUI presence, proxy connection and desktop Codex runtime as one unit. */
 export class CodexDesktopLifecycle {
   #runtime: CodexRuntime | undefined;
+  #mountingRuntime: CodexRuntime | undefined;
   #watcher: NodeJS.Timeout | undefined;
   #starting: Promise<CodexRuntime> | undefined;
   #launching: Promise<void> | undefined;
@@ -81,7 +82,7 @@ export class CodexDesktopLifecycle {
     this.#options = options;
   }
 
-  get runtime(): CodexRuntime | undefined { return this.#runtime; }
+  get runtime(): CodexRuntime | undefined { return this.#runtime ?? this.#mountingRuntime; }
   get ready(): boolean { return this.#runtime?.isReady() === true; }
   get endpointMode(): boolean { return this.#options.resolveEndpoint !== undefined; }
 
@@ -217,7 +218,7 @@ export class CodexDesktopLifecycle {
       const endpoint = await this.#readEndpoint();
       if (!this.#current(generation)) return undefined;
       if (endpoint === undefined) { await this.#reportNoEndpoint(generation); return undefined; }
-      return this.#attachEndpoint(endpoint, generation);
+      return this.#attachEndpoint(endpoint.url, generation, endpoint.pid);
     }
     const presence = await detectCodexDesktopPresence(this.#options.presence);
     if (!this.#current(generation)) return undefined;
@@ -267,7 +268,7 @@ export class CodexDesktopLifecycle {
   async #ensureEndpointReady(generation: number): Promise<CodexRuntime> {
     const existing = await this.#readEndpoint();
     this.#assertCurrent(generation);
-    if (existing !== undefined) return this.#attachEndpoint(existing, generation);
+    if (existing !== undefined) return this.#attachEndpoint(existing.url, generation, existing.pid);
     // An already running Codex keeps its environment: opening it only brings it forward, so an endpoint
     // can still arrive only from a wrapper that is starting. Do not make the request wait the full time.
     const runningBefore = await this.#guiRunning();
@@ -279,7 +280,7 @@ export class CodexDesktopLifecycle {
     while (this.#current(generation)) {
       const endpoint = await this.#readEndpoint();
       this.#assertCurrent(generation);
-      if (endpoint !== undefined) return this.#attachEndpoint(endpoint, generation);
+      if (endpoint !== undefined) return this.#attachEndpoint(endpoint.url, generation, endpoint.pid);
       const failure = this.#options.resolveStartupFailure?.(true);
       if (failure !== undefined) { this.#setStatus(failure.state, failure.reason); throw new Error(failure.reason); }
       const elapsed = Date.now() - started;
@@ -313,11 +314,14 @@ export class CodexDesktopLifecycle {
     return this.#attach(presence, generation);
   }
 
-  async #readEndpoint(): Promise<string | undefined> {
+  async #readEndpoint(): Promise<{ url: string; pid?: number | undefined } | undefined> {
     const resolve = this.#options.resolveEndpoint;
     if (resolve === undefined) return undefined;
-    try { return await resolve(); }
-    catch (error) {
+    try {
+      const raw = await resolve();
+      if (raw === undefined) return undefined;
+      return typeof raw === "string" ? { url: raw } : raw;
+    } catch (error) {
       this.#options.log?.(`读取 Codex Desktop 端点失败：${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     }
@@ -344,13 +348,15 @@ export class CodexDesktopLifecycle {
   }
 
   /** 端点模式：接别人已经在跑的 app-server，自己不拥有任何进程。 */
-  #attachEndpoint(endpoint: string, generation: number): Promise<CodexRuntime> {
+  #attachEndpoint(endpoint: string, generation: number, pid?: number): Promise<CodexRuntime> {
     this.#assertCurrent(generation);
     if (this.ready && this.#endpoint === endpoint) return Promise.resolve(this.#runtime!);
     const attach = (async () => {
-      const server = await (this.#options.createExternal ?? ((url: string) => CodexAppServer.createExternal(
-        this.#options.log === undefined ? { endpoint: url } : { endpoint: url, log: this.#options.log },
-      )))(endpoint);
+      const server = await (this.#options.createExternal ?? ((url: string, externalPid?: number) => CodexAppServer.createExternal({
+        endpoint: url,
+        ...(externalPid === undefined ? {} : { externalPid }),
+        ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
+      })))(endpoint, pid);
       if (this.#current(generation)) this.#endpoint = endpoint;
       return this.#mount(server, "已接入 Codex Desktop app-server（Orbis 包装器）", generation);
     })();
@@ -385,10 +391,17 @@ export class CodexDesktopLifecycle {
       ...(this.#options.desktopRefresh === undefined ? {} : { desktopRefresh: this.#options.desktopRefresh }), onEvent: () => {} });
     try {
       this.#assertCurrent(generation);
-      // HostService attaches the runtime and its event handlers in onReady. Marking it
-      // before that callback can start desktop thread discovery before the Host can
-      // publish the resulting metadata.
-      await this.#options.onReady?.(runtime);
+      // Expose #mountingRuntime during onReady so DesktopRuntime.#sharedResourceServices sees
+      // service:codexDesktop immediately, while stop() leaves in-flight cleanup to #mount's catch.
+      this.#mountingRuntime = runtime;
+      try {
+        // HostService attaches the runtime and its event handlers in onReady. Marking it
+        // before that callback can start desktop thread discovery before the Host can
+        // publish the resulting metadata.
+        await this.#options.onReady?.(runtime);
+      } finally {
+        if (this.#mountingRuntime === runtime) this.#mountingRuntime = undefined;
+      }
       this.#assertCurrent(generation);
       if (!runtime.isReady()) runtime.markStarted();
       this.#runtime = runtime;
@@ -398,6 +411,7 @@ export class CodexDesktopLifecycle {
       this.#options.log?.(`Codex Desktop 已就绪：${reason}`);
       return runtime;
     } catch (error) {
+      if (this.#runtime === runtime) this.#runtime = undefined;
       await runtime.stop().catch(stopError => this.#options.log?.(`关闭未挂载的 Codex 桌面连接失败：${stopError instanceof Error ? stopError.message : String(stopError)}`));
       const offline = this.#options.onOffline?.(runtime);
       if (offline instanceof Promise) await offline.catch(() => undefined);
@@ -457,19 +471,20 @@ export class CodexDesktopLifecycle {
     const generation = this.#generation;
     const runtime = this.#runtime;
     const endpoint = await this.#readEndpoint();
+    const endpointUrl = endpoint?.url;
     if (!this.#current(generation) || this.#runtime !== runtime) return;
     // A changed or missing endpoint is when a previous bridge may have left its backend behind.
-    void this.#reap(runtime !== undefined && endpoint !== this.#endpoint);
-    if (runtime !== undefined && (!runtime.isReady() || endpoint === undefined || endpoint !== this.#endpoint)) {
+    void this.#reap(runtime !== undefined && endpointUrl !== this.#endpoint);
+    if (runtime !== undefined && (!runtime.isReady() || endpointUrl === undefined || endpointUrl !== this.#endpoint)) {
       this.#runtime = undefined;
       this.#endpoint = undefined;
       await this.#options.onOffline?.(runtime);
       await runtime.stop().catch(() => undefined);
-      if (endpoint !== undefined) this.#options.log?.("Codex Desktop 端点已变化，重新接入");
+      if (endpointUrl !== undefined) this.#options.log?.("Codex Desktop 端点已变化，重新接入");
     }
     if (!this.#current(generation) || this.#runtime !== undefined) return;
     if (this.#starting !== undefined || this.#probing !== undefined) return;
-    if (endpoint !== undefined) await this.probe().catch(() => undefined);
+    if (endpointUrl !== undefined) await this.probe().catch(() => undefined);
     else await this.#reportNoEndpoint(generation);
   }
 }

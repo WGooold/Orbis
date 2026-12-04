@@ -2580,7 +2580,7 @@ ApplicationWindow {
                                                         StatusDot { color: modelData.status === "running" || modelData.status === "attached" ? Theme.accent : Theme.inkFaint; idle: false }
                                                         Label {
                                                             text: String(modelData.label || "后台服务")
-                                                                + (modelData.status === "attached" ? " · 桌面托管" : "")
+                                                                + (modelData.status === "attached" ? " · 桌面托管" : (modelData.status === "starting" ? " · 启动中" : ""))
                                                                 + (modelData.pid ? (" · PID " + modelData.pid) : "")
                                                             font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.ink
                                                             elide: Text.ElideRight; Layout.fillWidth: true
@@ -2627,7 +2627,11 @@ ApplicationWindow {
                                                             elide: Text.ElideRight; Layout.fillWidth: true
                                                         }
                                                         Label {
-                                                            text: modelData.pid ? window.formatResourceBytes(modelData.memoryBytes) : (modelData.serviceId ? "共享服务" : "远程")
+                                                            text: modelData.pid
+                                                                ? window.formatResourceBytes(modelData.memoryBytes)
+                                                                : (modelData.serviceId
+                                                                    ? "共享服务"
+                                                                    : (modelData.status === "starting" ? "启动中" : (modelData.locality === "local" ? "本机" : "远程")))
                                                             font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted
                                                         }
                                                         ActionButton {

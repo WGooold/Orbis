@@ -2,7 +2,7 @@ import { HermesAgentBackend, type UnconfirmedHermesModel } from "./hermes-agent-
 import { connectHermesGateway, resolveHermesGatewayCommand, type HermesGatewayBootstrapOptions } from "./hermes-gateway-bootstrap.js";
 import type { HermesRemoteGatewayConfig } from "./hermes-remote-gateway.js";
 
-type Slot = { backend: HermesAgentBackend; close: () => Promise<void> };
+type Slot = { backend: HermesAgentBackend; apiOrigin: string; close: () => Promise<void> };
 const alwaysCurrent = () => true;
 
 export type HermesHostOptions = Pick<HermesGatewayBootstrapOptions, "env" | "command" | "platform"> & {
@@ -34,6 +34,8 @@ export class HermesHostConnection {
   get installed(): boolean { return this.#installed; }
   get starting(): boolean { return this.#connecting !== undefined; }
   get backend(): HermesAgentBackend | undefined { return this.#slot?.backend; }
+  get isLocal(): boolean { return this.#local; }
+  get apiOrigin(): string | undefined { return this.#slot?.apiOrigin; }
 
   async discover(): Promise<void> {
     const remote = await this.options.getRemoteGateway?.();
@@ -123,7 +125,7 @@ export class HermesHostConnection {
       ...(this.options.onRuntimeOffline ? { onRuntimeOffline: this.options.onRuntimeOffline } : {}) });
     this.#profileId = attachment.endpoint.profile_id;
     this.#installed = true;
-    this.#slot = slot = { backend, close };
+    this.#slot = slot = { backend, apiOrigin: attachment.endpoint.api_origin, close };
     this.changed(backend);
     return backend;
   }

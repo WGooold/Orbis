@@ -50,6 +50,9 @@ export const HostSelfResourceGroupSchema = z.strictObject({
 });
 export type HostSelfResourceGroup = z.infer<typeof HostSelfResourceGroupSchema>;
 
+export const ResourceLocalitySchema = z.enum(["local", "remote"]);
+export type ResourceLocality = z.infer<typeof ResourceLocalitySchema>;
+
 export const SessionTerminateModeSchema = z.enum(["process", "session", "none"]);
 export type SessionTerminateMode = z.infer<typeof SessionTerminateModeSchema>;
 
@@ -59,6 +62,7 @@ export const SessionResourceItemSchema = z.strictObject({
   sessionId: z.string().min(1).max(256).nullable(),
   agentKind: AgentKindSchema,
   serviceId: z.string().min(1).max(128).nullable().optional(),
+  locality: ResourceLocalitySchema.optional(),
   title: z.string().min(1).max(256),
   cwd: z.string().min(1).max(4096),
   status: z.enum(["idle", "running", "starting", "error"]),
@@ -118,6 +122,7 @@ export const SharedServiceResourceItemSchema = z.strictObject({
   pid: z.number().int().positive().nullable(),
   pidCount: z.number().int().nonnegative().max(10_000),
   status: z.enum(["running", "starting", "attached"]),
+  locality: ResourceLocalitySchema.optional(),
   cpuPercent: z.number().nonnegative().max(1_000_000),
   memoryBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   privateBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -131,6 +136,7 @@ export const AgentResourceGroupSchema = z.strictObject({
   agentKind: AgentKindSchema.nullable(),
   label: z.string().min(1).max(128),
   isTerminalGroup: z.boolean(),
+  locality: ResourceLocalitySchema.optional(),
   cpuPercent: z.number().nonnegative().max(1_000_000),
   memoryBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   privateBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),

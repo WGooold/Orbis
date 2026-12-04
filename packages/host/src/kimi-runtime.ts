@@ -118,6 +118,8 @@ export class KimiRuntime implements AgentBackend {
     return this.connectionState === "not_installed" ? (this.#desktop ? "未找到 Kimi Code Desktop" : "未找到 Kimi Code CLI")
       : this.#connector.status.state === "not_running" && this.#startFailure ? this.#startFailure.message : this.#connector.status.reason;
   }
+  get pid(): number | undefined { return this.#connector.client?.instance.pid; }
+  get isStarting(): boolean { return this.#starting !== undefined; }
   canLaunch(): boolean {
     return this.isReady() || this.#starting !== undefined || (this.#launchCandidate === true && this.#connector.status.state === "not_running");
   }

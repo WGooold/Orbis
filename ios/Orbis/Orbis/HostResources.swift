@@ -47,6 +47,7 @@ struct SessionResourceItemUi: Identifiable, Equatable {
     let sessionId: String?
     let agentKind: String
     let serviceId: String?
+    var locality: String? = nil
     let title: String
     let cwd: String
     let status: String
@@ -95,6 +96,7 @@ struct SharedServiceResourceItemUi: Identifiable, Equatable {
     let pid: Int?
     let pidCount: Int
     let status: String
+    var locality: String? = nil
     let cpuPercent: Double
     let memoryBytes: Int64
     let canTerminate: Bool
@@ -106,6 +108,7 @@ struct AgentResourceGroupUi: Identifiable, Equatable {
     let agentKind: String?
     let label: String
     let isTerminalGroup: Bool
+    var locality: String? = nil
     let cpuPercent: Double
     let memoryBytes: Int64
     let history: [Int64]
@@ -119,6 +122,20 @@ struct AgentResourceGroupUi: Identifiable, Equatable {
             || services.contains(where: { $0.pid != nil })
             || sessions.contains(where: { $0.pid != nil })
             || !processes.isEmpty
+    }
+    var fallbackBadgeText: String {
+        if primaryService?.status == "starting" { return L10n.tr("启动中") }
+        if primaryService == nil && !sessions.isEmpty && sessions.allSatisfy({ $0.status == "starting" }) {
+            return L10n.tr("启动中")
+        }
+        if primaryService?.status == "attached" { return L10n.tr("桌面托管") }
+        let loc = locality ?? primaryService?.locality
+        if loc == "remote" { return L10n.tr("远程") }
+        if loc == "local" { return L10n.tr("本机") }
+        if sessions.contains(where: { $0.locality == "local" }) { return L10n.tr("本机") }
+        if sessions.contains(where: { $0.locality == "remote" }) { return L10n.tr("远程") }
+        if primaryService != nil { return L10n.tr("本机") }
+        return L10n.tr("远程")
     }
 }
 
@@ -166,11 +183,15 @@ struct HostResourceSnapshotUi: Equatable {
                 mem += s.memoryBytes
                 cpu += s.cpuPercent
             }
+            let inferredLocality: String? = (!seenPids.isEmpty || svcs.contains(where: { $0.locality == "local" || $0.status == "attached" }) || sess.contains(where: { $0.locality == "local" }))
+                ? "local"
+                : (svcs.contains(where: { $0.locality == "remote" }) || sess.contains(where: { $0.locality == "remote" }) ? "remote" : nil)
             groups.append(AgentResourceGroupUi(
                 id: "agent:\(kind)",
                 agentKind: kind,
                 label: AgentCatalog.variantTitle(for: kind) ?? kind,
                 isTerminalGroup: false,
+                locality: inferredLocality,
                 cpuPercent: cpu,
                 memoryBytes: mem,
                 history: [],
@@ -308,6 +329,7 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
             sessionId: s["sessionId"] as? String,
             agentKind: s["agentKind"] as? String ?? "pi",
             serviceId: s["serviceId"] as? String,
+            locality: s["locality"] as? String,
             title: s["title"] as? String ?? "Session",
             cwd: s["cwd"] as? String ?? "",
             status: s["status"] as? String ?? "idle",
@@ -330,6 +352,7 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
             pid: pidVal,
             pidCount: resInt(sv["pidCount"]),
             status: sv["status"] as? String ?? "running",
+            locality: sv["locality"] as? String,
             cpuPercent: resDouble(sv["cpuPercent"]),
             memoryBytes: resInt64(sv["memoryBytes"]),
             canTerminate: sv["canTerminate"] as? Bool ?? false,
@@ -344,6 +367,7 @@ func parseHostResourceSnapshot(_ raw: [String: Any]) -> HostResourceSnapshotUi? 
             agentKind: g["agentKind"] as? String,
             label: g["label"] as? String ?? "",
             isTerminalGroup: g["isTerminalGroup"] as? Bool ?? false,
+            locality: g["locality"] as? String,
             cpuPercent: resDouble(g["cpuPercent"]),
             memoryBytes: resInt64(g["memoryBytes"]),
             history: parseHistory(g["history"]),

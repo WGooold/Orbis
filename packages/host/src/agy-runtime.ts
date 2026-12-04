@@ -75,6 +75,7 @@ export class AgyRuntime implements AgentBackend {
   #cleanup: Promise<void> | undefined;
   #stopping = false;
   #client: AcpConnection | undefined;
+  #openingPid: number | undefined;
   #reason = "Antigravity CLI 未连接";
   #catalogComplete = false;
   readonly #recentReceipts = new Map<string, Map<string, Receipt>>();
@@ -88,7 +89,7 @@ export class AgyRuntime implements AgentBackend {
 
   constructor(private readonly connect: (signal: AbortSignal) => Promise<AcpConnection>, private readonly hostId = "local", private readonly fence?: AgySubmissionFence) {}
   get catalogComplete(): boolean { return this.#catalogComplete; }
-  get pid(): number | undefined { return this.#client?.pid; }
+  get pid(): number | undefined { return this.#client?.pid ?? this.#openingPid; }
   get isStarting(): boolean { return this.#opening !== undefined && !this.#stopping; }
   get reason(): string { return this.#opening ? "starting" : this.#reason; }
   isReady(): boolean { return this.#client !== undefined && !this.#stopping; }
@@ -112,6 +113,7 @@ export class AgyRuntime implements AgentBackend {
       await this.#cleanup;
       if (this.#stopping) return;
       client = await this.connect(this.#abort.signal);
+      this.#openingPid = client.pid;
       const abort = () => { void client?.stop().catch(() => {}); };
       this.#abort.signal.addEventListener("abort", abort, { once: true });
       // initialize is also available before login. A read-only list verifies readiness.
@@ -133,6 +135,8 @@ export class AgyRuntime implements AgentBackend {
       await client?.stop().catch(() => {});
       this.#reason = error instanceof AcpResponseError ? "Antigravity CLI 未确认认证或会话目录"
         : error instanceof Error ? error.message.slice(0, 256) : "Antigravity CLI 不可用";
+    } finally {
+      this.#openingPid = undefined;
     }
   }
 

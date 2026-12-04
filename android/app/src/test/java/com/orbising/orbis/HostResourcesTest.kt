@@ -187,4 +187,149 @@ class HostResourcesTest {
         val actMsg = buildHostResourcesActionPayload(19, buildJsonObject { put("kind", "cleanup_orphans") }, "conn:test")
         assertEquals("host.resources.action", actMsg["type"]?.toString()?.trim('"'))
     }
+
+    @Test
+    fun fallbackBadgeDistinguishesStartingDesktopLocalAndRemote() {
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "timestamp": 1700000000000,
+              "platform": "darwin",
+              "summary": {
+                "metricKind": "footprint",
+                "trackedBytes": 0,
+                "totalBytes": 17179869184,
+                "availableBytes": 8589934592,
+                "usedBytes": 8589934592,
+                "usedRatio": 0.5,
+                "cpuCores": 8,
+                "totalCpuPercent": 0.0,
+                "loadAvg1m": 1.0,
+                "ownerSplit": { "hostBytes": 0, "agentBytes": 0, "terminalBytes": 0 }
+              },
+              "hostSelf": {
+                "total": { "pidCount": 1, "cpuPercent": 0.0, "memoryBytes": 0 },
+                "history": [],
+                "core": { "pid": 200, "pidCount": 1, "cpuPercent": 0.0, "memoryBytes": 0 },
+                "helpers": { "pidCount": 0, "cpuPercent": 0.0, "memoryBytes": 0 }
+              },
+              "agents": [
+                {
+                  "id": "agent:openclaw",
+                  "agentKind": "openclaw",
+                  "label": "OpenClaw",
+                  "isTerminalGroup": false,
+                  "locality": "local",
+                  "cpuPercent": 0.0,
+                  "memoryBytes": 0,
+                  "history": [],
+                  "services": [{
+                    "id": "service:openclaw",
+                    "agentKind": "openclaw",
+                    "label": "OpenClaw Gateway",
+                    "pid": null,
+                    "pidCount": 0,
+                    "status": "running",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": 0,
+                    "canTerminate": false,
+                    "canRestart": false
+                  }],
+                  "sessions": [],
+                  "processes": []
+                },
+                {
+                  "id": "agent:opencode",
+                  "agentKind": "opencode",
+                  "label": "OpenCode",
+                  "isTerminalGroup": false,
+                  "locality": "local",
+                  "cpuPercent": 0.0,
+                  "memoryBytes": 0,
+                  "history": [],
+                  "services": [{
+                    "id": "service:opencode",
+                    "agentKind": "opencode",
+                    "label": "OpenCode 服务",
+                    "pid": null,
+                    "pidCount": 0,
+                    "status": "starting",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": 0,
+                    "canTerminate": false,
+                    "canRestart": false
+                  }],
+                  "sessions": [],
+                  "processes": []
+                },
+                {
+                  "id": "agent:codexDesktop",
+                  "agentKind": "codexDesktop",
+                  "label": "Codex Desktop",
+                  "isTerminalGroup": false,
+                  "locality": "local",
+                  "cpuPercent": 0.0,
+                  "memoryBytes": 0,
+                  "history": [],
+                  "services": [{
+                    "id": "service:codexDesktop",
+                    "agentKind": "codexDesktop",
+                    "label": "Codex Desktop",
+                    "pid": null,
+                    "pidCount": 0,
+                    "status": "attached",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": 0,
+                    "canTerminate": false,
+                    "canRestart": false
+                  }],
+                  "sessions": [],
+                  "processes": []
+                },
+                {
+                  "id": "agent:hermes",
+                  "agentKind": "hermes",
+                  "label": "Hermes Agent",
+                  "isTerminalGroup": false,
+                  "locality": "remote",
+                  "cpuPercent": 0.0,
+                  "memoryBytes": 0,
+                  "history": [],
+                  "services": [],
+                  "sessions": [{
+                    "id": "session:hermes:1",
+                    "runtimeId": "hermes:1",
+                    "sessionId": "hermes:1",
+                    "agentKind": "hermes",
+                    "locality": "remote",
+                    "title": "SSH Session",
+                    "cwd": "/srv/work",
+                    "status": "running",
+                    "pid": null,
+                    "pidCount": 0,
+                    "cpuPercent": 0.0,
+                    "memoryBytes": 0,
+                    "canTerminate": false,
+                    "terminateMode": "none"
+                  }],
+                  "processes": []
+                }
+              ],
+              "workspaces": [],
+              "sharedServices": [],
+              "processes": [],
+              "orphanCount": 0
+            }
+            """.trimIndent()
+        ).jsonObject
+        val groups = parseHostResourceSnapshot(raw).resolvedAgentGroups()
+        assertEquals(4, groups.size)
+        assertEquals(L10n.tr("本机"), groups.single { it.agentKind == "openclaw" }.fallbackBadgeText())
+        assertEquals(L10n.tr("启动中"), groups.single { it.agentKind == "opencode" }.fallbackBadgeText())
+        assertEquals(L10n.tr("桌面托管"), groups.single { it.agentKind == "codexDesktop" }.fallbackBadgeText())
+        assertEquals(L10n.tr("远程"), groups.single { it.agentKind == "hermes" }.fallbackBadgeText())
+    }
 }

@@ -10,6 +10,7 @@ import {
   type HostSelfSlice,
   type ManagedProcessItem,
   type ManagedProcessKind,
+  type ResourceLocality,
   type SessionResourceItem,
   type SharedServiceResourceItem,
   type WorkspaceResourceGroup,
@@ -45,6 +46,10 @@ function agentDisplayLabel(kind: AgentKind): string {
   return AGENT_CATALOG_ENTRIES[kind]?.hostDisplayLabel ?? kind;
 }
 
+function alwaysLocalAgentKind(kind: AgentKind): boolean {
+  return kind !== "openclaw" && kind !== "hermes" && kind !== "dsh";
+}
+
 export type ResourceRuntimeSource = {
   runtimeId: string;
   sessionId: string | null;
@@ -52,6 +57,7 @@ export type ResourceRuntimeSource = {
   title: string;
   cwd: string;
   status: "idle" | "running" | "starting" | "error";
+  locality?: ResourceLocality | undefined;
   pid?: number | undefined;
   ownedProcess?: boolean | undefined;
   canCloseSession?: boolean | undefined;
@@ -64,6 +70,7 @@ export type ResourceSharedServiceSource = {
   label: string;
   pid: number | null;
   status: "running" | "starting" | "attached";
+  locality?: ResourceLocality | undefined;
   ownedProcess: boolean;
   canTerminate: boolean;
   canRestart: boolean;
@@ -520,10 +527,23 @@ export class HostResourceManager {
       });
     }
 
+    // Map sessionId -> spawned record first so wrapper-launched runtimes (e.g. Windows PowerShell -> node pi)
+    // resolve to their owned root PID rather than splitting the subtree or losing process ownership.
+    const spawnedBySessionId = new Map<string, typeof spawnedList[number]>();
+    for (const sp of spawnedList) {
+      if (sp.sessionId && byPid.has(sp.pid)) {
+        spawnedBySessionId.set(sp.sessionId, sp);
+      }
+    }
+
     // Collect all claimed non-Host roots so Host Core / Desktop UI subtrees never double-count them.
     const nonHostRootPids = new Set<number>();
     for (const pid of this.#ownedRoots.keys()) nonHostRootPids.add(pid);
-    for (const rt of runtimeList) if (rt.pid !== undefined && byPid.has(rt.pid)) nonHostRootPids.add(rt.pid);
+    for (const rt of runtimeList) {
+      const matchedSpawn = rt.sessionId ? spawnedBySessionId.get(rt.sessionId) : undefined;
+      const rootPid = matchedSpawn?.pid ?? rt.pid;
+      if (rootPid !== undefined && byPid.has(rootPid)) nonHostRootPids.add(rootPid);
+    }
     for (const svc of serviceSources) if (svc.pid !== null && byPid.has(svc.pid)) nonHostRootPids.add(svc.pid);
 
     // 1. Build Host Self breakdown (`桌面界面` + `Host 核心` + `辅助子进程`).
@@ -533,15 +553,21 @@ export class HostResourceManager {
     const activeServicePids = new Set<number>();
     const serviceIdByPid = new Map<number, string>();
     const serviceIdByKind = new Map<AgentKind, string>();
+    const serviceLocalityByKind = new Map<AgentKind, ResourceLocality>();
     const sharedServices: SharedServiceResourceItem[] = [];
     for (const svc of serviceSources.slice(0, MAX_SHARED_SERVICES)) {
       const hasLivePid = svc.pid !== null && byPid.has(svc.pid);
+      const svcLocality: ResourceLocality | undefined = svc.locality
+        ?? (hasLivePid || svc.status === "attached" || alwaysLocalAgentKind(svc.agentKind) ? "local" : undefined);
       if (hasLivePid && svc.pid !== null) {
         activeServicePids.add(svc.pid);
         serviceIdByPid.set(svc.pid, svc.id);
       }
       if (!serviceIdByKind.has(svc.agentKind)) {
         serviceIdByKind.set(svc.agentKind, svc.id);
+      }
+      if (svcLocality && !serviceLocalityByKind.has(svc.agentKind)) {
+        serviceLocalityByKind.set(svc.agentKind, svcLocality);
       }
       const otherRoots = new Set<number>();
       for (const candidate of nonHostRootPids) {
@@ -557,6 +583,7 @@ export class HostResourceManager {
         pid: hasLivePid ? svc.pid : null,
         pidCount: metrics.pidCount,
         status: svc.status,
+        ...(svcLocality ? { locality: svcLocality } : {}),
         cpuPercent: metrics.cpuPercent,
         memoryBytes: metrics.memoryBytes,
         ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
@@ -570,19 +597,11 @@ export class HostResourceManager {
     const activeSessionIds = new Set<string>();
     const sessionsByWorkspace = new Map<string, SessionResourceItem[]>();
 
-    // Map sessionId -> spawned record so loopback Pi runtimes inherit their spawned PID!
-    const spawnedBySessionId = new Map<string, typeof spawnedList[number]>();
-    for (const sp of spawnedList) {
-      if (sp.sessionId && byPid.has(sp.pid)) {
-        spawnedBySessionId.set(sp.sessionId, sp);
-      }
-    }
-
     const representedSpawnPids = new Set<number>();
     for (const rt of runtimeList) {
       if (rt.sessionId) activeSessionIds.add(rt.sessionId);
-      const matchedSpawn = rt.pid === undefined && rt.sessionId ? spawnedBySessionId.get(rt.sessionId) : undefined;
-      const effectivePid = rt.pid ?? matchedSpawn?.pid ?? null;
+      const matchedSpawn = rt.sessionId ? spawnedBySessionId.get(rt.sessionId) : undefined;
+      const effectivePid = matchedSpawn?.pid ?? rt.pid ?? null;
       const hasLivePid = effectivePid !== null && byPid.has(effectivePid);
       const pid = hasLivePid ? effectivePid : null;
       if (pid !== null) {
@@ -615,6 +634,10 @@ export class HostResourceManager {
       const canCloseViaSession = Boolean(rt.canCloseSession && this.#closeSession);
       const terminateMode = ownsOsProcess ? "process" : canCloseViaSession ? "session" : "none";
 
+      const sessionLocality: ResourceLocality | undefined = rt.locality
+        ?? serviceLocalityByKind.get(rt.agentKind)
+        ?? (pid !== null || alwaysLocalAgentKind(rt.agentKind) ? "local" : undefined);
+
       const workspaceCwd = normalizeWorkspacePath(rt.cwd) ?? UNATTRIBUTED_WORKSPACE_ID;
       const list = sessionsByWorkspace.get(workspaceCwd) ?? [];
       if (list.length < MAX_SESSIONS_PER_WORKSPACE) {
@@ -624,6 +647,7 @@ export class HostResourceManager {
           sessionId: rt.sessionId,
           agentKind: rt.agentKind,
           ...(serviceId ? { serviceId } : {}),
+          ...(sessionLocality ? { locality: sessionLocality } : {}),
           title: (rt.title.trim() || rt.agentKind).slice(0, 256),
           cwd: rt.cwd || "/",
           status: rt.status,
@@ -661,6 +685,7 @@ export class HostResourceManager {
             runtimeId: null,
             sessionId: sp.sessionId ?? null,
             agentKind: sp.agentKind,
+            locality: "local",
             title: `${sp.agentKind.toUpperCase()} (${sp.spawnMode === "tui" ? "终端" : "后台"})`,
             cwd: sp.cwd,
             status: "starting",
@@ -728,7 +753,7 @@ export class HostResourceManager {
 
       // In the `资源` workspace tree, avoid duplicating processes already shown as active session rows,
       // unless they are orphan / standalone terminal processes!
-      if (!isService && !activeSessionPids.has(pid)) {
+      if (!isService && !isBoundSession) {
         const wsKey = owned.cwd ?? UNATTRIBUTED_WORKSPACE_ID;
         const wsProcs = processesByWorkspace.get(wsKey) ?? [];
         if (wsProcs.length < MAX_PROCESSES_PER_WORKSPACE) {
@@ -873,6 +898,17 @@ export class HostResourceManager {
         }
       }
 
+      const hasLocalEvidence = countedPids.size > 0
+        || services.some(svc => svc.locality === "local" || svc.status === "attached")
+        || sessions.some(s => s.locality === "local");
+      const hasRemoteEvidence = services.some(svc => svc.locality === "remote")
+        || sessions.some(s => s.locality === "remote");
+      const groupLocality: ResourceLocality | undefined = hasLocalEvidence
+        ? "local"
+        : hasRemoteEvidence
+          ? "remote"
+          : alwaysLocalAgentKind(kind) ? "local" : undefined;
+
       const historyKey = `agent:${kind}`;
       agentHistoryKeys.add(historyKey);
       agents.push({
@@ -880,6 +916,7 @@ export class HostResourceManager {
         agentKind: kind,
         label: agentDisplayLabel(kind),
         isTerminalGroup: false,
+        ...(groupLocality ? { locality: groupLocality } : {}),
         cpuPercent: roundCpu(cpuPercent),
         memoryBytes,
         ...(hasPrivate ? { privateBytes } : {}),

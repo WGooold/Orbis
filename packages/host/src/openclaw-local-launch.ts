@@ -54,12 +54,25 @@ export async function waitForOpenClawAttachment(guard: StartGuard, backend: Atta
 export type OpenClawLocalLauncher = {
   available(url: string): Promise<boolean>;
   start(url: string, guard: StartGuard, backend: Attachment): Promise<void>;
+  pid?: () => number | undefined;
 };
 
 export function createOpenClawLocalLauncher(env: NodeJS.ProcessEnv = process.env): OpenClawLocalLauncher {
   const cli = serviceCli("openclaw", env);
   const find = () => cli.find(OPENCLAW_LAUNCH_VERSION);
+  let launchedPid: number | undefined;
   return {
+    pid: () => {
+      if (launchedPid === undefined) return undefined;
+      try {
+        process.kill(launchedPid, 0);
+        return launchedPid;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EPERM") return launchedPid;
+        launchedPid = undefined;
+        return undefined;
+      }
+    },
     available: async url => localOpenClawPort(url) !== undefined && await find() !== undefined,
     start: async (url, guard, backend) => {
       const port = localOpenClawPort(url);
@@ -101,7 +114,9 @@ export function createOpenClawLocalLauncher(env: NodeJS.ProcessEnv = process.env
               // A confirmed denial (e.g. missing token or pending approval) can be
               // fixed without killing an otherwise running Gateway. A missing
               // confirmation must still clean up an unpublished child.
-              return !child.exited() && (outcome === "ready" || keepOnDenial.has(outcome));
+              const keep = !child.exited() && (outcome === "ready" || keepOnDenial.has(outcome));
+              if (keep && child.pid !== undefined) launchedPid = child.pid;
+              return keep;
             });
           } else if (!backend.ready()) outcome = await waitForOpenClawAttachment(guard, backend);
         }

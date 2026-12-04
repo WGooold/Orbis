@@ -229,4 +229,120 @@ struct HostResourcesTests {
         #expect(store.resourceError == nil)
         #expect(store.resourceSnapshot?.orphanCount == 0)
     }
+
+    @Test("Distinguishes starting, desktop-attached, local, and remote badges when PID is absent")
+    func fallbackBadgeRespectsLocalityAndStatus() {
+        var raw = Self.sampleSnapshotRaw
+        raw["agents"] = [
+            [
+                "id": "agent:openclaw",
+                "agentKind": "openclaw",
+                "label": "OpenClaw",
+                "isTerminalGroup": false,
+                "locality": "local",
+                "cpuPercent": 0.0,
+                "memoryBytes": Int64(0),
+                "history": [],
+                "services": [[
+                    "id": "service:openclaw",
+                    "agentKind": "openclaw",
+                    "label": "OpenClaw Gateway",
+                    "pid": NSNull(),
+                    "pidCount": 0,
+                    "status": "running",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": Int64(0),
+                    "canTerminate": false,
+                    "canRestart": false,
+                ]],
+                "sessions": [],
+                "processes": [],
+            ],
+            [
+                "id": "agent:opencode",
+                "agentKind": "opencode",
+                "label": "OpenCode",
+                "isTerminalGroup": false,
+                "locality": "local",
+                "cpuPercent": 0.0,
+                "memoryBytes": Int64(0),
+                "history": [],
+                "services": [[
+                    "id": "service:opencode",
+                    "agentKind": "opencode",
+                    "label": "OpenCode 服务",
+                    "pid": NSNull(),
+                    "pidCount": 0,
+                    "status": "starting",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": Int64(0),
+                    "canTerminate": false,
+                    "canRestart": false,
+                ]],
+                "sessions": [],
+                "processes": [],
+            ],
+            [
+                "id": "agent:codexDesktop",
+                "agentKind": "codexDesktop",
+                "label": "Codex Desktop",
+                "isTerminalGroup": false,
+                "locality": "local",
+                "cpuPercent": 0.0,
+                "memoryBytes": Int64(0),
+                "history": [],
+                "services": [[
+                    "id": "service:codexDesktop",
+                    "agentKind": "codexDesktop",
+                    "label": "Codex Desktop",
+                    "pid": NSNull(),
+                    "pidCount": 0,
+                    "status": "attached",
+                    "locality": "local",
+                    "cpuPercent": 0.0,
+                    "memoryBytes": Int64(0),
+                    "canTerminate": false,
+                    "canRestart": false,
+                ]],
+                "sessions": [],
+                "processes": [],
+            ],
+            [
+                "id": "agent:hermes",
+                "agentKind": "hermes",
+                "label": "Hermes Agent",
+                "isTerminalGroup": false,
+                "locality": "remote",
+                "cpuPercent": 0.0,
+                "memoryBytes": Int64(0),
+                "history": [],
+                "services": [],
+                "sessions": [[
+                    "id": "session:hermes:1",
+                    "runtimeId": "hermes:1",
+                    "sessionId": "hermes:1",
+                    "agentKind": "hermes",
+                    "locality": "remote",
+                    "title": "SSH Session",
+                    "cwd": "/srv/work",
+                    "status": "running",
+                    "pid": NSNull(),
+                    "pidCount": 0,
+                    "cpuPercent": 0.0,
+                    "memoryBytes": Int64(0),
+                    "canTerminate": false,
+                    "terminateMode": "none",
+                ]],
+                "processes": [],
+            ],
+        ]
+        let groups = parseHostResourceSnapshot(raw)?.resolvedAgentGroups ?? []
+        #expect(groups.count == 4)
+        #expect(groups.first(where: { $0.agentKind == "openclaw" })?.fallbackBadgeText == L10n.tr("本机"))
+        #expect(groups.first(where: { $0.agentKind == "opencode" })?.fallbackBadgeText == L10n.tr("启动中"))
+        #expect(groups.first(where: { $0.agentKind == "codexDesktop" })?.fallbackBadgeText == L10n.tr("桌面托管"))
+        #expect(groups.first(where: { $0.agentKind == "hermes" })?.fallbackBadgeText == L10n.tr("远程"))
+    }
 }

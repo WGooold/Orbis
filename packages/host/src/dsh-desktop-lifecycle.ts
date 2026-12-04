@@ -54,6 +54,7 @@ export class DshDesktopLifecycle {
   #ensuring: Promise<DshRuntime> | undefined;
   #attached = false;
   #runtime: DshRuntime | undefined;
+  #pid: number | undefined;
   #connecting: Promise<DshRuntime> | undefined;
   #probeRevision = 0;
   readonly #abort = new AbortController();
@@ -63,6 +64,7 @@ export class DshDesktopLifecycle {
   constructor(options: DshDesktopLifecycleOptions) { this.#options = options; }
 
   get status(): DshDesktopAttach { return this.#status; }
+  get pid(): number | undefined { return this.#pid; }
 
   #set(state: DshDesktopAttach["state"], reason: string, version = this.#installation?.version ?? null): void {
     if (this.#stopped) return;
@@ -137,7 +139,9 @@ export class DshDesktopLifecycle {
       this.#assertActive();
       const runtime = await (this.#options.connect ?? (value => DshRuntime.connectDesktop(value)))({ url: endpoint.url, packageEntry: library.packageEntry });
       if (this.#stopped) { await runtime.stop().catch(() => {}); this.#assertActive(); }
+      runtime.setDesktopPid?.(endpoint.descriptor.pid);
       this.#runtime = runtime;
+      this.#pid = endpoint.descriptor.pid;
       this.#attached = true;
       this.#set("attached", `已接入 ${PRODUCT}${installation.version ? ` ${installation.version}` : ""}`);
       return runtime;
@@ -209,12 +213,14 @@ export class DshDesktopLifecycle {
     if (this.#stopped) return;
     this.#attached = false;
     this.#runtime = undefined;
+    this.#pid = undefined;
     this.#set("error", `${PRODUCT} 连接已断开：${reason}`);
     void this.probe().catch(() => {});
   }
 
   stop(): void {
     this.#stopped = true;
+    this.#pid = undefined;
     this.#abort.abort();
     ++this.#probeRevision;
     clearInterval(this.#watcher);

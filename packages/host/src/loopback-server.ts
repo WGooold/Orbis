@@ -31,6 +31,7 @@ import {
 } from "@orbis/protocol";
 import WebSocket, { WebSocketServer } from "ws";
 import type { ClaudeModsPoll } from "./claude-mods-bridge.js";
+import { processAlive } from "./codex-desktop-endpoint.js";
 import { normalizeDeviceRequest, convertDeviceBinary, type DeviceProtocolVersion } from "./device-protocol.js";
 
 export type CodexLaunchRequest = { cwd: string };
@@ -64,6 +65,7 @@ type LocalRuntime = {
   protocolVersion: DeviceProtocolVersion;
   metadata: RuntimeMetadata;
   socket: WebSocket;
+  pid?: number;
   /**
    * 最近一次 `runtime.capabilities`（slash 命令词表）。
    *
@@ -120,6 +122,10 @@ export class HostLoopbackServer {
     return this.#runtimes.has(runtimeId);
   }
 
+  runtimePid(runtimeId: string): number | undefined {
+    return this.#runtimes.get(runtimeId)?.pid;
+  }
+
   /** 绑定 127.0.0.1 上的随机端口，写发现文件。 */
   async start(): Promise<LoopbackDescriptor> {
     if (this.#server !== undefined) throw new Error("loopback 服务已经在运行");
@@ -141,9 +147,13 @@ export class HostLoopbackServer {
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(request, socket, head, (client) => wss.emit("connection", client, request));
+      const rawPid = request.headers["x-orbis-client-pid"];
+      const parsedPid = typeof rawPid === "string" ? Number(rawPid.trim()) : Number.NaN;
+      const clientPid = Number.isSafeInteger(parsedPid) && parsedPid > 1 && parsedPid !== process.pid && processAlive(parsedPid)
+        ? parsedPid
+        : undefined;
+      wss.handleUpgrade(request, socket, head, (client) => this.#handleConnection(client, clientPid));
     });
-    wss.on("connection", (socket) => this.#handleConnection(socket));
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -369,7 +379,7 @@ export class HostLoopbackServer {
     response.end(body);
   }
 
-  #handleConnection(socket: WebSocket): void {
+  #handleConnection(socket: WebSocket, clientPid?: number): void {
     let runtimeId: string | undefined;
     // 注册之前不允许发任何东西：一条未认证的连接不该能把事件灌进设备会话。
     let authenticated = false;
@@ -438,7 +448,7 @@ export class HostLoopbackServer {
         authenticated = true;
         protocolVersion = wire!.version;
         runtimeId = message.runtime.runtimeId;
-        this.#register(socket, message.runtime, protocolVersion);
+        this.#register(socket, message.runtime, protocolVersion, clientPid);
         return;
       }
 
@@ -500,13 +510,13 @@ export class HostLoopbackServer {
     });
   }
 
-  #register(socket: WebSocket, metadata: RuntimeMetadata, protocolVersion: DeviceProtocolVersion): void {
+  #register(socket: WebSocket, metadata: RuntimeMetadata, protocolVersion: DeviceProtocolVersion, clientPid?: number): void {
     const previous = this.#runtimes.get(metadata.runtimeId);
     if (previous !== undefined && previous.socket !== socket) {
       // 同一个 runtimeId 重新注册（典型是 `/reload`）：旧连接先让位。
       previous.socket.close(1000, "loopback 被同一 runtime 的新连接取代");
     }
-    this.#runtimes.set(metadata.runtimeId, { metadata, socket, protocolVersion });
+    this.#runtimes.set(metadata.runtimeId, { metadata, socket, protocolVersion, ...(clientPid === undefined ? {} : { pid: clientPid }) });
     socket.send(JSON.stringify({
       type: "runtime.ready",
       protocolVersion,

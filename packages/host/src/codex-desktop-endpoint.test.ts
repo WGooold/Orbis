@@ -24,7 +24,7 @@ describe("Codex Desktop endpoint descriptor", () => {
   it("accepts only a live bridge and backend publishing a loopback websocket", async () => {
     const now = new Date().toISOString();
     const alive = await descriptor({ schema: 1, url: "ws://127.0.0.1:55384", bridgePid: process.pid, codexPid: process.pid, startedAt: now });
-    expect(readCodexDesktopEndpoint(alive)).toEqual({ url: "ws://127.0.0.1:55384", bridgePid: process.pid });
+    expect(readCodexDesktopEndpoint(alive)).toEqual({ url: "ws://127.0.0.1:55384", bridgePid: process.pid, codexPid: process.pid });
     // Released wrappers may omit codexPid; the bridge alone then decides.
     expect(readCodexDesktopEndpoint(await descriptor({ schema: 1, url: "ws://127.0.0.1:1", bridgePid: process.pid }))).toBeDefined();
     for (const value of [

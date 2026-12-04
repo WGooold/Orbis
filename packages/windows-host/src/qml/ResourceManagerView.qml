@@ -175,6 +175,29 @@ ColumnLayout {
         return svcs.length > 0 ? svcs[0] : null
     }
 
+    function groupFallbackBadge(group) {
+        var svc = primaryService(group)
+        var sessions = group.sessions || []
+        if (svc && svc.status === "starting") return "启动中"
+        if (!svc && sessions.length > 0) {
+            var allStarting = true
+            for (var i = 0; i < sessions.length; ++i) {
+                if (sessions[i].status !== "starting") { allStarting = false; break }
+            }
+            if (allStarting) return "启动中"
+        }
+        if (svc && svc.status === "attached") return "桌面托管"
+        var locality = group.locality || (svc && svc.locality) || ""
+        if (locality === "remote") return "远程"
+        if (locality === "local") return "本机"
+        for (var j = 0; j < sessions.length; ++j) {
+            if (sessions[j].locality === "local") return "本机"
+            if (sessions[j].locality === "remote") return "远程"
+        }
+        if (svc) return "本机"
+        return "远程"
+    }
+
     function groupSubtitle(group) {
         var parts = []
         if (group.isTerminalGroup) {
@@ -644,7 +667,7 @@ ColumnLayout {
                                             horizontalAlignment: Text.AlignRight
                                         }
                                         Label {
-                                            text: hasMetrics ? root.formatBytes(modelData.memoryBytes) : (groupService && groupService.status === "attached" ? "桌面托管" : "远程")
+                                            text: hasMetrics ? root.formatBytes(modelData.memoryBytes) : root.groupFallbackBadge(modelData)
                                             font.pixelSize: Theme.body
                                             font.weight: Font.DemiBold
                                             font.features: ({ "tnum": 1 })

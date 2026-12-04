@@ -58,6 +58,21 @@ export interface RelayRuntimeTransportOptions {
 }
 
 const DEFAULT_RUNTIME_PATH = "/v1/runtime";
+
+function isLoopbackWsUrl(value: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") return false;
+  const host = parsed.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  if (host === "localhost" || host === "::1") return true;
+  if (!host.startsWith("127.")) return false;
+  const parts = host.split(".");
+  return parts.length === 4 && parts.every(part => /^\d{1,3}$/u.test(part) && Number(part) <= 255);
+}
 /** 8MB 的队列上限：正常 loopback 上一帧只有几十 KB 到几百 KB，撞到它说明对端停止读取。 */
 const DEFAULT_MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BUFFERED_LOW_WATER_BYTES = 2 * 1024 * 1024;
@@ -237,7 +252,10 @@ export class RelayRuntimeTransport implements RuntimeBridgeTransport {
     }
     if (this.#closed || this.#socket !== undefined || !this.#metadata || !this.#handlers) return;
     this.#options.onConnectionStateChange?.(this.#hasConnected ? "reconnecting" : "connecting");
-    const socket = new WebSocket(`${relayUrl.replace(/\/$/, "")}${this.#options.path ?? DEFAULT_RUNTIME_PATH}`);
+    const targetUrl = `${relayUrl.replace(/\/$/, "")}${this.#options.path ?? DEFAULT_RUNTIME_PATH}`;
+    const socket = isLoopbackWsUrl(targetUrl) && typeof process?.pid === "number" && process.pid > 0
+      ? new WebSocket(targetUrl, { headers: { "X-Orbis-Client-Pid": String(process.pid) } })
+      : new WebSocket(targetUrl);
     this.#socket = socket;
     this.#sessionTurnOutcome = false;
     this.#runtimeModelState = false;

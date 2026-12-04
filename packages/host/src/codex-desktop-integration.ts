@@ -63,7 +63,10 @@ export function createCodexDesktopLifecycle({ stateDir, log, ...callbacks }: Cod
   return new CodexDesktopLifecycle({
     ...callbacks,
     log,
-    resolveEndpoint: async () => readCodexDesktopEndpoint(endpointPath)?.url,
+    resolveEndpoint: async () => {
+      const ep = readCodexDesktopEndpoint(endpointPath);
+      return ep && { url: ep.url, pid: ep.codexPid ?? ep.bridgePid };
+    },
     resolveStartupFailure: waiting => readDesktopRecoveryStatus(endpointPath, waiting),
     desktopRefresh: { journalDirectory: join(stateDir, "codex-desktop-refresh"), resolveBridge: () => readCodexDesktopEndpoint(endpointPath)?.refresh },
     // Resolve on every launch: a Host update or move changes where the wrapper lives.

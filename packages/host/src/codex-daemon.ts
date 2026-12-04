@@ -73,6 +73,8 @@ export type CodexAppServerOptions = {
   mode?: "owned" | "desktop" | "external";
   /** `external` 模式下要接的 WebSocket 端点。 */
   endpoint?: string;
+  /** 外部已运行 app-server 端点对应的本机进程 PID（例如 Codex Desktop 包装器记录的 codexPid）。 */
+  externalPid?: number;
   /**
    * 注入传输（测试）：提供后**不 spawn 子进程、不探测 healthz**。
    * 缺省用所选 CLI spawn `codex app-server --listen ws://…`。
@@ -144,7 +146,7 @@ export class CodexAppServer {
   }
 
   get pid(): number | undefined {
-    return this.#child?.pid ?? this.#transport?.pid;
+    return this.#child?.pid ?? this.#transport?.pid ?? this.#options.externalPid;
   }
 
   /** Exact CLI entry used by the app-server, for TUI attach on Windows. */

@@ -557,4 +557,25 @@ describe("RelayRuntimeTransport", () => {
     raw.resume();
     await vi.waitFor(() => expect(drained).toHaveBeenCalled(), { timeout: 5000 });
   });
+
+  it("attaches X-Orbis-Client-Pid on loopback WebSocket upgrades without altering strict auth metadata", async () => {
+    const relay = await listen();
+    let seenPidHeader: string | string[] | undefined;
+    wss!.on("connection", (_socket, req) => {
+      seenPidHeader = req.headers["x-orbis-client-pid"];
+    });
+    const connected = vi.fn();
+    transport = new RelayRuntimeTransport({
+      relayUrl: relay.url,
+      credential: "runtime-secret",
+      reconnect: false,
+    });
+    await transport.start(metadata, { connected, resync: vi.fn(), command: vi.fn() });
+    const socket = await relay.connection;
+    const [rawAuth] = await once(socket, "message");
+    expect(seenPidHeader).toBe(String(process.pid));
+    expect(legacyMetadataSchema.safeParse(JSON.parse(rawAuth.toString()).runtime).success).toBe(true);
+    socket.send(JSON.stringify({ type: "runtime.ready", protocolVersion: PROTOCOL_VERSION, runtimeId: metadata.runtimeId }));
+    await vi.waitFor(() => expect(connected).toHaveBeenCalledOnce());
+  });
 });

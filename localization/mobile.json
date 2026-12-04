@@ -2181,5 +2181,15 @@
   "正在唤醒 {0}…": "Waking {0}…",
   "常驻个人总管 · 跨项目记忆与任务调度": "Always-on concierge · Cross-project memory & task dispatch",
   "驱动引擎": "Agent engine",
-  "偏好与规则": "Preferences & rules"
+  "偏好与规则": "Preferences & rules",
+  "Agent 与进程": "Agents & Processes",
+  "个会话": "sessions",
+  "个孤儿进程": "orphan processes",
+  "个终端进程": "terminal processes",
+  "孤儿进程": "Orphan",
+  "当前无活跃 Agent 会话或受管终端进程": "No active Agent sessions or managed terminal processes",
+  "本机": "Local",
+  "桌面托管": "Desktop",
+  "桌面端托管": "Desktop Managed",
+  "远程": "Remote"
 }

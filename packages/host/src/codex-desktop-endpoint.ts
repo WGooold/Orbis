@@ -26,7 +26,7 @@ export type CodexDesktopEndpointRecord = {
 };
 
 /** What Host needs from a live descriptor. */
-export type CodexDesktopEndpoint = { url: string; bridgePid: number; refresh?: DesktopRefreshEndpoint };
+export type CodexDesktopEndpoint = { url: string; bridgePid: number; codexPid?: number; refresh?: DesktopRefreshEndpoint };
 
 const LOOPBACK_WS = /^ws:\/\/127\.0\.0\.1:\d{1,5}$/u;
 const LOOPBACK_HTTP = /^http:\/\/127\.0\.0\.1:\d{1,5}$/u;
@@ -102,7 +102,12 @@ export function endpointRecordLive(record: CodexDesktopEndpointRecord): boolean 
 export function readCodexDesktopEndpoint(path: string): CodexDesktopEndpoint | undefined {
   const record = readEndpointRecord(path);
   if (record === undefined || !endpointRecordLive(record)) return undefined;
-  return { url: record.url, bridgePid: record.bridgePid, ...(record.refresh === undefined ? {} : { refresh: record.refresh }) };
+  return {
+    url: record.url,
+    bridgePid: record.bridgePid,
+    ...(record.codexPid === undefined ? {} : { codexPid: record.codexPid }),
+    ...(record.refresh === undefined ? {} : { refresh: record.refresh }),
+  };
 }
 
 export function endpointText(record: CodexDesktopEndpointRecord): string {

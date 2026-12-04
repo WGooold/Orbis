@@ -114,6 +114,7 @@ import {
   type HostWorkspacesState,
   type HostSharedOperation,
   type RelayToDeviceMessage,
+  type ResourceLocality,
   type RuntimeMetadata,
   type InteractionResponse,
   type RuntimeCommand,
@@ -166,6 +167,7 @@ import { OpenClawBackend } from "./openclaw-backend.js";
 import { loadOpenClawConfig, openClawUrl, type OpenClawConfig } from "./openclaw-gateway.js";
 import { localOpenClawPort, waitForOpenClawAttachment, type OpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { LocalAgentStart, LocalAgentStartTimeout } from "./local-agent-start.js";
+import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { openClawAdvice, OpenClawSetupError } from "./openclaw-diagnostics.js";
 import { isNativeProviderKind } from "./provider-native.js";
 import { OPENCLAW_PREFIX } from "./openclaw-history.js";
@@ -421,6 +423,7 @@ export class HostService {
   #loopback: HostLoopbackServer | undefined;
   #lan: HostLanServer | undefined;
   readonly #spawner: SessionSpawner;
+  readonly #loopbackPids = new LoopbackPidCache();
   readonly #resources: HostResourceManager;
   /**
    * 本机的全部 agent 后端（spec §7.4 的适配器收口）。顺序即 resume 的尝试顺序：
@@ -432,7 +435,7 @@ export class HostService {
   #agyRetry: ReturnType<typeof setTimeout> | undefined;
   #openClaw: OpenClawBackend | undefined;
   #openClawSetupIssue: "configuration_invalid" | "host_state_unavailable" | "connect_unconfirmed" | undefined;
-  #openClawStart: { startup: LocalAgentStart; local: boolean; installed: boolean | undefined } | undefined;
+  #openClawStart: { startup: LocalAgentStart; local: boolean; localEndpoint: boolean; url: string; installed: boolean | undefined } | undefined;
   readonly #managedDshLaunchable = new Set<DshKind>();
   readonly #managedCodexLaunchable = new Set<"codex" | "codexDesktop">();
   readonly #managedAgents = new AgentLifecycleRegistry({
@@ -2719,6 +2722,20 @@ export class HostService {
     return this.#resources.executeAction(requestId, action);
   }
 
+  #backendLocality(backend: AgentBackend): ResourceLocality {
+    if (backend.kind === OPENCLAW_KIND) {
+      return this.#openClawStart ? (this.#openClawStart.localEndpoint ? "local" : "remote") : "remote";
+    }
+    if (backend.kind === "hermes") {
+      return this.#hermes ? (this.#hermes.isLocal ? "local" : "remote") : "remote";
+    }
+    if (backend.kind === "dsh") {
+      const endpointUrl = (backend as DshRuntime).endpointUrl;
+      return endpointUrl && !isLoopbackEndpoint(endpointUrl) ? "remote" : "local";
+    }
+    return "local";
+  }
+
   #resourceRuntimes(): readonly ResourceRuntimeSource[] {
     const claudeProcesses = this.#claudeModsBridge.processIdentities();
     const backends = this.#backends.filter(backend => !this.#disabledSources.has(backend.kind) && backend.isReady());
@@ -2727,10 +2744,12 @@ export class HostService {
 
     for (const backend of backends) {
       const entries = backend.kind === "pi" ? this.localRuntimes : backend.directoryEntries?.() ?? [];
+      const locality = this.#backendLocality(backend);
       for (const entry of entries) {
         if (seen.has(entry.runtimeId)) continue;
         seen.add(entry.runtimeId);
         const claudeProc = backend.kind === "claude" ? claudeProcesses.get(entry.runtimeId) : undefined;
+        const piPid = backend.kind === "pi" ? this.#loopback?.runtimePid(entry.runtimeId) : undefined;
         const canCloseSession = !sharedViewBackend(backend.kind) && (
           backend.kind === "pi"
           || (backend.kind === "claude" && claudeProc !== undefined)
@@ -2746,7 +2765,10 @@ export class HostService {
           title: (entry.sessionName?.trim() || entry.name.trim() || backend.kind).slice(0, 256),
           cwd: entry.cwd,
           status: entry.status === "running" || entry.status === "waiting_local_interaction" ? "running" : "idle",
-          ...(claudeProc ? { pid: claudeProc.pid, ownedProcess: true } : {}),
+          locality,
+          ...(claudeProc
+            ? { pid: claudeProc.pid, ownedProcess: true }
+            : piPid !== undefined ? { pid: piPid } : {}),
           canCloseSession,
         });
       }
@@ -2757,7 +2779,137 @@ export class HostService {
   async #resourceSharedServices(): Promise<readonly ResourceSharedServiceSource[]> {
     const extra = this.#options.sharedResourceServices ? await this.#options.sharedResourceServices() : [];
     const services: ResourceSharedServiceSource[] = [...extra];
-    if (this.#opencodeConnection && !services.some(item => item.id === "service:opencode")) {
+    const hasService = (id: string) => services.some(item => item.id === id);
+
+    const codexBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codex" && !this.#disabledSources.has("codex"));
+    if (codexBackend && !hasService("service:codex")) {
+      services.push({
+        id: "service:codex",
+        agentKind: "codex",
+        label: "Codex App Server",
+        pid: codexBackend.pid ?? null,
+        status: codexBackend.isReady() ? "running" : "starting",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    const codexDesktopBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codexDesktop" && !this.#disabledSources.has("codexDesktop"));
+    if (codexDesktopBackend && !hasService("service:codexDesktop")) {
+      services.push({
+        id: "service:codexDesktop",
+        agentKind: "codexDesktop",
+        label: "Codex Desktop",
+        pid: codexDesktopBackend.pid ?? null,
+        status: "attached",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    const dshRuntime = this.#dsh.dsh.runtime;
+    if (dshRuntime?.isReady() && !this.#disabledSources.has("dsh") && !hasService("service:dsh")) {
+      const dshUrl = dshRuntime.endpointUrl;
+      const dshRemote = Boolean(dshUrl && !isLoopbackEndpoint(dshUrl));
+      const dshPid = !dshRemote && dshUrl ? await this.#loopbackPids.resolveUrl(dshUrl) : null;
+      services.push({
+        id: "service:dsh",
+        agentKind: "dsh",
+        label: "DeepSeek Web 服务",
+        pid: dshPid,
+        status: "running",
+        locality: dshRemote ? "remote" : "local",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    const dshDesktopRuntime = this.#dsh.dshDesktop.runtime;
+    if (dshDesktopRuntime?.isReady() && !this.#disabledSources.has("dshDesktop") && !hasService("service:dshDesktop")) {
+      const dshDesktopPid = dshDesktopRuntime.pid
+        ?? (dshDesktopRuntime.endpointUrl ? await this.#loopbackPids.resolveUrl(dshDesktopRuntime.endpointUrl) : null);
+      services.push({
+        id: "service:dshDesktop",
+        agentKind: "dshDesktop",
+        label: "DeepSeek Desktop",
+        pid: dshDesktopPid,
+        status: "attached",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      });
+    }
+    if (this.#openClawStart?.localEndpoint && !this.#disabledSources.has(OPENCLAW_KIND) && !hasService("service:openclaw")) {
+      const ready = this.#openClaw?.isReady() === true;
+      if (ready || this.#openClawStart.startup.starting) {
+        const launcherPid = this.#options.openClawLauncher?.pid?.();
+        const pid = launcherPid ?? (ready ? await this.#loopbackPids.resolveUrl(this.#openClawStart.url) : null);
+        services.push({
+          id: "service:openclaw",
+          agentKind: "openclaw",
+          label: "OpenClaw Gateway",
+          pid: pid ?? null,
+          status: ready ? "running" : "starting",
+          locality: "local",
+          ownedProcess: launcherPid !== undefined && pid === launcherPid,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    if (this.#hermes?.isLocal && !this.#disabledSources.has("hermes") && !hasService("service:hermes")) {
+      const ready = this.#hermes.backend?.isReady() === true;
+      if (ready || this.#hermes.starting) {
+        const pid = ready ? await this.#loopbackPids.resolveUrl(this.#hermes.apiOrigin) : null;
+        services.push({
+          id: "service:hermes",
+          agentKind: "hermes",
+          label: "Hermes Gateway",
+          pid,
+          status: ready ? "running" : "starting",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    const kimiWeb = this.#kimi[KIMI_KIND];
+    if (kimiWeb && !this.#disabledSources.has(KIMI_KIND) && !hasService("service:kimiCode")) {
+      if (kimiWeb.isReady() || kimiWeb.isStarting) {
+        services.push({
+          id: "service:kimiCode",
+          agentKind: "kimiCode",
+          label: "Kimi Code Web 服务",
+          pid: kimiWeb.pid ?? null,
+          status: kimiWeb.isReady() ? "running" : "starting",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    const kimiDesktop = this.#kimi[KIMI_DESKTOP_KIND];
+    if (kimiDesktop && !this.#disabledSources.has(KIMI_DESKTOP_KIND) && !hasService("service:kimiCodeDesktop")) {
+      if (kimiDesktop.isReady() || kimiDesktop.isStarting) {
+        services.push({
+          id: "service:kimiCodeDesktop",
+          agentKind: "kimiCodeDesktop",
+          label: "Kimi Code Desktop",
+          pid: kimiDesktop.pid ?? null,
+          status: kimiDesktop.isReady() ? "attached" : "starting",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        });
+      }
+    }
+    if (this.#opencodeConnection && !hasService("service:opencode")) {
       const status = this.#opencodeConnection.status;
       if (status.state === "ready" || this.#opencodeConnection.starting) {
         services.push({
@@ -2766,13 +2918,14 @@ export class HostService {
           label: "OpenCode 服务",
           pid: this.#opencodeConnection.identity?.pid ?? null,
           status: this.#opencodeConnection.starting ? "starting" : "running",
+          locality: "local",
           ownedProcess: false,
           canTerminate: false,
           canRestart: false,
         });
       }
     }
-    if (this.#agy && !services.some(item => item.id === "service:agy")) {
+    if (this.#agy && !hasService("service:agy")) {
       if (this.#agy.isReady() || this.#agy.isStarting) {
         services.push({
           id: "service:agy",
@@ -2780,6 +2933,7 @@ export class HostService {
           label: "Antigravity ACP 服务",
           pid: this.#agy.pid ?? null,
           status: this.#agy.isReady() ? "running" : "starting",
+          locality: "local",
           ownedProcess: false,
           canTerminate: false,
           canRestart: false,
@@ -3577,7 +3731,13 @@ export class HostService {
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
       if (!active()) { await backend.stop(); return; }
-      const launch = { startup: new LocalAgentStart(), local: localOpenClawPort(config.url) !== undefined, installed: undefined as boolean | undefined };
+      const launch = {
+        startup: new LocalAgentStart(),
+        local: localOpenClawPort(config.url) !== undefined,
+        localEndpoint: isLoopbackEndpoint(config.url),
+        url: config.url,
+        installed: undefined as boolean | undefined,
+      };
       this.#openClaw = backend;
       this.#openClawSetupIssue = undefined;
       this.#openClawStart = launch;

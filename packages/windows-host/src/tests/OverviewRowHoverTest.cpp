@@ -1531,6 +1531,24 @@ private slots:
         QCOMPARE(resourceView->property("hasSnapshot").toBool(), true);
         QVERIFY(resourceView->property("orphanCount").toInt() >= 1);
 
+        QVariant badgeOut;
+        QVERIFY(QMetaObject::invokeMethod(resourceView, "groupFallbackBadge",
+                                          Q_RETURN_ARG(QVariant, badgeOut),
+                                          Q_ARG(QVariant, (QVariantMap{{"locality", "local"}}))));
+        QCOMPARE(badgeOut.toString(), QString("本机"));
+        QVERIFY(QMetaObject::invokeMethod(resourceView, "groupFallbackBadge",
+                                          Q_RETURN_ARG(QVariant, badgeOut),
+                                          Q_ARG(QVariant, (QVariantMap{{"locality", "local"}, {"services", QVariantList{QVariantMap{{"status", "attached"}}}}}))));
+        QCOMPARE(badgeOut.toString(), QString("桌面托管"));
+        QVERIFY(QMetaObject::invokeMethod(resourceView, "groupFallbackBadge",
+                                          Q_RETURN_ARG(QVariant, badgeOut),
+                                          Q_ARG(QVariant, (QVariantMap{{"locality", "local"}, {"services", QVariantList{QVariantMap{{"status", "starting"}}}}}))));
+        QCOMPARE(badgeOut.toString(), QString("启动中"));
+        QVERIFY(QMetaObject::invokeMethod(resourceView, "groupFallbackBadge",
+                                          Q_RETURN_ARG(QVariant, badgeOut),
+                                          Q_ARG(QVariant, (QVariantMap{{"locality", "remote"}}))));
+        QCOMPARE(badgeOut.toString(), QString("远程"));
+
         // Empty {} bridge responses must not overwrite an existing valid resourceSnapshot.
         controller.refreshResources(true);
         QTRY_VERIFY(!controller.resourcesLoading());

@@ -396,4 +396,27 @@ describe("Codex desktop lifecycle", () => {
     } finally { presence.release(undefined); await lifecycle.stop(); }
   });
 
+  it("forwards endpoint PID to createExternal and exposes lifecycle.runtime inside onReady", async () => {
+    let runtimeDuringOnReady: unknown;
+    const createExternal = vi.fn(async (_url: string, pid?: number) => {
+      const s = server();
+      Object.defineProperty(s, "pid", { value: pid, configurable: true });
+      return s;
+    });
+    const lifecycle = new CodexDesktopLifecycle({
+      resolveEndpoint: async () => ({ url: "ws://127.0.0.1:4567", pid: 4242 }),
+      createExternal,
+      onReady: rt => { runtimeDuringOnReady = lifecycle.runtime === rt ? rt.pid : null; },
+      pollIntervalMs: 60_000,
+    });
+    try {
+      const rt = await lifecycle.ensureReady();
+      expect(createExternal).toHaveBeenCalledWith("ws://127.0.0.1:4567", 4242);
+      expect(rt.pid).toBe(4242);
+      expect(runtimeDuringOnReady).toBe(4242);
+    } finally {
+      await lifecycle.stop();
+    }
+  });
+
 });

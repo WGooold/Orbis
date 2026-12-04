@@ -326,7 +326,7 @@ struct ResourceManagerView: View {
                                         Text(formatResourceBytes(group.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
                                         Text(formatResourceCpu(group.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
                                     } else {
-                                        Text(svc?.status == "attached" ? L10n.tr("桌面托管") : L10n.tr("远程"))
+                                        Text(group.fallbackBadgeText)
                                             .font(.orbisCaption(.semibold))
                                             .foregroundStyle(palette.secondary)
                                     }

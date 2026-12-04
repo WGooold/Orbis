@@ -8,6 +8,14 @@ import {
 import { DesktopCommandLanes, desktopCommandLane } from "./desktop-command-lanes.js";
 import { deviceAgentView, projectAgentMessage } from "./device-agent-visibility.js";
 import { encodeDeviceResponse, normalizeDeviceRequest } from "./device-protocol.js";
+import {
+  isLoopbackEndpoint,
+  loopbackEndpointPort,
+  LoopbackPidCache,
+  parseLsofListeningPid,
+  parseNetstatListeningPid,
+  parseSsListeningPid,
+} from "./loopback-listener-pid.js";
 import type { ProcessIdentity } from "./owned-processes.js";
 import {
   HostResourceCollector,
@@ -383,5 +391,268 @@ describe("ADR-0064 protocol & lane compatibility for Resource Manager", () => {
     releaseDetect();
     await bgTask;
     expect(order).toEqual(["detect:start", "resources:done", "detect:end"]);
+  });
+
+  it("attributes local OpenClaw, Codex Desktop, user-terminal Pi, Kimi, and Hermes while keeping remote endpoints remote", async () => {
+    const T0 = "1000";
+    const T1 = "1001";
+    const liveRows = [
+      { pid: 20, parent: 1, started: T0, executable: "/usr/local/bin/node", label: "node", cpuPercent: 1.0, memoryBytes: 64 * 1024 * 1024 },
+      { pid: 61, parent: 1, started: T1, executable: "/usr/local/bin/openclaw", label: "openclaw", cpuPercent: 2.0, memoryBytes: 128 * 1024 * 1024 },
+      { pid: 62, parent: 1, started: T1, executable: "/Applications/Codex.app/Contents/Resources/codex", label: "codex", cpuPercent: 3.5, memoryBytes: 256 * 1024 * 1024 },
+      { pid: 63, parent: 1, started: T1, executable: "/usr/local/bin/pi", label: "pi", cpuPercent: 1.5, memoryBytes: 96 * 1024 * 1024 },
+      { pid: 64, parent: 1, started: T1, executable: "/Applications/Kimi Code.app/Contents/MacOS/Kimi Code", label: "Kimi Code", cpuPercent: 1.0, memoryBytes: 180 * 1024 * 1024 },
+    ];
+
+    const collector = new HostResourceCollector({
+      platform: "darwin",
+      uid: 501,
+      now: () => 80_000,
+      totalMem: () => 16 * 1024 ** 3,
+      freeMem: () => 8 * 1024 ** 3,
+      cpuCount: () => 8,
+      loadAvg1m: () => 1.0,
+      exec: async file => {
+        if (file.endsWith("memory_pressure")) return "System-wide memory free percentage: 50%\n";
+        if (file.endsWith("top")) {
+          return ["PID MEM", ...liveRows.map(r => `${r.pid} ${Math.round(r.memoryBytes / (1024 * 1024))}M`)].join("\n");
+        }
+        return liveRows.map(r => `${r.pid} ${r.parent} 501 ${r.cpuPercent} ${Math.round(r.memoryBytes / 1024)} ${r.started.padEnd(24, " ")} S ${r.executable}`).join("\n");
+      },
+    });
+
+    const manager = new HostResourceManager({
+      collector,
+      hostCorePid: 20,
+      closeSession: async () => true,
+      runtimes: () => [
+        {
+          runtimeId: "openclaw:s1",
+          sessionId: "openclaw:s1",
+          agentKind: "openclaw",
+          title: "Local OpenClaw Chat",
+          cwd: "/Users/test/Orbis",
+          status: "running",
+          locality: "local",
+        },
+        {
+          runtimeId: "codex-desktop:t1",
+          sessionId: "codex-desktop:t1",
+          agentKind: "codexDesktop",
+          title: "Desktop Refactor",
+          cwd: "/Users/test/Orbis",
+          status: "running",
+          locality: "local",
+        },
+        {
+          runtimeId: "pi-user-term",
+          sessionId: "pi-user-1",
+          agentKind: "pi",
+          title: "User Terminal Pi",
+          cwd: "/Users/test/Orbis",
+          status: "idle",
+          locality: "local",
+          pid: 63,
+          ownedProcess: false,
+          canCloseSession: true,
+        },
+        {
+          runtimeId: "hermes:remote-1",
+          sessionId: "hermes:remote-1",
+          agentKind: "hermes",
+          title: "SSH Remote Hermes",
+          cwd: "/srv/project",
+          status: "running",
+          locality: "remote",
+        },
+      ],
+      sharedServices: () => [
+        {
+          id: "service:openclaw",
+          agentKind: "openclaw",
+          label: "OpenClaw Gateway",
+          pid: 61,
+          status: "running",
+          locality: "local",
+          ownedProcess: true,
+          canTerminate: false,
+          canRestart: false,
+        },
+        {
+          id: "service:codexDesktop",
+          agentKind: "codexDesktop",
+          label: "Codex Desktop",
+          pid: 62,
+          status: "attached",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        },
+        {
+          id: "service:kimiCodeDesktop",
+          agentKind: "kimiCodeDesktop",
+          label: "Kimi Code Desktop",
+          pid: 64,
+          status: "attached",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        },
+        {
+          id: "service:opencode",
+          agentKind: "opencode",
+          label: "OpenCode 服务",
+          pid: null,
+          status: "starting",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: false,
+        },
+      ],
+    });
+
+    const snap = await manager.readSnapshot(true);
+    const mb = 1024 * 1024;
+
+    const clawGroup = snap.agents?.find(g => g.agentKind === "openclaw");
+    expect(clawGroup).toMatchObject({ locality: "local", memoryBytes: 128 * mb });
+    expect(clawGroup?.sessions[0]).toMatchObject({ serviceId: "service:openclaw", locality: "local", pid: null });
+
+    const codexDesktopGroup = snap.agents?.find(g => g.agentKind === "codexDesktop");
+    expect(codexDesktopGroup).toMatchObject({ locality: "local", memoryBytes: 256 * mb });
+    expect(codexDesktopGroup?.services[0]).toMatchObject({ status: "attached", pid: 62, locality: "local" });
+    expect(codexDesktopGroup?.sessions[0]).toMatchObject({ serviceId: "service:codexDesktop", locality: "local" });
+
+    const kimiDesktopGroup = snap.agents?.find(g => g.agentKind === "kimiCodeDesktop");
+    expect(kimiDesktopGroup).toMatchObject({ locality: "local", memoryBytes: 180 * mb });
+    expect(kimiDesktopGroup?.services[0]).toMatchObject({ status: "attached", pid: 64 });
+
+    // User-opened terminal Pi reports live memory but uses session close instead of killing user shell
+    const piGroup = snap.agents?.find(g => g.agentKind === "pi");
+    expect(piGroup).toMatchObject({ locality: "local", memoryBytes: 96 * mb });
+    expect(piGroup?.sessions[0]).toMatchObject({ pid: 63, memoryBytes: 96 * mb, terminateMode: "session", canTerminate: true });
+
+    // Starting local service keeps locality="local" and status="starting"
+    const opencodeGroup = snap.agents?.find(g => g.agentKind === "opencode");
+    expect(opencodeGroup).toMatchObject({ locality: "local", memoryBytes: 0 });
+    expect(opencodeGroup?.services[0]).toMatchObject({ status: "starting", locality: "local" });
+
+    // Genuinely remote SSH Hermes stays locality="remote"
+    const hermesGroup = snap.agents?.find(g => g.agentKind === "hermes");
+    expect(hermesGroup).toMatchObject({ locality: "remote", memoryBytes: 0 });
+    expect(hermesGroup?.sessions[0]).toMatchObject({ locality: "remote", pid: null });
+  });
+
+  it("keeps spawner wrapper root PID, full subtree memory, and process termination when child Pi reports X-Orbis-Client-Pid", async () => {
+    const T0 = "1000";
+    const T1 = "1001";
+    const T2 = "1002";
+    const liveRows = [
+      { pid: 20, parent: 1, started: T0, executable: "/usr/local/bin/node", label: "node", cpuPercent: 0.5, memoryBytes: 48 * 1024 * 1024 },
+      { pid: 70, parent: 20, started: T1, executable: "powershell.exe", label: "powershell", cpuPercent: 0.5, memoryBytes: 32 * 1024 * 1024 },
+      { pid: 71, parent: 70, started: T2, executable: "node.exe", label: "pi", cpuPercent: 2.0, memoryBytes: 96 * 1024 * 1024 },
+    ];
+
+    const collector = new HostResourceCollector({
+      platform: "win32",
+      now: () => 90_000,
+      totalMem: () => 16 * 1024 ** 3,
+      freeMem: () => 8 * 1024 ** 3,
+      cpuCount: () => 8,
+      loadAvg1m: () => 0,
+      exec: async () => JSON.stringify(liveRows.map(r => ({
+        pid: r.pid,
+        parent: r.parent,
+        started: r.started,
+        executable: r.executable,
+        name: r.label,
+        workingSet: r.memoryBytes,
+        privateBytes: r.memoryBytes,
+        cpuMs: 500,
+      }))),
+    });
+
+    const fakeSpawner = {
+      running: [{
+        pid: 70,
+        agentKind: "pi" as const,
+        cwd: "C:\\Work\\Orbis",
+        sessionId: "pi-spawned-1",
+        spawnMode: "tui" as const,
+        startedAt: 85_000,
+      }],
+      forget: () => {},
+    } as unknown as import("./spawner.js").SessionSpawner;
+
+    const manager = new HostResourceManager({
+      collector,
+      hostCorePid: 20,
+      spawner: fakeSpawner,
+      closeSession: async () => true,
+      readProcessCommand: async () => "powershell.exe -EncodedCommand ...",
+      runtimes: () => [{
+        runtimeId: "rt-spawned-1",
+        sessionId: "pi-spawned-1",
+        agentKind: "pi",
+        title: "Spawned TUI Pi",
+        cwd: "C:\\Work\\Orbis",
+        status: "running",
+        locality: "local",
+        pid: 71,
+        canCloseSession: true,
+      }],
+    });
+
+    const snap = await manager.readSnapshot(true);
+    const mb = 1024 * 1024;
+    const piGroup = snap.agents?.find(g => g.agentKind === "pi");
+    expect(piGroup).toMatchObject({ locality: "local", memoryBytes: 128 * mb });
+    expect(piGroup?.sessions[0]).toMatchObject({
+      pid: 70,
+      pidCount: 2,
+      memoryBytes: 128 * mb,
+      terminateMode: "process",
+      canTerminate: true,
+    });
+    expect(snap.agents?.find(g => g.isTerminalGroup)).toBeUndefined();
+    expect(snap.orphanCount).toBe(0);
+  });
+});
+
+describe("loopback-listener-pid helpers", () => {
+  it("classifies loopback endpoints, extracts ports, parses listener PIDs, and memoizes lookups", async () => {
+    expect(isLoopbackEndpoint("ws://127.0.0.1:18789")).toBe(true);
+    expect(isLoopbackEndpoint("http://localhost:8642/v1")).toBe(true);
+    expect(isLoopbackEndpoint("ws://[::1]:9200/ws")).toBe(true);
+    expect(isLoopbackEndpoint("wss://gateway.example.test:18789")).toBe(false);
+    expect(loopbackEndpointPort("ws://127.0.0.1:18789")).toBe(18789);
+    expect(loopbackEndpointPort("wss://gateway.example.test:18789")).toBeUndefined();
+
+    expect(parseLsofListeningPid("p200\np4812\n", 200)).toBe(4812);
+    expect(parseSsListeningPid("pid=200 pid=7711\n", 200)).toBe(7711);
+    expect(parseNetstatListeningPid("TCP 127.0.0.1:18789 0.0.0.0:0 LISTENING 5002", 18789, 200)).toBe(5002);
+
+    let calls = 0;
+    let alive = true;
+    const cache = new LoopbackPidCache({
+      resolve: async port => {
+        calls += 1;
+        return port === 18789 ? 6100 : null;
+      },
+      alive: () => alive,
+    });
+    const [a, b] = await Promise.all([
+      cache.resolveUrl("ws://127.0.0.1:18789"),
+      cache.resolveUrl("ws://127.0.0.1:18789"),
+    ]);
+    expect([a, b, calls]).toEqual([6100, 6100, 1]);
+    expect(await cache.resolveUrl("ws://127.0.0.1:18789")).toBe(6100);
+    expect(calls).toBe(1);
+    alive = false;
+    await cache.resolveUrl("ws://127.0.0.1:18789");
+    expect(calls).toBe(2);
   });
 });

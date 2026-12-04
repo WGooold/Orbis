@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
-import { LOOPBACK_DESCRIPTOR_FILE, LOOPBACK_PATH, LoopbackDescriptorSchema, PROTOCOL_VERSION_ERROR_CODE } from "@orbis/protocol";
+import { LOOPBACK_DESCRIPTOR_FILE, LOOPBACK_PATH, LoopbackDescriptorSchema, PROTOCOL_VERSION, PROTOCOL_VERSION_ERROR_CODE } from "@orbis/protocol";
 
 import { HostLoopbackServer } from "./loopback-server.js";
 
@@ -238,5 +238,43 @@ describe("HostLoopbackServer 的发现文件", () => {
     const [raw] = await command;
     expect(JSON.parse(raw.toString())).toEqual({ type: "runtime.command", protocolVersion: version, runtimeId: "runtime-current", commandId: "same-command-id", command: { type: "stop" } });
     peer.close();
+  });
+
+  it("records verified X-Orbis-Client-Pid from local loopback upgrade and ignores invalid or self PIDs", async () => {
+    dir = await mkdtemp(join(tmpdir(), "orbis-loopback-"));
+    server = new HostLoopbackServer({ stateDir: dir, hostId: "host-1" });
+    const descriptor = await server.start();
+    const url = `${descriptor.url}${LOOPBACK_PATH}`;
+    const validPeerPid = process.ppid > 1 && process.ppid !== process.pid ? process.ppid : undefined;
+
+    if (validPeerPid !== undefined) {
+      const withPid = new WebSocket(url, { headers: { "X-Orbis-Client-Pid": String(validPeerPid) } });
+      await once(withPid, "open");
+      const ready = once(withPid, "message");
+      withPid.send(JSON.stringify({
+        type: "runtime.authenticate",
+        protocolVersion: PROTOCOL_VERSION,
+        credential: descriptor.token,
+        role: "agent",
+        runtime: { runtimeId: "pi-with-pid", name: "pi", cwd: "/tmp", status: "idle" },
+      }));
+      await ready;
+      expect(server.runtimePid("pi-with-pid")).toBe(validPeerPid);
+      withPid.close();
+    }
+
+    const withSelfPid = new WebSocket(url, { headers: { "X-Orbis-Client-Pid": String(process.pid) } });
+    await once(withSelfPid, "open");
+    const selfReady = once(withSelfPid, "message");
+    withSelfPid.send(JSON.stringify({
+      type: "runtime.authenticate",
+      protocolVersion: PROTOCOL_VERSION,
+      credential: descriptor.token,
+      role: "agent",
+      runtime: { runtimeId: "pi-self-pid", name: "pi", cwd: "/tmp", status: "idle" },
+    }));
+    await selfReady;
+    expect(server.runtimePid("pi-self-pid")).toBeUndefined();
+    withSelfPid.close();
   });
 });

@@ -657,6 +657,11 @@ export class DshRuntime implements AgentBackend {
   /** `dsh` (Web service) or `dshDesktop` (the backend owned by DeepSeek Harness Desktop, ADR-0076). */
   readonly kind: "dsh" | "dshDesktop";
   readonly #implementation: DshImplementation;
+  readonly #endpointUrl: string | undefined;
+  #pid: number | undefined;
+  get endpointUrl(): string | undefined { return this.#endpointUrl; }
+  get pid(): number | undefined { return this.#pid; }
+  setDesktopPid(pid: number | undefined): void { this.#pid = pid; }
   get toolContents(): ToolContentReader | undefined { return this.#implementation.toolContents; }
   set onFileChangeEvent(value: ((runtimeId: string, event: RuntimeEvent) => void) | undefined) { this.#implementation.onFileChangeEvent = value; }
   setToolContentStore(store: ToolContentStore, hostId: string): void { this.#implementation.setToolContentStore?.(store, hostId); }
@@ -678,16 +683,18 @@ export class DshRuntime implements AgentBackend {
   }
 
   constructor(client: DshConnection, history: DshHistory, options?: { coalesceMs?: number });
-  constructor(client: DshWebConnection, decoder?: DshStreamDecoder, options?: { coalesceMs?: number; flavor?: DshFlavor });
+  constructor(client: DshWebConnection, decoder?: DshStreamDecoder, options?: { coalesceMs?: number; flavor?: DshFlavor; endpointUrl?: string; pid?: number });
   constructor(
     client: DshConnection | DshWebConnection,
     history?: DshHistory | DshStreamDecoder,
-    options: { coalesceMs?: number; flavor?: DshFlavor } = {},
+    options: { coalesceMs?: number; flavor?: DshFlavor; endpointUrl?: string; pid?: number } = {},
   ) {
     this.#implementation = history !== undefined && typeof history !== "function"
       ? new DshAcpRuntime(client as DshConnection, history, options)
       : new DshWebRuntime(client as DshWebConnection, history as DshStreamDecoder | undefined, options);
     this.kind = this.#implementation.kind === "dshDesktop" ? "dshDesktop" : "dsh";
+    this.#endpointUrl = options.endpointUrl;
+    this.#pid = options.pid;
   }
 
   /**
@@ -707,7 +714,7 @@ export class DshRuntime implements AgentBackend {
     }
     const client = await DshWebClient.connect({ url: endpoint.url, protocol, authentication: "api", label: "DeepSeek Harness Desktop",
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }) });
-    return new DshRuntime(client, decoder, { coalesceMs: STREAM_COALESCE_MS, flavor: DSH_DESKTOP_FLAVOR });
+    return new DshRuntime(client, decoder, { coalesceMs: STREAM_COALESCE_MS, flavor: DSH_DESKTOP_FLAVOR, endpointUrl: endpoint.url });
   }
 
   static async create(env: NodeJS.ProcessEnv = process.env): Promise<DshRuntime> {
@@ -733,7 +740,7 @@ export class DshRuntime implements AgentBackend {
       const { loadDshStreamDecoder } = await import("./dsh-web-history.js");
       const entry = dshPackageEntry(cli);
       const decoder = entry ? await loadDshStreamDecoder(entry) : undefined;
-      return new DshRuntime(client, decoder, { coalesceMs: STREAM_COALESCE_MS });
+      return new DshRuntime(client, decoder, { coalesceMs: STREAM_COALESCE_MS, endpointUrl: service.url });
     } catch (error) { await client.stop(); throw error; }
   }
 

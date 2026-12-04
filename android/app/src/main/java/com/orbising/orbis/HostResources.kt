@@ -69,6 +69,7 @@ data class SessionResourceItemUi(
     val sessionId: String?,
     val agentKind: String,
     val serviceId: String? = null,
+    val locality: String? = null,
     val title: String,
     val cwd: String,
     val status: String,
@@ -117,6 +118,7 @@ data class SharedServiceResourceItemUi(
     val pid: Int?,
     val pidCount: Int,
     val status: String,
+    val locality: String? = null,
     val cpuPercent: Double,
     val memoryBytes: Long,
     val canTerminate: Boolean,
@@ -128,6 +130,7 @@ data class AgentResourceGroupUi(
     val agentKind: String?,
     val label: String,
     val isTerminalGroup: Boolean,
+    val locality: String? = null,
     val cpuPercent: Double,
     val memoryBytes: Long,
     val history: List<Long>,
@@ -141,6 +144,21 @@ data class AgentResourceGroupUi(
             || services.any { it.pid != null }
             || sessions.any { it.pid != null }
             || processes.isNotEmpty()
+
+    fun fallbackBadgeText(): String {
+        if (primaryService?.status == "starting") return L10n.tr("启动中")
+        if (primaryService == null && sessions.isNotEmpty() && sessions.all { it.status == "starting" }) {
+            return L10n.tr("启动中")
+        }
+        if (primaryService?.status == "attached") return L10n.tr("桌面托管")
+        val loc = locality ?: primaryService?.locality
+        if (loc == "remote") return L10n.tr("远程")
+        if (loc == "local") return L10n.tr("本机")
+        if (sessions.any { it.locality == "local" }) return L10n.tr("本机")
+        if (sessions.any { it.locality == "remote" }) return L10n.tr("远程")
+        if (primaryService != null) return L10n.tr("本机")
+        return L10n.tr("远程")
+    }
 }
 
 data class HostResourceSnapshotUi(
@@ -180,11 +198,17 @@ data class HostResourceSnapshotUi(
                 mem += s.memoryBytes
                 cpu += s.cpuPercent
             }
+            val inferredLocality = when {
+                seenPids.isNotEmpty() || svcs.any { it.locality == "local" || it.status == "attached" } || sess.any { it.locality == "local" } -> "local"
+                svcs.any { it.locality == "remote" } || sess.any { it.locality == "remote" } -> "remote"
+                else -> null
+            }
             groups += AgentResourceGroupUi(
                 id = "agent:$kind",
                 agentKind = kind,
                 label = AgentCatalog.variantTitle(kind) ?: kind,
                 isTerminalGroup = false,
+                locality = inferredLocality,
                 cpuPercent = cpu,
                 memoryBytes = mem,
                 history = emptyList(),
@@ -294,6 +318,7 @@ internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi 
         sessionId = s.strNull("sessionId"),
         agentKind = s.str("agentKind", "pi"),
         serviceId = s.strNull("serviceId"),
+        locality = s.strNull("locality"),
         title = s.str("title", "Session"),
         cwd = s.str("cwd"),
         status = s.str("status", "idle"),
@@ -312,6 +337,7 @@ internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi 
         pid = sv.intNull("pid"),
         pidCount = sv.int("pidCount"),
         status = sv.str("status", "running"),
+        locality = sv.strNull("locality"),
         cpuPercent = sv.dbl("cpuPercent"),
         memoryBytes = sv.long("memoryBytes"),
         canTerminate = sv.bool("canTerminate"),
@@ -325,6 +351,7 @@ internal fun parseHostResourceSnapshot(obj: JsonObject): HostResourceSnapshotUi 
             agentKind = g.strNull("agentKind"),
             label = g.str("label"),
             isTerminalGroup = g.bool("isTerminalGroup"),
+            locality = g.strNull("locality"),
             cpuPercent = g.dbl("cpuPercent"),
             memoryBytes = g.long("memoryBytes"),
             history = parseHistory(g["history"]),
@@ -768,7 +795,7 @@ fun ResourceManagerScreen(
                                             Text(formatResourceCpu(group.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         } else {
                                             Text(
-                                                if (svc?.status == "attached") L10n.tr("桌面托管") else L10n.tr("远程"),
+                                                group.fallbackBadgeText(),
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
