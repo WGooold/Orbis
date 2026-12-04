@@ -208,7 +208,7 @@ struct ChatComposerView: View, Equatable {
     private var claudeComposer: Bool { kind == "claude" }
     private var kimiComposer: Bool { isKimiCode(kind: kind, id: runtime.runtimeId) }
     private var textOnly: Bool { kimiComposer || kind == "openclaw" }
-    private var accent: Color { OrbisPalette(scheme).agent(kind) }
+    private var accent: Color { isBotMainChat ? orbisBotAccent(scheme) : OrbisPalette(scheme).agent(kind) }
     /// PERF-12 / IOS-CHAT-01: typed text belongs to the editor subtree and persists without
     /// invalidating the transcript owner. A store-originated draft (command result, restored copy,
     /// launch) advances `draftRevision` and replaces it.
@@ -412,7 +412,7 @@ struct ChatComposerView: View, Equatable {
                 }
                 OrbisDraftEditor(text: editorDraft,
                                  focused: Binding(get: { focused }, set: { if composerFocus.focused != $0 { composerFocus.focused = $0 } }),
-                                 placeholder: L10n.tr(textOnly ? "发给 {0}" : "发给 {0}，/ 命令", agentTitle(kind)),
+                                 placeholder: isBotMainChat ? L10n.tr("向 {0} 交代任务或提问…", actions.connection.botSnapshot?.name ?? "Bot") : L10n.tr(textOnly ? "发给 {0}" : "发给 {0}，/ 命令", agentTitle(kind)),
                                  ink: UIColor(p.text), placeholderInk: UIColor(p.secondary),
                                  tint: UIColor(accent),
                                  font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
@@ -454,7 +454,23 @@ struct ChatComposerView: View, Equatable {
                     }.disabled(!canSubmit)
                 }
             }.padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
-        }.padding(.top, 4).background(p.base)
+        }.padding(.top, isBotMainChat ? 6 : 4).background {
+            if isBotMainChat {
+                UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
+                    .fill(p.base)
+                    .overlay {
+                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
+                            .fill(orbisBotAccent(scheme).opacity(0.055))
+                    }
+                    .overlay {
+                        UnevenRoundedRectangle(topLeadingRadius: 22, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 22, style: .continuous)
+                            .strokeBorder(orbisBotAccent(scheme).opacity(0.16), lineWidth: 1)
+                    }
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                p.base
+            }
+        }
             .fileImporter(isPresented: $filePickerOpen, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 guard !textOnly, let selection = fileSelection else { fileSelection = nil; return }
                 fileSelection = nil

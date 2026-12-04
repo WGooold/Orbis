@@ -2780,9 +2780,14 @@ internal fun ChatScreen(
             }
         },
         bottomBar = {
-            // 输入区坐在底板上：不加 tonal/shadow elevation（tonal 会叠 surfaceTint 偏色，
-            // 阴影会把「同一块地面」切断）。键盘出现时输入区随键盘上移，顶栏保持原位。
-            Surface(Modifier.imePadding()) {
+            // 输入区坐在底板上：普通聊天保持平贴地面；Bot 总管页用圆角微染控制台底栏做明显区分。
+            val botDockAccent = rememberOrbisBotAccent()
+            Surface(
+                modifier = Modifier.imePadding(),
+                shape = if (isBotMainChat) RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp) else androidx.compose.ui.graphics.RectangleShape,
+                color = if (isBotMainChat) androidx.compose.ui.graphics.lerp(MaterialTheme.colorScheme.surface, botDockAccent, 0.055f) else MaterialTheme.colorScheme.surface,
+                border = if (isBotMainChat) androidx.compose.foundation.BorderStroke(1.dp, botDockAccent.copy(alpha = 0.16f)) else null,
+            ) {
                 val feedbackGeometry = LocalFeedbackGeometry.current
                 Column(Modifier.onGloballyPositioned { feedbackGeometry.composerTop = it.boundsInWindow().top }) {
                     runtime?.backgroundTasks?.takeIf { it.visible }?.let { tasks ->
@@ -3015,7 +3020,7 @@ internal fun ChatScreen(
                         },
                         modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
                             .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
-                        placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        placeholder = { Text(if (isBotMainChat) L10n.tr("向 {0} 交代任务或提问…", state.botSnapshot?.name ?: "Bot") else L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         trailingIcon = {
                             NeumorphIconButton(
                                 onClick = {
@@ -3164,7 +3169,23 @@ internal fun ChatScreen(
                 },
             )
         }
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        val botCanvasAccent = rememberOrbisBotAccent()
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(
+                    if (isBotMainChat) {
+                        Modifier.background(
+                            androidx.compose.ui.graphics.Brush.verticalGradient(
+                                listOf(botCanvasAccent.copy(alpha = 0.055f), Color.Transparent),
+                            ),
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(padding),
+        ) {
         Box(Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,

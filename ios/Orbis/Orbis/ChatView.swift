@@ -66,6 +66,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisVisualActive) private var visualActive
     @Environment(\.orbisFoldReading) private var foldReading
+    @Environment(\.orbisIsBotMainChat) private var isBotMainChat
     let onBack: () -> Void
     let onHistory: () -> Void
     let onDownloads: () -> Void
@@ -127,6 +128,15 @@ struct ChatView: View {
                     ChatTranscriptRegion(model: model, actions: actions, mountToken: mountToken,
                                          setComposerFocused: { composerFocus.focused = $0 }, sendFlight: sendFlight,
                                          acceptedSends: acceptedSends, onBack: onBack, onReturnToNewSession: onReturnToNewSession).id(mountToken)
+                        .background {
+                            if isBotMainChat {
+                                LinearGradient(
+                                    colors: [orbisBotAccent(scheme).opacity(0.055), Color.clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            }
+                        }
                     ChatComposerView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
                                      composerFocus: composerFocus, sendFlight: sendFlight, onHistory: onHistory,
                                      onAcceptedSend: { acceptedSends.send($0) }).equatable()

@@ -177,7 +177,9 @@ struct HostBotTests {
             callbackValues.append(rid)
         }
         #expect(store.botBusy)
-        try await Task.sleep(nanoseconds: 100_000_000)
+        for _ in 0..<50 where store.botBusy {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         #expect(!store.botBusy)
         #expect(store.botError != nil)
         #expect(callbackValues.count == 2)
