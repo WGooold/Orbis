@@ -3743,6 +3743,290 @@ ApplicationWindow {
                                     onClicked: settingsPane.saveBotPatch({ lookAroundEnabled: !settingsPane.botLookAroundEnabled })
                                 }
                             }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 14
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 2
+                                    Label { text: "准则与记忆"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium }
+                                    Label { text: "SOUL.md · MEMORY.md"; color: Theme.inkMuted; font.family: "monospace"; font.pixelSize: Theme.caption }
+                                }
+                                ActionButton {
+                                    objectName: "openBotDocsBtn"
+                                    text: "编辑"
+                                    symbol: "edit"
+                                    implicitHeight: 38
+                                    enabled: settingsPane.botRevision >= 0
+                                    onClicked: botDocsPopup.openEditor()
+                                }
+                            }
+                            Popup {
+                                id: botDocsPopup
+                                objectName: "botDocsPopup"
+                                parent: Overlay.overlay
+                                anchors.centerIn: parent
+                                width: Math.min(window.width - 80, 740)
+                                padding: 22
+                                modal: true
+                                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+                                property int activeDocTab: 0
+                                property string draftSoul: ""
+                                property string draftMemory: ""
+                                property string savedSoul: ""
+                                property string savedMemory: ""
+                                property int loadedRevision: -1
+                                readonly property bool docsDirty: loadedRevision >= 0 && (draftSoul !== savedSoul || draftMemory !== savedMemory)
+                                readonly property string homeDir: settingsPane.botSnapshot.homeDir || ""
+
+                                function syncFromSnapshot(forceReset) {
+                                    const rev = settingsPane.botRevision
+                                    if (rev < 0) return
+                                    const nextSoul = settingsPane.botSnapshot.soul || ""
+                                    const nextMemory = settingsPane.botSnapshot.memory || ""
+                                    if (forceReset || loadedRevision < 0 || !docsDirty) {
+                                        draftSoul = nextSoul
+                                        draftMemory = nextMemory
+                                    }
+                                    savedSoul = nextSoul
+                                    savedMemory = nextMemory
+                                    loadedRevision = rev
+                                }
+
+                                function openEditor() {
+                                    syncFromSnapshot(true)
+                                    open()
+                                }
+
+                                function saveDocs() {
+                                    if (settingsPane.botBusyWrite || settingsPane.botRevision < 0 || !docsDirty) return
+                                    host.saveBot({
+                                        expectedRevision: settingsPane.botRevision,
+                                        soul: draftSoul,
+                                        memory: draftMemory
+                                    })
+                                }
+
+                                function discardDocs() {
+                                    draftSoul = savedSoul
+                                    draftMemory = savedMemory
+                                }
+
+                                Connections {
+                                    target: host
+                                    function onHostBotChanged() {
+                                        if (botDocsPopup.visible || botDocsPopup.loadedRevision >= 0) {
+                                            botDocsPopup.syncFromSnapshot(false)
+                                        }
+                                    }
+                                }
+
+                                Shortcut {
+                                    sequences: [StandardKey.Save]
+                                    enabled: botDocsPopup.visible && botDocsPopup.docsDirty && !settingsPane.botBusyWrite
+                                    onActivated: botDocsPopup.saveDocs()
+                                }
+
+                                background: Surface {
+                                    anchors.fill: parent; anchors.margins: -14; margin: 14
+                                    cornerRadius: Theme.radiusLg; floatsOverModal: true
+                                }
+
+                                contentItem: ColumnLayout {
+                                    spacing: 14
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+
+                                        Item {
+                                            Layout.preferredHeight: 46
+                                            Layout.preferredWidth: popupDocTabRow.implicitWidth + 20
+                                            Surface {
+                                                anchors.fill: parent
+                                                cornerRadius: 18
+                                                inset: true
+                                                margin: 5
+                                                shadowScale: 0.4
+                                            }
+                                            RowLayout {
+                                                id: popupDocTabRow
+                                                anchors.centerIn: parent
+                                                spacing: 4
+                                                Repeater {
+                                                    model: [
+                                                        { idx: 0, id: "soul", label: "行事准则 SOUL.md", dirty: botDocsPopup.draftSoul !== botDocsPopup.savedSoul },
+                                                        { idx: 1, id: "memory", label: "长期记忆 MEMORY.md", dirty: botDocsPopup.draftMemory !== botDocsPopup.savedMemory }
+                                                    ]
+                                                    delegate: AbstractButton {
+                                                        required property var modelData
+                                                        readonly property bool selected: botDocsPopup.activeDocTab === modelData.idx
+                                                        objectName: "botDocTab_" + modelData.id
+                                                        implicitHeight: 30
+                                                        implicitWidth: popupDocPillRow.implicitWidth + 24
+                                                        padding: 0
+                                                        hoverEnabled: true
+                                                        onClicked: botDocsPopup.activeDocTab = modelData.idx
+                                                        background: Rectangle {
+                                                            radius: 15
+                                                            color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
+                                                            border.width: selected ? 1 : 0
+                                                            border.color: selected ? Qt.alpha(Theme.hairline, 0.8) : "transparent"
+                                                        }
+                                                        contentItem: Item {
+                                                            Row {
+                                                                id: popupDocPillRow
+                                                                anchors.centerIn: parent
+                                                                spacing: 6
+                                                                Label {
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    text: modelData.label
+                                                                    color: selected ? Theme.accent : Theme.inkMuted
+                                                                    font.pixelSize: Theme.label
+                                                                    font.weight: selected ? Font.DemiBold : Font.Medium
+                                                                }
+                                                                Rectangle {
+                                                                    visible: modelData.dirty
+                                                                    anchors.verticalCenter: parent.verticalCenter
+                                                                    width: 6
+                                                                    height: 6
+                                                                    radius: 3
+                                                                    color: Theme.warning
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Item { Layout.fillWidth: true }
+
+                                        Label {
+                                            text: (botDocsPopup.activeDocTab === 0 ? botDocsPopup.draftSoul.length : botDocsPopup.draftMemory.length) + " 字符"
+                                            color: Theme.inkMuted
+                                            font.pixelSize: Theme.caption
+                                            font.features: ({ "tnum": 1 })
+                                        }
+
+                                        ActionButton {
+                                            objectName: "openDocExternalBtn"
+                                            text: "外部打开"
+                                            symbol: "open_in_new"
+                                            implicitHeight: 36
+                                            enabled: botDocsPopup.homeDir.length > 0
+                                            onClicked: {
+                                                const fileName = botDocsPopup.activeDocTab === 0 ? "SOUL.md" : "MEMORY.md"
+                                                host.openBotPath(botDocsPopup.homeDir + "/" + fileName)
+                                            }
+                                        }
+                                    }
+
+                                    StackLayout {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 360
+                                        currentIndex: botDocsPopup.activeDocTab
+
+                                        ScrollView {
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            background: Surface {
+                                                anchors.fill: parent
+                                                anchors.margins: -8
+                                                margin: 8
+                                                cornerRadius: Theme.radiusMd
+                                                inset: true
+                                                focused: popupSoulEditor.activeFocus
+                                            }
+                                            TextArea {
+                                                id: popupSoulEditor
+                                                objectName: "botSoulEditor"
+                                                text: botDocsPopup.draftSoul
+                                                onTextChanged: if (text !== botDocsPopup.draftSoul) botDocsPopup.draftSoul = text
+                                                wrapMode: TextArea.Wrap
+                                                selectByMouse: true
+                                                leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
+                                                color: Theme.ink
+                                                font.pixelSize: Theme.body
+                                                background: null
+                                                placeholderText: "SOUL.md"
+                                                placeholderTextColor: Theme.inkFaint
+                                            }
+                                        }
+
+                                        ScrollView {
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            clip: true
+                                            background: Surface {
+                                                anchors.fill: parent
+                                                anchors.margins: -8
+                                                margin: 8
+                                                cornerRadius: Theme.radiusMd
+                                                inset: true
+                                                focused: popupMemoryEditor.activeFocus
+                                            }
+                                            TextArea {
+                                                id: popupMemoryEditor
+                                                objectName: "botMemoryEditor"
+                                                text: botDocsPopup.draftMemory
+                                                onTextChanged: if (text !== botDocsPopup.draftMemory) botDocsPopup.draftMemory = text
+                                                wrapMode: TextArea.Wrap
+                                                selectByMouse: true
+                                                leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
+                                                color: Theme.ink
+                                                font.pixelSize: Theme.body
+                                                background: null
+                                                placeholderText: "MEMORY.md"
+                                                placeholderTextColor: Theme.inkFaint
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+
+                                        StatusDot {
+                                            color: botDocsPopup.docsDirty ? Theme.warning : Theme.success
+                                            idle: !botDocsPopup.docsDirty
+                                        }
+                                        Label {
+                                            text: botDocsPopup.docsDirty ? "未保存" : "已同步"
+                                            color: botDocsPopup.docsDirty ? Theme.warning : Theme.inkMuted
+                                            font.pixelSize: Theme.label
+                                        }
+
+                                        Item { Layout.fillWidth: true }
+
+                                        ActionButton {
+                                            objectName: "discardBotDocsBtn"
+                                            visible: botDocsPopup.docsDirty
+                                            text: "放弃更改"
+                                            implicitHeight: 38
+                                            enabled: !settingsPane.botBusyWrite
+                                            onClicked: botDocsPopup.discardDocs()
+                                        }
+
+                                        ActionButton {
+                                            objectName: "closeBotDocsBtn"
+                                            text: "关闭"
+                                            implicitHeight: 38
+                                            onClicked: botDocsPopup.close()
+                                        }
+
+                                        ActionButton {
+                                            objectName: "saveBotBtn"
+                                            text: "保存文档"
+                                            primary: true
+                                            implicitHeight: 38
+                                            enabled: !settingsPane.botBusyWrite && settingsPane.botRevision >= 0 && botDocsPopup.docsDirty
+                                            loading: settingsPane.botBusyWrite
+                                            onClicked: botDocsPopup.saveDocs()
+                                        }
+                                    }
+                                }
+                            }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
                             Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
                             RowLayout {

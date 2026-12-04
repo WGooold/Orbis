@@ -16,12 +16,8 @@ ColumnLayout {
     readonly property bool busyWrite: !controller || !controller.bridgeReady || activityKinds.indexOf("bot") >= 0
     readonly property bool reading: activityKinds.indexOf("botRead") >= 0
 
-    // Active top-level workspace tab: 0 = 任务与状态, 1 = 准则与记忆
-    property int activeTab: 0
     // Task filter: "all" | "active" | "done"
     property string taskFilter: "all"
-    // Document editor tab: 0 = SOUL.md, 1 = MEMORY.md
-    property int activeDocTab: 0
 
     // Authoritative snapshot-backed fields for instant-save controls
     readonly property bool liveEnabled: snapshot.enabled !== false
@@ -29,14 +25,8 @@ ColumnLayout {
     readonly property string liveAgent: snapshot.agentKind || (availableAgents.length > 0 ? availableAgents[0] : "codex")
     readonly property string liveHomeDir: snapshot.homeDir || ""
 
-    // Document draft state (explicit save only for SOUL.md / MEMORY.md)
-    property string draftSoul: ""
-    property string draftMemory: ""
-    property string savedSoul: ""
-    property string savedMemory: ""
     property int loadedRevision: -1
 
-    readonly property bool docsDirty: loadedRevision >= 0 && (draftSoul !== savedSoul || draftMemory !== savedMemory)
     readonly property int runningCount: {
         let count = 0
         for (let i = 0; i < dispatchItems.length; ++i) {
@@ -88,15 +78,6 @@ ColumnLayout {
     function syncFromSnapshot() {
         const rev = snapshot.revision !== undefined ? Number(snapshot.revision) : -1
         if (rev < 0 || rev === loadedRevision) return
-        const nextSoul = snapshot.soul || ""
-        const nextMemory = snapshot.memory || ""
-        // Preserve unsaved local document edits when only runtime/config fields changed
-        if (loadedRevision < 0 || !docsDirty) {
-            draftSoul = nextSoul
-            draftMemory = nextMemory
-        }
-        savedSoul = nextSoul
-        savedMemory = nextMemory
         loadedRevision = rev
     }
 
@@ -108,20 +89,6 @@ ColumnLayout {
             payload[keys[i]] = patch[keys[i]]
         }
         controller.saveBot(payload)
-    }
-
-    function saveDocs() {
-        if (busyWrite || loadedRevision < 0 || !docsDirty) return
-        controller.saveBot({
-            expectedRevision: loadedRevision,
-            soul: draftSoul,
-            memory: draftMemory
-        })
-    }
-
-    function discardDocs() {
-        draftSoul = savedSoul
-        draftMemory = savedMemory
     }
 
     function statusText() {
@@ -165,12 +132,6 @@ ColumnLayout {
         function onHostBotChanged() {
             root.syncFromSnapshot()
         }
-    }
-
-    Shortcut {
-        sequences: [StandardKey.Save]
-        enabled: root.visible && root.activeTab === 1 && root.docsDirty && !root.busyWrite
-        onActivated: root.saveDocs()
     }
 
     // ─── 1. Compact Status & Instant Control Bar ─────────────────────────────
@@ -377,399 +338,16 @@ ColumnLayout {
         }
     }
 
-    // ─── 2. Two-Segment Workspace Navigation ─────────────────────────────────
-    Item {
-        objectName: "botTabBar"
-        Layout.fillWidth: true
-        implicitHeight: 54
-
-        Surface {
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(parent.width, 340)
-            height: 52
-            cornerRadius: 20
-            inset: true
-            margin: 6
-            shadowScale: 0.45
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.margins: 10
-                spacing: 4
-
-                Repeater {
-                    model: [
-                        { idx: 0, id: "tasks", label: "任务与状态", badge: root.needsYouCount > 0 ? root.needsYouCount : root.runningCount, warn: root.needsYouCount > 0 },
-                        { idx: 1, id: "docs", label: "准则与记忆", badge: root.docsDirty ? -1 : 0, warn: root.docsDirty }
-                    ]
-                    delegate: AbstractButton {
-                        required property var modelData
-                        readonly property bool selected: root.activeTab === modelData.idx
-                        objectName: "botTab_" + modelData.id
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        padding: 0
-                        hoverEnabled: true
-                        Accessible.role: Accessible.PageTab
-                        Accessible.name: modelData.label
-                        onClicked: root.activeTab = modelData.idx
-
-                        background: Rectangle {
-                            radius: 16
-                            color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
-                            border.width: selected ? 1 : 0
-                            border.color: selected ? Qt.alpha(Theme.hairline, 0.8) : "transparent"
-                            Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                        }
-
-                        contentItem: Item {
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 6
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.label
-                                color: selected ? Theme.accent : Theme.inkMuted
-                                font.pixelSize: Theme.label
-                                font.weight: selected ? Font.DemiBold : Font.Medium
-                            }
-                            Rectangle {
-                                visible: modelData.badge > 0
-                                anchors.verticalCenter: parent.verticalCenter
-                                height: 18
-                                width: Math.max(18, badgeNum.implicitWidth + 10)
-                                radius: 9
-                                color: modelData.warn ? Theme.warning : Theme.accent
-                                Label {
-                                    id: badgeNum
-                                    anchors.centerIn: parent
-                                    text: String(modelData.badge)
-                                    color: Theme.value("#ffffff", "#16233a", "#ffffff", "#173322")
-                                    font.pixelSize: 11
-                                    font.weight: Font.DemiBold
-                                    font.features: ({ "tnum": 1 })
-                                }
-                            }
-                                Rectangle {
-                                    visible: modelData.badge < 0
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    width: 7
-                                    height: 7
-                                    radius: 3.5
-                                    color: Theme.warning
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ─── Tab 0: 任务与状态 ────────────────────────────────────────────────────
-    ColumnLayout {
-        objectName: "botTasksSection"
-        visible: root.activeTab === 0
-        Layout.fillWidth: true
-        spacing: 16
-
-        // 3 compact KPI cards
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 14
-
-            Repeater {
-                model: [
-                    { key: "running", label: "运行中", value: root.runningCount, tone: Theme.success },
-                    { key: "needs_you", label: "待你处理", value: root.needsYouCount, tone: root.needsYouCount > 0 ? Theme.warning : Theme.inkMuted },
-                    { key: "completed", label: "已完成", value: root.completedCount, tone: Theme.ink }
-                ]
-                delegate: Card {
-                    required property var modelData
-                    objectName: "botMetric_" + modelData.key
-                    Layout.fillWidth: true
-                    padding: 16
-                    contentWidth: availableWidth
-                    contentHeight: metricCol.implicitHeight
-
-                    ColumnLayout {
-                        id: metricCol
-                        width: parent.width
-                        spacing: 6
-                        Label {
-                            text: modelData.label
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.label
-                            font.weight: Font.Medium
-                        }
-                        Label {
-                            text: String(modelData.value)
-                            color: modelData.tone
-                            font.pixelSize: Theme.display
-                            font.weight: Font.DemiBold
-                            font.features: ({ "tnum": 1 })
-                        }
-                    }
-                }
-            }
-        }
-
-        // Dispatched worker tasks card
-        Card {
-            objectName: "botDispatchCard"
-            Layout.fillWidth: true
-            padding: 20
-            contentWidth: availableWidth
-            contentHeight: dispatchCol.implicitHeight
-
-            ColumnLayout {
-                id: dispatchCol
-                width: parent.width
-                spacing: 14
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-
-                    Label {
-                        text: "派发子任务"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.DemiBold
-                    }
-
-                    // Status filter pills
-                    RowLayout {
-                        spacing: 6
-                        Repeater {
-                            model: [
-                                { id: "all", label: "全部" },
-                                { id: "active", label: "进行中" },
-                                { id: "done", label: "已完成" }
-                            ]
-                            delegate: AbstractButton {
-                                required property var modelData
-                                readonly property bool selected: root.taskFilter === modelData.id
-                                objectName: "botTaskFilter_" + modelData.id
-                                implicitHeight: 30
-                                implicitWidth: filterLbl.implicitWidth + 24
-                                padding: 0
-                                hoverEnabled: true
-                                onClicked: root.taskFilter = modelData.id
-                                background: Rectangle {
-                                    radius: 15
-                                    color: selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceLift : "transparent")
-                                    border.width: 1
-                                    border.color: selected ? Qt.alpha(Theme.accent, 0.35) : Theme.hairline
-                                }
-                                contentItem: Label {
-                                    id: filterLbl
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    text: modelData.label
-                                    color: selected ? Theme.accent : Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                    font.weight: selected ? Font.DemiBold : Font.Normal
-                                }
-                            }
-                        }
-                    }
-
-                    Item { Layout.fillWidth: true }
-
-                    ActionButton {
-                        objectName: "clearCompletedBotBtn"
-                        visible: root.completedCount > 0
-                        text: "清理已完成"
-                        implicitHeight: 36
-                        enabled: !root.busyWrite
-                        onClicked: root.controller.clearCompletedBotItems()
-                    }
-                }
-
-                // Empty state
-                ColumnLayout {
-                    visible: root.filteredDispatchItems.length === 0
-                    Layout.fillWidth: true
-                    Layout.topMargin: 16
-                    Layout.bottomMargin: 16
-                    spacing: 8
-
-                    SymbolIcon {
-                        Layout.alignment: Qt.AlignHCenter
-                        Layout.preferredWidth: 28
-                        Layout.preferredHeight: 28
-                        name: "account_tree"
-                        color: Theme.inkFaint
-                    }
-                    Label {
-                        Layout.alignment: Qt.AlignHCenter
-                        text: root.dispatchItems.length === 0 ? "暂无派发子任务" : "当前筛选下暂无子任务"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                    }
-
-                }
-
-                // Task cards
-                Repeater {
-                    model: root.filteredDispatchItems
-                    delegate: Rectangle {
-                        required property var modelData
-                        readonly property bool needsYou: modelData.status === "needs_you"
-                        readonly property bool hasPrompt: Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
-                        readonly property bool hasSummary: Boolean(modelData.summary && String(modelData.summary).trim().length > 0)
-                        objectName: "botItem_" + (modelData.id || "")
-                        Layout.fillWidth: true
-                        implicitHeight: itemCol.implicitHeight + 24
-                        radius: Theme.radiusMd
-                        color: Theme.surfaceTop
-                        border.width: 1
-                        border.color: needsYou ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
-
-                        ColumnLayout {
-                            id: itemCol
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 10
-
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 12
-
-                                AgentMark {
-                                    kind: modelData.agentKind || "codex"
-                                    width: 22
-                                    height: 22
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 3
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 8
-                                        Label {
-                                            text: modelData.title || ""
-                                            color: Theme.ink
-                                            font.pixelSize: Theme.body
-                                            font.weight: Font.DemiBold
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                        Rectangle {
-                                            implicitHeight: 24
-                                            implicitWidth: stRow.implicitWidth + 16
-                                            radius: 12
-                                            color: Qt.alpha(root.itemStatusColor(modelData.status), Theme.dark ? 0.18 : 0.10)
-                                            RowLayout {
-                                                id: stRow
-                                                anchors.centerIn: parent
-                                                spacing: 6
-                                                StatusDot {
-                                                    color: root.itemStatusColor(modelData.status)
-                                                    idle: modelData.status === "completed" || modelData.status === "failed"
-                                                    syncing: modelData.status === "running"
-                                                }
-                                                Label {
-                                                    text: root.itemStatusLabel(modelData.status)
-                                                    color: root.itemStatusColor(modelData.status)
-                                                    font.pixelSize: Theme.caption
-                                                    font.weight: Font.Medium
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Label {
-                                        text: root.agentDisplayName(modelData.agentKind) + "  " + (modelData.branch || root.shortPath(modelData.cwd || ""))
-                                        color: Theme.inkMuted
-                                        font.family: "monospace"
-                                        font.pixelSize: Theme.caption
-                                        elide: Text.ElideMiddle
-                                        Layout.fillWidth: true
-                                    }
-                                }
-
-                                ActionButton {
-                                    visible: Boolean(modelData.cwd)
-                                    text: "目录"
-                                    symbol: "folder"
-                                    implicitHeight: 36
-                                    implicitWidth: 88
-                                    onClicked: root.controller.openBotPath(modelData.cwd)
-                                }
-
-                                ActionButton {
-                                    objectName: "dismissBotItem_" + (modelData.id || "")
-                                    text: "移除"
-                                    implicitHeight: 36
-                                    implicitWidth: 76
-                                    enabled: !root.busyWrite
-                                    onClicked: root.controller.dismissBotItem(modelData.id)
-                                }
-                            }
-
-                            // Worker reverse-question callout (pendingPrompt)
-                            Rectangle {
-                                visible: hasPrompt
-                                Layout.fillWidth: true
-                                implicitHeight: promptRow.implicitHeight + 16
-                                radius: Theme.radiusSm
-                                color: Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
-                                border.width: 1
-                                border.color: Qt.alpha(Theme.warning, 0.35)
-                                RowLayout {
-                                    id: promptRow
-                                    anchors.fill: parent
-                                    anchors.margins: 10
-                                    spacing: 8
-                                    SymbolIcon {
-                                        name: "warning"
-                                        color: Theme.warning
-                                        Layout.preferredWidth: 16
-                                        Layout.preferredHeight: 16
-                                    }
-                                    Label {
-                                        text: String(modelData.pendingPrompt || "")
-                                        color: Theme.ink
-                                        font.pixelSize: Theme.label
-                                        wrapMode: Text.WordWrap
-                                        Layout.fillWidth: true
-                                    }
-                                }
-                            }
-
-                            // Completed summary block
-                            Label {
-                                visible: hasSummary && !hasPrompt
-                                text: String(modelData.summary || "")
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.label
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ─── Tab 1: 准则与记忆 (Spacious Document Workbench) ──────────────────────
+    // ─── 2. Dispatched Worker Tasks ──────────────────────────────────────────
     Card {
-        objectName: "botDocsCard"
-        visible: root.activeTab === 1
+        objectName: "botDispatchCard"
         Layout.fillWidth: true
         padding: 20
         contentWidth: availableWidth
-        contentHeight: docsCol.implicitHeight
+        contentHeight: dispatchCol.implicitHeight
 
         ColumnLayout {
-            id: docsCol
+            id: dispatchCol
             width: parent.width
             spacing: 14
 
@@ -777,63 +355,45 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 10
 
-                // Sub-tabs: SOUL.md vs MEMORY.md
-                Item {
-                    Layout.preferredHeight: 46
-                    Layout.preferredWidth: docTabRow.implicitWidth + 20
-                    Surface {
-                        anchors.fill: parent
-                        cornerRadius: 18
-                        inset: true
-                        margin: 5
-                        shadowScale: 0.4
-                    }
-                    RowLayout {
-                        id: docTabRow
-                        anchors.centerIn: parent
-                        spacing: 4
-                        Repeater {
-                            model: [
-                                { idx: 0, id: "soul", label: "行事准则 SOUL.md", dirty: root.draftSoul !== root.savedSoul },
-                                { idx: 1, id: "memory", label: "长期记忆 MEMORY.md", dirty: root.draftMemory !== root.savedMemory }
-                            ]
-                            delegate: AbstractButton {
-                                required property var modelData
-                                readonly property bool selected: root.activeDocTab === modelData.idx
-                                objectName: "botDocTab_" + modelData.id
-                                implicitHeight: 30
-                                implicitWidth: docPillRow.implicitWidth + 24
-                                padding: 0
-                                hoverEnabled: true
-                                onClicked: root.activeDocTab = modelData.idx
-                                background: Rectangle {
-                                    radius: 15
-                                    color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
-                                    border.width: selected ? 1 : 0
-                                    border.color: selected ? Qt.alpha(Theme.hairline, 0.8) : "transparent"
-                                }
-                                contentItem: Item {
-                                    Row {
-                                        id: docPillRow
-                                        anchors.centerIn: parent
-                                        spacing: 6
-                                        Label {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: modelData.label
-                                            color: selected ? Theme.accent : Theme.inkMuted
-                                            font.pixelSize: Theme.label
-                                            font.weight: selected ? Font.DemiBold : Font.Medium
-                                        }
-                                        Rectangle {
-                                            visible: modelData.dirty
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: 6
-                                            height: 6
-                                            radius: 3
-                                            color: Theme.warning
-                                        }
-                                    }
-                                }
+                Label {
+                    text: "派发子任务"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.DemiBold
+                }
+
+                // Status filter pills
+                RowLayout {
+                    spacing: 6
+                    Repeater {
+                        model: [
+                            { id: "all", label: "全部" },
+                            { id: "active", label: "进行中" },
+                            { id: "done", label: "已完成" }
+                        ]
+                        delegate: AbstractButton {
+                            required property var modelData
+                            readonly property bool selected: root.taskFilter === modelData.id
+                            objectName: "botTaskFilter_" + modelData.id
+                            implicitHeight: 30
+                            implicitWidth: filterLbl.implicitWidth + 24
+                            padding: 0
+                            hoverEnabled: true
+                            onClicked: root.taskFilter = modelData.id
+                            background: Rectangle {
+                                radius: 15
+                                color: selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceLift : "transparent")
+                                border.width: 1
+                                border.color: selected ? Qt.alpha(Theme.accent, 0.35) : Theme.hairline
+                            }
+                            contentItem: Label {
+                                id: filterLbl
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                text: modelData.label
+                                color: selected ? Theme.accent : Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                font.weight: selected ? Font.DemiBold : Font.Normal
                             }
                         }
                     }
@@ -841,123 +401,180 @@ ColumnLayout {
 
                 Item { Layout.fillWidth: true }
 
-                Label {
-                    text: (root.activeDocTab === 0 ? root.draftSoul.length : root.draftMemory.length) + " 字符"
-                    color: Theme.inkMuted
-                    font.pixelSize: Theme.caption
-                    font.features: ({ "tnum": 1 })
-                }
-
                 ActionButton {
-                    objectName: "openDocExternalBtn"
-                    text: "外部打开"
-                    symbol: "open_in_new"
+                    objectName: "clearCompletedBotBtn"
+                    visible: root.completedCount > 0
+                    text: "清理已完成"
                     implicitHeight: 36
-                    enabled: root.liveHomeDir.length > 0
-                    onClicked: {
-                        const fileName = root.activeDocTab === 0 ? "SOUL.md" : "MEMORY.md"
-                        root.controller.openBotPath(root.liveHomeDir + "/" + fileName)
-                    }
+                    enabled: !root.busyWrite
+                    onClicked: root.controller.clearCompletedBotItems()
                 }
             }
 
-            // Generous 380px editor area keeping both editors mounted
-            StackLayout {
+            // Empty state
+            ColumnLayout {
+                visible: root.filteredDispatchItems.length === 0
                 Layout.fillWidth: true
-                Layout.preferredHeight: 380
-                currentIndex: root.activeDocTab
+                Layout.topMargin: 16
+                Layout.bottomMargin: 16
+                spacing: 8
 
-                ScrollView {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    background: Surface {
-                        anchors.fill: parent
-                        anchors.margins: -8
-                        margin: 8
-                        cornerRadius: Theme.radiusMd
-                        inset: true
-                        focused: soulEditor.activeFocus
-                    }
-                    TextArea {
-                        id: soulEditor
-                        objectName: "botSoulEditor"
-                        text: root.draftSoul
-                        onTextChanged: if (text !== root.draftSoul) root.draftSoul = text
-                        wrapMode: TextArea.Wrap
-                        selectByMouse: true
-                        leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        background: null
-                        placeholderText: "SOUL.md"
-                        placeholderTextColor: Theme.inkFaint
-                    }
-                }
-
-                ScrollView {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    clip: true
-                    background: Surface {
-                        anchors.fill: parent
-                        anchors.margins: -8
-                        margin: 8
-                        cornerRadius: Theme.radiusMd
-                        inset: true
-                        focused: memoryEditor.activeFocus
-                    }
-                    TextArea {
-                        id: memoryEditor
-                        objectName: "botMemoryEditor"
-                        text: root.draftMemory
-                        onTextChanged: if (text !== root.draftMemory) root.draftMemory = text
-                        wrapMode: TextArea.Wrap
-                        selectByMouse: true
-                        leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        background: null
-                        placeholderText: "MEMORY.md"
-                        placeholderTextColor: Theme.inkFaint
-                    }
-                }
-            }
-
-            // Explicit dirty-state footer bar
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                StatusDot {
-                    color: root.docsDirty ? Theme.warning : Theme.success
-                    idle: !root.docsDirty
+                SymbolIcon {
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    name: "account_tree"
+                    color: Theme.inkFaint
                 }
                 Label {
-                    text: root.docsDirty ? "未保存" : "已同步"
-                    color: root.docsDirty ? Theme.warning : Theme.inkMuted
-                    font.pixelSize: Theme.label
+                    Layout.alignment: Qt.AlignHCenter
+                    text: root.dispatchItems.length === 0 ? "暂无派发子任务" : "当前筛选下暂无子任务"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.Medium
                 }
+            }
 
-                Item { Layout.fillWidth: true }
+            // Task cards
+            Repeater {
+                model: root.filteredDispatchItems
+                delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool needsYou: modelData.status === "needs_you"
+                    readonly property bool hasPrompt: Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
+                    readonly property bool hasSummary: Boolean(modelData.summary && String(modelData.summary).trim().length > 0)
+                    objectName: "botItem_" + (modelData.id || "")
+                    Layout.fillWidth: true
+                    implicitHeight: itemCol.implicitHeight + 24
+                    radius: Theme.radiusMd
+                    color: Theme.surfaceTop
+                    border.width: 1
+                    border.color: needsYou ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
 
-                ActionButton {
-                    objectName: "discardBotDocsBtn"
-                    visible: root.docsDirty
-                    text: "放弃更改"
-                    implicitHeight: 40
-                    enabled: !root.busyWrite
-                    onClicked: root.discardDocs()
-                }
+                    ColumnLayout {
+                        id: itemCol
+                        anchors.fill: parent
+                        anchors.margins: 14
+                        spacing: 10
 
-                ActionButton {
-                    objectName: "saveBotBtn"
-                    text: "保存文档"
-                    primary: true
-                    implicitHeight: 40
-                    enabled: !root.busyWrite && root.loadedRevision >= 0 && root.docsDirty
-                    loading: root.activityKinds.indexOf("bot") >= 0
-                    onClicked: root.saveDocs()
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            AgentMark {
+                                kind: modelData.agentKind || "codex"
+                                width: 22
+                                height: 22
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 3
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Label {
+                                        text: modelData.title || ""
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.body
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    Rectangle {
+                                        implicitHeight: 24
+                                        implicitWidth: stRow.implicitWidth + 16
+                                        radius: 12
+                                        color: Qt.alpha(root.itemStatusColor(modelData.status), Theme.dark ? 0.18 : 0.10)
+                                        RowLayout {
+                                            id: stRow
+                                            anchors.centerIn: parent
+                                            spacing: 6
+                                            StatusDot {
+                                                color: root.itemStatusColor(modelData.status)
+                                                idle: modelData.status === "completed" || modelData.status === "failed"
+                                                syncing: modelData.status === "running"
+                                            }
+                                            Label {
+                                                text: root.itemStatusLabel(modelData.status)
+                                                color: root.itemStatusColor(modelData.status)
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.Medium
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    text: root.agentDisplayName(modelData.agentKind) + "  " + (modelData.branch || root.shortPath(modelData.cwd || ""))
+                                    color: Theme.inkMuted
+                                    font.family: "monospace"
+                                    font.pixelSize: Theme.caption
+                                    elide: Text.ElideMiddle
+                                    Layout.fillWidth: true
+                                }
+                            }
+
+                            ActionButton {
+                                visible: Boolean(modelData.cwd)
+                                text: "目录"
+                                symbol: "folder"
+                                implicitHeight: 36
+                                implicitWidth: 88
+                                onClicked: root.controller.openBotPath(modelData.cwd)
+                            }
+
+                            ActionButton {
+                                objectName: "dismissBotItem_" + (modelData.id || "")
+                                text: "移除"
+                                implicitHeight: 36
+                                implicitWidth: 76
+                                enabled: !root.busyWrite
+                                onClicked: root.controller.dismissBotItem(modelData.id)
+                            }
+                        }
+
+                        // Worker reverse-question callout (pendingPrompt)
+                        Rectangle {
+                            visible: hasPrompt
+                            Layout.fillWidth: true
+                            implicitHeight: promptRow.implicitHeight + 16
+                            radius: Theme.radiusSm
+                            color: Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
+                            border.width: 1
+                            border.color: Qt.alpha(Theme.warning, 0.35)
+                            RowLayout {
+                                id: promptRow
+                                anchors.fill: parent
+                                anchors.margins: 10
+                                spacing: 8
+                                SymbolIcon {
+                                    name: "warning"
+                                    color: Theme.warning
+                                    Layout.preferredWidth: 16
+                                    Layout.preferredHeight: 16
+                                }
+                                Label {
+                                    text: String(modelData.pendingPrompt || "")
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.label
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+
+                        // Completed summary block
+                        Label {
+                            visible: hasSummary && !hasPrompt
+                            text: String(modelData.summary || "")
+                            color: Theme.inkMuted
+                            font.pixelSize: Theme.label
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                    }
                 }
             }
         }

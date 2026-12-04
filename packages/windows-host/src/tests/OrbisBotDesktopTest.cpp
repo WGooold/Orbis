@@ -111,9 +111,12 @@ private slots:
         QVERIFY2(headerCard->height() >= 60 && dispatchCard->height() >= 140,
                  qPrintable(QString("Cards collapsed! header=%1 dispatch=%2").arg(headerCard->height()).arg(dispatchCard->height())));
 
-        // 1. Verify "运行配置" tab & redundant toggles are completely gone, and switch Agent via header dropdown
+        // 1. Verify Bot pane is a clean single-screen view (no secondary tabs, no KPI cards, no config/spawn/autoTidy)
+        QVERIFY2(findVisualItem(botPane, "botTabBar") == nullptr, "botTabBar must be removed");
         QVERIFY2(findVisualItem(botPane, "botTab_config") == nullptr, "botTab_config must be removed");
+        QVERIFY2(findVisualItem(botPane, "botTab_docs") == nullptr, "botTab_docs must be removed");
         QVERIFY2(findVisualItem(botPane, "botConfigCard") == nullptr, "botConfigCard must be removed");
+        QVERIFY2(findVisualItem(botPane, "botMetric_running") == nullptr, "redundant KPI cards must be removed");
         QVERIFY2(findVisualItem(window->contentItem(), "botSpawn_headless") == nullptr, "spawnMode UI must be removed");
         QVERIFY2(findVisualItem(window->contentItem(), "toggleBotAutoTidyBtn") == nullptr, "autoTidyUp UI must be removed");
 
@@ -142,7 +145,7 @@ private slots:
         QTRY_VERIFY(!agentMenu->property("visible").toBool());
         QCOMPARE(controller.hostBot().value("agentKind").toString(), QString("claude"));
 
-        // 1b. Switch to Settings page (page 3) and verify delegation + look-around controls live there
+        // 2. Switch to Settings page (page 3): verify delegation, look-around, and deeper 准则与记忆 modal editor
         auto *settingsNavBtn = findVisualItem(window->contentItem(), "page-button-3");
         QVERIFY2(settingsNavBtn && settingsNavBtn->isVisible(), "Sidebar button page-button-3 ('设置') must be visible");
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
@@ -152,7 +155,8 @@ private slots:
 
         auto *delegationBtn = findVisualItem(window->contentItem(), "toggleBotDelegationBtn");
         auto *lookAroundBtn = findVisualItem(window->contentItem(), "toggleBotLookAroundBtn");
-        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible());
+        auto *openDocsBtn = findVisualItem(window->contentItem(), "openBotDocsBtn");
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDocsBtn && openDocsBtn->isVisible());
 
         {
             const int r2 = controller.hostBot().value("revision", -1).toInt();
@@ -178,43 +182,35 @@ private slots:
         }
         QCOMPARE(controller.hostBot().value("lookAroundIntervalMinutes").toInt(), 60);
 
-        // Return to Bot page (page 8) — Loader recreates OrbisBotPane on re-entry
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
-        QTRY_COMPARE(window->property("page").toInt(), 8);
-        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
-                                 && botPane->isVisible()
-                                 && botPane->property("loadedRevision").toInt() >= 0
-                                 && !controller.busy(), 10000);
+        // Open 准则与记忆 modal workbench from Settings page, edit SOUL.md & MEMORY.md, and Save
+        QVERIFY(QMetaObject::invokeMethod(openDocsBtn, "clicked"));
+        auto *docsPopup = window->findChild<QObject *>("botDocsPopup");
+        QVERIFY(docsPopup);
+        QTRY_VERIFY(docsPopup->property("visible").toBool());
 
-        // 2. Switch to Tab 1 ("准则与记忆"), edit SOUL.md & MEMORY.md, verify dirty bar and Save
-        auto *docsTabBtn = findVisualItem(botPane, "botTab_docs");
-        QVERIFY(docsTabBtn);
-        QVERIFY(QMetaObject::invokeMethod(docsTabBtn, "clicked"));
-        QTRY_COMPARE(botPane->property("activeTab").toInt(), 1);
-
-        auto *soulEditor = findVisualItem(botPane, "botSoulEditor");
-        auto *memoryEditor = findVisualItem(botPane, "botMemoryEditor");
-        auto *saveBtn = findVisualItem(botPane, "saveBotBtn");
-        QVERIFY(soulEditor && memoryEditor && saveBtn);
+        auto *docsContent = docsPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(docsContent);
+        auto *soulEditor = findVisualItem(docsContent, "botSoulEditor");
+        auto *memoryEditor = findVisualItem(docsContent, "botMemoryEditor");
+        auto *saveBtn = findVisualItem(docsContent, "saveBotBtn");
+        auto *closeDocsBtn = findVisualItem(docsContent, "closeBotDocsBtn");
+        QVERIFY(soulEditor && memoryEditor && saveBtn && closeDocsBtn);
 
         const QString customSoul = "## 角色定位\n- 你是这台电脑的常驻工程总管，负责把手机端指令拆解并派发给合适的项目会话。\n\n## 派发原则\n- 先分析根因，再在独立 Git Worktree 执行修改并附带验证摘要。\n- 遇到破坏性命令或外部发布动作必须先向用户确认。";
         const QString customMem = "## 跨项目长期记忆\n- 主力仓库：/Volumes/WD1TB/Orbis/orbis\n- 偏好语言：简体中文\n- 本地覆盖安装不保留历史备份";
         soulEditor->setProperty("text", customSoul);
         memoryEditor->setProperty("text", customMem);
-        QTRY_VERIFY(botPane->property("docsDirty").toBool());
+        QTRY_VERIFY(docsPopup->property("docsDirty").toBool());
         QVERIFY(saveBtn->isEnabled());
 
-        QTest::qWait(120);
-        if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/03-qt-bot-docs-light.png"));
-        }
-
-        const int revBeforeSave = botPane->property("loadedRevision").toInt();
+        const int revBeforeSave = controller.hostBot().value("revision", -1).toInt();
         QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));
-        QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > revBeforeSave && !controller.busy(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeSave && !controller.busy(), 10000);
         QCOMPARE(controller.message(), QString("Bot 设置已保存"));
-        QVERIFY(!botPane->property("docsDirty").toBool());
+        QTRY_VERIFY(!docsPopup->property("docsDirty").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(closeDocsBtn, "clicked"));
+        QTRY_VERIFY(!docsPopup->property("visible").toBool());
 
         // Verify real SOUL.md and MEMORY.md persisted on disk inside stateDir/bot/
         QFile soulFile(stateDir + "/bot/home/SOUL.md");
@@ -223,6 +219,15 @@ private slots:
         QVERIFY(memFile.open(QIODevice::ReadOnly));
         QVERIFY(QString::fromUtf8(soulFile.readAll()).contains("先分析根因"));
         QVERIFY(QString::fromUtf8(memFile.readAll()).contains("简体中文"));
+
+        // Return to Bot page (page 8)
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 8);
+        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
+                                 && botPane->isVisible()
+                                 && botPane->property("loadedRevision").toInt() >= 0
+                                 && !controller.busy(), 10000);
 
         // 3. Exercise "开启新对话" -> F5 confirmation dialog -> confirm -> real bot.reset
         auto *resetBtn = findVisualItem(botPane, "resetBotBtn");
@@ -241,11 +246,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy() && controller.message() == QString("已开启新的 Bot 对话"), 10000);
         QVERIFY(botPane->property("loadedRevision").toInt() >= revBeforeReset);
 
-        // 4. Switch back to Tab 0 ("任务与状态") and inject rich live dispatched items
-        auto *tasksTabBtn = findVisualItem(botPane, "botTab_tasks");
-        QVERIFY(tasksTabBtn);
-        QVERIFY(QMetaObject::invokeMethod(tasksTabBtn, "clicked"));
-        QTRY_COMPARE(botPane->property("activeTab").toInt(), 0);
+        // 4. Inject rich live dispatched items directly on the single-screen Bot view
 
         QJsonObject liveSnap = QJsonObject::fromVariantMap(controller.hostBot());
         liveSnap.insert("revision", liveSnap.value("revision").toInt() + 1);
