@@ -8,6 +8,8 @@ Item {
 
     // "idle" | "running" | "needs_you" | "offline"
     property string status: "idle"
+    // Backing agent kind: "claude" | "codex" | "codexDesktop" | "pi" | "dsh" | "dshDesktop" | "opencode" | "hermes" | "agy" | ""
+    property string agentKind: ""
     property bool hovered: false
     property bool interactive: false
 
@@ -15,6 +17,18 @@ Item {
     readonly property bool isRunning: status === "running"
     readonly property bool isNeedsYou: status === "needs_you"
     readonly property bool animate: Theme.motionEnabled && visible
+
+    readonly property string persona: {
+        const k = String(agentKind || "").trim()
+        if (k === "claude") return "claude"
+        if (k === "codex" || k === "codexDesktop") return "codex"
+        if (k === "pi") return "pi"
+        if (k === "dsh" || k === "dshDesktop") return "dsh"
+        if (k === "opencode") return "opencode"
+        if (k === "hermes") return "hermes"
+        if (k === "agy") return "agy"
+        return "default"
+    }
 
     // Animation state properties (driven by timers & animations, painted on Canvas)
     property real bobY: 0          // vertical bounce / hover offset in normalized units (-1..1)
@@ -26,14 +40,25 @@ Item {
     property real antennaSwing: 0  // antenna tip lag swing (-1..1)
     property real blushAlpha: 0    // shy pixel blush when hovered/excited
     property real glowPulse: 0.4   // antenna tip & screen glow intensity (0..1)
+    property real spinDeg: 0       // subtle rotation for starburst accents
     property bool greetActive: false
+    property bool _ready: false
 
-    // Trigger a brief goofy greeting burst
+    Component.onCompleted: _ready = true
+
+    // Trigger a brief goofy greeting burst (also plays when switching engine persona)
     function poke() {
         if (!animate || isOffline) return
         greetActive = true
         pokeResetTimer.restart()
         greetAnim.restart()
+    }
+
+    onAgentKindChanged: {
+        canvas.requestPaint()
+        if (_ready && animate && !isOffline) {
+            poke()
+        }
     }
 
     onHoveredChanged: {
@@ -58,10 +83,23 @@ Item {
     onAntennaSwingChanged: canvas.requestPaint()
     onBlushAlphaChanged: canvas.requestPaint()
     onGlowPulseChanged: canvas.requestPaint()
+    onSpinDegChanged: canvas.requestPaint()
 
     Connections {
         target: Theme
         function onThemeIdChanged() { canvas.requestPaint() }
+    }
+
+    // Gentle starburst rotation for Claude persona while running or greeting
+    NumberAnimation {
+        id: claudeSpinAnim
+        target: root
+        property: "spinDeg"
+        from: 0
+        to: 360
+        duration: 4200
+        loops: Animation.Infinite
+        running: root.animate && root.persona === "claude" && (root.isRunning || root.greetActive || root.hovered) && !root.isOffline
     }
 
     Timer {
@@ -258,6 +296,329 @@ Item {
             ctx.closePath()
         }
 
+        function personaEyeTint(p) {
+            if (p === "claude") return "#f6c49e"
+            if (p === "codex") return "#8be4d4"
+            if (p === "pi") return "#f2b6dc"
+            if (p === "dsh") return "#a0c4ff"
+            if (p === "opencode") return "#c6beff"
+            if (p === "hermes") return "#f4de98"
+            if (p === "agy") return "#a4ccff"
+            return Theme.value("#9ad2ff", "#c4dcf5", "#a8e6b8", "#c2f0d5")
+        }
+
+        function drawHeadgear(ctx, p, accentCol, bodyBorder) {
+            const swingX = root.antennaSwing * 3.0
+            const tipY = -19.5
+
+            if (p === "claude") {
+                // Single stem + rotating 8-ray terracotta starburst
+                ctx.strokeStyle = bodyBorder
+                ctx.lineWidth = 1.9
+                ctx.lineCap = "round"
+                ctx.beginPath()
+                ctx.moveTo(0, -13.5)
+                ctx.quadraticCurveTo(swingX * 0.45, -16.8, swingX, tipY)
+                ctx.stroke()
+
+                ctx.save()
+                ctx.translate(swingX, tipY)
+                ctx.rotate((root.spinDeg * Math.PI) / 180.0)
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.24 * root.glowPulse)
+                    ctx.beginPath()
+                    ctx.arc(0, 0, 4.8, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                ctx.strokeStyle = accentCol
+                ctx.lineWidth = 1.65
+                ctx.lineCap = "round"
+                for (let i = 0; i < 4; ++i) {
+                    const ang = (i * Math.PI) / 4.0
+                    const r = (i % 2 === 0) ? 3.5 : 2.7
+                    ctx.beginPath()
+                    ctx.moveTo(-Math.cos(ang) * r, -Math.sin(ang) * r)
+                    ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r)
+                    ctx.stroke()
+                }
+                ctx.fillStyle = accentCol
+                ctx.beginPath()
+                ctx.arc(0, 0, 1.3, 0, Math.PI * 2)
+                ctx.fill()
+                ctx.restore()
+                return
+            }
+
+            if (p === "codex") {
+                // Twin short boxy terminal antennae
+                const offsets = [-6.2, 6.2]
+                for (let i = 0; i < offsets.length; ++i) {
+                    const bx = offsets[i]
+                    const tx = bx + swingX * 0.55
+                    const ty = -18.8
+                    ctx.strokeStyle = bodyBorder
+                    ctx.lineWidth = 1.8
+                    ctx.lineCap = "round"
+                    ctx.beginPath()
+                    ctx.moveTo(bx, -13.5)
+                    ctx.lineTo(tx, ty)
+                    ctx.stroke()
+
+                    if (!root.isOffline && root.glowPulse > 0.1) {
+                        ctx.fillStyle = Qt.alpha(accentCol, 0.22 * root.glowPulse)
+                        ctx.beginPath()
+                        ctx.arc(tx, ty, 3.3, 0, Math.PI * 2)
+                        ctx.fill()
+                    }
+                    ctx.fillStyle = accentCol
+                    roundedRectPath(ctx, tx - 1.8, ty - 1.8, 3.6, 3.6, 1.0)
+                    ctx.fill()
+                }
+                return
+            }
+
+            if (p === "pi") {
+                // Crisp scholar π-bar headgear sitting on twin tiny posts
+                ctx.save()
+                ctx.translate(swingX * 0.25, 0)
+                ctx.strokeStyle = accentCol
+                ctx.lineWidth = 2.0
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.beginPath()
+                ctx.moveTo(-3.2, -13.6)
+                ctx.lineTo(-3.2, -18.2)
+                ctx.moveTo(3.2, -13.6)
+                ctx.lineTo(3.2, -18.2)
+                ctx.stroke()
+                ctx.lineWidth = 2.4
+                ctx.beginPath()
+                ctx.moveTo(-6.8, -18.4)
+                ctx.lineTo(6.8, -18.4)
+                ctx.stroke()
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.28 * root.glowPulse)
+                    ctx.beginPath()
+                    ctx.arc(6.8, -18.4, 2.8, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                ctx.restore()
+                return
+            }
+
+            if (p === "dsh") {
+                // Deep-sea whale-tail fin atop antenna
+                ctx.strokeStyle = bodyBorder
+                ctx.lineWidth = 1.9
+                ctx.lineCap = "round"
+                ctx.beginPath()
+                ctx.moveTo(0, -13.5)
+                ctx.quadraticCurveTo(swingX * 0.45, -16.4, swingX, -18.2)
+                ctx.stroke()
+
+                ctx.save()
+                ctx.translate(swingX, -18.2)
+                ctx.rotate(root.antennaSwing * 0.18)
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.22 * root.glowPulse)
+                    ctx.beginPath()
+                    ctx.arc(0, -1.0, 4.6, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                ctx.fillStyle = accentCol
+                ctx.beginPath()
+                ctx.moveTo(0, 0.6)
+                ctx.quadraticCurveTo(-2.6, -0.4, -5.0, -3.2)
+                ctx.quadraticCurveTo(-2.0, -2.9, 0, -1.3)
+                ctx.quadraticCurveTo(2.0, -2.9, 5.0, -3.2)
+                ctx.quadraticCurveTo(2.6, -0.4, 0, 0.6)
+                ctx.closePath()
+                ctx.fill()
+                ctx.restore()
+                return
+            }
+
+            if (p === "opencode") {
+                // Angular stepped bracket frame + glowing center node
+                const bx = swingX * 0.35
+                ctx.strokeStyle = bodyBorder
+                ctx.lineWidth = 1.7
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.beginPath()
+                ctx.moveTo(-5.6, -13.5)
+                ctx.lineTo(-5.6, -18.2)
+                ctx.lineTo(-2.6, -18.2)
+                ctx.moveTo(5.6, -13.5)
+                ctx.lineTo(5.6, -18.2)
+                ctx.lineTo(2.6, -18.2)
+                ctx.stroke()
+
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.25 * root.glowPulse)
+                    ctx.beginPath()
+                    ctx.arc(bx, -18.2, 3.6, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                ctx.fillStyle = accentCol
+                roundedRectPath(ctx, bx - 1.9, -20.1, 3.8, 3.8, 1.0)
+                ctx.fill()
+                return
+            }
+
+            if (p === "hermes") {
+                // Short golden diamond-crest antenna (wings are drawn on the sides!)
+                const tx = swingX * 0.7
+                const ty = -18.8
+                ctx.strokeStyle = bodyBorder
+                ctx.lineWidth = 1.8
+                ctx.lineCap = "round"
+                ctx.beginPath()
+                ctx.moveTo(0, -13.5)
+                ctx.lineTo(tx, ty)
+                ctx.stroke()
+
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.26 * root.glowPulse)
+                    ctx.beginPath()
+                    ctx.arc(tx, ty, 4.0, 0, Math.PI * 2)
+                    ctx.fill()
+                }
+                ctx.fillStyle = accentCol
+                ctx.beginPath()
+                ctx.moveTo(tx, ty - 2.8)
+                ctx.lineTo(tx + 2.4, ty)
+                ctx.lineTo(tx, ty + 2.4)
+                ctx.lineTo(tx - 2.4, ty)
+                ctx.closePath()
+                ctx.fill()
+                return
+            }
+
+            if (p === "agy") {
+                // Floating anti-gravity halo bar (hovers slightly opposite to bobY)
+                const floatY = -18.6 - root.bobY * 1.1
+                if (!root.isOffline && root.glowPulse > 0.1) {
+                    ctx.fillStyle = Qt.alpha(accentCol, 0.22 * root.glowPulse)
+                    roundedRectPath(ctx, -7.2, floatY - 2.4, 14.4, 4.8, 2.4)
+                    ctx.fill()
+                }
+                ctx.fillStyle = accentCol
+                roundedRectPath(ctx, -5.8, floatY - 1.2, 11.6, 2.4, 1.2)
+                ctx.fill()
+                return
+            }
+
+            // Default: classic single ceramic-beaded antenna
+            ctx.strokeStyle = bodyBorder
+            ctx.lineWidth = 2.0
+            ctx.lineCap = "round"
+            ctx.beginPath()
+            ctx.moveTo(0, -13.5)
+            ctx.quadraticCurveTo(swingX * 0.45, -16.8, swingX, tipY)
+            ctx.stroke()
+
+            if (!root.isOffline && root.glowPulse > 0.1) {
+                ctx.fillStyle = Qt.alpha(accentCol, 0.24 * root.glowPulse)
+                ctx.beginPath()
+                ctx.arc(swingX, tipY, 4.4, 0, Math.PI * 2)
+                ctx.fill()
+            }
+            ctx.fillStyle = accentCol
+            ctx.beginPath()
+            ctx.arc(swingX, tipY, 2.3, 0, Math.PI * 2)
+            ctx.fill()
+        }
+
+        function drawHermesWings(ctx, accentCol, bodyBorder) {
+            // Boxy mini pixel wings on left and right shoulders; flap on hop, wave, or running!
+            const flap = root.isOffline ? 0 : (root.wavePhase * 0.34 - root.bobY * 0.42 + root.armRaise * 0.18)
+            for (let side = -1; side <= 1; side += 2) {
+                ctx.save()
+                ctx.translate(side * 13.8, -6.8)
+                ctx.rotate(side * (-0.22 - flap))
+                roundedRectPath(ctx, side > 0 ? -0.5 : -6.3, -2.8, 6.8, 2.9, 1.1)
+                ctx.fillStyle = accentCol
+                ctx.fill()
+                ctx.strokeStyle = bodyBorder
+                ctx.lineWidth = 0.85
+                ctx.stroke()
+                roundedRectPath(ctx, side > 0 ? -0.5 : -4.8, 0.2, 5.3, 2.4, 1.0)
+                ctx.fillStyle = Qt.alpha(accentCol, 0.85)
+                ctx.fill()
+                ctx.stroke()
+                ctx.restore()
+            }
+        }
+
+        function drawChassisDetails(ctx, p, accentCol, bodyBorder) {
+            if (p === "codex") {
+                // Crisp subtle visor brow accent + tiny >_ mark on lower-left chin
+                ctx.fillStyle = Qt.alpha(accentCol, root.isOffline ? 0.35 : 0.85)
+                roundedRectPath(ctx, -6.5, -11.9, 13.0, 1.4, 0.7)
+                ctx.fill()
+
+                ctx.strokeStyle = root.isOffline ? String(Theme.inkFaint) : accentCol
+                ctx.lineWidth = 1.1
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.beginPath()
+                ctx.moveTo(-9.6, 8.6)
+                ctx.lineTo(-7.8, 9.6)
+                ctx.lineTo(-9.6, 10.6)
+                ctx.moveTo(-6.4, 10.6)
+                ctx.lineTo(-4.4, 10.6)
+                ctx.stroke()
+            } else if (p === "dsh") {
+                // Dual submarine cheek vents on chassis sides
+                ctx.fillStyle = Qt.alpha(accentCol, root.isOffline ? 0.3 : 0.75)
+                roundedRectPath(ctx, -12.9, -4.0, 1.4, 3.2, 0.6)
+                ctx.fill()
+                roundedRectPath(ctx, -12.9, 0.2, 1.4, 3.2, 0.6)
+                ctx.fill()
+                roundedRectPath(ctx, 11.5, -4.0, 1.4, 3.2, 0.6)
+                ctx.fill()
+                roundedRectPath(ctx, 11.5, 0.2, 1.4, 3.2, 0.6)
+                ctx.fill()
+            } else if (p === "claude") {
+                // Tiny warm terracotta micro-bar on lower-left chin
+                ctx.fillStyle = Qt.alpha(accentCol, root.isOffline ? 0.3 : 0.85)
+                roundedRectPath(ctx, -9.8, 8.9, 4.6, 1.6, 0.8)
+                ctx.fill()
+            } else if (p === "pi") {
+                // Two tiny scholarly dots on lower-left chin
+                ctx.fillStyle = Qt.alpha(accentCol, root.isOffline ? 0.3 : 0.85)
+                ctx.beginPath()
+                ctx.arc(-8.8, 9.6, 1.0, 0, Math.PI * 2)
+                ctx.arc(-5.8, 9.6, 1.0, 0, Math.PI * 2)
+                ctx.fill()
+            } else if (p === "opencode") {
+                // Minimal twin code-bracket ticks on lower-left chin
+                ctx.strokeStyle = root.isOffline ? String(Theme.inkFaint) : accentCol
+                ctx.lineWidth = 1.1
+                ctx.lineCap = "round"
+                ctx.beginPath()
+                ctx.moveTo(-8.2, 8.6)
+                ctx.lineTo(-9.8, 9.6)
+                ctx.lineTo(-8.2, 10.6)
+                ctx.moveTo(-6.2, 8.6)
+                ctx.lineTo(-4.6, 9.6)
+                ctx.lineTo(-6.2, 10.6)
+                ctx.stroke()
+            } else if (p === "hermes") {
+                // Tiny golden chevron crest on lower-left chin
+                ctx.strokeStyle = root.isOffline ? String(Theme.inkFaint) : accentCol
+                ctx.lineWidth = 1.15
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.beginPath()
+                ctx.moveTo(-9.6, 9.0)
+                ctx.lineTo(-7.2, 10.3)
+                ctx.lineTo(-4.8, 9.0)
+                ctx.stroke()
+            }
+        }
+
         onPaint: {
             const ctx = getContext("2d")
             const w = width
@@ -269,6 +630,8 @@ Item {
             ctx.save()
             ctx.scale(s, s)
 
+            const p = root.persona
+
             // Theme-matched Orbis ceramic palette (Mist 雾蓝 & Sage 灰绿, Light & Dark)
             const bodyTop = Theme.value("#f7f9fd", "#3c4352", "#f4f8f2", "#455054")
             const bodyBottom = Theme.value("#dce3ef", "#292e39", "#d5e0d4", "#323b3e")
@@ -276,16 +639,20 @@ Item {
             const armColor = Theme.value("#cdd7e8", "#353c4a", "#c8d6c7", "#3f4a4e")
             const screenBg = Theme.value("#1e2736", "#131720", "#1f2e25", "#151c19")
             const screenBorder = Theme.value("#323f54", "#272e3d", "#33473a", "#2b3632")
+
+            const baseAccent = p !== "default"
+                ? String(Theme.agent(root.agentKind))
+                : Theme.value("#4a79bd", "#afc6e6", "#5a8a57", "#a9ddc1")
             const accentCol = root.isNeedsYou
                 ? String(Theme.warning)
                 : root.isOffline
                     ? String(Theme.inkFaint)
-                    : Theme.value("#4a79bd", "#afc6e6", "#5a8a57", "#a9ddc1")
+                    : baseAccent
             const eyeColor = root.isNeedsYou
                 ? (Theme.dark ? "#f5cc7d" : "#f5b841")
                 : root.isOffline
                     ? String(Theme.inkFaint)
-                    : Theme.value("#9ad2ff", "#c4dcf5", "#a8e6b8", "#c2f0d5")
+                    : personaEyeTint(p)
 
             // Subtle floor shadow (shrinks when hopping)
             const hopLift = root.bobY * 2.6
@@ -302,30 +669,15 @@ Item {
             const tiltRad = ((root.isOffline ? -3.0 : root.tiltDeg) * Math.PI) / 180.0
             ctx.rotate(tiltRad)
 
-            // 1. Antenna on top (stiff stem + tiny glowing bulb that lags/swings)
-            const tipX = root.antennaSwing * 3.2
-            const tipY = -19.5
-            ctx.strokeStyle = bodyBorder
-            ctx.lineWidth = 2.0
-            ctx.lineCap = "round"
-            ctx.beginPath()
-            ctx.moveTo(0, -13.5)
-            ctx.quadraticCurveTo(tipX * 0.45, -16.8, tipX, tipY)
-            ctx.stroke()
+            // 1. Persona-specific headgear / antenna on top
+            drawHeadgear(ctx, p, accentCol, bodyBorder)
 
-            if (!root.isOffline && root.glowPulse > 0.1) {
-                ctx.fillStyle = Qt.alpha(accentCol, 0.24 * root.glowPulse)
-                ctx.beginPath()
-                ctx.arc(tipX, tipY, 4.4, 0, Math.PI * 2)
-                ctx.fill()
+            // 1b. Hermes shoulder wings (behind chassis edges)
+            if (p === "hermes") {
+                drawHermesWings(ctx, accentCol, bodyBorder)
             }
-            ctx.fillStyle = accentCol
-            ctx.beginPath()
-            ctx.arc(tipX, tipY, 2.3, 0, Math.PI * 2)
-            ctx.fill()
 
             // 2. Stubby boxy arms (left arm raises & waves goofily; right arm stays stiffly by side)
-            // Left arm (viewer's left)
             ctx.save()
             ctx.translate(-14.2, 1.5)
             const leftArmAngle = (-0.12 - root.armRaise * 2.25 + root.wavePhase * 0.42 * root.armRaise)
@@ -338,7 +690,6 @@ Item {
             ctx.stroke()
             ctx.restore()
 
-            // Right arm (viewer's right — slightly lifts only in needs_you)
             ctx.save()
             ctx.translate(14.2, 1.5)
             const rightArmAngle = (0.12 + (root.isNeedsYou ? root.armRaise * 1.9 - root.wavePhase * 0.35 : 0))
@@ -388,6 +739,9 @@ Item {
             ctx.strokeStyle = screenBorder
             ctx.lineWidth = 1.0
             ctx.stroke()
+
+            // 5b. Persona-specific micro-details on chassis
+            drawChassisDetails(ctx, p, accentCol, bodyBorder)
 
             // 6. Deadpan expressive face inside visor
             const gx = root.eyeOffsetX * 2.1
@@ -441,7 +795,7 @@ Item {
             }
             ctx.stroke()
 
-            // Tiny industrial power LED on lower-right chin of chassis
+            // Tiny industrial power LED on lower-right chin of chassis (tinted by persona)
             ctx.fillStyle = root.isOffline ? String(Theme.inkFaint) : accentCol
             ctx.beginPath()
             ctx.arc(9.8, 9.6, 1.15, 0, Math.PI * 2)

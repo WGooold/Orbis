@@ -1520,6 +1520,7 @@ ApplicationWindow {
                             Layout.preferredWidth: 46
                             Layout.preferredHeight: 46
                             status: botSpotlightBtn.botMascotState
+                            agentKind: botSpotlightBtn.botSnap.agentKind || ""
                             hovered: botSpotlightBtn.hovered
                         }
                         ColumnLayout {

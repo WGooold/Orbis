@@ -152,6 +152,7 @@ ColumnLayout {
                 Layout.preferredWidth: 42
                 Layout.preferredHeight: 42
                 interactive: true
+                agentKind: root.liveAgent
                 status: !root.liveEnabled ? "offline"
                     : (root.needsYouCount > 0 || root.snapshot.status === "needs_you") ? "needs_you"
                     : (root.runningCount > 0 || root.snapshot.status === "running") ? "running" : "idle"
