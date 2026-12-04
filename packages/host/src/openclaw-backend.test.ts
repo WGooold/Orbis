@@ -300,3 +300,53 @@ test("announces authoritative capabilities, delivery, and interaction snapshots 
     expect(f.events).toEqual([]);
   } finally { await f.backend.stop(); }
 });
+
+test("rejects unconfirmed unsubscribe receipts while accepting legacy unsubscribed:true", async () => {
+  let unsubscribeReply: unknown = { subscribed: true, key };
+  const f = await fixture((method, args) => {
+    if (method === "sessions.list") return { sessions: args.archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") return page([], { sessionInfo: { hasActiveRun: false, activeRunIds: [] } });
+    return {};
+  });
+  f.request.mockImplementation(async (method: OpenClawMethod, params: object, options?: { onSent?: () => void }) => {
+    options?.onSent?.();
+    if (method === "sessions.subscribe" || method === "sessions.messages.subscribe") return { subscribed: true, key };
+    if (method === "sessions.messages.unsubscribe") return unsubscribeReply;
+    if (method === "sessions.list") return { sessions: (params as { archived?: boolean }).archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") return page([], { sessionInfo: { hasActiveRun: false, activeRunIds: [] } });
+    return {};
+  });
+  try {
+    const [entry] = await f.backend.catalog();
+    await f.backend.activate({ type: "resume", sessionId: entry!.sessionId });
+    const runtime = f.runtimes[0]!;
+    const capabilities = [...f.events].reverse().find(event => event.type === "runtime.capabilities") as Extract<RuntimeEvent, { type: "runtime.capabilities" }>;
+    const close = capabilities.capabilities.commands.find(command => command.name === "orbis-exit-view")!;
+
+    expect(f.backend.dispatchCommand(runtime.runtimeId, "close-bad-state", {
+      type: "session.close", sessionId: runtime.sessionId!, confirmed: true, closeGeneration: close.closeGeneration,
+    })).toBe("handled");
+    await vi.waitFor(() => expect(f.events).toContainEqual(expect.objectContaining({
+      type: "command.result", commandId: "close-bad-state", ok: false, status: "failure", error: "OpenClaw 未确认退订",
+    })));
+    expect(f.offline).not.toHaveBeenCalled();
+
+    unsubscribeReply = { subscribed: false, key: "agent:main:dashboard:other" };
+    expect(f.backend.dispatchCommand(runtime.runtimeId, "close-bad-key", {
+      type: "session.close", sessionId: runtime.sessionId!, confirmed: true, closeGeneration: close.closeGeneration,
+    })).toBe("handled");
+    await vi.waitFor(() => expect(f.events).toContainEqual(expect.objectContaining({
+      type: "command.result", commandId: "close-bad-key", ok: false, status: "failure", error: "OpenClaw 未确认退订",
+    })));
+    expect(f.offline).not.toHaveBeenCalled();
+
+    unsubscribeReply = { unsubscribed: true, key };
+    expect(f.backend.dispatchCommand(runtime.runtimeId, "close-legacy", {
+      type: "session.close", sessionId: runtime.sessionId!, confirmed: true, closeGeneration: close.closeGeneration,
+    })).toBe("handled");
+    await vi.waitFor(() => expect(f.events).toContainEqual(expect.objectContaining({
+      type: "command.result", commandId: "close-legacy", ok: true, status: "success",
+    })));
+    expect(f.offline).toHaveBeenCalledWith(runtime.runtimeId, "view_closed");
+  } finally { await f.backend.stop(); }
+});

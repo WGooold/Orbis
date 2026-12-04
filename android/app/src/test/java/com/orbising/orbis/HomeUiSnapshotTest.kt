@@ -149,4 +149,71 @@ class HomeUiSnapshotTest {
         assertEquals("other", switched.state.hostId)
         assertEquals("other", switched.catalog.single().hostId)
     }
+
+    // OPENCLAW-DRAWER-01: SessionDrawer consumes HomeUiSnapshot.state (homeState); negotiated
+    // agent capabilities and launchability must survive the home slice for filtering and archiving.
+    @Test fun `OpenClaw and negotiated agent capabilities survive home publication into SessionDrawer`() {
+        val worker = HomeUiWorker()
+        val offlineId = "openclaw:host:offline"
+        val onlineId = "openclaw:host:online"
+        val offlineEntry = SessionCatalogEntry(offlineId, name = "Offline Claw", cwd = "/claw", agentKind = "openclaw")
+        val onlineEntry = SessionCatalogEntry(onlineId, name = "Online Claw", cwd = "/claw", agentKind = "openclaw")
+        val onlineRuntime = RuntimeSummary("openclaw:r1", "OpenClaw", "/claw", "idle", onlineId, agentKind = "openclaw")
+        val openCodeUnavailable = OpenCodeAvailability(ready = false, reason = "not_installed")
+        val source = RemoteState(
+            hostId = "h",
+            connection = RelayConnection.ONLINE,
+            e2eReady = true,
+            openClawNegotiated = true,
+            agyNegotiated = true,
+            kimiCodeSupported = true,
+            kimiCodeDesktopSupported = true,
+            launchableAgents = setOf("openclaw", "dshDesktop", "hermes", AGY_KIND),
+            openCodeAvailability = openCodeUnavailable,
+            openClawBackendAdvice = "ready-advice",
+            runtimes = mapOf(onlineRuntime.runtimeId to onlineRuntime),
+            sessions = mapOf(offlineId to offlineEntry, onlineId to onlineEntry),
+        )
+        fun publish(state: RemoteState) = worker.resolve(state, listOf(HostSnapshot(pairing("h"), state)), AppLanguage.Chinese)
+
+        val admitted = publish(source)
+        for (published in listOf(admitted.state, admitted.hosts.single().state)) {
+            assertTrue(published.openClawNegotiated)
+            assertTrue(published.agyNegotiated)
+            assertTrue(published.kimiCodeSupported)
+            assertTrue(published.kimiCodeDesktopSupported)
+            assertEquals(source.launchableAgents, published.launchableAgents)
+            assertEquals(openCodeUnavailable, published.openCodeAvailability)
+            assertEquals("ready-advice", published.openClawBackendAdvice)
+        }
+        val filters = visibleDrawerAgentFilters(admitted.state)
+        assertTrue(DrawerAgentFilter.OpenClaw in filters)
+        assertTrue(DrawerAgentFilter.Kimi in filters)
+        assertTrue(DrawerAgentFilter.KimiDesktop in filters)
+        assertTrue(DrawerAgentFilter.DeepSeekDesktop in filters)
+        assertTrue(DrawerAgentFilter.Hermes in filters)
+        assertTrue(DrawerAgentFilter.Agy in filters)
+        assertTrue(DrawerAgentFilter.OpenCode in filters)
+        assertEquals("openclaw", effectiveDrawerAgentFilterKey("openclaw", admitted.state))
+
+        val rows = admitted.catalog.single().directories.single().sessions.associateBy { it.sessionId }
+        assertNull(drawerArchiveUnavailableReason(rows.getValue(offlineId), admitted.state))
+        assertNull(drawerArchiveUnavailableReason(rows.getValue(onlineId), admitted.state))
+
+        val running = publish(source.copy(runtimes = mapOf(onlineRuntime.runtimeId to onlineRuntime.copy(status = "running"))))
+        val runningRows = running.catalog.single().directories.single().sessions.associateBy { it.sessionId }
+        assertEquals(L10n.tr("等待任务完成后归档"), drawerArchiveUnavailableReason(runningRows.getValue(onlineId), running.state))
+
+        // Launchable-only OpenClaw (before any session exists) still exposes the OpenClaw filter when negotiated.
+        val launchableOnly = publish(source.copy(runtimes = emptyMap(), sessions = emptyMap()))
+        assertTrue(DrawerAgentFilter.OpenClaw in visibleDrawerAgentFilters(launchableOnly.state))
+
+        // Unnegotiated Host hides OpenClaw filter, resets active selection, and blocks OpenClaw archiving.
+        val unnegotiated = publish(source.copy(openClawNegotiated = false))
+        assertFalse(unnegotiated.state.openClawNegotiated)
+        assertFalse(DrawerAgentFilter.OpenClaw in visibleDrawerAgentFilters(unnegotiated.state, selected = DrawerAgentFilter.OpenClaw))
+        assertEquals(DrawerAgentFilter.All.key, effectiveDrawerAgentFilterKey("openclaw", unnegotiated.state))
+        val unnegotiatedRows = unnegotiated.catalog.single().directories.single().sessions.associateBy { it.sessionId }
+        assertEquals(L10n.tr("连接电脑后可操作"), drawerArchiveUnavailableReason(unnegotiatedRows.getValue(offlineId), unnegotiated.state))
+    }
 }

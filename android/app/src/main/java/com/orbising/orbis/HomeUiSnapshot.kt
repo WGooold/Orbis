@@ -46,6 +46,10 @@ internal class HomeUiWorker {
             catalogQuery = source.catalogQuery,
             // CODEX-UNIFIED-RESUME-UI-01: a catalog row survives this slice; its resume modes must too.
             unifiedCodexHistory = source.unifiedCodexHistory, supportedAgents = source.supportedAgents,
+            launchableAgents = source.launchableAgents,
+            kimiCodeSupported = source.kimiCodeSupported, kimiCodeDesktopSupported = source.kimiCodeDesktopSupported,
+            openClawNegotiated = source.openClawNegotiated, agyNegotiated = source.agyNegotiated,
+            openCodeAvailability = source.openCodeAvailability, openClawBackendAdvice = source.openClawBackendAdvice,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,
             supportsHostBot = source.supportsHostBot, botSnapshot = source.botSnapshot, botBusy = source.botBusy, botError = source.botError,

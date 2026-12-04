@@ -124,6 +124,75 @@ internal enum class DrawerAgentFilter(
 internal fun drawerAgentFilter(key: String): DrawerAgentFilter =
     DrawerAgentFilter.values().firstOrNull { it.key == key } ?: DrawerAgentFilter.All
 
+internal fun RemoteState.drawerEnabledAgentKinds(): Set<String>? = enabledAgentKinds()?.let { kinds ->
+    if (unifiedCodexHistory && "codexDesktop" in kinds) kinds - "codexDesktop" + "codex" else kinds
+}
+
+internal fun effectiveDrawerAgentFilterKey(
+    savedAgentFilterKey: String,
+    state: RemoteState,
+    enabledAgentKinds: Set<String>? = state.drawerEnabledAgentKinds(),
+): String {
+    val selection = if (state.unifiedCodexHistory && savedAgentFilterKey == "codexDesktop") "codex" else savedAgentFilterKey
+    return selection.takeUnless {
+        it != DrawerAgentFilter.All.key && enabledAgentKinds?.contains(it) == false ||
+            it == KIMI_CODE_KIND && !state.kimiCodeSupported ||
+            it == KIMI_CODE_DESKTOP_KIND && !state.kimiCodeDesktopSupported ||
+            it == "openclaw" && !state.openClawNegotiated
+    } ?: DrawerAgentFilter.All.key
+}
+
+internal fun visibleDrawerAgentFilters(
+    selected: DrawerAgentFilter,
+    desktopDeepSeek: Boolean = false,
+    kimiCode: Boolean = false,
+    desktopKimi: Boolean = false,
+    openClaw: Boolean = false,
+    openClawNegotiated: Boolean = openClaw,
+    hermes: Boolean = false,
+    agy: Boolean = false,
+    openCode: Boolean = false,
+    enabledAgentKinds: Set<String>? = null,
+    unifiedCodex: Boolean = false,
+): List<DrawerAgentFilter> = DrawerAgentFilter.orderedEntries.filter { filter ->
+    if (filter != DrawerAgentFilter.All && enabledAgentKinds?.contains(filter.key) == false) return@filter false
+    if (unifiedCodex && filter == DrawerAgentFilter.CodexDesktop) return@filter false
+    when (filter) {
+        DrawerAgentFilter.DeepSeekDesktop -> desktopDeepSeek || filter == selected
+        DrawerAgentFilter.Kimi -> kimiCode
+        DrawerAgentFilter.KimiDesktop -> desktopKimi || filter == selected
+        DrawerAgentFilter.Agy -> agy || filter == selected
+        DrawerAgentFilter.Hermes -> hermes || filter == selected
+        DrawerAgentFilter.OpenClaw -> openClaw || (openClawNegotiated && filter == selected)
+        DrawerAgentFilter.OpenCode -> openCode || filter == selected
+        else -> true
+    }
+}
+
+internal fun visibleDrawerAgentFilters(
+    state: RemoteState,
+    selected: DrawerAgentFilter = DrawerAgentFilter.All,
+    enabledAgentKinds: Set<String>? = state.drawerEnabledAgentKinds(),
+): List<DrawerAgentFilter> {
+    fun hasAgentOrSession(kind: String): Boolean =
+        listOfNotNull(state.launchableAgents, state.supportedAgents).any { kind in it } ||
+            state.sessions.values.any { it.agentKind == kind } ||
+            state.runtimes.values.any { it.agentKind == kind }
+    return visibleDrawerAgentFilters(
+        selected = selected,
+        desktopDeepSeek = hasAgentOrSession("dshDesktop"),
+        kimiCode = state.kimiCodeSupported,
+        desktopKimi = state.kimiCodeDesktopSupported,
+        openClaw = state.openClawNegotiated && hasAgentOrSession("openclaw"),
+        openClawNegotiated = state.openClawNegotiated,
+        hermes = hasAgentOrSession("hermes"),
+        agy = hasAgentOrSession(AGY_KIND),
+        openCode = state.openCodeAvailability != null || hasAgentOrSession("opencode"),
+        enabledAgentKinds = enabledAgentKinds,
+        unifiedCodex = state.unifiedCodexHistory,
+    )
+}
+
 @Composable
 private fun DrawerAgentFilterMenu(
     selected: DrawerAgentFilter,
@@ -132,14 +201,7 @@ private fun DrawerAgentFilterMenu(
     providerFilterKey: String,
     onSelectProvider: (String) -> Unit,
     onRequestProviders: () -> Unit,
-    desktopDeepSeek: Boolean = false,
-    kimiCode: Boolean = false,
-    desktopKimi: Boolean = false,
-    openClaw: Boolean = false,
-    hermes: Boolean = false,
-    agy: Boolean = false,
-    openCode: Boolean = false,
-    enabledAgentKinds: Set<String>? = null,
+    visibleFilters: List<DrawerAgentFilter>,
     unifiedCodex: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -179,20 +241,7 @@ private fun DrawerAgentFilterMenu(
                 }
             } else {
             // The Desktop entry is listed only where this Host offers it (ADR-0076).
-            DrawerAgentFilter.orderedEntries.filter { filter ->
-                if (filter != DrawerAgentFilter.All && enabledAgentKinds?.contains(filter.key) == false) return@filter false
-                if (unifiedCodex && filter == DrawerAgentFilter.CodexDesktop) return@filter false
-                when (filter) {
-                    DrawerAgentFilter.DeepSeekDesktop -> desktopDeepSeek || filter == selected
-                    DrawerAgentFilter.Kimi -> kimiCode
-                    DrawerAgentFilter.KimiDesktop -> desktopKimi || filter == selected
-                    DrawerAgentFilter.Agy -> agy || filter == selected
-                    DrawerAgentFilter.Hermes -> hermes || filter == selected
-                    DrawerAgentFilter.OpenClaw -> openClaw
-                    DrawerAgentFilter.OpenCode -> openCode || filter == selected
-                    else -> true
-                }
-            }.forEach { filter ->
+            visibleFilters.forEach { filter ->
                 NeumorphMenuItem(
                     text = { Text(if (unifiedCodex && filter == DrawerAgentFilter.Codex) "Codex" else filter.label) },
                     onClick = {
@@ -263,14 +312,8 @@ internal fun SessionDrawer(
     val activeHostState = hosts.firstOrNull { it.hostId == activeHostId }?.state
     var savedAgentFilterKey by rememberSaveable { mutableStateOf(DrawerAgentFilter.All.key) }
     val unifiedCodex = state.unifiedCodexHistory
-    val enabledAgentKinds = state.enabledAgentKinds()?.let { kinds ->
-        if (unifiedCodex && "codexDesktop" in kinds) kinds - "codexDesktop" + "codex" else kinds
-    }
-    val selection = if (unifiedCodex && savedAgentFilterKey == "codexDesktop") "codex" else savedAgentFilterKey
-    val agentFilterKey = selection.takeUnless {
-            it != DrawerAgentFilter.All.key && enabledAgentKinds?.contains(it) == false ||
-            it == KIMI_CODE_KIND && !state.kimiCodeSupported || it == KIMI_CODE_DESKTOP_KIND && !state.kimiCodeDesktopSupported || it == "openclaw" && !state.openClawNegotiated
-    } ?: DrawerAgentFilter.All.key
+    val enabledAgentKinds = state.drawerEnabledAgentKinds()
+    val agentFilterKey = effectiveDrawerAgentFilterKey(savedAgentFilterKey, state, enabledAgentKinds)
     val agentFilter = drawerAgentFilter(agentFilterKey)
     val agentLabel = if (unifiedCodex && agentFilter == DrawerAgentFilter.Codex) "Codex" else agentFilter.label
     val openCodeUnavailable = state.openCodeAvailability
@@ -456,20 +499,8 @@ internal fun SessionDrawer(
                         providerFilterKey = providerKey,
                         onSelectProvider = { requestedProviderKey = it },
                         onRequestProviders = onRequestProviders,
-                        // Same rule as iOS: the Host offers DeepSeek Desktop, or this computer already has its sessions.
-                        kimiCode = state.kimiCodeSupported,
-                        desktopKimi = state.kimiCodeDesktopSupported,
-                        enabledAgentKinds = enabledAgentKinds,
+                        visibleFilters = visibleDrawerAgentFilters(state, agentFilter, enabledAgentKinds),
                         unifiedCodex = unifiedCodex,
-                        desktopDeepSeek = listOfNotNull(state.launchableAgents, state.supportedAgents).any { "dshDesktop" in it } ||
-                            state.sessions.values.any { it.agentKind == "dshDesktop" },
-                        openClaw = state.openClawNegotiated && (state.supportedAgents?.contains("openclaw") == true ||
-                            state.sessions.values.any { it.agentKind == "openclaw" }),
-                        hermes = listOfNotNull(state.launchableAgents, state.supportedAgents).any { "hermes" in it } ||
-                            state.sessions.values.any { it.agentKind == "hermes" },
-                        agy = state.supportedAgents?.contains(AGY_KIND) == true || state.sessions.values.any { it.agentKind == AGY_KIND },
-                        openCode = state.openCodeAvailability != null || state.supportedAgents?.contains("opencode") == true ||
-                            state.sessions.values.any { it.agentKind == "opencode" },
                     )
 
                 }
@@ -874,7 +905,7 @@ private fun DrawerSessionRow(row: CachedSessionRow, runtimeStatus: String?, runt
     }
 }
 
-private fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
+internal fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: RemoteState): String? = when {
     !state.e2eReady -> L10n.tr("连接电脑后可操作")
     row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
