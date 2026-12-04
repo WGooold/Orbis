@@ -36,7 +36,7 @@ ApplicationWindow {
     }
     property int page: 0
     property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
-    property var sidebarPageOrder: [0, 1, 2, 8, 7, 5, 6, 3, 4]
+    property var sidebarPageOrder: [0, 1, 2, 7, 5, 6, 3, 4]
     property string revokeId: ""
     property string installKind: ""
     property var installAgentData: ({})
@@ -1476,7 +1476,145 @@ ApplicationWindow {
                     Image { source: "qrc:/src/assets/orbis.png"; Layout.preferredWidth: 40; Layout.preferredHeight: 40; sourceSize: Qt.size(Math.ceil(40 * Screen.devicePixelRatio), Math.ceil(40 * Screen.devicePixelRatio)); smooth: true }
                     EngravedWordmark { text: "Orbis" }
                 }
-                Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 36 }
+                Label { text: "Nothing But the Remote"; color: Theme.inkMuted; font.pixelSize: Theme.caption; Layout.leftMargin: 4; Layout.bottomMargin: 16 }
+                // Dedicated Orbis Bot companion spotlight card (separated from flat utility nav)
+                Button {
+                    id: botSpotlightBtn
+                    objectName: "page-button-8"
+                    readonly property var botSnap: host && host.hostBot ? host.hostBot : ({})
+                    readonly property bool botEnabled: botSnap.enabled !== false
+                    readonly property int botRunning: Number(botSnap.runningCount || 0)
+                    readonly property int botNeedsYou: Number(botSnap.needsYouCount || 0)
+                    readonly property string botMascotState: !botEnabled ? "offline"
+                        : (botNeedsYou > 0 || botSnap.status === "needs_you") ? "needs_you"
+                        : (botRunning > 0 || botSnap.status === "running") ? "running" : "idle"
+                    readonly property string botStatusCaption: !botEnabled ? "未启用"
+                        : botNeedsYou > 0 ? (botNeedsYou + " 个等待审批")
+                        : botRunning > 0 ? (botRunning + " 个运行中")
+                        : botSnap.status === "running" ? "运行中" : "值班中"
+                    readonly property color botStatusColor: !botEnabled ? Theme.inkFaint
+                        : botNeedsYou > 0 ? Theme.warning
+                        : (botRunning > 0 || botSnap.status === "running") ? Theme.success : Theme.inkMuted
+                    property real selectionProgress: window.page === 8 || down ? 1 : 0
+                    Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
+                    Accessible.role: Accessible.PageTab
+                    Accessible.name: "Orbis Bot"
+                    Accessible.selected: window.page === 8
+                    Layout.fillWidth: true
+                    Layout.bottomMargin: 6
+                    implicitHeight: 68
+                    padding: 0
+                    hoverEnabled: true
+                    onClicked: {
+                        sidebarMascot.poke()
+                        window.selectPage(8)
+                    }
+                    contentItem: RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 12
+                        spacing: 10
+                        OrbisBotMascot {
+                            id: sidebarMascot
+                            objectName: "sidebarBotMascot"
+                            Layout.preferredWidth: 46
+                            Layout.preferredHeight: 46
+                            status: botSpotlightBtn.botMascotState
+                            hovered: botSpotlightBtn.hovered
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 3
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label {
+                                    text: "Orbis Bot"
+                                    color: window.page === 8 ? Theme.accent : Theme.ink
+                                    font.pixelSize: Theme.body
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                                Rectangle {
+                                    visible: botSpotlightBtn.botNeedsYou > 0
+                                    implicitHeight: 18
+                                    implicitWidth: Math.max(18, botBadgeLbl.implicitWidth + 10)
+                                    radius: 9
+                                    color: Theme.warning
+                                    Label {
+                                        id: botBadgeLbl
+                                        anchors.centerIn: parent
+                                        text: String(botSpotlightBtn.botNeedsYou)
+                                        color: Theme.value("#ffffff", "#16233a", "#ffffff", "#173322")
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        font.features: ({ "tnum": 1 })
+                                    }
+                                }
+                            }
+                            RowLayout {
+                                spacing: 6
+                                StatusDot {
+                                    color: botSpotlightBtn.botStatusColor
+                                    idle: botSpotlightBtn.botMascotState === "idle" || botSpotlightBtn.botMascotState === "offline"
+                                    syncing: botSpotlightBtn.botMascotState === "running"
+                                }
+                                Label {
+                                    text: botSpotlightBtn.botStatusCaption
+                                    color: botSpotlightBtn.botStatusColor
+                                    font.pixelSize: Theme.caption
+                                    font.features: ({ "tnum": 1 })
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                    background: Item {
+                        Surface {
+                            anchors.fill: parent
+                            anchors.margins: -10
+                            margin: 10
+                            cornerRadius: Theme.radiusMd
+                            inset: false
+                            shadowScale: 0.65
+                            opacity: 1 - botSpotlightBtn.selectionProgress
+                            hovered: botSpotlightBtn.hovered
+                            focused: botSpotlightBtn.activeFocus
+                        }
+                        Surface {
+                            anchors.fill: parent
+                            anchors.margins: -10
+                            margin: 10
+                            cornerRadius: Theme.radiusMd
+                            inset: true
+                            opacity: botSpotlightBtn.selectionProgress
+                            focused: botSpotlightBtn.activeFocus
+                        }
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Theme.radiusMd
+                            color: window.page === 8
+                                ? Qt.alpha(Theme.accent, Theme.dark ? 0.14 : 0.08)
+                                : (botSpotlightBtn.hovered ? Qt.alpha(Theme.accent, Theme.dark ? 0.08 : 0.04) : "transparent")
+                            border.width: 1
+                            border.color: window.page === 8
+                                ? Qt.alpha(Theme.accent, Theme.dark ? 0.45 : 0.35)
+                                : Qt.alpha(Theme.accent, botSpotlightBtn.hovered ? 0.28 : 0.14)
+                            Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            Behavior on border.color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                        }
+                    }
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 4
+                    Layout.rightMargin: 4
+                    Layout.bottomMargin: 6
+                    height: 1
+                    color: Qt.alpha(Theme.hairline, 0.75)
+                }
                 Repeater {
                     model: window.sidebarPageOrder
                     delegate: Button {
