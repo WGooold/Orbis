@@ -1880,6 +1880,8 @@ internal fun ChatScreen(
     onFirstDraftSend: () -> Unit = {},
     onAbandonLaunch: (String) -> Unit = {},
     isBotMainChat: Boolean = false,
+    botWorkspaceMode: BotWorkspaceMode? = null,
+    onSelectBotWorkspaceMode: ((BotWorkspaceMode) -> Unit)? = null,
     onOpenBotSettings: () -> Unit = {},
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit = {},
     onBackOverride: (() -> Unit)? = null,
@@ -2661,6 +2663,8 @@ internal fun ChatScreen(
                     modelLabel = sessionModel.model,
                     thinkingLevel = sessionModel.thinking,
                     isChatSyncing = displayReadPending,
+                    mode = botWorkspaceMode,
+                    onSelectMode = onSelectBotWorkspaceMode,
                     onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
                 )
