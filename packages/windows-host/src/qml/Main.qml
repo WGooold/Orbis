@@ -37,8 +37,10 @@ ApplicationWindow {
     property int page: 0
     property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
     // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
-    // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口。
-    property var sidebarPageOrder: [0, 1, 2, 7, 6]
+    // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口；
+    // 扩展（Skill 与 MCP）收归 Agent 二级页，page 6 保留由 Agent 页入口进入。
+    property var sidebarPageOrder: [0, 1, 2, 7]
+    readonly property int sidebarActivePage: window.page === 6 ? 2 : window.page === 5 ? 0 : window.page
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
@@ -1733,19 +1735,20 @@ ApplicationWindow {
                         readonly property int pageIndex: Number(modelData)
                         readonly property string pageTitle: window.pageNames[pageIndex]
                         objectName: "page-button-" + pageIndex
-                        property real selectionProgress: window.page === pageIndex || down ? 1 : 0
+                        readonly property bool navSelected: window.sidebarActivePage === pageIndex
+                        property real selectionProgress: navSelected || down ? 1 : 0
                         Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                         Accessible.role: Accessible.PageTab
                         Accessible.name: pageTitle
-                        Accessible.selected: window.page === pageIndex
+                        Accessible.selected: navSelected
                         required property var modelData
                         required property int index
                         Layout.fillWidth: true; implicitHeight: 48
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "bot"][pageButton.pageIndex]; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                            Label { text: pageButton.pageTitle; color: window.page === pageButton.pageIndex ? Theme.accent : Theme.inkMuted; font.weight: window.page === pageButton.pageIndex ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "bot"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
                         background: Item {
@@ -1898,6 +1901,13 @@ ApplicationWindow {
                         visible: window.page === 5
                         text: "返回概览"
                         onClicked: window.selectPage(0)
+                    }
+                    ActionButton {
+                        id: extensionsBackToAgent
+                        objectName: "extensionsBackToAgent"
+                        visible: window.page === 6
+                        text: "返回 Agent"
+                        onClicked: window.selectPage(2)
                     }
                     // HOST-STAR-01: prominent one-click GitHub Star button in the persistent header bar.
                     Button {

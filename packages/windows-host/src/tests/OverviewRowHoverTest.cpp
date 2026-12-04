@@ -1429,12 +1429,20 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 10000);
 
-        // Agent page shortcut "Skill 与 MCP" must navigate to Extensions (page 6), not Resources (page 5).
+        // Extensions is a subpage under Agent; page-button-6 is removed from the sidebar,
+        // and page 6 is reached via Agent's "Skill 与 MCP" button and returns via "返回 Agent".
+        QVERIFY(findVisualItem(window->contentItem(), "page-button-6") == nullptr);
         QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 2)));
         auto *extShortcut = findVisualItem(window->contentItem(), "openExtensionsShortcut");
         QVERIFY(extShortcut && extShortcut->isVisible() && extShortcut->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(extShortcut, "clicked"));
         QCOMPARE(window->property("page").toInt(), 6);
+        auto *agentSidebarButton = findVisualItem(window->contentItem(), "page-button-2");
+        QVERIFY(agentSidebarButton && agentSidebarButton->property("navSelected").toBool());
+        auto *extBackBtn = findVisualItem(window->contentItem(), "extensionsBackToAgent");
+        QTRY_VERIFY(extBackBtn && extBackBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(extBackBtn, "clicked"));
+        QCOMPARE(window->property("page").toInt(), 2);
 
         // Resource Manager is fused into Overview; page-button-5 is removed from the sidebar,
         // and page 5 is reached via Overview's "进程明细" button (or tray menu).
