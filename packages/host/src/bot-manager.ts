@@ -179,6 +179,7 @@ export type BotPendingApproval = {
 
 export type BotHostCallbacks = {
   availableAgents: () => readonly AgentKind[];
+  dispatchableAgents?: () => readonly AgentKind[];
   listSessions: () => Promise<readonly BotSessionSummary[]>;
   listKnownDirectories?: () => Promise<readonly string[]>;
   activateSession: (params: {
@@ -1712,15 +1713,17 @@ export class BotManager {
 
     if (action === "status") {
       const [snap, internal] = await Promise.all([this.read(), this.#loadInternalState()]);
+      const dispatchableAgents = [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())];
+      const dispatchSuffix = dispatchableAgents.length > 0 ? `, dispatchable=${dispatchableAgents.join(",")}` : "";
       const lines = [
-        `${snap.name}: ${snap.status} (agent=${snap.agentKind ?? "none"}, running=${snap.runningCount}, needs_you=${snap.needsYouCount}, queued=${internal.queuedDispatches.length}, waits=${internal.waits.length})`,
+        `${snap.name}: ${snap.status} (agent=${snap.agentKind ?? "none"}${dispatchSuffix}, running=${snap.runningCount}, needs_you=${snap.needsYouCount}, queued=${internal.queuedDispatches.length}, waits=${internal.waits.length})`,
         ...snap.items.map((i) => `- [${i.id}] ${i.title} | ${i.status} | ${i.agentKind} | ${i.cwd}`),
         ...internal.queuedDispatches.map((q) => `- [${q.id}] ${q.title} | queued (after ${q.afterIds.join(",")}) | ${q.agentKind} | ${q.repoPath}`),
       ];
       return {
         ok: true,
         text: lines.join("\n"),
-        data: { ...snap, queuedDispatches: internal.queuedDispatches, waits: internal.waits },
+        data: { ...snap, dispatchableAgents, queuedDispatches: internal.queuedDispatches, waits: internal.waits },
       };
     }
 
@@ -2478,8 +2481,9 @@ export class BotManager {
       if (!repoOk) return { ok: false, error: `Directory not found: ${repoPath}` };
 
       const available = cb.availableAgents();
+      const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : available;
       const requested = flags.agent as AgentKind | undefined;
-      const agentKind = requested && available.includes(requested)
+      const agentKind = requested && dispatchable.includes(requested)
         ? requested
         : this.#resolveAgentKind(ledger, available);
       if (!agentKind) return { ok: false, error: "No launchable coding agent available" };

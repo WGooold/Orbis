@@ -835,4 +835,79 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(resetRes.snapshot.managedSessionIds).toContain("sess-late");
     manager.dispose();
   });
+
+  it("supports multi-agent relay chains including dispatch-only agy workers", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-agy-chain-"));
+    tempDirs.push(stateDir);
+    const repoDir = await mkdtemp(join(tmpdir(), "orbis-bot-agy-repo-"));
+    tempDirs.push(repoDir);
+    const manager = new BotManager(stateDir);
+    const launched: Array<{ agentKind: string; cwd: string; prompt?: string }> = [];
+    let seq = 0;
+
+    manager.attachHost({
+      availableAgents: () => ["claude", "codex"],
+      dispatchableAgents: () => ["claude", "codex", "agy"],
+      listSessions: async () => [],
+      runtimeStatus: () => "idle",
+      sendPrompt: async () => true,
+      activateSession: async ({ target, prompt }) => {
+        seq += 1;
+        launched.push({
+          agentKind: target.agentKind,
+          cwd: target.type === "new" ? target.cwd : repoDir,
+          ...(prompt ? { prompt } : {}),
+        });
+        return { agentKind: target.agentKind, sessionId: `sess-${seq}`, runtimeId: `rt-${seq}` };
+      },
+    });
+
+    const statusRes = await manager.handleLoopbackRpc({ action: "status" });
+    expect(statusRes.ok).toBe(true);
+    expect(statusRes.text).toContain("dispatchable=claude,codex,agy");
+    expect((await manager.read()).availableAgents).toEqual(["claude", "codex"]);
+
+    const planRes = await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { repo: repoDir, agent: "claude", title: "Plan", prompt: "Write architecture plan" },
+    });
+    expect(planRes.ok).toBe(true);
+    const planItem = planRes.data as { id: string; agentKind: string };
+    expect(planItem.agentKind).toBe("claude");
+
+    const implRes = await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { after: planItem.id, agent: "codex", title: "Implement", prompt: "Implement the plan" },
+    });
+    expect(implRes.ok).toBe(true);
+    const implQueued = implRes.data as { id: string; agentKind: string };
+    expect(implQueued.agentKind).toBe("codex");
+
+    const reviewRes = await manager.handleLoopbackRpc({
+      action: "dispatch",
+      flags: { after: implQueued.id, agent: "agy", title: "Review", prompt: "Review the diff" },
+    });
+    expect(reviewRes.ok).toBe(true);
+    const reviewQueued = reviewRes.data as { id: string; agentKind: string };
+    expect(reviewQueued.agentKind).toBe("agy");
+    expect(launched).toHaveLength(1);
+
+    await manager.handleLoopbackRpc({
+      action: "worker-done",
+      flags: { item: planItem.id, outcome: "succeeded", summary: "Plan written to design.md" },
+    });
+    expect(launched).toHaveLength(2);
+    expect(launched[1]?.agentKind).toBe("codex");
+    expect(launched[1]?.prompt).toContain("Plan written to design.md");
+
+    await manager.handleLoopbackRpc({
+      action: "worker-done",
+      flags: { item: implQueued.id, outcome: "succeeded", summary: "Implemented and tests pass" },
+    });
+    expect(launched).toHaveLength(3);
+    expect(launched[2]?.agentKind).toBe("agy");
+    expect(launched[2]?.cwd).toBe(repoDir);
+    expect(launched[2]?.prompt).toContain("Implemented and tests pass");
+    manager.dispose();
+  });
 });

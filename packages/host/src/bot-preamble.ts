@@ -100,7 +100,7 @@ export function renderBotAgentGuides(input: {
     "- 只读全局巡检（待审批、活跃会话、排队任务、等待器与近期仓库）：`./bin/orbis-bot look-around`",
     "- 查看电脑上已知代码仓库（合并在线会话、历史会话目录与共享工作区）：`./bin/orbis-bot repos`",
     "- 查看电脑上活跃会话：`./bin/orbis-bot sessions`",
-    `- 派发或串联编码子会话：\`./bin/orbis-bot dispatch [--repo <仓库绝对路径>] [--branch <分支名>] [--after <前序itemId1,itemId2>] [--keep-open] [--agent ${defaultAgent}] [--model <模型ID>] [--thinking <思考深度>] --title "<简短标题>" --prompt "<完整任务说明>"\`（传入 \`--after\` 时若省略 \`--repo\`/\`--branch\` 将自动继承前序任务工作树并在前序完成后自动启动）`,
+    `- 派发或串联编码子会话：\`./bin/orbis-bot dispatch [--repo <仓库绝对路径>] [--branch <分支名>] [--after <前序itemId1,itemId2>] [--keep-open] [--agent ${defaultAgent}] [--model <模型ID>] [--thinking <思考深度>] --title "<简短标题>" --prompt "<完整任务说明>"\`（可用 \`--agent\` 为每步指定不同已启用引擎，如 \`claude\`、\`codex\`、\`agy\` 等，实时清单见 \`status\`；传入 \`--after\` 时若省略 \`--repo\`/\`--branch\` 将自动继承前序任务工作树并在前序完成后自动启动）`,
     "- 保留已完成子会话进程不自动回收：`./bin/orbis-bot keep-open --item <itemId>`（子会话显式 `worker-done` 交卷后默认约 3 分钟自动回收闲置进程，保留历史与工作树）",
     "- 读取子会话或外部会话近期输出：`./bin/orbis-bot read (--item <itemId> | --runtime <runtimeId> | --session <sessionId>) [--limit 16]`",
     "- 向任务卡或电脑上任意在线会话发指令（也可直接回复子会话的 `worker-ask` 提问）：`./bin/orbis-bot send (--item <itemId> | --runtime <runtimeId> | --session <sessionId>) --prompt \"<补充说明或答复>\"`",

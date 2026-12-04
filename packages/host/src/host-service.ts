@@ -3253,6 +3253,20 @@ export class HostService {
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
       ),
+      dispatchableAgents: () => {
+        const agents = this.#launchableAgentsSnapshot().filter(
+          k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop",
+        );
+        if (
+          this.#options.createAgyRuntime !== undefined
+          && !this.#disabledSources.has(AGY_KIND)
+          && this.#options.agyCredentialConfigured?.() !== false
+          && !agents.includes(AGY_KIND)
+        ) {
+          agents.push(AGY_KIND);
+        }
+        return agents;
+      },
       listSessions: async () => this.#runtimesSnapshot().map(r => {
         const sc = this.#agentFacts.scopeOf(r.runtimeId);
         return {
@@ -3308,16 +3322,20 @@ export class HostService {
         } else if (!backend && (kind === "hermes" || kind === OPENCODE_KIND)) {
           await this.#ensureSharedAgent(kind, () => !this.#serviceClosed);
           backend = this.#backends.find(b => b.kind === kind && b.isReady());
+        } else if (!backend && kind === AGY_KIND) {
+          await this.#ensureAgyReady(() => !this.#serviceClosed);
+          backend = this.#backends.find(b => b.kind === kind && b.isReady());
         }
         if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
         const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
         const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
         const effectiveSpawnMode = spawnMode === "auto" && kind !== "claude" ? "headless" : spawnMode;
+        const activateConfiguration = kind === AGY_KIND ? undefined : configuration;
         let act: BackendActivation;
         try {
           act = await backend.activate(
             activateTarget,
-            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(configuration ? { configuration } : {}) },
+            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
           );
         } catch (error) {
           const canFallbackHeadless = effectiveSpawnMode === "tui" && kind !== "claude"
@@ -3326,12 +3344,20 @@ export class HostService {
           this.#options.log?.(`Bot ${kind} TUI 启动失败，自动回退无头模式：${describeError(error)}`);
           act = await backend.activate(
             activateTarget,
-            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: "headless", ...(configuration ? { configuration } : {}) },
+            { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: "headless", ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
           );
         }
         this.#invalidateCatalog();
         const found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
         if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
+        if (kind === AGY_KIND && configuration) {
+          if (configuration.model) {
+            backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "model", args: configuration.model });
+          }
+          if (configuration.thinking) {
+            backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "thinking", args: configuration.thinking });
+          }
+        }
         if (prompt && found.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
         return {
           agentKind: kind,
@@ -3385,6 +3411,18 @@ export class HostService {
     }
     if (event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
       if ((this.#interactionIds.get(runtimeId)?.size ?? 0) === 0) void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: null });
+      return;
+    }
+    if (event.type === "turn.finished" && event.outcome === "completed") {
+      const scope = this.#agentFacts.scopeOf(runtimeId);
+      const recent = scope ? this.#conversationState.recentTranscript(scope, 8) : [];
+      const lastAssistant = [...recent].reverse().find(e => e.role === "assistant")?.text ?? null;
+      void manager.observeRuntimeUpdate({
+        runtimeId,
+        status: "idle",
+        pendingPrompt: null,
+        ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
+      });
       return;
     }
     if (event.type === "session.patch" && event.live?.turn?.outcome === "completed") {
