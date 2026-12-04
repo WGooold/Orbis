@@ -42,7 +42,7 @@ const presets = curatedPresets([
     websiteUrl: p.websiteUrl, ...(p.icon ? { icon: p.icon } : {}), isPartner: p.isPartner === true, requiresOAuth: p.requiresOAuth === true, apiFormat: p.apiFormat ?? "responses",
     config: { auth: p.auth, config: p.config, ...(p.modelCatalog ? { modelCatalog: { models: p.modelCatalog } } : {}), ...(p.codexChatReasoning ? { codexChatReasoning: p.codexChatReasoning } : {}), ...(p.promptCacheRouting ? { promptCacheRouting: p.promptCacheRouting } : {}) },
   })),
-]).map(({ isPartner: _isPartner, ...rest }) => rest);
+]).map(preset => { const next = { ...preset }; delete next.isPartner; return next; });
 
 await writeFile(
   new URL("../packages/host/src/provider-presets.ts", import.meta.url),

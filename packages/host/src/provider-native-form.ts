@@ -1,5 +1,4 @@
 import type { ProviderFields } from "./provider-form.js";
-import { ProviderError } from "./provider-error.js";
 import type { NativeProviderKind } from "./provider-native.js";
 
 type Obj = Record<string, unknown>;

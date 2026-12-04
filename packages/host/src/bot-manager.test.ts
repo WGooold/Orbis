@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { SessionConfigurationValues } from "@orbis/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { BotManager } from "./bot-manager.js";
 import { deviceAgentView, projectAgentMessage } from "./device-agent-visibility.js";
@@ -70,7 +71,7 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const promptsSent: { runtimeId: string; text: string }[] = [];
     const stopped: string[] = [];
     const closed: string[] = [];
-    const configs: Array<{ model?: string; thinking?: string } | undefined> = [];
+    const configs: Array<SessionConfigurationValues | undefined> = [];
     const statuses = new Map<string, "idle" | "running" | "needs_you" | "offline">([
       ["claude:ext-rt", "idle"],
     ]);

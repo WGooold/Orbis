@@ -104,7 +104,7 @@ describe("non-blocking live Agent updates and background task preservation", () 
     runtime.markStarted();
     expect(runtime.isIdleForReload()).toBe(true);
 
-    await runtime.activate({ kind: "new", cwd: root });
+    await runtime.activate({ type: "new", cwd: root });
     expect(runtime.isIdleForReload()).toBe(true);
 
     ownedServer.onNotification?.("turn/started", { threadId: "thread-1", turn: { id: "turn-1", status: "inProgress" } });
@@ -205,13 +205,15 @@ describe("non-blocking live Agent updates and background task preservation", () 
       prepareDshRuntime: vi.fn(async () => serviceOptions.ensureDshRuntime?.()),
       refreshLocalAgentAvailability: vi.fn(async (kind: "pi" | "codex" | "dsh" | "claude" | "hermes") => {
         refreshedKinds.push(kind);
-        if (kind === "codex") await serviceOptions.prepareManagedCodex?.("codex", { isCurrent: () => true });
-        if (kind === "dsh") await serviceOptions.prepareManagedDsh?.("dsh", { isCurrent: () => true });
+        const lease = { isCurrent: () => true, signal: new AbortController().signal };
+        if (kind === "codex") await serviceOptions.prepareManagedCodex?.("codex", lease);
+        if (kind === "dsh") await serviceOptions.prepareManagedDsh?.("dsh", lease);
       }),
       start: vi.fn(async () => {
-        serviceOptions.onRelayState?.("connected");
-        await serviceOptions.prepareManagedCodex?.("codex", { isCurrent: () => true });
-        await serviceOptions.prepareManagedDsh?.("dsh", { isCurrent: () => true });
+        serviceOptions.onStateChange?.("connected");
+        const lease = { isCurrent: () => true, signal: new AbortController().signal };
+        await serviceOptions.prepareManagedCodex?.("codex", lease);
+        await serviceOptions.prepareManagedDsh?.("dsh", lease);
       }),
       stop: serviceStop,
     } as unknown as HostService;

@@ -35,7 +35,7 @@ try {
 const presets = curatedPresets(providerPresets.flatMap((p, index) => p.hidden || p.isCustomTemplate || p.requiresOAuth || (p.apiFormat && p.apiFormat !== "anthropic") ? [] : [{
   id: `claude-${index}`, kind: "claude", name: p.name, category: p.isOfficial ? "official" : p.category ?? "custom",
   websiteUrl: p.websiteUrl, ...(p.icon ? { icon: p.icon } : {}), isPartner: p.isPartner === true, config: p.settingsConfig,
-}])).map(({ isPartner: _isPartner, ...rest }) => rest);
+}])).map(preset => { const next = { ...preset }; delete next.isPartner; return next; });
 
 await writeFile(
   new URL("../packages/host/src/claude-provider-presets.ts", import.meta.url),

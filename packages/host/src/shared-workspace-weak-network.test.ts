@@ -487,7 +487,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     let eventSeq = 1;
     const sendHostJson = (message: Record<string, unknown>): void => {
       const wireMsg = { protocolVersion: PROTOCOL_VERSION, ...message };
-      const channel = channelForDeviceMessage(wireMsg as { type: string; event?: { type?: string } });
+      const channel = channelForDeviceMessage(wireMsg as unknown as { type: string; event?: { type?: string } });
       hostLink?.send(Buffer.from(JSON.stringify(wireMsg), "utf8"), channel);
     };
 
