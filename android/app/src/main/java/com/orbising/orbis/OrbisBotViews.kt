@@ -150,40 +150,6 @@ internal fun OrbisBotAvatarBadge(
     }
 }
 
-@Composable
-private fun BotConsoleChip(
-    label: String,
-    tint: Color,
-    containerColor: Color,
-    borderColor: Color,
-    onClick: (() -> Unit)? = null,
-    leading: (@Composable () -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val shape = RoundedCornerShape(999.dp)
-    Row(
-        modifier = modifier
-            .height(26.dp)
-            .clip(shape)
-            .background(containerColor)
-            .border(1.dp, borderColor, shape)
-            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .padding(horizontal = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        leading?.invoke()
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.Medium,
-            color = tint,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OrbisBotTopBar(
@@ -337,63 +303,6 @@ internal fun OrbisBotTopBar(
             },
         )
 
-        // Persistent Bot capability & console status rail so the Bot console is unmistakably distinct even when idle.
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp)
-                .testTag("orbis-bot-console-rail"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!agentKind.isNullOrBlank()) {
-                BotConsoleChip(
-                    label = brand.title,
-                    tint = brand.accent(),
-                    containerColor = palette.material.lift,
-                    borderColor = botAccent.copy(alpha = 0.16f),
-                    onClick = onOpenBotSettings,
-                    leading = { AgentIcon(brand, Modifier.size(13.dp)) },
-                    modifier = Modifier.testTag("orbis-bot-agent-pill"),
-                )
-            }
-            if (snap != null) {
-                BotConsoleChip(
-                    label = if (snap.allowApprovalDelegation) L10n.tr("代批已开") else L10n.tr("手动审批"),
-                    tint = if (snap.allowApprovalDelegation) botAccent else palette.muted,
-                    containerColor = if (snap.allowApprovalDelegation) botAccent.copy(alpha = 0.11f) else palette.material.lift,
-                    borderColor = if (snap.allowApprovalDelegation) botAccent.copy(alpha = 0.24f) else palette.faint.copy(alpha = 0.35f),
-                    onClick = onOpenBotSettings,
-                )
-                if (snap.lookAroundEnabled) {
-                    val hours = (snap.lookAroundIntervalMinutes / 60).coerceAtLeast(1)
-                    BotConsoleChip(
-                        label = L10n.tr("每 {0}h 巡检", hours),
-                        tint = botAccent,
-                        containerColor = botAccent.copy(alpha = 0.11f),
-                        borderColor = botAccent.copy(alpha = 0.24f),
-                        onClick = onOpenBotSettings,
-                    )
-                } else if (snap.autoTidyUp) {
-                    BotConsoleChip(
-                        label = L10n.tr("自动整理记忆"),
-                        tint = palette.muted,
-                        containerColor = palette.material.lift,
-                        borderColor = palette.faint.copy(alpha = 0.35f),
-                        onClick = onOpenBotSettings,
-                    )
-                }
-                if (snap.items.isEmpty()) {
-                    BotConsoleChip(
-                        label = L10n.tr("在途任务 0 项"),
-                        tint = palette.muted,
-                        containerColor = palette.material.lift,
-                        borderColor = palette.faint.copy(alpha = 0.35f),
-                    )
-                }
-            }
-        }
         HorizontalDivider(thickness = 1.dp, color = botAccent.copy(alpha = 0.14f))
     }
 }
@@ -829,12 +738,7 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
     val botAccent = rememberOrbisBotAccent()
     val snap = state.botSnapshot
     var selectedAgent by rememberSaveable { mutableStateOf("") }
-    var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
-    var autoTidyUp by rememberSaveable { mutableStateOf(true) }
-    var lookAroundEnabled by rememberSaveable { mutableStateOf(false) }
-    var lookAroundIntervalMinutes by rememberSaveable { mutableIntStateOf(120) }
     var soulText by rememberSaveable { mutableStateOf("") }
-    var memoryText by rememberSaveable { mutableStateOf("") }
     var loadedRevision by rememberSaveable { mutableIntStateOf(-1) }
     var pendingSaveFromRevision by rememberSaveable { mutableIntStateOf(-1) }
     var confirmResetOpen by rememberSaveable { mutableStateOf(false) }
@@ -851,11 +755,8 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
             }
             if (snap.revision != loadedRevision) {
                 selectedAgent = snap.agentKind ?: snap.availableAgents.firstOrNull().orEmpty()
-                allowApprovalDelegation = snap.allowApprovalDelegation
-                autoTidyUp = snap.autoTidyUp
-                lookAroundEnabled = snap.lookAroundEnabled
-                lookAroundIntervalMinutes = snap.lookAroundIntervalMinutes
-                soulText = snap.soul; memoryText = snap.memory; loadedRevision = snap.revision
+                soulText = snap.soul
+                loadedRevision = snap.revision
             }
         }
     }
@@ -875,97 +776,51 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
             },
         )
     }
-    OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.92f) {
-        Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp).testTag("orbis-bot-settings-sheet"), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+    OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.78f) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp).testTag("orbis-bot-settings-sheet"),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(L10n.tr("Bot 设置"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, color = palette.ink, modifier = Modifier.weight(1f))
                 NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭"), compact = true)
             }
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 val agents = snap?.availableAgents.orEmpty()
-                if (agents.isNotEmpty()) {
+                if (agents.size > 1) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(L10n.tr("承载 Agent"), style = MaterialTheme.typography.labelLarge, color = palette.muted)
+                        Text(L10n.tr("驱动引擎"), style = MaterialTheme.typography.labelLarge, color = palette.muted)
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             agents.forEach { kind ->
                                 val chosen = selectedAgent == kind
+                                val brand = agentBrand(kind)
                                 NeumorphSurface(
                                     Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-agent-$kind").semantics { selected = chosen },
                                     shape = RemoteUi.ControlShape, style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                                     shadowScale = 0.45f, onClick = { selectedAgent = kind },
                                 ) {
-                                    Box(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), contentAlignment = Alignment.Center) {
-                                        Text(kind, style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(L10n.tr("允许 Bot 代批权限"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
-                        androidx.compose.material3.Switch(
-                            checked = allowApprovalDelegation,
-                            onCheckedChange = { allowApprovalDelegation = it },
-                            modifier = Modifier.testTag("orbis-bot-approval-delegation"),
-                        )
-                    }
-                }
-                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(L10n.tr("自动整理记忆"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
-                        androidx.compose.material3.Switch(
-                            checked = autoTidyUp,
-                            onCheckedChange = { autoTidyUp = it },
-                            modifier = Modifier.testTag("orbis-bot-auto-tidy"),
-                        )
-                    }
-                }
-                NeumorphSurface(modifier = Modifier.fillMaxWidth(), shape = RemoteUi.ControlShape, contentPadding = 14.dp) {
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text(L10n.tr("定时巡检"), style = MaterialTheme.typography.labelLarge, color = palette.ink, modifier = Modifier.weight(1f))
-                            androidx.compose.material3.Switch(
-                                checked = lookAroundEnabled,
-                                onCheckedChange = { lookAroundEnabled = it },
-                                modifier = Modifier.testTag("orbis-bot-look-around"),
-                            )
-                        }
-                        if (lookAroundEnabled) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf(60 to "1 小时", 120 to "2 小时", 240 to "4 小时").forEach { (mins, label) ->
-                                    val chosen = lookAroundIntervalMinutes == mins
-                                    NeumorphSurface(
-                                        Modifier.testTag("orbis-bot-look-interval-$mins").semantics { selected = chosen },
-                                        shape = RemoteUi.ControlShape,
-                                        style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                                        shadowScale = 0.45f,
-                                        onClick = { lookAroundIntervalMinutes = mins },
+                                    Row(
+                                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                            Text(L10n.tr(label), style = MaterialTheme.typography.labelMedium, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
-                                        }
+                                        AgentIcon(brand, Modifier.size(16.dp))
+                                        Text(brand.title, style = MaterialTheme.typography.labelLarge, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal, color = if (chosen) botAccent else palette.muted)
                                     }
                                 }
                             }
                         }
                     }
                 }
-                NeumorphTextField(soulText, { soulText = it }, modifier = Modifier.testTag("orbis-bot-soul-input"), label = { Text(L10n.tr("行事准则")) }, minLines = 4, maxLines = 8, enabled = state.e2eReady && !state.botBusy)
-                NeumorphTextField(memoryText, { memoryText = it }, modifier = Modifier.testTag("orbis-bot-memory-input"), label = { Text(L10n.tr("长期记忆")) }, minLines = 4, maxLines = 8, enabled = state.e2eReady && !state.botBusy)
+                NeumorphTextField(
+                    soulText,
+                    { soulText = it },
+                    modifier = Modifier.testTag("orbis-bot-soul-input"),
+                    label = { Text(L10n.tr("偏好与规则")) },
+                    minLines = 3,
+                    maxLines = 6,
+                    enabled = state.e2eReady && !state.botBusy,
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                     NeumorphTextButton(
                         L10n.tr("开启新对话"),
@@ -975,11 +830,16 @@ internal fun OrbisBotSettingsSheet(state: RemoteState, model: RemoteViewModel, o
                         dismissOnClick = false,
                     )
                     NeumorphTextButton(
-                        L10n.tr("保存 Bot 设置"),
+                        L10n.tr("保存"),
                         {
                             snap?.let {
                                 pendingSaveFromRevision = it.revision
-                                model.configureHostBot(it.revision, selectedAgent.ifBlank { null }, soulText, memoryText, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes)
+                                model.configureHostBot(
+                                    rev = it.revision,
+                                    agent = selectedAgent.ifBlank { null },
+                                    soul = soulText,
+                                    mem = null,
+                                )
                             }
                         },
                         modifier = Modifier.testTag("orbis-bot-save"),

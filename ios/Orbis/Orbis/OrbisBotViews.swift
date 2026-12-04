@@ -121,35 +121,6 @@ func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
     return snap.agentKind ?? L10n.tr("空闲")
 }
 
-private struct BotConsoleChip<Leading: View>: View {
-    let label: String
-    let tint: Color
-    let fill: Color
-    let border: Color
-    let action: (() -> Void)?
-    @ViewBuilder let leading: () -> Leading
-
-    var body: some View {
-        let content = HStack(spacing: 5) {
-            leading()
-            Text(label)
-                .font(.orbisCaption(.medium))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 9)
-        .frame(height: 26)
-        .background(Capsule().fill(fill))
-        .overlay(Capsule().strokeBorder(border, lineWidth: 1))
-
-        if let action {
-            Button(action: action) { content }.buttonStyle(.plain)
-        } else {
-            content
-        }
-    }
-}
-
 struct OrbisBotTopBar: View {
     @ObservedObject var store: OrbisStore
     let runtime: RuntimeSummary?
@@ -229,64 +200,6 @@ struct OrbisBotTopBar: View {
                         .accessibilityIdentifier("orbis-bot-settings")
                 }
             }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let kind, !kind.isEmpty {
-                        BotConsoleChip(
-                            label: agentTitle(kind),
-                            tint: palette.agent(kind),
-                            fill: palette.lift,
-                            border: botAccent.opacity(0.16),
-                            action: onOpenSettings
-                        ) {
-                            AgentEmblem(kind: kind, size: 13, recessed: false)
-                        }
-                        .accessibilityIdentifier("orbis-bot-agent-pill")
-                    }
-                    if let snap {
-                        BotConsoleChip(
-                            label: snap.allowApprovalDelegation ? L10n.tr("代批已开") : L10n.tr("手动审批"),
-                            tint: snap.allowApprovalDelegation ? botAccent : palette.secondary,
-                            fill: snap.allowApprovalDelegation ? botAccent.opacity(0.11) : palette.lift,
-                            border: snap.allowApprovalDelegation ? botAccent.opacity(0.24) : palette.outline.opacity(0.45),
-                            action: onOpenSettings
-                        ) { EmptyView() }
-
-                        if snap.lookAroundEnabled {
-                            let hours = max(1, snap.lookAroundIntervalMinutes / 60)
-                            BotConsoleChip(
-                                label: L10n.tr("每 {0}h 巡检", "\(hours)"),
-                                tint: botAccent,
-                                fill: botAccent.opacity(0.11),
-                                border: botAccent.opacity(0.24),
-                                action: onOpenSettings
-                            ) { EmptyView() }
-                        } else if snap.autoTidyUp {
-                            BotConsoleChip(
-                                label: L10n.tr("自动整理记忆"),
-                                tint: palette.secondary,
-                                fill: palette.lift,
-                                border: palette.outline.opacity(0.45),
-                                action: onOpenSettings
-                            ) { EmptyView() }
-                        }
-
-                        if snap.items.isEmpty {
-                            BotConsoleChip(
-                                label: L10n.tr("在途任务 0 项"),
-                                tint: palette.secondary,
-                                fill: palette.lift,
-                                border: palette.outline.opacity(0.45),
-                                action: nil
-                            ) { EmptyView() }
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-            }
-            .accessibilityIdentifier("orbis-bot-console-rail")
 
             Rectangle()
                 .fill(botAccent.opacity(0.14))
@@ -738,12 +651,7 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @State private var selectedAgent: String = ""
-    @State private var allowApprovalDelegation: Bool = false
-    @State private var autoTidyUp: Bool = true
-    @State private var lookAroundEnabled: Bool = false
-    @State private var lookAroundIntervalMinutes: Int = 120
     @State private var soulText: String = ""
-    @State private var memoryText: String = ""
     @State private var loadedRevision: Int = -1
     @State private var pendingSaveFromRevision: Int?
     @State private var confirmResetOpen = false
@@ -761,18 +669,21 @@ struct OrbisBotSettingsSheet: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let agents = snap?.availableAgents, !agents.isEmpty {
-                        Text(L10n.tr("承载 Agent")).font(.orbisLabel()).foregroundStyle(palette.secondary)
+                    if let agents = snap?.availableAgents, agents.count > 1 {
+                        Text(L10n.tr("驱动引擎")).font(.orbisLabel()).foregroundStyle(palette.secondary)
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(agents, id: \.self) { kind in
                                     Button { selectedAgent = kind } label: {
-                                        Text(kind)
-                                            .font(.orbisLabel(selectedAgent == kind ? .semibold : .regular))
-                                            .foregroundStyle(selectedAgent == kind ? botAccent : palette.secondary)
-                                            .padding(.horizontal, 16)
-                                            .frame(minHeight: 48)
-                                            .neuSurface(inset: selectedAgent == kind, radius: OrbisRadius.control)
+                                        HStack(spacing: 6) {
+                                            AgentEmblem(kind: kind, size: 16, recessed: false)
+                                            Text(agentTitle(kind))
+                                                .font(.orbisLabel(selectedAgent == kind ? .semibold : .regular))
+                                                .foregroundStyle(selectedAgent == kind ? botAccent : palette.secondary)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .frame(minHeight: 44)
+                                        .neuSurface(inset: selectedAgent == kind, radius: OrbisRadius.control)
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("orbis-bot-agent-\(kind)")
@@ -780,59 +691,13 @@ struct OrbisBotSettingsSheet: View {
                             }
                         }
                     }
-                    Toggle(isOn: $allowApprovalDelegation) {
-                        Text(L10n.tr("允许 Bot 代批权限")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
-                    }
-                    .tint(botAccent)
-                    .padding(14)
-                    .neuSurface(inset: false, radius: OrbisRadius.control)
-                    .accessibilityIdentifier("orbis-bot-approval-delegation")
-                    Toggle(isOn: $autoTidyUp) {
-                        Text(L10n.tr("自动整理记忆")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
-                    }
-                    .tint(botAccent)
-                    .padding(14)
-                    .neuSurface(inset: false, radius: OrbisRadius.control)
-                    .accessibilityIdentifier("orbis-bot-auto-tidy")
-                    VStack(alignment: .leading, spacing: 10) {
-                        Toggle(isOn: $lookAroundEnabled) {
-                            Text(L10n.tr("定时巡检")).font(.orbisLabel(.medium)).foregroundStyle(palette.text)
-                        }
-                        .tint(botAccent)
-                        if lookAroundEnabled {
-                            HStack(spacing: 8) {
-                                ForEach([(60, "1 小时"), (120, "2 小时"), (240, "4 小时")], id: \.0) { mins, label in
-                                    let chosen = lookAroundIntervalMinutes == mins
-                                    Button { lookAroundIntervalMinutes = mins } label: {
-                                        Text(L10n.tr(label))
-                                            .font(.orbisCaption(chosen ? .semibold : .regular))
-                                            .foregroundStyle(chosen ? botAccent : palette.secondary)
-                                            .padding(.horizontal, 12).padding(.vertical, 8)
-                                            .neuSurface(inset: chosen, radius: OrbisRadius.control)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .neuSurface(inset: false, radius: OrbisRadius.control)
-                    .accessibilityIdentifier("orbis-bot-look-around")
-                    Text(L10n.tr("行事准则")).font(.orbisLabel()).foregroundStyle(palette.secondary)
+                    Text(L10n.tr("偏好与规则")).font(.orbisLabel()).foregroundStyle(palette.secondary)
                     TextEditor(text: $soulText)
                         .font(.orbisBody())
                         .scrollContentBackground(.hidden)
-                        .frame(minHeight: 112)
+                        .frame(minHeight: 108)
                         .neuSurface(inset: true, radius: OrbisRadius.control, padding: 12)
                         .accessibilityIdentifier("orbis-bot-soul-editor")
-
-                    Text(L10n.tr("长期记忆")).font(.orbisLabel()).foregroundStyle(palette.secondary)
-                    TextEditor(text: $memoryText)
-                        .font(.orbisBody())
-                        .scrollContentBackground(.hidden)
-                        .frame(minHeight: 112)
-                        .neuSurface(inset: true, radius: OrbisRadius.control, padding: 12)
-                        .accessibilityIdentifier("orbis-bot-memory-editor")
 
                     HStack(spacing: 12) {
                         Button { confirmResetOpen = true } label: {
@@ -846,9 +711,9 @@ struct OrbisBotSettingsSheet: View {
                         Button {
                             guard let rev = snap?.revision else { return }
                             pendingSaveFromRevision = rev
-                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText, memory: memoryText, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)
+                            store.configureHostBot(expectedRevision: rev, agentKind: selectedAgent.isEmpty ? nil : selectedAgent, soul: soulText)
                         } label: {
-                            Text(L10n.tr("保存 Bot 设置")).font(.orbisLabel(.semibold)).foregroundStyle(botAccent)
+                            Text(L10n.tr("保存")).font(.orbisLabel(.semibold)).foregroundStyle(botAccent)
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
                         }
                         .buttonStyle(.plain)
@@ -886,7 +751,6 @@ struct OrbisBotSettingsSheet: View {
         guard let snap, snap.revision != loadedRevision else { return }
         loadedRevision = snap.revision
         selectedAgent = snap.agentKind ?? snap.availableAgents.first ?? ""
-        allowApprovalDelegation = snap.allowApprovalDelegation; autoTidyUp = snap.autoTidyUp; lookAroundEnabled = snap.lookAroundEnabled; lookAroundIntervalMinutes = snap.lookAroundIntervalMinutes; soulText = snap.soul
-        memoryText = snap.memory
+        soulText = snap.soul
     }
 }

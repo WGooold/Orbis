@@ -3312,7 +3312,7 @@ export class HostService {
         if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
         const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
         const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
-        const effectiveSpawnMode = kind === "codex" && spawnMode === "auto" ? "headless" : spawnMode;
+        const effectiveSpawnMode = spawnMode === "auto" && kind !== "claude" ? "headless" : spawnMode;
         let act: BackendActivation;
         try {
           act = await backend.activate(
