@@ -125,6 +125,11 @@ struct HostBotTests {
         #expect(isBotOwnedSession(sessionId: "s-bot-retired", cwd: "/other", snapshot: snap) == true)
         #expect(isBotOwnedSession(sessionId: "s-user-1", cwd: "/Users/test/app", snapshot: snap) == false)
 
+        let desktopInBotHome = RuntimeSummary(runtimeId: "codex-desktop:user-in-bot-home", name: "Codex", cwd: "/Users/test/.orbis/bot/home", status: "idle", sessionId: "codex-desktop:user-in-bot-home", agentKind: "codexDesktop")
+        #expect(isBotMainRuntime(desktopInBotHome, snapshot: snap) == false)
+        #expect(isBotOwnedRuntime(desktopInBotHome, snapshot: snap) == false)
+        #expect(isBotOwnedSession(sessionId: desktopInBotHome.sessionId, cwd: desktopInBotHome.cwd, snapshot: snap) == false)
+
         let dismissSingle = buildHostBotDismissMessage(protocolVersion: 19, requestId: "r1", itemId: "item-1")
         #expect(dismissSingle["itemId"] as? String == "item-1")
         #expect(dismissSingle["clearCompleted"] == nil)

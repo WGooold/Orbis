@@ -381,4 +381,45 @@ class HostBotTest {
         assertTrue(shouldPresentChatOverlay("launch:req-1", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
         assertTrue(shouldPresentChatOverlay("claude:s-user", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
     }
+
+    @Test
+    fun userOpenedSessionsInBotHomeDirAreNotHiddenWhenAuthoritativeBotIdentityExists() {
+        val snap = HostBotSnapshotUi(
+            revision = 10,
+            enabled = true,
+            name = "Orbis Bot",
+            agentKind = "codex",
+            homeDir = "/Users/test/.orbis/bot/home",
+            sessionId = "s-bot",
+            runtimeId = "codex:s-bot",
+            managedRuntimeIds = setOf("codex:s-bot"),
+            managedSessionIds = setOf("s-bot"),
+        )
+        val botMain = RuntimeSummary("codex:s-bot", "Orbis Bot", "/Users/test/.orbis/bot/home", "idle", sessionId = "s-bot", agentKind = "codex")
+        val desktopInBotHome = RuntimeSummary(
+            runtimeId = "codex-desktop:01a23fce-4cd9",
+            name = "Codex",
+            cwd = "/Users/test/.orbis/bot/home",
+            status = "idle",
+            sessionId = "codex-desktop:01a23fce-4cd9",
+            agentKind = "codexDesktop",
+        )
+        assertTrue(isBotMainRuntime(botMain, snap))
+        assertTrue(isBotOwnedRuntime(botMain, snap))
+        assertFalse(isBotMainRuntime(desktopInBotHome, snap))
+        assertFalse(isBotOwnedRuntime(desktopInBotHome, snap))
+        assertFalse(isBotOwnedSession(desktopInBotHome.sessionId, desktopInBotHome.cwd, snap))
+
+        val state = RemoteState(
+            deviceId = "dev-1",
+            connection = RelayConnection.ONLINE,
+            botSnapshot = snap,
+            runtimes = mapOf(botMain.runtimeId to botMain, desktopInBotHome.runtimeId to desktopInBotHome),
+            homeSnapshot = listOf(
+                HomeRuntimeCard(botMain, "Orbis Bot", false),
+                HomeRuntimeCard(desktopInBotHome, "Codex", false),
+            ),
+        )
+        assertEquals(listOf(desktopInBotHome.runtimeId), state.homeCards.map { it.runtime.runtimeId })
+    }
 }

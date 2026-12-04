@@ -119,11 +119,18 @@ internal fun isBotHomePath(path: String?, homeDir: String?): Boolean {
     return normPath == normHome || normPath.startsWith("$normHome/") || normPath.startsWith("$normHome\\")
 }
 
+private fun hasAuthoritativeBotIdentity(snap: HostBotSnapshotUi): Boolean =
+    !snap.runtimeId.isNullOrBlank() || !snap.sessionId.isNullOrBlank() ||
+        snap.managedRuntimeIds.isNotEmpty() || snap.managedSessionIds.isNotEmpty()
+
 internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null || !snap.enabled) return false
     if (!snap.runtimeId.isNullOrBlank() && runtime.runtimeId == snap.runtimeId) return true
     if (!snap.sessionId.isNullOrBlank() && runtime.sessionId == snap.sessionId) return true
-    if (snap.runtimeId == null && isBotHomePath(runtime.cwd, snap.homeDir)) return true
+    if (!hasAuthoritativeBotIdentity(snap) &&
+        (snap.agentKind == null || runtime.agentKind == snap.agentKind) &&
+        isBotHomePath(runtime.cwd, snap.homeDir)
+    ) return true
     return false
 }
 
@@ -134,24 +141,26 @@ internal fun isBotOwnedRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?
     val dirSid = runtime.directorySessionId
     if (!sid.isNullOrBlank() && (sid == snap.sessionId || sid in snap.managedSessionIds)) return true
     if (!dirSid.isNullOrBlank() && (dirSid == snap.sessionId || dirSid in snap.managedSessionIds)) return true
-    if (isBotHomePath(runtime.cwd, snap.homeDir)) return true
-    return snap.items.any { item ->
-        item.runtimeId == runtime.runtimeId ||
-            (!sid.isNullOrBlank() && item.sessionId == sid) ||
-            (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
-    }
+    if (snap.items.any { item ->
+            item.runtimeId == runtime.runtimeId ||
+                (!sid.isNullOrBlank() && item.sessionId == sid) ||
+                (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
+        }
+    ) return true
+    return !hasAuthoritativeBotIdentity(snap) &&
+        (snap.agentKind == null || runtime.agentKind == snap.agentKind) &&
+        isBotHomePath(runtime.cwd, snap.homeDir)
 }
 
 internal fun isBotOwnedSession(sessionId: String?, cwd: String?, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null) return false
-    if (isBotHomePath(cwd, snap.homeDir)) return true
     if (!sessionId.isNullOrBlank()) {
         if (sessionId == snap.sessionId || sessionId in snap.managedSessionIds) return true
         val rawTail = sessionId.substringAfter("codex-history:", sessionId)
         if (rawTail != sessionId && (rawTail == snap.sessionId || rawTail in snap.managedSessionIds)) return true
         if (snap.items.any { it.sessionId == sessionId || (rawTail != sessionId && it.sessionId == rawTail) }) return true
     }
-    return false
+    return !hasAuthoritativeBotIdentity(snap) && isBotHomePath(cwd, snap.homeDir)
 }
 
 internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {

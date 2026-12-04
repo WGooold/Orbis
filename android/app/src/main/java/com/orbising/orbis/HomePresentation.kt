@@ -40,7 +40,7 @@ private fun RemoteState.homeFactsComplete(runtime: RuntimeSummary): Boolean {
 
 internal val RemoteState.homeRuntimesLoading: Boolean get() = homeSnapshot == null
 internal val RemoteState.homeRuntimesUpdating: Boolean
-    get() = !e2eReady || !homeDirectoryReceived || !runtimes.values.all(::homeFactsComplete)
+    get() = !e2eReady || !homeDirectoryReceived || !runtimes.values.filter { !isBotOwnedRuntime(it, botSnapshot) }.all(::homeFactsComplete)
 internal val RemoteState.homeCards: List<HomeRuntimeCard>
     get() = closingRuntimeIds.let { closing ->
         homeSnapshot.orEmpty().filter { it.runtime.runtimeId !in closing && !isBotOwnedRuntime(it.runtime, botSnapshot) }
@@ -52,6 +52,7 @@ internal val RemoteState.homeRuntimesError: String?
         if (!homeRuntimesUpdating) return null
         if (connection == RelayConnection.OFFLINE) return L10n.tr("电脑未连接，请重试")
         for (runtime in runtimes.values) {
+            if (isBotOwnedRuntime(runtime, botSnapshot)) continue
             if (runtime.sessionId.isNullOrBlank()) return L10n.tr("会话身份尚未就绪，请重新加载")
             val read = homeRead(runtime)
             val snapshot = homeModelSnapshot(runtime)

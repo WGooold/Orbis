@@ -112,11 +112,18 @@ func isBotHomePath(_ path: String?, homeDir: String?) -> Bool {
     return normPath == normHome || normPath.hasPrefix(normHome + "/") || normPath.hasPrefix(normHome + "\\")
 }
 
+private func hasAuthoritativeBotIdentity(_ snapshot: HostBotSnapshotUi) -> Bool {
+    !(snapshot.runtimeId ?? "").isEmpty || !(snapshot.sessionId ?? "").isEmpty ||
+        !snapshot.managedRuntimeIds.isEmpty || !snapshot.managedSessionIds.isEmpty
+}
+
 func isBotMainRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
     guard let snapshot, snapshot.enabled else { return false }
     if let rid = snapshot.runtimeId, !rid.isEmpty, runtime.runtimeId == rid { return true }
     if let sid = snapshot.sessionId, !sid.isEmpty, runtime.sessionId == sid { return true }
-    if snapshot.runtimeId == nil, isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir) { return true }
+    if !hasAuthoritativeBotIdentity(snapshot),
+       (snapshot.agentKind == nil || runtime.agentKind == snapshot.agentKind),
+       isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir) { return true }
     return false
 }
 
@@ -125,17 +132,18 @@ func isBotOwnedRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) 
     if runtime.runtimeId == snapshot.runtimeId || snapshot.managedRuntimeIds.contains(runtime.runtimeId) { return true }
     if let sid = runtime.sessionId, !sid.isEmpty, (sid == snapshot.sessionId || snapshot.managedSessionIds.contains(sid)) { return true }
     if let dirSid = runtime.directorySessionId, !dirSid.isEmpty, (dirSid == snapshot.sessionId || snapshot.managedSessionIds.contains(dirSid)) { return true }
-    if isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir) { return true }
-    return snapshot.items.contains { item in
+    if snapshot.items.contains(where: { item in
         item.runtimeId == runtime.runtimeId ||
             (runtime.sessionId != nil && item.sessionId == runtime.sessionId) ||
             (runtime.directorySessionId != nil && item.sessionId == runtime.directorySessionId)
-    }
+    }) { return true }
+    return !hasAuthoritativeBotIdentity(snapshot) &&
+        (snapshot.agentKind == nil || runtime.agentKind == snapshot.agentKind) &&
+        isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir)
 }
 
 func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapshotUi?) -> Bool {
     guard let snapshot else { return false }
-    if isBotHomePath(cwd, homeDir: snapshot.homeDir) { return true }
     if let sessionId, !sessionId.isEmpty {
         if sessionId == snapshot.sessionId || snapshot.managedSessionIds.contains(sessionId) { return true }
         let prefix = "codex-history:"
@@ -146,7 +154,7 @@ func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapsh
         }
         if snapshot.items.contains(where: { $0.sessionId == sessionId }) { return true }
     }
-    return false
+    return !hasAuthoritativeBotIdentity(snapshot) && isBotHomePath(cwd, homeDir: snapshot.homeDir)
 }
 
 func botTabBadgeTone(_ snapshot: HostBotSnapshotUi?) -> String? {
