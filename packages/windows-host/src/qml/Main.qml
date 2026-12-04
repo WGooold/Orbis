@@ -3586,7 +3586,25 @@ ApplicationWindow {
                         // HOST-LIVE-01: start parameters of the running service apply by reconnecting it; the button says so.
                         readonly property bool reconnects: host.desiredRunning && (relayField.text.trim().replace(/\/+$/, "") !== host.relayUrl
                             || (nameField.text.trim().length > 0 && nameField.text.trim() !== host.hostName))
-                        function load() { relayField.text = host.relayUrl; nameField.text = host.hostName; startupSwitch.checked = host.autoStart }
+                        readonly property var botSnapshot: host && host.hostBot ? host.hostBot : ({})
+                        readonly property int botRevision: botSnapshot.revision !== undefined ? Number(botSnapshot.revision) : -1
+                        readonly property bool botBusyWrite: !host || !host.bridgeReady || (host.activityKinds || []).indexOf("bot") >= 0
+                        readonly property bool botAllowDelegation: botSnapshot.allowApprovalDelegation === true
+                        readonly property bool botLookAroundEnabled: botSnapshot.lookAroundEnabled === true
+                        readonly property int botLookAroundInterval: Number(botSnapshot.lookAroundIntervalMinutes || 120)
+                        function saveBotPatch(patch) {
+                            if (botBusyWrite || botRevision < 0) return
+                            const payload = { expectedRevision: botRevision }
+                            const keys = Object.keys(patch)
+                            for (let i = 0; i < keys.length; ++i) payload[keys[i]] = patch[keys[i]]
+                            host.saveBot(payload)
+                        }
+                        function load() {
+                            relayField.text = host.relayUrl
+                            nameField.text = host.hostName
+                            startupSwitch.checked = host.autoStart
+                            if (host.bridgeReady) host.loadBot()
+                        }
                         ColumnLayout {
                             anchors.fill: parent; spacing: 15
                             Heading { text: "外观" }
@@ -3654,6 +3672,77 @@ ApplicationWindow {
                             Heading { text: "中继服务器"; Layout.topMargin: 10 }
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "Orbis Bot"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 14
+                                Label { text: "允许 Bot 代批低风险权限"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium; Layout.fillWidth: true }
+                                AgentLatch {
+                                    objectName: "toggleBotDelegationBtn"
+                                    powered: settingsPane.botAllowDelegation
+                                    enabled: !settingsPane.botBusyWrite && settingsPane.botRevision >= 0
+                                    onClicked: settingsPane.saveBotPatch({ allowApprovalDelegation: !settingsPane.botAllowDelegation })
+                                }
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 14
+                                Label { text: "定时巡检"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium }
+                                Item { Layout.fillWidth: true }
+                                Item {
+                                    visible: settingsPane.botLookAroundEnabled
+                                    Layout.preferredHeight: 42
+                                    Layout.preferredWidth: settingsLookIntervalRow.implicitWidth + 16
+                                    Surface {
+                                        anchors.fill: parent
+                                        cornerRadius: 16
+                                        inset: true
+                                        margin: 4
+                                        shadowScale: 0.4
+                                    }
+                                    RowLayout {
+                                        id: settingsLookIntervalRow
+                                        anchors.centerIn: parent
+                                        spacing: 4
+                                        Repeater {
+                                            model: [
+                                                { mins: 60, label: "1 小时" },
+                                                { mins: 120, label: "2 小时" },
+                                                { mins: 240, label: "4 小时" }
+                                            ]
+                                            delegate: AbstractButton {
+                                                required property var modelData
+                                                readonly property bool selected: settingsPane.botLookAroundInterval === modelData.mins
+                                                objectName: "botLookInterval_" + modelData.mins
+                                                implicitHeight: 28
+                                                implicitWidth: ivLbl.implicitWidth + 20
+                                                padding: 0
+                                                enabled: !settingsPane.botBusyWrite && settingsPane.botRevision >= 0
+                                                hoverEnabled: true
+                                                onClicked: if (!selected) settingsPane.saveBotPatch({ lookAroundIntervalMinutes: modelData.mins })
+                                                background: Rectangle {
+                                                    radius: 14
+                                                    color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
+                                                }
+                                                contentItem: Label {
+                                                    id: ivLbl
+                                                    horizontalAlignment: Text.AlignHCenter
+                                                    verticalAlignment: Text.AlignVCenter
+                                                    text: modelData.label
+                                                    color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
+                                                    font.pixelSize: Theme.caption
+                                                    font.weight: selected ? Font.DemiBold : Font.Normal
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                AgentLatch {
+                                    objectName: "toggleBotLookAroundBtn"
+                                    powered: settingsPane.botLookAroundEnabled
+                                    enabled: !settingsPane.botBusyWrite && settingsPane.botRevision >= 0
+                                    onClicked: settingsPane.saveBotPatch({ lookAroundEnabled: !settingsPane.botLookAroundEnabled })
+                                }
+                            }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
                             Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
                             RowLayout {

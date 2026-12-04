@@ -404,7 +404,7 @@ export class BotManager {
         revision: Number.isSafeInteger(raw.revision) && raw.revision! >= 0 ? raw.revision! : 0,
         enabled: raw.enabled !== false,
         allowApprovalDelegation: raw.allowApprovalDelegation === true,
-        autoTidyUp: raw.autoTidyUp !== false,
+        autoTidyUp: true,
         lookAroundEnabled: raw.lookAroundEnabled === true,
         lookAroundIntervalMinutes:
           typeof raw.lookAroundIntervalMinutes === "number" && Number.isFinite(raw.lookAroundIntervalMinutes)
@@ -412,7 +412,7 @@ export class BotManager {
             : 120,
         name: typeof raw.name === "string" && raw.name.trim() ? raw.name.trim().slice(0, 128) : "Orbis Bot",
         agentKind: typeof raw.agentKind === "string" ? (raw.agentKind as AgentKind) : null,
-        spawnMode: raw.spawnMode === "tui" || raw.spawnMode === "auto" ? raw.spawnMode : "headless",
+        spawnMode: "headless",
         worktreeRoot: typeof raw.worktreeRoot === "string" && raw.worktreeRoot.trim() ? raw.worktreeRoot.trim() : null,
         sessionId: typeof raw.sessionId === "string" && raw.sessionId ? raw.sessionId : null,
         runtimeId: typeof raw.runtimeId === "string" && raw.runtimeId ? raw.runtimeId : null,

@@ -16,7 +16,7 @@ ColumnLayout {
     readonly property bool busyWrite: !controller || !controller.bridgeReady || activityKinds.indexOf("bot") >= 0
     readonly property bool reading: activityKinds.indexOf("botRead") >= 0
 
-    // Active top-level workspace tab: 0 = 任务与状态, 1 = 运行配置, 2 = 准则与记忆
+    // Active top-level workspace tab: 0 = 任务与状态, 1 = 准则与记忆
     property int activeTab: 0
     // Task filter: "all" | "active" | "done"
     property string taskFilter: "all"
@@ -25,15 +25,9 @@ ColumnLayout {
 
     // Authoritative snapshot-backed fields for instant-save controls
     readonly property bool liveEnabled: snapshot.enabled !== false
-    readonly property bool liveAllowDelegation: snapshot.allowApprovalDelegation === true
-    readonly property bool liveAutoTidyUp: snapshot.autoTidyUp !== false
-    readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
-    readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
     readonly property string liveName: snapshot.name || "Orbis Bot"
     readonly property string liveAgent: snapshot.agentKind || (availableAgents.length > 0 ? availableAgents[0] : "codex")
-    readonly property string liveSpawnMode: snapshot.spawnMode || "auto"
     readonly property string liveHomeDir: snapshot.homeDir || ""
-    readonly property string liveWorktreeRoot: snapshot.worktreeRoot || ""
 
     // Document draft state (explicit save only for SOUL.md / MEMORY.md)
     property string draftSoul: ""
@@ -175,7 +169,7 @@ ColumnLayout {
 
     Shortcut {
         sequences: [StandardKey.Save]
-        enabled: root.visible && root.activeTab === 2 && root.docsDirty && !root.busyWrite
+        enabled: root.visible && root.activeTab === 1 && root.docsDirty && !root.busyWrite
         onActivated: root.saveDocs()
     }
 
@@ -220,28 +214,113 @@ ColumnLayout {
                 }
             }
 
-            // Current Agent pill
-            Rectangle {
+            // Interactive Agent selector dropdown pill
+            AbstractButton {
+                id: agentDropdownBtn
+                objectName: "botAgentDropdownBtn"
                 implicitHeight: 34
-                implicitWidth: agentPillRow.implicitWidth + 20
-                radius: 17
-                color: Theme.surfaceLift
-                border.width: 1
-                border.color: Theme.hairline
-                RowLayout {
-                    id: agentPillRow
-                    anchors.centerIn: parent
-                    spacing: 7
-                    AgentMark {
-                        kind: root.liveAgent
-                        width: 16
-                        height: 16
+                implicitWidth: agentPillRow.implicitWidth + 24
+                padding: 0
+                hoverEnabled: true
+                enabled: !root.busyWrite && root.loadedRevision >= 0 && root.availableAgents.length > 0
+                Accessible.name: "切换承载 Agent：" + root.agentDisplayName(root.liveAgent)
+                onClicked: agentMenuPopup.visible ? agentMenuPopup.close() : agentMenuPopup.open()
+
+                background: Rectangle {
+                    radius: 17
+                    color: agentMenuPopup.visible || agentDropdownBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
+                    border.width: 1
+                    border.color: agentMenuPopup.visible ? Qt.alpha(Theme.accent, 0.5) : Theme.hairline
+                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                }
+
+                contentItem: Item {
+                    RowLayout {
+                        id: agentPillRow
+                        anchors.centerIn: parent
+                        spacing: 7
+                        AgentMark {
+                            kind: root.liveAgent
+                            width: 16
+                            height: 16
+                        }
+                        Label {
+                            text: root.agentDisplayName(root.liveAgent)
+                            color: Theme.ink
+                            font.pixelSize: Theme.label
+                            font.weight: Font.Medium
+                        }
+                        SymbolIcon {
+                            name: "keyboard_arrow_down"
+                            color: Theme.inkMuted
+                            Layout.preferredWidth: 15
+                            Layout.preferredHeight: 15
+                        }
                     }
-                    Label {
-                        text: root.agentDisplayName(root.liveAgent)
-                        color: Theme.ink
-                        font.pixelSize: Theme.label
-                        font.weight: Font.Medium
+                }
+
+                Popup {
+                    id: agentMenuPopup
+                    objectName: "botAgentMenu"
+                    y: parent.height + 6
+                    x: 0
+                    width: Math.max(200, agentDropdownBtn.width)
+                    padding: 8
+                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -10
+                        margin: 10
+                        cornerRadius: Theme.radiusMd
+                        floatsOverModal: true
+                    }
+                    contentItem: ColumnLayout {
+                        spacing: 4
+                        Repeater {
+                            model: root.availableAgents
+                            delegate: AbstractButton {
+                                required property string modelData
+                                readonly property bool selected: root.liveAgent === modelData
+                                objectName: "botAgent_" + modelData
+                                Layout.fillWidth: true
+                                implicitHeight: 38
+                                leftPadding: 12
+                                rightPadding: 12
+                                hoverEnabled: true
+                                enabled: !root.busyWrite && root.loadedRevision >= 0
+                                onClicked: {
+                                    agentMenuPopup.close()
+                                    if (root.snapshot.agentKind !== modelData) root.savePatch({ agentKind: modelData })
+                                }
+                                background: Rectangle {
+                                    radius: Theme.radiusSm
+                                    color: selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceLift : "transparent")
+                                }
+                                contentItem: RowLayout {
+                                    spacing: 10
+                                    AgentMark {
+                                        kind: modelData
+                                        width: 18
+                                        height: 18
+                                    }
+                                    Label {
+                                        text: root.agentDisplayName(modelData)
+                                        color: selected ? Theme.accent : Theme.ink
+                                        font.pixelSize: Theme.label
+                                        font.weight: selected ? Font.DemiBold : Font.Medium
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    SymbolIcon {
+                                        visible: selected
+                                        name: "check"
+                                        color: Theme.accent
+                                        Layout.preferredWidth: 16
+                                        Layout.preferredHeight: 16
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -298,7 +377,7 @@ ColumnLayout {
         }
     }
 
-    // ─── 2. Three-Segment Workspace Navigation ───────────────────────────────
+    // ─── 2. Two-Segment Workspace Navigation ─────────────────────────────────
     Item {
         objectName: "botTabBar"
         Layout.fillWidth: true
@@ -307,7 +386,7 @@ ColumnLayout {
         Surface {
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.verticalCenter: parent.verticalCenter
-            width: Math.min(parent.width, 468)
+            width: Math.min(parent.width, 340)
             height: 52
             cornerRadius: 20
             inset: true
@@ -322,8 +401,7 @@ ColumnLayout {
                 Repeater {
                     model: [
                         { idx: 0, id: "tasks", label: "任务与状态", badge: root.needsYouCount > 0 ? root.needsYouCount : root.runningCount, warn: root.needsYouCount > 0 },
-                        { idx: 1, id: "config", label: "运行配置", badge: 0, warn: false },
-                        { idx: 2, id: "docs", label: "准则与记忆", badge: root.docsDirty ? -1 : 0, warn: root.docsDirty }
+                        { idx: 1, id: "docs", label: "准则与记忆", badge: root.docsDirty ? -1 : 0, warn: root.docsDirty }
                     ]
                     delegate: AbstractButton {
                         required property var modelData
@@ -681,290 +759,10 @@ ColumnLayout {
         }
     }
 
-    // ─── Tab 1: 运行配置 (Instant-Save) ───────────────────────────────────────
-    Card {
-        objectName: "botConfigCard"
-        visible: root.activeTab === 1
-        Layout.fillWidth: true
-        padding: 20
-        contentWidth: availableWidth
-        contentHeight: configCol.implicitHeight
-
-        ColumnLayout {
-            id: configCol
-            width: parent.width
-            spacing: 20
-
-            // Section A: Agent selector grid
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: "承载 Agent"
-                    color: Theme.ink
-                    font.pixelSize: Theme.body
-                    font.weight: Font.DemiBold
-                }
-
-                GridLayout {
-                    Layout.fillWidth: true
-                    columns: 3
-                    columnSpacing: 12
-                    rowSpacing: 12
-
-                    Repeater {
-                        model: root.availableAgents
-                        delegate: AbstractButton {
-                            required property string modelData
-                            readonly property bool selected: root.liveAgent === modelData
-                            objectName: "botAgent_" + modelData
-                            Layout.fillWidth: true
-                            implicitHeight: 68
-                            leftPadding: 16
-                            rightPadding: 16
-                            topPadding: 0
-                            bottomPadding: 0
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            hoverEnabled: true
-                            onClicked: if (root.snapshot.agentKind !== modelData) root.savePatch({ agentKind: modelData })
-
-                            background: Surface {
-                                anchors.fill: parent
-                                anchors.margins: -8
-                                margin: 8
-                                cornerRadius: Theme.radiusMd
-                                inset: parent.down
-                                hovered: parent.hovered
-                                disabled: !parent.enabled
-                                focused: selected
-                            }
-
-                            contentItem: RowLayout {
-                                spacing: 12
-
-                                AgentMark {
-                                    kind: modelData
-                                    width: 24
-                                    height: 24
-                                }
-
-                                Label {
-                                    text: root.agentDisplayName(modelData)
-                                    color: selected ? Theme.accent : Theme.ink
-                                    font.pixelSize: Theme.body
-                                    font.weight: selected ? Font.DemiBold : Font.Medium
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
-
-                                SymbolIcon {
-                                    visible: selected
-                                    name: "check_circle"
-                                    color: Theme.accent
-                                    Layout.preferredWidth: 18
-                                    Layout.preferredHeight: 18
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-
-            // Section B: Policy & Execution rows (all instant-save)
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 16
-
-                Label {
-                    text: "权限与执行策略"
-                    color: Theme.ink
-                    font.pixelSize: Theme.body
-                    font.weight: Font.DemiBold
-                }
-
-                // Row 1: Delegation toggle
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 14
-                    Label {
-                        text: "允许 Bot 代批低风险权限"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                        Layout.fillWidth: true
-                    }
-                    AgentLatch {
-                        objectName: "toggleBotDelegationBtn"
-                        powered: root.liveAllowDelegation
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: root.savePatch({ allowApprovalDelegation: !root.liveAllowDelegation })
-                    }
-                }
-
-                Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.7) }
-
-                // Row 2: Default spawn mode segmented control
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 14
-                    Label {
-                        text: "子任务默认启动方式"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                    }
-
-                    Item { Layout.fillWidth: true }
-
-                    Item {
-                        Layout.preferredHeight: 48
-                        Layout.preferredWidth: spawnRow.implicitWidth + 20
-                        Surface {
-                            anchors.fill: parent
-                            cornerRadius: 18
-                            inset: true
-                            margin: 5
-                            shadowScale: 0.4
-                        }
-                        RowLayout {
-                            id: spawnRow
-                            anchors.centerIn: parent
-                            spacing: 4
-                            Repeater {
-                                model: [
-                                    { id: "auto", label: "自动" },
-                                    { id: "headless", label: "后台无头" },
-                                    { id: "tui", label: "终端窗口" }
-                                ]
-                                delegate: AbstractButton {
-                                    required property var modelData
-                                    readonly property bool selected: root.liveSpawnMode === modelData.id
-                                    objectName: "botSpawn_" + modelData.id
-                                    implicitHeight: 30
-                                    implicitWidth: spawnLbl.implicitWidth + 24
-                                    padding: 0
-                                    enabled: !root.busyWrite && root.loadedRevision >= 0
-                                    hoverEnabled: true
-                                    onClicked: if (!selected) root.savePatch({ spawnMode: modelData.id })
-                                    background: Rectangle {
-                                        radius: 15
-                                        color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
-                                    }
-                                    contentItem: Label {
-                                        id: spawnLbl
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        text: modelData.label
-                                        color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
-                                        font.pixelSize: Theme.label
-                                        font.weight: selected ? Font.DemiBold : Font.Normal
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.7) }
-
-                // Row 3: Auto Tidy-up toggle (instant-save, default ON)
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 14
-                    Label {
-                        text: "自动整理记忆"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                        Layout.fillWidth: true
-                    }
-                    AgentLatch {
-                        objectName: "toggleBotAutoTidyBtn"
-                        powered: root.liveAutoTidyUp
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: root.savePatch({ autoTidyUp: !root.liveAutoTidyUp })
-                    }
-                }
-
-                Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.7) }
-
-                // Row 4: Scheduled Look around toggle + interval selector (instant-save, default OFF)
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 14
-                    Label {
-                        text: "定时巡检"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                    }
-                    Item { Layout.fillWidth: true }
-                    Item {
-                        visible: root.liveLookAroundEnabled
-                        Layout.preferredHeight: 42
-                        Layout.preferredWidth: lookIntervalRow.implicitWidth + 16
-                        Surface {
-                            anchors.fill: parent
-                            cornerRadius: 16
-                            inset: true
-                            margin: 4
-                            shadowScale: 0.4
-                        }
-                        RowLayout {
-                            id: lookIntervalRow
-                            anchors.centerIn: parent
-                            spacing: 4
-                            Repeater {
-                                model: [
-                                    { mins: 60, label: "1 小时" },
-                                    { mins: 120, label: "2 小时" },
-                                    { mins: 240, label: "4 小时" }
-                                ]
-                                delegate: AbstractButton {
-                                    required property var modelData
-                                    readonly property bool selected: root.liveLookAroundInterval === modelData.mins
-                                    objectName: "botLookInterval_" + modelData.mins
-                                    implicitHeight: 28
-                                    implicitWidth: ivLbl.implicitWidth + 20
-                                    padding: 0
-                                    enabled: !root.busyWrite && root.loadedRevision >= 0
-                                    hoverEnabled: true
-                                    onClicked: if (!selected) root.savePatch({ lookAroundIntervalMinutes: modelData.mins })
-                                    background: Rectangle {
-                                        radius: 14
-                                        color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
-                                    }
-                                    contentItem: Label {
-                                        id: ivLbl
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        text: modelData.label
-                                        color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
-                                        font.pixelSize: Theme.caption
-                                        font.weight: selected ? Font.DemiBold : Font.Normal
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    AgentLatch {
-                        objectName: "toggleBotLookAroundBtn"
-                        powered: root.liveLookAroundEnabled
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: root.savePatch({ lookAroundEnabled: !root.liveLookAroundEnabled })
-                    }
-                }
-            }
-        }
-    }
-
-    // ─── Tab 2: 准则与记忆 (Spacious Document Workbench) ──────────────────────
+    // ─── Tab 1: 准则与记忆 (Spacious Document Workbench) ──────────────────────
     Card {
         objectName: "botDocsCard"
-        visible: root.activeTab === 2
+        visible: root.activeTab === 1
         Layout.fillWidth: true
         padding: 20
         contentWidth: availableWidth

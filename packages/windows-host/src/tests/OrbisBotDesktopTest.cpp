@@ -111,86 +111,87 @@ private slots:
         QVERIFY2(headerCard->height() >= 60 && dispatchCard->height() >= 140,
                  qPrintable(QString("Cards collapsed! header=%1 dispatch=%2").arg(headerCard->height()).arg(dispatchCard->height())));
 
-        // 1. Switch to Tab 1 ("运行配置") and verify instant-save agent + spawnMode + delegation
-        auto *configTabBtn = findVisualItem(botPane, "botTab_config");
-        QVERIFY(configTabBtn);
-        QVERIFY(QMetaObject::invokeMethod(configTabBtn, "clicked"));
-        QTRY_COMPARE(botPane->property("activeTab").toInt(), 1);
+        // 1. Verify "运行配置" tab & redundant toggles are completely gone, and switch Agent via header dropdown
+        QVERIFY2(findVisualItem(botPane, "botTab_config") == nullptr, "botTab_config must be removed");
+        QVERIFY2(findVisualItem(botPane, "botConfigCard") == nullptr, "botConfigCard must be removed");
+        QVERIFY2(findVisualItem(window->contentItem(), "botSpawn_headless") == nullptr, "spawnMode UI must be removed");
+        QVERIFY2(findVisualItem(window->contentItem(), "toggleBotAutoTidyBtn") == nullptr, "autoTidyUp UI must be removed");
 
-        auto *configCard = findVisualItem(botPane, "botConfigCard");
-        QVERIFY(configCard && configCard->isVisible() && configCard->height() >= 300);
+        QCOMPARE(controller.hostBot().value("spawnMode").toString(), QString("headless"));
+        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
 
-        auto *claudeBtn = findVisualItem(botPane, "botAgent_claude");
-        auto *headlessBtn = findVisualItem(botPane, "botSpawn_headless");
-        auto *delegationBtn = findVisualItem(botPane, "toggleBotDelegationBtn");
-        auto *autoTidyBtn = findVisualItem(botPane, "toggleBotAutoTidyBtn");
-        auto *lookAroundBtn = findVisualItem(botPane, "toggleBotLookAroundBtn");
-        QVERIFY(claudeBtn && headlessBtn && delegationBtn && autoTidyBtn && lookAroundBtn);
+        auto *agentDropdownBtn = findVisualItem(botPane, "botAgentDropdownBtn");
+        QVERIFY(agentDropdownBtn && agentDropdownBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(agentDropdownBtn, "clicked"));
 
+        auto *agentMenu = agentDropdownBtn->findChild<QObject *>("botAgentMenu");
+        QVERIFY(agentMenu);
+        QTRY_VERIFY(agentMenu->property("visible").toBool());
+
+        auto *agentMenuContent = agentMenu->property("contentItem").value<QQuickItem *>();
+        QVERIFY(agentMenuContent);
+        auto *claudeBtn = findVisualItem(agentMenuContent, "botAgent_claude");
+        QVERIFY(claudeBtn);
         if (controller.hostBot().value("agentKind").toString() != "claude") {
             const int r0 = botPane->property("loadedRevision").toInt();
             QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
             QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r0 && !controller.busy(), 10000);
+        } else {
+            QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
         }
+        QTRY_VERIFY(!agentMenu->property("visible").toBool());
         QCOMPARE(controller.hostBot().value("agentKind").toString(), QString("claude"));
 
-        {
-            const int r1 = botPane->property("loadedRevision").toInt();
-            QVERIFY(QMetaObject::invokeMethod(headlessBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r1 && !controller.busy(), 10000);
-        }
-        QCOMPARE(controller.hostBot().value("spawnMode").toString(), QString("headless"));
+        // 1b. Switch to Settings page (page 3) and verify delegation + look-around controls live there
+        auto *settingsNavBtn = findVisualItem(window->contentItem(), "page-button-3");
+        QVERIFY2(settingsNavBtn && settingsNavBtn->isVisible(), "Sidebar button page-button-3 ('设置') must be visible");
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          settingsNavBtn->mapToScene(settingsNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 3);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
+
+        auto *delegationBtn = findVisualItem(window->contentItem(), "toggleBotDelegationBtn");
+        auto *lookAroundBtn = findVisualItem(window->contentItem(), "toggleBotLookAroundBtn");
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible());
 
         {
-            const int r2 = botPane->property("loadedRevision").toInt();
+            const int r2 = controller.hostBot().value("revision", -1).toInt();
             QVERIFY(QMetaObject::invokeMethod(delegationBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r2 && !controller.busy(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > r2 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
 
-        // Default autoTidyUp is true; toggle off then back on
-        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
-        {
-            const int r3 = botPane->property("loadedRevision").toInt();
-            QVERIFY(QMetaObject::invokeMethod(autoTidyBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r3 && !controller.busy(), 10000);
-        }
-        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), false);
-        {
-            const int r4 = botPane->property("loadedRevision").toInt();
-            QVERIFY(QMetaObject::invokeMethod(autoTidyBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r4 && !controller.busy(), 10000);
-        }
-        QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
-
-        // Default lookAroundEnabled is false; toggle on and pick 1 小时 (60m)
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), false);
         {
-            const int r5 = botPane->property("loadedRevision").toInt();
+            const int r5 = controller.hostBot().value("revision", -1).toInt();
             QVERIFY(QMetaObject::invokeMethod(lookAroundBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r5 && !controller.busy(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > r5 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), true);
 
-        auto *iv60Btn = findVisualItem(botPane, "botLookInterval_60");
+        auto *iv60Btn = findVisualItem(window->contentItem(), "botLookInterval_60");
         QVERIFY(iv60Btn && iv60Btn->isVisible());
         {
-            const int r6 = botPane->property("loadedRevision").toInt();
+            const int r6 = controller.hostBot().value("revision", -1).toInt();
             QVERIFY(QMetaObject::invokeMethod(iv60Btn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r6 && !controller.busy(), 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > r6 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("lookAroundIntervalMinutes").toInt(), 60);
 
-        QTest::qWait(120);
-        if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/02-qt-bot-config-light.png"));
-        }
+        // Return to Bot page (page 8) — Loader recreates OrbisBotPane on re-entry
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 8);
+        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
+                                 && botPane->isVisible()
+                                 && botPane->property("loadedRevision").toInt() >= 0
+                                 && !controller.busy(), 10000);
 
-        // 2. Switch to Tab 2 ("准则与记忆"), edit SOUL.md & MEMORY.md, verify dirty bar and Save
+        // 2. Switch to Tab 1 ("准则与记忆"), edit SOUL.md & MEMORY.md, verify dirty bar and Save
         auto *docsTabBtn = findVisualItem(botPane, "botTab_docs");
         QVERIFY(docsTabBtn);
         QVERIFY(QMetaObject::invokeMethod(docsTabBtn, "clicked"));
-        QTRY_COMPARE(botPane->property("activeTab").toInt(), 2);
+        QTRY_COMPARE(botPane->property("activeTab").toInt(), 1);
 
         auto *soulEditor = findVisualItem(botPane, "botSoulEditor");
         auto *memoryEditor = findVisualItem(botPane, "botMemoryEditor");
