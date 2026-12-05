@@ -584,7 +584,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -766,6 +766,11 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 m_resourcesReadPending = false;
                 m_resourceError = line.value("error").toString();
                 emit resourcesChanged();
+            }
+            if (method == "usage.read" || method == "usage.sync") {
+                m_tokenUsageLoading = false;
+                m_tokenUsageError = line.value("error").toString();
+                emit tokenUsageChanged();
             }
             if (method.startsWith("sharedWorkspace.")) {
                 m_sharedWorkspacesPending = false;
@@ -2885,6 +2890,53 @@ void HostController::refreshResources(bool force) {
         m_resourcesReadPending = false;
         emit resourcesChanged();
     }
+}
+void HostController::loadTokenUsage(const QVariantMap &params) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    m_tokenUsageLoading = true;
+    m_tokenUsageError.clear();
+    emit tokenUsageChanged();
+    const int id = command("usage.read", QJsonObject::fromVariantMap(params), [this](const QJsonValue &result) {
+        m_tokenUsageLoading = false;
+        if (result.isObject()) {
+            const auto obj = result.toObject();
+            if (obj.contains("summary") && obj.value("summary").isObject()) {
+                m_tokenUsage = obj.toVariantMap();
+                m_tokenUsageError.clear();
+            }
+        }
+        emit tokenUsageChanged();
+    });
+    if (id < 0) {
+        m_tokenUsageLoading = false;
+        emit tokenUsageChanged();
+    }
+}
+void HostController::syncTokenUsage(const QVariantMap &params) {
+    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    m_tokenUsageLoading = true;
+    m_tokenUsageError.clear();
+    emit tokenUsageChanged();
+    const int id = command("usage.sync", QJsonObject::fromVariantMap(params), [this](const QJsonValue &result) {
+        m_tokenUsageLoading = false;
+        if (result.isObject()) {
+            const auto obj = result.toObject();
+            if (obj.contains("summary") && obj.value("summary").isObject()) {
+                m_tokenUsage = obj.toVariantMap();
+                m_tokenUsageError.clear();
+            }
+        }
+        emit tokenUsageChanged();
+    });
+    if (id < 0) {
+        m_tokenUsageLoading = false;
+        emit tokenUsageChanged();
+    }
+}
+void HostController::clearTokenUsageError() {
+    if (m_tokenUsageError.isEmpty()) return;
+    m_tokenUsageError.clear();
+    emit tokenUsageChanged();
 }
 void HostController::runResourceAction(const QVariantMap &action) {
     if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;

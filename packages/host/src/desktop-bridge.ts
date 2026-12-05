@@ -82,6 +82,19 @@ input.on("line", line => {
         }
         case "resources.read": result = await runtime.readResources(p.force === true); break;
         case "resources.action": result = await runtime.runResourceAction(p); break;
+        case "usage.read": result = await runtime.readTokenUsage({
+          ...(typeof p.range === "string" ? { range: p.range } : {}),
+          ...(typeof p.agent === "string" ? { agent: p.agent } : {}),
+          ...(typeof p.model === "string" ? { model: p.model } : {}),
+          ...(typeof p.sync === "boolean" ? { sync: p.sync } : {}),
+          ...(typeof p.forceSync === "boolean" ? { forceSync: p.forceSync } : {}),
+        }); break;
+        case "usage.sync": result = await runtime.syncTokenUsage({
+          ...(typeof p.range === "string" ? { range: p.range } : {}),
+          ...(typeof p.agent === "string" ? { agent: p.agent } : {}),
+          ...(typeof p.model === "string" ? { model: p.model } : {}),
+          forceSync: p.force === true || p.forceSync === true,
+        }); break;
         case "sharedWorkspace.listRoots": result = await runtime.listSharedWorkspaces(); break;
         case "sharedWorkspace.addRoot": result = await runtime.addSharedWorkspace(String(p.path ?? ""), typeof p.name === "string" ? p.name : undefined, p.readOnly !== false); break;
         case "sharedWorkspace.updateRoot": result = await runtime.updateSharedWorkspace(String(p.rootId ?? ""), {

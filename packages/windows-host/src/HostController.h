@@ -148,6 +148,9 @@ class HostController : public QObject {
     Q_PROPERTY(QString sharedWorkspaceError READ sharedWorkspaceError NOTIFY sharedWorkspacesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
+    Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
+    Q_PROPERTY(bool tokenUsageLoading READ tokenUsageLoading NOTIFY tokenUsageChanged)
+    Q_PROPERTY(QString tokenUsageError READ tokenUsageError NOTIFY tokenUsageChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -269,6 +272,9 @@ public:
     QString sharedWorkspaceError() const { return m_sharedWorkspaceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
+    QVariantMap tokenUsage() const { return m_tokenUsage; }
+    bool tokenUsageLoading() const { return m_tokenUsageLoading; }
+    QString tokenUsageError() const { return m_tokenUsageError; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -373,6 +379,9 @@ public:
     Q_INVOKABLE void refreshResources(bool force = false);
     Q_INVOKABLE void runResourceAction(const QVariantMap &action);
     Q_INVOKABLE void clearResourceError();
+    Q_INVOKABLE void loadTokenUsage(const QVariantMap &params = {});
+    Q_INVOKABLE void syncTokenUsage(const QVariantMap &params = {});
+    Q_INVOKABLE void clearTokenUsageError();
     Q_INVOKABLE void refreshSharedWorkspaces();
     Q_INVOKABLE void addSharedWorkspace(const QString &path, const QString &name = QString());
     Q_INVOKABLE void updateSharedWorkspace(const QString &rootId, const QVariantMap &patch);
@@ -426,6 +435,7 @@ signals:
     void githubStarChanged();
     void resourcesChanged();
     void sharedWorkspacesChanged();
+    void tokenUsageChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -434,6 +444,7 @@ private:
     friend class OverviewRowHoverTest;
     friend class OrbisBotDesktopTest;
     friend class SharedWorkspaceDesktopTest;
+    friend class TokenUsageDesktopTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;
@@ -652,4 +663,7 @@ private:
     QVariantList m_sharedWorkspaces;
     QString m_sharedWorkspaceError;
     bool m_sharedWorkspacesPending = false;
+    QVariantMap m_tokenUsage;
+    QString m_tokenUsageError;
+    bool m_tokenUsageLoading = false;
 };

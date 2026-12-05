@@ -35,11 +35,11 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot", "用量"]
     // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
     // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口；
     // 扩展（Skill 与 MCP）收归 Agent 二级页，page 6 保留由 Agent 页入口进入。
-    property var sidebarPageOrder: [0, 1, 2, 7]
+    property var sidebarPageOrder: [0, 1, 2, 7, 9]
     readonly property int sidebarActivePage: window.page === 6 ? 2 : window.page === 5 ? 0 : window.page
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
@@ -939,7 +939,7 @@ ApplicationWindow {
     }
     property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot() }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) host.loadTokenUsage({ range: "7d", agent: "all", sync: true }) }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1747,7 +1747,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "bot"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "folder", "bot", "bar_chart"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -1892,7 +1892,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。", "管理本机 Bot 的配置、记忆与派发任务。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "选择电脑上的文件夹作为共享工作区，供手机端随时浏览与预览。", "管理本机 Bot 的配置、记忆与派发任务。", "统计本机各 Agent 的 Token 消耗与估算费用。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     ActionButton {
@@ -4771,6 +4771,15 @@ ApplicationWindow {
                         visible: window.page === 8
                         Layout.fillWidth: true
                         sourceComponent: OrbisBotPane {
+                            controller: host
+                        }
+                    }
+
+                    Loader {
+                        active: window.page === 9
+                        visible: window.page === 9
+                        Layout.fillWidth: true
+                        sourceComponent: TokenUsagePane {
                             controller: host
                         }
                     }

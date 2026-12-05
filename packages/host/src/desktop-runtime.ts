@@ -31,6 +31,7 @@ import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotManager } from "./bot-manager.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
+import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { AGY_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
@@ -251,6 +252,7 @@ export class DesktopRuntime {
   readonly #extensions: ExtensionManager;
   readonly #sharedWorkspaces: SharedWorkspaceManager;
   readonly #bot: BotManager;
+  readonly #tokenUsage: TokenUsageStore;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -303,6 +305,12 @@ export class DesktopRuntime {
     this.#sharedWorkspaces = new SharedWorkspaceManager(this.#stateDir);
     this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
+    this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
+      ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
+      ...(providerPaths?.pi ? { piDir: join(providerPaths.pi, "sessions") } : {}),
+      ...(providerPaths?.dsh ? { dshDir: join(providerPaths.dsh, "sessions") } : {}),
+      ...(providerPaths?.claude ? { claudeDir: join(providerPaths.claude, "projects") } : {}),
+    });
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     this.#providers = new ProviderManager(this.#stateDir, providerPaths, {
@@ -1541,6 +1549,14 @@ export class DesktopRuntime {
     return this.#service
       ? await this.#service.readResources(forceFresh)
       : await this.#pausedResources.readSnapshot(forceFresh);
+  }
+
+  async readTokenUsage(options: TokenUsageReadOptions = {}): Promise<TokenUsageSnapshot> {
+    return await this.#tokenUsage.readSnapshot(options);
+  }
+
+  async syncTokenUsage(options: TokenUsageReadOptions = {}): Promise<TokenUsageSnapshot> {
+    return await this.#tokenUsage.readSnapshot({ ...options, sync: true });
   }
 
   async listSharedWorkspaces() {
