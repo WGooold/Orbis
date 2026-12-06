@@ -350,3 +350,112 @@ test("rejects unconfirmed unsubscribe receipts while accepting legacy unsubscrib
     expect(f.offline).toHaveBeenCalledWith(runtime.runtimeId, "view_closed");
   } finally { await f.backend.stop(); }
 });
+
+// SHARED-VIEW-04: exiting an idle-opened session during a streaming or just-settled turn must not reattach on sessions.changed.
+test("does not reattach after exiting a streaming or settled turn started from an idle session", async () => {
+  const f = await fixture((method, args) => {
+    if (method === "sessions.list") return { sessions: args.archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") return page([], { sessionInfo: { hasActiveRun: false, activeRunIds: [] } });
+    return {};
+  });
+  try {
+    const [entry] = await f.backend.catalog();
+    await f.backend.activate({ type: "resume", sessionId: entry!.sessionId });
+    const runtime = f.runtimes[0]!;
+    const capabilities = [...f.events].reverse().find(event => event.type === "runtime.capabilities") as Extract<RuntimeEvent, { type: "runtime.capabilities" }>;
+    const close = capabilities.capabilities.commands.find(command => command.name === "orbis-exit-view")!;
+
+    // Streaming delta begins a live turn without refreshing chat.history activeRunIds.
+    f.connection.event({ event: "chat", payload: {
+      sessionKey: key, sessionId: nativeId, agentId: "main", runId: "run-live", seq: 0, state: "delta", deltaText: "Streaming...",
+    } });
+    expect(f.events).toContainEqual({ type: "runtime.status", status: "running" });
+
+    expect(f.backend.dispatchCommand(runtime.runtimeId, "close-streaming", {
+      type: "session.close", sessionId: runtime.sessionId!, confirmed: true, closeGeneration: close.closeGeneration,
+    })).toBe("handled");
+    await vi.waitFor(() => expect(f.offline).toHaveBeenCalledWith(runtime.runtimeId, "view_closed"));
+
+    const change = (activeRunIds: string[]) => f.connection.event({ event: "sessions.changed", payload: {
+      sessionKey: key, sessionId: nativeId, agentId: "main", session: { ...row, activeRunIds, hasActiveRun: activeRunIds.length > 0 },
+    } });
+    change(["run-live"]);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(f.runtimes).toHaveLength(1);
+
+    // Once run-live finishes and a genuinely new run starts, the view reattaches.
+    change([]);
+    change(["run-after"]);
+    await vi.waitFor(() => expect(f.runtimes).toHaveLength(2));
+
+    // If a turn already settled before closing, a lagging sessions.changed carrying that settled runId must not reattach.
+    const second = f.runtimes[1]!;
+    const secondCap = [...f.events].reverse().find(event => event.type === "runtime.capabilities") as Extract<RuntimeEvent, { type: "runtime.capabilities" }>;
+    const secondClose = secondCap.capabilities.commands.find(command => command.name === "orbis-exit-view")!;
+    f.connection.event({ event: "chat", payload: {
+      sessionKey: key, sessionId: nativeId, agentId: "main", runId: "run-settled", seq: 1, state: "final",
+      message: { role: "assistant", content: "Done" },
+    } });
+    expect(f.backend.dispatchCommand(second.runtimeId, "close-settled", {
+      type: "session.close", sessionId: second.sessionId!, confirmed: true, closeGeneration: secondClose.closeGeneration,
+    })).toBe("handled");
+    await vi.waitFor(() => expect(f.offline).toHaveBeenCalledWith(second.runtimeId, "view_closed"));
+
+    change(["run-settled"]);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(f.runtimes).toHaveLength(2);
+  } finally { await f.backend.stop(); }
+});
+
+test("suppresses stream events and timers during in-flight unsubscribe and recovers read on failure", async () => {
+  let resolveUnsubscribe!: (value: unknown) => void;
+  let historyReads = 0;
+  const f = await fixture((method, args) => {
+    if (method === "sessions.list") return { sessions: args.archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") {
+      historyReads++;
+      return page([], { sessionInfo: { hasActiveRun: false, activeRunIds: [] } });
+    }
+    return {};
+  });
+  f.request.mockImplementation(async (method: OpenClawMethod, params: object, options?: { onSent?: () => void }) => {
+    options?.onSent?.();
+    if (method === "sessions.subscribe" || method === "sessions.messages.subscribe") return { subscribed: true, key };
+    if (method === "sessions.messages.unsubscribe") return await new Promise(resolve => { resolveUnsubscribe = resolve; });
+    if (method === "sessions.list") return { sessions: (params as { archived?: boolean }).archived ? [] : [row], hasMore: false };
+    if (method === "chat.history") {
+      historyReads++;
+      return page([], { sessionInfo: { hasActiveRun: false, activeRunIds: [] } });
+    }
+    return {};
+  });
+  try {
+    const [entry] = await f.backend.catalog();
+    await f.backend.activate({ type: "resume", sessionId: entry!.sessionId });
+    const runtime = f.runtimes[0]!;
+    const capabilities = [...f.events].reverse().find(event => event.type === "runtime.capabilities") as Extract<RuntimeEvent, { type: "runtime.capabilities" }>;
+    const close = capabilities.capabilities.commands.find(command => command.name === "orbis-exit-view")!;
+    const baselineReads = historyReads;
+
+    // Schedule a debounced read right before dispatching close; close must cancel it while in flight.
+    f.connection.event({ event: "session.message", payload: { sessionKey: key, sessionId: nativeId, agentId: "main" } });
+    expect(f.backend.dispatchCommand(runtime.runtimeId, "close-inflight", {
+      type: "session.close", sessionId: runtime.sessionId!, confirmed: true, closeGeneration: close.closeGeneration,
+    })).toBe("handled");
+    f.events.length = 0;
+
+    f.connection.event({ event: "chat", payload: {
+      sessionKey: key, sessionId: nativeId, agentId: "main", runId: "run-ignored", seq: 0, state: "delta", deltaText: "Ignored while closing",
+    } });
+    await new Promise(resolve => setTimeout(resolve, 160));
+    expect(historyReads).toBe(baselineReads);
+    expect(f.events.some(event => event.type === "runtime.status")).toBe(false);
+
+    // When unsubscribe fails, the skipped read is rescheduled so the still-attached session catches up.
+    resolveUnsubscribe({ subscribed: true, key });
+    await vi.waitFor(() => expect(f.events).toContainEqual(expect.objectContaining({
+      type: "command.result", commandId: "close-inflight", ok: false, status: "failure",
+    })));
+    await vi.waitFor(() => expect(historyReads).toBeGreaterThan(baselineReads));
+  } finally { await f.backend.stop(); }
+});

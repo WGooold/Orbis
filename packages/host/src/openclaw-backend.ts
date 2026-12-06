@@ -36,7 +36,7 @@ type Session = {
   activeRunIds?: string[]; inFlightRunId?: string; viewGeneration: string; closing?: Promise<void>;
 };
 
-type HiddenView = { ref: SessionRef; idle: boolean; activeRunIds?: string[]; inFlightRunId?: string };
+type HiddenView = { ref: SessionRef; idle: boolean; activeRunIds?: string[]; inFlightRunId?: string; settledRunIds?: Set<string> };
 type OpenClawBackendCallbacks = {
   ready: () => void; diagnostic?: () => void; catalog: () => void; online: (runtime: RuntimeMetadata) => void;
   offline: (runtimeId: string, reason: string) => void; event: (runtimeId: string, event: RuntimeEvent) => void;
@@ -355,9 +355,15 @@ export class OpenClawBackend implements AgentBackend {
     } catch (error) { this.#detach(session, "OpenClaw session could not be confirmed"); throw error; }
   }
 
-  async #closeView(session: Session, commandId: string): Promise<void> {
+  async #closeView(session: Session, commandId: string, onSkippedRead?: () => void): Promise<void> {
     const viewGeneration = session.viewGeneration;
     const subscriptionId = session.subscriptionId;
+    const startVersion = session.eventVersion;
+    const hadTimer = session.timer !== undefined;
+    if (session.timer !== undefined) {
+      clearTimeout(session.timer);
+      session.timer = undefined;
+    }
     try {
       const response = openClawRecord(await this.#transport.request("sessions.messages.unsubscribe", {
         key: session.ref.key, subscriptionId, ...(session.ref.agentId ? { agentId: session.ref.agentId } : {}),
@@ -366,18 +372,34 @@ export class OpenClawBackend implements AgentBackend {
         throw new Error("OpenClaw Gateway did not confirm the view detach");
       }
     } catch (error) {
+      if (hadTimer || session.eventVersion !== startVersion) onSkippedRead?.();
       if (this.#sessions.get(session.id) === session) this.callbacks.event(session.id, { type: "command.result", commandId, ok: false,
         status: error instanceof Error && error.message.includes("confirm") ? "failure" : "unconfirmed", error: "OpenClaw 未确认退订" });
       return;
     }
     if (this.#sessions.get(session.id) !== session || session.viewGeneration !== viewGeneration || session.subscriptionId !== subscriptionId || !this.isReady()) {
+      if (hadTimer || session.eventVersion !== startVersion) onSkippedRead?.();
       if (this.#sessions.get(session.id) === session) this.callbacks.event(session.id, { type: "command.result", commandId, ok: false, status: "failure", error: "attachment_changed" });
       return;
     }
-    const activeRunIds = session.activeRunIds;
-    this.#hidden.set(session.ref.nativeId, { ref: session.ref, idle: !session.busy && !session.turn,
-      ...(activeRunIds ? { activeRunIds: [...activeRunIds] } : {}), ...(session.inFlightRunId ? { inFlightRunId: session.inFlightRunId } : {}) });
+    const knownRunIds = [...new Set([
+      ...(session.activeRunIds ?? []),
+      ...(session.inFlightRunId ? [session.inFlightRunId] : []),
+      ...(session.turn ? [session.turn.id] : []),
+      ...(session.inputPending ? [session.inputPending] : []),
+    ])];
+    const inFlightRunId = session.turn?.id ?? session.inputPending ?? session.inFlightRunId;
+    const hasRunHistory = session.activeRunIds !== undefined || knownRunIds.length > 0;
+    const settledRunIds = session.settled.size > 0 ? new Set(session.settled) : undefined;
+    this.#hidden.set(session.ref.nativeId, {
+      ref: session.ref,
+      idle: !session.busy && !session.turn && !session.inputPending,
+      ...(hasRunHistory ? { activeRunIds: knownRunIds } : {}),
+      ...(inFlightRunId ? { inFlightRunId } : {}),
+      ...(settledRunIds ? { settledRunIds } : {}),
+    });
     clearTimeout(session.timer);
+    session.timer = undefined;
     session.source.flushPending();
     this.#resume.delete(session.ref.id);
     this.#sessions.delete(session.id);
@@ -401,13 +423,14 @@ export class OpenClawBackend implements AgentBackend {
     if (!hidden || hidden.ref.key !== key || hidden.ref.agentId !== undefined && agentId !== undefined && hidden.ref.agentId !== agentId) return;
     const activeRunIds = this.#hiddenRunIds(row);
     if (activeRunIds === undefined) return; // hasActiveRun without exact identity is not a new-work proof.
+    const unsettled = hidden.settledRunIds ? activeRunIds.filter(id => !hidden.settledRunIds!.has(id)) : activeRunIds;
     const wasIdle = hidden.idle;
-    hidden.idle = activeRunIds.length === 0;
-    if (activeRunIds.length === 0) { hidden.activeRunIds = []; delete hidden.inFlightRunId; return; }
+    hidden.idle = unsettled.length === 0;
+    if (unsettled.length === 0) { hidden.activeRunIds = []; delete hidden.inFlightRunId; return; }
     const prior = new Set([...(hidden.activeRunIds ?? []), ...(hidden.inFlightRunId ? [hidden.inFlightRunId] : [])]);
-    const isNew = wasIdle || activeRunIds.some(id => !prior.has(id));
-    hidden.activeRunIds = activeRunIds;
-    if (activeRunIds[0]) hidden.inFlightRunId = activeRunIds[0]; else delete hidden.inFlightRunId;
+    const isNew = wasIdle || unsettled.some(id => !prior.has(id));
+    hidden.activeRunIds = unsettled;
+    if (unsettled[0]) hidden.inFlightRunId = unsettled[0]; else delete hidden.inFlightRunId;
     if (isNew) void this.#attach(hidden.ref).catch(() => undefined);
   }
 
@@ -524,10 +547,10 @@ export class OpenClawBackend implements AgentBackend {
   }
 
   #scheduleRead(session: Session): void {
-    if (session.timer || !this.#current(session)) return;
+    if (session.timer || session.closing || !this.#current(session)) return;
     session.timer = setTimeout(() => {
       session.timer = undefined;
-      void this.#read(session, false).catch(() => { if (this.#current(session)) session.source.setAvailability(false, false); });
+      if (!session.closing) void this.#read(session, false).catch(() => { if (this.#current(session)) session.source.setAvailability(false, false); });
     }, 120); session.timer.unref();
   }
 
@@ -573,12 +596,13 @@ export class OpenClawBackend implements AgentBackend {
       if (session) {
         if ((row?.sessionId === session.ref.nativeId && row.archived === true) || (data.sessionId === session.ref.nativeId && data.archived === true)) {
           session.ref.archived = true; this.#hidden.delete(session.ref.nativeId); this.#detach(session, "OpenClaw session archived");
-        } else { ++session.eventVersion; this.#scheduleRead(session); }
+        } else { ++session.eventVersion; if (!session.closing) this.#scheduleRead(session); }
       }
       return;
     }
     if (!session || !this.#current(session) || (session.ref.agentId && data.agentId !== undefined && data.agentId !== session.ref.agentId) ||
         (data.sessionId !== undefined && data.sessionId !== session.ref.nativeId)) return;
+    if (session.closing) { ++session.eventVersion; return; }
     if (event.event === "session.message") { ++session.eventVersion; this.#scheduleRead(session); return; }
     if (event.event !== "chat") return;
     const runId = clawText(data.runId, 256), seq = clawInt(data.seq), state = data.state;
@@ -634,9 +658,15 @@ export class OpenClawBackend implements AgentBackend {
     if (!session?.announced || !this.#current(session)) return "offline";
     if (command.type === "session.close") {
       if (session.closing || !matchesViewExit(command, session.ref.id, session.viewGeneration)) return "unsupported";
-      const pending = this.#closeView(session, commandId);
+      let needsReadOnFail = false;
+      const pending = this.#closeView(session, commandId, () => { needsReadOnFail = true; });
       session.closing = pending;
-      void pending.finally(() => { if (session.closing === pending) delete session.closing; });
+      void pending.finally(() => {
+        if (session.closing === pending) {
+          delete session.closing;
+          if (needsReadOnFail && this.#current(session)) this.#scheduleRead(session);
+        }
+      });
       return "handled";
     }
     if (session.closing) return "offline";
