@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { openSync, readSync, closeSync, readdirSync, readFileSync, statSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename, extname } from "node:path";
+import { join, basename, dirname, extname, isAbsolute } from "node:path";
 import * as zlib from "node:zlib";
-import { estimateTokenCost } from "./token-usage-pricing.js";
+import { estimateTokenCost, lookupModelPricing } from "./token-usage-pricing.js";
 
 export const SUPPORTED_USAGE_AGENTS = [
   "claude",
@@ -29,6 +29,7 @@ export interface TokenUsageSourceRoots {
   opencodeDbPath?: string;
   kimiDir?: string;
   agyDir?: string;
+  agyDirs?: string[];
 }
 
 export interface TokenUsageReadOptions {
@@ -82,6 +83,8 @@ export interface TokenUsageAgentRow {
   cacheCreationTokens: number;
   cacheHitRate: number;
   costUsd: number;
+  priced: boolean;
+  unpricedRequests: number;
 }
 
 export interface TokenUsageModelRow {
@@ -153,6 +156,7 @@ interface ParsedUsageRecord {
   cacheCreationTokens: number;
   costUsd: number;
   priced: boolean;
+  isFinal: boolean;
 }
 
 interface FileCursor {
@@ -187,7 +191,9 @@ const zstdDecompressSync: ((buf: Buffer) => Buffer) | null =
     ? (zlib as unknown as { zstdDecompressSync: (buf: Buffer) => Buffer }).zstdDecompressSync
     : null;
 
-const MAX_SESSION_FILE_BYTES = 128 * 1024 * 1024; // 128 MB safety cap
+const SLICE_CHUNK_BYTES = 16 * 1024 * 1024; // 16 MB incremental read chunk
+const MAX_FULL_FILE_BYTES = 256 * 1024 * 1024; // 256 MB cap for whole-file parsers
+const MAX_OVERSIZED_LINE_SCAN_BYTES = 64 * 1024 * 1024;
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 
 function sha1Hex(input: string): string {
@@ -235,17 +241,29 @@ function computeCacheHitRate(inputTokens: number, cacheCreationTokens: number, c
   return cacheReadTokens / denom;
 }
 
-function formatLocalDate(ms: number): string {
+function startOfLocalDay(ms: number): Date {
   const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+}
+
+function addLocalDays(baseDay: Date, deltaDays: number): Date {
+  return new Date(baseDay.getFullYear(), baseDay.getMonth(), baseDay.getDate() + deltaDays, 0, 0, 0, 0);
+}
+
+function formatLocalDateFromDate(d: Date): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
 
+function formatLocalDate(ms: number): string {
+  return formatLocalDateFromDate(new Date(ms));
+}
+
 function formatLocalHourBucket(ms: number): { bucket: string; label: string } {
   const d = new Date(ms);
-  const date = formatLocalDate(ms);
+  const date = formatLocalDateFromDate(d);
   const hh = String(d.getHours()).padStart(2, "0");
   return { bucket: `${date} ${hh}:00`, label: `${hh}:00` };
 }
@@ -266,7 +284,7 @@ function collectFilesRecursive(
   for (const entry of entries) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name.startsWith(".") && entry.name !== ".dsh") continue;
+      if (entry.name.startsWith(".") && entry.name !== ".dsh" && entry.name !== ".system_generated") continue;
       collectFilesRecursive(full, predicate, maxDepth - 1, out);
     } else if (entry.isFile() && predicate(full, entry.name)) {
       out.push(full);
@@ -275,64 +293,152 @@ function collectFilesRecursive(
   return out;
 }
 
-function readUtf8Slice(filePath: string, startOffset: number, fileSize: number): { text: string; nextOffset: number } {
-  if (fileSize <= startOffset) return { text: "", nextOffset: startOffset };
-  const length = Math.min(fileSize - startOffset, MAX_SESSION_FILE_BYTES);
-  const buf = Buffer.allocUnsafe(length);
-  const fd = openSync(filePath, "r");
-  let bytesRead = 0;
-  try {
-    bytesRead = readSync(fd, buf, 0, length, startOffset);
-  } finally {
-    closeSync(fd);
+function findNextNewlineOffset(fd: number, startOffset: number, fileSize: number): number {
+  const probeSize = 1024 * 1024;
+  const buf = Buffer.allocUnsafe(probeSize);
+  let pos = startOffset;
+  const limit = Math.min(fileSize, startOffset + MAX_OVERSIZED_LINE_SCAN_BYTES);
+  while (pos < limit) {
+    const toRead = Math.min(probeSize, limit - pos);
+    const n = readSync(fd, buf, 0, toRead, pos);
+    if (n <= 0) break;
+    const nl = buf.subarray(0, n).indexOf(0x0a);
+    if (nl >= 0) return pos + nl + 1;
+    pos += n;
   }
+  return pos < fileSize ? pos : fileSize;
+}
+
+function readUtf8Chunk(
+  fd: number,
+  startOffset: number,
+  fileSize: number,
+): { text: string; nextOffset: number; done: boolean } {
+  if (fileSize <= startOffset) return { text: "", nextOffset: startOffset, done: true };
+  const length = Math.min(fileSize - startOffset, SLICE_CHUNK_BYTES);
+  const buf = Buffer.allocUnsafe(length);
+  const bytesRead = readSync(fd, buf, 0, length, startOffset);
+  if (bytesRead <= 0) return { text: "", nextOffset: startOffset, done: true };
+
   const slice = buf.subarray(0, bytesRead);
   const lastNewline = slice.lastIndexOf(0x0a);
   if (lastNewline >= 0) {
+    const nextOffset = startOffset + lastNewline + 1;
     return {
       text: slice.subarray(0, lastNewline + 1).toString("utf8"),
-      nextOffset: startOffset + lastNewline + 1,
+      nextOffset,
+      done: nextOffset >= fileSize,
     };
   }
-  // Single line without trailing newline: parse it if it looks like complete JSON, otherwise keep offset at startOffset
-  const candidate = slice.toString("utf8").trim();
-  if (candidate.startsWith("{") && candidate.endsWith("}")) {
-    return { text: candidate, nextOffset: startOffset + bytesRead };
+
+  // Reached EOF without a trailing newline: validate complete JSON line before advancing cursor.
+  if (startOffset + bytesRead >= fileSize) {
+    const candidate = slice.toString("utf8").trim();
+    if (candidate.startsWith("{") && candidate.endsWith("}")) {
+      try {
+        JSON.parse(candidate);
+        return { text: candidate, nextOffset: startOffset + bytesRead, done: true };
+      } catch {
+        return { text: "", nextOffset: startOffset, done: true };
+      }
+    }
+    return { text: "", nextOffset: startOffset, done: true };
   }
-  return { text: "", nextOffset: startOffset };
+
+  // Single JSONL record larger than SLICE_CHUNK_BYTES: skip past its newline so cursor never stalls.
+  const skippedTo = findNextNewlineOffset(fd, startOffset + bytesRead, fileSize);
+  return { text: "", nextOffset: skippedTo, done: skippedTo >= fileSize };
 }
 
 /**
- * Decompresses concatenated independent zstd frames (used by DSH session.v4.jsonl.zstd),
- * tolerating an incomplete trailing frame.
+ * Incrementally decompresses concatenated independent zstd frames starting at `startOffset`
+ * (used by DSH `session.v4.jsonl.zstd`), tolerating an incomplete trailing frame and
+ * accidental magic byte sequences inside compressed payloads.
  */
-export function decompressConcatenatedZstd(buffer: Buffer): string {
-  if (!zstdDecompressSync || buffer.length < 4) return "";
+function readZstdFramesFromOffset(
+  buffer: Buffer,
+  startOffset = 0,
+): { text: string; nextOffset: number; boundaryOk: boolean } {
+  if (!zstdDecompressSync || buffer.length === 0) {
+    return { text: "", nextOffset: 0, boundaryOk: startOffset === 0 };
+  }
+  if (startOffset < 0 || startOffset > buffer.length) {
+    return { text: "", nextOffset: 0, boundaryOk: false };
+  }
+  if (startOffset === buffer.length) {
+    return { text: "", nextOffset: startOffset, boundaryOk: true };
+  }
+
+  if (startOffset > 0) {
+    const rem = buffer.length - startOffset;
+    if (rem < 4) {
+      const prefixMatches = buffer.subarray(startOffset, buffer.length).equals(ZSTD_MAGIC.subarray(0, rem));
+      return prefixMatches
+        ? { text: "", nextOffset: startOffset, boundaryOk: true }
+        : { text: "", nextOffset: 0, boundaryOk: false };
+    }
+    if (!buffer.subarray(startOffset, startOffset + 4).equals(ZSTD_MAGIC)) {
+      return { text: "", nextOffset: 0, boundaryOk: false };
+    }
+  }
+
   const offsets: number[] = [];
-  let pos = 0;
+  let pos = startOffset;
   while (pos <= buffer.length - 4) {
     const idx = buffer.indexOf(ZSTD_MAGIC, pos);
     if (idx < 0) break;
     offsets.push(idx);
     pos = idx + 4;
   }
-  if (offsets.length === 0) return "";
+  if (offsets.length === 0) {
+    return { text: "", nextOffset: startOffset, boundaryOk: startOffset === 0 };
+  }
+
   const chunks: Buffer[] = [];
-  for (let i = 0; i < offsets.length; i++) {
+  let consumedOffset = startOffset;
+  let i = 0;
+  while (i < offsets.length) {
     const start = offsets[i]!;
-    const end = i + 1 < offsets.length ? offsets[i + 1]! : buffer.length;
-    const frame = buffer.subarray(start, end);
-    try {
-      chunks.push(zstdDecompressSync(frame));
-    } catch {
-      // Tolerate a partially written trailing frame or false magic occurrence inside payload
-      if (i + 1 < offsets.length) {
-        // Try merging with next segment if false magic inside frame
-        continue;
+    let decoded = false;
+    for (let j = i; j < offsets.length; j++) {
+      const end = j + 1 < offsets.length ? offsets[j + 1]! : buffer.length;
+      try {
+        chunks.push(zstdDecompressSync(buffer.subarray(start, end)));
+        consumedOffset = end;
+        i = j + 1;
+        decoded = true;
+        break;
+      } catch {
+        // Either false ZSTD_MAGIC inside frame payload (continue merging with next segment)
+        // or incomplete trailing frame at EOF.
       }
     }
+    if (!decoded) {
+      // Stop before the incomplete trailing frame so the next sync retries from `start`.
+      break;
+    }
   }
-  return Buffer.concat(chunks).toString("utf8");
+
+  return {
+    text: chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "",
+    nextOffset: consumedOffset,
+    boundaryOk: true,
+  };
+}
+
+export function decompressConcatenatedZstd(buffer: Buffer): string {
+  return readZstdFramesFromOffset(buffer, 0).text;
+}
+
+function decompressZstdFileText(filePath: string): string {
+  if (!zstdDecompressSync) return "";
+  const raw = readFileSync(filePath);
+  if (raw.length === 0) return "";
+  try {
+    return zstdDecompressSync(raw).toString("utf8");
+  } catch {
+    return decompressConcatenatedZstd(raw);
+  }
 }
 
 function makeRecord(
@@ -346,6 +452,7 @@ function makeRecord(
   cacheReadTokens: number,
   cacheCreationTokens: number,
   reportedCostUsd?: number | null,
+  isFinal = true,
 ): ParsedUsageRecord | null {
   if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheCreationTokens === 0) {
     return null;
@@ -368,6 +475,7 @@ function makeRecord(
     cacheCreationTokens,
     costUsd: cost.costUsd,
     priced: cost.priced,
+    isFinal,
   };
 }
 
@@ -375,7 +483,7 @@ function makeRecord(
 // Per-Agent Session Log Parsers
 // ---------------------------------------------------------------------------
 
-function parseClaudeLines(text: string, filePath: string, fallbackMs: number): ParsedUsageRecord[] {
+function parseClaudeLines(text: string, filePath: string, fallbackMs: number, startOffset = 0): ParsedUsageRecord[] {
   const byMessageId = new Map<
     string,
     {
@@ -407,12 +515,17 @@ function parseClaudeLines(text: string, filePath: string, fallbackMs: number): P
     const msgId =
       typeof message.id === "string" && message.id
         ? message.id
-        : `${sha1Hex(filePath)}:${idx}`;
+        : `${sha1Hex(filePath)}:${startOffset}:${idx}`;
     const model = typeof message.model === "string" ? message.model : "unknown";
     const inputTokens = safeInt(usage.input_tokens);
     const outputTokens = safeInt(usage.output_tokens);
     const cacheReadTokens = safeInt(usage.cache_read_input_tokens);
-    const cacheCreationTokens = safeInt(usage.cache_creation_input_tokens);
+    let cacheCreationTokens = safeInt(usage.cache_creation_input_tokens);
+    if (cacheCreationTokens === 0 && usage.cache_creation && typeof usage.cache_creation === "object") {
+      const ccObj = usage.cache_creation as Record<string, unknown>;
+      cacheCreationTokens =
+        safeInt(ccObj.ephemeral_5m_input_tokens) + safeInt(ccObj.ephemeral_1h_input_tokens);
+    }
     const timestampMs = parseTimestampMs(obj.timestamp, fallbackMs);
     const hasStopReason = typeof message.stop_reason === "string" && message.stop_reason.length > 0;
 
@@ -426,6 +539,8 @@ function parseClaudeLines(text: string, filePath: string, fallbackMs: number): P
       outputTokens,
       cacheReadTokens,
       cacheCreationTokens,
+      null,
+      hasStopReason,
     );
     if (!rec) continue;
 
@@ -433,7 +548,7 @@ function parseClaudeLines(text: string, filePath: string, fallbackMs: number): P
     if (
       !existing ||
       (hasStopReason && !existing.hasStopReason) ||
-      (hasStopReason === existing.hasStopReason && rec.outputTokens > existing.rec.outputTokens)
+      (hasStopReason === existing.hasStopReason && rec.outputTokens >= existing.rec.outputTokens)
     ) {
       byMessageId.set(msgId, { rec, hasStopReason });
     }
@@ -442,21 +557,135 @@ function parseClaudeLines(text: string, filePath: string, fallbackMs: number): P
   return Array.from(byMessageId.values(), (entry) => entry.rec);
 }
 
+interface CodexCounters {
+  input: number;
+  cached: number;
+  cacheWrite: number;
+  output: number;
+}
+
+function parseCodexCounters(raw: unknown): CodexCounters | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    !("input_tokens" in obj) &&
+    !("cached_input_tokens" in obj) &&
+    !("cache_read_input_tokens" in obj) &&
+    !("cache_write_input_tokens" in obj) &&
+    !("output_tokens" in obj) &&
+    !("reasoning_output_tokens" in obj) &&
+    !("total_tokens" in obj)
+  ) {
+    return null;
+  }
+  return {
+    input: safeInt(obj.input_tokens),
+    cached: safeInt(obj.cached_input_tokens ?? obj.cache_read_input_tokens),
+    cacheWrite: safeInt(obj.cache_write_input_tokens),
+    output: safeInt(obj.output_tokens),
+  };
+}
+
+function codexCountersZero(c: CodexCounters): boolean {
+  return c.input === 0 && c.cached === 0 && c.cacheWrite === 0 && c.output === 0;
+}
+
+function codexCountersEqual(a: CodexCounters, b: CodexCounters): boolean {
+  return (
+    a.input === b.input &&
+    a.cached === b.cached &&
+    a.cacheWrite === b.cacheWrite &&
+    a.output === b.output
+  );
+}
+
+function codexSignature(total: CodexCounters | null, last: CodexCounters | null): string | null {
+  if (!total && !last) return null;
+  const fmt = (c: CodexCounters | null) =>
+    c ? `${c.input}:${c.cached}:${c.cacheWrite}:${c.output}` : "-";
+  return `${fmt(total)}|${fmt(last)}`;
+}
+
+function codexLogicalFileName(filePath: string): string {
+  const name = basename(filePath);
+  return name.endsWith(".jsonl.zst") ? name.slice(0, -4) : name;
+}
+
+function codexLogicalKey(filePath: string): string {
+  const logical = codexLogicalFileName(filePath);
+  const stem = logical.endsWith(".jsonl") ? logical.slice(0, -6) : logical;
+  const uuidMatch = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(stem);
+  if (uuidMatch?.[1]) {
+    return uuidMatch[1].toLowerCase();
+  }
+  return sha1Hex(logical);
+}
+
+function dedupeCodexSiblings(files: string[]): string[] {
+  const plainSet = new Set<string>();
+  for (const f of files) {
+    if (f.endsWith(".jsonl")) plainSet.add(f);
+  }
+  return files.filter((f) => {
+    if (f.endsWith(".jsonl.zst")) {
+      const plain = f.slice(0, -4);
+      if (plainSet.has(plain)) return false;
+    }
+    return true;
+  });
+}
+
 function parseCodexFile(text: string, filePath: string, fallbackMs: number): ParsedUsageRecord[] {
   const records: ParsedUsageRecord[] = [];
-  const fileKey = sha1Hex(filePath);
-  let sessionId = basename(filePath, ".jsonl");
+  const fileKey = codexLogicalKey(filePath);
+  const logicalName = codexLogicalFileName(filePath);
+  let sessionId = logicalName.endsWith(".jsonl") ? logicalName.slice(0, -6) : logicalName;
   let currentModel = "unknown";
-  let prevTotal: { input: number; cached: number; output: number } | null = null;
+  let totalHighWater: CodexCounters | null = null;
+  const lastSigBySource = new Map<string, string>();
+  let prevSig: string | null = null;
   let seq = 0;
+  let sawTokenCount = false;
 
-  for (const rawLine of text.split("\n")) {
-    const line = rawLine.trim();
+  let pendingUsageRecord: {
+    key: string;
+    counters: CodexCounters;
+    timestampMs: number;
+    model: string;
+  } | null = null;
+
+  const emitCodexDelta = (
+    reqId: string,
+    model: string,
+    ts: number,
+    delta: CodexCounters,
+  ) => {
+    const cachedRead = Math.min(delta.input, delta.cached);
+    const cacheWrite = Math.min(Math.max(0, delta.input - cachedRead), delta.cacheWrite);
+    const freshInput = Math.max(0, delta.input - cachedRead - cacheWrite);
+    const rec = makeRecord(
+      reqId,
+      "codex",
+      model,
+      sessionId,
+      ts,
+      freshInput,
+      delta.output,
+      cachedRead,
+      cacheWrite,
+    );
+    if (rec) records.push(rec);
+  };
+
+  const lines = text.split("\n");
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]?.trim();
     if (!line) continue;
     if (
       !line.includes('"turn_context"') &&
       !line.includes('"session_meta"') &&
       !line.includes('"token_count"') &&
+      !line.includes('"thread_settings_applied"') &&
       !line.includes('"token_usage_record"')
     ) {
       continue;
@@ -469,97 +698,154 @@ function parseCodexFile(text: string, filePath: string, fallbackMs: number): Par
     }
     const type = obj.type;
     const payload = obj.payload as Record<string, unknown> | undefined;
-    if (!payload || typeof payload !== "object") continue;
-
-    if (type === "session_meta" && typeof payload.id === "string" && payload.id) {
-      sessionId = payload.id;
-      continue;
-    }
-    if (type === "turn_context") {
-      if (typeof payload.model === "string" && payload.model.trim()) {
-        currentModel = payload.model.trim();
-      }
-      continue;
-    }
-    if (type !== "event_msg") continue;
-
-    const payloadType = payload.type;
     const timestampMs = parseTimestampMs(obj.timestamp, fallbackMs);
 
-    if (payloadType === "token_count") {
-      const info = payload.info as Record<string, unknown> | undefined;
-      if (!info || typeof info !== "object") continue;
-      const totalUsage = info.total_token_usage as Record<string, unknown> | undefined;
-      const lastUsage = info.last_token_usage as Record<string, unknown> | undefined;
-
-      let deltaInputRaw = 0;
-      let deltaCached = 0;
-      let deltaOutput = 0;
-
-      if (totalUsage && typeof totalUsage === "object") {
-        const curInput = safeInt(totalUsage.input_tokens);
-        const curCached = safeInt(totalUsage.cached_input_tokens);
-        const curOutput = safeInt(totalUsage.output_tokens);
-        if (prevTotal) {
-          deltaInputRaw = Math.max(0, curInput - prevTotal.input);
-          deltaCached = Math.max(0, curCached - prevTotal.cached);
-          deltaOutput = Math.max(0, curOutput - prevTotal.output);
-        } else if (lastUsage && typeof lastUsage === "object") {
-          deltaInputRaw = safeInt(lastUsage.input_tokens);
-          deltaCached = safeInt(lastUsage.cached_input_tokens);
-          deltaOutput = safeInt(lastUsage.output_tokens);
-        } else {
-          deltaInputRaw = curInput;
-          deltaCached = curCached;
-          deltaOutput = curOutput;
-        }
-        prevTotal = { input: curInput, cached: curCached, output: curOutput };
-      } else if (lastUsage && typeof lastUsage === "object") {
-        deltaInputRaw = safeInt(lastUsage.input_tokens);
-        deltaCached = safeInt(lastUsage.cached_input_tokens);
-        deltaOutput = safeInt(lastUsage.output_tokens);
-      } else {
-        continue;
+    if (type === "session_meta" && payload && typeof payload === "object") {
+      const metaId = payload.id ?? payload.thread_id ?? payload.threadId;
+      if (typeof metaId === "string" && metaId.trim()) {
+        sessionId = metaId.trim();
       }
-
-      // Codex reports input_tokens inclusive of cached_input_tokens -> normalize to fresh input
-      const freshInput = Math.max(0, deltaInputRaw - deltaCached);
-      const rec = makeRecord(
-        `codex:${fileKey}:${seq}`,
-        "codex",
-        currentModel,
-        sessionId,
-        timestampMs,
-        freshInput,
-        deltaOutput,
-        deltaCached,
-        0,
-      );
-      seq++;
-      if (rec) records.push(rec);
-    } else if (payloadType === "token_usage_record") {
-      const usage = payload.usage as Record<string, unknown> | undefined;
-      if (!usage || typeof usage !== "object") continue;
-      // Only record standalone usage_record when total_token_usage has not been seen yet
-      if (prevTotal) continue;
-      const inputRaw = safeInt(usage.input_tokens);
-      const cached = safeInt(usage.cached_input_tokens);
-      const output = safeInt(usage.output_tokens);
-      const freshInput = Math.max(0, inputRaw - cached);
-      const rec = makeRecord(
-        `codex:${fileKey}:ur:${seq}`,
-        "codex",
-        currentModel,
-        sessionId,
-        timestampMs,
-        freshInput,
-        output,
-        cached,
-        0,
-      );
-      seq++;
-      if (rec) records.push(rec);
+      continue;
     }
+
+    if (type === "turn_context" && payload && typeof payload === "object") {
+      const m =
+        (typeof payload.model === "string" && payload.model.trim()) ||
+        (payload.info && typeof payload.info === "object" && typeof (payload.info as Record<string, unknown>).model === "string"
+          ? String((payload.info as Record<string, unknown>).model).trim()
+          : "");
+      if (m) currentModel = m;
+      continue;
+    }
+
+    if (type === "token_usage_record" && payload && typeof payload === "object") {
+      pendingUsageRecord = null;
+      const counters = parseCodexCounters(payload.usage);
+      if (counters && !codexCountersZero(counters)) {
+        const respId = typeof payload.response_id === "string" && payload.response_id.trim()
+          ? payload.response_id.trim()
+          : `line${lineIdx + 1}`;
+        pendingUsageRecord = {
+          key: respId,
+          counters,
+          timestampMs,
+          model: currentModel,
+        };
+      }
+      continue;
+    }
+
+    if (type !== "event_msg" || !payload || typeof payload !== "object") continue;
+
+    const payloadType = payload.type;
+    if (payloadType === "thread_settings_applied") {
+      const tsSettings = payload.thread_settings as Record<string, unknown> | undefined;
+      if (typeof tsSettings?.model === "string" && tsSettings.model.trim()) {
+        currentModel = tsSettings.model.trim();
+      }
+      continue;
+    }
+
+    if (payloadType === "token_usage_record") {
+      const counters = parseCodexCounters(payload.usage);
+      if (counters && !codexCountersZero(counters) && !totalHighWater) {
+        emitCodexDelta(`codex:${fileKey}:ur:${seq}`, currentModel, timestampMs, counters);
+        seq++;
+      }
+      continue;
+    }
+
+    if (payloadType !== "token_count") continue;
+
+    const info = payload.info as Record<string, unknown> | undefined;
+    if (!info || typeof info !== "object") continue;
+
+    const explicitModel =
+      (typeof info.model === "string" && info.model.trim()) ||
+      (typeof info.model_name === "string" && info.model_name.trim()) ||
+      (typeof payload.model === "string" && payload.model.trim()) ||
+      "";
+    if (explicitModel) currentModel = explicitModel;
+
+    const total = parseCodexCounters(info.total_token_usage);
+    const last = parseCodexCounters(info.last_token_usage);
+
+    if (pendingUsageRecord) {
+      const pending = pendingUsageRecord;
+      pendingUsageRecord = null;
+      const covered = last !== null && codexCountersEqual(last, pending.counters);
+      if (!covered && last !== null && codexCountersZero(last)) {
+        emitCodexDelta(
+          `codex:${fileKey}:usage:${pending.key}`,
+          pending.model,
+          pending.timestampMs,
+          pending.counters,
+        );
+      }
+    }
+
+    if (!total && !last) continue;
+    sawTokenCount = true;
+
+    const sig = codexSignature(total, last);
+    const rateLimits = payload.rate_limits as Record<string, unknown> | undefined;
+    const limitSource = typeof rateLimits?.limit_id === "string" && rateLimits.limit_id ? rateLimits.limit_id : "_default";
+    const isDuplicateSnapshot =
+      total !== null &&
+      sig !== null &&
+      (lastSigBySource.get(limitSource) === sig || prevSig === sig);
+
+    if (total !== null && sig !== null) {
+      lastSigBySource.set(limitSource, sig);
+    }
+    prevSig = sig;
+
+    let delta: CodexCounters;
+    if (isDuplicateSnapshot) {
+      delta = { input: 0, cached: 0, cacheWrite: 0, output: 0 };
+    } else if (last !== null) {
+      delta = last;
+    } else if (total !== null) {
+      if (totalHighWater) {
+        delta = {
+          input: Math.max(0, total.input - totalHighWater.input),
+          cached: Math.max(0, total.cached - totalHighWater.cached),
+          cacheWrite: Math.max(0, total.cacheWrite - totalHighWater.cacheWrite),
+          output: Math.max(0, total.output - totalHighWater.output),
+        };
+      } else {
+        delta = total;
+      }
+    } else {
+      continue;
+    }
+
+    if (total !== null) {
+      if (totalHighWater) {
+        totalHighWater = {
+          input: Math.max(totalHighWater.input, total.input),
+          cached: Math.max(totalHighWater.cached, total.cached),
+          cacheWrite: Math.max(totalHighWater.cacheWrite, total.cacheWrite),
+          output: Math.max(totalHighWater.output, total.output),
+        };
+      } else {
+        totalHighWater = { ...total };
+      }
+    }
+
+    if (!codexCountersZero(delta)) {
+      emitCodexDelta(`codex:${fileKey}:${seq}`, currentModel, timestampMs, delta);
+      seq++;
+    }
+  }
+
+  if (pendingUsageRecord && !sawTokenCount) {
+    emitCodexDelta(
+      `codex:${fileKey}:usage:${pendingUsageRecord.key}`,
+      pendingUsageRecord.model,
+      pendingUsageRecord.timestampMs,
+      pendingUsageRecord.counters,
+    );
   }
 
   return records;
@@ -620,10 +906,10 @@ function parsePiLines(text: string, filePath: string, fallbackMs: number, startO
   return records;
 }
 
-function parseDshText(text: string, filePath: string, fallbackMs: number): ParsedUsageRecord[] {
+function parseDshText(text: string, filePath: string, fallbackMs: number, startOffset = 0): ParsedUsageRecord[] {
   const records: ParsedUsageRecord[] = [];
   const fileKey = sha1Hex(filePath);
-  const sessionId = basename(join(filePath, ".."));
+  const sessionId = basename(dirname(filePath));
   const lines = text.split("\n");
 
   for (let idx = 0; idx < lines.length; idx++) {
@@ -643,11 +929,11 @@ function parseDshText(text: string, filePath: string, fallbackMs: number): Parse
 
     const message = data.message as Record<string, unknown> | undefined;
     const source = message?.source as Record<string, unknown> | undefined;
-    const model = typeof source?.model === "string" ? source.model : "deepseek-chat";
+    const model = typeof source?.model === "string" && source.model.trim() ? source.model.trim() : "deepseek-chat";
     const msgId =
       typeof message?.id === "string" && message.id
         ? message.id
-        : `${data.turn ?? 0}:${data.step ?? idx}`;
+        : `${data.turn ?? 0}:${data.step ?? `${startOffset}:${idx}`}`;
     const inputTokens = safeInt(usage.inputTokens);
     const outputTokens = safeInt(usage.outputTokens);
     const cacheReadTokens = safeInt(usage.cacheReadTokens);
@@ -671,26 +957,99 @@ function parseDshText(text: string, filePath: string, fallbackMs: number): Parse
   return records;
 }
 
-function parseKimiLines(text: string, filePath: string, fallbackMs: number, startOffset: number): ParsedUsageRecord[] {
+function validKimiModelName(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (s && s !== "agent-loop" && s !== "unknown") return s;
+    return null;
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    return validKimiModelName(obj.model) ?? validKimiModelName(obj.id);
+  }
+  return null;
+}
+
+function parseKimiFile(text: string, filePath: string, fallbackMs: number): ParsedUsageRecord[] {
   const records: ParsedUsageRecord[] = [];
   const fileKey = sha1Hex(filePath);
-  const sessionId = basename(join(filePath, "..", ".."));
-  const isMain = basename(join(filePath, "..")) === "main" || filePath.includes("/main/wire.jsonl");
+  const agentName = basename(dirname(filePath));
+  const parent2 = basename(join(filePath, "..", ".."));
+  const sessionId = parent2 === "agents" ? basename(join(filePath, "..", "..", "..")) : parent2;
+  const isMain = agentName === "main";
   const lines = text.split("\n");
 
+  // Pass 1: Build step/request index to recover actual LLM models (human projection writes `agent-loop`).
+  let activeStep: { uuid: string; turnStep?: string; model?: string; requestMs?: number } | null = null;
+  let lastLoopModel: string | null = null;
+  const stepByMessageId = new Map<string, { model?: string; requestMs?: number }>();
+
+  const parsedLines: Array<{ idx: number; obj: Record<string, unknown> }> = [];
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx]?.trim();
-    if (!line || !line.includes('"usage"')) continue;
+    if (!line) continue;
     let obj: Record<string, unknown>;
     try {
       obj = JSON.parse(line) as Record<string, unknown>;
     } catch {
       continue;
     }
+    parsedLines.push({ idx, obj });
 
+    const recAgentId = typeof obj.agentId === "string" ? obj.agentId : "";
+    if (recAgentId && recAgentId !== agentName) continue;
+
+    const tp = obj.type;
+    if (tp === "agent.switched" || tp === "agent.turn.started") {
+      activeStep = null;
+    } else if (tp === "llm.request") {
+      if (typeof obj.kind === "string" && obj.kind !== "loop") continue;
+      const reqModel = validKimiModelName(obj.model);
+      const reqMs = parseTimestampMs(obj.time ?? obj.timestamp, 0);
+      if (reqModel) lastLoopModel = reqModel;
+      if (activeStep) {
+        if (activeStep.turnStep && typeof obj.turnStep === "string" && obj.turnStep !== activeStep.turnStep) {
+          continue;
+        }
+        if (reqModel) activeStep.model = reqModel;
+        if (reqMs > 0) activeStep.requestMs = reqMs;
+      }
+    } else if (tp === "context.append_loop_event") {
+      const event = obj.event as Record<string, unknown> | undefined;
+      if (!event || typeof event !== "object") continue;
+      if (event.type === "step.begin" && typeof event.uuid === "string") {
+        const turnStep =
+          typeof event.turnId === "string" && typeof event.step === "number"
+            ? `${event.turnId}.${event.step}`
+            : undefined;
+        activeStep = {
+          uuid: event.uuid,
+          ...(turnStep ? { turnStep } : {}),
+        };
+      } else if (event.type === "step.end") {
+        if (activeStep && typeof event.uuid === "string" && event.uuid !== activeStep.uuid) {
+          continue;
+        }
+        const finished = activeStep;
+        activeStep = null;
+        const msgId = typeof event.messageId === "string" ? event.messageId.trim() : "";
+        if (msgId) {
+          const evModel = finished?.model ?? validKimiModelName(event.model) ?? undefined;
+          stepByMessageId.set(msgId, {
+            ...(evModel ? { model: evModel } : {}),
+            ...(finished?.requestMs ? { requestMs: finished.requestMs } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  // Pass 2: Extract committed usage rows using the resolved RequestIndex.
+  for (const { idx, obj } of parsedLines) {
     let usage: Record<string, unknown> | undefined;
-    let model = "kimi-for-coding";
-    let msgId = `${startOffset}:${idx}`;
+    let explicitModel: string | null = null;
+    let msgId = `line:${idx}`;
+    let providerTag = "unknown";
 
     if (isMain) {
       if (obj.type !== "agent.message.appended" && obj.type !== "human.agent.message.appended") continue;
@@ -699,16 +1058,23 @@ function parseKimiLines(text: string, filePath: string, fallbackMs: number, star
       if (innerMsg?.role !== "assistant") continue;
       const meta = outerMsg?.meta as Record<string, unknown> | undefined;
       usage = meta?.usage as Record<string, unknown> | undefined;
+      explicitModel = validKimiModelName(meta?.model);
       const modelObj = meta?.model as Record<string, unknown> | undefined;
-      if (typeof modelObj?.model === "string" && modelObj.model) model = modelObj.model;
-      else if (typeof modelObj?.id === "string" && modelObj.id) model = modelObj.id;
-      if (typeof meta?.messageId === "string" && meta.messageId) msgId = meta.messageId;
+      if (typeof modelObj?.provider === "string" && modelObj.provider.trim()) {
+        providerTag = modelObj.provider.trim();
+      }
+      if (typeof meta?.messageId === "string" && meta.messageId.trim()) {
+        msgId = meta.messageId.trim();
+      }
     } else {
       const event = obj.event as Record<string, unknown> | undefined;
       if (obj.type !== "context.append_loop_event" || event?.type !== "step.end") continue;
       usage = event.usage as Record<string, unknown> | undefined;
-      if (typeof event.messageId === "string" && event.messageId) msgId = event.messageId;
-      if (typeof event.model === "string" && event.model) model = event.model;
+      explicitModel = validKimiModelName(event.model);
+      providerTag = "subagent";
+      if (typeof event.messageId === "string" && event.messageId.trim()) {
+        msgId = event.messageId.trim();
+      }
     }
 
     if (!usage || typeof usage !== "object") continue;
@@ -716,12 +1082,19 @@ function parseKimiLines(text: string, filePath: string, fallbackMs: number, star
     const outputTokens = safeInt(usage.output ?? usage.output_tokens);
     const cacheReadTokens = safeInt(usage.inputCacheRead ?? usage.cache_read_tokens);
     const cacheCreationTokens = safeInt(usage.inputCacheCreation ?? usage.cache_creation_tokens);
-    const timestampMs = parseTimestampMs(obj.time ?? obj.timestamp, fallbackMs);
+
+    const indexed = stepByMessageId.get(msgId);
+    const resolvedModel = indexed?.model ?? explicitModel ?? lastLoopModel ?? "kimi-for-coding";
+    const timestampMs = indexed?.requestMs ?? parseTimestampMs(obj.time ?? obj.timestamp, fallbackMs);
+
+    const requestId = msgId.startsWith("line:")
+      ? `kimi:${fileKey}:${msgId}`
+      : `kimi:${providerTag}:${msgId}`;
 
     const rec = makeRecord(
-      `kimi:${fileKey}:${msgId}`,
+      requestId,
       "kimiCode",
-      model,
+      resolvedModel,
       sessionId,
       timestampMs,
       inputTokens,
@@ -735,23 +1108,150 @@ function parseKimiLines(text: string, filePath: string, fallbackMs: number, star
   return records;
 }
 
-function parseAgyLines(text: string, filePath: string, fallbackMs: number, startOffset: number): ParsedUsageRecord[] {
+function modelFromAgySettingsChange(content: string): string | null {
+  const marker = "Model Selection";
+  const start = content.indexOf(marker);
+  if (start < 0) return null;
+  const rest = content.slice(start);
+  const toIdx = rest.indexOf(" to ");
+  if (toIdx < 0) return null;
+  const tail = rest.slice(toIdx + 4);
+  let end = tail.length;
+  for (const sep of [". ", "\n", "`"]) {
+    const i = tail.indexOf(sep);
+    if (i >= 0 && i < end) end = i;
+  }
+  const model = tail.slice(0, end).trim().replace(/^\.+|\.+$/g, "").trim();
+  if (!model || model.toLowerCase() === "none") return null;
+  return model;
+}
+
+function agyModelIdOf(display: string): string {
+  const trimmed = display.trim();
+  if (!trimmed) return "unknown";
+  if (!trimmed.includes(" ")) return trimmed;
+  return trimmed
+    .toLowerCase()
+    .replace(/ \(/g, "-")
+    .replace(/[()]/g, "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .join("-");
+}
+
+function agySessionIdForPath(filePath: string): string {
+  if (basename(filePath) === "transcript_full.jsonl") {
+    // Layout: <root>/brain/<sessionId>/.system_generated/logs/transcript_full.jsonl
+    return basename(join(filePath, "..", "..", ".."));
+  }
+  return basename(filePath, extname(filePath));
+}
+
+function collectAgyFiles(roots: string[]): Array<{ sessionId: string; filePath: string }> {
+  const seenTranscriptSessions = new Set<string>();
+  const out: Array<{ sessionId: string; filePath: string }> = [];
+
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    const files = collectFilesRecursive(root, (_p, name) => name.endsWith(".jsonl"), 6);
+    for (const filePath of files) {
+      const sessionId = agySessionIdForPath(filePath);
+      if (basename(filePath) === "transcript_full.jsonl") {
+        if (seenTranscriptSessions.has(sessionId)) continue;
+        seenTranscriptSessions.add(sessionId);
+      }
+      out.push({ sessionId, filePath });
+    }
+  }
+  return out;
+}
+
+function parseAgyFile(text: string, filePath: string, sessionId: string, fallbackMs: number): ParsedUsageRecord[] {
   const records: ParsedUsageRecord[] = [];
   const fileKey = sha1Hex(filePath);
-  const sessionId = basename(filePath, extname(filePath));
+  const stepMap = new Map<number, Record<string, unknown>>();
+  const unindexedRows: Array<{ idx: number; obj: Record<string, unknown> }> = [];
   const lines = text.split("\n");
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx]?.trim();
-    if (!line || !line.includes("tokens")) continue;
+    if (!line) continue;
     let obj: Record<string, unknown>;
     try {
       obj = JSON.parse(line) as Record<string, unknown>;
     } catch {
       continue;
     }
+    if (typeof obj.step_index === "number" && Number.isFinite(obj.step_index) && obj.step_index >= 0) {
+      // Antigravity rewrites steps as they finish; the latest record for a step wins.
+      stepMap.set(Math.floor(obj.step_index), obj);
+    } else {
+      unindexedRows.push({ idx, obj });
+    }
+  }
+
+  if (stepMap.size > 0) {
+    const orderedSteps = Array.from(stepMap.entries()).sort((a, b) => a[0] - b[0]);
+    let currentModel: string | null = null;
+
+    for (const [stepIndex, row] of orderedSteps) {
+      if (row.type === "USER_INPUT" && typeof row.content === "string") {
+        const switched = modelFromAgySettingsChange(row.content);
+        if (switched) currentModel = switched;
+        continue;
+      }
+      if (row.type !== "PLANNER_RESPONSE") continue;
+      if (typeof row.status === "string" && row.status !== "DONE") continue;
+
+      const usage =
+        (row.usage && typeof row.usage === "object" ? (row.usage as Record<string, unknown>) : null) ??
+        row;
+      const inputTokens = safeInt(usage.input_tokens ?? usage.inputTokens);
+      const outputTokens = safeInt(usage.output_tokens ?? usage.outputTokens);
+      const cacheReadTokens = safeInt(usage.cache_read_tokens ?? usage.cacheReadTokens);
+      const cacheCreationTokens = safeInt(
+        usage.cache_write_tokens ??
+          usage.cacheWriteTokens ??
+          usage.cache_creation_tokens ??
+          usage.cacheCreationTokens,
+      );
+      if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheCreationTokens === 0) {
+        continue;
+      }
+
+      const rawDisplay =
+        (typeof row.model === "string" && row.model.trim()) ||
+        (typeof row.model_id === "string" && row.model_id.trim()) ||
+        currentModel ||
+        "unknown";
+      let modelId = agyModelIdOf(rawDisplay);
+      if (modelId === "gemini-flash-worker-agy") {
+        modelId = "gemini-4-hydrogen";
+      }
+
+      const timestampMs = parseTimestampMs(row.timestamp ?? row.time ?? row.created_at, fallbackMs);
+      const rec = makeRecord(
+        `agy:${sessionId}:${stepIndex}`,
+        "agy",
+        modelId,
+        sessionId,
+        timestampMs,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+      );
+      if (rec) records.push(rec);
+    }
+  }
+
+  for (const { idx, obj } of unindexedRows) {
+    if (obj.type === "USER_INPUT") continue;
+    if (obj.type === "PLANNER_RESPONSE" && typeof obj.status === "string" && obj.status !== "DONE") {
+      continue;
+    }
     const usage =
-      (obj.usage as Record<string, unknown> | undefined) ??
+      (obj.usage && typeof obj.usage === "object" ? (obj.usage as Record<string, unknown>) : null) ??
       ((obj.message as Record<string, unknown> | undefined)?.usage as Record<string, unknown> | undefined) ??
       obj;
     if (!usage || typeof usage !== "object") continue;
@@ -759,25 +1259,33 @@ function parseAgyLines(text: string, filePath: string, fallbackMs: number, start
     const inputTokens = safeInt(usage.input_tokens ?? usage.inputTokens);
     const outputTokens = safeInt(usage.output_tokens ?? usage.outputTokens);
     const cacheReadTokens = safeInt(usage.cache_read_tokens ?? usage.cacheReadTokens);
-    const cacheCreationTokens = safeInt(usage.cache_creation_tokens ?? usage.cacheCreationTokens);
+    const cacheCreationTokens = safeInt(
+      usage.cache_write_tokens ??
+        usage.cacheWriteTokens ??
+        usage.cache_creation_tokens ??
+        usage.cacheCreationTokens,
+    );
     if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheCreationTokens === 0) continue;
 
-    const model =
-      (typeof obj.model === "string" && obj.model) ||
+    const rawModel =
+      (typeof obj.model === "string" && obj.model.trim()) ||
       (typeof (obj.message as Record<string, unknown> | undefined)?.model === "string"
-        ? String((obj.message as Record<string, unknown>).model)
+        ? String((obj.message as Record<string, unknown>).model).trim()
         : "") ||
-      "gemini-4-hydrogen";
+      "unknown";
+    let modelId = agyModelIdOf(rawModel);
+    if (modelId === "gemini-flash-worker-agy") modelId = "gemini-4-hydrogen";
+
     const entryId =
       (typeof obj.id === "string" && obj.id) ||
       (typeof obj.request_id === "string" && obj.request_id) ||
-      `${startOffset}:${idx}`;
+      `line:${idx}`;
     const timestampMs = parseTimestampMs(obj.timestamp ?? obj.time ?? obj.created_at, fallbackMs);
 
     const rec = makeRecord(
       `agy:${fileKey}:${entryId}`,
       "agy",
-      model,
+      modelId,
       sessionId,
       timestampMs,
       inputTokens,
@@ -791,9 +1299,52 @@ function parseAgyLines(text: string, filePath: string, fallbackMs: number, start
   return records;
 }
 
-function parseOpenCodeDb(dbPath: string): ParsedUsageRecord[] {
-  if (!existsSync(dbPath)) return [];
+function resolveDefaultOpenCodeDbPath(home: string): string {
+  const custom = process.env.OPENCODE_DB?.trim();
+  const xdgData = process.env.XDG_DATA_HOME?.trim();
+  const dataDir = xdgData ? join(xdgData, "opencode") : join(home, ".local", "share", "opencode");
+  if (custom) {
+    return isAbsolute(custom) ? custom : join(dataDir, custom);
+  }
+  return join(dataDir, "opencode.db");
+}
+
+function resolveDefaultKimiSessionsDir(home: string): string {
+  const envHome = process.env.KIMI_CODE_HOME?.trim() || process.env.KIMI_SHARE_DIR?.trim();
+  if (envHome) return join(envHome, "sessions");
+  const kimiCodeRoot = join(home, ".kimi-code");
+  const legacyKimiRoot = join(home, ".kimi");
+  if (existsSync(kimiCodeRoot) || !existsSync(legacyKimiRoot)) {
+    return join(kimiCodeRoot, "sessions");
+  }
+  return join(legacyKimiRoot, "sessions");
+}
+
+function resolveDefaultAgyDirs(stateDir: string, home: string): string[] {
+  const dirs = [
+    join(home, ".gemini", "antigravity-cli"),
+    join(home, ".gemini", "antigravity"),
+    join(stateDir, "agy-acp"),
+  ];
+  const providersRoot = join(stateDir, "providers", "antigravity");
+  if (existsSync(providersRoot)) {
+    try {
+      for (const entry of readdirSync(providersRoot, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          dirs.push(join(providersRoot, entry.name));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return dirs;
+}
+
+function parseOpenCodeDb(dbPath: string): { records: ParsedUsageRecord[]; hasIncomplete: boolean } {
+  if (!existsSync(dbPath)) return { records: [], hasIncomplete: false };
   const records: ParsedUsageRecord[] = [];
+  let hasIncomplete = false;
   let ocDb: SqliteDatabaseLike | null = null;
   try {
     ocDb = openSqlite(dbPath, true);
@@ -804,74 +1355,166 @@ function parseOpenCodeDb(dbPath: string): ParsedUsageRecord[] {
         .map((row) => String(row.name ?? "")),
     );
 
-    const queries: string[] = [];
-    if (tables.has("message")) {
-      queries.push("SELECT id, session_id, data, time_created FROM message");
-    }
-    if (tables.has("session_message")) {
-      queries.push("SELECT id, session_id, data, time_created FROM session_message");
+    const tableCols = (table: string): Set<string> => {
+      try {
+        return new Set(
+          ocDb!
+            .prepare(`PRAGMA table_info(${table})`)
+            .all()
+            .map((r) => String(r.name ?? "")),
+        );
+      } catch {
+        return new Set();
+      }
+    };
+
+    interface CandidateRow {
+      id: string;
+      sessionId: string;
+      rawData: string;
+      rowType: string | null;
+      timeCreated: unknown;
+      sortTs: number;
+      priority: number;
     }
 
-    for (const sql of queries) {
-      let rows: Record<string, unknown>[];
+    const candidates: CandidateRow[] = [];
+
+    if (tables.has("session_message")) {
+      const cols = tableCols("session_message");
+      const hasType = cols.has("type");
+      const hasUpdated = cols.has("time_updated");
+      const hasCreated = cols.has("time_created");
+      const sql = `SELECT id, session_id, data, ${hasType ? "type" : "'assistant' AS type"}, ${
+        hasCreated ? "time_created" : "0 AS time_created"
+      }, ${hasUpdated ? "COALESCE(time_updated, 0)" : hasCreated ? "COALESCE(time_created, 0)" : "0"} AS sort_ts FROM session_message${
+        hasType ? " WHERE type IN ('assistant', 'compaction')" : ""
+      }`;
       try {
-        rows = ocDb.prepare(sql).all();
+        for (const row of ocDb.prepare(sql).all()) {
+          const rawData = typeof row.data === "string" ? row.data : "";
+          if (!rawData || !rawData.includes('"tokens"')) continue;
+          candidates.push({
+            id: String(row.id ?? sha1Hex(rawData)),
+            sessionId: String(row.session_id ?? "opencode"),
+            rawData,
+            rowType: typeof row.type === "string" ? row.type : null,
+            timeCreated: row.time_created,
+            sortTs: Number(row.sort_ts ?? 0),
+            priority: 0,
+          });
+        }
+      } catch {
+        // ignore malformed table
+      }
+    }
+
+    if (tables.has("message")) {
+      const cols = tableCols("message");
+      const hasUpdated = cols.has("time_updated");
+      const hasCreated = cols.has("time_created");
+      const sql = `SELECT id, session_id, data, ${hasCreated ? "time_created" : "0 AS time_created"}, ${
+        hasUpdated ? "COALESCE(time_updated, 0)" : hasCreated ? "COALESCE(time_created, 0)" : "0"
+      } AS sort_ts FROM message`;
+      try {
+        for (const row of ocDb.prepare(sql).all()) {
+          const rawData = typeof row.data === "string" ? row.data : "";
+          if (!rawData || !rawData.includes('"tokens"')) continue;
+          candidates.push({
+            id: String(row.id ?? sha1Hex(rawData)),
+            sessionId: String(row.session_id ?? "opencode"),
+            rawData,
+            rowType: null,
+            timeCreated: row.time_created,
+            sortTs: Number(row.sort_ts ?? 0),
+            priority: 1,
+          });
+        }
+      } catch {
+        // ignore malformed table
+      }
+    }
+
+    // Deduplicate mixed V1 + V2 rows by message ID: newer sort_ts wins, V2 wins ties.
+    candidates.sort((a, b) => (b.sortTs - a.sortTs) || (a.priority - b.priority));
+    const seenIds = new Set<string>();
+
+    for (const cand of candidates) {
+      if (seenIds.has(cand.id)) continue;
+      seenIds.add(cand.id);
+
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(cand.rawData) as Record<string, unknown>;
       } catch {
         continue;
       }
-      for (const row of rows) {
-        const rawData = typeof row.data === "string" ? row.data : "";
-        if (!rawData || !rawData.includes('"tokens"')) continue;
-        let data: Record<string, unknown>;
-        try {
-          data = JSON.parse(rawData) as Record<string, unknown>;
-        } catch {
-          continue;
+
+      const effectiveKind =
+        cand.rowType === "assistant" || cand.rowType === "compaction"
+          ? cand.rowType
+          : data.role === "assistant" || data.role === "compaction"
+            ? data.role
+            : null;
+      if (!effectiveKind) continue;
+
+      const tokens = data.tokens as Record<string, unknown> | undefined;
+      if (!tokens || typeof tokens !== "object") continue;
+
+      // Skip in-progress streaming messages so partial token counters are not prematurely frozen.
+      const timeObj = data.time as Record<string, unknown> | undefined;
+      let isCompleted = true;
+      if (effectiveKind === "compaction") {
+        if (typeof data.status === "string") {
+          isCompleted = data.status === "completed" || data.status === "failed";
+        } else if (timeObj && typeof timeObj === "object" && "created" in timeObj) {
+          isCompleted = timeObj.completed !== undefined && timeObj.completed !== null;
         }
-        const role = data.role;
-        if (role !== "assistant" && role !== "compaction") continue;
-        const tokens = data.tokens as Record<string, unknown> | undefined;
-        if (!tokens || typeof tokens !== "object") continue;
-
-        const inputTokens = safeInt(tokens.input);
-        const outputTokens = safeInt(tokens.output) + safeInt(tokens.reasoning);
-        const cacheObj = tokens.cache as Record<string, unknown> | undefined;
-        const cacheReadTokens = safeInt(cacheObj?.read);
-        const cacheCreationTokens = safeInt(cacheObj?.write);
-
-        let model = "unknown";
-        if (typeof data.modelID === "string" && data.modelID) {
-          model = data.modelID;
-        } else if (typeof data.model === "string" && data.model) {
-          model = data.model;
-        } else if (data.model && typeof data.model === "object") {
-          const id = (data.model as Record<string, unknown>).id;
-          if (typeof id === "string" && id) model = id;
-        }
-
-        const timeObj = data.time as Record<string, unknown> | undefined;
-        const timestampMs = parseTimestampMs(timeObj?.created ?? row.time_created, Date.now());
-        const reportedCost = typeof data.cost === "number" ? data.cost : null;
-        const msgId = String(row.id ?? sha1Hex(rawData));
-        const sessionId = String(row.session_id ?? "opencode");
-
-        const rec = makeRecord(
-          `opencode:${msgId}`,
-          "opencode",
-          model,
-          sessionId,
-          timestampMs,
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          cacheCreationTokens,
-          reportedCost,
-        );
-        if (rec) records.push(rec);
+      } else if (timeObj && typeof timeObj === "object" && "created" in timeObj) {
+        isCompleted = timeObj.completed !== undefined && timeObj.completed !== null;
       }
+
+      if (!isCompleted) {
+        hasIncomplete = true;
+        continue;
+      }
+
+      const inputTokens = safeInt(tokens.input);
+      const outputTokens = safeInt(tokens.output) + safeInt(tokens.reasoning);
+      const cacheObj = tokens.cache as Record<string, unknown> | undefined;
+      const cacheReadTokens = safeInt(cacheObj?.read);
+      const cacheCreationTokens = safeInt(cacheObj?.write);
+
+      let model = "unknown";
+      if (typeof data.modelID === "string" && data.modelID.trim()) {
+        model = data.modelID.trim();
+      } else if (typeof data.model === "string" && data.model.trim()) {
+        model = data.model.trim();
+      } else if (data.model && typeof data.model === "object") {
+        const mObj = data.model as Record<string, unknown>;
+        const id = mObj.modelID ?? mObj.id;
+        if (typeof id === "string" && id.trim()) model = id.trim();
+      }
+
+      const timestampMs = parseTimestampMs(timeObj?.created ?? cand.timeCreated, Date.now());
+      const reportedCost = typeof data.cost === "number" ? data.cost : null;
+
+      const rec = makeRecord(
+        `opencode:${cand.id}`,
+        "opencode",
+        model,
+        cand.sessionId,
+        timestampMs,
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreationTokens,
+        reportedCost,
+      );
+      if (rec) records.push(rec);
     }
   } catch {
-    return records;
+    return { records, hasIncomplete };
   } finally {
     try {
       ocDb?.close();
@@ -879,16 +1522,26 @@ function parseOpenCodeDb(dbPath: string): ParsedUsageRecord[] {
       // ignore close errors
     }
   }
-  return records;
+  return { records, hasIncomplete };
 }
 
 // ---------------------------------------------------------------------------
 // TokenUsageStore (SQLite + Incremental Sync + Aggregation)
 // ---------------------------------------------------------------------------
 
+interface ResolvedRoots {
+  claudeDir: string;
+  codexDir: string;
+  piDir: string;
+  dshDir: string;
+  opencodeDbPath: string;
+  kimiDir: string;
+  agyDirs: string[];
+}
+
 export class TokenUsageStore {
   readonly #dbPath: string;
-  readonly #roots: Required<TokenUsageSourceRoots>;
+  readonly #roots: ResolvedRoots;
   #db: SqliteDatabaseLike | null = null;
   #syncInFlight: Promise<UsageSyncResult> | null = null;
   #lastSyncedAt = 0;
@@ -900,18 +1553,28 @@ export class TokenUsageStore {
     mkdirSync(stateDir, { recursive: true });
     this.#dbPath = join(stateDir, "token-usage.db");
     const home = homedir();
+    const agyDirs =
+      roots?.agyDirs && roots.agyDirs.length > 0
+        ? roots.agyDirs
+        : roots?.agyDir
+          ? [roots.agyDir]
+          : resolveDefaultAgyDirs(stateDir, home);
+
     this.#roots = {
       claudeDir: roots?.claudeDir ?? join(home, ".claude", "projects"),
-      codexDir: roots?.codexDir ?? (process.env.CODEX_HOME || join(home, ".codex")),
+      codexDir: roots?.codexDir ?? (process.env.CODEX_HOME?.trim() || join(home, ".codex")),
       piDir:
         roots?.piDir ??
-        (process.env.PI_CODING_AGENT_DIR
-          ? join(process.env.PI_CODING_AGENT_DIR, "sessions")
+        (process.env.PI_CODING_AGENT_DIR?.trim()
+          ? join(process.env.PI_CODING_AGENT_DIR.trim(), "sessions")
           : join(home, ".pi", "agent", "sessions")),
-      dshDir: roots?.dshDir ?? join(process.env.DSH_HOME || join(home, ".dsh"), "sessions"),
-      opencodeDbPath: roots?.opencodeDbPath ?? join(home, ".local", "share", "opencode", "opencode.db"),
-      kimiDir: roots?.kimiDir ?? join(process.env.KIMI_SHARE_DIR || join(home, ".kimi"), "sessions"),
-      agyDir: roots?.agyDir ?? join(home, ".gemini", "antigravity"),
+      dshDir:
+        roots?.dshDir ??
+        (process.env.ORBIS_DSH_SESSIONS_ROOT?.trim() ||
+          join(process.env.DSH_HOME?.trim() || join(home, ".dsh"), "sessions")),
+      opencodeDbPath: roots?.opencodeDbPath ?? resolveDefaultOpenCodeDbPath(home),
+      kimiDir: roots?.kimiDir ?? resolveDefaultKimiSessionsDir(home),
+      agyDirs,
     };
   }
 
@@ -932,7 +1595,8 @@ export class TokenUsageStore {
         cache_read_tokens INTEGER NOT NULL,
         cache_creation_tokens INTEGER NOT NULL,
         cost_usd REAL NOT NULL,
-        priced INTEGER NOT NULL DEFAULT 1
+        priced INTEGER NOT NULL DEFAULT 1,
+        is_final INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS idx_usage_records_ts ON usage_records(timestamp_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_usage_records_agent_ts ON usage_records(agent_kind, timestamp_ms DESC);
@@ -945,8 +1609,60 @@ export class TokenUsageStore {
         updated_at_ms INTEGER NOT NULL
       );
     `);
+
+    // Seamless schema migration for existing token-usage.db files created without `is_final`.
+    const cols = new Set(
+      db
+        .prepare("PRAGMA table_info(usage_records)")
+        .all()
+        .map((r) => String(r.name ?? "")),
+    );
+    if (!cols.has("is_final")) {
+      db.exec("ALTER TABLE usage_records ADD COLUMN is_final INTEGER NOT NULL DEFAULT 1");
+    }
+
+    // Backfill historical unpriced rows when newly added built-in pricing entries match them.
+    this.#backfillUnpricedRecords(db);
+
     this.#db = db;
     return db;
+  }
+
+  #backfillUnpricedRecords(db: SqliteDatabaseLike): void {
+    try {
+      const models = db
+        .prepare("SELECT DISTINCT model FROM usage_records WHERE priced = 0")
+        .all()
+        .map((r) => String(r.model ?? ""));
+      if (models.length === 0) return;
+
+      const updateStmt = db.prepare(`
+        UPDATE usage_records
+        SET
+          cost_usd = (
+            input_tokens * ? +
+            output_tokens * ? +
+            cache_read_tokens * ? +
+            cache_creation_tokens * ?
+          ) / 1000000.0,
+          priced = 1
+        WHERE priced = 0 AND model = ?
+      `);
+
+      for (const model of models) {
+        const pricing = lookupModelPricing(model);
+        if (!pricing) continue;
+        updateStmt.run(
+          pricing.inputPerMillion,
+          pricing.outputPerMillion,
+          pricing.cacheReadPerMillion,
+          pricing.cacheCreationPerMillion,
+          model,
+        );
+      }
+    } catch {
+      // ignore non-critical backfill failure
+    }
   }
 
   close(): void {
@@ -988,8 +1704,8 @@ export class TokenUsageStore {
     const upsertRecord = db.prepare(`
       INSERT INTO usage_records (
         request_id, agent_kind, model, session_id, timestamp_ms,
-        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, priced
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, priced, is_final
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(request_id) DO UPDATE SET
         model = excluded.model,
         input_tokens = excluded.input_tokens,
@@ -997,13 +1713,22 @@ export class TokenUsageStore {
         cache_read_tokens = excluded.cache_read_tokens,
         cache_creation_tokens = excluded.cache_creation_tokens,
         cost_usd = excluded.cost_usd,
-        priced = excluded.priced
+        priced = excluded.priced,
+        is_final = excluded.is_final
       WHERE
-        usage_records.output_tokens < excluded.output_tokens
-        OR usage_records.input_tokens != excluded.input_tokens
-        OR usage_records.cache_read_tokens != excluded.cache_read_tokens
-        OR usage_records.cache_creation_tokens != excluded.cache_creation_tokens
-        OR usage_records.model != excluded.model
+        excluded.is_final > usage_records.is_final
+        OR (
+          excluded.is_final = usage_records.is_final
+          AND excluded.output_tokens >= usage_records.output_tokens
+          AND (
+            excluded.output_tokens > usage_records.output_tokens
+            OR excluded.input_tokens != usage_records.input_tokens
+            OR excluded.cache_read_tokens != usage_records.cache_read_tokens
+            OR excluded.cache_creation_tokens != usage_records.cache_creation_tokens
+            OR excluded.model != usage_records.model
+            OR excluded.priced > usage_records.priced
+          )
+        )
     `);
 
     const upsertCursor = db.prepare(`
@@ -1024,7 +1749,7 @@ export class TokenUsageStore {
       agentKind: SupportedUsageAgent,
       mtimeMs: number,
       fileSize: number,
-      byteOffset: number,
+      byteOffset: number | null,
       records: ParsedUsageRecord[],
     ) => {
       db.exec("BEGIN");
@@ -1042,10 +1767,13 @@ export class TokenUsageStore {
             r.cacheCreationTokens,
             r.costUsd,
             r.priced ? 1 : 0,
+            r.isFinal ? 1 : 0,
           );
           if (res.changes > 0) recordsImported++;
         }
-        upsertCursor.run(filePath, agentKind, mtimeMs, fileSize, byteOffset, Date.now());
+        if (byteOffset !== null) {
+          upsertCursor.run(filePath, agentKind, mtimeMs, fileSize, byteOffset, Date.now());
+        }
         db.exec("COMMIT");
       } catch (err) {
         try {
@@ -1069,34 +1797,52 @@ export class TokenUsageStore {
         } catch {
           continue;
         }
-        if (!st.isFile() || st.size === 0 || st.size > MAX_SESSION_FILE_BYTES) continue;
+        if (!st.isFile() || st.size === 0) continue;
         const mtimeMs = Math.floor(st.mtimeMs);
         const fileSize = st.size;
         const prev = cursors.get(filePath);
-        if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize) {
+        if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize && prev.byteOffset === fileSize) {
           continue;
         }
         filesScanned++;
-        const startOffset = !force && prev && fileSize >= prev.byteOffset ? prev.byteOffset : 0;
+        let offset = !force && prev && fileSize >= prev.byteOffset ? prev.byteOffset : 0;
+        let fd: number | null = null;
         try {
-          const { text, nextOffset } = readUtf8Slice(filePath, startOffset, fileSize);
-          const records = text ? parser(text, filePath, mtimeMs, startOffset) : [];
-          commitRecords(filePath, agentKind, mtimeMs, fileSize, nextOffset, records);
+          fd = openSync(filePath, "r");
+          while (offset < fileSize) {
+            const { text, nextOffset, done } = readUtf8Chunk(fd, offset, fileSize);
+            const records = text ? parser(text, filePath, mtimeMs, offset) : [];
+            commitRecords(filePath, agentKind, mtimeMs, fileSize, nextOffset, records);
+            if (nextOffset <= offset || done) {
+              offset = nextOffset;
+              break;
+            }
+            offset = nextOffset;
+          }
         } catch {
           // Skip unreadable individual file
+        } finally {
+          if (fd !== null) {
+            try {
+              closeSync(fd);
+            } catch {
+              // ignore
+            }
+          }
         }
       }
     };
 
-    // 1. Claude Code (~/.claude/projects/**/*.jsonl)
-    const claudeFiles = collectFilesRecursive(this.#roots.claudeDir, (_p, name) => name.endsWith(".jsonl"), 4);
-    scanAppendOnlyJsonl("claude", claudeFiles, (text, fp, fallback) => parseClaudeLines(text, fp, fallback));
+    // 1. Claude Code (~/.claude/projects/**/*.jsonl, depth 5 covers subagents/workflows/wf_*)
+    const claudeFiles = collectFilesRecursive(this.#roots.claudeDir, (_p, name) => name.endsWith(".jsonl"), 5);
+    scanAppendOnlyJsonl("claude", claudeFiles, parseClaudeLines);
 
-    // 2. Codex (~/.codex/sessions & archived_sessions *.jsonl) - full file scan when modified for cumulative delta accuracy
-    const codexFiles = [
-      ...collectFilesRecursive(join(this.#roots.codexDir, "sessions"), (_p, name) => name.endsWith(".jsonl"), 5),
-      ...collectFilesRecursive(join(this.#roots.codexDir, "archived_sessions"), (_p, name) => name.endsWith(".jsonl"), 5),
-    ];
+    // 2. Codex (~/.codex/sessions & archived_sessions *.jsonl and *.jsonl.zst)
+    const isCodexRollout = (_p: string, name: string) => name.endsWith(".jsonl") || name.endsWith(".jsonl.zst");
+    const codexFiles = dedupeCodexSiblings([
+      ...collectFilesRecursive(join(this.#roots.codexDir, "sessions"), isCodexRollout, 5),
+      ...collectFilesRecursive(join(this.#roots.codexDir, "archived_sessions"), isCodexRollout, 5),
+    ]);
     for (const filePath of codexFiles) {
       let st;
       try {
@@ -1104,15 +1850,17 @@ export class TokenUsageStore {
       } catch {
         continue;
       }
-      if (!st.isFile() || st.size === 0 || st.size > MAX_SESSION_FILE_BYTES) continue;
+      if (!st.isFile() || st.size === 0 || st.size > MAX_FULL_FILE_BYTES) continue;
       const mtimeMs = Math.floor(st.mtimeMs);
       const fileSize = st.size;
       const prev = cursors.get(filePath);
       if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize) continue;
       filesScanned++;
       try {
-        const text = readFileSync(filePath, "utf8");
-        const records = parseCodexFile(text, filePath, mtimeMs);
+        const text = filePath.endsWith(".jsonl.zst")
+          ? decompressZstdFileText(filePath)
+          : readFileSync(filePath, "utf8");
+        const records = text ? parseCodexFile(text, filePath, mtimeMs) : [];
         commitRecords(filePath, "codex", mtimeMs, fileSize, fileSize, records);
       } catch {
         // ignore
@@ -1123,31 +1871,42 @@ export class TokenUsageStore {
     const piFiles = collectFilesRecursive(this.#roots.piDir, (_p, name) => name.endsWith(".jsonl"), 4);
     scanAppendOnlyJsonl("pi", piFiles, parsePiLines);
 
-    // 4. DeepSeek Harness ($DSH_HOME/sessions/*/*/session.v4.jsonl[.zstd])
+    // 4. DeepSeek Harness ($DSH_HOME/sessions/*/*/session.<ver>.jsonl[.zstd])
     const dshFiles = collectFilesRecursive(
       this.#roots.dshDir,
-      (_p, name) => name === "session.v4.jsonl" || name === "session.v4.jsonl.zstd",
+      (_p, name) => /^session\.[^/]+\.jsonl(?:\.zstd)?$/.test(name),
       4,
     );
-    for (const filePath of dshFiles) {
+    const dshPlainFiles = dshFiles.filter((f) => f.endsWith(".jsonl"));
+    const dshZstdFiles = dshFiles.filter((f) => f.endsWith(".jsonl.zstd"));
+    scanAppendOnlyJsonl("dsh", dshPlainFiles, parseDshText);
+
+    for (const filePath of dshZstdFiles) {
       let st;
       try {
         st = statSync(filePath);
       } catch {
         continue;
       }
-      if (!st.isFile() || st.size === 0 || st.size > MAX_SESSION_FILE_BYTES) continue;
+      if (!st.isFile() || st.size === 0 || st.size > MAX_FULL_FILE_BYTES) continue;
       const mtimeMs = Math.floor(st.mtimeMs);
       const fileSize = st.size;
       const prev = cursors.get(filePath);
-      if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize) continue;
+      if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize && prev.byteOffset === fileSize) {
+        continue;
+      }
       filesScanned++;
       try {
-        const text = filePath.endsWith(".zstd")
-          ? decompressConcatenatedZstd(readFileSync(filePath))
-          : readFileSync(filePath, "utf8");
-        const records = text ? parseDshText(text, filePath, mtimeMs) : [];
-        commitRecords(filePath, "dsh", mtimeMs, fileSize, fileSize, records);
+        const raw = readFileSync(filePath);
+        const startOffset = !force && prev && prev.byteOffset >= 0 && prev.byteOffset <= raw.length ? prev.byteOffset : 0;
+        let decoded = readZstdFramesFromOffset(raw, startOffset);
+        let effectiveStart = startOffset;
+        if (!decoded.boundaryOk) {
+          effectiveStart = 0;
+          decoded = readZstdFramesFromOffset(raw, 0);
+        }
+        const records = decoded.text ? parseDshText(decoded.text, filePath, mtimeMs, effectiveStart) : [];
+        commitRecords(filePath, "dsh", mtimeMs, fileSize, decoded.nextOffset, records);
       } catch {
         // ignore
       }
@@ -1164,21 +1923,68 @@ export class TokenUsageStore {
         const prev = cursors.get(this.#roots.opencodeDbPath);
         if (force || !prev || prev.mtimeMs !== effectiveMtime || prev.fileSize !== effectiveSize) {
           filesScanned++;
-          const records = parseOpenCodeDb(this.#roots.opencodeDbPath);
-          commitRecords(this.#roots.opencodeDbPath, "opencode", effectiveMtime, effectiveSize, effectiveSize, records);
+          const { records, hasIncomplete } = parseOpenCodeDb(this.#roots.opencodeDbPath);
+          commitRecords(
+            this.#roots.opencodeDbPath,
+            "opencode",
+            effectiveMtime,
+            effectiveSize,
+            hasIncomplete ? null : effectiveSize,
+            records,
+          );
         }
       } catch {
         // ignore
       }
     }
 
-    // 6. Kimi Code (~/.kimi/sessions/*/*/*/wire.jsonl)
+    // 6. Kimi Code ($KIMI_CODE_HOME/sessions/*/*/agents/*/wire.jsonl)
     const kimiFiles = collectFilesRecursive(this.#roots.kimiDir, (_p, name) => name === "wire.jsonl", 5);
-    scanAppendOnlyJsonl("kimiCode", kimiFiles, parseKimiLines);
+    for (const filePath of kimiFiles) {
+      let st;
+      try {
+        st = statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.size === 0 || st.size > MAX_FULL_FILE_BYTES) continue;
+      const mtimeMs = Math.floor(st.mtimeMs);
+      const fileSize = st.size;
+      const prev = cursors.get(filePath);
+      if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize) continue;
+      filesScanned++;
+      try {
+        const text = readFileSync(filePath, "utf8");
+        const records = text ? parseKimiFile(text, filePath, mtimeMs) : [];
+        commitRecords(filePath, "kimiCode", mtimeMs, fileSize, fileSize, records);
+      } catch {
+        // ignore
+      }
+    }
 
-    // 7. Antigravity (~/.gemini/antigravity/**/*.jsonl)
-    const agyFiles = collectFilesRecursive(this.#roots.agyDir, (_p, name) => name.endsWith(".jsonl"), 5);
-    scanAppendOnlyJsonl("agy", agyFiles, parseAgyLines);
+    // 7. Antigravity (~/.gemini/antigravity-cli, ~/.gemini/antigravity, Orbis managed profiles)
+    const agyEntries = collectAgyFiles(this.#roots.agyDirs);
+    for (const { sessionId, filePath } of agyEntries) {
+      let st;
+      try {
+        st = statSync(filePath);
+      } catch {
+        continue;
+      }
+      if (!st.isFile() || st.size === 0 || st.size > MAX_FULL_FILE_BYTES) continue;
+      const mtimeMs = Math.floor(st.mtimeMs);
+      const fileSize = st.size;
+      const prev = cursors.get(filePath);
+      if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === fileSize) continue;
+      filesScanned++;
+      try {
+        const text = readFileSync(filePath, "utf8");
+        const records = text ? parseAgyFile(text, filePath, sessionId, mtimeMs) : [];
+        commitRecords(filePath, "agy", mtimeMs, fileSize, fileSize, records);
+      } catch {
+        // ignore
+      }
+    }
 
     const syncedAt = Date.now();
     const durationMs = syncedAt - startedAt;
@@ -1280,7 +2086,7 @@ export class TokenUsageStore {
 
     const trend = this.#buildTrend(range, trendGranularity, startMs, nowMs, trendRows);
 
-    // 3. Heatmap (last 24 weeks = 168 days ending today, respecting agent & model filters)
+    // 3. Heatmap (last 24 weeks = 168 calendar days ending today, respecting agent & model filters)
     const heatmap = this.#buildHeatmap(db, agent, model, nowMs);
 
     // 4. By Agent
@@ -1293,7 +2099,9 @@ export class TokenUsageStore {
           COALESCE(SUM(output_tokens), 0) AS output_tokens,
           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
           COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
-          COALESCE(SUM(cost_usd), 0) AS cost_usd
+          COALESCE(SUM(cost_usd), 0) AS cost_usd,
+          MAX(priced) AS any_priced,
+          COALESCE(SUM(CASE WHEN priced = 0 THEN 1 ELSE 0 END), 0) AS unpriced_requests
         FROM usage_records ${whereSql}
         GROUP BY agent_kind
         ORDER BY (SUM(input_tokens) + SUM(output_tokens) + SUM(cache_read_tokens) + SUM(cache_creation_tokens)) DESC`,
@@ -1304,9 +2112,10 @@ export class TokenUsageStore {
         const out = Number(r.output_tokens ?? 0);
         const cr = Number(r.cache_read_tokens ?? 0);
         const cc = Number(r.cache_creation_tokens ?? 0);
+        const reqCount = Number(r.req_count ?? 0);
         return {
           agentKind: String(r.agent_kind),
-          requestCount: Number(r.req_count ?? 0),
+          requestCount: reqCount,
           totalTokens: inp + out + cr + cc,
           inputTokens: inp,
           outputTokens: out,
@@ -1314,6 +2123,8 @@ export class TokenUsageStore {
           cacheCreationTokens: cc,
           cacheHitRate: computeCacheHitRate(inp, cc, cr),
           costUsd: Number(r.cost_usd ?? 0),
+          priced: reqCount === 0 || Number(r.any_priced ?? 0) > 0,
+          unpricedRequests: Number(r.unpriced_requests ?? 0),
         };
       });
 
@@ -1416,17 +2227,13 @@ export class TokenUsageStore {
   #computeRangeStartMs(range: TokenUsageRange, nowMs: number): number {
     if (range === "all") return 0;
     if (range === "today") {
-      const d = new Date(nowMs);
-      d.setHours(0, 0, 0, 0);
-      return d.getTime();
+      return startOfLocalDay(nowMs).getTime();
     }
-    const hoursMap: Record<Exclude<TokenUsageRange, "today" | "all">, number> = {
-      "24h": 24,
-      "7d": 7 * 24,
-      "14d": 14 * 24,
-      "30d": 30 * 24,
-    };
-    return nowMs - hoursMap[range] * 3_600_000;
+    if (range === "24h") {
+      return nowMs - 24 * 3_600_000;
+    }
+    const dayCount = range === "7d" ? 7 : range === "14d" ? 14 : 30;
+    return addLocalDays(startOfLocalDay(nowMs), -(dayCount - 1)).getTime();
   }
 
   #buildTrend(
@@ -1438,7 +2245,7 @@ export class TokenUsageStore {
   ): TokenUsageTrendPoint[] {
     const map = new Map<string, TokenUsageTrendPoint>();
 
-    // Seed empty buckets so charts have continuous axes
+    // Seed empty buckets using local calendar arithmetic so DST transitions never skip or duplicate days.
     if (granularity === "hour") {
       const startHour = new Date(startMs);
       startHour.setMinutes(0, 0, 0);
@@ -1446,25 +2253,26 @@ export class TokenUsageStore {
       endHour.setMinutes(0, 0, 0);
       for (let t = startHour.getTime(); t <= endHour.getTime(); t += 3_600_000) {
         const { bucket, label } = formatLocalHourBucket(t);
-        map.set(bucket, {
-          bucket,
-          label,
-          totalTokens: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadTokens: 0,
-          cacheCreationTokens: 0,
-          requestCount: 0,
-          costUsd: 0,
-        });
+        if (!map.has(bucket)) {
+          map.set(bucket, {
+            bucket,
+            label,
+            totalTokens: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheCreationTokens: 0,
+            requestCount: 0,
+            costUsd: 0,
+          });
+        }
       }
     } else if (range !== "all") {
       const days = range === "7d" ? 7 : range === "14d" ? 14 : 30;
-      const today = new Date(nowMs);
-      today.setHours(0, 0, 0, 0);
+      const today = startOfLocalDay(nowMs);
       for (let i = days - 1; i >= 0; i--) {
-        const d = new Date(today.getTime() - i * 86_400_000);
-        const bucket = formatLocalDate(d.getTime());
+        const d = addLocalDays(today, -i);
+        const bucket = formatLocalDateFromDate(d);
         map.set(bucket, {
           bucket,
           label: bucket.slice(5),
@@ -1524,10 +2332,10 @@ export class TokenUsageStore {
   }
 
   #buildHeatmap(db: SqliteDatabaseLike, agent: string, model: string, nowMs: number): TokenUsageHeatmapCell[] {
-    const totalDays = 24 * 7; // 24 weeks = 168 days
-    const today = new Date(nowMs);
-    today.setHours(0, 0, 0, 0);
-    const startDayMs = today.getTime() - (totalDays - 1) * 86_400_000;
+    const totalDays = 24 * 7; // 24 weeks = 168 calendar days
+    const today = startOfLocalDay(nowMs);
+    const startDay = addLocalDays(today, -(totalDays - 1));
+    const startDayMs = startDay.getTime();
 
     const where: string[] = ["timestamp_ms >= ?"];
     const params: unknown[] = [startDayMs];
@@ -1568,14 +2376,15 @@ export class TokenUsageStore {
       .filter((v) => v > 0)
       .sort((a, b) => a - b);
 
-    const q = (p: number) => (nonZero.length > 0 ? nonZero[Math.min(nonZero.length - 1, Math.floor((nonZero.length - 1) * p))]! : 0);
+    const q = (p: number) =>
+      nonZero.length > 0 ? nonZero[Math.min(nonZero.length - 1, Math.floor((nonZero.length - 1) * p))]! : 0;
     const t1 = q(0.25);
     const t2 = q(0.5);
     const t3 = q(0.75);
 
     const cells: TokenUsageHeatmapCell[] = [];
     for (let i = 0; i < totalDays; i++) {
-      const date = formatLocalDate(startDayMs + i * 86_400_000);
+      const date = formatLocalDateFromDate(addLocalDays(startDay, i));
       const val = byDate.get(date) ?? { totalTokens: 0, requestCount: 0, costUsd: 0 };
       let level: 0 | 1 | 2 | 3 | 4 = 0;
       if (val.totalTokens > 0) {

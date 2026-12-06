@@ -29,10 +29,11 @@ QQuickItem *findVisualItem(QQuickItem *root, const QString &name) {
 }
 
 /**
- * Verifies the desktop Host Token Usage page (ADR-0107):
+ * Verifies the desktop Host Token Usage page (ADR-0108):
  * - Sidebar entry page-button-9 ("用量") opens TokenUsagePane cleanly with zero QML warnings.
- * - Real Node desktop-bridge usage.read / usage.sync scans synthetic local Claude session logs
- *   and populates KPI cards, agent filters, and detail tabs.
+ * - Real Node desktop-bridge usage.read / usage.sync scans synthetic local session logs,
+ *   supports 14d range, model filtering, unpriced agent display, non-ghosted active agent pills,
+ *   and preserves filter/tab state across page switches.
  */
 class TokenUsageDesktopTest : public QObject {
     Q_OBJECT
@@ -58,11 +59,13 @@ private slots:
         const QString dataDir = temp.filePath("desktop");
         const QString stateDir = temp.filePath("host-state");
         const QString claudeProj = fakeHome + "/.claude/projects/demo-proj";
+        const QString piSessDir = fakeHome + "/.pi/agent/sessions/demo-ws";
         QDir().mkpath(claudeProj);
+        QDir().mkpath(piSessDir);
         QDir().mkpath(dataDir);
         QDir().mkpath(stateDir);
 
-        // Seed one synthetic Claude Code session JSONL line
+        // Seed one priced Claude Code session JSONL line (2 minutes ago)
         {
             QFile logFile(claudeProj + "/session-demo.jsonl");
             QVERIFY(logFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
@@ -87,6 +90,32 @@ private slots:
             };
             logFile.write(QJsonDocument(line).toJson(QJsonDocument::Compact) + "\n");
             logFile.close();
+        }
+
+        // Seed one unpriced Pi session JSONL line (3 days ago, so within 7d/14d but outside today)
+        {
+            QFile piFile(piSessDir + "/pi-demo.jsonl");
+            QVERIFY(piFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const qint64 tsMs = QDateTime::currentDateTimeUtc().addDays(-3).toMSecsSinceEpoch();
+            const QJsonObject usage{
+                {"input", 700},
+                {"output", 300},
+                {"cacheRead", 0},
+                {"cacheWrite", 0},
+            };
+            const QJsonObject message{
+                {"role", "assistant"},
+                {"model", "custom-local-unpriced-v1"},
+                {"usage", usage},
+            };
+            const QJsonObject line{
+                {"type", "message"},
+                {"id", "pi_desktop_test_1"},
+                {"timestamp", tsMs},
+                {"message", message},
+            };
+            piFile.write(QJsonDocument(line).toJson(QJsonDocument::Compact) + "\n");
+            piFile.close();
         }
 
         const QByteArray oldHome = qgetenv("HOME");
@@ -141,25 +170,70 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().contains("summary"), 15000);
 
         const auto summary = controller.tokenUsage().value("summary").toMap();
-        QCOMPARE(summary.value("requestCount").toInt(), 1);
-        QCOMPARE(summary.value("totalTokens").toInt(), 6000);
+        QCOMPARE(summary.value("requestCount").toInt(), 2);
+        QCOMPARE(summary.value("totalTokens").toInt(), 7000);
 
         auto *tokensLbl = findVisualItem(pane, "usageTotalTokensValue");
         auto *reqLbl = findVisualItem(pane, "usageRequestCountValue");
-        QVERIFY(tokensLbl && reqLbl);
-        QCOMPARE(tokensLbl->property("text").toString(), QStringLiteral("6.0K"));
-        QCOMPARE(reqLbl->property("text").toString(), QStringLiteral("1"));
+        auto *piAgentCostLbl = findVisualItem(pane, "usage-agent-cost-pi");
+        QVERIFY(tokensLbl && reqLbl && piAgentCostLbl);
+        QCOMPARE(tokensLbl->property("text").toString(), QStringLiteral("7.0K"));
+        QCOMPARE(reqLbl->property("text").toString(), QStringLiteral("2"));
+        QCOMPARE(piAgentCostLbl->property("text").toString(), QStringLiteral("未定价"));
 
-        // Verify tab switch and range switch work cleanly
+        // Verify 14d range pill
+        auto *range14d = findVisualItem(pane, "usage-range-14d");
+        QVERIFY(range14d);
+        QVERIFY(QMetaObject::invokeMethod(range14d, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("range").toString() == "14d", 10000);
+
+        // Filter to Pi, then switch to "today" where Pi has 0 records -> Pi pill must remain visible (no ghost lock)
+        auto *piPill = findVisualItem(pane, "usage-agent-pi");
+        QVERIFY(piPill);
+        QVERIFY(QMetaObject::invokeMethod(piPill, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "pi", 10000);
+        auto *totalCostLbl = findVisualItem(pane, "usageTotalCostValue");
+        QVERIFY(totalCostLbl);
+        QCOMPARE(totalCostLbl->property("text").toString(), QStringLiteral("未定价"));
+
+        auto *rangeToday = findVisualItem(pane, "usage-range-today");
+        QVERIFY(rangeToday);
+        QVERIFY(QMetaObject::invokeMethod(rangeToday, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("range").toString() == "today", 10000);
+        QVERIFY2(findVisualItem(pane, "usage-agent-pi") != nullptr, "Active agent filter pill must remain visible even when range has 0 rows");
+
+        // Reset to all agents and filter by model
+        auto *allAgentPill = findVisualItem(pane, "usage-agent-all");
+        QVERIFY(allAgentPill);
+        QVERIFY(QMetaObject::invokeMethod(allAgentPill, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "all", 10000);
+
+        auto *claudeModelPill = findVisualItem(pane, "usage-model-claude-sonnet-4-6");
+        QVERIFY(claudeModelPill);
+        QVERIFY(QMetaObject::invokeMethod(claudeModelPill, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("model").toString() == "claude-sonnet-4-6", 10000);
+
         auto *modelTab = findVisualItem(pane, "usage-tab-model");
         QVERIFY(modelTab);
         QVERIFY(QMetaObject::invokeMethod(modelTab, "clicked"));
         QCOMPARE(pane->property("detailTab").toString(), QStringLiteral("model"));
 
-        auto *range30d = findVisualItem(pane, "usage-range-30d");
-        QVERIFY(range30d);
-        QVERIFY(QMetaObject::invokeMethod(range30d, "clicked"));
-        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("range").toString() == "30d", 10000);
+        // Switch away to page 0 ("概览") and back to page 9 ("用量") -> state must be preserved
+        auto *overviewBtn = findVisualItem(window->contentItem(), "page-button-0");
+        QVERIFY(overviewBtn);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          overviewBtn->mapToScene(overviewBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 0);
+
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          usageNavBtn->mapToScene(usageNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 9);
+
+        auto *restoredPane = findVisualItem(window->contentItem(), "tokenUsagePane");
+        QTRY_VERIFY_WITH_TIMEOUT(restoredPane && restoredPane->isVisible(), 5000);
+        QCOMPARE(restoredPane->property("selectedRange").toString(), QStringLiteral("today"));
+        QCOMPARE(restoredPane->property("selectedModel").toString(), QStringLiteral("claude-sonnet-4-6"));
+        QCOMPARE(restoredPane->property("detailTab").toString(), QStringLiteral("model"));
 
         QStringList warningTexts;
         for (const auto &err : qmlWarnings) warningTexts.append(err.toString());

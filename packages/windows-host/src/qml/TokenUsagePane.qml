@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 import Orbis.Host
 import "AgentCatalog.js" as AgentCatalog
 
@@ -11,6 +12,7 @@ ColumnLayout {
 
     property string selectedRange: "7d"
     property string selectedAgent: "all"
+    property string selectedModel: "all"
     property string trendMetric: "tokens" // "tokens" | "cost" | "requests"
     property string detailTab: "agent" // "agent" | "model" | "requests"
     property bool infoExpanded: false
@@ -29,11 +31,29 @@ ColumnLayout {
     readonly property var byModelRows: snapshot.byModel || []
     readonly property var recentRows: snapshot.recentRequests || []
     readonly property var availableAgents: snapshot.availableAgents || []
+    readonly property var availableModels: snapshot.availableModels || []
+
+    readonly property var effectiveAgents: {
+        const base = availableAgents ? availableAgents.slice() : []
+        if (selectedAgent !== "all" && base.indexOf(selectedAgent) < 0) {
+            base.push(selectedAgent)
+        }
+        return base
+    }
+
+    readonly property var effectiveModels: {
+        const base = availableModels ? availableModels.slice() : []
+        if (selectedModel !== "all" && base.indexOf(selectedModel) < 0) {
+            base.push(selectedModel)
+        }
+        return base
+    }
 
     readonly property var rangeOptions: [
         { id: "today", label: "今天" },
         { id: "24h", label: "24 小时" },
         { id: "7d", label: "7 天" },
+        { id: "14d", label: "14 天" },
         { id: "30d", label: "30 天" },
         { id: "all", label: "全部" }
     ]
@@ -46,6 +66,7 @@ ColumnLayout {
         controller.loadTokenUsage({
             range: selectedRange,
             agent: selectedAgent,
+            model: selectedModel,
             sync: syncLogs === true,
             forceSync: forceSync === true
         })
@@ -56,6 +77,7 @@ ColumnLayout {
         controller.syncTokenUsage({
             range: selectedRange,
             agent: selectedAgent,
+            model: selectedModel,
             force: forceSync === true
         })
     }
@@ -144,7 +166,7 @@ ColumnLayout {
     Timer {
         interval: 60000
         repeat: true
-        running: root.visible && root.ready && !root.loading
+        running: root.visible && (!root.Window.window || root.Window.window.visible) && root.ready && !root.loading
         onTriggered: root.requestSync(false)
     }
 
@@ -270,7 +292,7 @@ ColumnLayout {
     Flow {
         Layout.fillWidth: true
         spacing: 8
-        visible: root.availableAgents.length > 0
+        visible: root.effectiveAgents.length > 0
 
         AbstractButton {
             id: allAgentPill
@@ -303,7 +325,7 @@ ColumnLayout {
         }
 
         Repeater {
-            model: root.availableAgents
+            model: root.effectiveAgents
             delegate: AbstractButton {
                 id: agentPill
                 required property string modelData
@@ -315,6 +337,9 @@ ColumnLayout {
                 onClicked: {
                     if (root.selectedAgent !== modelData) {
                         root.selectedAgent = modelData
+                        if (root.selectedModel !== "all") {
+                            root.selectedModel = "all"
+                        }
                         root.requestLoad(false, false)
                     }
                 }
@@ -340,6 +365,77 @@ ColumnLayout {
                     cornerRadius: Theme.radiusSm
                     inset: agentPill.selected || agentPill.down
                     opacity: agentPill.selected || agentPill.hovered ? 1 : 0.55
+                }
+            }
+        }
+    }
+
+    // Model filter pills
+    Flow {
+        Layout.fillWidth: true
+        spacing: 8
+        visible: root.effectiveModels.length > 0
+
+        AbstractButton {
+            id: allModelPill
+            objectName: "usage-model-all"
+            readonly property bool selected: root.selectedModel === "all"
+            implicitHeight: 30
+            leftPadding: 12; rightPadding: 12
+            hoverEnabled: true
+            onClicked: {
+                if (root.selectedModel !== "all") {
+                    root.selectedModel = "all"
+                    root.requestLoad(false, false)
+                }
+            }
+            contentItem: Label {
+                text: "全部模型"
+                font.pixelSize: Theme.caption
+                font.weight: allModelPill.selected ? Font.DemiBold : Font.Normal
+                color: allModelPill.selected ? Theme.accent : Theme.inkMuted
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Surface {
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: Theme.radiusXs
+                inset: allModelPill.selected || allModelPill.down
+                opacity: allModelPill.selected || allModelPill.hovered ? 1 : 0.5
+            }
+        }
+
+        Repeater {
+            model: root.effectiveModels
+            delegate: AbstractButton {
+                id: modelPill
+                required property string modelData
+                readonly property bool selected: root.selectedModel === modelData
+                objectName: "usage-model-" + modelData
+                implicitHeight: 30
+                leftPadding: 10; rightPadding: 10
+                hoverEnabled: true
+                onClicked: {
+                    if (root.selectedModel !== modelData) {
+                        root.selectedModel = modelData
+                        root.requestLoad(false, false)
+                    }
+                }
+                contentItem: Label {
+                    text: modelPill.modelData
+                    font.pixelSize: Theme.caption
+                    font.weight: modelPill.selected ? Font.DemiBold : Font.Normal
+                    color: modelPill.selected ? Theme.accent : Theme.inkMuted
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Surface {
+                    anchors.fill: parent
+                    anchors.margins: -6
+                    margin: 6
+                    cornerRadius: Theme.radiusXs
+                    inset: modelPill.selected || modelPill.down
+                    opacity: modelPill.selected || modelPill.hovered ? 1 : 0.5
                 }
             }
         }
@@ -419,7 +515,10 @@ ColumnLayout {
                 Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label {
                     objectName: "usageTotalCostValue"
-                    text: root.formatCost(root.summary.totalCostUsd, true)
+                    text: root.formatCost(
+                        root.summary.totalCostUsd,
+                        !(Number(root.summary.requestCount || 0) > 0 && Number(root.summary.unpricedRequests || 0) >= Number(root.summary.requestCount || 0))
+                    )
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
                     color: Theme.ink
@@ -546,6 +645,7 @@ ColumnLayout {
                             id: metricBtn
                             required property var modelData
                             readonly property bool selected: root.trendMetric === modelData.id
+                            objectName: "usage-metric-" + modelData.id
                             implicitHeight: 28
                             leftPadding: 10; rightPadding: 10
                             hoverEnabled: true
@@ -584,7 +684,7 @@ ColumnLayout {
                         const padLeft = 8
                         const padRight = 8
                         const padTop = 10
-                        const padBottom = 24
+                        const padBottom = 26
                         const chartW = Math.max(10, width - padLeft - padRight)
                         const chartH = Math.max(10, height - padTop - padBottom)
 
@@ -609,7 +709,6 @@ ColumnLayout {
 
                         const slotW = chartW / pts.length
                         const barW = Math.max(4, Math.min(28, slotW * 0.62))
-                        const labelStride = Math.max(1, Math.ceil(pts.length / 8))
 
                         for (let i = 0; i < pts.length; i++) {
                             const v = root.trendValue(pts[i])
@@ -632,14 +731,24 @@ ColumnLayout {
                                 ctx.closePath()
                                 ctx.fill()
                             }
-
-                            if (i % labelStride === 0 || i === pts.length - 1) {
-                                ctx.fillStyle = Theme.inkMuted
-                                ctx.font = "11px sans-serif"
-                                ctx.textAlign = "center"
-                                ctx.fillText(String(pts[i].label || ""), padLeft + i * slotW + slotW / 2, height - 6)
-                            }
                         }
+                    }
+                }
+
+                Repeater {
+                    model: root.trendPoints.length
+                    delegate: Label {
+                        required property int index
+                        readonly property int count: root.trendPoints.length
+                        readonly property int stride: Math.max(1, Math.ceil(count / 8))
+                        readonly property real chartW: Math.max(10, trendCanvas.width - 16)
+                        readonly property real slotW: count > 0 ? (chartW / count) : chartW
+                        visible: count > 0 && (index % stride === 0 || index === count - 1)
+                        text: index < count ? String((root.trendPoints[index] && root.trendPoints[index].label) || "") : ""
+                        font.pixelSize: Theme.caption
+                        color: Theme.inkMuted
+                        x: 8 + index * slotW + slotW / 2 - implicitWidth / 2
+                        y: trendCanvas.height - implicitHeight - 2
                     }
                 }
 
@@ -881,7 +990,14 @@ ColumnLayout {
                             Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
                             Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
                             Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatCost(modelData.costUsd, true); font.pixelSize: Theme.label; color: Theme.ink; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label {
+                                objectName: "usage-agent-cost-" + modelData.agentKind
+                                text: root.formatCost(modelData.costUsd, modelData.priced)
+                                font.pixelSize: Theme.label
+                                color: modelData.priced === false ? Theme.inkFaint : Theme.ink
+                                Layout.preferredWidth: 78
+                                horizontalAlignment: Text.AlignRight
+                            }
                         }
                     }
                 }

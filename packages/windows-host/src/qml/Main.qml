@@ -44,6 +44,11 @@ ApplicationWindow {
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
+    property string usageRange: "7d"
+    property string usageAgent: "all"
+    property string usageModel: "all"
+    property string usageTrendMetric: "tokens"
+    property string usageDetailTab: "agent"
     function formatResourceBytes(bytes) {
         var n = Number(bytes || 0)
         if (!isFinite(n) || n <= 0) return "0 MB"
@@ -939,7 +944,7 @@ ApplicationWindow {
     }
     property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) host.loadTokenUsage({ range: "7d", agent: "all", sync: true }) }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true }) }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -4781,6 +4786,18 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         sourceComponent: TokenUsagePane {
                             controller: host
+                            Component.onCompleted: {
+                                selectedRange = window.usageRange
+                                selectedAgent = window.usageAgent
+                                selectedModel = window.usageModel
+                                trendMetric = window.usageTrendMetric
+                                detailTab = window.usageDetailTab
+                            }
+                            onSelectedRangeChanged: window.usageRange = selectedRange
+                            onSelectedAgentChanged: window.usageAgent = selectedAgent
+                            onSelectedModelChanged: window.usageModel = selectedModel
+                            onTrendMetricChanged: window.usageTrendMetric = trendMetric
+                            onDetailTabChanged: window.usageDetailTab = detailTab
                         }
                     }
                     Item { Layout.preferredHeight: 30 }

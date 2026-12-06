@@ -306,10 +306,20 @@ export class DesktopRuntime {
     this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
+      ...(this.#qa ? {
+        claudeDir: join(this.#qa.home, ".claude", "projects"),
+        codexDir: join(this.#qa.home, ".codex"),
+        piDir: join(this.#qa.home, ".pi", "agent", "sessions"),
+        dshDir: join(this.#qa.home, ".dsh", "sessions"),
+        opencodeDbPath: join(this.#qa.home, ".local", "share", "opencode", "opencode.db"),
+        kimiDir: join(this.#qa.home, ".kimi-code", "sessions"),
+        agyDirs: [join(this.#qa.home, ".gemini", "antigravity-cli"), join(this.#qa.home, ".gemini", "antigravity"), join(this.#stateDir, "agy-acp")],
+      } : {}),
       ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
       ...(providerPaths?.pi ? { piDir: join(providerPaths.pi, "sessions") } : {}),
       ...(providerPaths?.dsh ? { dshDir: join(providerPaths.dsh, "sessions") } : {}),
       ...(providerPaths?.claude ? { claudeDir: join(providerPaths.claude, "projects") } : {}),
+      ...(providerPaths?.kimiCode ? { kimiDir: join(providerPaths.kimiCode, "sessions") } : {}),
     });
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
@@ -2718,6 +2728,7 @@ export class DesktopRuntime {
     if (this.#poll) clearInterval(this.#poll);
     await Promise.all([this.#usage.close(), this.stop(), this.#claudeDetection, this.#claudeLatestCheck, this.#claudeIntegrationTask, this.#routing]);
     await this.#providers.closeRouting();
+    this.#tokenUsage.close();
   }
   cancelInstall(): void {
     this.#batchCancelled = true;
