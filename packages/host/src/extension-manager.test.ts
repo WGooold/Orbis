@@ -532,6 +532,69 @@ describe("extension-manager", () => {
     const snapWithSemver = await manager.read();
     expect(snapWithSemver.unmanaged.find((u) => u.id === "semver-skill")?.description).toBe("New 0.10 skill");
   });
+
+  it("recovers from manual deletion of target skills and SSOT directories during resync and toggleSkill", async () => {
+    const { root, stateDir, paths, targetPaths } = await createSandbox();
+    const buildDoc = (title: string, body: string) => ["---", `name: ${title}`, "---", body, ""].join("\n");
+
+    const snapshots: number[] = [];
+    const manager = new ExtensionManager(stateDir, paths, (snap) => snapshots.push(snap.revision));
+
+    // 1. Manually deleting a deployed target symlink (with SSOT intact) must be detected as mutated on resync & publish snapshot.
+    await manager.installSkill({
+      directory: "redeploy-me",
+      markdown: buildDoc("Redeploy Me", "Body"),
+      enabledTargets: { claude: true },
+    });
+    const claudeLink = join(targetPaths.claude.skillsDir, "redeploy-me");
+    await rm(claudeLink, { recursive: true, force: true });
+    const countBefore = snapshots.length;
+
+    const redeployed = await manager.resync({ target: "claude" });
+    expect(redeployed.status).toBe("applied");
+    expect(snapshots.length).toBeGreaterThan(countBefore);
+    expect((await lstat(claudeLink)).isSymbolicLink()).toBe(true);
+    expect(redeployed.snapshot.skills.find((s) => s.id === "redeploy-me")?.targets.find((t) => t.target === "claude")?.state).toBe("synced");
+
+    // 2. Manually deleting SSOT while a live copy still exists in an Agent:
+    //    toggleSkill(false) succeeds without throwing, toggleSkill(true) returns conflict cleanly,
+    //    and resync reports conflict instead of silently pruning the live copy.
+    await manager.setSkillDeployMode("copy");
+    await manager.installSkill({
+      directory: "live-copy-skill",
+      markdown: buildDoc("Live Copy", "Keep alive"),
+      enabledTargets: { claude: true, codex: true },
+    });
+    await rm(join(root, "home", ".agents", "skills", "live-copy-skill"), { recursive: true, force: true });
+
+    const enableMissing = await manager.toggleSkill({ skillId: "live-copy-skill", target: "pi", enabled: true });
+    expect(enableMissing.status).toBe("conflict");
+    expect(enableMissing.message).toContain("缺失");
+
+    const disableMissing = await manager.toggleSkill({ skillId: "live-copy-skill", target: "codex", enabled: false });
+    expect(disableMissing.status).toBe("applied");
+    expect(disableMissing.snapshot.skills.find((s) => s.id === "live-copy-skill")?.targets.find((t) => t.target === "codex")?.enabled).toBe(false);
+
+    const resyncLiveCopy = await manager.resync();
+    expect(resyncLiveCopy.status).toBe("conflict");
+    expect(resyncLiveCopy.snapshot.skills.some((s) => s.id === "live-copy-skill")).toBe(true);
+
+    // 3. Manually deleting BOTH SSOT and all agent directories (or leaving only dangling owned symlinks):
+    //    resync cleans dangling symlinks and prunes the orphaned ledger record.
+    await manager.setSkillDeployMode("symlink");
+    await manager.installSkill({
+      directory: "orphan-skill",
+      markdown: buildDoc("Orphan Skill", "Will be deleted manually"),
+      enabledTargets: { claude: true, codex: true },
+    });
+    const orphanCodexLink = join(targetPaths.codex.skillsDir, "orphan-skill");
+    await rm(join(targetPaths.claude.skillsDir, "orphan-skill"), { recursive: true, force: true });
+    await rm(join(root, "home", ".agents", "skills", "orphan-skill"), { recursive: true, force: true });
+
+    const pruned = await manager.resync();
+    expect(pruned.snapshot.skills.some((s) => s.id === "orphan-skill")).toBe(false);
+    await expect(lstat(orphanCodexLink)).rejects.toThrow();
+  });
 });
 
 function stringifyDshMcp(serverName: string, command: string, args: string[]): string {

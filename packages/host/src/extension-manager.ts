@@ -714,7 +714,7 @@ export class ExtensionManager {
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
       const ssotSkillDir = join(ssotRoot, skill.directory);
       const [liveInfo, liveMarkdown, targetPathsMap] = await Promise.all([
-        readSkillFromDirectory(ssotSkillDir, skill.directory),
+        readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined),
         readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
         resolveAllTargetPaths(this.#paths),
       ]);
@@ -725,13 +725,20 @@ export class ExtensionManager {
           ssotRoot,
           hermesSkillsDir: targetPathsMap.hermes.skillsDir,
           hermesBundledNames,
-          liveName: liveInfo.name,
+          liveName: liveInfo?.name,
           markdown: liveMarkdown,
         }) === "builtin"
       ) {
         return {
           status: "conflict",
           message: "Agent 自带技能受保护，不支持跨 Agent 同步修改",
+          snapshot: await this.#buildSnapshot(ledger),
+        };
+      }
+      if (!liveInfo && input.enabled) {
+        return {
+          status: "conflict",
+          message: `中央技能目录 ~/.agents/skills/${skill.directory} 缺失，无法启用；请重新安装或删除该条目`,
           snapshot: await this.#buildSnapshot(ledger),
         };
       }
@@ -747,10 +754,11 @@ export class ExtensionManager {
         }
       }
 
+      const effectiveTreeHash = liveInfo?.treeHash ?? skill.treeHash;
       const previousTarget = skill.targets[input.target];
       const inspection = await inspectSkillDeployment({
         ssotSkillDir,
-        ssotTreeHash: liveInfo.treeHash,
+        ssotTreeHash: effectiveTreeHash,
         targetRootDir: targetPathsMap[input.target].rootDir,
         targetSkillsDir: targetPathsMap[input.target].skillsDir,
         directory: skill.directory,
@@ -770,7 +778,7 @@ export class ExtensionManager {
       let deployModeUsed: "symlink" | "copy" | undefined;
       let detailMessage: string | undefined;
 
-      if (input.enabled) {
+      if (input.enabled && liveInfo) {
         const deployed = await deploySkillToTarget({
           ssotSkillDir,
           ssotTreeHash: liveInfo.treeHash,
@@ -794,7 +802,7 @@ export class ExtensionManager {
       } else {
         const removed = await undeploySkillFromTarget({
           ssotSkillDir,
-          ssotTreeHash: liveInfo.treeHash,
+          ssotTreeHash: effectiveTreeHash,
           targetRootDir: targetPathsMap[input.target].rootDir,
           targetSkillsDir: targetPathsMap[input.target].skillsDir,
           directory: skill.directory,
@@ -812,10 +820,10 @@ export class ExtensionManager {
 
       const nextSkill: StoredSkill = {
         ...skill,
-        name: liveInfo.name,
-        ...(liveInfo.description ? { description: liveInfo.description } : {}),
-        contentHash: liveInfo.contentHash,
-        treeHash: liveInfo.treeHash,
+        name: liveInfo?.name ?? skill.name,
+        ...((liveInfo?.description ?? skill.description) ? { description: liveInfo?.description ?? skill.description } : {}),
+        contentHash: liveInfo?.contentHash ?? skill.contentHash,
+        treeHash: effectiveTreeHash,
         updatedAt: now,
         targets: {
           ...skill.targets,
@@ -938,6 +946,49 @@ export class ExtensionManager {
           continue;
         }
         if (!live) {
+          // If the skill was manually deleted from both SSOT and all local Agent directories
+          // (leaving only absent paths or dangling symlinks to the deleted SSOT), prune the orphaned ledger record.
+          let hasLiveTargetFiles = false;
+          const danglingTargets: ManagedExtensionTarget[] = [];
+          for (const target of MANAGED_EXTENSION_TARGETS) {
+            const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
+            if (tInfo.remote) {
+              if (skill.targets[target]?.enabled === true) {
+                hasLiveTargetFiles = true;
+              }
+              continue;
+            }
+            const inspection = await inspectSkillDeployment({
+              ssotSkillDir,
+              ssotTreeHash: skill.treeHash,
+              targetRootDir: targetPathsMap[target].rootDir,
+              targetSkillsDir: targetPathsMap[target].skillsDir,
+              directory: skill.directory,
+              deployedHash: skill.targets[target]?.deployedHash,
+            });
+            if (!inspection.present) continue;
+            if (inspection.owned && inspection.mode === "symlink") {
+              danglingTargets.push(target);
+            } else {
+              hasLiveTargetFiles = true;
+            }
+          }
+          if (!hasLiveTargetFiles) {
+            for (const target of danglingTargets) {
+              await undeploySkillFromTarget({
+                ssotSkillDir,
+                ssotTreeHash: skill.treeHash,
+                targetRootDir: targetPathsMap[target].rootDir,
+                targetSkillsDir: targetPathsMap[target].skillsDir,
+                directory: skill.directory,
+                previousDeployedHash: skill.targets[target]?.deployedHash,
+                forceRemove: false,
+              }).catch(() => {});
+            }
+            delete nextSkills[skill.id];
+            mutated = true;
+            continue;
+          }
           conflicts.push(`skill:${skill.directory}`);
           continue;
         }
@@ -965,7 +1016,8 @@ export class ExtensionManager {
             }
             if (
               outcome.status === "synced" &&
-              (skill.targets[target]?.deployedHash !== outcome.deployedHash ||
+              (outcome.changed ||
+                skill.targets[target]?.deployedHash !== outcome.deployedHash ||
                 skill.targets[target]?.deployMode !== outcome.mode)
             ) {
               mutated = true;
