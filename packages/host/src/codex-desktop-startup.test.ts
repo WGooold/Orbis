@@ -3,6 +3,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 const processApi = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>(), spawn: processApi.spawn }));
+import type { DesktopCliCandidate } from "./codex-desktop-cli.js";
 import { DesktopCliSpawnError, desktopVersionFromArgs, isStartupPolicyQuery, isStartupProtocolResponse, passthroughCandidates, queryDesktopStartup, selectStartupCli, startDesktopCli, startupProbeArgs } from "./codex-desktop-startup.js";
 
 const candidates = ["pin", "cache", "package"].map(source => ({ command: source + ".exe", prefixArgs: [], source }));
@@ -32,6 +33,33 @@ describe("Desktop startup compatibility and retry boundaries", () => {
     expect(selected.cli.source).toBe("package");
     expect(selected.result.stdout).toBe(good.stdout);
     expect(processApi.spawn).toHaveBeenCalledTimes(3);
+  });
+
+  // CODEX-DESKTOP-WIN-STAGE-01: relocate WindowsApps CLI on demand when direct spawn fails with EPERM.
+  it("relocates a blocked WindowsApps package CLI on demand for both startup probes and unspawned commands", async () => {
+    const relocated: DesktopCliCandidate = { command: "C:\\Local\\Orbis\\wrapper\\codex-cli\\abc\\codex.exe", prefixArgs: [], source: "orbis-cache" };
+    const relocate = vi.fn(async () => relocated);
+    const packaged: DesktopCliCandidate = {
+      command: "C:\\Program Files\\WindowsApps\\OpenAI.Codex\\app\\resources\\codex.exe",
+      prefixArgs: [],
+      source: "desktop-package",
+      relocate,
+    };
+    processApi.spawn
+      .mockImplementationOnce(() => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" }); })
+      .mockImplementationOnce(() => childResult(0, good.stdout));
+    const selected = await selectStartupCli([packaged], queryArgs, {}, () => {});
+    expect(relocate).toHaveBeenCalledOnce();
+    expect(selected.cli).toEqual(relocated);
+    expect(processApi.spawn).toHaveBeenCalledTimes(2);
+
+    relocate.mockClear();
+    processApi.spawn.mockReset()
+      .mockImplementationOnce(() => { throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" }); })
+      .mockImplementationOnce(() => childResult(0));
+    expect(await passthroughCandidates([packaged], ["git-credential"], {}, () => {})).toBe(0);
+    expect(relocate).toHaveBeenCalledOnce();
+    expect(processApi.spawn).toHaveBeenCalledTimes(2);
   });
 
   it("rejects a version-capable old CLI with no startup JSON then selects the compatible copy", async () => {

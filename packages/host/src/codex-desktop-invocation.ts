@@ -74,13 +74,18 @@ async function runNativeStdio(cli: DesktopCli, args: readonly string[], env: Nod
   }
 }
 
+function advanceRemaining(remaining: readonly DesktopCliCandidate[], selected: DesktopCliCandidate): DesktopCliCandidate[] {
+  const index = remaining.indexOf(selected);
+  return index >= 0 ? remaining.slice(index + 1) : [];
+}
+
 async function serveDesktop(candidates: readonly DesktopCliCandidate[], argv: readonly string[], env: NodeJS.ProcessEnv,
   endpointFile: string, windows: boolean, report: (message: string) => void): Promise<number> {
   let remaining = [...candidates];
   while (remaining.length > 0) {
     // Windows validates the protocol with the read-only probe; never by signing out or serving.
     const selected = windows ? (await selectStartupCli(remaining, startupProbeArgs(argv), env, log)).cli : remaining[0]!;
-    remaining = remaining.slice(remaining.indexOf(selected) + 1);
+    remaining = advanceRemaining(remaining, selected);
     try {
       return await runBridge({ codex: selected, args: argv, endpointFile, env, log });
     } catch (error) {
@@ -144,7 +149,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
         let remaining = [...candidates];
         while (remaining.length > 0) {
           const selected = windows ? (await selectStartupCli(remaining, startupProbeArgs(argv), env, report)).cli : remaining[0]!;
-          remaining = remaining.slice(remaining.indexOf(selected) + 1);
+          remaining = advanceRemaining(remaining, selected);
           try {
             process.exitCode = await (await startDesktopCli(selected, argv, { env, stdio: "inherit", windowsHide: false })).closed;
             return;
@@ -197,8 +202,9 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     if (windows || invocation === "server" || invocation === "startup-query") {
       try {
         const recover = options.recover ?? recoverNativeDesktop;
-        recovery = windows ? await recover(endpointFile, error)
-          : await recover(endpointFile, new Error([String(error), ...failures].join("\n")), () => suspendCodexDesktopEntry(env.CODEX_CLI_PATH?.trim() ?? ""), "cli", platform);
+        const detail = failures.length > 0 ? new Error([String(error), ...failures].join("\n")) : error;
+        recovery = windows ? await recover(endpointFile, detail)
+          : await recover(endpointFile, detail, () => suspendCodexDesktopEntry(env.CODEX_CLI_PATH?.trim() ?? ""), "cli", platform);
       } catch (recoveryError) { log(`无法记录桌面恢复状态：${String(recoveryError)}`); }
     }
     // Desktop shows only the last stderr chunk: the next step first, then the decisive cause.

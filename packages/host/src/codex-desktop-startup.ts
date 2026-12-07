@@ -74,6 +74,23 @@ export async function queryDesktopStartup(cli: DesktopCli, args: readonly string
   } finally { clearTimeout(timer); }
 }
 
+async function tryRelocateCandidate(
+  cli: DesktopCliCandidate,
+  queue: DesktopCliCandidate[],
+  log: (message: string) => void,
+  failures?: string[],
+): Promise<void> {
+  if (cli.relocate === undefined) return;
+  try {
+    const relocated = await cli.relocate();
+    if (relocated !== undefined) queue.push(relocated);
+  } catch (error) {
+    const reason = "无法暂存桌面包 CLI：" + (error instanceof Error ? error.message : String(error));
+    failures?.push(cli.source + ": " + reason);
+    log(reason);
+  }
+}
+
 export async function selectStartupCli(
   candidates: readonly DesktopCliCandidate[], args: readonly string[], env: NodeJS.ProcessEnv,
   log: (message: string) => void,
@@ -81,7 +98,9 @@ export async function selectStartupCli(
 ): Promise<{ cli: DesktopCliCandidate; result: StartupQueryResult }> {
   const deadline = Date.now() + 25_000;
   const failures: string[] = [];
-  for (const cli of candidates) {
+  const queue = [...candidates];
+  for (let index = 0; index < queue.length; index++) {
+    const cli = queue[index]!;
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
@@ -93,10 +112,12 @@ export async function selectStartupCli(
       const reason = "启动协议不兼容，exit=" + result.code + " stdoutBytes=" + Buffer.byteLength(result.stdout);
       failures.push(cli.source + ": " + reason);
       log("跳过 CLI source=" + cli.source + " path=" + cli.command + "；" + reason);
+      await tryRelocateCandidate(cli, queue, log, failures);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       failures.push(cli.source + ": " + reason);
       log("跳过 CLI source=" + cli.source + " path=" + cli.command + "；" + reason);
+      await tryRelocateCandidate(cli, queue, log, failures);
     }
   }
   throw new Error("没有可用的匹配 Codex CLI" + (failures.length ? "；" + failures.join("；") : ""));
@@ -105,12 +126,15 @@ export async function selectStartupCli(
 /** Never replay a command after it has started, even if it exits with a nonzero status. */
 export async function passthroughCandidates(candidates: readonly DesktopCliCandidate[], args: readonly string[], env: NodeJS.ProcessEnv,
   log: (message: string) => void): Promise<number> {
-  for (const cli of candidates) {
+  const queue = [...candidates];
+  for (let index = 0; index < queue.length; index++) {
+    const cli = queue[index]!;
     let started: StartedDesktopCli;
     try { started = await startDesktopCli(cli, args, { env, stdio: "inherit", windowsHide: false }); }
     catch (error) {
       if (!(error instanceof DesktopCliSpawnError)) throw error;
       log(error.message);
+      await tryRelocateCandidate(cli, queue, log);
       continue;
     }
     return started.closed;

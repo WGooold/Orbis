@@ -220,7 +220,7 @@ export function resolveCodexWrapper(env: NodeJS.ProcessEnv = process.env, platfo
   return { launcher, node, script };
 }
 
-export type LaunchCodexDesktopOptions = { root?: string; signal?: AbortSignal };
+export type LaunchCodexDesktopOptions = { root?: string; signal?: AbortSignal; log?: (line: string) => void };
 
 /** The user-facing reason Codex was opened without Orbis, recorded for Host and the phone. */
 class UnattachedLaunch extends Error {}
@@ -303,17 +303,23 @@ async function launchMacCodexDesktop(wrapper: CodexDesktopWrapper | undefined, e
   catch { /* Codex is already open; the record is diagnostic only. */ }
 }
 
-async function launchWindowsCodexDesktop(wrapper: CodexDesktopWrapper | undefined, endpointPath: string, { root, signal }: LaunchCodexDesktopOptions): Promise<void> {
+async function launchWindowsCodexDesktop(wrapper: CodexDesktopWrapper | undefined, endpointPath: string, { root, signal, log }: LaunchCodexDesktopOptions): Promise<void> {
   const phase = readDesktopRecoveryPhase(endpointPath);
   const recovering = phase === "native" || phase === "retrying";
   if (recovering) {
+    const failures: string[] = [];
+    const report = (message: string): void => {
+      failures.push(message);
+      log?.(`[debug] Codex Desktop 预检：${message}`);
+    };
     try {
-      const candidates = await windowsDesktopCliCandidates(process.env, { parentPid: 0, digestCacheFile: desktopDigestCachePath(endpointPath) });
+      const candidates = await windowsDesktopCliCandidates(process.env, { parentPid: 0, digestCacheFile: desktopDigestCachePath(endpointPath), log: report });
       signal?.throwIfAborted();
-      await selectStartupCli(candidates, startupProbeArgs([]), process.env, () => {});
+      await selectStartupCli(candidates, startupProbeArgs([]), process.env, report);
     } catch (error) {
       signal?.throwIfAborted();
-      await recoverNativeDesktop(endpointPath, error);
+      const detail = failures.length > 0 ? new Error([String(error), ...failures].join("\n")) : error;
+      await recoverNativeDesktop(endpointPath, detail);
       signal?.throwIfAborted();
       await launchCodexDesktopApp(nativeDesktopEnvironment(process.env), signal);
       return;
