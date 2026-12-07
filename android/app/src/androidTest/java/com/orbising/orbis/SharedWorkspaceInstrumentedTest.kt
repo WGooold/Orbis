@@ -32,8 +32,8 @@ class SharedWorkspaceInstrumentedTest {
 
     private data class WorkspaceFixtureData(
         val roots: List<SharedWorkspaceRootUi>,
-        val entriesByRootAndRel: Map<Pair<String, String>, List<SharedWorkspaceEntryUi>>,
-        val filesByRootAndRel: Map<Pair<String, String>, SharedWorkspaceFileContentUi>,
+        val entriesByPath: MutableMap<String, List<SharedWorkspaceEntryUi>>,
+        val filesByPath: Map<String, SharedWorkspaceFileContentUi>,
         val thumbnails: Map<String, androidx.compose.ui.graphics.ImageBitmap>,
     )
 
@@ -89,7 +89,7 @@ class SharedWorkspaceInstrumentedTest {
                     textSize = 26f
                     isFakeBoldText = true
                 }
-                c.drawText("Orbis Shared Workspace Report - Page $pageNum", 42f, 68f, headerPaint)
+                c.drawText("Orbis Workspace Report - Page $pageNum", 42f, 68f, headerPaint)
 
                 val accentBar = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = android.graphics.Color.rgb(46, 146, 106)
@@ -101,7 +101,7 @@ class SharedWorkspaceInstrumentedTest {
                     textSize = 16f
                 }
                 c.drawText("End-to-end encrypted host directory preview via PdfRenderer.", 42f, 140f, bodyPaint)
-                c.drawText("Authorized scope: /Projects/design (read-write enabled).", 42f, 172f, bodyPaint)
+                c.drawText("Active directory: /Projects/design (zero-config full-disk).", 42f, 172f, bodyPaint)
                 c.drawText("Tabular metrics: 128 KB budget, 48dp minimum touch targets.", 42f, 204f, bodyPaint)
 
                 val cardBox = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -121,37 +121,41 @@ class SharedWorkspaceInstrumentedTest {
 
         // 3. Rich Markdown document
         val mdText = """
-            # 共享工作区设计规范
+            # 工作区设计规范
 
-            用于移动端直接查看电脑已授权目录中的产出文件，无需打断当前对话。
+            用于移动端直接浏览电脑任意目录中的产出文件，自动跟随当前会话目录。
 
-            - **安全边界**：仅暴露桌面端显式勾选的根目录，实时校验符号链接逃逸
+            - **免配置全盘访问**：打开自动落在当前会话 `cwd`，支持路径面包屑与一键跳转
             - **触控尺寸**：所有交互按钮保持至少 `48dp` 热区与等宽数字对齐
             - **即时提问**：在预览页底部直接围绕 `@spec.md` 发起追问
         """.trimIndent()
 
-        val rootDesign = SharedWorkspaceRootUi(
-            id = "root-design",
-            name = "设计稿",
-            path = "/Projects/design",
-            enabled = true,
-            readOnly = false,
-            available = true,
+        val rootHome = SharedWorkspaceRootUi(
+            kind = "home",
+            name = "主目录",
+            path = "/Users/demo",
         )
-        val rootRepo = SharedWorkspaceRootUi(
-            id = "root-repo",
-            name = "orbis",
-            path = "/Projects/orbis",
-            enabled = true,
-            readOnly = true,
-            available = true,
+        val rootDesktop = SharedWorkspaceRootUi(
+            kind = "desktop",
+            name = "桌面",
+            path = "/Users/demo/Desktop",
+        )
+        val rootDownloads = SharedWorkspaceRootUi(
+            kind = "downloads",
+            name = "下载",
+            path = "/Users/demo/Downloads",
+        )
+        val rootSystem = SharedWorkspaceRootUi(
+            kind = "root",
+            name = "/",
+            path = "/",
         )
 
         val imgModified = now - 40_000L
-        val rootEntries = listOf(
+        val designEntries = listOf(
             SharedWorkspaceEntryUi(
                 name = "outputs",
-                relPath = "outputs",
+                path = "/Projects/design/outputs",
                 kind = "directory",
                 sizeBytes = 0L,
                 modifiedAtMs = now - 90_000L,
@@ -161,7 +165,7 @@ class SharedWorkspaceInstrumentedTest {
             ),
             SharedWorkspaceEntryUi(
                 name = "home-preview.png",
-                relPath = "home-preview.png",
+                path = "/Projects/design/home-preview.png",
                 kind = "file",
                 sizeBytes = pngBytes.size.toLong(),
                 modifiedAtMs = imgModified,
@@ -171,7 +175,7 @@ class SharedWorkspaceInstrumentedTest {
             ),
             SharedWorkspaceEntryUi(
                 name = "spec.md",
-                relPath = "spec.md",
+                path = "/Projects/design/spec.md",
                 kind = "file",
                 sizeBytes = mdText.toByteArray().size.toLong(),
                 modifiedAtMs = now - 1_200_000L,
@@ -181,7 +185,7 @@ class SharedWorkspaceInstrumentedTest {
             ),
             SharedWorkspaceEntryUi(
                 name = "report.pdf",
-                relPath = "report.pdf",
+                path = "/Projects/design/report.pdf",
                 kind = "file",
                 sizeBytes = pdfBytes.size.toLong(),
                 modifiedAtMs = now - 3_600_000L,
@@ -189,12 +193,22 @@ class SharedWorkspaceInstrumentedTest {
                 previewKind = "pdf",
                 itemCount = null,
             ),
+            SharedWorkspaceEntryUi(
+                name = "draft.txt",
+                path = "/Projects/design/draft.txt",
+                kind = "file",
+                sizeBytes = 512L,
+                modifiedAtMs = now - 5_400_000L,
+                mimeType = "text/plain",
+                previewKind = "text",
+                itemCount = null,
+            ),
         )
 
         val subEntries = listOf(
             SharedWorkspaceEntryUi(
                 name = "card-dark.png",
-                relPath = "outputs/card-dark.png",
+                path = "/Projects/design/outputs/card-dark.png",
                 kind = "file",
                 sizeBytes = pngBytes.size.toLong(),
                 modifiedAtMs = now - 30_000L,
@@ -204,7 +218,7 @@ class SharedWorkspaceInstrumentedTest {
             ),
             SharedWorkspaceEntryUi(
                 name = "notes.md",
-                relPath = "outputs/notes.md",
+                path = "/Projects/design/outputs/notes.md",
                 kind = "file",
                 sizeBytes = mdText.toByteArray().size.toLong(),
                 modifiedAtMs = now - 300_000L,
@@ -214,10 +228,10 @@ class SharedWorkspaceInstrumentedTest {
             ),
         )
 
-        val repoEntries = listOf(
+        val homeEntries = listOf(
             SharedWorkspaceEntryUi(
                 name = "README.md",
-                relPath = "README.md",
+                path = "/Users/demo/README.md",
                 kind = "file",
                 sizeBytes = mdText.toByteArray().size.toLong(),
                 modifiedAtMs = now - 7_200_000L,
@@ -228,9 +242,8 @@ class SharedWorkspaceInstrumentedTest {
         )
 
         val files = mapOf(
-            ("root-design" to "home-preview.png") to SharedWorkspaceFileContentUi(
-                rootId = "root-design",
-                relPath = "home-preview.png",
+            "/Projects/design/home-preview.png" to SharedWorkspaceFileContentUi(
+                path = "/Projects/design/home-preview.png",
                 name = "home-preview.png",
                 mimeType = "image/png",
                 previewKind = "image",
@@ -240,9 +253,8 @@ class SharedWorkspaceInstrumentedTest {
                 content = pngB64,
                 sha256 = "sha-home-preview",
             ),
-            ("root-design" to "spec.md") to SharedWorkspaceFileContentUi(
-                rootId = "root-design",
-                relPath = "spec.md",
+            "/Projects/design/spec.md" to SharedWorkspaceFileContentUi(
+                path = "/Projects/design/spec.md",
                 name = "spec.md",
                 mimeType = "text/markdown",
                 previewKind = "text",
@@ -252,9 +264,8 @@ class SharedWorkspaceInstrumentedTest {
                 content = mdText,
                 sha256 = "sha-spec-md",
             ),
-            ("root-design" to "report.pdf") to SharedWorkspaceFileContentUi(
-                rootId = "root-design",
-                relPath = "report.pdf",
+            "/Projects/design/report.pdf" to SharedWorkspaceFileContentUi(
+                path = "/Projects/design/report.pdf",
                 name = "report.pdf",
                 mimeType = "application/pdf",
                 previewKind = "pdf",
@@ -268,18 +279,33 @@ class SharedWorkspaceInstrumentedTest {
 
         val thumbMap = buildMap {
             downsampleSharedWorkspaceThumbnail(pngBytes)?.let { bmp ->
-                put(sharedWorkspaceThumbnailKey("root-design", "home-preview.png", imgModified), bmp)
+                put(sharedWorkspaceThumbnailKey("/Projects/design/home-preview.png", imgModified), bmp)
             }
         }
 
+        val downloadsEntries = (1..2500).map { idx ->
+            val num = String.format("%04d", idx)
+            SharedWorkspaceEntryUi(
+                name = "build-$num.log",
+                path = "/Users/demo/Downloads/build-$num.log",
+                kind = "file",
+                sizeBytes = 4096L + (idx % 64) * 128L,
+                modifiedAtMs = now - idx * 15_000L,
+                mimeType = "text/plain",
+                previewKind = "text",
+                itemCount = null,
+            )
+        }
+
         return WorkspaceFixtureData(
-            roots = listOf(rootDesign, rootRepo),
-            entriesByRootAndRel = mapOf(
-                ("root-design" to "") to rootEntries,
-                ("root-design" to "outputs") to subEntries,
-                ("root-repo" to "") to repoEntries,
+            roots = listOf(rootHome, rootDesktop, rootDownloads, rootSystem),
+            entriesByPath = mutableMapOf(
+                "/Projects/design" to designEntries,
+                "/Projects/design/outputs" to subEntries,
+                "/Users/demo" to homeEntries,
+                "/Users/demo/Downloads" to downloadsEntries,
             ),
-            filesByRootAndRel = files,
+            filesByPath = files,
             thumbnails = thumbMap,
         )
     }
@@ -289,7 +315,7 @@ class SharedWorkspaceInstrumentedTest {
             ChatMessage(
                 messageId = "u-1",
                 role = "user",
-                content = listOf(RemoteContent("text", "请帮我把新版首页拟态卡片预览图和设计规范输出到共享目录")),
+                content = listOf(RemoteContent("text", "请帮我把新版首页拟态卡片预览图和设计规范输出到当前项目目录")),
                 timestamp = 1_700_000_000_000L,
             ),
             ChatMessage(
@@ -298,7 +324,7 @@ class SharedWorkspaceInstrumentedTest {
                 content = listOf(
                     RemoteContent(
                         "text",
-                        "已输出到共享工作区 `设计稿` 目录下的 `home-preview.png`、`spec.md` 与 `report.pdf`，可以直接点右上角文件夹查看。",
+                        "已输出到当前项目目录下的 `home-preview.png`、`spec.md` 与 `report.pdf`，可以直接点右上角工作区查看。",
                     ),
                 ),
                 timestamp = 1_700_000_005_000L,
@@ -330,9 +356,9 @@ class SharedWorkspaceInstrumentedTest {
             ),
             supportsSharedWorkspace = true,
             sharedWorkspaceRoots = fixture.roots,
-            sharedWorkspaceEntries = fixture.entriesByRootAndRel["root-design" to ""].orEmpty(),
-            sharedWorkspaceCurrentRootId = "root-design",
-            sharedWorkspaceCurrentRelPath = "",
+            sharedWorkspaceEntries = fixture.entriesByPath["/Projects/design"].orEmpty(),
+            sharedWorkspaceCurrentPath = "/Projects/design",
+            sharedWorkspaceParentPath = "/Projects",
             sharedWorkspaceThumbnails = fixture.thumbnails,
         )
     }
@@ -350,20 +376,66 @@ class SharedWorkspaceInstrumentedTest {
         val sentQuickQuestions = mutableListOf<String>()
 
         model.sharedWorkspaceTestHarness = object : SharedWorkspaceTestHarness {
-            override fun onListDirectory(rootId: String, relPath: String) {
+            override fun onListDirectory(path: String, query: String, offset: Int) {
+                val resolved = path.ifBlank { "/Users/demo" }
+                val trimmedQuery = query.trim()
+                val baseEntries = fixture.entriesByPath[resolved].orEmpty()
+                val filtered = if (trimmedQuery.isEmpty()) baseEntries else {
+                    val q = trimmedQuery.lowercase()
+                    baseEntries.filter { it.name.lowercase().contains(q) }
+                }
+                val safeOffset = offset.coerceAtLeast(0)
+                val page = filtered.drop(safeOffset).take(200)
+                val truncated = (safeOffset + page.size) < filtered.size
+                val merged = if (safeOffset > 0 && resolved == state.value.sharedWorkspaceCurrentPath) {
+                    val seen = state.value.sharedWorkspaceEntries.mapTo(HashSet()) { it.path }
+                    state.value.sharedWorkspaceEntries + page.filter { seen.add(it.path) }
+                } else {
+                    page
+                }
                 state.value = state.value.copy(
-                    sharedWorkspaceCurrentRootId = rootId,
-                    sharedWorkspaceCurrentRelPath = relPath,
-                    sharedWorkspaceEntries = fixture.entriesByRootAndRel[rootId to relPath].orEmpty(),
+                    sharedWorkspaceCurrentPath = resolved,
+                    sharedWorkspaceParentPath = if (resolved == "/") null else sharedWorkspaceParentDirectory(resolved),
+                    sharedWorkspaceSearchQuery = trimmedQuery,
+                    sharedWorkspaceEntries = merged,
+                    sharedWorkspaceTotalEntries = filtered.size,
+                    sharedWorkspaceTruncated = truncated,
+                    sharedWorkspaceLoading = false,
+                    sharedWorkspaceLoadingMore = false,
                     sharedWorkspaceError = null,
                 )
             }
 
-            override fun onReadFile(rootId: String, relPath: String) {
+            override fun onLoadMore() {
+                val cur = state.value
+                if (!cur.sharedWorkspaceTruncated || cur.sharedWorkspaceCurrentPath.isBlank()) return
+                onListDirectory(cur.sharedWorkspaceCurrentPath, cur.sharedWorkspaceSearchQuery, cur.sharedWorkspaceEntries.size)
+            }
+
+            override fun onReadFile(path: String) {
                 state.value = state.value.copy(
-                    sharedWorkspacePreviewFile = fixture.filesByRootAndRel[rootId to relPath],
+                    sharedWorkspacePreviewFile = fixture.filesByPath[path],
                     sharedWorkspacePreviewLoading = false,
                 )
+            }
+
+            override fun onRenameEntry(path: String, newName: String) {
+                val dir = sharedWorkspaceParentDirectory(path)
+                val newPath = if (dir == "/") "/$newName" else "$dir/$newName"
+                val updated = fixture.entriesByPath[dir].orEmpty().map {
+                    if (it.path == path) it.copy(name = newName, path = newPath) else it
+                }
+                fixture.entriesByPath[dir] = updated
+                if (state.value.sharedWorkspaceCurrentPath == dir) {
+                    state.value = state.value.copy(
+                        sharedWorkspaceEntries = updated,
+                        sharedWorkspaceHighlightedPath = newPath,
+                    )
+                }
+            }
+
+            override fun onClearHighlight() {
+                state.value = state.value.copy(sharedWorkspaceHighlightedPath = null)
             }
 
             override fun onClearPreview() {
@@ -407,25 +479,68 @@ class SharedWorkspaceInstrumentedTest {
                 }
             }
 
-            // 1. Chat entry screen with top-bar 共享工作区 button
-            compose.onNodeWithContentDescription("共享工作区").assertIsDisplayed()
+            // 1. Chat entry screen with top-bar 工作区 button
+            compose.onNodeWithContentDescription("工作区").assertIsDisplayed()
             capture("sw-android-01-chat-entry").recycle()
 
-            // 2. Open half-screen bottom sheet in Grid mode
-            compose.onNodeWithContentDescription("共享工作区").performClick()
+            // 2. Open half-screen bottom sheet in Grid mode (auto-landed on current session cwd)
+            compose.onNodeWithContentDescription("工作区").performClick()
             compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("共享工作区").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("工作区").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onAllNodesWithText("设计稿").onFirst().assertIsDisplayed()
-            compose.onNodeWithText("可读写").assertIsDisplayed()
+            compose.onAllNodesWithText("当前会话").onFirst().assertIsDisplayed()
+            compose.onAllNodesWithText("主目录").onFirst().assertIsDisplayed()
+            compose.onNodeWithText("仅查看").assertDoesNotExist()
+            compose.onNodeWithText("可读写").assertDoesNotExist()
+            compose.onNodeWithText("电脑尚未添加共享文件夹").assertDoesNotExist()
+            compose.onNodeWithContentDescription("上传到当前目录").assertIsDisplayed()
             compose.onNodeWithText("home-preview.png").assertIsDisplayed()
             compose.onNodeWithText("新生成").assertIsDisplayed()
             capture("sw-android-02-half-grid").recycle()
 
-            // 3. Switch to List view
+            // 2B. Direct Path Jump to /Users/demo -> jump back via 当前会话
+            compose.onNodeWithContentDescription("输入路径跳转").performClick()
+            val jumpInput = compose.onNode(hasSetTextAction() and hasText("/Projects/design"))
+            jumpInput.performTextReplacement("/Users/demo")
+            capture("sw-android-02b-path-jump-input").recycle()
+            compose.onNodeWithText("前往").performClick()
+            compose.onNodeWithText("README.md").assertIsDisplayed()
+            capture("sw-android-02c-jumped-home").recycle()
+
+            // 2C. Jump back via 当前会话 pill, drill into outputs subdirectory, pin it as favorite & return via 上一级目录
+            compose.onAllNodesWithText("当前会话").onFirst().performClick()
+            compose.onNodeWithText("outputs").performClick()
+            compose.onNodeWithText("card-dark.png").assertIsDisplayed()
+            compose.onNodeWithContentDescription("收藏当前目录").performClick()
+            compose.onNodeWithContentDescription("取消常用目录").assertIsDisplayed()
+            compose.onNodeWithContentDescription("上一级目录").assertIsDisplayed()
+            capture("sw-android-02d-subdir-pinned-and-parent-up").recycle()
+            compose.onNodeWithContentDescription("上一级目录").performClick()
+            compose.onNodeWithText("home-preview.png").assertIsDisplayed()
+            assertTrue(compose.onAllNodesWithText("outputs").fetchSemanticsNodes().size >= 2)
+
+            // 2D. Massive 2,500-file directory (/Users/demo/Downloads) in half-screen sheet: auto-reveals search bar + 200 / 2500 badge
+            compose.onAllNodes(hasAnyAncestor(hasTestTag("orbis-sheet-window")) and hasText("下载")).onFirst().performClick()
+            compose.onNodeWithText("搜索当前目录全部文件").assertIsDisplayed()
+            compose.onNodeWithText("200 / 2500").assertIsDisplayed()
+            compose.onNodeWithText("build-0001.log").assertIsDisplayed()
+            capture("sw-android-02e-massive-2500-half").recycle()
+            compose.onAllNodesWithText("当前会话").onFirst().performClick()
+            compose.onNodeWithText("home-preview.png").assertIsDisplayed()
+
+            // 3. Switch to List view & exercise inline Rename on draft.txt -> draft-v2.txt
             compose.onNodeWithContentDescription("切换为列表").performClick()
             compose.onAllNodesWithText("引用").onFirst().assertIsDisplayed()
             capture("sw-android-03-list-view").recycle()
+
+            compose.onNodeWithTag("sw-entries-list").performScrollToIndex(4)
+            compose.onNodeWithText("draft.txt").performTouchInput { longClick() }
+            compose.onNodeWithText("重命名").performClick()
+            val renameInput = compose.onNode(hasSetTextAction() and hasText("draft.txt"))
+            renameInput.performTextReplacement("draft-v2.txt")
+            capture("sw-android-03b-inline-rename").recycle()
+            compose.onNodeWithText("保存").performClick()
+            compose.onNodeWithText("draft-v2.txt").assertIsDisplayed()
 
             // 4. Expand to full-screen and filter via search bar
             compose.onNodeWithContentDescription("展开全屏").performClick()
@@ -433,9 +548,35 @@ class SharedWorkspaceInstrumentedTest {
             compose.onNodeWithText("spec.md").assertIsDisplayed()
             capture("sw-android-04-fullscreen-search").recycle()
 
-            // Clear search & switch back to grid, then open image preview
+            // Clear search & switch back to grid
             compose.onNodeWithText("spec").performTextClearance()
             compose.onNodeWithContentDescription("切换为网格").performClick()
+
+            // 4B. Massive 2,500-file directory full-screen pagination (200 -> 400) & server-side search for item #2,488
+            compose.onAllNodes(hasAnyAncestor(hasTestTag("orbis-sheet-window")) and hasText("下载")).onFirst().performClick()
+            compose.onNodeWithText("200 / 2500").assertIsDisplayed()
+            compose.onNodeWithTag("sw-entries-grid").performScrollToKey("__sw_truncated_footer__")
+            compose.onNodeWithText("已显示 200 / 2500 项").assertIsDisplayed()
+            compose.onNodeWithText("加载更多文件").assertIsDisplayed()
+            capture("sw-android-04b-massive-2500-page1-footer").recycle()
+
+            compose.onNodeWithText("加载更多文件").performClick()
+            compose.onNodeWithText("400 / 2500").assertIsDisplayed()
+            compose.onNodeWithTag("sw-entries-grid").performScrollToIndex(200)
+            compose.onNodeWithText("build-0201.log").assertIsDisplayed()
+            capture("sw-android-04c-massive-2500-page2-loaded").recycle()
+
+            compose.onNodeWithText("搜索当前目录全部文件").performTextInput("build-2488")
+            compose.waitUntil(4_000) {
+                compose.onAllNodesWithText("build-2488.log").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("build-2488.log").assertIsDisplayed()
+            capture("sw-android-04d-massive-2500-remote-search").recycle()
+
+            compose.onAllNodesWithText("当前会话").onFirst().performClick()
+            compose.waitUntil(4_000) {
+                compose.onAllNodesWithText("home-preview.png").fetchSemanticsNodes().isNotEmpty()
+            }
             compose.onNodeWithText("home-preview.png").performClick()
             compose.onNodeWithText("1.75x").assertIsDisplayed()
             compose.onNodeWithText("围绕此文件提问").assertIsDisplayed()
@@ -463,7 +604,7 @@ class SharedWorkspaceInstrumentedTest {
             // 8. Back to directory -> open Markdown preview (spec.md)
             compose.onNodeWithContentDescription("返回目录").performClick()
             compose.onNodeWithText("spec.md").performClick()
-            compose.onNodeWithText("共享工作区设计规范").assertIsDisplayed()
+            compose.onNodeWithText("工作区设计规范").assertIsDisplayed()
             capture("sw-android-08-markdown-preview").recycle()
 
             // 9. Back to directory -> open PDF preview (report.pdf) rendered via PdfRenderer
@@ -500,17 +641,18 @@ class SharedWorkspaceInstrumentedTest {
         val state = mutableStateOf(initialRemoteState(fixture))
 
         model.sharedWorkspaceTestHarness = object : SharedWorkspaceTestHarness {
-            override fun onListDirectory(rootId: String, relPath: String) {
+            override fun onListDirectory(path: String, query: String) {
+                val resolved = path.ifBlank { "/Users/demo" }
                 state.value = state.value.copy(
-                    sharedWorkspaceCurrentRootId = rootId,
-                    sharedWorkspaceCurrentRelPath = relPath,
-                    sharedWorkspaceEntries = fixture.entriesByRootAndRel[rootId to relPath].orEmpty(),
+                    sharedWorkspaceCurrentPath = resolved,
+                    sharedWorkspaceParentPath = if (resolved == "/") null else sharedWorkspaceParentDirectory(resolved),
+                    sharedWorkspaceEntries = fixture.entriesByPath[resolved].orEmpty(),
                 )
             }
 
-            override fun onReadFile(rootId: String, relPath: String) {
+            override fun onReadFile(path: String) {
                 state.value = state.value.copy(
-                    sharedWorkspacePreviewFile = fixture.filesByRootAndRel[rootId to relPath],
+                    sharedWorkspacePreviewFile = fixture.filesByPath[path],
                     sharedWorkspacePreviewLoading = false,
                 )
             }
@@ -557,21 +699,21 @@ class SharedWorkspaceInstrumentedTest {
             }
 
             // Open docked right-hand split pane on >=840dp wide viewport
-            compose.onNodeWithContentDescription("共享工作区").performClick()
+            compose.onNodeWithContentDescription("工作区").performClick()
             compose.waitUntil(5_000) {
-                compose.onAllNodesWithText("共享工作区").fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodesWithText("工作区").fetchSemanticsNodes().isNotEmpty()
             }
             // Verify NO modal bottom sheet dialog was opened (it is docked side-by-side!)
             compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
             // Both chat transcript and workspace pane are simultaneously visible
-            compose.onAllNodesWithText("请帮我把新版首页拟态卡片预览图和设计规范输出到共享目录").onFirst().assertIsDisplayed()
+            compose.onAllNodesWithText("请帮我把新版首页拟态卡片预览图和设计规范输出到当前项目目录").onFirst().assertIsDisplayed()
             compose.onNodeWithText("home-preview.png").assertIsDisplayed()
             capture("sw-android-11-tablet-split-browser").recycle()
 
             // Open image preview inside the docked right pane while chat remains open on the left
             compose.onNodeWithText("home-preview.png").performClick()
             compose.onNodeWithText("1.75x").assertIsDisplayed()
-            compose.onAllNodesWithText("请帮我把新版首页拟态卡片预览图和设计规范输出到共享目录").onFirst().assertIsDisplayed()
+            compose.onAllNodesWithText("请帮我把新版首页拟态卡片预览图和设计规范输出到当前项目目录").onFirst().assertIsDisplayed()
             capture("sw-android-12-tablet-split-preview").recycle()
         } finally {
             compose.activity.requestedOrientation = previousOrientation

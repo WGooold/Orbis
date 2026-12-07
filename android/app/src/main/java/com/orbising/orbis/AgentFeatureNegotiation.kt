@@ -7,7 +7,7 @@ import kotlinx.serialization.json.contentOrNull
 
 internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
 internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
-internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1"
+internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 /** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */

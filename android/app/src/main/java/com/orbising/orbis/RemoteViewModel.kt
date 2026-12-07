@@ -50,12 +50,14 @@ data class HostSnapshot(
 
 internal interface SharedWorkspaceTestHarness {
     fun onRefreshRoots() {}
-    fun onListDirectory(rootId: String, relPath: String) {}
-    fun onListDirectory(rootId: String, relPath: String, query: String) { onListDirectory(rootId, relPath) }
-    fun onReadFile(rootId: String, relPath: String) {}
-    fun onRequestThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) {}
-    fun onWriteFile(rootId: String, relPath: String, bytes: ByteArray) {}
-    fun onRenameEntry(rootId: String, relPath: String, newName: String) {}
+    fun onListDirectory(path: String) {}
+    fun onListDirectory(path: String, query: String) { onListDirectory(path) }
+    fun onListDirectory(path: String, query: String, offset: Int) { onListDirectory(path, query) }
+    fun onLoadMore() {}
+    fun onReadFile(path: String) {}
+    fun onRequestThumbnail(entry: SharedWorkspaceEntryUi) {}
+    fun onWriteFile(directoryPath: String, fileName: String, bytes: ByteArray) {}
+    fun onRenameEntry(path: String, newName: String) {}
     fun onClearHighlight() {}
     fun onClearPreview() {}
     fun onSendMessage(text: String): String? = null
@@ -364,13 +366,16 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null
 
     fun refreshSharedWorkspaceRoots() { sharedWorkspaceTestHarness?.onRefreshRoots() ?: active()?.refreshSharedWorkspaceRoots() }
-    fun listSharedWorkspace(rootId: String, relPath: String, query: String = "") {
-        sharedWorkspaceTestHarness?.onListDirectory(rootId, relPath, query) ?: active()?.listSharedWorkspace(rootId, relPath, query)
+    fun listSharedWorkspace(path: String, query: String = "", offset: Int = 0) {
+        sharedWorkspaceTestHarness?.onListDirectory(path, query, offset) ?: active()?.listSharedWorkspace(path, query, offset)
     }
-    fun readSharedWorkspaceFile(rootId: String, relPath: String) { sharedWorkspaceTestHarness?.onReadFile(rootId, relPath) ?: active()?.readSharedWorkspaceFile(rootId, relPath) }
-    fun requestSharedWorkspaceThumbnail(rootId: String, entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(rootId, entry) ?: active()?.requestSharedWorkspaceThumbnail(rootId, entry) }
-    fun writeSharedWorkspaceFile(rootId: String, relPath: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(rootId, relPath, bytes) ?: active()?.writeSharedWorkspaceFile(rootId, relPath, bytes) }
-    fun renameSharedWorkspaceEntry(rootId: String, relPath: String, newName: String) { sharedWorkspaceTestHarness?.onRenameEntry(rootId, relPath, newName) ?: active()?.renameSharedWorkspaceEntry(rootId, relPath, newName) }
+    fun loadMoreSharedWorkspace() {
+        sharedWorkspaceTestHarness?.onLoadMore() ?: active()?.loadMoreSharedWorkspace()
+    }
+    fun readSharedWorkspaceFile(path: String) { sharedWorkspaceTestHarness?.onReadFile(path) ?: active()?.readSharedWorkspaceFile(path) }
+    fun requestSharedWorkspaceThumbnail(entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(entry) ?: active()?.requestSharedWorkspaceThumbnail(entry) }
+    fun writeSharedWorkspaceFile(directoryPath: String, fileName: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(directoryPath, fileName, bytes) ?: active()?.writeSharedWorkspaceFile(directoryPath, fileName, bytes) }
+    fun renameSharedWorkspaceEntry(path: String, newName: String) { sharedWorkspaceTestHarness?.onRenameEntry(path, newName) ?: active()?.renameSharedWorkspaceEntry(path, newName) }
     fun clearSharedWorkspaceHighlight() { sharedWorkspaceTestHarness?.onClearHighlight() ?: active()?.clearSharedWorkspaceHighlight() }
     fun locateInSharedWorkspace(hostPath: String): Boolean = active()?.locateInSharedWorkspace(hostPath) == true
     fun clearSharedWorkspacePreview() { sharedWorkspaceTestHarness?.onClearPreview() ?: active()?.clearSharedWorkspacePreview() }

@@ -24,16 +24,87 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(entryBtn.waitForExistence(timeout: 8), "共享工作区入口按钮应显示在聊天顶栏")
         capture("sw-01-chat-entry", app: app)
 
-        // 1. 打开半屏共享工作区（网格视图）
+        // 1. 打开半屏全盘工作区（自动落脚当前会话目录，网格视图）
         entryBtn.tap()
-        XCTAssertTrue(app.staticTexts["共享工作区"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["设计稿"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["orbis"].exists)
+        XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["当前会话"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["主目录"].exists)
         let imgCard = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "home-preview.png")).firstMatch
         XCTAssertTrue(imgCard.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["新生成"].exists, "近期文件应展示新生成角标")
+        XCTAssertFalse(app.staticTexts["仅查看"].exists, "已彻底移除只读权限徽标")
+        XCTAssertFalse(app.staticTexts["可读写"].exists, "已彻底移除读写权限徽标")
+        XCTAssertFalse(app.staticTexts["电脑尚未添加共享文件夹"].exists, "已彻底移除桌面端授权白名单空态")
         settle()
         capture("sw-02-half-grid", app: app)
+
+        // 1B. 路径直接跳转 (/Users/demo) → 点「当前会话」回跳 → 下钻 outputs 子目录并收藏常用目录 → 上一级返回验证收藏胶囊
+        let jumpToggle = app.buttons["输入路径跳转"]
+        XCTAssertTrue(jumpToggle.waitForExistence(timeout: 3))
+        jumpToggle.tap()
+        let pathField = app.textFields["输入电脑目录路径"]
+        XCTAssertTrue(pathField.waitForExistence(timeout: 3))
+        pathField.tap()
+        if let existing = pathField.value as? String, !existing.isEmpty, existing != "输入电脑目录路径" {
+            pathField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: existing.count + 4))
+        }
+        pathField.typeText("/Users/demo")
+        settle()
+        capture("sw-02b-path-jump-input", app: app)
+        app.buttons["前往"].tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "README.md")).firstMatch.waitForExistence(timeout: 4))
+        settle()
+        capture("sw-02c-jumped-home", app: app)
+
+        app.buttons["当前会话"].tap()
+        let outputsDir = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "outputs")).firstMatch
+        XCTAssertTrue(outputsDir.waitForExistence(timeout: 4))
+        outputsDir.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "dark-mode.png")).firstMatch.waitForExistence(timeout: 4))
+        let pinBtn = app.buttons["收藏当前目录"]
+        XCTAssertTrue(pinBtn.waitForExistence(timeout: 3))
+        pinBtn.tap()
+        XCTAssertTrue(app.buttons["取消常用目录"].waitForExistence(timeout: 3), "收藏后星标应切换为取消常用目录")
+        let parentUpBtn = app.buttons["上一级目录"]
+        XCTAssertTrue(parentUpBtn.exists, "子目录应显示上一级目录按钮")
+        settle()
+        capture("sw-02d-subdir-pinned-and-parent-up", app: app)
+        parentUpBtn.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "SharedWorkspace.swift")).firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "outputs")).firstMatch.exists, "收藏子目录胶囊 outputs 应出现在快捷栏")
+
+        // 1C. 默认全目录可写：验证上传菜单 + 长按行内重命名
+        let uploadBtn = app.buttons["上传到当前目录"]
+        XCTAssertTrue(uploadBtn.exists, "任意目录默认显示上传按钮")
+        let targetFile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "SharedWorkspace.swift")).firstMatch
+        targetFile.press(forDuration: 0.7)
+        let renameMenuBtn = app.buttons["重命名"]
+        if renameMenuBtn.waitForExistence(timeout: 3) {
+            renameMenuBtn.tap()
+            let renameField = app.textFields["输入新名称"]
+            XCTAssertTrue(renameField.waitForExistence(timeout: 3))
+            renameField.tap()
+            renameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 25))
+            renameField.typeText("WorkspaceV1.swift")
+            settle()
+            capture("sw-02e-inline-rename", app: app)
+            app.buttons["保存"].tap()
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "WorkspaceV1.swift")).firstMatch.waitForExistence(timeout: 4))
+        }
+
+        // 1D. 大目录（2,500 项）半屏态验证：无需展开全屏，自动浮出「搜索当前目录全部文件」与 200 / 2500 计数
+        let wsSheet = app.otherElements["orbis-bottom-sheet"]
+        let downloadsPill = wsSheet.buttons["下载"].firstMatch
+        XCTAssertTrue(downloadsPill.waitForExistence(timeout: 3))
+        downloadsPill.tap()
+        let halfTruncatedSearch = wsSheet.textFields["搜索当前目录全部文件"].firstMatch
+        XCTAssertTrue(halfTruncatedSearch.waitForExistence(timeout: 4), "2,500 文件大目录在半屏态应自动展示全目录搜索栏")
+        XCTAssertTrue(wsSheet.staticTexts["200 / 2500"].waitForExistence(timeout: 4), "搜索栏右侧应展示 200 / 2500 分页计数")
+        XCTAssertTrue(wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "build-0001.log")).firstMatch.waitForExistence(timeout: 4))
+        settle()
+        capture("sw-02f-massive-2500-half", app: app)
+        wsSheet.buttons["当前会话"].firstMatch.tap()
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "WorkspaceV1.swift")).firstMatch.waitForExistence(timeout: 4))
 
         // 2. 切换列表视图
         let listToggle = app.buttons["切换为列表"]
@@ -59,6 +130,43 @@ final class OrbisUITests: XCTestCase {
             searchField.tap()
             searchField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6))
         }
+        settle()
+
+        // 3B. 2,500 文件大目录全屏分页加载（200 -> 400）与服务端秒搜第 2,488 项
+        wsSheet.buttons["下载"].firstMatch.tap()
+        let gridToggleBtn = wsSheet.buttons["切换为网格"].firstMatch
+        if gridToggleBtn.exists { gridToggleBtn.tap() }
+        let fullTruncatedSearch = wsSheet.textFields["搜索当前目录全部文件"].firstMatch
+        XCTAssertTrue(fullTruncatedSearch.waitForExistence(timeout: 4))
+        XCTAssertTrue(wsSheet.staticTexts["200 / 2500"].waitForExistence(timeout: 4))
+        let loadMoreBtn = wsSheet.buttons.matching(NSPredicate(format: "identifier == %@ OR label CONTAINS %@", "sw-load-more", "加载更多文件")).firstMatch
+        let wsScroll = wsSheet.scrollViews["sw-entries-scroll"].firstMatch
+        XCTAssertTrue(wsScroll.waitForExistence(timeout: 4))
+        var swipeCount = 0
+        while (!loadMoreBtn.exists || !loadMoreBtn.isHittable) && swipeCount < 28 {
+            wsScroll.swipeUp(velocity: .fast)
+            swipeCount += 1
+        }
+        XCTAssertTrue(loadMoreBtn.exists && loadMoreBtn.isHittable, "滑到底部后应看到加载更多文件按钮")
+        XCTAssertGreaterThanOrEqual(loadMoreBtn.frame.height, 47.5)
+        XCTAssertTrue(wsSheet.staticTexts["已显示 200 / 2500 项"].exists)
+        settle()
+        capture("sw-04b-massive-2500-page1-footer", app: app)
+
+        loadMoreBtn.tap()
+        XCTAssertTrue(wsSheet.staticTexts["400 / 2500"].waitForExistence(timeout: 4), "点击加载更多后计数应推进到 400 / 2500")
+        XCTAssertTrue(wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "build-0201.log")).firstMatch.waitForExistence(timeout: 4))
+        settle()
+        capture("sw-04c-massive-2500-page2-loaded", app: app)
+
+        fullTruncatedSearch.tap()
+        fullTruncatedSearch.typeText("build-2488")
+        let deepMatch = wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "build-2488.log")).firstMatch
+        XCTAssertTrue(deepMatch.waitForExistence(timeout: 5), "服务端搜索应命中第 2,488 个文件 build-2488.log")
+        settle()
+        capture("sw-04d-massive-2500-remote-search", app: app)
+
+        wsSheet.buttons["当前会话"].firstMatch.tap()
         settle()
 
         // 4. 沉浸式图片预览 + 围绕此文件提问
@@ -118,7 +226,7 @@ final class OrbisUITests: XCTestCase {
         let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         let composerText = composer.value as? String ?? ""
-        XCTAssertTrue(composerText.contains("/Projects/design/report.pdf"), "输入框应包含 @ 引用路径，实际: \(composerText)")
+        XCTAssertTrue(composerText.contains("report.pdf"), "输入框应包含 @ 引用路径，实际: \(composerText)")
         settle()
         capture("sw-10-quoted-in-composer", app: app)
     }
@@ -138,7 +246,7 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(entryBtn.waitForExistence(timeout: 8))
         entryBtn.tap()
 
-        let wsTitle = app.staticTexts["共享工作区"]
+        let wsTitle = app.staticTexts["工作区"]
         let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
         XCTAssertTrue(wsTitle.waitForExistence(timeout: 5))
         XCTAssertTrue(composer.exists && composer.isHittable, "iPad 横屏分栏时聊天输入框应与工作区同时可见且可点击")

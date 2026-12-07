@@ -88,18 +88,26 @@ private slots:
         // Wait for REAL desktop-bridge.js + BotManager initialization
         QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
 
+        // Verify sharedWorkspacePane / page-button-workspace no longer exists in Desktop UI
+        QVERIFY2(findVisualItem(window->contentItem(), "sharedWorkspacePane") == nullptr, "sharedWorkspacePane must be removed");
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-01-overview-no-workspace-tab.png"));
+        }
+
         // Verify empty {} snapshot guard does NOT overwrite valid BotManager snapshot
         const int initialRev = controller.hostBot().value("revision", -1).toInt();
         QVERIFY2(initialRev >= 0, "Initial hostBot snapshot should arrive from real BotManager on initialize");
         controller.applyHostBot(QJsonObject{});
         QCOMPARE(controller.hostBot().value("revision", -1).toInt(), initialRev);
 
-        // Click sidebar button for page 8 ("总管")
-        auto *botNavBtn = findVisualItem(window->contentItem(), "page-button-8");
-        QVERIFY2(botNavBtn && botNavBtn->isVisible(), "Sidebar button page-button-8 ('总管') must be visible");
+        // Click sidebar button for page 7 ("总管")
+        auto *botNavBtn = findVisualItem(window->contentItem(), "page-button-7");
+        QVERIFY2(botNavBtn && botNavBtn->isVisible(), "Sidebar button page-button-7 ('总管') must be visible");
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
-        QTRY_COMPARE(window->property("page").toInt(), 8);
+        QTRY_COMPARE(window->property("page").toInt(), 7);
 
         auto *botPane = findVisualItem(window->contentItem(), "orbisBotPane");
         QTRY_VERIFY_WITH_TIMEOUT(botPane && botPane->isVisible(), 5000);
@@ -235,10 +243,10 @@ private slots:
         QVERIFY(QString::fromUtf8(soulFile.readAll()).contains("先分析根因"));
         QVERIFY(QString::fromUtf8(memFile.readAll()).contains("简体中文"));
 
-        // Return to Bot page (page 8)
+        // Return to Bot page (page 7)
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
-        QTRY_COMPARE(window->property("page").toInt(), 8);
+        QTRY_COMPARE(window->property("page").toInt(), 7);
         QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
                                  && botPane->isVisible()
                                  && botPane->property("loadedRevision").toInt() >= 0
@@ -318,7 +326,7 @@ private slots:
 
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/01-qt-bot-tasks-light.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-02-bot-pane-light.png"));
         }
 
         // 5. Capture Dark mode screenshot of Tab 0
@@ -329,7 +337,7 @@ private slots:
         prefs->setProperty("mode", "dark");
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
-            QVERIFY(window->grabWindow().save(shotDir + "/04-qt-bot-tasks-dark.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-03-bot-pane-dark.png"));
         }
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));

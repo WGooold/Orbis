@@ -412,7 +412,7 @@ struct ChatComposerView: View, Equatable {
                                 composerFocus.focused = false
                                 wsState.openHalf()
                             } label: {
-                                Label(L10n.tr("共享工作区"), systemImage: "folder.badge.person.crop")
+                                Label(L10n.tr("工作区"), systemImage: "folder")
                             }
                         }
                     } label: {

@@ -1,7 +1,10 @@
 import { z } from "zod";
 
-/** ADR-0064 capability token advertising Host Shared File Workspace browse/preview/write support. */
-export const HOST_FEATURE_SHARED_WORKSPACE = "host.shared-workspace.v1";
+/** ADR-0064 capability token advertising Host zero-config full-disk file workspace browse/preview/write support. */
+export const HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1";
+
+/** Virtual path token representing the Windows drive-root listing (`C:\`, `D:\`, ...). */
+export const SHARED_WORKSPACE_DRIVES_PATH = ":drives:";
 
 /** Wire schema ceiling for entries in a single list response. */
 export const SHARED_WORKSPACE_MAX_LIST_ENTRIES = 500;
@@ -26,19 +29,19 @@ export type SharedWorkspacePreviewKind = z.infer<typeof SharedWorkspacePreviewKi
 export const SharedWorkspaceContentEncodingSchema = z.enum(["utf8", "base64"]);
 export type SharedWorkspaceContentEncoding = z.infer<typeof SharedWorkspaceContentEncodingSchema>;
 
+export const SharedWorkspaceAnchorKindSchema = z.enum(["home", "desktop", "downloads", "documents", "root", "drive"]);
+export type SharedWorkspaceAnchorKind = z.infer<typeof SharedWorkspaceAnchorKindSchema>;
+
 export const SharedWorkspaceRootSchema = z.strictObject({
-  id: z.string().min(1).max(128),
+  kind: SharedWorkspaceAnchorKindSchema,
   name: z.string().min(1).max(256),
   path: z.string().min(1).max(4096),
-  enabled: z.boolean().optional(),
-  readOnly: z.boolean(),
-  available: z.boolean(),
 });
 export type SharedWorkspaceRoot = z.infer<typeof SharedWorkspaceRootSchema>;
 
 export const SharedWorkspaceEntrySchema = z.strictObject({
   name: z.string().min(1).max(512),
-  relPath: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096),
   kind: SharedWorkspaceEntryKindSchema,
   sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   modifiedAtMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -57,17 +60,16 @@ export type SharedWorkspaceRootsReadRequest = z.infer<typeof SharedWorkspaceRoot
 export const SharedWorkspaceListRequestSchema = z.strictObject({
   type: z.literal("host.shared_workspace.list"),
   requestId: z.string().min(1).max(128),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().max(4096),
+  path: z.string().max(4096),
   query: z.string().max(256).optional(),
+  offset: z.number().int().nonnegative().max(10_000_000).optional(),
 });
 export type SharedWorkspaceListRequest = z.infer<typeof SharedWorkspaceListRequestSchema>;
 
 export const SharedWorkspaceReadFileRequestSchema = z.strictObject({
   type: z.literal("host.shared_workspace.read_file"),
   requestId: z.string().min(1).max(128),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096),
   maxBytes: z.number().int().positive().max(SHARED_WORKSPACE_HARD_MAX_BYTES).optional(),
   thumbnailMaxPx: z.number().int().min(64).max(512).optional(),
 });
@@ -76,8 +78,8 @@ export type SharedWorkspaceReadFileRequest = z.infer<typeof SharedWorkspaceReadF
 export const SharedWorkspaceWriteFileRequestSchema = z.strictObject({
   type: z.literal("host.shared_workspace.write_file"),
   requestId: z.string().min(1).max(128),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
+  directoryPath: z.string().min(1).max(4096),
+  fileName: z.string().min(1).max(255),
   encoding: SharedWorkspaceContentEncodingSchema,
   content: z.string().max(SHARED_WORKSPACE_MAX_WRITE_BASE64_CHARS),
   overwrite: z.boolean().optional(),
@@ -87,8 +89,7 @@ export type SharedWorkspaceWriteFileRequest = z.infer<typeof SharedWorkspaceWrit
 export const SharedWorkspaceRenameRequestSchema = z.strictObject({
   type: z.literal("host.shared_workspace.rename"),
   requestId: z.string().min(1).max(128),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096),
   newName: z.string().min(1).max(255),
 });
 export type SharedWorkspaceRenameRequest = z.infer<typeof SharedWorkspaceRenameRequestSchema>;
@@ -106,9 +107,10 @@ export const SharedWorkspaceListResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.list.result"),
   requestId: z.string().min(1).max(128),
   ok: z.boolean(),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().max(4096),
+  path: z.string().max(4096),
+  parentPath: z.string().min(1).max(4096).optional(),
   query: z.string().max(256).optional(),
+  offset: z.number().int().nonnegative().max(10_000_000).optional(),
   entries: z.array(SharedWorkspaceEntrySchema).max(SHARED_WORKSPACE_MAX_LIST_ENTRIES),
   totalEntries: z.number().int().nonnegative().max(10_000_000).optional(),
   truncated: z.boolean().optional(),
@@ -120,8 +122,7 @@ export const SharedWorkspaceReadFileResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.read_file.result"),
   requestId: z.string().min(1).max(128),
   ok: z.boolean(),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096),
   name: z.string().min(1).max(512).optional(),
   mimeType: z.string().min(1).max(128).optional(),
   previewKind: SharedWorkspacePreviewKindSchema.optional(),
@@ -140,8 +141,8 @@ export const SharedWorkspaceWriteFileResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.write_file.result"),
   requestId: z.string().min(1).max(128),
   ok: z.boolean(),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
+  directoryPath: z.string().min(1).max(4096),
+  path: z.string().min(1).max(4096).optional(),
   entry: SharedWorkspaceEntrySchema.optional(),
   error: z.string().max(512).optional(),
 });
@@ -151,9 +152,8 @@ export const SharedWorkspaceRenameResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.rename.result"),
   requestId: z.string().min(1).max(128),
   ok: z.boolean(),
-  rootId: z.string().min(1).max(128),
-  relPath: z.string().min(1).max(4096),
-  newRelPath: z.string().min(1).max(4096).optional(),
+  path: z.string().min(1).max(4096),
+  newPath: z.string().min(1).max(4096).optional(),
   entry: SharedWorkspaceEntrySchema.optional(),
   error: z.string().max(512).optional(),
 });

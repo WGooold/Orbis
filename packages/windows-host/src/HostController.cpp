@@ -584,7 +584,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method.startsWith("sharedWorkspace.") || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -767,11 +767,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 m_resourceError = line.value("error").toString();
                 emit resourcesChanged();
             }
-            if (method.startsWith("sharedWorkspace.")) {
-                m_sharedWorkspacesPending = false;
-                m_sharedWorkspaceError = line.value("error").toString();
-                emit sharedWorkspacesChanged();
-            } else if (method == "resources.action") {
+            if (method == "resources.action") {
                 m_resourceActionPending = qMax(0, m_resourceActionPending - 1);
                 m_resourceError = line.value("error").toString();
                 emit resourcesChanged();
@@ -2914,90 +2910,4 @@ void HostController::clearResourceError() {
     if (m_resourceError.isEmpty()) return;
     m_resourceError.clear();
     emit resourcesChanged();
-}
-void HostController::refreshSharedWorkspaces() {
-    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    m_sharedWorkspacesPending = true;
-    m_sharedWorkspaceError.clear();
-    emit sharedWorkspacesChanged();
-    const int id = command("sharedWorkspace.listRoots", QJsonObject{}, [this](const QJsonValue &result) {
-        m_sharedWorkspacesPending = false;
-        if (result.isArray()) {
-            m_sharedWorkspaces = result.toArray().toVariantList();
-            m_sharedWorkspaceError.clear();
-        }
-        emit sharedWorkspacesChanged();
-    });
-    if (id < 0) {
-        m_sharedWorkspacesPending = false;
-        emit sharedWorkspacesChanged();
-    }
-}
-void HostController::addSharedWorkspace(const QString &path, const QString &name) {
-    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    QString localPath = path.trimmed();
-    if (localPath.startsWith("file://")) {
-        localPath = QUrl(localPath).toLocalFile();
-    }
-    if (localPath.isEmpty()) return;
-    m_sharedWorkspacesPending = true;
-    m_sharedWorkspaceError.clear();
-    emit sharedWorkspacesChanged();
-    QJsonObject params{{"path", localPath}, {"readOnly", true}};
-    if (!name.trimmed().isEmpty()) params.insert("name", name.trimmed());
-    const int id = command("sharedWorkspace.addRoot", params, [this](const QJsonValue &) {
-        m_sharedWorkspacesPending = false;
-        refreshSharedWorkspaces();
-    });
-    if (id < 0) {
-        m_sharedWorkspacesPending = false;
-        emit sharedWorkspacesChanged();
-    }
-}
-void HostController::updateSharedWorkspace(const QString &rootId, const QVariantMap &patch) {
-    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    if (rootId.trimmed().isEmpty()) return;
-    m_sharedWorkspacesPending = true;
-    m_sharedWorkspaceError.clear();
-    emit sharedWorkspacesChanged();
-    QJsonObject params = QJsonObject::fromVariantMap(patch);
-    params.insert("rootId", rootId.trimmed());
-    const int id = command("sharedWorkspace.updateRoot", params, [this](const QJsonValue &) {
-        m_sharedWorkspacesPending = false;
-        refreshSharedWorkspaces();
-    });
-    if (id < 0) {
-        m_sharedWorkspacesPending = false;
-        emit sharedWorkspacesChanged();
-    }
-}
-void HostController::removeSharedWorkspace(const QString &rootId) {
-    if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    if (rootId.trimmed().isEmpty()) return;
-    m_sharedWorkspacesPending = true;
-    m_sharedWorkspaceError.clear();
-    emit sharedWorkspacesChanged();
-    const int id = command("sharedWorkspace.removeRoot", QJsonObject{{"rootId", rootId}}, [this](const QJsonValue &) {
-        m_sharedWorkspacesPending = false;
-        refreshSharedWorkspaces();
-    });
-    if (id < 0) {
-        m_sharedWorkspacesPending = false;
-        emit sharedWorkspacesChanged();
-    }
-}
-void HostController::clearSharedWorkspaceError() {
-    if (m_sharedWorkspaceError.isEmpty()) return;
-    m_sharedWorkspaceError.clear();
-    emit sharedWorkspacesChanged();
-}
-void HostController::openSharedWorkspacePath(const QString &path) {
-    const QString trimmed = path.trimmed();
-    if (trimmed.isEmpty()) return;
-    if (!QFileInfo::exists(trimmed)) {
-        m_sharedWorkspaceError = "目录不存在或不可访问：" + trimmed;
-        emit sharedWorkspacesChanged();
-        return;
-    }
-    QDesktopServices::openUrl(QUrl::fromLocalFile(trimmed));
 }

@@ -545,34 +545,6 @@ struct ResourceManagerView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func shortWorkspaceName(_ cwd: String) -> String {
-        let normalized = cwd.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if normalized.isEmpty { return "" }
-        return normalized.split(separator: "/").last.map(String.init) ?? normalized
-    }
-
-    private func agentGroupSubtitle(_ group: AgentResourceGroupUi) -> String {
-        var parts: [String] = []
-        if group.isTerminalGroup {
-            let orphans = group.processes.filter(\.isOrphan).count
-            if orphans > 0 { parts.append("\(orphans) \(L10n.tr("个孤儿进程"))") }
-            let rest = group.processes.count - orphans
-            if rest > 0 { parts.append("\(rest) \(L10n.tr("个终端进程"))") }
-            return parts.joined(separator: " · ")
-        }
-        if let svc = group.primaryService {
-            if svc.status == "attached" { parts.append(L10n.tr("桌面端托管")) }
-            else if svc.status == "starting" { parts.append(L10n.tr("启动中")) }
-            if let pid = svc.pid { parts.append("PID \(pid)") }
-        }
-        if !group.sessions.isEmpty {
-            parts.append("\(group.sessions.count) \(L10n.tr("个会话"))")
-        } else if group.primaryService != nil {
-            parts.append(L10n.tr("空闲"))
-        }
-        return parts.joined(separator: " · ")
-    }
-
     @ViewBuilder
     private func sliceRow(title: String, slice: HostSelfSliceUi, palette: OrbisPalette) -> some View {
         HStack {

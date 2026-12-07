@@ -765,6 +765,7 @@ private final class PreviewTransport: OrbisTransport {
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
     private var botSessionId = "bot-session-1"
     private var resourceOrphanCleaned = false
+    private var workspaceRenames: [String: String] = [:]
     private var resourceTerminatedIds: Set<String> = []
     private func previewBotSnapshot() -> [String: Any] {
         [
@@ -1607,40 +1608,82 @@ private final class PreviewTransport: OrbisTransport {
         } else if object["type"] as? String == "host.shared_workspace.roots.read", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
             receive?(["type": "host.shared_workspace.roots.result", "requestId": object["requestId"]!, "ok": true,
                       "roots": [
-                        ["id": "root-design", "name": "设计稿", "path": "/Projects/design", "enabled": true, "readOnly": false, "available": true],
-                        ["id": "root-orbis", "name": "orbis", "path": "/Projects/orbis", "enabled": true, "readOnly": true, "available": true]
+                        ["kind": "home", "name": "主目录", "path": "/Users/demo"],
+                        ["kind": "desktop", "name": "桌面", "path": "/Users/demo/Desktop"],
+                        ["kind": "downloads", "name": "下载", "path": "/Users/demo/Downloads"],
+                        ["kind": "root", "name": "/", "path": "/"]
                       ]], "ctl")
         } else if object["type"] as? String == "host.shared_workspace.list", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
-            let rootId = object["rootId"] as? String ?? "root-design"
-            let relPath = object["relPath"] as? String ?? ""
+            let rawPath = (object["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedPath = rawPath.isEmpty ? "/Projects/orbis" : rawPath
+            let parentPath: String? = resolvedPath == "/" ? nil : ((resolvedPath as NSString).deletingLastPathComponent.isEmpty ? "/" : (resolvedPath as NSString).deletingLastPathComponent)
+            let query = (object["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let offset = max(0, swOptionalInt(object["offset"]) ?? 0)
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let entries: [[String: Any]]
-            if rootId == "root-orbis" {
-                entries = [
-                    ["name": "README.md", "relPath": "README.md", "kind": "file", "sizeBytes": 2480, "modifiedAtMs": nowMs - 86_400_000, "mimeType": "text/markdown", "previewKind": "text"]
+            let baseEntries: [[String: Any]]
+            if resolvedPath == "/Users/demo" {
+                baseEntries = [
+                    ["name": "Desktop", "path": "/Users/demo/Desktop", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 86_400_000, "previewKind": "none"],
+                    ["name": "README.md", "path": "/Users/demo/README.md", "kind": "file", "sizeBytes": 2480, "modifiedAtMs": nowMs - 86_400_000, "mimeType": "text/markdown", "previewKind": "text"]
                 ]
-            } else if relPath == "outputs" {
-                entries = [
-                    ["name": "dark-mode.png", "relPath": "outputs/dark-mode.png", "kind": "file", "sizeBytes": 142_800, "modifiedAtMs": nowMs - 120_000, "mimeType": "image/png", "previewKind": "image"],
-                    ["name": "notes.md", "relPath": "outputs/notes.md", "kind": "file", "sizeBytes": 1260, "modifiedAtMs": nowMs - 300_000, "mimeType": "text/markdown", "previewKind": "text"]
+            } else if resolvedPath == "/Users/demo/Downloads" {
+                baseEntries = (1...2500).map { idx in
+                    let num = String(format: "%04d", idx)
+                    return [
+                        "name": "build-\(num).log",
+                        "path": "/Users/demo/Downloads/build-\(num).log",
+                        "kind": "file",
+                        "sizeBytes": 4096 + (idx % 64) * 128,
+                        "modifiedAtMs": nowMs - Int64(idx) * 15_000,
+                        "mimeType": "text/plain; charset=utf-8",
+                        "previewKind": "text",
+                    ]
+                }
+            } else if resolvedPath.hasSuffix("/outputs") {
+                baseEntries = [
+                    ["name": "dark-mode.png", "path": "\(resolvedPath)/dark-mode.png", "kind": "file", "sizeBytes": 142_800, "modifiedAtMs": nowMs - 120_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "notes.md", "path": "\(resolvedPath)/notes.md", "kind": "file", "sizeBytes": 1260, "modifiedAtMs": nowMs - 300_000, "mimeType": "text/markdown", "previewKind": "text"]
                 ]
             } else {
-                entries = [
-                    ["name": "outputs", "relPath": "outputs", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 180_000, "previewKind": "none", "itemCount": 2],
-                    ["name": "home-preview.png", "relPath": "home-preview.png", "kind": "file", "sizeBytes": 184_320, "modifiedAtMs": nowMs - 60_000, "mimeType": "image/png", "previewKind": "image"],
-                    ["name": "spec.md", "relPath": "spec.md", "kind": "file", "sizeBytes": 3420, "modifiedAtMs": nowMs - 720_000, "mimeType": "text/markdown", "previewKind": "text"],
-                    ["name": "report.pdf", "relPath": "report.pdf", "kind": "file", "sizeBytes": 48_120, "modifiedAtMs": nowMs - 2_100_000, "mimeType": "application/pdf", "previewKind": "pdf"],
-                    ["name": "SharedWorkspace.swift", "relPath": "SharedWorkspace.swift", "kind": "file", "sizeBytes": 6120, "modifiedAtMs": nowMs - 7_200_000, "mimeType": "text/x-swift", "previewKind": "text"]
+                baseEntries = [
+                    ["name": "outputs", "path": "\(resolvedPath)/outputs", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 180_000, "previewKind": "none", "itemCount": 2],
+                    ["name": "home-preview.png", "path": "\(resolvedPath)/home-preview.png", "kind": "file", "sizeBytes": 184_320, "modifiedAtMs": nowMs - 60_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "spec.md", "path": "\(resolvedPath)/spec.md", "kind": "file", "sizeBytes": 3420, "modifiedAtMs": nowMs - 720_000, "mimeType": "text/markdown", "previewKind": "text"],
+                    ["name": "report.pdf", "path": "\(resolvedPath)/report.pdf", "kind": "file", "sizeBytes": 48_120, "modifiedAtMs": nowMs - 2_100_000, "mimeType": "application/pdf", "previewKind": "pdf"],
+                    ["name": "SharedWorkspace.swift", "path": "\(resolvedPath)/SharedWorkspace.swift", "kind": "file", "sizeBytes": 6120, "modifiedAtMs": nowMs - 7_200_000, "mimeType": "text/x-swift", "previewKind": "text"]
                 ]
             }
-            receive?(["type": "host.shared_workspace.list.result", "requestId": object["requestId"]!, "ok": true, "rootId": rootId, "relPath": relPath, "entries": entries], "ctl")
+            let mappedEntries: [[String: Any]] = baseEntries.map { item in
+                guard let origPath = item["path"] as? String, let newName = workspaceRenames[origPath] else { return item }
+                var copy = item
+                let dir = (origPath as NSString).deletingLastPathComponent
+                copy["name"] = newName
+                copy["path"] = dir == "/" ? "/\(newName)" : "\(dir)/\(newName)"
+                return copy
+            }
+            let allMatching = query.isEmpty ? mappedEntries : mappedEntries.filter { (($0["name"] as? String) ?? "").lowercased().contains(query) }
+            let totalEntries = allMatching.count
+            let pageEntries = Array(allMatching.dropFirst(min(offset, totalEntries)).prefix(200))
+            let truncated = (offset + pageEntries.count) < totalEntries
+            var payload: [String: Any] = [
+                "type": "host.shared_workspace.list.result",
+                "requestId": object["requestId"]!,
+                "ok": true,
+                "path": resolvedPath,
+                "entries": pageEntries,
+                "totalEntries": totalEntries,
+            ]
+            if let parentPath { payload["parentPath"] = parentPath }
+            if !query.isEmpty { payload["query"] = query }
+            if offset > 0 { payload["offset"] = offset }
+            if truncated { payload["truncated"] = true }
+            receive?(payload, "ctl")
         } else if object["type"] as? String == "host.shared_workspace.read_file", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
-            let rootId = object["rootId"] as? String ?? "root-design"
-            let relPath = object["relPath"] as? String ?? ""
-            let name = (relPath as NSString).lastPathComponent
+            let filePath = object["path"] as? String ?? "/Projects/orbis/spec.md"
+            let name = (filePath as NSString).lastPathComponent
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            if relPath.hasSuffix(".png") {
-                let isDark = relPath.contains("dark")
+            if filePath.hasSuffix(".png") {
+                let isDark = filePath.contains("dark")
                 let pngData = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320)).pngData { ctx in
                     (isDark ? UIColor(red: 0.14, green: 0.15, blue: 0.17, alpha: 1) : UIColor(red: 0.90, green: 0.92, blue: 0.95, alpha: 1)).setFill()
                     ctx.fill(CGRect(x: 0, y: 0, width: 480, height: 320))
@@ -1654,32 +1697,36 @@ private final class PreviewTransport: OrbisTransport {
                     UIBezierPath(roundedRect: CGRect(x: 72, y: 124, width: 336, height: 112), cornerRadius: 16).fill()
                 }
                 receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
-                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "image/png", "previewKind": "image",
+                          "path": filePath, "name": name, "mimeType": "image/png", "previewKind": "image",
                           "sizeBytes": pngData.count, "modifiedAtMs": nowMs - 60_000, "encoding": "base64", "content": pngData.base64EncodedString()], "ctl")
-            } else if relPath.hasSuffix(".pdf") {
+            } else if filePath.hasSuffix(".pdf") {
                 let pdfData = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842)).pdfData { ctx in
                     for page in 1...2 {
                         ctx.beginPage()
-                        let title = "Orbis Shared Workspace Review — Page \(page)" as NSString
+                        let title = "Orbis Workspace Review — Page \(page)" as NSString
                         title.draw(at: CGPoint(x: 48, y: 64), withAttributes: [.font: UIFont.boldSystemFont(ofSize: 22)])
-                        let body = "第 \(page) 页：用于验证移动端共享工作区 PDFKit 原生连续滚动与缩放预览。" as NSString
+                        let body = "第 \(page) 页：用于验证移动端工作区 PDFKit 原生连续滚动与缩放预览。" as NSString
                         body.draw(at: CGPoint(x: 48, y: 112), withAttributes: [.font: UIFont.systemFont(ofSize: 15)])
                     }
                 }
                 receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
-                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "application/pdf", "previewKind": "pdf",
+                          "path": filePath, "name": name, "mimeType": "application/pdf", "previewKind": "pdf",
                           "sizeBytes": pdfData.count, "modifiedAtMs": nowMs - 2_100_000, "encoding": "base64", "content": pdfData.base64EncodedString()], "ctl")
             } else {
-                let text = relPath.hasSuffix(".md")
-                    ? "# 共享工作区设计说明\n\n- **半屏轻扫**：边看聊天边预览电脑产物\n- **沉浸预览**：支持图片双指缩放、PDF 连续翻页、Markdown 渲染\n- **围绕文件提问**：底栏直接 `@path` 发给 Codex，无需切回对话"
-                    : "import SwiftUI\n\nstruct SharedWorkspacePreview {\n    let feature = \"host.shared-workspace.v1\"\n}"
+                let text = filePath.hasSuffix(".md")
+                    ? "# 工作区设计说明\n\n- **半屏轻扫**：边看聊天边预览电脑产物\n- **沉浸预览**：支持图片双指缩放、PDF 连续翻页、Markdown 渲染\n- **围绕文件提问**：底栏直接 `@path` 发给 Codex，无需切回对话"
+                    : "import SwiftUI\n\nstruct WorkspacePreview {\n    let feature = \"host.workspace.v1\"\n}"
                 receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
-                          "rootId": rootId, "relPath": relPath, "name": name, "mimeType": "text/plain", "previewKind": "text",
+                          "path": filePath, "name": name, "mimeType": "text/plain", "previewKind": "text",
                           "sizeBytes": text.utf8.count, "modifiedAtMs": nowMs - 720_000, "encoding": "utf8", "content": text], "ctl")
             }
         } else if object["type"] as? String == "host.shared_workspace.rename", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            let oldPath = object["path"] as? String ?? "/Projects/orbis/spec.md"
+            let parent = (oldPath as NSString).deletingLastPathComponent
+            let newName = object["newName"] as? String ?? "renamed.md"
+            workspaceRenames[oldPath] = newName
             receive?(["type": "host.shared_workspace.rename.result", "requestId": object["requestId"]!, "ok": true,
-                      "rootId": object["rootId"] ?? "root-design", "relPath": object["newName"] ?? ""], "ctl")
+                      "path": oldPath, "newPath": "\(parent)/\(newName)"], "ctl")
         } else if object["type"] as? String == "session.browse" {
             let path = object["path"] as? String
             if ProcessInfo.processInfo.arguments.contains("--preview-chat-path-mention") {

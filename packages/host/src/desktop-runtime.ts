@@ -27,7 +27,6 @@ import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, Agent
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
-import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotManager } from "./bot-manager.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
@@ -249,7 +248,6 @@ export class DesktopRuntime {
 
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
-  readonly #sharedWorkspaces: SharedWorkspaceManager;
   readonly #bot: BotManager;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
@@ -300,7 +298,6 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
-    this.#sharedWorkspaces = new SharedWorkspaceManager(this.#stateDir);
     this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
@@ -1154,7 +1151,6 @@ export class DesktopRuntime {
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
-        sharedWorkspaceManager: this.#sharedWorkspaces,
         botManager: this.#bot,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
@@ -1541,28 +1537,6 @@ export class DesktopRuntime {
     return this.#service
       ? await this.#service.readResources(forceFresh)
       : await this.#pausedResources.readSnapshot(forceFresh);
-  }
-
-  async listSharedWorkspaces() {
-    return await this.#sharedWorkspaces.listRoots({ includeDisabled: true });
-  }
-
-  async addSharedWorkspace(folderPath: string, name?: string, readOnly = true) {
-    const added = await this.#sharedWorkspaces.addRoot(folderPath, name, readOnly);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return added;
-  }
-
-  async updateSharedWorkspace(rootId: string, patch: { name?: string; enabled?: boolean; readOnly?: boolean }) {
-    const updated = await this.#sharedWorkspaces.updateRoot(rootId, patch);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return updated;
-  }
-
-  async removeSharedWorkspace(rootId: string) {
-    const removed = await this.#sharedWorkspaces.removeRoot(rootId);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return { removed };
   }
 
   async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {

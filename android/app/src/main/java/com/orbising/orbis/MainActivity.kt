@@ -2084,7 +2084,7 @@ internal fun ChatScreen(
     val workspaceRuntimeWorking = runtime?.status in setOf("running", "compacting", "starting", "background")
     var prevWorkspaceRuntimeWorking by remember(runtimeId) { mutableStateOf(workspaceRuntimeWorking) }
     LaunchedEffect(workspaceRuntimeWorking) {
-        if (prevWorkspaceRuntimeWorking && !workspaceRuntimeWorking && !sharedWorkspaceOpen && state.sharedWorkspaceRoots.isNotEmpty()) {
+        if (prevWorkspaceRuntimeWorking && !workspaceRuntimeWorking && !sharedWorkspaceOpen && state.supportsSharedWorkspace) {
             sharedWorkspaceUnreadBadge = true
         }
         prevWorkspaceRuntimeWorking = workspaceRuntimeWorking
@@ -2730,7 +2730,7 @@ internal fun ChatScreen(
                                     sharedWorkspaceOpen = !sharedWorkspaceOpen
                                 },
                                 icon = if (sharedWorkspaceOpen) OrbisSymbols.FolderFill else OrbisSymbols.Folder,
-                                contentDescription = L10n.tr("共享工作区"),
+                                contentDescription = L10n.tr("工作区"),
                                 tint = if (sharedWorkspaceOpen) MaterialTheme.colorScheme.primary else null,
                                 size = 40.dp,
                             )
@@ -2991,7 +2991,7 @@ internal fun ChatScreen(
                                 )
                                 if (state.supportsSharedWorkspace) {
                                     DropdownMenuItem(
-                                        text = { Text(L10n.tr("共享工作区")) },
+                                        text = { Text(L10n.tr("工作区")) },
                                         onClick = {
                                             attachmentMenuExpanded = false
                                             sharedWorkspaceUnreadBadge = false
@@ -3451,11 +3451,14 @@ internal fun ChatScreen(
                 entries = state.sharedWorkspaceEntries,
                 truncated = state.sharedWorkspaceTruncated,
                 totalEntries = state.sharedWorkspaceTotalEntries,
-                currentRootId = state.sharedWorkspaceCurrentRootId,
-                currentRelPath = state.sharedWorkspaceCurrentRelPath,
+                currentPath = state.sharedWorkspaceCurrentPath,
+                parentPath = state.sharedWorkspaceParentPath,
+                sessionCwd = runtime?.cwd.orEmpty(),
                 loading = state.sharedWorkspaceLoading,
+                loadingMore = state.sharedWorkspaceLoadingMore,
+                appliedSearchQuery = state.sharedWorkspaceSearchQuery,
                 mutating = state.sharedWorkspaceMutating,
-                highlightedRelPath = state.sharedWorkspaceHighlightedRelPath,
+                highlightedPath = state.sharedWorkspaceHighlightedPath,
                 thumbnails = state.sharedWorkspaceThumbnails,
                 error = state.sharedWorkspaceError,
                 previewFile = state.sharedWorkspacePreviewFile,
@@ -3469,8 +3472,9 @@ internal fun ChatScreen(
                 isDockedSplit = true,
                 onToggleFullScreen = {},
                 onRefreshRoots = model::refreshSharedWorkspaceRoots,
-                onListDirectory = { rootId, relPath -> model.listSharedWorkspace(rootId, relPath) },
-                onSearchDirectory = { rootId, relPath, query -> model.listSharedWorkspace(rootId, relPath, query) },
+                onListDirectory = { path -> model.listSharedWorkspace(path) },
+                onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
+                onLoadMore = model::loadMoreSharedWorkspace,
                 onOpenFile = model::readSharedWorkspaceFile,
                 onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
                 onCancelDownload = model::cancelDownload,
@@ -3513,11 +3517,14 @@ internal fun ChatScreen(
                 entries = state.sharedWorkspaceEntries,
                 truncated = state.sharedWorkspaceTruncated,
                 totalEntries = state.sharedWorkspaceTotalEntries,
-                currentRootId = state.sharedWorkspaceCurrentRootId,
-                currentRelPath = state.sharedWorkspaceCurrentRelPath,
+                currentPath = state.sharedWorkspaceCurrentPath,
+                parentPath = state.sharedWorkspaceParentPath,
+                sessionCwd = runtime?.cwd.orEmpty(),
                 loading = state.sharedWorkspaceLoading,
+                loadingMore = state.sharedWorkspaceLoadingMore,
+                appliedSearchQuery = state.sharedWorkspaceSearchQuery,
                 mutating = state.sharedWorkspaceMutating,
-                highlightedRelPath = state.sharedWorkspaceHighlightedRelPath,
+                highlightedPath = state.sharedWorkspaceHighlightedPath,
                 thumbnails = state.sharedWorkspaceThumbnails,
                 error = state.sharedWorkspaceError,
                 previewFile = state.sharedWorkspacePreviewFile,
@@ -3531,8 +3538,9 @@ internal fun ChatScreen(
                 isDockedSplit = false,
                 onToggleFullScreen = { sharedWorkspaceFullScreen = it },
                 onRefreshRoots = model::refreshSharedWorkspaceRoots,
-                onListDirectory = { rootId, relPath -> model.listSharedWorkspace(rootId, relPath) },
-                onSearchDirectory = { rootId, relPath, query -> model.listSharedWorkspace(rootId, relPath, query) },
+                onListDirectory = { path -> model.listSharedWorkspace(path) },
+                onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
+                onLoadMore = model::loadMoreSharedWorkspace,
                 onOpenFile = model::readSharedWorkspaceFile,
                 onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
                 onCancelDownload = model::cancelDownload,

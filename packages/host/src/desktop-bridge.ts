@@ -82,14 +82,6 @@ input.on("line", line => {
         }
         case "resources.read": result = await runtime.readResources(p.force === true); break;
         case "resources.action": result = await runtime.runResourceAction(p); break;
-        case "sharedWorkspace.listRoots": result = await runtime.listSharedWorkspaces(); break;
-        case "sharedWorkspace.addRoot": result = await runtime.addSharedWorkspace(String(p.path ?? ""), typeof p.name === "string" ? p.name : undefined, p.readOnly !== false); break;
-        case "sharedWorkspace.updateRoot": result = await runtime.updateSharedWorkspace(String(p.rootId ?? ""), {
-          ...(typeof p.name === "string" ? { name: p.name } : {}),
-          ...(typeof p.enabled === "boolean" ? { enabled: p.enabled } : {}),
-          ...(typeof p.readOnly === "boolean" ? { readOnly: p.readOnly } : {}),
-        }); break;
-        case "sharedWorkspace.removeRoot": result = await runtime.removeSharedWorkspace(String(p.rootId ?? "")); break;
         case "agent.enablement.read": result = await runtime.readAgentEnablement(); break;
         case "agent.enablement.write": {
           const { scoped, ...choice } = p;

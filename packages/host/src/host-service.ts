@@ -28,7 +28,7 @@ import { HermesHostConnection, type HermesHostOptions } from "./hermes-host-conn
 import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
-import type { SharedWorkspaceManager } from "./shared-workspace-manager.js";
+import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
@@ -477,7 +477,7 @@ export class HostService {
   #disabledSources = new Set<AgentKind>();
   #unsubscribeEnablement: (() => void) | undefined;
   #unsubscribeExtensions: (() => void) | undefined;
-  #unsubscribeSharedWorkspaces: (() => void) | undefined;
+  readonly #sharedWorkspaceManager = new SharedWorkspaceManager();
   #hermes: HermesHostConnection | undefined;
   #kimi: Partial<Record<KimiKind, KimiRuntime>> = {};
   /** Keep the per-backend announcement ledger aligned when a viewer detaches. */
@@ -2309,7 +2309,7 @@ export class HostService {
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
         HOST_FEATURE_RESOURCES,
-        ...(this.#options.sharedWorkspaceManager ? [HOST_FEATURE_SHARED_WORKSPACE] : []),
+        HOST_FEATURE_SHARED_WORKSPACE,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2326,7 +2326,7 @@ export class HostService {
         ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || (this.#options.sharedWorkspaceManager && features.has(HOST_FEATURE_SHARED_WORKSPACE)) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2381,22 +2381,6 @@ export class HostService {
     }
     if (this.#options.extensionManager) {
       this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
-    }
-    if (this.#options.sharedWorkspaceManager) {
-      this.#unsubscribeSharedWorkspaces = this.#options.sharedWorkspaceManager.subscribe(roots => {
-        if (this.#providerFactsClosing || this.#serviceClosed) return;
-        for (const [id, features] of this.#deviceFeatures) {
-          if (features.has(HOST_FEATURE_SHARED_WORKSPACE)) {
-            this.#sendToDevice(id, {
-              type: "host.shared_workspace.roots.result",
-              protocolVersion: PROTOCOL_VERSION,
-              requestId: "push",
-              ok: true,
-              roots,
-            });
-          }
-        }
-      });
     }
     this.#attachBotManager();
     await this.#options.botManager?.warmup().catch(() => undefined);
@@ -3441,12 +3425,6 @@ export class HostService {
         for (const s of catalog.sessions) {
           if (s.cwd) dirs.add(s.cwd);
         }
-        if (this.#options.sharedWorkspaceManager) {
-          const roots = await this.#options.sharedWorkspaceManager.listRoots({ includeDisabled: false }).catch(() => []);
-          for (const root of roots) {
-            if (root.available && root.path) dirs.add(root.path);
-          }
-        }
         return [...dirs];
       },
       runtimeStatus: (runtimeId, sessionId) => {
@@ -3779,8 +3757,6 @@ export class HostService {
     this.#unsubscribeEnablement = undefined;
     this.#unsubscribeExtensions?.();
     this.#unsubscribeExtensions = undefined;
-    this.#unsubscribeSharedWorkspaces?.();
-    this.#unsubscribeSharedWorkspaces = undefined;
     this.#options.botManager?.attachHost(undefined);
     if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
     else await this.#stopManagedOpenClaw();
@@ -4313,11 +4289,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.roots.read") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleRootsRead(message.requestId)
-        : Promise.resolve({ type: "host.shared_workspace.roots.result" as const, requestId: message.requestId, ok: false, roots: [], error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleRootsRead(message.requestId).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4326,11 +4299,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.list") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleList(message.requestId, message.rootId, message.relPath, message.query)
-        : Promise.resolve({ type: "host.shared_workspace.list.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, entries: [], error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleList(message.requestId, message.path, message.query, message.offset).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4339,11 +4309,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.read_file") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleReadFile(message.requestId, message.rootId, message.relPath, message.maxBytes, message.thumbnailMaxPx)
-        : Promise.resolve({ type: "host.shared_workspace.read_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleReadFile(message.requestId, message.path, message.maxBytes, message.thumbnailMaxPx).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4352,11 +4319,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.write_file") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleWriteFile(message.requestId, message.rootId, message.relPath, message.encoding, message.content, message.overwrite === true)
-        : Promise.resolve({ type: "host.shared_workspace.write_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleWriteFile(message.requestId, message.directoryPath, message.fileName, message.encoding, message.content, message.overwrite === true).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4365,11 +4329,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.rename") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleRename(message.requestId, message.rootId, message.relPath, message.newName)
-        : Promise.resolve({ type: "host.shared_workspace.rename.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleRename(message.requestId, message.path, message.newName).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });

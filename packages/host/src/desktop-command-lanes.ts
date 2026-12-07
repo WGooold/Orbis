@@ -17,7 +17,7 @@
 export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "install" | "agySetup" | "resources" | "githubStar" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
-const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "sharedWorkspace.listRoots", "sharedWorkspace.addRoot", "sharedWorkspace.updateRoot", "sharedWorkspace.removeRoot", "bot.read"]);
+const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "bot.read"]);
 const INSTALL = new Set(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"]);
 const RESOURCES = new Set(["resources.read", "resources.action"]);
 const PREEMPT = new Set(["stop", "shutdown"]);
