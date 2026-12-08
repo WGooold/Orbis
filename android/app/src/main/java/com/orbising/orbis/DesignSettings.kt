@@ -29,7 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
-/** Design alignment: settings expose consequences before a transport-changing write. */
+/** Design alignment: settings share one card inset, typography scale, and neumorphic controls. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
@@ -87,100 +87,150 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
         return
     }
     Scaffold(containerColor = MaterialTheme.colorScheme.surface, topBar = {
-        RemoteTopAppBar(title = { Text(L10n.tr("设置"), fontWeight = FontWeight.SemiBold) }, navigationIcon = {
+        RemoteTopAppBar(title = { Text(L10n.tr("设置"), style = MaterialTheme.typography.titleLarge) }, navigationIcon = {
             if (!root) NeumorphIconButton(onBack, OrbisSymbols.ArrowBack, L10n.tr("返回"))
         })
     }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
-            SettingsGroup(L10n.tr("连接"), padding = 0.dp, spacing = 0.dp, tag = "settings-connection-group") {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Icon(OrbisSymbols.Computer, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(state.hostName ?: L10n.tr("电脑"), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(connectionMethodText(state),
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(
+            Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+        ) {
+            SettingsListGroup(L10n.tr("连接"), tag = "settings-connection-group") {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            state.hostName ?: L10n.tr("电脑"),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            connectionMethodText(state),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val working = !state.e2eReady && state.connection != RelayConnection.OFFLINE
-                        val color = if (state.e2eReady) LocalOrbisPalette.current.success else if (working) LocalOrbisPalette.current.warning else LocalOrbisPalette.current.danger
-                        NeumorphStatusDot(color, working)
-                        Text(if (state.e2eReady) L10n.tr("已连接") else if (working) L10n.tr("连接中") else L10n.tr("已断开"),
-                            style = MaterialTheme.typography.labelMedium, color = color)
-                    }
+                    val working = !state.e2eReady && state.connection != RelayConnection.OFFLINE
+                    val color = if (state.e2eReady) LocalOrbisPalette.current.success
+                        else if (working) LocalOrbisPalette.current.warning
+                        else LocalOrbisPalette.current.danger
+                    val label = if (state.e2eReady) L10n.tr("已连接")
+                        else if (working) L10n.tr("连接中")
+                        else L10n.tr("已断开")
+                    SettingsStatusPill(label = label, color = color, working = working)
                 }
-                SettingsRow(L10n.tr("资源管理"), "", "settings-resources",
-                    value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) } ?: "",
-                    minHeight = 56.dp, onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true })
-                }
+                SettingsRowDivider()
+                SettingsRow(
+                    title = L10n.tr("资源管理"),
+                    tag = "settings-resources",
+                    value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) },
+                    onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true },
+                )
             }
-            SettingsGroup("Agent", padding = 8.dp, tag = "settings-agent-enablement") {
-                SettingsRow("Agent", "", "settings-open-agent", onClick = onOpenAgent)
+
+            SettingsListGroup("Agent", tag = "settings-agent-enablement") {
+                SettingsRow(title = "Agent", tag = "settings-open-agent", onClick = onOpenAgent)
                 if (mobileAgentExtensionsEnabled) {
-                    SettingsRow(L10n.tr("Skill 与 MCP"), "", "settings-open-extensions", onClick = { extensionsOpen = true })
+                    SettingsRowDivider()
+                    SettingsRow(
+                        title = L10n.tr("Skill 与 MCP"),
+                        tag = "settings-open-extensions",
+                        onClick = { extensionsOpen = true },
+                    )
                 }
             }
-            SettingsGroup(L10n.tr("语音"), padding = 8.dp) {
-                SettingsRow(L10n.tr("语音清理"), L10n.tr(if (voiceApiEnabled) "自定义模型 API" else "手机本地规则"),
-                    "settings-voice-cleanup", onClick = { voiceOpen = true })
+
+            SettingsListGroup(L10n.tr("语音")) {
+                SettingsRow(
+                    title = L10n.tr("语音清理"),
+                    tag = "settings-voice-cleanup",
+                    value = L10n.tr(if (voiceApiEnabled) "自定义模型 API" else "手机本地规则"),
+                    onClick = { voiceOpen = true },
+                )
             }
-            SettingsGroup(L10n.tr("隐私"), padding = 8.dp, tag = "settings-privacy-group") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        val telemetryTitle = L10n.tr("设备使用统计")
-                        Text(telemetryTitle, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        InlineInfoButton(
-                            title = telemetryTitle,
-                            message = L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
-                            tag = "settings-device-telemetry-info",
-                        )
-                        Switch(
-                            checked = telemetryEnabled,
-                            enabled = telemetryAvailable && !telemetryBusy && model != null,
-                            onCheckedChange = { requested ->
-                                val currentModel = model
-                                if (currentModel != null) {
-                                    telemetryBusy = true
-                                    telemetryScope.launch {
-                                        try {
-                                            val result = currentModel.setRelayTelemetryConsent(requested)
-                                            if (result == null) {
-                                                telemetryAvailable = false
-                                                telemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
-                                            } else {
-                                                telemetryEnabled = result
-                                                telemetryStatus = ""
-                                            }
-                                        } catch (_: Exception) {
-                                            telemetryStatus = L10n.tr("无法保存遥测设置")
-                                        } finally { telemetryBusy = false }
-                                    }
+
+            SettingsListGroup(L10n.tr("隐私"), tag = "settings-privacy-group") {
+                val telemetryTitle = L10n.tr("设备使用统计")
+                val statusText = if (telemetryBusy) L10n.tr("正在保存设置…") else telemetryStatus
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(telemetryTitle, style = MaterialTheme.typography.titleMedium)
+                        if (statusText.isNotEmpty()) {
+                            Text(
+                                statusText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    InlineInfoButton(
+                        title = telemetryTitle,
+                        message = L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
+                        tag = "settings-device-telemetry-info",
+                    )
+                    NeumorphSwitch(
+                        checked = telemetryEnabled,
+                        enabled = telemetryAvailable && !telemetryBusy && model != null,
+                        onCheckedChange = { requested ->
+                            val currentModel = model
+                            if (currentModel != null) {
+                                telemetryBusy = true
+                                telemetryScope.launch {
+                                    try {
+                                        val result = currentModel.setRelayTelemetryConsent(requested)
+                                        if (result == null) {
+                                            telemetryAvailable = false
+                                            telemetryStatus = L10n.tr("此 Relay 不支持遥测设置")
+                                        } else {
+                                            telemetryEnabled = result
+                                            telemetryStatus = ""
+                                        }
+                                    } catch (_: Exception) {
+                                        telemetryStatus = L10n.tr("无法保存遥测设置")
+                                    } finally { telemetryBusy = false }
                                 }
-                            },
-                            modifier = Modifier.testTag("settings-device-telemetry").semantics { contentDescription = telemetryTitle },
-                        )
-                    }
-                    if (telemetryBusy || telemetryStatus.isNotEmpty()) {
-                        Text(if (telemetryBusy) L10n.tr("正在保存设置…") else telemetryStatus,
-                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                            }
+                        },
+                        modifier = Modifier.testTag("settings-device-telemetry").semantics { contentDescription = telemetryTitle },
+                    )
                 }
             }
+
             SettingsGroup(L10n.tr("外观")) { AppearancePicker() }
-            SettingsGroup(L10n.tr("语言"), padding = 8.dp, tag = "settings-language-group") {
-                SettingsRow(L10n.tr("语言"), if (AppLocalization.language == AppLanguage.Chinese) "简体中文" else "English",
-                    "settings-language", onClick = { languageOpen = true })
+
+            SettingsListGroup(L10n.tr("语言"), tag = "settings-language-group") {
+                val languageLabel = when (AppLocalization.preference) {
+                    AppLanguage.System -> L10n.tr("跟随手机")
+                    AppLanguage.Chinese -> "简体中文"
+                    AppLanguage.English -> "English"
+                }
+                SettingsRow(
+                    title = L10n.tr("语言"),
+                    tag = "settings-language",
+                    value = languageLabel,
+                    onClick = { languageOpen = true },
+                )
             }
+
             SettingsGroup(L10n.tr("版本"), padding = 16.dp, spacing = 12.dp, tag = "settings-version-group") {
                 val availableUpdate = AppUpdateController.availableUpdate
                 val checking = AppUpdateController.checking
                 val currentVersionText = "v${AppUpdateController.currentVersionName.removePrefix("v")}"
                 Row(
-                    Modifier.fillMaxWidth(),
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
@@ -202,15 +252,16 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     }
                     Text(
                         currentVersionText,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 if (availableUpdate != null) {
-                    NeumorphActionButton(
-                        onClick = { AppUpdateController.startUpdate(context) },
+                    NeumorphTextButton(
                         text = L10n.tr("立即更新"),
+                        onClick = { AppUpdateController.startUpdate(context) },
                         icon = Icons.Rounded.Download,
+                        filled = true,
                         enabled = AppUpdateController.phase == AppUpdateUiPhase.Idle,
                         modifier = Modifier.fillMaxWidth().testTag("settings-update-app"),
                     )
@@ -219,6 +270,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     text = if (checking) L10n.tr("正在检查更新…") else L10n.tr("检查更新"),
                     onClick = { AppUpdateController.checkManual(context) },
                     icon = Icons.Rounded.Refresh,
+                    filled = false,
                     enabled = !checking,
                     modifier = Modifier.fillMaxWidth().testTag("settings-check-updates"),
                 )
@@ -240,29 +292,121 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
 }
 
 @Composable
-internal fun SettingsGroup(title: String, padding: androidx.compose.ui.unit.Dp = 16.dp,
-    spacing: androidx.compose.ui.unit.Dp = 12.dp, tag: String = "", content: @Composable ColumnScope.() -> Unit) {
+internal fun SettingsGroup(
+    title: String,
+    padding: androidx.compose.ui.unit.Dp = 16.dp,
+    spacing: androidx.compose.ui.unit.Dp = 12.dp,
+    tag: String = "",
+    content: @Composable ColumnScope.() -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            title,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
         NeumorphSurface(Modifier.fillMaxWidth().testTag(tag), shape = RoundedCornerShape(24.dp), contentPadding = padding) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(spacing), content = content)
         }
     }
 }
 
+/** Standard list-row card: uniform 16dp horizontal inset and 8dp vertical inset around 48dp+ rows. */
 @Composable
-private fun SettingsRow(title: String, sub: String, tag: String, value: String? = null,
-    minHeight: androidx.compose.ui.unit.Dp = 48.dp, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = minHeight).testTag(tag).orbisKeyboardFocus().clickable(
-        interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button, onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun SettingsListGroup(
+    title: String,
+    tag: String = "",
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            title,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+        NeumorphSurface(Modifier.fillMaxWidth().testTag(tag), shape = RoundedCornerShape(24.dp), contentPadding = 0.dp) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                content = content,
+            )
         }
-        value?.let { Text(it, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1, softWrap = false) }
-        Icon(OrbisSymbols.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .height(1.dp)
+            .background(LocalOrbisPalette.current.hairline.copy(alpha = 0.6f)),
+    )
+}
+
+/** Nested flat StatusPill inside a Settings card (surface-lift, 32dp height, radius-full). */
+@Composable
+private fun SettingsStatusPill(label: String, color: Color, working: Boolean) {
+    NeumorphSurface(shape = CircleShape, shadowScale = 0.4f) {
+        Row(
+            Modifier.heightIn(min = 32.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            NeumorphStatusDot(color, working)
+            Text(label, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+@Composable
+private fun SettingsRow(
+    title: String,
+    sub: String = "",
+    tag: String,
+    value: String? = null,
+    minHeight: androidx.compose.ui.unit.Dp = 48.dp,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = minHeight).testTag(tag).orbisKeyboardFocus().clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            role = Role.Button,
+            onClick = onClick,
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (sub.isNotEmpty()) {
+                Text(
+                    sub,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (!value.isNullOrEmpty()) {
+            Text(
+                value,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Icon(
+            OrbisSymbols.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -273,13 +417,13 @@ internal fun ChoiceRow(title: String, sub: String, selected: Boolean, tag: Strin
     NeumorphSurface(Modifier.fillMaxWidth().testTag(tag).semantics { this.selected = selected },
         style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised, shape = RoundedCornerShape(16.dp),
         shadowScale = 0.4f, onClick = { if (dismissOnSelect && commit != null) commit(onClick) else onClick() }) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                 AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
                 if (selected) Box(Modifier.size(10.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
             }
-                Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium,
                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
                 if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -298,13 +442,24 @@ internal fun AppearancePicker() {
             listOf(false, true).forEach { dark ->
                 val selected = AppAppearance.mode == if (dark) OrbisAppearanceMode.Dark else OrbisAppearanceMode.Light
                 val preview = orbisPalette(dark, AppAppearance.material)
-                Column(Modifier.weight(1f).testTag("appearance-${if (dark) "dark" else "light"}")
-                    .orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
-                        role = Role.RadioButton) { AppAppearance.selectMode(if (dark) OrbisAppearanceMode.Dark else OrbisAppearanceMode.Light) }
-                    .semantics { this.selected = selected }, horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    NeumorphSurface(Modifier.fillMaxWidth().height(120.dp), shape = RoundedCornerShape(16.dp),
-                        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised, shadowScale = 0.4f, contentPadding = 8.dp) {
+                Column(
+                    Modifier.weight(1f).testTag("appearance-${if (dark) "dark" else "light"}")
+                        .orbisKeyboardFocus().clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.RadioButton,
+                        ) { AppAppearance.selectMode(if (dark) OrbisAppearanceMode.Dark else OrbisAppearanceMode.Light) }
+                        .semantics { this.selected = selected },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    NeumorphSurface(
+                        Modifier.fillMaxWidth().height(120.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                        shadowScale = 0.4f,
+                        contentPadding = 8.dp,
+                    ) {
                         Canvas(Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(preview.material.base)) {
                             val unitX = size.width / 100
                             val unitY = size.height / 100
@@ -325,53 +480,98 @@ internal fun AppearancePicker() {
                             drawCircle(preview.accent, 4.5f * unit, Offset(84 * unitX, 88 * unitY))
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.heightIn(min = 24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
                             AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
                             if (selected) Box(Modifier.size(10.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
                         }
-                        Text(if (dark) L10n.tr("深色") else L10n.tr("浅色"),
+                        Text(
+                            if (dark) L10n.tr("深色") else L10n.tr("浅色"),
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, style = MaterialTheme.typography.labelMedium)
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                     }
                 }
             }
         }
         val systemSelected = AppAppearance.mode == OrbisAppearanceMode.System
-        NeumorphSurface(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("appearance-system")
-            .orbisKeyboardFocus().semantics { this.selected = systemSelected; role = Role.RadioButton },
-            shape = RoundedCornerShape(16.dp), style = if (systemSelected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-            shadowScale = 0.4f, onClick = { AppAppearance.selectMode(OrbisAppearanceMode.System) }) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(OrbisSymbols.Settings, null, Modifier.size(20.dp), tint = if (systemSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(L10n.tr("跟随系统"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                color = if (systemSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-            if (systemSelected) Icon(OrbisSymbols.Check, L10n.tr("当前选择"), Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+        NeumorphSurface(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("appearance-system")
+                .orbisKeyboardFocus().semantics { this.selected = systemSelected; role = Role.RadioButton },
+            shape = RoundedCornerShape(16.dp),
+            style = if (systemSelected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+            shadowScale = 0.4f,
+            onClick = { AppAppearance.selectMode(OrbisAppearanceMode.System) },
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                    AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
+                    if (systemSelected) Box(Modifier.size(10.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+                }
+                Text(
+                    L10n.tr("跟随系统"),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (systemSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
+                if (systemSelected) {
+                    Icon(
+                        OrbisSymbols.Check,
+                        contentDescription = L10n.tr("当前选择"),
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
         }
-        }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Text(L10n.tr("材质"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             OrbisMaterial.entries.forEach { material ->
                 val selected = AppAppearance.material == material
                 val p = orbisPalette(actualDark, material)
-                Row(Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).testTag("appearance-material-${material.name.lowercase()}")
-                    .orbisKeyboardFocus().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
-                        role = Role.RadioButton) { AppAppearance.selectMaterial(material) }
-                    .semantics { this.selected = selected }, verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
+                        .testTag("appearance-material-${material.name.lowercase()}")
+                        .orbisKeyboardFocus().clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.RadioButton,
+                        ) { AppAppearance.selectMaterial(material) }
+                        .semantics { this.selected = selected },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     CompositionLocalProvider(LocalNeumorphColors provides p.material, LocalOrbisSurface provides null) {
-                        NeumorphSurface(Modifier.size(36.dp), shape = CircleShape,
-                            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised, shadowScale = 0.4f) {
+                        NeumorphSurface(
+                            Modifier.size(28.dp),
+                            shape = CircleShape,
+                            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            shadowScale = 0.4f,
+                        ) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Box(Modifier.size(12.dp).background(p.accent, CircleShape))
+                                Box(Modifier.size(10.dp).background(p.accent, CircleShape))
                             }
                         }
                     }
-                    Text(if (material == OrbisMaterial.Mist) L10n.tr("雾蓝") else L10n.tr("灰绿"),
+                    Text(
+                        if (material == OrbisMaterial.Mist) L10n.tr("雾蓝") else L10n.tr("灰绿"),
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

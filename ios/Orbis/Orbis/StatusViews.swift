@@ -34,96 +34,91 @@ struct ConnectionStatusView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
-                    StatusSection(title: L10n.tr("连接")) {
+                    StatusSection(title: L10n.tr("连接"), verticalPadding: 8) {
                         OrbisMotionButton { connectionOpen = true } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: "laptopcomputer").font(.system(size: 18)).foregroundStyle(OrbisPalette(scheme).secondary)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(store.selectedHost?.hostName ?? L10n.tr("电脑")).font(.orbisBody(.semibold)).lineLimit(1)
                                     Text(pathTitle(store.activePath))
-                                        .font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary).lineLimit(1)
+                                        .font(.orbisLabel()).foregroundStyle(palette.secondary).lineLimit(1)
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                                 ConnectionPill(connection: store.connection, path: store.activePath, stateLabel: true)
-                            }.frame(minHeight: 56).contentShape(Rectangle())
+                            }.frame(minHeight: 56).padding(.vertical, 4).contentShape(Rectangle())
                         }.buttonStyle(.plain).accessibilityIdentifier("settings-connection")
-                        OrbisMotionButton(action: onOpenResources) {
-                            HStack(spacing: 8) {
-                                Text(L10n.tr("资源管理")).font(.orbisBody(.semibold))
-                                Spacer()
-                                if let tracked = store.resourceSnapshot?.summary.trackedBytes {
-                                    Text(formatResourceBytes(tracked)).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
-                                }
-                                Image(systemName: "chevron.right").font(.orbisLabel())
-                            }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-resources")
+                        settingsRowDivider(palette)
+                        settingsListRow(
+                            title: L10n.tr("资源管理"),
+                            value: store.resourceSnapshot.map { formatResourceBytes($0.summary.trackedBytes) },
+                            palette: palette,
+                            identifier: "settings-resources",
+                            action: onOpenResources
+                        )
                     }
-                    StatusSection(title: "Agent") {
-                        Button(action: onOpenAgent) {
-                            HStack {
-                                Label("Agent", systemImage: "slider.horizontal.3").font(.orbisBody(.semibold))
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
-                            }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-open-agent")
+                    StatusSection(title: "Agent", verticalPadding: 8) {
+                        settingsListRow(
+                            title: "Agent",
+                            palette: palette,
+                            identifier: "settings-open-agent",
+                            action: onOpenAgent
+                        )
                         if mobileAgentExtensionsEnabled {
-                            OrbisMotionButton { extensionsOpen = true } label: {
-                                HStack {
-                                    Label(L10n.tr("Skill 与 MCP"), systemImage: "wrench.and.screwdriver").font(.orbisBody(.semibold))
-                                    Spacer()
-                                    Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
-                                }.frame(minHeight: 56).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityIdentifier("settings-open-extensions")
+                            settingsRowDivider(palette)
+                            settingsListRow(
+                                title: L10n.tr("Skill 与 MCP"),
+                                palette: palette,
+                                identifier: "settings-open-extensions"
+                            ) { extensionsOpen = true }
                         }
                     }
-                    StatusSection(title: L10n.tr("语音")) {
-                        OrbisMotionButton { voiceCleanupOpen = true } label: {
-                            HStack(spacing: 8) {
-                                Text(L10n.tr("语音清理")).font(.orbisBody(.semibold))
-                                Spacer()
-                                Text(L10n.tr(voiceCleanupUsesAPI ? "自定义模型 API" : "手机本地规则"))
-                                    .font(.orbisLabel()).foregroundStyle(palette.secondary)
-                                Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(palette.secondary)
-                            }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-voice-cleanup")
+                    StatusSection(title: L10n.tr("语音"), verticalPadding: 8) {
+                        settingsListRow(
+                            title: L10n.tr("语音清理"),
+                            value: L10n.tr(voiceCleanupUsesAPI ? "自定义模型 API" : "手机本地规则"),
+                            palette: palette,
+                            identifier: "settings-voice-cleanup"
+                        ) { voiceCleanupOpen = true }
                     }
-                    StatusSection(title: L10n.tr("隐私")) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            let telemetryTitle = L10n.tr("设备使用统计")
-                            HStack(spacing: 12) {
+                    StatusSection(title: L10n.tr("隐私"), verticalPadding: 8) {
+                        let telemetryTitle = L10n.tr("设备使用统计")
+                        let statusText = relayTelemetryBusy ? L10n.tr("正在保存设置…") : relayTelemetryStatus
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text(telemetryTitle)
                                     .font(.orbisBody(.semibold))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .accessibilityHidden(true)
-                                OrbisInfoButton(
-                                    title: telemetryTitle,
-                                    message: L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
-                                    identifier: "settings-device-telemetry-info"
-                                )
-                                Toggle(telemetryTitle, isOn: Binding(
-                                    get: { relayTelemetryEnabled },
-                                    set: { requested in Task { await updateRelayTelemetryConsent(requested) } }
-                                ))
-                                .labelsHidden()
-                                .disabled(!relayTelemetryAvailable || relayTelemetryBusy || store.selectedHost == nil)
-                                .accessibilityIdentifier("settings-device-telemetry")
-                            }
-                            if relayTelemetryBusy || !relayTelemetryStatus.isEmpty {
-                                Text(relayTelemetryBusy ? L10n.tr("正在保存设置…") : relayTelemetryStatus)
-                                    .font(.orbisLabel()).foregroundStyle(palette.secondary)
-                            }
-                        }.padding(.vertical, 8)
-                    }
-                    StatusSection(title: L10n.tr("外观")) { appearancePicker.padding(.vertical, 12) }
-                    StatusSection(title: L10n.tr("语言")) {
-                        OrbisMotionButton { languageOpen = true } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(AppLocalization.shared.preference == .system ? L10n.tr("跟随系统") : AppLocalization.shared.preference == .chinese ? "简体中文" : "English").font(.orbisBody(.semibold))
-                                    Text(AppLocalization.shared.language == .chinese ? "简体中文" : "English").font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
+                                if !statusText.isEmpty {
+                                    Text(statusText)
+                                        .font(.orbisLabel())
+                                        .foregroundStyle(palette.secondary)
                                 }
-                                Spacer(); Image(systemName: "chevron.right").font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary)
-                            }.frame(minHeight: 56).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityIdentifier("settings-language")
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                            OrbisInfoButton(
+                                title: telemetryTitle,
+                                message: L10n.tr("Relay 会汇总活跃设备数量，以了解有多少人在使用并规划服务器开支。开启后，Relay 还会统计此设备的收发流量、连接次数和时长。遥测不会收集聊天内容、文件内容或密码。"),
+                                identifier: "settings-device-telemetry-info"
+                            )
+                            Toggle(telemetryTitle, isOn: Binding(
+                                get: { relayTelemetryEnabled },
+                                set: { requested in Task { await updateRelayTelemetryConsent(requested) } }
+                            ))
+                            .toggleStyle(NeuCompactToggleStyle(label: telemetryTitle))
+                            .disabled(!relayTelemetryAvailable || relayTelemetryBusy || store.selectedHost == nil)
+                            .accessibilityIdentifier("settings-device-telemetry")
+                        }.frame(minHeight: 48).padding(.vertical, 4)
+                    }
+                    StatusSection(title: L10n.tr("外观"), verticalPadding: 16) { appearancePicker }
+                    StatusSection(title: L10n.tr("语言"), verticalPadding: 8) {
+                        let languageValue: String = switch AppLocalization.shared.preference {
+                        case .system: L10n.tr("跟随手机")
+                        case .chinese: "简体中文"
+                        case .english: "English"
+                        }
+                        settingsListRow(
+                            title: L10n.tr("语言"),
+                            value: languageValue,
+                            palette: palette,
+                            identifier: "settings-language"
+                        ) { languageOpen = true }
                     }
                     SettingsVersionSection()
                 }.padding(.horizontal, 20).padding(.vertical, 16)
@@ -223,36 +218,87 @@ struct ConnectionStatusView: View {
             }
         }.padding(16)
     }
+    private func settingsRowDivider(_ palette: OrbisPalette) -> some View {
+        palette.outline.opacity(0.6)
+            .frame(height: 1)
+            .padding(.vertical, 4)
+            .accessibilityHidden(true)
+    }
+
+    private func settingsListRow(title: String, value: String? = nil, palette: OrbisPalette, identifier: String, action: @escaping () -> Void) -> some View {
+        OrbisMotionButton(action: action) {
+            HStack(spacing: 12) {
+                Text(title)
+                    .font(.orbisBody(.semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let value, !value.isEmpty {
+                    Text(value)
+                        .font(.orbisLabel())
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+            }.frame(minHeight: 48).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityIdentifier(identifier)
+    }
+
     private var appearancePicker: some View {
-        VStack(spacing: 16) {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let systemSelected = colorMode == "system"
+        return VStack(spacing: 16) {
             HStack(spacing: 16) {
                 themePreview(dark: false)
                 themePreview(dark: true)
             }
-            Toggle(isOn: Binding(get: { colorMode == "system" }, set: { UserDefaults.standard.set($0 ? "system" : scheme == .dark ? "dark" : "light", forKey: "orbis.colorMode") })) {
-                Text(L10n.tr("跟随系统")).font(.orbisBody(.semibold))
-            }.toggleStyle(NeuToggleStyle()).accessibilityIdentifier("appearance-system")
-            HStack {
-                Text(L10n.tr("材质")).font(.orbisBody(.semibold)); Spacer()
+            OrbisMotionButton { UserDefaults.standard.set("system", forKey: "orbis.colorMode") } label: {
+                HStack(spacing: 12) {
+                    Circle().fill(.clear)
+                        .overlay { if systemSelected { Circle().fill(palette.accent).frame(width: 10, height: 10) } }
+                        .frame(width: 24, height: 24)
+                        .neuSurface(inset: true, radius: 12, intensity: 0.4, concentric: false)
+                    Text(L10n.tr("跟随系统"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(systemSelected ? palette.accent : palette.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if systemSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                    }
+                }.padding(.horizontal, 16).padding(.vertical, 12).frame(minHeight: 48).contentShape(Rectangle())
+            }.buttonStyle(NeuButtonStyle(selected: systemSelected, radius: 16))
+                .accessibilityIdentifier("appearance-system")
+                .accessibilityAddTraits(systemSelected ? .isSelected : [])
+            HStack(spacing: 12) {
+                Text(L10n.tr("材质")).font(.orbisBody(.semibold))
+                Spacer(minLength: 8)
                 ForEach(OrbisAppearance.allCases, id: \.rawValue) { material in
                     let selected = appearance == material.rawValue
-                    let palette = OrbisPalette(scheme, appearance: material)
+                    let swatchPalette = OrbisPalette(scheme, appearance: material)
                     OrbisMotionButton { UserDefaults.standard.set(material.rawValue, forKey: "orbis.appearance") } label: {
                         HStack(spacing: 8) {
-                            Circle().fill(palette.base).overlay { Circle().fill(palette.accent).frame(width: 8, height: 8) }
+                            Circle().fill(swatchPalette.base)
+                                .overlay { Circle().fill(swatchPalette.accent).frame(width: 10, height: 10) }
                                 .frame(width: 28, height: 28)
                                 .neuSurface(inset: selected, radius: 14, intensity: 0.4, concentric: false)
-                            Text(material == .mist ? L10n.tr("雾蓝") : L10n.tr("灰绿")).font(.orbisLabel(selected ? .semibold : .regular))
-                        }.foregroundStyle(selected ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary).frame(minHeight: 48)
+                            Text(material == .mist ? L10n.tr("雾蓝") : L10n.tr("灰绿"))
+                                .font(.orbisLabel(selected ? .semibold : .regular))
+                        }.foregroundStyle(selected ? palette.accent : palette.secondary).frame(minHeight: 48)
                     }.buttonStyle(.plain).accessibilityIdentifier("appearance-" + material.rawValue)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-            }
+            }.frame(minHeight: 48)
         }
     }
     private func themePreview(dark: Bool) -> some View {
-        let selected = colorMode == "system" ? (scheme == .dark) == dark : colorMode == (dark ? "dark" : "light")
-        let p = OrbisPalette(dark ? .dark : .light)
+        let selected = colorMode == (dark ? "dark" : "light")
+        let activeAppearance = OrbisAppearance(rawValue: appearance) ?? .mist
+        let p = OrbisPalette(dark ? .dark : .light, appearance: activeAppearance)
+        let hostPalette = OrbisPalette(scheme, appearance: activeAppearance)
         return OrbisMotionButton { UserDefaults.standard.set(dark ? "dark" : "light", forKey: "orbis.colorMode") } label: {
             VStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -274,15 +320,18 @@ struct ConnectionStatusView: View {
                                 .shadow(.inner(color: p.shadow.opacity(p.shadeOpacity), radius: 2, x: 2, y: 2))
                                 .shadow(.inner(color: p.light.opacity(p.highlightOpacity), radius: 2, x: -2, y: -2)))
                         }
-                }.padding(10).frame(maxWidth: .infinity).frame(height: 120).background(p.base, in: RoundedRectangle(cornerRadius: 12))
-                    .neuSurface(inset: selected, radius: 16, intensity: 0.4, padding: 4, concentric: false)
+                }.padding(10).frame(maxWidth: .infinity).frame(height: 120).background(p.base, in: RoundedRectangle(cornerRadius: 8))
+                    .neuSurface(inset: selected, radius: 16, intensity: 0.4, padding: 8, concentric: false)
                     .environment(\.colorScheme, dark ? .dark : .light)
-                HStack(spacing: 6) {
-                    Image(systemName: selected ? "smallcircle.filled.circle" : "circle")
+                HStack(spacing: 8) {
+                    Circle().fill(.clear)
+                        .overlay { if selected { Circle().fill(hostPalette.accent).frame(width: 10, height: 10) } }
+                        .frame(width: 24, height: 24)
+                        .neuSurface(inset: true, radius: 12, intensity: 0.4, concentric: false)
                     Text(dark ? L10n.tr("深色") : L10n.tr("浅色"))
-                    if selected && colorMode == "system" { Text(L10n.tr("跟随系统")).font(.orbisCaption()) }
-                }.font(.orbisBody(selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary)
+                        .font(.orbisLabel(selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? hostPalette.accent : hostPalette.secondary)
+                }.frame(minHeight: 24)
             }.frame(maxWidth: .infinity)
         }.buttonStyle(.plain).accessibilityIdentifier(dark ? "appearance-dark" : "appearance-light")
             .accessibilityAddTraits(selected ? .isSelected : [])
@@ -1294,6 +1343,7 @@ struct StatusSection<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     let title: String
+    var verticalPadding: CGFloat = 4
     @ViewBuilder var content: Content
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1301,7 +1351,7 @@ struct StatusSection<Content: View>: View {
                 .padding(.horizontal, 4).accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0) { content }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16).padding(.vertical, 4)
+                .padding(.horizontal, 16).padding(.vertical, verticalPadding)
                 .neuSurface(radius: OrbisRadius.card)
         }
     }
@@ -2179,11 +2229,12 @@ struct AgentExtensionsSheetView: View {
 private struct SettingsVersionSection: View {
     @ObservedObject private var updates = AppUpdateCoordinator.shared
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        let palette = OrbisPalette(scheme)
-        StatusSection(title: L10n.tr("版本")) {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        StatusSection(title: L10n.tr("版本"), verticalPadding: 16) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -2210,9 +2261,9 @@ private struct SettingsVersionSection: View {
                             Text(subtitle).font(.orbisLabel()).foregroundStyle(color)
                         }
                     }
-                    Spacer()
+                    Spacer(minLength: 8)
                     Text("v\(updates.currentVersion)")
-                        .font(.orbisLabel(.medium))
+                        .font(.orbisLabel())
                         .foregroundStyle(palette.secondary)
                 }.frame(minHeight: 48)
 
@@ -2220,6 +2271,7 @@ private struct SettingsVersionSection: View {
                     OrbisTextButton(
                         title: L10n.tr("立即更新"),
                         symbol: "arrow.down.circle",
+                        tint: palette.accent,
                         fill: true
                     ) {
                         updates.performOneClickUpdate { openURL($0) }
@@ -2230,6 +2282,7 @@ private struct SettingsVersionSection: View {
                 OrbisTextButton(
                     title: updates.checking ? L10n.tr("正在检查更新…") : L10n.tr("检查更新"),
                     symbol: "arrow.clockwise",
+                    tint: palette.text,
                     fill: true,
                     loading: updates.checking
                 ) {
@@ -2238,7 +2291,6 @@ private struct SettingsVersionSection: View {
                 .disabled(updates.checking)
                 .accessibilityIdentifier("settings-check-updates")
             }
-            .padding(.vertical, 8)
             .accessibilityIdentifier("settings-version-group")
         }
     }

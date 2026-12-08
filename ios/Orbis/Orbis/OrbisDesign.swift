@@ -815,19 +815,48 @@ struct NeuToggleStyle: ToggleStyle {
         return Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 12) {
                 configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                ZStack(alignment: on ? .trailing : .leading) {
-                    RoundedRectangle(cornerRadius: 8).fill(p.base)
-                        .overlay { Circle().fill(enabled && on ? p.accent : p.faint).frame(width: 4, height: 4) }
-                        .frame(width: 24, height: 24)
-                        .neuSurface(radius: 8, intensity: enabled ? 0.4 : 0, concentric: false)
-                        .padding(4)
-                }.frame(width: 56, height: 32)
-                    .neuSurface(inset: true, radius: 12, intensity: enabled ? 0.4 : 0, concentric: false)
-                    .animation(reduced || !visualActive ? nil : InteractionMotion.selection, value: on)
+                neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityAddTraits(.isToggle).accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
     }
+}
+
+/// Compact neumorphic switch without an inline label column, for rows that place an info action between title and switch.
+struct NeuCompactToggleStyle: ToggleStyle {
+    let label: String
+    @OrbisVisualActive private var visualActive
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let p = OrbisPalette(scheme)
+        let on = configuration.isOn
+        return Button { configuration.isOn.toggle() } label: {
+            neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
+                .frame(minWidth: 56, minHeight: 48)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isToggle)
+            .accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
+    }
+}
+
+private func neuSwitchTrack(on: Bool, enabled: Bool, palette p: OrbisPalette, animate: Bool) -> some View {
+    ZStack(alignment: on ? .trailing : .leading) {
+        Color.clear
+        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(p.base)
+            .overlay { Circle().fill(enabled && on ? p.accent : p.faint).frame(width: 4, height: 4) }
+            .frame(width: 24, height: 24)
+            .neuSurface(radius: 8, intensity: enabled ? 0.4 : 0, concentric: false)
+            .overlay { if !enabled { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(p.outline, lineWidth: 1) } }
+            .padding(4)
+    }.frame(width: 56, height: 32)
+        .neuSurface(inset: true, radius: 12, intensity: enabled ? 0.4 : 0, concentric: false)
+        .overlay { if !enabled { RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(p.outline, lineWidth: 1) } }
+        .animation(animate ? InteractionMotion.selection : nil, value: on)
 }
 
 /// Copy action whose glyph animates into success and restores after 2.5 seconds.

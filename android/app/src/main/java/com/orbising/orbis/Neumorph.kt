@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -86,6 +87,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.alpha
@@ -114,6 +116,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -1205,6 +1209,66 @@ fun NeumorphCheckbox(
                             scaleY = checkProgress.coerceAtLeast(0f)
                         },
                     )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 新拟物开关（orbis-design-system.md §11.3 Switch）：
+ * 56×32 凹陷槽（radius-sm 12）+ 24×24 凸起滑块（radius-xs 8），滑块内 4dp 指示点着色。
+ * 禁用时无阴影并保留 1px hairline 轮廓，不整体降透明度。
+ */
+@Composable
+fun NeumorphSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val thumbOffset by animateDpAsState(
+        targetValue = if (checked) 24.dp else 0.dp,
+        animationSpec = tween(InteractionMotion.duration(InteractionMotion.Selection), easing = InteractionMotion.GlyphEase),
+        label = "switch-thumb",
+    )
+    val dotColor = if (enabled && checked) MaterialTheme.colorScheme.primary else LocalOrbisPalette.current.faint
+    val onOffDescription = if (checked) L10n.tr("开") else L10n.tr("关")
+    Box(
+        modifier
+            .sizeIn(minWidth = 56.dp, minHeight = RemoteUi.TouchTarget)
+            .orbisKeyboardFocus()
+            .semantics { stateDescription = onOffDescription }
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                interactionSource = interaction,
+                indication = null,
+                onValueChange = onCheckedChange,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        NeumorphSurface(
+            modifier = Modifier.size(width = 56.dp, height = 32.dp),
+            shape = RoundedCornerShape(12.dp),
+            style = NeumorphStyle.Pressed,
+            shadowScale = 0.4f,
+            enabled = enabled,
+            contentPadding = 4.dp,
+        ) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
+                NeumorphSurface(
+                    modifier = Modifier.offset(x = thumbOffset).size(24.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = enabled,
+                ) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(4.dp).background(dotColor, CircleShape))
+                    }
                 }
             }
         }
