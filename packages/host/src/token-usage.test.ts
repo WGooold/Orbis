@@ -686,4 +686,86 @@ describe("TokenUsageStore", () => {
     await bgTask;
     expect(order).toEqual(["usage:done", "background:done"]);
   });
+
+  it("restores lastSyncedAt across DB reopen for zero-scan cached reads, enforces minSyncIntervalMs, and upgrades in-flight sync on force", async () => {
+    await withTempDir(async (root) => {
+      const stateDir = join(root, "state");
+      const piDir = join(root, "pi");
+      mkdirSync(piDir, { recursive: true });
+      const now = Date.now();
+
+      const makeRoots = () => ({
+        claudeDir: join(root, "empty-claude"),
+        codexDir: join(root, "empty-codex"),
+        piDir,
+        dshDir: join(root, "empty-dsh"),
+        opencodeDbPath: join(root, "empty-oc.db"),
+        kimiDir: join(root, "empty-kimi"),
+        agyDirs: [join(root, "empty-agy")],
+      });
+
+      writeFileSync(
+        join(piDir, "s1.jsonl"),
+        JSON.stringify({
+          type: "message",
+          id: "m1",
+          timestamp: now - 5_000,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0 },
+          },
+        }) + "\n",
+      );
+
+      const store1 = new TokenUsageStore(stateDir, makeRoots());
+      const first = await store1.readSnapshot({ range: "7d", sync: true, nowMs: now });
+      expect(first.summary.requestCount).toBe(1);
+      expect(first.filesScanned).toBe(1);
+      const savedSyncTs = first.lastSyncedAt;
+      expect(savedSyncTs).toBeGreaterThan(0);
+      store1.close();
+
+      // Add a second session file while store is closed
+      writeFileSync(
+        join(piDir, "s2.jsonl"),
+        JSON.stringify({
+          type: "message",
+          id: "m2",
+          timestamp: now - 2_000,
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-4-6",
+            usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0 },
+          },
+        }) + "\n",
+      );
+
+      // Reopen store: sync:false must return persisted SQLite cache immediately without scanning disk
+      const store2 = new TokenUsageStore(stateDir, makeRoots());
+      const cached = await store2.readSnapshot({ range: "7d", sync: false, nowMs: now });
+      expect(cached.lastSyncedAt).toBe(savedSyncTs);
+      expect(cached.filesScanned).toBe(0);
+      expect(cached.summary.requestCount).toBe(1);
+
+      // Cooldown window (60s) skips automatic page-switch scan
+      const throttled = await store2.readSnapshot({ range: "7d", sync: true, minSyncIntervalMs: 60_000, nowMs: now });
+      expect(throttled.summary.requestCount).toBe(1);
+      expect(throttled.filesScanned).toBe(0);
+
+      // Explicit incremental sync (force = false, no cooldown) scans ONLY the new file (s2.jsonl), skipping s1.jsonl
+      const incremental = await store2.readSnapshot({ range: "7d", sync: true, nowMs: now });
+      expect(incremental.filesScanned).toBe(1);
+      expect(incremental.summary.requestCount).toBe(2);
+
+      // Concurrent sync(false) + sync(true) chains the forced full rebuild (scanning both s1.jsonl and s2.jsonl)
+      const pIncr = store2.sync(false);
+      const pForce = store2.sync(true);
+      const [resIncr, resForce] = await Promise.all([pIncr, pForce]);
+      expect(resIncr.filesScanned).toBe(0);
+      expect(resForce.filesScanned).toBe(2);
+
+      store2.close();
+    });
+  });
 });

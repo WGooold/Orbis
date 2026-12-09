@@ -768,7 +768,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 emit resourcesChanged();
             }
             if (method == "usage.read" || method == "usage.sync") {
-                m_tokenUsageLoading = false;
+                m_tokenUsagePending = qMax(0, m_tokenUsagePending - 1);
                 m_tokenUsageError = line.value("error").toString();
                 emit tokenUsageChanged();
             }
@@ -2893,11 +2893,11 @@ void HostController::refreshResources(bool force) {
 }
 void HostController::loadTokenUsage(const QVariantMap &params) {
     if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    m_tokenUsageLoading = true;
+    ++m_tokenUsagePending;
     m_tokenUsageError.clear();
     emit tokenUsageChanged();
     const int id = command("usage.read", QJsonObject::fromVariantMap(params), [this](const QJsonValue &result) {
-        m_tokenUsageLoading = false;
+        m_tokenUsagePending = qMax(0, m_tokenUsagePending - 1);
         if (result.isObject()) {
             const auto obj = result.toObject();
             if (obj.contains("summary") && obj.value("summary").isObject()) {
@@ -2908,17 +2908,17 @@ void HostController::loadTokenUsage(const QVariantMap &params) {
         emit tokenUsageChanged();
     });
     if (id < 0) {
-        m_tokenUsageLoading = false;
+        m_tokenUsagePending = qMax(0, m_tokenUsagePending - 1);
         emit tokenUsageChanged();
     }
 }
 void HostController::syncTokenUsage(const QVariantMap &params) {
     if (m_exiting || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
-    m_tokenUsageLoading = true;
+    ++m_tokenUsagePending;
     m_tokenUsageError.clear();
     emit tokenUsageChanged();
     const int id = command("usage.sync", QJsonObject::fromVariantMap(params), [this](const QJsonValue &result) {
-        m_tokenUsageLoading = false;
+        m_tokenUsagePending = qMax(0, m_tokenUsagePending - 1);
         if (result.isObject()) {
             const auto obj = result.toObject();
             if (obj.contains("summary") && obj.value("summary").isObject()) {
@@ -2929,7 +2929,7 @@ void HostController::syncTokenUsage(const QVariantMap &params) {
         emit tokenUsageChanged();
     });
     if (id < 0) {
-        m_tokenUsageLoading = false;
+        m_tokenUsagePending = qMax(0, m_tokenUsagePending - 1);
         emit tokenUsageChanged();
     }
 }

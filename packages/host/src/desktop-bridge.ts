@@ -88,6 +88,9 @@ input.on("line", line => {
           ...(typeof p.model === "string" ? { model: p.model } : {}),
           ...(typeof p.sync === "boolean" ? { sync: p.sync } : {}),
           ...(typeof p.forceSync === "boolean" ? { forceSync: p.forceSync } : {}),
+          ...(typeof p.minSyncIntervalMs === "number" && Number.isFinite(p.minSyncIntervalMs)
+            ? { minSyncIntervalMs: p.minSyncIntervalMs }
+            : {}),
         }); break;
         case "usage.sync": result = await runtime.syncTokenUsage({
           ...(typeof p.range === "string" ? { range: p.range } : {}),

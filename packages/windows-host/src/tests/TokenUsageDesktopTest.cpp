@@ -235,6 +235,26 @@ private slots:
         QCOMPARE(restoredPane->property("selectedModel").toString(), QStringLiteral("claude-sonnet-4-6"));
         QCOMPARE(restoredPane->property("detailTab").toString(), QStringLiteral("model"));
 
+        // Wait for page-entry background validation to settle before clicking manual sync
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading(), 10000);
+
+        // Verify top-right "立即同步" runs incremental sync (0 unchanged files rescanned)
+        auto *syncBtn = findVisualItem(restoredPane, "usageSyncButton");
+        QVERIFY(syncBtn && syncBtn->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(syncBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading(), 10000);
+        QCOMPARE(controller.tokenUsage().value("filesScanned").toInt(), 0);
+
+        // Verify "全量重建统计" inside info panel runs force rebuild (all 2 files rescanned)
+        auto *infoBtn = findVisualItem(restoredPane, "usageInfoButton");
+        QVERIFY(infoBtn);
+        QVERIFY(QMetaObject::invokeMethod(infoBtn, "clicked"));
+        auto *rebuildBtn = findVisualItem(restoredPane, "usageForceRebuildButton");
+        QVERIFY(rebuildBtn && rebuildBtn->isVisible() && rebuildBtn->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(rebuildBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading(), 10000);
+        QCOMPARE(controller.tokenUsage().value("filesScanned").toInt(), 2);
+
         QStringList warningTexts;
         for (const auto &err : qmlWarnings) warningTexts.append(err.toString());
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(QString("Unexpected QML warnings:\n%1").arg(warningTexts.join("\n"))));

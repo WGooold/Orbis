@@ -273,7 +273,7 @@ public:
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
     QVariantMap tokenUsage() const { return m_tokenUsage; }
-    bool tokenUsageLoading() const { return m_tokenUsageLoading; }
+    bool tokenUsageLoading() const { return m_tokenUsagePending > 0; }
     QString tokenUsageError() const { return m_tokenUsageError; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
@@ -665,5 +665,5 @@ private:
     bool m_sharedWorkspacesPending = false;
     QVariantMap m_tokenUsage;
     QString m_tokenUsageError;
-    bool m_tokenUsageLoading = false;
+    int m_tokenUsagePending = 0;
 };

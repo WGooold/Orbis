@@ -38,6 +38,7 @@ export interface TokenUsageReadOptions {
   model?: string;
   sync?: boolean;
   forceSync?: boolean;
+  minSyncIntervalMs?: number;
   nowMs?: number;
 }
 
@@ -1544,6 +1545,8 @@ export class TokenUsageStore {
   readonly #roots: ResolvedRoots;
   #db: SqliteDatabaseLike | null = null;
   #syncInFlight: Promise<UsageSyncResult> | null = null;
+  #syncInFlightForce = false;
+  #pendingForceSync: Promise<UsageSyncResult> | null = null;
   #lastSyncedAt = 0;
   #lastSyncDurationMs = 0;
   #lastFilesScanned = 0;
@@ -1608,6 +1611,10 @@ export class TokenUsageStore {
         byte_offset INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS usage_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
 
     // Seamless schema migration for existing token-usage.db files created without `is_final`.
@@ -1624,8 +1631,33 @@ export class TokenUsageStore {
     // Backfill historical unpriced rows when newly added built-in pricing entries match them.
     this.#backfillUnpricedRecords(db);
 
+    if (this.#lastSyncedAt === 0) {
+      this.#restorePersistedSyncMeta(db);
+    }
+
     this.#db = db;
     return db;
+  }
+
+  #restorePersistedSyncMeta(db: SqliteDatabaseLike): void {
+    try {
+      const metaRow = db.prepare("SELECT value FROM usage_meta WHERE key = 'last_synced_at'").get();
+      const metaTs = safeInt(metaRow?.value);
+      if (metaTs > 0) {
+        this.#lastSyncedAt = metaTs;
+        return;
+      }
+      const cursorRow = db.prepare("SELECT COALESCE(MAX(updated_at_ms), 0) AS max_ts FROM usage_file_cursors").get();
+      const cursorTs = safeInt(cursorRow?.max_ts);
+      if (cursorTs > 0) {
+        this.#lastSyncedAt = cursorTs;
+        db.prepare(
+          "INSERT INTO usage_meta (key, value) VALUES ('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        ).run(String(cursorTs));
+      }
+    } catch {
+      // ignore non-critical metadata restore failure
+    }
   }
 
   #backfillUnpricedRecords(db: SqliteDatabaseLike): void {
@@ -1676,14 +1708,34 @@ export class TokenUsageStore {
   }
 
   async sync(force = false): Promise<UsageSyncResult> {
-    if (this.#syncInFlight) return this.#syncInFlight;
+    if (this.#syncInFlight) {
+      if (!force || this.#syncInFlightForce) {
+        return this.#syncInFlight;
+      }
+      if (!this.#pendingForceSync) {
+        const current = this.#syncInFlight;
+        this.#pendingForceSync = current
+          .catch(() => undefined)
+          .then(() => this.#runSyncTask(true))
+          .finally(() => {
+            this.#pendingForceSync = null;
+          });
+      }
+      return this.#pendingForceSync;
+    }
+    return this.#runSyncTask(force);
+  }
+
+  async #runSyncTask(force: boolean): Promise<UsageSyncResult> {
     const task = Promise.resolve().then(() => this.#syncInternal(force));
     this.#syncInFlight = task;
+    this.#syncInFlightForce = force;
     try {
       return await task;
     } finally {
       if (this.#syncInFlight === task) {
         this.#syncInFlight = null;
+        this.#syncInFlightForce = false;
       }
     }
   }
@@ -1699,6 +1751,15 @@ export class TokenUsageStore {
         fileSize: Number(row.file_size ?? 0),
         byteOffset: Number(row.byte_offset ?? 0),
       });
+    }
+    if (force && cursors.size > 0) {
+      const deleteStaleCursor = db.prepare("DELETE FROM usage_file_cursors WHERE file_path = ?");
+      for (const trackedPath of Array.from(cursors.keys())) {
+        if (!existsSync(trackedPath)) {
+          deleteStaleCursor.run(trackedPath);
+          cursors.delete(trackedPath);
+        }
+      }
     }
 
     const upsertRecord = db.prepare(`
@@ -1992,13 +2053,28 @@ export class TokenUsageStore {
     this.#lastSyncDurationMs = durationMs;
     this.#lastFilesScanned = filesScanned;
     this.#lastRecordsImported = recordsImported;
+    try {
+      db.prepare(
+        "INSERT INTO usage_meta (key, value) VALUES ('last_synced_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ).run(String(syncedAt));
+    } catch {
+      // ignore metadata persistence error
+    }
 
     return { filesScanned, recordsImported, durationMs, syncedAt };
   }
 
   async readSnapshot(options: TokenUsageReadOptions = {}): Promise<TokenUsageSnapshot> {
-    if (options.forceSync || options.sync || this.#lastSyncedAt === 0) {
-      await this.sync(Boolean(options.forceSync));
+    this.#ensureDb();
+    if (options.forceSync) {
+      await this.sync(true);
+    } else if (this.#lastSyncedAt === 0) {
+      await this.sync(false);
+    } else if (options.sync) {
+      const minInterval = safeInt(options.minSyncIntervalMs);
+      if (minInterval === 0 || Date.now() - this.#lastSyncedAt >= minInterval) {
+        await this.sync(false);
+      }
     }
     const db = this.#ensureDb();
     const nowMs = options.nowMs ?? Date.now();
@@ -2075,12 +2151,21 @@ export class TokenUsageStore {
       unpricedRequests: Number(sumRow?.unpriced_requests ?? 0),
     };
 
-    // 2. Trend
+    // 2. Trend (pre-grouped in 15-min slices so every timezone/DST boundary stays exact while marshaling <2k rows)
     const trendGranularity: "hour" | "day" = range === "today" || range === "24h" ? "hour" : "day";
     const trendRows = db
       .prepare(
-        `SELECT timestamp_ms, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd
-         FROM usage_records ${whereSql} ORDER BY timestamp_ms ASC`,
+        `SELECT
+           CAST(timestamp_ms / 900000 AS INTEGER) * 900000 AS timestamp_ms,
+           COUNT(*) AS req_count,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+           COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+           COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM usage_records ${whereSql}
+         GROUP BY CAST(timestamp_ms / 900000 AS INTEGER)
+         ORDER BY timestamp_ms ASC`,
       )
       .all(...filterParams);
 
@@ -2319,12 +2404,13 @@ export class TokenUsageStore {
         };
         map.set(bucket, point);
       }
+      const rc = Number(row.req_count ?? 1);
       point.inputTokens += inp;
       point.outputTokens += out;
       point.cacheReadTokens += cr;
       point.cacheCreationTokens += cc;
       point.totalTokens += inp + out + cr + cc;
-      point.requestCount += 1;
+      point.requestCount += rc;
       point.costUsd += cost;
     }
 
@@ -2350,8 +2436,16 @@ export class TokenUsageStore {
 
     const rows = db
       .prepare(
-        `SELECT timestamp_ms, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd
-         FROM usage_records WHERE ${where.join(" AND ")}`,
+        `SELECT
+           CAST(timestamp_ms / 900000 AS INTEGER) * 900000 AS timestamp_ms,
+           COUNT(*) AS req_count,
+           COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+           COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+           COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM usage_records WHERE ${where.join(" AND ")}
+         GROUP BY CAST(timestamp_ms / 900000 AS INTEGER)`,
       )
       .all(...params);
 
@@ -2364,9 +2458,10 @@ export class TokenUsageStore {
         Number(row.cache_read_tokens ?? 0) +
         Number(row.cache_creation_tokens ?? 0);
       const cost = Number(row.cost_usd ?? 0);
+      const rc = Number(row.req_count ?? 1);
       const cur = byDate.get(date) ?? { totalTokens: 0, requestCount: 0, costUsd: 0 };
       cur.totalTokens += tokens;
-      cur.requestCount += 1;
+      cur.requestCount += rc;
       cur.costUsd += cost;
       byDate.set(date, cur);
     }

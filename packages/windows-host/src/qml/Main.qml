@@ -944,7 +944,7 @@ ApplicationWindow {
     }
     property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true }) }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {

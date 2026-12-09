@@ -264,7 +264,7 @@ ColumnLayout {
             objectName: "usageSyncButton"
             text: root.loading ? "同步中" : "立即同步"
             enabled: root.ready && !root.loading
-            onClicked: root.requestSync(true)
+            onClicked: root.requestSync(false)
         }
     }
 
@@ -299,6 +299,29 @@ ColumnLayout {
                 color: Theme.inkMuted
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.topMargin: 4
+                height: 1
+                color: Qt.alpha(Theme.hairline, 0.6)
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                Label {
+                    text: "日常同步仅增量读取新增日志；如清理过历史文件，可重新全量校准。"
+                    font.pixelSize: Theme.caption
+                    color: Theme.inkMuted
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                ActionButton {
+                    objectName: "usageForceRebuildButton"
+                    text: root.loading ? "同步中" : "全量重建统计"
+                    enabled: root.ready && !root.loading
+                    onClicked: root.requestSync(true)
+                }
             }
         }
     }
