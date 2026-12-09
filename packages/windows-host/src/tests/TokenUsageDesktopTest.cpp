@@ -187,30 +187,59 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(range14d, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("range").toString() == "14d", 10000);
 
-        // Filter to Pi, then switch to "today" where Pi has 0 records -> Pi pill must remain visible (no ghost lock)
-        auto *piPill = findVisualItem(pane, "usage-agent-pi");
-        QVERIFY(piPill);
-        QVERIFY(QMetaObject::invokeMethod(piPill, "clicked"));
+        // Open Agent dropdown selector and filter to Pi
+        auto *agentSelector = findVisualItem(pane, "usageAgentSelector");
+        QVERIFY(agentSelector && agentSelector->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(agentSelector, "clicked"));
+        QQuickItem *piOption = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((piOption = findVisualItem(window->contentItem(), "usage-agent-pi")) != nullptr && piOption->isVisible(), 5000);
+        QVERIFY(QMetaObject::invokeMethod(piOption, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "pi", 10000);
         auto *totalCostLbl = findVisualItem(pane, "usageTotalCostValue");
         QVERIFY(totalCostLbl);
         QCOMPARE(totalCostLbl->property("text").toString(), QStringLiteral("未定价"));
 
+        // Reset filters button must now be visible
+        auto *resetBtn = findVisualItem(pane, "usageResetFiltersButton");
+        QVERIFY(resetBtn && resetBtn->isVisible());
+
+        // Switch to "today" where Pi has 0 records -> Pi option must remain selectable in Agent popup (no ghost lock)
         auto *rangeToday = findVisualItem(pane, "usage-range-today");
         QVERIFY(rangeToday);
         QVERIFY(QMetaObject::invokeMethod(rangeToday, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("range").toString() == "today", 10000);
-        QVERIFY2(findVisualItem(pane, "usage-agent-pi") != nullptr, "Active agent filter pill must remain visible even when range has 0 rows");
+        QVERIFY(QMetaObject::invokeMethod(agentSelector, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT((piOption = findVisualItem(window->contentItem(), "usage-agent-pi")) != nullptr && piOption->isVisible(), 5000);
+        QVERIFY(QMetaObject::invokeMethod(agentSelector, "clicked")); // close popup
 
-        // Reset to all agents and filter by model
-        auto *allAgentPill = findVisualItem(pane, "usage-agent-all");
-        QVERIFY(allAgentPill);
-        QVERIFY(QMetaObject::invokeMethod(allAgentPill, "clicked"));
+        // One-click reset returns Agent to "all"
+        QVERIFY(QMetaObject::invokeMethod(resetBtn, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "all", 10000);
+        QVERIFY(!resetBtn->isVisible());
 
-        auto *claudeModelPill = findVisualItem(pane, "usage-model-claude-sonnet-4-6");
-        QVERIFY(claudeModelPill);
-        QVERIFY(QMetaObject::invokeMethod(claudeModelPill, "clicked"));
+        // Open Model dropdown selector, search for "sonnet", and select claude-sonnet-4-6
+        auto *modelSelector = findVisualItem(pane, "usageModelSelector");
+        QVERIFY(modelSelector && modelSelector->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(modelSelector, "clicked"));
+        QQuickItem *modelSearchField = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((modelSearchField = findVisualItem(window->contentItem(), "usageModelSearchField")) != nullptr && modelSearchField->isVisible(), 5000);
+        modelSearchField->setProperty("text", QStringLiteral("sonnet"));
+        QQuickItem *claudeModelOption = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((claudeModelOption = findVisualItem(window->contentItem(), "usage-model-claude-sonnet-4-6")) != nullptr && claudeModelOption->isVisible(), 5000);
+        QVERIFY(QMetaObject::invokeMethod(claudeModelOption, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("model").toString() == "claude-sonnet-4-6", 10000);
+
+        // Verify table row click-to-filter drill-down in "按 Agent" tab
+        auto *claudeRow = findVisualItem(pane, "usage-row-agent-claude");
+        QVERIFY(claudeRow && claudeRow->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(claudeRow, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "claude", 10000);
+        // Reset back so we preserve selectedModel for page-switch persistence check
+        QVERIFY(QMetaObject::invokeMethod(resetBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "all", 10000);
+        QVERIFY(QMetaObject::invokeMethod(modelSelector, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT((claudeModelOption = findVisualItem(window->contentItem(), "usage-model-claude-sonnet-4-6")) != nullptr && claudeModelOption->isVisible(), 5000);
+        QVERIFY(QMetaObject::invokeMethod(claudeModelOption, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("model").toString() == "claude-sonnet-4-6", 10000);
 
         auto *modelTab = findVisualItem(pane, "usage-tab-model");

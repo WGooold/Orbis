@@ -17,10 +17,12 @@ ColumnLayout {
     property string detailTab: "agent" // "agent" | "model" | "requests"
     property bool infoExpanded: false
     property bool tokenBreakdownExpanded: false
-    property bool modelsExpanded: false
-    readonly property int collapsedModelLimit: 6
+    property string modelSearchQuery: ""
     property int hoveredTrendIndex: -1
     property int hoveredHeatIndex: -1
+
+    readonly property color onAccentColor: Theme.colorFor("on-accent", Theme.sage, Theme.dark)
+    readonly property bool hasActiveFilters: selectedAgent !== "all" || selectedModel !== "all"
 
     readonly property var snapshot: controller && controller.tokenUsage ? controller.tokenUsage : ({})
     readonly property bool loading: controller ? controller.tokenUsageLoading === true : false
@@ -51,14 +53,17 @@ ColumnLayout {
         return base
     }
 
-    readonly property var visibleModels: {
-        const all = effectiveModels
-        if (modelsExpanded || all.length <= collapsedModelLimit) return all
-        const sliced = all.slice(0, collapsedModelLimit)
-        if (selectedModel !== "all" && sliced.indexOf(selectedModel) < 0) {
-            sliced[sliced.length - 1] = selectedModel
+    readonly property var filteredModels: {
+        const q = (modelSearchQuery || "").trim().toLowerCase()
+        if (!q) return effectiveModels
+        const out = []
+        for (let i = 0; i < effectiveModels.length; i++) {
+            const m = String(effectiveModels[i] || "")
+            if (m.toLowerCase().indexOf(q) >= 0) {
+                out.push(m)
+            }
         }
-        return sliced
+        return out
     }
 
     readonly property var rangeOptions: [
@@ -71,7 +76,7 @@ ColumnLayout {
     ]
 
     Layout.fillWidth: true
-    spacing: 16
+    spacing: 14
 
     function requestLoad(syncLogs, forceSync) {
         if (!controller || !ready) return
@@ -92,6 +97,42 @@ ColumnLayout {
             model: selectedModel,
             force: forceSync === true
         })
+    }
+
+    function selectAgentFilter(agentId) {
+        if (selectedAgent === agentId) return
+        selectedAgent = agentId
+        if (selectedModel !== "all") {
+            selectedModel = "all"
+        }
+        requestLoad(false, false)
+    }
+
+    function selectModelFilter(modelId) {
+        if (selectedModel === modelId) return
+        selectedModel = modelId
+        requestLoad(false, false)
+    }
+
+    function resetFilters() {
+        if (!hasActiveFilters) return
+        selectedAgent = "all"
+        selectedModel = "all"
+        requestLoad(false, false)
+    }
+
+    function openPopupBelow(popup, anchorItem) {
+        const overlay = Overlay.overlay
+        if (!overlay || !anchorItem) {
+            popup.open()
+            return
+        }
+        const pt = anchorItem.mapToItem(overlay, 0, anchorItem.height + 6)
+        const maxX = Math.max(12, overlay.width - popup.width - 12)
+        const maxY = Math.max(12, overlay.height - popup.implicitHeight - 12)
+        popup.x = Math.max(12, Math.min(pt.x, maxX))
+        popup.y = Math.max(12, Math.min(pt.y, maxY))
+        popup.open()
     }
 
     function formatTokens(n) {
@@ -182,89 +223,607 @@ ColumnLayout {
         onTriggered: root.requestSync(false)
     }
 
-    // Top filter & sync toolbar
-    RowLayout {
+    // Unified Filter & Sync Control Bar
+    Card {
         Layout.fillWidth: true
-        spacing: 10
+        padding: 14
+        contentWidth: availableWidth
+        contentHeight: controlBarCol.implicitHeight
 
-        RowLayout {
-            spacing: 6
-            Repeater {
-                model: root.rangeOptions
-                delegate: AbstractButton {
-                    id: rangePill
-                    required property var modelData
-                    readonly property bool selected: root.selectedRange === modelData.id
-                    objectName: "usage-range-" + modelData.id
-                    implicitHeight: 34
-                    leftPadding: 12; rightPadding: 12
-                    topPadding: 6; bottomPadding: 6
-                    hoverEnabled: true
-                    onClicked: {
-                        if (root.selectedRange !== modelData.id) {
-                            root.selectedRange = modelData.id
-                            root.requestLoad(false, false)
+        ColumnLayout {
+            id: controlBarCol
+            width: parent.width
+            spacing: 12
+
+            // Row 1: Inset Segmented Time Range + Sync Status & Actions
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Item {
+                    id: rangeTrack
+                    implicitWidth: rangeRow.implicitWidth + 8
+                    implicitHeight: 38
+
+                    Surface {
+                        anchors.fill: parent
+                        cornerRadius: 19
+                        inset: true
+                        margin: 4
+                        shadowScale: 0.4
+                    }
+
+                    Row {
+                        id: rangeRow
+                        anchors.centerIn: parent
+                        spacing: 2
+
+                        Repeater {
+                            model: root.rangeOptions
+                            delegate: AbstractButton {
+                                id: rangeBtn
+                                required property var modelData
+                                readonly property bool selected: root.selectedRange === modelData.id
+                                objectName: "usage-range-" + modelData.id
+                                implicitHeight: 30
+                                implicitWidth: Math.max(48, rangeLbl.implicitWidth + 20)
+                                hoverEnabled: true
+                                onClicked: {
+                                    if (root.selectedRange !== modelData.id) {
+                                        root.selectedRange = modelData.id
+                                        root.requestLoad(false, false)
+                                    }
+                                }
+                                background: Rectangle {
+                                    radius: 15
+                                    color: rangeBtn.selected
+                                        ? Theme.accent
+                                        : (rangeBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                }
+                                contentItem: Label {
+                                    id: rangeLbl
+                                    text: rangeBtn.modelData.label
+                                    font.pixelSize: Theme.caption
+                                    font.weight: rangeBtn.selected ? Font.DemiBold : Font.Medium
+                                    color: rangeBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                            }
                         }
                     }
-                    contentItem: Label {
-                        text: rangePill.modelData.label
-                        font.pixelSize: Theme.label
-                        font.weight: rangePill.selected ? Font.DemiBold : Font.Normal
-                        color: rangePill.selected ? Theme.accent : Theme.inkMuted
-                        verticalAlignment: Text.AlignVCenter
-                        horizontalAlignment: Text.AlignHCenter
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Label {
+                    objectName: "usageLastSyncedLabel"
+                    text: root.loading ? "正在同步…" : root.formatSyncTime(root.snapshot.lastSyncedAt)
+                    font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
+                    color: Theme.inkMuted
+                }
+
+                AbstractButton {
+                    id: infoButton
+                    objectName: "usageInfoButton"
+                    implicitWidth: 34; implicitHeight: 34
+                    hoverEnabled: true
+                    Accessible.name: "统计说明"
+                    onClicked: root.infoExpanded = !root.infoExpanded
+                    contentItem: Item {
+                        SymbolIcon {
+                            anchors.centerIn: parent
+                            name: "info"
+                            color: root.infoExpanded || infoButton.hovered ? Theme.accent : Theme.inkMuted
+                            width: 18; height: 18
+                        }
                     }
                     background: Surface {
                         anchors.fill: parent
-                        anchors.margins: -8
-                        margin: 8
+                        anchors.margins: -6
+                        margin: 6
                         cornerRadius: Theme.radiusSm
-                        inset: rangePill.selected || rangePill.down
-                        opacity: rangePill.selected || rangePill.hovered || rangePill.down ? 1 : 0.6
+                        inset: root.infoExpanded || infoButton.down
+                        opacity: root.infoExpanded || infoButton.hovered ? 1 : 0.7
+                    }
+                }
+
+                ActionButton {
+                    objectName: "usageSyncButton"
+                    text: root.loading ? "同步中" : "立即同步"
+                    symbol: "sync"
+                    loading: root.loading
+                    implicitHeight: 36
+                    font.pixelSize: Theme.label
+                    enabled: root.ready && !root.loading
+                    onClicked: root.requestSync(false)
+                }
+            }
+
+            // Subtle divider separating time range from dimensional filters
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Qt.alpha(Theme.hairline, 0.5)
+                visible: root.effectiveAgents.length > 0 || root.effectiveModels.length > 0
+            }
+
+            // Row 2: Dimensional Dropdown Filters (Agent + Model) & Active Filter Reset
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                visible: root.effectiveAgents.length > 0 || root.effectiveModels.length > 0
+
+                RowLayout {
+                    spacing: 6
+                    SymbolIcon {
+                        name: "filter_list"
+                        color: root.hasActiveFilters ? Theme.accent : Theme.inkFaint
+                        width: 16; height: 16
+                    }
+                    Label {
+                        text: "筛选"
+                        font.pixelSize: Theme.caption
+                        font.weight: Font.Medium
+                        color: Theme.inkMuted
+                    }
+                }
+
+                // Agent dropdown selector
+                AbstractButton {
+                    id: agentSelectorBtn
+                    objectName: "usageAgentSelector"
+                    readonly property bool active: root.selectedAgent !== "all"
+                    visible: root.effectiveAgents.length > 0
+                    implicitHeight: 34
+                    leftPadding: 11; rightPadding: 9
+                    hoverEnabled: true
+                    onClicked: {
+                        if (agentPopup.opened) {
+                            agentPopup.close()
+                        } else {
+                            modelPopup.close()
+                            root.openPopupBelow(agentPopup, agentSelectorBtn)
+                        }
+                    }
+                    contentItem: RowLayout {
+                        spacing: 7
+                        AgentMark {
+                            visible: agentSelectorBtn.active
+                            kind: root.selectedAgent
+                            Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                        }
+                        SymbolIcon {
+                            visible: !agentSelectorBtn.active
+                            name: "bot"
+                            color: Theme.inkMuted
+                            width: 15; height: 15
+                        }
+                        Label {
+                            text: agentSelectorBtn.active
+                                ? root.agentLabel(root.selectedAgent)
+                                : ("全部 Agent (" + root.effectiveAgents.length + ")")
+                            font.pixelSize: Theme.caption
+                            font.weight: agentSelectorBtn.active ? Font.DemiBold : Font.Medium
+                            color: agentSelectorBtn.active ? Theme.agent(root.selectedAgent) : Theme.ink
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        SymbolIcon {
+                            name: "keyboard_arrow_down"
+                            color: agentSelectorBtn.active ? Theme.accent : Theme.inkFaint
+                            width: 16; height: 16
+                        }
+                    }
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        margin: 6
+                        cornerRadius: Theme.radiusSm
+                        inset: agentPopup.opened || agentSelectorBtn.down
+                        hovered: agentSelectorBtn.hovered
+                    }
+                }
+
+                // Model dropdown selector
+                AbstractButton {
+                    id: modelSelectorBtn
+                    objectName: "usageModelSelector"
+                    readonly property bool active: root.selectedModel !== "all"
+                    visible: root.effectiveModels.length > 0
+                    implicitHeight: 34
+                    Layout.maximumWidth: 320
+                    leftPadding: 11; rightPadding: 9
+                    hoverEnabled: true
+                    onClicked: {
+                        if (modelPopup.opened) {
+                            modelPopup.close()
+                        } else {
+                            agentPopup.close()
+                            root.modelSearchQuery = ""
+                            root.openPopupBelow(modelPopup, modelSelectorBtn)
+                        }
+                    }
+                    contentItem: RowLayout {
+                        spacing: 7
+                        SymbolIcon {
+                            name: "memory"
+                            color: modelSelectorBtn.active ? Theme.accent : Theme.inkMuted
+                            width: 15; height: 15
+                        }
+                        Label {
+                            text: modelSelectorBtn.active
+                                ? root.selectedModel
+                                : ("全部模型 (" + root.effectiveModels.length + ")")
+                            font.pixelSize: Theme.caption
+                            font.weight: modelSelectorBtn.active ? Font.DemiBold : Font.Medium
+                            color: modelSelectorBtn.active ? Theme.accent : Theme.ink
+                            elide: Text.ElideMiddle
+                            Layout.maximumWidth: 240
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        SymbolIcon {
+                            name: "keyboard_arrow_down"
+                            color: modelSelectorBtn.active ? Theme.accent : Theme.inkFaint
+                            width: 16; height: 16
+                        }
+                    }
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        margin: 6
+                        cornerRadius: Theme.radiusSm
+                        inset: modelPopup.opened || modelSelectorBtn.down
+                        hovered: modelSelectorBtn.hovered
+                    }
+                }
+
+                // One-click filter reset
+                AbstractButton {
+                    id: resetFiltersBtn
+                    objectName: "usageResetFiltersButton"
+                    visible: root.hasActiveFilters
+                    implicitHeight: 32
+                    leftPadding: 10; rightPadding: 10
+                    hoverEnabled: true
+                    onClicked: root.resetFilters()
+                    contentItem: RowLayout {
+                        spacing: 4
+                        SymbolIcon {
+                            name: "close"
+                            color: Theme.accent
+                            width: 14; height: 14
+                        }
+                        Label {
+                            text: "重置筛选"
+                            font.pixelSize: Theme.caption
+                            font.weight: Font.Medium
+                            color: Theme.accent
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusSm
+                        color: resetFiltersBtn.hovered ? Qt.alpha(Theme.accent, 0.12) : "transparent"
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Label {
+                    visible: !root.hasActiveFilters
+                    text: "可点击下方表格行快速按 Agent 或模型筛选"
+                    font.pixelSize: Theme.caption
+                    color: Theme.inkFaint
+                    elide: Text.ElideRight
+                }
+            }
+        }
+    }
+
+    // Agent Selector Popup
+    Popup {
+        id: agentPopup
+        objectName: "usageAgentPopup"
+        parent: Overlay.overlay
+        width: 240
+        padding: 8
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Surface {
+            anchors.fill: parent
+            anchors.margins: -14
+            margin: 14
+            cornerRadius: Theme.radiusMd
+            floatsOverModal: true
+        }
+        contentItem: ColumnLayout {
+            spacing: 4
+
+            AbstractButton {
+                id: allAgentOption
+                objectName: "usage-agent-all"
+                readonly property bool selected: root.selectedAgent === "all"
+                Layout.fillWidth: true
+                implicitHeight: 34
+                leftPadding: 10; rightPadding: 10
+                hoverEnabled: true
+                onClicked: {
+                    agentPopup.close()
+                    root.selectAgentFilter("all")
+                }
+                background: Rectangle {
+                    radius: Theme.radiusXs
+                    color: allAgentOption.selected
+                        ? Qt.alpha(Theme.accent, 0.14)
+                        : (allAgentOption.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                }
+                contentItem: RowLayout {
+                    spacing: 8
+                    SymbolIcon { name: "bot"; color: allAgentOption.selected ? Theme.accent : Theme.inkMuted; width: 16; height: 16 }
+                    Label {
+                        text: "全部 Agent"
+                        font.pixelSize: Theme.label
+                        font.weight: allAgentOption.selected ? Font.DemiBold : Font.Normal
+                        color: allAgentOption.selected ? Theme.accent : Theme.ink
+                        Layout.fillWidth: true
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    SymbolIcon {
+                        visible: allAgentOption.selected
+                        name: "check"
+                        color: Theme.accent
+                        width: 16; height: 16
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Qt.alpha(Theme.hairline, 0.5)
+            }
+
+            Repeater {
+                model: root.effectiveAgents
+                delegate: AbstractButton {
+                    id: agentOption
+                    required property string modelData
+                    readonly property bool selected: root.selectedAgent === modelData
+                    objectName: "usage-agent-" + modelData
+                    Layout.fillWidth: true
+                    implicitHeight: 34
+                    leftPadding: 10; rightPadding: 10
+                    hoverEnabled: true
+                    onClicked: {
+                        agentPopup.close()
+                        root.selectAgentFilter(modelData)
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusXs
+                        color: agentOption.selected
+                            ? Qt.alpha(Theme.accent, 0.14)
+                            : (agentOption.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        AgentMark {
+                            kind: agentOption.modelData
+                            Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                        }
+                        Label {
+                            text: root.agentLabel(agentOption.modelData)
+                            font.pixelSize: Theme.label
+                            font.weight: agentOption.selected ? Font.DemiBold : Font.Normal
+                            color: agentOption.selected ? Theme.agent(agentOption.modelData) : Theme.ink
+                            Layout.fillWidth: true
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        SymbolIcon {
+                            visible: agentOption.selected
+                            name: "check"
+                            color: Theme.accent
+                            width: 16; height: 16
+                        }
                     }
                 }
             }
         }
+    }
 
-        Item { Layout.fillWidth: true }
-
-        Label {
-            objectName: "usageLastSyncedLabel"
-            text: root.loading ? "正在同步…" : root.formatSyncTime(root.snapshot.lastSyncedAt)
-            font.pixelSize: Theme.caption
-            color: Theme.inkMuted
+    // Model Selector Popup (with inline search across all models)
+    Popup {
+        id: modelPopup
+        objectName: "usageModelPopup"
+        parent: Overlay.overlay
+        width: 340
+        padding: 10
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        onOpened: {
+            modelSearchInput.forceActiveFocus()
         }
+        background: Surface {
+            anchors.fill: parent
+            anchors.margins: -14
+            margin: 14
+            cornerRadius: Theme.radiusMd
+            floatsOverModal: true
+        }
+        contentItem: ColumnLayout {
+            spacing: 8
 
-        AbstractButton {
-            id: infoButton
-            objectName: "usageInfoButton"
-            implicitWidth: 34; implicitHeight: 34
-            hoverEnabled: true
-            Accessible.name: "统计说明"
-            onClicked: root.infoExpanded = !root.infoExpanded
-            contentItem: Item {
-                SymbolIcon {
-                    anchors.centerIn: parent
-                    name: "info"
-                    color: root.infoExpanded || infoButton.hovered ? Theme.accent : Theme.inkMuted
-                    width: 18; height: 18
+            // Search box
+            Item {
+                Layout.fillWidth: true
+                implicitHeight: 36
+
+                Surface {
+                    anchors.fill: parent
+                    cornerRadius: Theme.radiusSm
+                    inset: true
+                    margin: 4
+                    shadowScale: 0.4
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 8
+                    spacing: 6
+
+                    SymbolIcon {
+                        name: "search"
+                        color: Theme.inkFaint
+                        width: 16; height: 16
+                    }
+
+                    TextField {
+                        id: modelSearchInput
+                        objectName: "usageModelSearchField"
+                        Layout.fillWidth: true
+                        text: root.modelSearchQuery
+                        onTextChanged: root.modelSearchQuery = text
+                        placeholderText: "搜索模型…"
+                        placeholderTextColor: Theme.inkFaint
+                        color: Theme.ink
+                        font.pixelSize: Theme.label
+                        background: null
+                        leftPadding: 0; rightPadding: 0
+                        topPadding: 4; bottomPadding: 4
+                    }
+
+                    AbstractButton {
+                        visible: root.modelSearchQuery.length > 0
+                        implicitWidth: 24; implicitHeight: 24
+                        onClicked: {
+                            root.modelSearchQuery = ""
+                            modelSearchInput.forceActiveFocus()
+                        }
+                        contentItem: Item {
+                            SymbolIcon {
+                                anchors.centerIn: parent
+                                name: "close"
+                                color: Theme.inkMuted
+                                width: 14; height: 14
+                            }
+                        }
+                        background: Item {}
+                    }
                 }
             }
-            background: Surface {
-                anchors.fill: parent
-                anchors.margins: -8
-                margin: 8
-                cornerRadius: Theme.radiusSm
-                inset: root.infoExpanded || infoButton.down
-                opacity: root.infoExpanded || infoButton.hovered ? 1 : 0
-            }
-        }
 
-        ActionButton {
-            objectName: "usageSyncButton"
-            text: root.loading ? "同步中" : "立即同步"
-            enabled: root.ready && !root.loading
-            onClicked: root.requestSync(false)
+            // "全部模型" pinned option
+            AbstractButton {
+                id: allModelOption
+                objectName: "usage-model-all"
+                readonly property bool selected: root.selectedModel === "all"
+                visible: root.modelSearchQuery.trim().length === 0
+                Layout.fillWidth: true
+                implicitHeight: 34
+                leftPadding: 10; rightPadding: 10
+                hoverEnabled: true
+                onClicked: {
+                    modelPopup.close()
+                    root.selectModelFilter("all")
+                }
+                background: Rectangle {
+                    radius: Theme.radiusXs
+                    color: allModelOption.selected
+                        ? Qt.alpha(Theme.accent, 0.14)
+                        : (allModelOption.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                }
+                contentItem: RowLayout {
+                    spacing: 8
+                    Label {
+                        text: "全部模型"
+                        font.pixelSize: Theme.label
+                        font.weight: allModelOption.selected ? Font.DemiBold : Font.Normal
+                        color: allModelOption.selected ? Theme.accent : Theme.ink
+                        Layout.fillWidth: true
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    Label {
+                        text: String(root.effectiveModels.length)
+                        font.pixelSize: Theme.caption
+                        font.features: ({ "tnum": 1 })
+                        color: Theme.inkFaint
+                    }
+                    SymbolIcon {
+                        visible: allModelOption.selected
+                        name: "check"
+                        color: Theme.accent
+                        width: 16; height: 16
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: root.modelSearchQuery.trim().length === 0
+                Layout.fillWidth: true
+                height: 1
+                color: Qt.alpha(Theme.hairline, 0.5)
+            }
+
+            Label {
+                visible: root.filteredModels.length === 0
+                text: "未找到匹配模型"
+                font.pixelSize: Theme.caption
+                color: Theme.inkMuted
+                horizontalAlignment: Text.AlignHCenter
+                Layout.fillWidth: true
+                Layout.topMargin: 12; Layout.bottomMargin: 12
+            }
+
+            ListView {
+                id: modelListView
+                visible: root.filteredModels.length > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(264, root.filteredModels.length * 36)
+                clip: true
+                spacing: 2
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                model: root.filteredModels
+                delegate: AbstractButton {
+                    id: modelOption
+                    required property string modelData
+                    readonly property bool selected: root.selectedModel === modelData
+                    objectName: "usage-model-" + modelData
+                    width: modelListView.width
+                    implicitHeight: 34
+                    leftPadding: 10; rightPadding: 10
+                    hoverEnabled: true
+                    onClicked: {
+                        modelPopup.close()
+                        root.selectModelFilter(modelData)
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusXs
+                        color: modelOption.selected
+                            ? Qt.alpha(Theme.accent, 0.14)
+                            : (modelOption.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        Label {
+                            text: modelOption.modelData
+                            font.pixelSize: Theme.caption
+                            font.weight: modelOption.selected ? Font.DemiBold : Font.Normal
+                            color: modelOption.selected ? Theme.accent : Theme.ink
+                            Layout.fillWidth: true
+                            elide: Text.ElideMiddle
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        SymbolIcon {
+                            visible: modelOption.selected
+                            name: "check"
+                            color: Theme.accent
+                            width: 16; height: 16
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -319,189 +878,11 @@ ColumnLayout {
                 ActionButton {
                     objectName: "usageForceRebuildButton"
                     text: root.loading ? "同步中" : "全量重建统计"
+                    implicitHeight: 36
+                    font.pixelSize: Theme.label
                     enabled: root.ready && !root.loading
                     onClicked: root.requestSync(true)
                 }
-            }
-        }
-    }
-
-    // Agent filter pills
-    Flow {
-        Layout.fillWidth: true
-        spacing: 8
-        visible: root.effectiveAgents.length > 0
-
-        AbstractButton {
-            id: allAgentPill
-            objectName: "usage-agent-all"
-            readonly property bool selected: root.selectedAgent === "all"
-            implicitHeight: 32
-            leftPadding: 12; rightPadding: 12
-            hoverEnabled: true
-            onClicked: {
-                if (root.selectedAgent !== "all") {
-                    root.selectedAgent = "all"
-                    root.requestLoad(false, false)
-                }
-            }
-            contentItem: Label {
-                text: "全部 Agent"
-                font.pixelSize: Theme.caption
-                font.weight: allAgentPill.selected ? Font.DemiBold : Font.Normal
-                color: allAgentPill.selected ? Theme.accent : Theme.inkMuted
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Surface {
-                anchors.fill: parent
-                anchors.margins: -6
-                margin: 6
-                cornerRadius: Theme.radiusSm
-                inset: allAgentPill.selected || allAgentPill.down
-                opacity: allAgentPill.selected || allAgentPill.hovered ? 1 : 0.55
-            }
-        }
-
-        Repeater {
-            model: root.effectiveAgents
-            delegate: AbstractButton {
-                id: agentPill
-                required property string modelData
-                readonly property bool selected: root.selectedAgent === modelData
-                objectName: "usage-agent-" + modelData
-                implicitHeight: 32
-                leftPadding: 10; rightPadding: 12
-                hoverEnabled: true
-                onClicked: {
-                    if (root.selectedAgent !== modelData) {
-                        root.selectedAgent = modelData
-                        if (root.selectedModel !== "all") {
-                            root.selectedModel = "all"
-                        }
-                        root.requestLoad(false, false)
-                    }
-                }
-                contentItem: RowLayout {
-                    spacing: 6
-                    AgentMark {
-                        kind: agentPill.modelData
-                        Layout.preferredWidth: 16
-                        Layout.preferredHeight: 16
-                    }
-                    Label {
-                        text: root.agentLabel(agentPill.modelData)
-                        font.pixelSize: Theme.caption
-                        font.weight: agentPill.selected ? Font.DemiBold : Font.Normal
-                        color: agentPill.selected ? Theme.agent(agentPill.modelData) : Theme.inkMuted
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                }
-                background: Surface {
-                    anchors.fill: parent
-                    anchors.margins: -6
-                    margin: 6
-                    cornerRadius: Theme.radiusSm
-                    inset: agentPill.selected || agentPill.down
-                    opacity: agentPill.selected || agentPill.hovered ? 1 : 0.55
-                }
-            }
-        }
-    }
-
-    // Model filter pills (collapsed to top 6 by default to avoid multi-row chip walls)
-    Flow {
-        Layout.fillWidth: true
-        spacing: 8
-        visible: root.effectiveModels.length > 0
-
-        AbstractButton {
-            id: allModelPill
-            objectName: "usage-model-all"
-            readonly property bool selected: root.selectedModel === "all"
-            implicitHeight: 30
-            leftPadding: 12; rightPadding: 12
-            hoverEnabled: true
-            onClicked: {
-                if (root.selectedModel !== "all") {
-                    root.selectedModel = "all"
-                    root.requestLoad(false, false)
-                }
-            }
-            contentItem: Label {
-                text: "全部模型"
-                font.pixelSize: Theme.caption
-                font.weight: allModelPill.selected ? Font.DemiBold : Font.Normal
-                color: allModelPill.selected ? Theme.accent : Theme.inkMuted
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Surface {
-                anchors.fill: parent
-                anchors.margins: -6
-                margin: 6
-                cornerRadius: Theme.radiusXs
-                inset: allModelPill.selected || allModelPill.down
-                opacity: allModelPill.selected || allModelPill.hovered ? 1 : 0.5
-            }
-        }
-
-        Repeater {
-            model: root.visibleModels
-            delegate: AbstractButton {
-                id: modelPill
-                required property string modelData
-                readonly property bool selected: root.selectedModel === modelData
-                objectName: "usage-model-" + modelData
-                implicitHeight: 30
-                leftPadding: 10; rightPadding: 10
-                hoverEnabled: true
-                onClicked: {
-                    if (root.selectedModel !== modelData) {
-                        root.selectedModel = modelData
-                        root.requestLoad(false, false)
-                    }
-                }
-                contentItem: Label {
-                    text: modelPill.modelData
-                    font.pixelSize: Theme.caption
-                    font.weight: modelPill.selected ? Font.DemiBold : Font.Normal
-                    color: modelPill.selected ? Theme.accent : Theme.inkMuted
-                    verticalAlignment: Text.AlignVCenter
-                }
-                background: Surface {
-                    anchors.fill: parent
-                    anchors.margins: -6
-                    margin: 6
-                    cornerRadius: Theme.radiusXs
-                    inset: modelPill.selected || modelPill.down
-                    opacity: modelPill.selected || modelPill.hovered ? 1 : 0.5
-                }
-            }
-        }
-
-        AbstractButton {
-            id: moreModelsPill
-            objectName: "usageToggleModels"
-            visible: root.effectiveModels.length > root.collapsedModelLimit
-            implicitHeight: 30
-            leftPadding: 10; rightPadding: 10
-            hoverEnabled: true
-            onClicked: root.modelsExpanded = !root.modelsExpanded
-            contentItem: Label {
-                text: root.modelsExpanded
-                    ? "收起"
-                    : ("+" + (root.effectiveModels.length - root.visibleModels.length) + " 个模型")
-                font.pixelSize: Theme.caption
-                font.weight: Font.Medium
-                color: Theme.accent
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Surface {
-                anchors.fill: parent
-                anchors.margins: -6
-                margin: 6
-                cornerRadius: Theme.radiusXs
-                inset: moreModelsPill.down
-                opacity: moreModelsPill.hovered || root.modelsExpanded ? 1 : 0.65
             }
         }
     }
@@ -526,6 +907,8 @@ ColumnLayout {
             }
             ActionButton {
                 text: "关闭"
+                implicitHeight: 36
+                font.pixelSize: Theme.label
                 onClicked: if (root.controller) root.controller.clearTokenUsageError()
             }
         }
@@ -557,6 +940,7 @@ ColumnLayout {
                         contentItem: Label {
                             text: root.tokenBreakdownExpanded ? "收起" : "分项"
                             font.pixelSize: Theme.caption
+                            font.weight: Font.Medium
                             color: Theme.accent
                         }
                     }
@@ -566,11 +950,13 @@ ColumnLayout {
                     text: root.formatTokens(root.summary.totalTokens)
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
+                    font.features: ({ "tnum": 1 })
                     color: Theme.ink
                 }
                 Label {
                     text: "输入 " + root.formatTokens(root.summary.inputTokens) + " · 输出 " + root.formatTokens(root.summary.outputTokens)
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -595,6 +981,7 @@ ColumnLayout {
                     )
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
+                    font.features: ({ "tnum": 1 })
                     color: Theme.ink
                 }
                 Label {
@@ -602,6 +989,7 @@ ColumnLayout {
                         ? ("含 " + Number(root.summary.unpricedRequests) + " 条未定价")
                         : "按内置单价估算"
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -623,11 +1011,13 @@ ColumnLayout {
                     text: String(Number(root.summary.requestCount || 0))
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
+                    font.features: ({ "tnum": 1 })
                     color: Theme.ink
                 }
                 Label {
                     text: root.byAgentRows.length > 0 ? (root.byAgentRows.length + " 个活跃 Agent") : "暂无记录"
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -649,11 +1039,13 @@ ColumnLayout {
                     text: root.formatPercent(root.summary.cacheHitRate)
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
+                    font.features: ({ "tnum": 1 })
                     color: Theme.success
                 }
                 Label {
                     text: "命中 " + root.formatTokens(root.summary.cacheReadTokens) + " · 写入 " + root.formatTokens(root.summary.cacheCreationTokens)
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -667,35 +1059,78 @@ ColumnLayout {
         visible: root.tokenBreakdownExpanded
         Layout.fillWidth: true
         contentWidth: availableWidth
-        contentHeight: breakdownGrid.implicitHeight
-        GridLayout {
-            id: breakdownGrid
+        contentHeight: breakdownCol.implicitHeight
+        ColumnLayout {
+            id: breakdownCol
             width: parent.width
-            columns: 4
-            columnSpacing: 16
-            ColumnLayout {
+            spacing: 12
+
+            // Proportional 4-segment bar
+            Rectangle {
+                readonly property real total: Math.max(1, Number(root.summary.totalTokens || 0))
+                readonly property real inputRatio: Number(root.summary.inputTokens || 0) / total
+                readonly property real outputRatio: Number(root.summary.outputTokens || 0) / total
+                readonly property real cacheReadRatio: Number(root.summary.cacheReadTokens || 0) / total
+                readonly property real cacheWriteRatio: Number(root.summary.cacheCreationTokens || 0) / total
                 Layout.fillWidth: true
-                spacing: 4
-                Label { text: "新增输入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
-                Label { text: root.formatTokens(root.summary.inputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                height: 8
+                radius: 4
+                color: Qt.alpha(Theme.hairline, 0.5)
+                clip: true
+
+                Row {
+                    anchors.fill: parent
+                    Rectangle { width: parent.width * parent.parent.inputRatio; height: parent.height; color: Theme.accent }
+                    Rectangle { width: parent.width * parent.parent.outputRatio; height: parent.height; color: Theme.warning }
+                    Rectangle { width: parent.width * parent.parent.cacheReadRatio; height: parent.height; color: Theme.success }
+                    Rectangle { width: parent.width * parent.parent.cacheWriteRatio; height: parent.height; color: Qt.alpha(Theme.accent, 0.45) }
+                }
             }
-            ColumnLayout {
+
+            GridLayout {
                 Layout.fillWidth: true
-                spacing: 4
-                Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
-                Label { text: root.formatTokens(root.summary.outputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
-            }
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 4
-                Label { text: "缓存读取"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
-                Label { text: root.formatTokens(root.summary.cacheReadTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.success }
-            }
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 4
-                Label { text: "缓存写入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
-                Label { text: root.formatTokens(root.summary.cacheCreationTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
+                columns: 4
+                columnSpacing: 16
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    RowLayout {
+                        spacing: 6
+                        Rectangle { width: 8; height: 8; radius: 4; color: Theme.accent }
+                        Label { text: "新增输入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
+                    }
+                    Label { text: root.formatTokens(root.summary.inputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    RowLayout {
+                        spacing: 6
+                        Rectangle { width: 8; height: 8; radius: 4; color: Theme.warning }
+                        Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
+                    }
+                    Label { text: root.formatTokens(root.summary.outputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    RowLayout {
+                        spacing: 6
+                        Rectangle { width: 8; height: 8; radius: 4; color: Theme.success }
+                        Label { text: "缓存读取"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
+                    }
+                    Label { text: root.formatTokens(root.summary.cacheReadTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.success }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+                    RowLayout {
+                        spacing: 6
+                        Rectangle { width: 8; height: 8; radius: 4; color: Qt.alpha(Theme.accent, 0.45) }
+                        Label { text: "缓存写入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
+                    }
+                    Label { text: root.formatTokens(root.summary.cacheCreationTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink }
+                }
             }
         }
     }
@@ -719,41 +1154,60 @@ ColumnLayout {
                         ? root.trendReadout(root.trendPoints[root.hoveredTrendIndex])
                         : (root.snapshot.trendGranularity === "hour" ? "按小时统计" : "按天统计")
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
-                RowLayout {
-                    spacing: 4
-                    Repeater {
-                        model: [
-                            { id: "tokens", label: "Tokens" },
-                            { id: "cost", label: "费用" },
-                            { id: "requests", label: "请求" }
-                        ]
-                        delegate: AbstractButton {
-                            id: metricBtn
-                            required property var modelData
-                            readonly property bool selected: root.trendMetric === modelData.id
-                            objectName: "usage-metric-" + modelData.id
-                            implicitHeight: 28
-                            leftPadding: 10; rightPadding: 10
-                            hoverEnabled: true
-                            onClicked: root.trendMetric = modelData.id
-                            contentItem: Label {
-                                text: metricBtn.modelData.label
-                                font.pixelSize: Theme.caption
-                                font.weight: metricBtn.selected ? Font.DemiBold : Font.Normal
-                                color: metricBtn.selected ? Theme.accent : Theme.inkMuted
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                            background: Surface {
-                                anchors.fill: parent
-                                anchors.margins: -6
-                                margin: 6
-                                cornerRadius: Theme.radiusXs
-                                inset: metricBtn.selected || metricBtn.down
-                                opacity: metricBtn.selected || metricBtn.hovered ? 1 : 0.45
+
+                // Inset segmented track for metric switch
+                Item {
+                    implicitWidth: metricRow.implicitWidth + 8
+                    implicitHeight: 34
+
+                    Surface {
+                        anchors.fill: parent
+                        cornerRadius: 17
+                        inset: true
+                        margin: 4
+                        shadowScale: 0.4
+                    }
+
+                    Row {
+                        id: metricRow
+                        anchors.centerIn: parent
+                        spacing: 2
+                        Repeater {
+                            model: [
+                                { id: "tokens", label: "Tokens" },
+                                { id: "cost", label: "费用" },
+                                { id: "requests", label: "请求" }
+                            ]
+                            delegate: AbstractButton {
+                                id: metricBtn
+                                required property var modelData
+                                readonly property bool selected: root.trendMetric === modelData.id
+                                objectName: "usage-metric-" + modelData.id
+                                implicitHeight: 26
+                                implicitWidth: Math.max(48, metricLbl.implicitWidth + 18)
+                                hoverEnabled: true
+                                onClicked: root.trendMetric = modelData.id
+                                background: Rectangle {
+                                    radius: 13
+                                    color: metricBtn.selected
+                                        ? Theme.accent
+                                        : (metricBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                }
+                                contentItem: Label {
+                                    id: metricLbl
+                                    text: metricBtn.modelData.label
+                                    font.pixelSize: Theme.caption
+                                    font.weight: metricBtn.selected ? Font.DemiBold : Font.Medium
+                                    color: metricBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
                             }
                         }
                     }
@@ -840,6 +1294,7 @@ ColumnLayout {
                         visible: count > 0 && (index === count - 1 || (index % stride === 0 && (count - 1 - index) >= minEndGap))
                         text: index < count ? String((root.trendPoints[index] && root.trendPoints[index].label) || "") : ""
                         font.pixelSize: Theme.caption
+                        font.features: ({ "tnum": 1 })
                         color: Theme.inkMuted
                         x: Math.max(0, Math.min(trendCanvas.width - implicitWidth, 8 + index * slotW + slotW / 2 - implicitWidth / 2))
                         y: trendCanvas.height - implicitHeight - 2
@@ -891,6 +1346,7 @@ ColumnLayout {
                         ? root.heatReadout(root.heatmapCells[root.hoveredHeatIndex])
                         : "近 24 周每日用量"
                     font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
                     color: Theme.inkMuted
                     Layout.fillWidth: true
                     elide: Text.ElideRight
@@ -1002,47 +1458,77 @@ ColumnLayout {
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
-                Repeater {
-                    model: [
-                        { id: "agent", label: "按 Agent" },
-                        { id: "model", label: "按模型" },
-                        { id: "requests", label: "最近请求" }
-                    ]
-                    delegate: AbstractButton {
-                        id: detailBtn
-                        required property var modelData
-                        readonly property bool selected: root.detailTab === modelData.id
-                        objectName: "usage-tab-" + modelData.id
-                        implicitHeight: 32
-                        leftPadding: 12; rightPadding: 12
-                        hoverEnabled: true
-                        onClicked: root.detailTab = modelData.id
-                        contentItem: Label {
-                            text: detailBtn.modelData.label
-                            font.pixelSize: Theme.label
-                            font.weight: detailBtn.selected ? Font.DemiBold : Font.Normal
-                            color: detailBtn.selected ? Theme.accent : Theme.inkMuted
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Surface {
-                            anchors.fill: parent
-                            anchors.margins: -6
-                            margin: 6
-                            cornerRadius: Theme.radiusSm
-                            inset: detailBtn.selected || detailBtn.down
-                            opacity: detailBtn.selected || detailBtn.hovered ? 1 : 0.5
+                spacing: 10
+
+                // Inset segmented track for detail tabs
+                Item {
+                    implicitWidth: detailTabRow.implicitWidth + 8
+                    implicitHeight: 36
+
+                    Surface {
+                        anchors.fill: parent
+                        cornerRadius: 18
+                        inset: true
+                        margin: 4
+                        shadowScale: 0.4
+                    }
+
+                    Row {
+                        id: detailTabRow
+                        anchors.centerIn: parent
+                        spacing: 2
+                        Repeater {
+                            model: [
+                                { id: "agent", label: "按 Agent" },
+                                { id: "model", label: "按模型" },
+                                { id: "requests", label: "最近请求" }
+                            ]
+                            delegate: AbstractButton {
+                                id: detailBtn
+                                required property var modelData
+                                readonly property bool selected: root.detailTab === modelData.id
+                                objectName: "usage-tab-" + modelData.id
+                                implicitHeight: 28
+                                implicitWidth: Math.max(68, detailTabLbl.implicitWidth + 22)
+                                hoverEnabled: true
+                                onClicked: root.detailTab = modelData.id
+                                background: Rectangle {
+                                    radius: 14
+                                    color: detailBtn.selected
+                                        ? Theme.accent
+                                        : (detailBtn.hovered ? Qt.alpha(Theme.ink, 0.06) : "transparent")
+                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                }
+                                contentItem: Label {
+                                    id: detailTabLbl
+                                    text: detailBtn.modelData.label
+                                    font.pixelSize: Theme.caption
+                                    font.weight: detailBtn.selected ? Font.DemiBold : Font.Medium
+                                    color: detailBtn.selected ? root.onAccentColor : Theme.inkMuted
+                                    verticalAlignment: Text.AlignVCenter
+                                    horizontalAlignment: Text.AlignHCenter
+                                }
+                            }
                         }
                     }
                 }
+
                 Item { Layout.fillWidth: true }
+
+                Label {
+                    visible: (root.detailTab === "agent" && root.byAgentRows.length > 0)
+                        || (root.detailTab === "model" && root.byModelRows.length > 0)
+                    text: root.detailTab === "agent" ? "点击行按 Agent 筛选" : "点击行按模型筛选"
+                    font.pixelSize: Theme.caption
+                    color: Theme.inkFaint
+                }
             }
 
             // Tab 1: By Agent
             ColumnLayout {
                 visible: root.detailTab === "agent"
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 4
 
                 Label {
                     visible: root.byAgentRows.length === 0
@@ -1055,6 +1541,8 @@ ColumnLayout {
                 RowLayout {
                     visible: root.byAgentRows.length > 0
                     Layout.fillWidth: true
+                    Layout.leftMargin: 8; Layout.rightMargin: 8
+                    Layout.bottomMargin: 4
                     spacing: 8
                     Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.fillWidth: true }
                     Label { text: "请求"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
@@ -1069,37 +1557,53 @@ ColumnLayout {
                     model: root.byAgentRows
                     delegate: ColumnLayout {
                         required property var modelData
+                        readonly property bool isFiltered: root.selectedAgent === modelData.agentKind
                         Layout.fillWidth: true
-                        spacing: 6
-                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.55) }
-                        RowLayout {
+                        spacing: 2
+                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.5) }
+                        AbstractButton {
+                            id: agentRowBtn
+                            objectName: "usage-row-agent-" + modelData.agentKind
                             Layout.fillWidth: true
-                            spacing: 8
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-                                AgentMark { kind: modelData.agentKind; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
-                                Label {
-                                    text: root.agentLabel(modelData.agentKind)
-                                    font.pixelSize: Theme.label
-                                    font.weight: Font.Medium
-                                    color: Theme.ink
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
+                            implicitHeight: 36
+                            leftPadding: 8; rightPadding: 8
+                            hoverEnabled: true
+                            onClicked: root.selectAgentFilter(isFiltered ? "all" : modelData.agentKind)
+                            background: Rectangle {
+                                radius: Theme.radiusXs
+                                color: isFiltered
+                                    ? Qt.alpha(Theme.accent, 0.12)
+                                    : (agentRowBtn.hovered ? Qt.alpha(Theme.ink, 0.05) : "transparent")
                             }
-                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
-                            Label {
-                                objectName: "usage-agent-cost-" + modelData.agentKind
-                                text: root.formatCost(modelData.costUsd, modelData.priced)
-                                font.pixelSize: Theme.label
-                                color: modelData.priced === false ? Theme.inkFaint : Theme.ink
-                                Layout.preferredWidth: 88
-                                horizontalAlignment: Text.AlignRight
+                            contentItem: RowLayout {
+                                spacing: 8
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    AgentMark { kind: modelData.agentKind; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
+                                    Label {
+                                        text: root.agentLabel(modelData.agentKind)
+                                        font.pixelSize: Theme.label
+                                        font.weight: isFiltered ? Font.DemiBold : Font.Medium
+                                        color: isFiltered ? Theme.agent(modelData.agentKind) : Theme.ink
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+                                Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
+                                Label {
+                                    objectName: "usage-agent-cost-" + modelData.agentKind
+                                    text: root.formatCost(modelData.costUsd, modelData.priced)
+                                    font.pixelSize: Theme.label
+                                    font.features: ({ "tnum": 1 })
+                                    color: modelData.priced === false ? Theme.inkFaint : Theme.ink
+                                    Layout.preferredWidth: 88
+                                    horizontalAlignment: Text.AlignRight
+                                }
                             }
                         }
                     }
@@ -1110,7 +1614,7 @@ ColumnLayout {
             ColumnLayout {
                 visible: root.detailTab === "model"
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 4
 
                 Label {
                     visible: root.byModelRows.length === 0
@@ -1123,6 +1627,8 @@ ColumnLayout {
                 RowLayout {
                     visible: root.byModelRows.length > 0
                     Layout.fillWidth: true
+                    Layout.leftMargin: 8; Layout.rightMargin: 8
+                    Layout.bottomMargin: 4
                     spacing: 8
                     Label { text: "模型"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.fillWidth: true }
                     Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 110 }
@@ -1136,31 +1642,47 @@ ColumnLayout {
                     model: root.byModelRows
                     delegate: ColumnLayout {
                         required property var modelData
+                        readonly property string modelId: String(modelData.model || "unknown")
+                        readonly property bool isFiltered: root.selectedModel === modelId
                         Layout.fillWidth: true
-                        spacing: 6
-                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.55) }
-                        RowLayout {
+                        spacing: 2
+                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.5) }
+                        AbstractButton {
+                            id: modelRowBtn
+                            objectName: "usage-row-model-" + modelId
                             Layout.fillWidth: true
-                            spacing: 8
-                            Label {
-                                text: String(modelData.model || "unknown")
-                                font.pixelSize: Theme.label
-                                font.weight: Font.Medium
-                                color: Theme.ink
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
+                            implicitHeight: 36
+                            leftPadding: 8; rightPadding: 8
+                            hoverEnabled: true
+                            onClicked: root.selectModelFilter(isFiltered ? "all" : modelId)
+                            background: Rectangle {
+                                radius: Theme.radiusXs
+                                color: isFiltered
+                                    ? Qt.alpha(Theme.accent, 0.12)
+                                    : (modelRowBtn.hovered ? Qt.alpha(Theme.ink, 0.05) : "transparent")
                             }
-                            Label {
-                                text: root.agentLabel(modelData.agentKind)
-                                font.pixelSize: Theme.caption
-                                color: Theme.agent(modelData.agentKind)
-                                elide: Text.ElideRight
-                                Layout.preferredWidth: 110
+                            contentItem: RowLayout {
+                                spacing: 8
+                                Label {
+                                    text: modelId
+                                    font.pixelSize: Theme.label
+                                    font.weight: isFiltered ? Font.DemiBold : Font.Medium
+                                    color: isFiltered ? Theme.accent : Theme.ink
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                                Label {
+                                    text: root.agentLabel(modelData.agentKind)
+                                    font.pixelSize: Theme.caption
+                                    color: Theme.agent(modelData.agentKind)
+                                    elide: Text.ElideRight
+                                    Layout.preferredWidth: 110
+                                }
+                                Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; font.features: ({ "tnum": 1 }); color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                                Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.label; font.features: ({ "tnum": 1 }); color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                             }
-                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.label; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                         }
                     }
                 }
@@ -1170,7 +1692,7 @@ ColumnLayout {
             ColumnLayout {
                 visible: root.detailTab === "requests"
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 6
 
                 Label {
                     visible: root.recentRows.length === 0
@@ -1183,6 +1705,7 @@ ColumnLayout {
                 RowLayout {
                     visible: root.recentRows.length > 0
                     Layout.fillWidth: true
+                    Layout.leftMargin: 8; Layout.rightMargin: 8
                     spacing: 8
                     Label { text: "时间"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 100 }
                     Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 100 }
@@ -1199,17 +1722,18 @@ ColumnLayout {
                         required property var modelData
                         Layout.fillWidth: true
                         spacing: 6
-                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.55) }
+                        Rectangle { Layout.fillWidth: true; height: 1; color: Qt.alpha(Theme.hairline, 0.5) }
                         RowLayout {
                             Layout.fillWidth: true
+                            Layout.leftMargin: 8; Layout.rightMargin: 8
                             spacing: 8
-                            Label { text: root.formatRequestTime(modelData.timestampMs); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 100 }
+                            Label { text: root.formatRequestTime(modelData.timestampMs); font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 100 }
                             Label { text: root.agentLabel(modelData.agentKind); font.pixelSize: Theme.caption; color: Theme.agent(modelData.agentKind); elide: Text.ElideRight; Layout.preferredWidth: 100 }
                             Label { text: String(modelData.model || "unknown"); font.pixelSize: Theme.caption; color: Theme.ink; elide: Text.ElideRight; Layout.fillWidth: true }
-                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.cacheReadTokens); font.pixelSize: Theme.caption; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.caption; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 84; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.cacheReadTokens); font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.caption; font.features: ({ "tnum": 1 }); color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 84; horizontalAlignment: Text.AlignRight }
                         }
                     }
                 }
