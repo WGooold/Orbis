@@ -359,6 +359,7 @@ public:
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
+    Q_INVOKABLE void checkAgentUpdatesIfStale();
     Q_INVOKABLE void updateHost();
     Q_INVOKABLE void confirmHostUpdate();
     Q_INVOKABLE void dismissHostUpdatePrompt();
@@ -637,6 +638,8 @@ private:
     QString m_updateVersion, m_updateInstallerUrl, m_updateChecksumUrl, m_notifiedUpdateVersion;
     qint64 m_lastUpdateCheckAt = 0;
     int m_updateCheckTicks = 0;
+    qint64 m_lastAgentUpdateCheckAt = 0;
+    int m_agentUpdateCheckTicks = 0;
     bool m_updateCheckPending = false;
     bool m_hostUpdatePromptVisible = false;
     bool m_hostUpdatePromptDismissed = false;

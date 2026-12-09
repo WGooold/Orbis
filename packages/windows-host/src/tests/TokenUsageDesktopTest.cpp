@@ -26,11 +26,21 @@ QQuickItem *findVisualItem(QQuickItem *root, const QString &name) {
     }
     return nullptr;
 }
+
+QQuickItem *findButtonWithText(QQuickItem *root, const QString &text) {
+    if (!root) return nullptr;
+    if (root->inherits("QQuickAbstractButton") && root->property("text").toString() == text) return root;
+    for (auto *child : root->childItems()) {
+        if (auto *match = findButtonWithText(child, text)) return match;
+    }
+    return nullptr;
+}
 }
 
 /**
- * Verifies the desktop Host Token Usage page (ADR-0108):
- * - Sidebar entry page-button-9 ("用量") opens TokenUsagePane cleanly with zero QML warnings.
+ * Verifies the desktop Host Token Usage subpage under Agent (ADR-0108) & automatic Agent update checks:
+ * - Token Usage is removed from the main sidebar (no page-button-9) and reached via Agent's "用量统计" shortcut.
+ * - Manual "检查更新" button is removed from Agent page in favor of automatic stale/periodic/focus update checks.
  * - Real Node desktop-bridge usage.read / usage.sync scans synthetic local session logs,
  *   supports 14d range, model filtering, unpriced agent display, non-ghosted active agent pills,
  *   and preserves filter/tab state across page switches.
@@ -158,12 +168,42 @@ private slots:
 
         QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
 
-        // Navigate to page 9 ("用量")
-        auto *usageNavBtn = findVisualItem(window->contentItem(), "page-button-9");
-        QVERIFY2(usageNavBtn && usageNavBtn->isVisible(), "Sidebar button page-button-9 ('用量') must be visible");
+        // Verify page-button-9 is removed from the left sidebar
+        QVERIFY2(findVisualItem(window->contentItem(), "page-button-9") == nullptr,
+                 "Token Usage must be a subpage under Agent, not a top-level sidebar button");
+
+        // Wait for initial startup agent detection to settle so we can test stale-based auto check deterministically
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.activityKinds().contains("agents") && !controller.claudeLatestChecking(), 15000);
+        QVERIFY(controller.m_lastAgentUpdateCheckAt > 0);
+        const qint64 initialCheckAt = controller.m_lastAgentUpdateCheckAt;
+
+        // Navigate to page 2 ("Agent")
+        auto *agentNavBtn = findVisualItem(window->contentItem(), "page-button-2");
+        QVERIFY2(agentNavBtn && agentNavBtn->isVisible(), "Sidebar button page-button-2 ('Agent') must be visible");
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-                          usageNavBtn->mapToScene(usageNavBtn->boundingRect().center()).toPoint());
+                          agentNavBtn->mapToScene(agentNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 2);
+
+        // Manual "检查更新" button must be gone; fresh check timestamp must not trigger duplicate check
+        QVERIFY2(findButtonWithText(window->contentItem(), QStringLiteral("检查更新")) == nullptr,
+                 "Manual '检查更新' button must be removed from Agent page");
+        QCOMPARE(controller.m_lastAgentUpdateCheckAt, initialCheckAt);
+
+        // Aging m_lastAgentUpdateCheckAt past 30 min automatically triggers background detect(checkLatest=true)
+        const qint64 staleTs = QDateTime::currentMSecsSinceEpoch() - 31LL * 60 * 1000;
+        controller.m_lastAgentUpdateCheckAt = staleTs;
+        controller.checkAgentUpdatesIfStale();
+        QVERIFY2(controller.m_lastAgentUpdateCheckAt > staleTs,
+                 "Stale Agent update timestamp must automatically trigger background update detection");
+
+        // Enter Token Usage subpage via Agent page's "用量统计" shortcut
+        auto *usageShortcutBtn = findVisualItem(window->contentItem(), "openTokenUsageShortcut");
+        QVERIFY2(usageShortcutBtn && usageShortcutBtn->isVisible() && usageShortcutBtn->isEnabled(),
+                 "Agent page must expose enabled '用量统计' shortcut button");
+        QVERIFY(QMetaObject::invokeMethod(usageShortcutBtn, "clicked"));
         QTRY_COMPARE(window->property("page").toInt(), 9);
+        QVERIFY2(agentNavBtn->property("navSelected").toBool(),
+                 "Sidebar 'Agent' item must stay highlighted while inside Token Usage subpage");
 
         auto *pane = findVisualItem(window->contentItem(), "tokenUsagePane");
         QTRY_VERIFY_WITH_TIMEOUT(pane && pane->isVisible(), 5000);
@@ -247,15 +287,15 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(modelTab, "clicked"));
         QCOMPARE(pane->property("detailTab").toString(), QStringLiteral("model"));
 
-        // Switch away to page 0 ("概览") and back to page 9 ("用量") -> state must be preserved
-        auto *overviewBtn = findVisualItem(window->contentItem(), "page-button-0");
-        QVERIFY(overviewBtn);
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-                          overviewBtn->mapToScene(overviewBtn->boundingRect().center()).toPoint());
-        QTRY_COMPARE(window->property("page").toInt(), 0);
+        // Return to Agent page via header "返回 Agent" button and re-enter "用量统计" -> state must be preserved
+        auto *backToAgentBtn = findVisualItem(window->contentItem(), "usageBackToAgent");
+        QVERIFY2(backToAgentBtn && backToAgentBtn->isVisible(), "Header '返回 Agent' button must be visible on Token Usage subpage");
+        QVERIFY(QMetaObject::invokeMethod(backToAgentBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 2);
 
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-                          usageNavBtn->mapToScene(usageNavBtn->boundingRect().center()).toPoint());
+        auto *reopenUsageBtn = findVisualItem(window->contentItem(), "openTokenUsageShortcut");
+        QVERIFY(reopenUsageBtn && reopenUsageBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(reopenUsageBtn, "clicked"));
         QTRY_COMPARE(window->property("page").toInt(), 9);
 
         auto *restoredPane = findVisualItem(window->contentItem(), "tokenUsagePane");

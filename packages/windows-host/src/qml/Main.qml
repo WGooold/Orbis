@@ -38,9 +38,9 @@ ApplicationWindow {
     property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "工作区", "Bot", "用量"]
     // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
     // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口；
-    // 扩展（Skill 与 MCP）收归 Agent 二级页，page 6 保留由 Agent 页入口进入。
-    property var sidebarPageOrder: [0, 1, 2, 7, 9]
-    readonly property int sidebarActivePage: window.page === 6 ? 2 : window.page === 5 ? 0 : window.page
+    // 扩展（Skill 与 MCP）与用量统计收归 Agent 二级页，page 6 / page 9 保留由 Agent 页入口进入。
+    property var sidebarPageOrder: [0, 1, 2, 7]
+    readonly property int sidebarActivePage: (window.page === 6 || window.page === 9) ? 2 : window.page === 5 ? 0 : window.page
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
@@ -944,7 +944,7 @@ ApplicationWindow {
     }
     property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } }
+    function selectPage(index) { if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.refreshSharedWorkspaces(); else if (index === 8) host.loadBot(); else if (index === 9) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1911,6 +1911,13 @@ ApplicationWindow {
                         id: extensionsBackToAgent
                         objectName: "extensionsBackToAgent"
                         visible: window.page === 6
+                        text: "返回 Agent"
+                        onClicked: window.selectPage(2)
+                    }
+                    ActionButton {
+                        id: usageBackToAgent
+                        objectName: "usageBackToAgent"
+                        visible: window.page === 9
                         text: "返回 Agent"
                         onClicked: window.selectPage(2)
                     }
@@ -2963,8 +2970,8 @@ ApplicationWindow {
                                 ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
+                            ActionButton { objectName: "openTokenUsageShortcut"; text: "用量统计"; symbol: "bar_chart"; enabled: host.bridgeReady; onClicked: window.selectPage(9) }
                             ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(6) }
-                            ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent && !host.agentInstalling; onClicked: window.showAgentBatch() }
                         }
                         Hint { visible: host.bridgeReady && !window.agentRows.length; text: "无法读取 Agent 设置，请检查 Host 状态目录后重启 Host。"; Layout.fillWidth: true }
@@ -3104,12 +3111,19 @@ ApplicationWindow {
                                                     font.pixelSize: Theme.label
                                                 }
                                                 Label {
+                                                    id: detailVersionStateLabel
                                                     objectName: "agentDetailVersionState"
+                                                    readonly property bool canRecheck: !window.detailVersionMeta.checking && host.bridgeReady && !host.agentInstalling && window.activityKinds.indexOf("agents") < 0
                                                     visible: window.detailPowered && window.detailVersionMeta.managed
                                                         && (window.detailVersionMeta.checking || window.detailVersionMeta.upToDate)
                                                     text: window.detailVersionMeta.checking ? "· 检查更新中" : "· 已是最新"
-                                                    color: Theme.inkFaint
+                                                    color: detailVersionHover.hovered && canRecheck ? Theme.inkMuted : Theme.inkFaint
                                                     font.pixelSize: Theme.label
+                                                    ToolTip.visible: detailVersionHover.hovered && canRecheck
+                                                    ToolTip.delay: 350
+                                                    ToolTip.text: "后台自动检测更新 · 点击立即复查"
+                                                    HoverHandler { id: detailVersionHover; cursorShape: detailVersionStateLabel.canRecheck ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                    TapHandler { enabled: detailVersionStateLabel.canRecheck; onTapped: host.detectAgents(true) }
                                                 }
                                                 Item { Layout.fillWidth: true }
                                             }

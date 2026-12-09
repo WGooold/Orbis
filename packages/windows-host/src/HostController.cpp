@@ -68,6 +68,9 @@ static constexpr qint64 kGitHubStarNagCooldownMs = 3LL * 24 * 60 * 60 * 1000;
 static constexpr int kHostUpdateAutoCheckIntervalTicks = 4 * 60 * 60;
 static constexpr qint64 kHostUpdateStaleCheckMs = 30LL * 60 * 1000;
 static constexpr qint64 kHostUpdateNagCooldownMs = 24LL * 60 * 60 * 1000;
+static constexpr int kAgentUpdateAutoCheckIntervalTicks = 2 * 60 * 60;
+static constexpr qint64 kAgentUpdateStaleCheckMs = 30LL * 60 * 1000;
+static constexpr qint64 kAgentUpdateRetryCooldownMs = 5LL * 60 * 1000;
 
 #ifdef Q_OS_MACOS
 static QString resolveWritableMacBundlePath(const QString &executablePath) {
@@ -448,6 +451,10 @@ void HostController::tick() {
         m_updateCheckTicks = 0;
         checkUpdatesInternal(false);
     }
+    if (!m_qaMode && !m_shutdown && !m_exiting && !m_updating && ++m_agentUpdateCheckTicks >= kAgentUpdateAutoCheckIntervalTicks) {
+        m_agentUpdateCheckTicks = 0;
+        checkAgentUpdatesIfStale();
+    }
 }
 void HostController::setCooldown(int seconds) {
     if (m_cooldown == seconds) return;
@@ -539,6 +546,7 @@ void HostController::finishBridge(int code) {
     m_claudeVersion.clear(); m_claudeMinimumVersion.clear(); m_claudeVersionError.clear();
     m_claudeLatestVersion.clear(); m_claudeLatestError.clear();
     m_claudeLatestChecking = false; m_claudeUpdateAvailable = false;
+    m_lastAgentUpdateCheckAt = 0; m_agentUpdateCheckTicks = 0;
     if (agentInstalling()) m_agentInstallStage = "error";
     clearDownload();
     if (std::exchange(m_finishExitAfterDrain, false)) {
@@ -1759,7 +1767,11 @@ void HostController::revoke(const QString &deviceId) { command("revoke", {{"devi
 void HostController::renameDevice(const QString &deviceId, const QString &label) { command("renameDevice", {{"deviceId", deviceId}, {"label", label}}); }
 void HostController::detectAgents(bool checkLatest) {
     auto params = agentSettings(); params.insert("checkLatest", checkLatest);
-    command("detect", params, [this](const QJsonValue &value) { m_agents = value.toArray().toVariantList(); emit changed(); });
+    const int id = command("detect", params, [this](const QJsonValue &value) { m_agents = value.toArray().toVariantList(); emit changed(); });
+    if (checkLatest && id >= 0) {
+        m_lastAgentUpdateCheckAt = QDateTime::currentMSecsSinceEpoch();
+        m_agentUpdateCheckTicks = 0;
+    }
 }
 void HostController::updateAgent(const QString &kind) {
     if (!m_bridgeReady || agentInstalling()) return;
@@ -2381,7 +2393,25 @@ void HostController::exportDiagnostics() {
     if (file.open(QIODevice::WriteOnly) && file.write(diagnostics().toUtf8()) >= 0 && file.commit()) setMessage("诊断信息已导出"); else setMessage("无法写入诊断文件");
 }
 void HostController::checkUpdates() { checkUpdatesInternal(true); }
+void HostController::checkAgentUpdatesIfStale() {
+    if (m_qaMode || m_shutdown || m_exiting || m_updating || !m_bridgeReady || m_bridge.state() != QProcess::Running) return;
+    if (agentInstalling() || m_claudeLatestChecking || activityKinds().contains("agents")) return;
+    bool hadLookupError = !m_claudeLatestError.isEmpty();
+    if (!hadLookupError) {
+        for (const auto &entry : m_agents) {
+            if (!entry.toMap().value("latestError").toString().isEmpty()) {
+                hadLookupError = true;
+                break;
+            }
+        }
+    }
+    const qint64 threshold = hadLookupError ? kAgentUpdateRetryCooldownMs : kAgentUpdateStaleCheckMs;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastAgentUpdateCheckAt > 0 && (now - m_lastAgentUpdateCheckAt) < threshold) return;
+    detectAgents(true);
+}
 void HostController::checkUpdatesIfStale() {
+    checkAgentUpdatesIfStale();
     if (m_qaMode || m_shutdown || m_exiting || m_updating || m_updateCheckPending) return;
     const auto now = QDateTime::currentMSecsSinceEpoch();
     if (m_lastUpdateCheckAt > 0 && now - m_lastUpdateCheckAt < kHostUpdateStaleCheckMs) return;
