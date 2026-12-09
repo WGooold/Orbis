@@ -31,14 +31,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -54,12 +52,17 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +90,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -99,10 +103,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -111,27 +118,19 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.util.Locale
 
+const val SHARED_WORKSPACE_DRIVES_PATH = ":drives:"
+
 data class SharedWorkspaceRootUi(
-    val id: String,
+    val kind: String,
     val name: String,
     val path: String,
-    val enabled: Boolean = true,
-    val readOnly: Boolean,
-    val available: Boolean,
 ) {
-    fun fullHostPath(relPath: String): String {
-        val trimmedRel = relPath.trim('/', '\\')
-        if (trimmedRel.isEmpty()) return path
-        val sep = if (path.contains('\\') && !path.contains('/')) "\\" else "/"
-        val cleanRoot = if (path.endsWith(sep)) path.dropLast(sep.length) else path
-        val adaptedRel = if (sep == "\\") trimmedRel.replace("/", "\\") else trimmedRel
-        return "$cleanRoot$sep$adaptedRel"
-    }
+    val id: String get() = "$kind:$path"
 }
 
 data class SharedWorkspaceEntryUi(
     val name: String,
-    val relPath: String,
+    val path: String,
     val kind: String,
     val sizeBytes: Long,
     val modifiedAtMs: Long,
@@ -146,14 +145,15 @@ data class SharedWorkspaceEntryUi(
 }
 
 data class SharedWorkspaceDirectorySnapshot(
+    val path: String,
+    val parentPath: String? = null,
     val entries: List<SharedWorkspaceEntryUi>,
     val truncated: Boolean = false,
     val totalEntries: Int? = null,
 )
 
 data class SharedWorkspaceFileContentUi(
-    val rootId: String,
-    val relPath: String,
+    val path: String,
     val name: String,
     val mimeType: String?,
     val previewKind: String,
@@ -182,11 +182,113 @@ data class SharedWorkspaceFileContentUi(
     }
 }
 
-fun sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: Long): String =
-    "$rootId:$relPath:$modifiedAtMs"
+data class SharedWorkspacePathSegment(
+    val label: String,
+    val targetPath: String,
+)
 
-fun sharedWorkspaceDirCacheKey(rootId: String, relPath: String): String =
-    "$rootId\u0000$relPath"
+internal object SharedWorkspaceFavoritesStore {
+    private const val PREFS_NAME = "orbis_workspace_favorites"
+
+    private fun key(hostId: String?): String =
+        "favorites:${hostId?.takeIf { it.isNotBlank() } ?: "default"}"
+
+    fun load(context: Context, hostId: String?): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key(hostId), null)
+            ?: return emptyList()
+        return runCatching {
+            val arr = Json.parseToJsonElement(raw) as? JsonArray ?: return@runCatching emptyList()
+            arr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        }.getOrDefault(emptyList())
+    }
+
+    fun toggle(context: Context, hostId: String?, path: String): List<String> {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty() || trimmed == SHARED_WORKSPACE_DRIVES_PATH) {
+            return load(context, hostId)
+        }
+        val current = load(context, hostId).toMutableList()
+        val existingIdx = current.indexOf(trimmed)
+        if (existingIdx >= 0) {
+            current.removeAt(existingIdx)
+        } else {
+            current.add(0, trimmed)
+            while (current.size > 16) {
+                current.removeAt(current.lastIndex)
+            }
+        }
+        val encoded = buildJsonArray { current.forEach { add(it) } }.toString()
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key(hostId), encoded)
+            .apply()
+        return current
+    }
+}
+
+fun sharedWorkspaceThumbnailKey(path: String, modifiedAtMs: Long): String =
+    "$path:$modifiedAtMs"
+
+fun sharedWorkspaceDirCacheKey(path: String): String =
+    path
+
+fun sharedWorkspacePathSegments(path: String): List<SharedWorkspacePathSegment> {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    if (trimmed == SHARED_WORKSPACE_DRIVES_PATH) {
+        return listOf(SharedWorkspacePathSegment(L10n.tr("全部磁盘"), SHARED_WORKSPACE_DRIVES_PATH))
+    }
+    if (trimmed.length >= 2 && trimmed[1] == ':') {
+        val normalized = trimmed.replace('/', '\\')
+        val parts = normalized.split('\\').filter { it.isNotEmpty() }
+        val drive = parts.firstOrNull() ?: return listOf(SharedWorkspacePathSegment(trimmed, trimmed))
+        val driveRoot = "$drive\\"
+        val result = ArrayList<SharedWorkspacePathSegment>(parts.size)
+        result.add(SharedWorkspacePathSegment(driveRoot, driveRoot))
+        var acc = drive
+        for (seg in parts.drop(1)) {
+            acc = "$acc\\$seg"
+            result.add(SharedWorkspacePathSegment(seg, acc))
+        }
+        return result
+    }
+    val parts = trimmed.split('/').filter { it.isNotEmpty() }
+    val result = ArrayList<SharedWorkspacePathSegment>(parts.size + 1)
+    result.add(SharedWorkspacePathSegment("/", "/"))
+    var acc = ""
+    for (seg in parts) {
+        acc = "$acc/$seg"
+        result.add(SharedWorkspacePathSegment(seg, acc))
+    }
+    return result
+}
+
+fun sharedWorkspaceFolderDisplayName(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty() || trimmed == "/") return "/"
+    if (trimmed == SHARED_WORKSPACE_DRIVES_PATH) return L10n.tr("全部磁盘")
+    val normalized = trimmed.replace('\\', '/').trim('/')
+    if (normalized.isEmpty()) return trimmed
+    return normalized.substringAfterLast('/', trimmed)
+}
+
+fun sharedWorkspaceParentDirectory(hostPath: String): String {
+    val trimmed = hostPath.trim()
+    if (trimmed.isEmpty()) return ""
+    if (trimmed.contains('\\') && !trimmed.contains('/')) {
+        val cleaned = if (trimmed.length > 3 && trimmed.endsWith('\\')) trimmed.dropLast(1) else trimmed
+        val idx = cleaned.lastIndexOf('\\')
+        if (idx < 0) return cleaned
+        val prefix = cleaned.substring(0, idx)
+        if (prefix.length == 2 && prefix[1] == ':') return "$prefix\\"
+        return prefix.ifEmpty { cleaned }
+    }
+    val cleaned = if (trimmed.length > 1 && trimmed.endsWith('/')) trimmed.dropLast(1) else trimmed
+    val idx = cleaned.lastIndexOf('/')
+    if (idx <= 0) return "/"
+    return cleaned.substring(0, idx)
+}
 
 fun downsampleSharedWorkspaceThumbnail(bytes: ByteArray, maxPixelSize: Int = 220): ImageBitmap? {
     if (bytes.isEmpty()) return null
@@ -230,32 +332,30 @@ fun buildSharedWorkspaceRootsReadPayload(protocolVersion: Int, requestId: String
 fun buildSharedWorkspaceListPayload(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    path: String,
     query: String = "",
+    offset: Int = 0,
 ): JsonObject = buildJsonObject {
     put("type", "host.shared_workspace.list")
     put("protocolVersion", protocolVersion)
     put("requestId", requestId)
-    put("rootId", rootId)
-    put("relPath", relPath)
+    put("path", path)
     val trimmedQuery = query.trim()
     if (trimmedQuery.isNotEmpty()) put("query", trimmedQuery.take(256))
+    if (offset > 0) put("offset", offset)
 }
 
 fun buildSharedWorkspaceReadFilePayload(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    path: String,
     maxBytes: Int? = null,
     thumbnailMaxPx: Int? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.shared_workspace.read_file")
     put("protocolVersion", protocolVersion)
     put("requestId", requestId)
-    put("rootId", rootId)
-    put("relPath", relPath)
+    put("path", path)
     if (maxBytes != null) put("maxBytes", maxBytes)
     if (thumbnailMaxPx != null) put("thumbnailMaxPx", thumbnailMaxPx)
 }
@@ -263,8 +363,8 @@ fun buildSharedWorkspaceReadFilePayload(
 fun buildSharedWorkspaceWriteFilePayload(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    directoryPath: String,
+    fileName: String,
     encoding: String,
     content: String,
     overwrite: Boolean = true,
@@ -272,8 +372,8 @@ fun buildSharedWorkspaceWriteFilePayload(
     put("type", "host.shared_workspace.write_file")
     put("protocolVersion", protocolVersion)
     put("requestId", requestId)
-    put("rootId", rootId)
-    put("relPath", relPath)
+    put("directoryPath", directoryPath)
+    put("fileName", fileName)
     put("encoding", encoding)
     put("content", content)
     put("overwrite", overwrite)
@@ -282,15 +382,13 @@ fun buildSharedWorkspaceWriteFilePayload(
 fun buildSharedWorkspaceRenamePayload(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    path: String,
     newName: String,
 ): JsonObject = buildJsonObject {
     put("type", "host.shared_workspace.rename")
     put("protocolVersion", protocolVersion)
     put("requestId", requestId)
-    put("rootId", rootId)
-    put("relPath", relPath)
+    put("path", path)
     put("newName", newName)
 }
 
@@ -298,16 +396,13 @@ fun parseSharedWorkspaceRoots(raw: JsonObject): List<SharedWorkspaceRootUi> {
     val arr = raw["roots"] as? JsonArray ?: return emptyList()
     return arr.mapNotNull { elem ->
         val obj = elem as? JsonObject ?: return@mapNotNull null
-        val id = (obj["id"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+        val kind = (obj["kind"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
         val name = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
         val path = (obj["path"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
         SharedWorkspaceRootUi(
-            id = id,
+            kind = kind,
             name = name,
             path = path,
-            enabled = (obj["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
-            readOnly = (obj["readOnly"] as? JsonPrimitive)?.booleanOrNull ?: true,
-            available = (obj["available"] as? JsonPrimitive)?.booleanOrNull ?: false,
         )
     }
 }
@@ -317,10 +412,10 @@ fun parseSharedWorkspaceEntries(raw: JsonObject): List<SharedWorkspaceEntryUi> {
     return arr.mapNotNull { elem ->
         val obj = elem as? JsonObject ?: return@mapNotNull null
         val name = (obj["name"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
-        val relPath = (obj["relPath"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
+        val path = (obj["path"] as? JsonPrimitive)?.contentOrNull ?: return@mapNotNull null
         SharedWorkspaceEntryUi(
             name = name,
-            relPath = relPath,
+            path = path,
             kind = (obj["kind"] as? JsonPrimitive)?.contentOrNull ?: "file",
             sizeBytes = (obj["sizeBytes"] as? JsonPrimitive)?.longOrNull ?: 0L,
             modifiedAtMs = (obj["modifiedAtMs"] as? JsonPrimitive)?.longOrNull ?: 0L,
@@ -334,15 +429,13 @@ fun parseSharedWorkspaceEntries(raw: JsonObject): List<SharedWorkspaceEntryUi> {
 fun parseSharedWorkspaceFileContent(raw: JsonObject): SharedWorkspaceFileContentUi? {
     val ok = (raw["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
     val tooLarge = (raw["tooLarge"] as? JsonPrimitive)?.booleanOrNull ?: false
-    val rootId = (raw["rootId"] as? JsonPrimitive)?.contentOrNull ?: return null
-    val relPath = (raw["relPath"] as? JsonPrimitive)?.contentOrNull ?: return null
-    val name = (raw["name"] as? JsonPrimitive)?.contentOrNull ?: relPath.substringAfterLast('/')
+    val path = (raw["path"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return null
+    val name = (raw["name"] as? JsonPrimitive)?.contentOrNull ?: sharedWorkspaceFolderDisplayName(path)
 
     if (!ok) {
         if (!tooLarge) return null
         return SharedWorkspaceFileContentUi(
-            rootId = rootId,
-            relPath = relPath,
+            path = path,
             name = name,
             mimeType = (raw["mimeType"] as? JsonPrimitive)?.contentOrNull,
             previewKind = (raw["previewKind"] as? JsonPrimitive)?.contentOrNull ?: "none",
@@ -359,8 +452,7 @@ fun parseSharedWorkspaceFileContent(raw: JsonObject): SharedWorkspaceFileContent
     val encoding = (raw["encoding"] as? JsonPrimitive)?.contentOrNull ?: return null
     val content = (raw["content"] as? JsonPrimitive)?.contentOrNull ?: return null
     return SharedWorkspaceFileContentUi(
-        rootId = rootId,
-        relPath = relPath,
+        path = path,
         name = name,
         mimeType = (raw["mimeType"] as? JsonPrimitive)?.contentOrNull,
         previewKind = (raw["previewKind"] as? JsonPrimitive)?.contentOrNull ?: "none",
@@ -572,17 +664,35 @@ private fun SharedWorkspacePdfPreview(
     }
 }
 
+private data class WorkspaceQuickPill(
+    val id: String,
+    val title: String,
+    val icon: ImageVector,
+    val path: String,
+)
+
+private fun quickRootIcon(kind: String): ImageVector = when (kind) {
+    "home" -> Icons.Rounded.Home
+    "desktop" -> Icons.Rounded.DesktopWindows
+    "downloads" -> OrbisSymbols.Download
+    "documents" -> OrbisSymbols.Description
+    else -> Icons.Rounded.Storage
+}
+
 @Composable
 fun SharedWorkspaceSheetContent(
     roots: List<SharedWorkspaceRootUi>,
     entries: List<SharedWorkspaceEntryUi>,
     truncated: Boolean = false,
     totalEntries: Int? = null,
-    currentRootId: String?,
-    currentRelPath: String,
+    currentPath: String,
+    parentPath: String? = null,
+    sessionCwd: String = "",
     loading: Boolean,
+    loadingMore: Boolean = false,
+    appliedSearchQuery: String = "",
     mutating: Boolean = false,
-    highlightedRelPath: String? = null,
+    highlightedPath: String? = null,
     thumbnails: Map<String, ImageBitmap> = emptyMap(),
     error: String?,
     previewFile: SharedWorkspaceFileContentUi?,
@@ -596,14 +706,15 @@ fun SharedWorkspaceSheetContent(
     isDockedSplit: Boolean = false,
     onToggleFullScreen: (Boolean) -> Unit = {},
     onRefreshRoots: () -> Unit,
-    onListDirectory: (String, String) -> Unit,
-    onSearchDirectory: ((String, String, String) -> Unit)? = null,
-    onOpenFile: (String, String) -> Unit,
+    onListDirectory: (String) -> Unit,
+    onSearchDirectory: ((String, String) -> Unit)? = null,
+    onLoadMore: (() -> Unit)? = null,
+    onOpenFile: (String) -> Unit,
     onDownloadFile: (String) -> Boolean = { false },
     onCancelDownload: (String) -> Unit = {},
-    onRequestThumbnail: (String, SharedWorkspaceEntryUi) -> Unit = { _, _ -> },
+    onRequestThumbnail: (SharedWorkspaceEntryUi) -> Unit = {},
     onWriteFile: (String, String, ByteArray) -> Unit = { _, _, _ -> },
-    onRenameEntry: (String, String, String) -> Unit = { _, _, _ -> },
+    onRenameEntry: (String, String) -> Unit = { _, _ -> },
     onClearHighlight: () -> Unit = {},
     onClosePreview: () -> Unit,
     onQuickAsk: (String) -> Unit,
@@ -627,20 +738,84 @@ fun SharedWorkspaceSheetContent(
     var feedbackToast by remember { mutableStateOf<String?>(null) }
     var toastNonce by remember { mutableIntStateOf(0) }
 
+    var favoritePaths by remember(hostId) {
+        mutableStateOf(SharedWorkspaceFavoritesStore.load(context, hostId))
+    }
+    var pathJumpEditing by remember { mutableStateOf(false) }
+    var pathJumpDraft by remember { mutableStateOf("") }
     var uploadMenuOpen by remember { mutableStateOf(false) }
-    var renamingRelPath by remember { mutableStateOf<String?>(null) }
+    var renamingPath by remember { mutableStateOf<String?>(null) }
     var renameDraft by remember { mutableStateOf("") }
 
     val isAgentWorking = runtimeStatus in setOf("running", "compacting", "starting", "background")
     var hasUnreadReply by remember { mutableStateOf(false) }
     var wasWorking by remember { mutableStateOf(isAgentWorking) }
     var lastMessageCount by remember { mutableIntStateOf(messageCount) }
+    var lastObservedSessionCwd by remember { mutableStateOf(sessionCwd.trim()) }
 
-    val activeRoot = roots.firstOrNull { it.id == currentRootId } ?: roots.firstOrNull()
+    val canWriteCurrentDirectory = currentPath.isNotBlank() && currentPath != SHARED_WORKSPACE_DRIVES_PATH
+    val isCurrentPathFavorited = currentPath.isNotBlank() && currentPath in favoritePaths
 
     fun showToast(message: String) {
         feedbackToast = message
         toastNonce++
+    }
+
+    fun submitPathJump() {
+        val target = pathJumpDraft.trim()
+        pathJumpEditing = false
+        onClearHighlight()
+        onListDirectory(target)
+    }
+
+    fun refreshCurrentFolder() {
+        val target = currentPath.ifBlank { sessionCwd.trim() }
+        val trimmed = searchQuery.trim()
+        if (trimmed.isNotEmpty() && onSearchDirectory != null) {
+            onSearchDirectory(target, trimmed)
+        } else {
+            onListDirectory(target)
+        }
+    }
+
+    val quickPills = remember(sessionCwd, roots, favoritePaths) {
+        val list = ArrayList<WorkspaceQuickPill>()
+        val seen = HashSet<String>()
+        val trimmedCwd = sessionCwd.trim()
+        if (trimmedCwd.isNotEmpty()) {
+            seen.add(trimmedCwd)
+            list.add(
+                WorkspaceQuickPill(
+                    id = "session-cwd",
+                    title = L10n.tr("当前会话"),
+                    icon = OrbisSymbols.Terminal,
+                    path = trimmedCwd,
+                ),
+            )
+        }
+        for (root in roots) {
+            if (!seen.add(root.path)) continue
+            list.add(
+                WorkspaceQuickPill(
+                    id = root.id,
+                    title = L10n.tr(root.name),
+                    icon = quickRootIcon(root.kind),
+                    path = root.path,
+                ),
+            )
+        }
+        for (fav in favoritePaths) {
+            if (!seen.add(fav)) continue
+            list.add(
+                WorkspaceQuickPill(
+                    id = "fav:$fav",
+                    title = sharedWorkspaceFolderDisplayName(fav),
+                    icon = Icons.Rounded.Star,
+                    path = fav,
+                ),
+            )
+        }
+        list
     }
 
     LaunchedEffect(toastNonce) {
@@ -651,25 +826,41 @@ fun SharedWorkspaceSheetContent(
     }
 
     LaunchedEffect(Unit) {
-        onRefreshRoots()
+        if (roots.isEmpty()) {
+            onRefreshRoots()
+        }
+        if (currentPath.isEmpty()) {
+            onListDirectory(sessionCwd.trim())
+        }
     }
 
-    LaunchedEffect(currentRootId, currentRelPath) {
+    LaunchedEffect(sessionCwd) {
+        val next = sessionCwd.trim()
+        if (next.isNotEmpty() && next != lastObservedSessionCwd) {
+            lastObservedSessionCwd = next
+            onClosePreview()
+            onClearHighlight()
+            onListDirectory(next)
+        }
+    }
+
+    LaunchedEffect(currentPath) {
         searchQuery = ""
         hadActiveRemoteSearch = false
+        renamingPath = null
     }
 
-    LaunchedEffect(activeRoot?.id, currentRelPath, searchQuery) {
-        val root = activeRoot ?: return@LaunchedEffect
+    LaunchedEffect(currentPath, searchQuery) {
+        if (currentPath.isEmpty()) return@LaunchedEffect
         val searchFn = onSearchDirectory ?: return@LaunchedEffect
         val trimmed = searchQuery.trim()
         if (trimmed.isNotEmpty()) {
             delay(240)
             hadActiveRemoteSearch = true
-            searchFn(root.id, currentRelPath, trimmed)
+            searchFn(currentPath, trimmed)
         } else if (hadActiveRemoteSearch) {
             hadActiveRemoteSearch = false
-            searchFn(root.id, currentRelPath, "")
+            searchFn(currentPath, "")
         }
     }
 
@@ -678,11 +869,7 @@ fun SharedWorkspaceSheetContent(
             hasUnreadReply = false
         } else if (wasWorking && !isAgentWorking) {
             if (!isDockedSplit) hasUnreadReply = true
-            activeRoot?.let {
-                val trimmed = searchQuery.trim()
-                if (trimmed.isNotEmpty() && onSearchDirectory != null) onSearchDirectory(it.id, currentRelPath, trimmed)
-                else onListDirectory(it.id, currentRelPath)
-            }
+            refreshCurrentFolder()
         }
         wasWorking = isAgentWorking
     }
@@ -693,30 +880,21 @@ fun SharedWorkspaceSheetContent(
                 hasUnreadReply = true
                 feedbackToast = null
             }
-            activeRoot?.let {
-                val trimmed = searchQuery.trim()
-                if (trimmed.isNotEmpty() && onSearchDirectory != null) onSearchDirectory(it.id, currentRelPath, trimmed)
-                else onListDirectory(it.id, currentRelPath)
-            }
+            refreshCurrentFolder()
         }
         lastMessageCount = messageCount
-    }
-
-    fun joinedRelPath(dirRel: String, fileName: String): String {
-        val cleanDir = dirRel.trim('/')
-        return if (cleanDir.isEmpty()) fileName else "$cleanDir/$fileName"
     }
 
     val photoUploadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
-        val root = activeRoot
-        if (uri != null && root != null && !root.readOnly) {
+        val targetDir = currentPath
+        if (uri != null && canWriteCurrentDirectory) {
             scope.launch {
                 val loaded = readPickedUriBytes(context, uri)
                 if (loaded != null) {
                     val (name, bytes) = loaded
-                    onWriteFile(root.id, joinedRelPath(currentRelPath, name), bytes)
+                    onWriteFile(targetDir, name, bytes)
                     showToast(L10n.tr("正在上传 {0}", name))
                 } else {
                     showToast(L10n.tr("无法读取所选照片"))
@@ -728,13 +906,13 @@ fun SharedWorkspaceSheetContent(
     val fileUploadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        val root = activeRoot
-        if (uri != null && root != null && !root.readOnly) {
+        val targetDir = currentPath
+        if (uri != null && canWriteCurrentDirectory) {
             scope.launch {
                 val loaded = readPickedUriBytes(context, uri)
                 if (loaded != null) {
                     val (name, bytes) = loaded
-                    onWriteFile(root.id, joinedRelPath(currentRelPath, name), bytes)
+                    onWriteFile(targetDir, name, bytes)
                     showToast(L10n.tr("正在上传 {0}", name))
                 } else {
                     showToast(L10n.tr("无法读取所选文件"))
@@ -743,6 +921,11 @@ fun SharedWorkspaceSheetContent(
         }
     }
 
+    val trimmedSearchQuery = searchQuery.trim()
+    val isRemoteSearchPending = onSearchDirectory != null &&
+        trimmedSearchQuery != appliedSearchQuery &&
+        (truncated || hadActiveRemoteSearch || appliedSearchQuery.isNotEmpty())
+
     val filteredEntries = remember(entries, searchQuery) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) entries else entries.filter { it.name.lowercase(Locale.ROOT).contains(q) }
@@ -750,21 +933,35 @@ fun SharedWorkspaceSheetContent(
 
     @Composable
     fun TruncationFooter() {
-        if (truncated && searchQuery.isBlank()) {
+        if (truncated && !isRemoteSearchPending) {
             val hint = if (totalEntries != null && totalEntries > entries.size) {
-                L10n.tr("目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件", totalEntries, entries.size)
+                L10n.tr("已显示 {0} / {1} 项", entries.size, totalEntries)
             } else {
-                L10n.tr("当前展示前 {0} 项，可通过搜索查找全部文件", entries.size)
+                L10n.tr("已显示 {0} 项", entries.size)
             }
-            Text(
-                text = hint,
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-            )
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                if (onLoadMore != null) {
+                    NeumorphTextButton(
+                        text = if (loadingMore) L10n.tr("加载中…") else L10n.tr("加载更多文件"),
+                        icon = OrbisSymbols.Download,
+                        enabled = !loadingMore && !loading,
+                        dismissOnClick = false,
+                        onClick = onLoadMore,
+                    )
+                }
+            }
         }
     }
 
@@ -817,19 +1014,19 @@ fun SharedWorkspaceSheetContent(
     ) {
         if (previewFile != null) {
             val siblingImages = remember(entries) { entries.filter { !it.isDirectory && it.previewKind == "image" } }
-            val currentIdx = siblingImages.indexOfFirst { it.relPath == previewFile.relPath }
+            val currentIdx = siblingImages.indexOfFirst { it.path == previewFile.path }
             val relTime = formatSharedWorkspaceRelativeTime(previewFile.modifiedAtMs)
             val metaLine = if (relTime.isEmpty()) formatSharedFileSize(previewFile.sizeBytes)
             else "${formatSharedFileSize(previewFile.sizeBytes)}  $relTime"
 
-            val fullHostPath = activeRoot?.fullHostPath(previewFile.relPath)
+            val fullHostPath = previewFile.path
             val downloadTask = remember(downloads, hostId, fullHostPath) {
-                if (hostId != null && !fullHostPath.isNullOrBlank()) {
+                if (hostId != null && fullHostPath.isNotBlank()) {
                     downloads[fileDownloadTaskId(hostId, fullHostPath)]
                 } else null
             }
 
-            var downloadedPreviewBytes by remember(previewFile.rootId, previewFile.relPath, downloadTask?.savedLocation) {
+            var downloadedPreviewBytes by remember(previewFile.path, downloadTask?.savedLocation) {
                 mutableStateOf<ByteArray?>(null)
             }
 
@@ -862,8 +1059,7 @@ fun SharedWorkspaceSheetContent(
             fun submitQuickQuestion() {
                 val trimmed = quickAskText.trim()
                 if (trimmed.isEmpty()) return
-                val fullPath = fullHostPath ?: previewFile.relPath
-                val mention = computerPathReferenceText(fullPath)
+                val mention = computerPathReferenceText(fullHostPath)
                 onQuickAsk("$mention $trimmed")
                 quickAskText = ""
                 quickAskExpanded = false
@@ -914,7 +1110,7 @@ fun SharedWorkspaceSheetContent(
                         )
                     }
 
-                    if (previewFile.isMarkdown && previewFile.encoding == "utf8") {
+                    if (previewFile.isMarkdown && (previewFile.encoding == "utf8" || effectiveBytes != null)) {
                         NeumorphIconButton(
                             onClick = { markdownRendered = !markdownRendered },
                             icon = if (markdownRendered) Icons.Rounded.Code else OrbisSymbols.Description,
@@ -938,7 +1134,7 @@ fun SharedWorkspaceSheetContent(
                             compact = true,
                         )
                     } else if (previewFile.encoding == "utf8") {
-                        if (previewFile.truncated && !fullHostPath.isNullOrBlank()) {
+                        if (previewFile.truncated && fullHostPath.isNotBlank()) {
                             NeumorphIconButton(
                                 onClick = {
                                     if (onDownloadFile(fullHostPath)) {
@@ -954,7 +1150,7 @@ fun SharedWorkspaceSheetContent(
                         CopyIconButton(
                             label = L10n.tr("复制"),
                             size = 36.dp,
-                            identity = previewFile.relPath,
+                            identity = previewFile.path,
                         ) {
                             previewFile.content
                         }
@@ -1057,7 +1253,7 @@ fun SharedWorkspaceSheetContent(
                                             textAlign = TextAlign.Center,
                                         )
                                     }
-                                    if (!fullHostPath.isNullOrBlank()) {
+                                    if (fullHostPath.isNotBlank()) {
                                         NeumorphTextButton(
                                             text = if (previewFile.previewKind in setOf("image", "pdf", "text", "html")) {
                                                 L10n.tr("分片加载预览")
@@ -1098,7 +1294,7 @@ fun SharedWorkspaceSheetContent(
                                         .fillMaxSize()
                                         .padding(10.dp)
                                         .clip(RoundedCornerShape(14.dp))
-                                        .pointerInput(previewFile.relPath) {
+                                        .pointerInput(previewFile.path) {
                                             detectTapGestures(
                                                 onTap = {
                                                     if (imageScale > 1.05f) {
@@ -1110,7 +1306,7 @@ fun SharedWorkspaceSheetContent(
                                                 },
                                             )
                                         }
-                                        .pointerInput(previewFile.relPath) {
+                                        .pointerInput(previewFile.path) {
                                             detectTransformGestures { _, pan, zoom, _ ->
                                                 val nextScale = (imageScale * zoom).coerceIn(1f, 4f)
                                                 imageScale = nextScale
@@ -1183,7 +1379,7 @@ fun SharedWorkspaceSheetContent(
                                         onClick = {
                                             imageScale = 1f
                                             imageOffset = Offset.Zero
-                                            onOpenFile(previewFile.rootId, siblingImages[currentIdx - 1].relPath)
+                                            onOpenFile(siblingImages[currentIdx - 1].path)
                                         },
                                     )
                                     Text(
@@ -1201,7 +1397,7 @@ fun SharedWorkspaceSheetContent(
                                         onClick = {
                                             imageScale = 1f
                                             imageOffset = Offset.Zero
-                                            onOpenFile(previewFile.rootId, siblingImages[currentIdx + 1].relPath)
+                                            onOpenFile(siblingImages[currentIdx + 1].path)
                                         },
                                     )
                                 }
@@ -1235,7 +1431,7 @@ fun SharedWorkspaceSheetContent(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    if (!fullHostPath.isNullOrBlank()) {
+                                    if (fullHostPath.isNotBlank()) {
                                         Text(
                                             L10n.tr("下载完整文件"),
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -1319,7 +1515,7 @@ fun SharedWorkspaceSheetContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "@${previewFile.relPath}",
+                                        "@${previewFile.name}",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.SemiBold,
@@ -1434,16 +1630,14 @@ fun SharedWorkspaceSheetContent(
                                 }
                             }
 
-                            if (activeRoot != null) {
-                                NeumorphTextButton(
-                                    text = L10n.tr("引用"),
-                                    dismissOnClick = false,
-                                    onClick = {
-                                        onInsertReference(activeRoot.fullHostPath(previewFile.relPath))
-                                        showToast(L10n.tr("已引用 {0}", previewFile.name))
-                                    },
-                                )
-                            }
+                            NeumorphTextButton(
+                                text = L10n.tr("引用"),
+                                dismissOnClick = false,
+                                onClick = {
+                                    onInsertReference(previewFile.path)
+                                    showToast(L10n.tr("已引用 {0}", previewFile.name))
+                                },
+                            )
 
                             if (!isDockedSplit) {
                                 NeumorphTextButton(
@@ -1471,7 +1665,7 @@ fun SharedWorkspaceSheetContent(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = if (isDockedSplit) 6.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Row(
                         modifier = Modifier.weight(1f),
@@ -1479,16 +1673,9 @@ fun SharedWorkspaceSheetContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
-                            L10n.tr("共享工作区"),
+                            L10n.tr("工作区"),
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         )
-                        if (activeRoot != null) {
-                            Text(
-                                L10n.tr(if (activeRoot.readOnly) "仅查看" else "可读写"),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                color = if (activeRoot.readOnly) MaterialTheme.colorScheme.onSurfaceVariant else accent,
-                            )
-                        }
                         if (loading && entries.isNotEmpty()) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(13.dp),
@@ -1498,7 +1685,34 @@ fun SharedWorkspaceSheetContent(
                         }
                     }
 
-                    if (activeRoot != null && !activeRoot.readOnly) {
+                    if (canWriteCurrentDirectory) {
+                        NeumorphIconButton(
+                            onClick = {
+                                favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, currentPath)
+                            },
+                            icon = if (isCurrentPathFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                            contentDescription = if (isCurrentPathFavorited) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录"),
+                            tint = if (isCurrentPathFavorited) accent else null,
+                            compact = true,
+                        )
+                    }
+
+                    NeumorphIconButton(
+                        onClick = {
+                            if (pathJumpEditing) {
+                                pathJumpEditing = false
+                            } else {
+                                pathJumpDraft = if (currentPath == SHARED_WORKSPACE_DRIVES_PATH) "" else currentPath
+                                pathJumpEditing = true
+                            }
+                        },
+                        icon = OrbisSymbols.Edit,
+                        contentDescription = L10n.tr("输入路径跳转"),
+                        tint = if (pathJumpEditing) accent else null,
+                        compact = true,
+                    )
+
+                    if (canWriteCurrentDirectory) {
                         Box {
                             NeumorphIconButton(
                                 onClick = { uploadMenuOpen = true },
@@ -1551,8 +1765,40 @@ fun SharedWorkspaceSheetContent(
 
                 LiveChatStatusBanner()
 
-                // Authorized Root Switcher
-                if (roots.isNotEmpty()) {
+                // Direct Path Jump Bar
+                if (pathJumpEditing) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        NeumorphTextField(
+                            value = pathJumpDraft,
+                            onValueChange = { pathJumpDraft = it },
+                            placeholder = { Text(L10n.tr("输入电脑目录路径")) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(onGo = { submitPathJump() }),
+                            modifier = Modifier.weight(1f),
+                        )
+                        NeumorphTextButton(
+                            text = L10n.tr("前往"),
+                            filled = true,
+                            dismissOnClick = false,
+                            onClick = ::submitPathJump,
+                        )
+                        NeumorphTextButton(
+                            text = L10n.tr("取消"),
+                            dismissOnClick = false,
+                            onClick = { pathJumpEditing = false },
+                        )
+                    }
+                }
+
+                // Quick-Access Shortcuts & Pinned Favorites
+                if (quickPills.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1560,8 +1806,8 @@ fun SharedWorkspaceSheetContent(
                             .padding(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        roots.forEach { root ->
-                            val selected = root.id == activeRoot?.id
+                        quickPills.forEach { pill ->
+                            val selected = currentPath.isNotEmpty() && currentPath == pill.path
                             NeumorphSurface(
                                 modifier = Modifier.heightIn(min = 44.dp),
                                 shape = RoundedCornerShape(12.dp),
@@ -1569,22 +1815,22 @@ fun SharedWorkspaceSheetContent(
                                 shadowScale = 0.45f,
                                 onClick = {
                                     onClearHighlight()
-                                    onListDirectory(root.id, "")
+                                    onListDirectory(pill.path)
                                 },
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Icon(
-                                        if (selected) OrbisSymbols.FolderFill else OrbisSymbols.Folder,
+                                        pill.icon,
                                         contentDescription = null,
                                         tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(15.dp),
                                     )
                                     Text(
-                                        root.name,
+                                        pill.title,
                                         style = MaterialTheme.typography.labelLarge.copy(
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         ),
@@ -1597,8 +1843,9 @@ fun SharedWorkspaceSheetContent(
                     }
                 }
 
-                // Breadcrumb + View Mode Switch
-                if (activeRoot != null) {
+                // Full-Disk Breadcrumb + Parent Up + View Mode Switch
+                if (currentPath.isNotEmpty()) {
+                    val crumbs = remember(currentPath) { sharedWorkspacePathSegments(currentPath) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1606,39 +1853,35 @@ fun SharedWorkspaceSheetContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        if (!parentPath.isNullOrEmpty()) {
+                            NeumorphIconButton(
+                                onClick = {
+                                    onClearHighlight()
+                                    onListDirectory(parentPath)
+                                },
+                                icon = OrbisSymbols.ArrowUpward,
+                                contentDescription = L10n.tr("上一级目录"),
+                                compact = true,
+                            )
+                        }
+
                         Row(
                             modifier = Modifier
                                 .weight(1f)
                                 .horizontalScroll(rememberScrollState()),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                activeRoot.name,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = if (currentRelPath.isEmpty()) FontWeight.SemiBold else FontWeight.Normal,
-                                ),
-                                color = if (currentRelPath.isEmpty()) MaterialTheme.colorScheme.onSurface
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        onClearHighlight()
-                                        onListDirectory(activeRoot.id, "")
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 8.dp),
-                            )
-                            val segments = currentRelPath.split('/').filter { it.isNotEmpty() }
-                            segments.forEachIndexed { idx, seg ->
+                            crumbs.forEachIndexed { idx, crumb ->
+                                if ((idx > 0 && crumbs.firstOrNull()?.label != "/") || idx > 1) {
+                                    Text(
+                                        "/",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = palette.faint,
+                                    )
+                                }
+                                val isLast = idx == crumbs.lastIndex
                                 Text(
-                                    "/",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = palette.faint,
-                                )
-                                val isLast = idx == segments.lastIndex
-                                val targetRel = segments.take(idx + 1).joinToString("/")
-                                Text(
-                                    seg,
+                                    crumb.label,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
@@ -1649,7 +1892,7 @@ fun SharedWorkspaceSheetContent(
                                         .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             onClearHighlight()
-                                            onListDirectory(activeRoot.id, targetRel)
+                                            onListDirectory(crumb.targetPath)
                                         }
                                         .padding(horizontal = 6.dp, vertical = 8.dp),
                                 )
@@ -1695,6 +1938,23 @@ fun SharedWorkspaceSheetContent(
                                         .padding(4.dp),
                                 )
                             }
+                        } else if (truncated) {
+                            {
+                                val countLabel = if (totalEntries != null && totalEntries > entries.size) {
+                                    "${entries.size} / $totalEntries"
+                                } else {
+                                    "${entries.size}+"
+                                }
+                                Text(
+                                    text = countLabel,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                )
+                            }
                         } else null,
                         singleLine = true,
                         modifier = Modifier
@@ -1704,8 +1964,8 @@ fun SharedWorkspaceSheetContent(
                 }
 
                 // Inline Rename Bar
-                val activeRenameRel = renamingRelPath
-                if (activeRenameRel != null && activeRoot != null && !activeRoot.readOnly) {
+                val activeRenameTarget = renamingPath
+                if (activeRenameTarget != null && canWriteCurrentDirectory) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1727,15 +1987,15 @@ fun SharedWorkspaceSheetContent(
                             onClick = {
                                 val trimmed = renameDraft.trim()
                                 if (trimmed.isNotEmpty()) {
-                                    onRenameEntry(activeRoot.id, activeRenameRel, trimmed)
+                                    onRenameEntry(activeRenameTarget, trimmed)
                                 }
-                                renamingRelPath = null
+                                renamingPath = null
                             },
                         )
                         NeumorphTextButton(
                             text = L10n.tr("取消"),
                             dismissOnClick = false,
-                            onClick = { renamingRelPath = null },
+                            onClick = { renamingPath = null },
                         )
                     }
                 }
@@ -1761,21 +2021,21 @@ fun SharedWorkspaceSheetContent(
                                     color = MaterialTheme.colorScheme.error,
                                     textAlign = TextAlign.Center,
                                 )
-                                NeumorphTextButton(
-                                    text = L10n.tr("重试"),
-                                    icon = OrbisSymbols.Refresh,
-                                    dismissOnClick = false,
-                                    onClick = {
-                                        if (activeRoot != null) {
-                                            val trimmed = searchQuery.trim()
-                                            if (trimmed.isNotEmpty() && onSearchDirectory != null) {
-                                                onSearchDirectory(activeRoot.id, currentRelPath, trimmed)
-                                            } else {
-                                                onListDirectory(activeRoot.id, currentRelPath)
-                                            }
-                                        } else onRefreshRoots()
-                                    },
-                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    NeumorphTextButton(
+                                        text = L10n.tr("重试"),
+                                        icon = OrbisSymbols.Refresh,
+                                        dismissOnClick = false,
+                                        onClick = ::refreshCurrentFolder,
+                                    )
+                                    if (currentPath.isNotEmpty()) {
+                                        NeumorphTextButton(
+                                            text = L10n.tr("主目录"),
+                                            dismissOnClick = false,
+                                            onClick = { onListDirectory("") },
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1785,36 +2045,9 @@ fun SharedWorkspaceSheetContent(
                             }
                         }
 
-                        roots.isEmpty() -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(28.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-                            ) {
-                                Icon(
-                                    OrbisSymbols.Folder,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(34.dp),
-                                )
-                                Text(
-                                    L10n.tr("电脑尚未添加共享文件夹"),
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                )
-                                Text(
-                                    L10n.tr("请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹"),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                )
-                            }
-                        }
-
                         filteredEntries.isEmpty() -> {
                             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                if (loading) {
+                                if (loading || isRemoteSearchPending) {
                                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                                 } else {
                                     val q = searchQuery.trim()
@@ -1832,52 +2065,51 @@ fun SharedWorkspaceSheetContent(
                         isGridView -> {
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(2),
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().testTag("sw-entries-grid"),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                items(filteredEntries, key = { it.relPath }) { entry ->
+                                items(filteredEntries, key = { it.path }) { entry ->
                                     SharedWorkspaceGridCard(
                                         entry = entry,
-                                        root = activeRoot,
-                                        thumbnail = activeRoot?.let {
-                                            thumbnails[sharedWorkspaceThumbnailKey(it.id, entry.relPath, entry.modifiedAtMs)]
-                                        },
-                                        highlighted = highlightedRelPath == entry.relPath,
+                                        canRename = canWriteCurrentDirectory,
+                                        isPinned = entry.isDirectory && entry.path in favoritePaths,
+                                        thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
+                                        highlighted = highlightedPath == entry.path,
                                         accent = accent,
                                         onTap = {
-                                            val root = activeRoot ?: return@SharedWorkspaceGridCard
                                             onClearHighlight()
                                             if (entry.isDirectory) {
-                                                onListDirectory(root.id, entry.relPath)
+                                                onListDirectory(entry.path)
                                             } else {
                                                 if (!isDockedSplit) onToggleFullScreen(true)
                                                 imageScale = 1f
                                                 imageOffset = Offset.Zero
                                                 markdownRendered = true
-                                                onOpenFile(root.id, entry.relPath)
+                                                onOpenFile(entry.path)
                                             }
                                         },
+                                        onToggleFavorite = {
+                                            favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, entry.path)
+                                        },
                                         onInsertReference = {
-                                            val root = activeRoot ?: return@SharedWorkspaceGridCard
-                                            onInsertReference(root.fullHostPath(entry.relPath))
+                                            onInsertReference(entry.path)
                                             showToast(L10n.tr("已引用 {0}", entry.name))
                                         },
                                         onStartRename = {
-                                            renamingRelPath = entry.relPath
+                                            renamingPath = entry.path
                                             renameDraft = entry.name
                                         },
                                         onRequestThumbnail = {
-                                            val root = activeRoot ?: return@SharedWorkspaceGridCard
                                             if (entry.previewKind == "image") {
-                                                onRequestThumbnail(root.id, entry)
+                                                onRequestThumbnail(entry)
                                             }
                                         },
                                     )
                                 }
 
-                                if (truncated && searchQuery.isBlank()) {
+                                if (truncated && !isRemoteSearchPending) {
                                     item(span = { GridItemSpan(maxLineSpan) }, key = "__sw_truncated_footer__") {
                                         TruncationFooter()
                                     }
@@ -1887,51 +2119,50 @@ fun SharedWorkspaceSheetContent(
 
                         else -> {
                             LazyColumn(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().testTag("sw-entries-list"),
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                items(filteredEntries, key = { it.relPath }) { entry ->
+                                items(filteredEntries, key = { it.path }) { entry ->
                                     SharedWorkspaceListRow(
                                         entry = entry,
-                                        root = activeRoot,
-                                        thumbnail = activeRoot?.let {
-                                            thumbnails[sharedWorkspaceThumbnailKey(it.id, entry.relPath, entry.modifiedAtMs)]
-                                        },
-                                        highlighted = highlightedRelPath == entry.relPath,
+                                        canRename = canWriteCurrentDirectory,
+                                        isPinned = entry.isDirectory && entry.path in favoritePaths,
+                                        thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
+                                        highlighted = highlightedPath == entry.path,
                                         accent = accent,
                                         onTap = {
-                                            val root = activeRoot ?: return@SharedWorkspaceListRow
                                             onClearHighlight()
                                             if (entry.isDirectory) {
-                                                onListDirectory(root.id, entry.relPath)
+                                                onListDirectory(entry.path)
                                             } else {
                                                 if (!isDockedSplit) onToggleFullScreen(true)
                                                 imageScale = 1f
                                                 imageOffset = Offset.Zero
                                                 markdownRendered = true
-                                                onOpenFile(root.id, entry.relPath)
+                                                onOpenFile(entry.path)
                                             }
                                         },
+                                        onToggleFavorite = {
+                                            favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, entry.path)
+                                        },
                                         onInsertReference = {
-                                            val root = activeRoot ?: return@SharedWorkspaceListRow
-                                            onInsertReference(root.fullHostPath(entry.relPath))
+                                            onInsertReference(entry.path)
                                             showToast(L10n.tr("已引用 {0}", entry.name))
                                         },
                                         onStartRename = {
-                                            renamingRelPath = entry.relPath
+                                            renamingPath = entry.path
                                             renameDraft = entry.name
                                         },
                                         onRequestThumbnail = {
-                                            val root = activeRoot ?: return@SharedWorkspaceListRow
                                             if (entry.previewKind == "image") {
-                                                onRequestThumbnail(root.id, entry)
+                                                onRequestThumbnail(entry)
                                             }
                                         },
                                     )
                                 }
 
-                                if (truncated && searchQuery.isBlank()) {
+                                if (truncated && !isRemoteSearchPending) {
                                     item(key = "__sw_truncated_footer__") {
                                         TruncationFooter()
                                     }
@@ -1992,18 +2223,20 @@ private fun sharedEntrySubtitle(entry: SharedWorkspaceEntryUi): String {
 @Composable
 private fun SharedWorkspaceGridCard(
     entry: SharedWorkspaceEntryUi,
-    root: SharedWorkspaceRootUi?,
+    canRename: Boolean,
+    isPinned: Boolean,
     thumbnail: ImageBitmap?,
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onInsertReference: () -> Unit,
     onStartRename: () -> Unit,
     onRequestThumbnail: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(root?.id, entry.relPath, entry.modifiedAtMs) {
+    LaunchedEffect(entry.path, entry.modifiedAtMs) {
         onRequestThumbnail()
     }
 
@@ -2097,6 +2330,14 @@ private fun SharedWorkspaceGridCard(
                         onTap()
                     },
                 )
+            } else {
+                NeumorphMenuItem(
+                    text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
+                    onClick = {
+                        menuOpen = false
+                        onToggleFavorite()
+                    },
+                )
             }
             NeumorphMenuItem(
                 text = { Text(L10n.tr("引用到输入框")) },
@@ -2105,7 +2346,7 @@ private fun SharedWorkspaceGridCard(
                     onInsertReference()
                 },
             )
-            if (root != null && !root.readOnly) {
+            if (canRename) {
                 NeumorphMenuItem(
                     text = { Text(L10n.tr("重命名")) },
                     onClick = {
@@ -2121,18 +2362,20 @@ private fun SharedWorkspaceGridCard(
 @Composable
 private fun SharedWorkspaceListRow(
     entry: SharedWorkspaceEntryUi,
-    root: SharedWorkspaceRootUi?,
+    canRename: Boolean,
+    isPinned: Boolean,
     thumbnail: ImageBitmap?,
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    onToggleFavorite: () -> Unit,
     onInsertReference: () -> Unit,
     onStartRename: () -> Unit,
     onRequestThumbnail: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(root?.id, entry.relPath, entry.modifiedAtMs) {
+    LaunchedEffect(entry.path, entry.modifiedAtMs) {
         onRequestThumbnail()
     }
 
@@ -2220,7 +2463,7 @@ private fun SharedWorkspaceListRow(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
-                } else if (root != null) {
+                } else {
                     NeumorphSurface(
                         shape = RoundedCornerShape(10.dp),
                         shadowScale = 0.35f,
@@ -2249,6 +2492,14 @@ private fun SharedWorkspaceListRow(
                         onTap()
                     },
                 )
+            } else {
+                NeumorphMenuItem(
+                    text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
+                    onClick = {
+                        menuOpen = false
+                        onToggleFavorite()
+                    },
+                )
             }
             NeumorphMenuItem(
                 text = { Text(L10n.tr("引用到输入框")) },
@@ -2257,7 +2508,7 @@ private fun SharedWorkspaceListRow(
                     onInsertReference()
                 },
             )
-            if (root != null && !root.readOnly) {
+            if (canRename) {
                 NeumorphMenuItem(
                     text = { Text(L10n.tr("重命名")) },
                     onClick = {

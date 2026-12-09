@@ -28,7 +28,7 @@ import { HermesHostConnection, type HermesHostOptions } from "./hermes-host-conn
 import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
-import type { SharedWorkspaceManager } from "./shared-workspace-manager.js";
+import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
@@ -189,7 +189,6 @@ import { ClaudeStartupBlocked } from "./claude-startup.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { ProviderManager, ProviderError } from "./provider-manager.js";
 import { SessionConfigurationStore, SessionConfigurationError, validateSessionConfiguration } from "./session-configuration-store.js";
-import { parseVoiceCleanupRequest, runVoiceCleanup, VOICE_CLEANUP_FEATURE, type VoiceCleanupRequest } from "./voice-cleanup.js";
 import { parseProviderRequest, providerResult, type ProviderRequest } from "./provider-messages.js";
 import type { UsageSnapshot } from "./provider-usage-cache.js";
 
@@ -386,6 +385,7 @@ export type HostServiceOptions = {
   sharedResourceServices?: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
   restartResourceService?: (serviceId: string) => Promise<boolean>;
   terminateResourceService?: (serviceId: string) => Promise<boolean>;
+  afterTerminateResourceService?: (serviceId: string) => Promise<void>;
   log?: (line: string) => void;
   /** 配对成功。调用方负责对外报告；落盘已经由 HostService 完成。 */
   onPaired?: (device: DeviceRecord) => void;
@@ -477,7 +477,7 @@ export class HostService {
   #disabledSources = new Set<AgentKind>();
   #unsubscribeEnablement: (() => void) | undefined;
   #unsubscribeExtensions: (() => void) | undefined;
-  #unsubscribeSharedWorkspaces: (() => void) | undefined;
+  readonly #sharedWorkspaceManager = new SharedWorkspaceManager();
   #hermes: HermesHostConnection | undefined;
   #kimi: Partial<Record<KimiKind, KimiRuntime>> = {};
   /** Keep the per-backend announcement ledger aligned when a viewer detaches. */
@@ -1168,8 +1168,9 @@ export class HostService {
       runtimes: () => this.#resourceRuntimes(),
       sharedServices: () => this.#resourceSharedServices(),
       closeSession: target => this.#closeSessionFromResources(target),
-      ...(options.restartResourceService === undefined ? {} : { restartService: options.restartResourceService }),
-      ...(options.terminateResourceService === undefined ? {} : { terminateService: options.terminateResourceService }),
+      restartService: serviceId => this.#restartResourceService(serviceId),
+      terminateService: serviceId => this.#terminateResourceService(serviceId),
+      afterTerminateService: serviceId => this.#afterTerminateResourceService(serviceId),
     });
     this.#conversationState = new AgentConversationState(agentStateRegistry);
     this.#toolInventory = new AgentToolInventory(agentStateRegistry);
@@ -1229,7 +1230,7 @@ export class HostService {
     return lease.isCurrent() && this.#agy === runtime && runtime.isReady();
   }
 
-  #startManagedAgy(lease: AgentLifecycleLease): void {
+  #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
     if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
     const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
     this.#backends.push(runtime);
@@ -1264,7 +1265,17 @@ export class HostService {
         this.#agyRetry.unref();
       }
     };
-    void runtime.start();
+    if (autoStart) void runtime.start();
+  }
+
+  async #suspendManagedAgy(): Promise<boolean> {
+    const active = Boolean(this.#agy && (this.#agy.isReady() || this.#agy.isStarting || this.#agy.pid !== undefined));
+    const lease = this.#managedAgents.lease(AGY_KIND);
+    await this.#stopManagedAgy();
+    if (lease?.isCurrent() && !this.#disabledSources.has(AGY_KIND)) {
+      this.#startManagedAgy(lease, false);
+    }
+    return active;
   }
 
   async #stopManagedAgy(): Promise<void> {
@@ -2309,7 +2320,7 @@ export class HostService {
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
         HOST_FEATURE_RESOURCES,
-        ...(this.#options.sharedWorkspaceManager ? [HOST_FEATURE_SHARED_WORKSPACE] : []),
+        HOST_FEATURE_SHARED_WORKSPACE,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2323,10 +2334,9 @@ export class HostService {
         RUNTIME_VIEW_CLOSE_FEATURE,
         ...(this.#kimi[KIMI_KIND] || this.#options.createKimiCodeRuntime ? [DEVICE_FEATURE_KIMI_CODE] : []),
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
-        ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || (this.#options.sharedWorkspaceManager && features.has(HOST_FEATURE_SHARED_WORKSPACE)) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2381,22 +2391,6 @@ export class HostService {
     }
     if (this.#options.extensionManager) {
       this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
-    }
-    if (this.#options.sharedWorkspaceManager) {
-      this.#unsubscribeSharedWorkspaces = this.#options.sharedWorkspaceManager.subscribe(roots => {
-        if (this.#providerFactsClosing || this.#serviceClosed) return;
-        for (const [id, features] of this.#deviceFeatures) {
-          if (features.has(HOST_FEATURE_SHARED_WORKSPACE)) {
-            this.#sendToDevice(id, {
-              type: "host.shared_workspace.roots.result",
-              protocolVersion: PROTOCOL_VERSION,
-              requestId: "push",
-              ok: true,
-              roots,
-            });
-          }
-        }
-      });
     }
     this.#attachBotManager();
     await this.#options.botManager?.warmup().catch(() => undefined);
@@ -2783,29 +2777,31 @@ export class HostService {
 
     const codexBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codex" && !this.#disabledSources.has("codex"));
     if (codexBackend && !hasService("service:codex")) {
+      const codexPid = codexBackend.pid ?? null;
       services.push({
         id: "service:codex",
         agentKind: "codex",
         label: "Codex App Server",
-        pid: codexBackend.pid ?? null,
+        pid: codexPid,
         status: codexBackend.isReady() ? "running" : "starting",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: true,
         canRestart: false,
       });
     }
     const codexDesktopBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codexDesktop" && !this.#disabledSources.has("codexDesktop"));
     if (codexDesktopBackend && !hasService("service:codexDesktop")) {
+      const codexDesktopPid = codexDesktopBackend.pid ?? null;
       services.push({
         id: "service:codexDesktop",
         agentKind: "codexDesktop",
         label: "Codex Desktop",
-        pid: codexDesktopBackend.pid ?? null,
+        pid: codexDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: codexDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -2822,7 +2818,7 @@ export class HostService {
         status: "running",
         locality: dshRemote ? "remote" : "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: !dshRemote && dshPid !== null,
         canRestart: false,
       });
     }
@@ -2838,7 +2834,7 @@ export class HostService {
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: dshDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -2846,7 +2842,7 @@ export class HostService {
       const ready = this.#openClaw?.isReady() === true;
       if (ready || this.#openClawStart.startup.starting) {
         const launcherPid = this.#options.openClawLauncher?.pid?.();
-        const pid = launcherPid ?? (ready ? await this.#loopbackPids.resolveUrl(this.#openClawStart.url) : null);
+        const pid = launcherPid ?? await this.#loopbackPids.resolveUrl(this.#openClawStart.url);
         services.push({
           id: "service:openclaw",
           agentKind: "openclaw",
@@ -2855,7 +2851,7 @@ export class HostService {
           status: ready ? "running" : "starting",
           locality: "local",
           ownedProcess: launcherPid !== undefined && pid === launcherPid,
-          canTerminate: false,
+          canTerminate: (pid ?? null) !== null || this.#openClawStart.startup.starting,
           canRestart: false,
         });
       }
@@ -2863,7 +2859,7 @@ export class HostService {
     if (this.#hermes?.isLocal && !this.#disabledSources.has("hermes") && !hasService("service:hermes")) {
       const ready = this.#hermes.backend?.isReady() === true;
       if (ready || this.#hermes.starting) {
-        const pid = ready ? await this.#loopbackPids.resolveUrl(this.#hermes.apiOrigin) : null;
+        const pid = this.#hermes.apiOrigin ? await this.#loopbackPids.resolveUrl(this.#hermes.apiOrigin) : null;
         services.push({
           id: "service:hermes",
           agentKind: "hermes",
@@ -2872,7 +2868,7 @@ export class HostService {
           status: ready ? "running" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || this.#hermes.starting,
           canRestart: false,
         });
       }
@@ -2880,15 +2876,16 @@ export class HostService {
     const kimiWeb = this.#kimi[KIMI_KIND];
     if (kimiWeb && !this.#disabledSources.has(KIMI_KIND) && !hasService("service:kimiCode")) {
       if (kimiWeb.isReady() || kimiWeb.isStarting) {
+        const pid = kimiWeb.pid ?? (kimiWeb.endpointUrl ? await this.#loopbackPids.resolveUrl(kimiWeb.endpointUrl) : null);
         services.push({
           id: "service:kimiCode",
           agentKind: "kimiCode",
           label: "Kimi Code Web 服务",
-          pid: kimiWeb.pid ?? null,
+          pid,
           status: kimiWeb.isReady() ? "running" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || kimiWeb.isStarting,
           canRestart: false,
         });
       }
@@ -2896,51 +2893,144 @@ export class HostService {
     const kimiDesktop = this.#kimi[KIMI_DESKTOP_KIND];
     if (kimiDesktop && !this.#disabledSources.has(KIMI_DESKTOP_KIND) && !hasService("service:kimiCodeDesktop")) {
       if (kimiDesktop.isReady() || kimiDesktop.isStarting) {
+        const pid = kimiDesktop.pid ?? (kimiDesktop.endpointUrl ? await this.#loopbackPids.resolveUrl(kimiDesktop.endpointUrl) : null);
         services.push({
           id: "service:kimiCodeDesktop",
           agentKind: "kimiCodeDesktop",
           label: "Kimi Code Desktop",
-          pid: kimiDesktop.pid ?? null,
+          pid,
           status: kimiDesktop.isReady() ? "attached" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || kimiDesktop.isStarting,
           canRestart: false,
         });
       }
     }
-    if (this.#opencodeConnection && !hasService("service:opencode")) {
+    if (this.#opencodeConnection && !this.#disabledSources.has(OPENCODE_KIND) && !hasService("service:opencode")) {
       const status = this.#opencodeConnection.status;
-      if (status.state === "ready" || this.#opencodeConnection.starting) {
+      const pid = this.#opencodeConnection.identity?.pid
+        ?? (this.#opencodeConnection.identity?.origin ? await this.#loopbackPids.resolveUrl(this.#opencodeConnection.identity.origin) : null);
+      if (status.state === "ready" || this.#opencodeConnection.starting || pid !== null) {
         services.push({
           id: "service:opencode",
           agentKind: "opencode",
           label: "OpenCode 服务",
-          pid: this.#opencodeConnection.identity?.pid ?? null,
+          pid,
           status: this.#opencodeConnection.starting ? "starting" : "running",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || this.#opencodeConnection.starting,
           canRestart: false,
         });
       }
     }
-    if (this.#agy && !hasService("service:agy")) {
-      if (this.#agy.isReady() || this.#agy.isStarting) {
+    if (this.#agy && !this.#disabledSources.has(AGY_KIND) && !hasService("service:agy")) {
+      const agyPid = this.#agy.pid ?? null;
+      if (this.#agy.isReady() || this.#agy.isStarting || agyPid !== null) {
         services.push({
           id: "service:agy",
           agentKind: "agy",
           label: "Antigravity ACP 服务",
-          pid: this.#agy.pid ?? null,
+          pid: agyPid,
           status: this.#agy.isReady() ? "running" : "starting",
           locality: "local",
-          ownedProcess: false,
-          canTerminate: false,
-          canRestart: false,
+          ownedProcess: true,
+          canTerminate: true,
+          canRestart: true,
         });
       }
     }
     return services;
+  }
+
+  async #restartResourceService(serviceId: string): Promise<boolean> {
+    if (this.#options.restartResourceService && await this.#options.restartResourceService(serviceId)) {
+      return true;
+    }
+    if (serviceId === "service:agy") {
+      await this.#suspendManagedAgy();
+      return (await this.retryAgyConnection()) === true;
+    }
+    return false;
+  }
+
+  async #terminateResourceService(serviceId: string): Promise<boolean> {
+    if (this.#options.terminateResourceService && await this.#options.terminateResourceService(serviceId)) {
+      return true;
+    }
+    switch (serviceId) {
+      case "service:agy":
+        return await this.#suspendManagedAgy();
+      case "service:opencode": {
+        if (!this.#opencodeConnection) return false;
+        const wasStarting = this.#opencodeConnection.starting;
+        this.#opencodeConnection.cancelStartup();
+        return wasStarting;
+      }
+      case "service:openclaw": {
+        if (!this.#openClawStart?.localEndpoint) return false;
+        const wasStarting = this.#openClawStart.startup.starting;
+        this.#openClawStart.startup.cancel();
+        return wasStarting;
+      }
+      case "service:hermes": {
+        if (!this.#hermes?.isLocal) return false;
+        const wasActive = this.#hermes.starting || this.#hermes.backend?.isReady() === true;
+        await this.#hermes.disconnect();
+        return wasActive;
+      }
+      case "service:kimiCode":
+      case "service:kimiCodeDesktop": {
+        const kind = serviceId === "service:kimiCodeDesktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+        const runtime = this.#kimi[kind];
+        if (!runtime) return false;
+        const wasStarting = runtime.isStarting;
+        runtime.cancelStartup();
+        return wasStarting;
+      }
+      case "service:codex": {
+        const codexBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codex");
+        if (!codexBackend) return false;
+        this.detachCodexRuntime(codexBackend);
+        await codexBackend.stop().catch(() => undefined);
+        return true;
+      }
+      case "service:dsh":
+      case "service:dshDesktop": {
+        const kind = serviceId === "service:dshDesktop" ? "dshDesktop" : "dsh";
+        const rt = this.#dsh[kind].runtime;
+        if (!rt) return false;
+        if (kind === "dsh" && rt.endpointUrl && !isLoopbackEndpoint(rt.endpointUrl)) return false;
+        this.detachDshRuntime(rt);
+        await rt.stop().catch(() => undefined);
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  async #afterTerminateResourceService(serviceId: string): Promise<void> {
+    await this.#options.afterTerminateResourceService?.(serviceId);
+    switch (serviceId) {
+      case "service:opencode":
+        await this.#opencodeConnection?.refresh().catch(() => undefined);
+        break;
+      case "service:kimiCode":
+      case "service:kimiCodeDesktop": {
+        const kind = serviceId === "service:kimiCodeDesktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+        this.#kimi[kind]?.disconnectCurrent("Kimi Code 已手动结束");
+        break;
+      }
+      case "service:hermes":
+        if (this.#hermes?.isLocal) await this.#hermes.disconnect();
+        break;
+      case "service:openclaw":
+        this.#invalidateCatalog();
+        this.#broadcastDeviceReady(OPENCLAW_KIND);
+        break;
+    }
   }
 
   async #closeSessionFromResources(target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }): Promise<boolean> {
@@ -3441,12 +3531,6 @@ export class HostService {
         for (const s of catalog.sessions) {
           if (s.cwd) dirs.add(s.cwd);
         }
-        if (this.#options.sharedWorkspaceManager) {
-          const roots = await this.#options.sharedWorkspaceManager.listRoots({ includeDisabled: false }).catch(() => []);
-          for (const root of roots) {
-            if (root.available && root.path) dirs.add(root.path);
-          }
-        }
         return [...dirs];
       },
       runtimeStatus: (runtimeId, sessionId) => {
@@ -3779,8 +3863,6 @@ export class HostService {
     this.#unsubscribeEnablement = undefined;
     this.#unsubscribeExtensions?.();
     this.#unsubscribeExtensions = undefined;
-    this.#unsubscribeSharedWorkspaces?.();
-    this.#unsubscribeSharedWorkspaces = undefined;
     this.#options.botManager?.attachHost(undefined);
     if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
     else await this.#stopManagedOpenClaw();
@@ -4158,12 +4240,10 @@ export class HostService {
       return;
     }
     if (message.type === "voice.cleanup.provider.request") {
-      const manager = this.#options.providers;
-      const reply = (result: object): void => this.#sendJsonToDevice(deviceId, {
-        type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, ...result,
+      // ADR-0064 (v0.1.30): retired feature; reply immediately so 0.1.30 clients fall back to local rules without timing out.
+      this.#sendJsonToDevice(deviceId, {
+        type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, error: "unavailable",
       }, "ctl");
-      if (!manager) reply({ error: "unavailable" });
-      else void runVoiceCleanup(manager, message).then(reply, () => reply({ error: "unavailable" }));
       return;
     }
     if (message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription") {
@@ -4313,11 +4393,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.roots.read") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleRootsRead(message.requestId)
-        : Promise.resolve({ type: "host.shared_workspace.roots.result" as const, requestId: message.requestId, ok: false, roots: [], error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleRootsRead(message.requestId).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4326,11 +4403,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.list") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleList(message.requestId, message.rootId, message.relPath, message.query)
-        : Promise.resolve({ type: "host.shared_workspace.list.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, entries: [], error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleList(message.requestId, message.path, message.query, message.offset).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4339,11 +4413,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.read_file") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleReadFile(message.requestId, message.rootId, message.relPath, message.maxBytes, message.thumbnailMaxPx)
-        : Promise.resolve({ type: "host.shared_workspace.read_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleReadFile(message.requestId, message.path, message.maxBytes, message.thumbnailMaxPx).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4352,11 +4423,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.write_file") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleWriteFile(message.requestId, message.rootId, message.relPath, message.encoding, message.content, message.overwrite === true)
-        : Promise.resolve({ type: "host.shared_workspace.write_file.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleWriteFile(message.requestId, message.directoryPath, message.fileName, message.encoding, message.content, message.overwrite === true).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -4365,11 +4433,8 @@ export class HostService {
     if (message.type === "host.shared_workspace.rename") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      const manager = this.#options.sharedWorkspaceManager;
-      const task = manager
-        ? manager.handleRename(message.requestId, message.rootId, message.relPath, message.newName)
-        : Promise.resolve({ type: "host.shared_workspace.rename.result" as const, requestId: message.requestId, ok: false, rootId: message.rootId, relPath: message.relPath, error: "共享工作区未启用" });
-      void task.then(result => {
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void manager.handleRename(message.requestId, message.path, message.newName).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -6088,7 +6153,18 @@ function isAddressInUse(error: unknown): boolean {
     (error as { code?: unknown }).code === "EADDRINUSE";
 }
 
-function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | VoiceCleanupRequest | undefined {
+type RetiredVoiceCleanupRequest = { type: "voice.cleanup.provider.request"; protocolVersion: number; requestId: string };
+
+function parseRetiredVoiceCleanupRequest(value: unknown): RetiredVoiceCleanupRequest | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  return row.type === "voice.cleanup.provider.request" && row.protocolVersion === PROTOCOL_VERSION
+    && typeof row.requestId === "string" && row.requestId.trim().length > 0 && row.requestId.length <= 128
+    ? { type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: row.requestId }
+    : undefined;
+}
+
+function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | RetiredVoiceCleanupRequest | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload.toString("utf8")) as unknown;
@@ -6097,5 +6173,5 @@ function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryReq
   }
   const result = DeviceE2ePayloadSchema.safeParse(parsed);
   if (result.success) return result.data;
-  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseVoiceCleanupRequest(parsed);
+  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseRetiredVoiceCleanupRequest(parsed);
 }

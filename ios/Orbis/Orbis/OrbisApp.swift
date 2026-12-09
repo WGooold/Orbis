@@ -76,7 +76,10 @@ struct OrbisApp: App {
             .preferredColorScheme(preferredScheme)
             .environment(\.locale, AppLocalization.shared.locale)
             .environment(\.layoutDirection, .leftToRight)
-            .task { prepareReplyNotifications() }
+            .task {
+                prepareReplyNotifications()
+                Task.detached { SecureStore.shared.deleteRetiredVoiceCleanupAPIConfig() }
+            }
             .onChange(of: store.pairings) { _, _ in prepareReplyNotifications() }
             .onChange(of: AppLocalization.shared.language) { _, _ in prepareReplyNotifications() }
             .onChange(of: scenePhase) { _, phase in

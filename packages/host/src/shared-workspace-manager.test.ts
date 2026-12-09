@@ -1,77 +1,65 @@
-import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
   HOST_FEATURE_SHARED_WORKSPACE,
-  PROTOCOL_VERSION,
+   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
   SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
-  type SharedWorkspaceRoot,
 } from "@orbis/protocol";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 
-const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
 
 afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 });
 
-describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
-  it("validates feature token and read/write/rename/query/thumbnail protocol messages", () => {
-    expect(HOST_FEATURE_SHARED_WORKSPACE).toBe("host.shared-workspace.v1");
+describe("SharedWorkspaceManager & host.workspace.v1 full-disk protocol", () => {
+  it("parses path-addressed request and result wire schemas", () => {
+    expect(HOST_FEATURE_SHARED_WORKSPACE).toBe("host.workspace.v1");
 
     const rootsReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.roots.read",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-1",
+      requestId: "r-roots",
     });
     expect(rootsReq.type).toBe("host.shared_workspace.roots.read");
 
     const listReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.list",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-2",
-      rootId: "ws-123",
-      relPath: "design",
-      query: "needle",
+      requestId: "r-list",
+      path: "/Users/demo/project",
+      query: "spec",
     });
     if (listReq.type !== "host.shared_workspace.list") throw new Error("unexpected");
-    expect(listReq.query).toBe("needle");
+    expect(listReq.path).toBe("/Users/demo/project");
 
     const readReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.read_file",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-3",
-      rootId: "ws-123",
-      relPath: "design/home.png",
-      thumbnailMaxPx: 220,
+      requestId: "r-read",
+      path: "/Users/demo/project/README.md",
+      maxBytes: 65536,
+      thumbnailMaxPx: 240,
     });
     if (readReq.type !== "host.shared_workspace.read_file") throw new Error("unexpected");
-    expect(readReq.thumbnailMaxPx).toBe(220);
 
     const writeReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.write_file",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-4",
-      rootId: "ws-123",
-      relPath: "design/uploaded.png",
-      encoding: "base64",
-      content: "iVBORw0KGgo=",
+      requestId: "r-write",
+      directoryPath: "/Users/demo/project",
+      fileName: "notes.md",
+      encoding: "utf8",
+      content: "hello",
       overwrite: true,
     });
     expect(writeReq.type).toBe("host.shared_workspace.write_file");
@@ -79,273 +67,255 @@ describe("SharedWorkspaceManager & host.shared-workspace.v1 protocol", () => {
     const renameReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.rename",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-5",
-      rootId: "ws-123",
-      relPath: "design/uploaded.png",
-      newName: "final.png",
+      requestId: "r-rename",
+      path: "/Users/demo/project/notes.md",
+      newName: "notes-v2.md",
     });
     expect(renameReq.type).toBe("host.shared_workspace.rename");
-
-    const listRes = RelayToDeviceMessageSchema.parse({
-      type: "host.shared_workspace.list.result",
-      protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-2",
-      ok: true,
-      rootId: "ws-123",
-      relPath: "design",
-      query: "needle",
-      entries: [],
-      totalEntries: 350,
-      truncated: true,
-    });
-    if (listRes.type !== "host.shared_workspace.list.result") throw new Error("unexpected");
-    expect(listRes.totalEntries).toBe(350);
-    expect(listRes.truncated).toBe(true);
-
-    const tooLargeReadRes = RelayToDeviceMessageSchema.parse({
-      type: "host.shared_workspace.read_file.result",
-      protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-3",
-      ok: false,
-      rootId: "ws-123",
-      relPath: "design/huge.pdf",
-      name: "huge.pdf",
-      previewKind: "pdf",
-      sizeBytes: 5 * 1024 * 1024,
-      modifiedAtMs: 1700000000000,
-      tooLarge: true,
-      error: "文件较大，可通过分片通道加载预览",
-    });
-    if (tooLargeReadRes.type !== "host.shared_workspace.read_file.result") throw new Error("unexpected");
-    expect(tooLargeReadRes.tooLarge).toBe(true);
 
     const rootsRes = RelayToDeviceMessageSchema.parse({
       type: "host.shared_workspace.roots.result",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-1",
+      requestId: "r-roots",
       ok: true,
-      roots: [{ id: "ws-123", name: "Orbis", path: "/tmp/orbis", enabled: true, readOnly: true, available: true }],
+      roots: [
+        { kind: "home", name: "主目录", path: "/Users/demo" },
+        { kind: "root", name: "/", path: "/" },
+      ],
     });
     expect(rootsRes.type).toBe("host.shared_workspace.roots.result");
+
+    const listRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.list.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-list",
+      ok: true,
+      path: "/Users/demo/project",
+      parentPath: "/Users/demo",
+      entries: [
+        {
+          name: "README.md",
+          path: "/Users/demo/project/README.md",
+          kind: "file",
+          sizeBytes: 128,
+          modifiedAtMs: 1700000000000,
+          mimeType: "text/plain; charset=utf-8",
+          previewKind: "text",
+        },
+      ],
+      totalEntries: 1,
+    });
+    expect(listRes.type).toBe("host.shared_workspace.list.result");
+
+    const readRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.read_file.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-read",
+      ok: false,
+      path: "/Users/demo/project/large.pdf",
+      name: "large.pdf",
+      previewKind: "pdf",
+      sizeBytes: 4_000_000,
+      tooLarge: true,
+      error: "too large",
+    });
+    expect(readRes.type).toBe("host.shared_workspace.read_file.result");
 
     const writeRes = RelayToDeviceMessageSchema.parse({
       type: "host.shared_workspace.write_file.result",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-4",
+      requestId: "r-write",
       ok: true,
-      rootId: "ws-123",
-      relPath: "design/uploaded.png",
-      entry: {
-        name: "uploaded.png",
-        relPath: "design/uploaded.png",
-        kind: "file",
-        sizeBytes: 8,
-        modifiedAtMs: 1700000000000,
-        mimeType: "image/png",
-        previewKind: "image",
-      },
+      directoryPath: "/Users/demo/project",
+      path: "/Users/demo/project/notes.md",
     });
     expect(writeRes.type).toBe("host.shared_workspace.write_file.result");
 
     const renameRes = RelayToDeviceMessageSchema.parse({
       type: "host.shared_workspace.rename.result",
       protocolVersion: PROTOCOL_VERSION,
-      requestId: "req-5",
+      requestId: "r-rename",
       ok: true,
-      rootId: "ws-123",
-      relPath: "design/uploaded.png",
-      newRelPath: "design/final.png",
+      path: "/Users/demo/project/notes.md",
+      newPath: "/Users/demo/project/notes-v2.md",
     });
     expect(renameRes.type).toBe("host.shared_workspace.rename.result");
   });
 
-  it("persists roots, lists sorted entries without child-dir fan-out, reads text/binary files, and blocks traversal/symlink escapes", async () => {
-    const stateDir = await makeTempDir("orbis-sw-state-");
-    const rootDir = await makeTempDir("orbis-sw-root-");
-    const outsideDir = await makeTempDir("orbis-sw-outside-");
+  it("discovers system quick-access anchors and lists any directory on disk without whitelist setup", async () => {
+    const fakeHome = await mkdtemp(join(tmpdir(), "orbis-ws-home-"));
+    const externalDir = await mkdtemp(join(tmpdir(), "orbis-ws-ext-"));
+    tempDirs.push(fakeHome, externalDir);
 
-    await mkdir(join(rootDir, "design"), { recursive: true });
-    await writeFile(join(rootDir, "README.md"), "# Orbis Shared Workspace\n", "utf8");
-    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
-    await writeFile(join(rootDir, "design", "home.png"), pngHeader);
-    await writeFile(join(outsideDir, "secret.txt"), "top-secret", "utf8");
-    await symlink(join(outsideDir, "secret.txt"), join(rootDir, "escape.txt"));
+    await mkdir(join(fakeHome, "Desktop"), { recursive: true });
+    await mkdir(join(fakeHome, "Downloads"), { recursive: true });
+    await writeFile(join(fakeHome, "hello.txt"), "home file\n", "utf8");
+    await writeFile(join(externalDir, "outside.md"), "# Full disk access\n", "utf8");
+    // Symlink inside fakeHome pointing to externalDir must be visible (no artificial jail).
+    await symlink(join(externalDir, "outside.md"), join(fakeHome, "linked-outside.md"));
 
-    const manager = new SharedWorkspaceManager(stateDir);
-    const added = await manager.addRoot(rootDir, "测试工作区");
-    expect(added.name).toBe("测试工作区");
-    expect(added.enabled).toBe(true);
-    expect(added.readOnly).toBe(true);
-    expect(added.available).toBe(true);
+    const manager = new SharedWorkspaceManager({ homeDir: fakeHome });
 
-    // Reload from disk in a fresh manager instance
-    const reloaded = new SharedWorkspaceManager(stateDir);
-    const rootsResult = await reloaded.handleRootsRead("r-1");
-    expect(rootsResult.ok).toBe(true);
-    expect(rootsResult.roots).toHaveLength(1);
-    expect(rootsResult.roots[0]!.id).toBe(added.id);
+    const rootsRes = await manager.handleRootsRead("req-roots");
+    expect(rootsRes.ok).toBe(true);
+    expect(rootsRes.roots.map(r => r.kind)).toContain("home");
+    expect(rootsRes.roots.map(r => r.kind)).toContain("desktop");
+    expect(rootsRes.roots.map(r => r.kind)).toContain("downloads");
 
-    // List root directory: symlink escaping root must be omitted
-    const listRoot = await reloaded.handleList("r-2", added.id, "");
-    expect(listRoot.ok).toBe(true);
-    expect(listRoot.entries.map(e => e.name)).toEqual(["design", "README.md"]);
-    expect(listRoot.entries[0]!.kind).toBe("directory");
-    expect(listRoot.entries[0]!.itemCount).toBeUndefined();
-    expect(listRoot.entries[1]!.previewKind).toBe("text");
-    expect(listRoot.totalEntries).toBe(2);
+    // Empty path defaults directly to homeDir
+    const homeList = await manager.handleList("req-home", "");
+    expect(homeList.ok).toBe(true);
+    expect(homeList.path).toBe(fakeHome);
+    expect(homeList.parentPath).toBe(dirname(fakeHome));
+    expect(homeList.entries.map(e => e.name)).toEqual(["Desktop", "Downloads", "hello.txt", "linked-outside.md"]);
 
-    // Read UTF-8 text file
-    const readText = await reloaded.handleReadFile("r-3", added.id, "README.md");
-    expect(readText.ok).toBe(true);
-    expect(readText.encoding).toBe("utf8");
-    expect(readText.content).toBe("# Orbis Shared Workspace\n");
+    // Unregistered external directory is directly browsable and readable
+    const extList = await manager.handleList("req-ext", externalDir);
+    expect(extList.ok).toBe(true);
+    expect(extList.entries).toHaveLength(1);
+    expect(extList.entries[0]?.path).toBe(join(externalDir, "outside.md"));
 
-    // Read binary PNG file
-    const readPng = await reloaded.handleReadFile("r-4", added.id, "design/home.png");
-    expect(readPng.ok).toBe(true);
-    expect(readPng.encoding).toBe("base64");
-    expect(readPng.mimeType).toBe("image/png");
-    expect(readPng.previewKind).toBe("image");
-    expect(Buffer.from(readPng.content!, "base64")).toEqual(pngHeader);
-
-    // Reject path traversal and symlink escape
-    const traversal = await reloaded.handleList("r-5", added.id, "../outside");
-    expect(traversal.ok).toBe(false);
-
-    const escapeRead = await reloaded.handleReadFile("r-6", added.id, "escape.txt");
-    expect(escapeRead.ok).toBe(false);
-
-    // Remove root
-    expect(await reloaded.removeRoot(added.id)).toBe(true);
-    expect((await reloaded.listRoots({ includeDisabled: true }))).toHaveLength(0);
+    const readRes = await manager.handleReadFile("req-read", join(externalDir, "outside.md"));
+    expect(readRes.ok).toBe(true);
+    expect(readRes.content).toBe("# Full disk access\n");
   });
 
-  it("caps large directories at 200 items, supports server-side search beyond item 200, excerpts large logs, and guards >1.5MB binaries", async () => {
-    const stateDir = await makeTempDir("orbis-sw-perf-state-");
-    const rootDir = await makeTempDir("orbis-sw-perf-root-");
-    await mkdir(join(rootDir, "many"), { recursive: true });
+  it("allows default read-write uploads and renames while rejecting invalid filenames", async () => {
+    const workDir = await mkdtemp(join(tmpdir(), "orbis-ws-rw-"));
+    tempDirs.push(workDir);
+    const manager = new SharedWorkspaceManager({ homeDir: workDir });
+
+    // Reject path traversal in fileName
+    const badWrite = await manager.handleWriteFile("w-bad", workDir, "../escape.txt", "utf8", "nope", true);
+    expect(badWrite.ok).toBe(false);
+
+    // Default write succeeds without any desktop whitelist toggle
+    const write1 = await manager.handleWriteFile("w-1", workDir, "draft.md", "utf8", "v1", false);
+    expect(write1.ok).toBe(true);
+    expect(write1.path).toBe(join(workDir, "draft.md"));
+    expect(await readFile(join(workDir, "draft.md"), "utf8")).toBe("v1");
+
+    // Collision guard when overwrite is false
+    const writeDup = await manager.handleWriteFile("w-dup", workDir, "draft.md", "utf8", "v2", false);
+    expect(writeDup.ok).toBe(false);
+
+    // Overwrite succeeds when overwrite is true
+    const write2 = await manager.handleWriteFile("w-2", workDir, "draft.md", "utf8", "v2", true);
+    expect(write2.ok).toBe(true);
+    expect(await readFile(join(workDir, "draft.md"), "utf8")).toBe("v2");
+
+    // Rename succeeds cleanly
+    const renamed = await manager.handleRename("ren-1", join(workDir, "draft.md"), "final.md");
+    expect(renamed.ok).toBe(true);
+    expect(renamed.newPath).toBe(join(workDir, "final.md"));
+    expect(await readFile(join(workDir, "final.md"), "utf8")).toBe("v2");
+  });
+
+  it("paginates large directories at 200 items, supports server-side query filtering, and excerpts oversized logs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-ws-large-"));
+    tempDirs.push(dir);
+    const manager = new SharedWorkspaceManager({ homeDir: dir });
 
     await Promise.all(
-      Array.from({ length: 260 }, (_, idx) => {
-        const padded = String(idx + 1).padStart(4, "0");
-        const name = idx === 244 ? `file-${padded}-needle-target.txt` : `file-${padded}.txt`;
-        return writeFile(join(rootDir, "many", name), `entry-${idx + 1}`, "utf8");
-      }),
+      Array.from({ length: 240 }, (_, idx) =>
+        writeFile(join(dir, `file-${String(idx).padStart(3, "0")}.txt`), `line ${idx}`, "utf8"),
+      ),
     );
 
-    // Oversized binary (> 1.5 MB) and oversized UTF-8 log (> 256 KB)
-    const bigPdf = Buffer.alloc(SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES + 128 * 1024, 0x25);
-    await writeFile(join(rootDir, "large-spec.pdf"), bigPdf);
-
-    const headMarker = "HEAD_LINE_0001_START\n";
-    const middleFiller = "middle-log-entry-0123456789abcdef\n".repeat(12_000);
-    const tailMarker = "\nTAIL_LINE_9999_FINAL\n";
-    await writeFile(join(rootDir, "build.log"), headMarker + middleFiller + tailMarker, "utf8");
-
-    const manager = new SharedWorkspaceManager(stateDir);
-    const root = await manager.addRoot(rootDir, "压测目录");
-
-    const listed = await manager.handleList("p-1", root.id, "many");
+    const listed = await manager.handleList("l-all", dir);
     expect(listed.ok).toBe(true);
-    expect(listed.entries).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
-    expect(listed.totalEntries).toBe(260);
     expect(listed.truncated).toBe(true);
-    expect(listed.entries.some(e => e.name.includes("needle-target"))).toBe(false);
+    expect(listed.totalEntries).toBe(240);
+    expect(listed.entries).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
 
-    // Server-side search finds file #245 beyond the initial 200 slice
-    const searched = await manager.handleList("p-2", root.id, "many", "NEEDLE-TARGET");
+    const searched = await manager.handleList("l-q", dir, "file-235");
     expect(searched.ok).toBe(true);
-    expect(searched.query).toBe("NEEDLE-TARGET");
     expect(searched.entries).toHaveLength(1);
-    expect(searched.entries[0]!.name).toBe("file-0245-needle-target.txt");
-    expect(searched.truncated).toBeUndefined();
+    expect(searched.entries[0]?.name).toBe("file-235.txt");
 
-    // > 1.5 MB binary returns tooLarge: true with metadata instead of blowing up mobile queues
-    const readBigPdf = await manager.handleReadFile("p-3", root.id, "large-spec.pdf");
-    expect(readBigPdf.ok).toBe(false);
-    expect(readBigPdf.tooLarge).toBe(true);
-    expect(readBigPdf.previewKind).toBe("pdf");
-    expect(readBigPdf.sizeBytes).toBe(bigPdf.byteLength);
-    expect(readBigPdf.content).toBeUndefined();
+    // Oversized UTF-8 log returns head+tail excerpt
+    const bigText = "START_HEAD\n" + "log line payload\n".repeat(30_000) + "END_TAIL\n";
+    const bigLogPath = join(dir, "server.log");
+    await writeFile(bigLogPath, bigText, "utf8");
+    const logRes = await manager.handleReadFile("r-log", bigLogPath);
+    expect(logRes.ok).toBe(true);
+    expect(logRes.truncated).toBe(true);
+    expect(logRes.content).toContain("START_HEAD");
+    expect(logRes.content).toContain("END_TAIL");
 
-    // > 256 KB text returns instant head+tail excerpt with truncated: true
-    const readLog = await manager.handleReadFile("p-4", root.id, "build.log");
-    expect(readLog.ok).toBe(true);
-    expect(readLog.truncated).toBe(true);
-    expect(readLog.encoding).toBe("utf8");
-    expect(readLog.content).toContain("HEAD_LINE_0001_START");
-    expect(readLog.content).toContain("TAIL_LINE_9999_FINAL");
-    expect(Buffer.byteLength(readLog.content!, "utf8")).toBeLessThan(120 * 1024);
+    // Oversized binary triggers tooLarge guard
+    const bigPdfPath = join(dir, "manual.pdf");
+    await writeFile(bigPdfPath, Buffer.alloc(SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES + 4096, 0x41));
+    const pdfRes = await manager.handleReadFile("r-pdf", bigPdfPath);
+    expect(pdfRes.ok).toBe(false);
+    expect(pdfRes.tooLarge).toBe(true);
+  });
 
-    // On macOS, Host downsamples large raster images when thumbnailMaxPx is requested
-    if (process.platform === "darwin") {
-      const sampleSrc = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/FinderIcon.icns";
-      const bigPng = join(rootDir, "poster.png");
-      await execFileAsync("/usr/bin/sips", ["-z", "1200", "1200", "-s", "format", "png", sampleSrc, "--out", bigPng]).catch(async () => {
-        // Fallback if sample icon path differs: create via python/sips not needed if absent
-      });
-      const exists = await manager.handleList("p-check", root.id, "", "poster.png");
-      if (exists.entries.length === 1) {
-        const thumbRes = await manager.handleReadFile("p-5", root.id, "poster.png", undefined, 220);
-        expect(thumbRes.ok).toBe(true);
-        expect(thumbRes.encoding).toBe("base64");
-        expect(thumbRes.sizeBytes!).toBeLessThan(64 * 1024);
+  it("handles 20,000-file + 300-symlink directories with fast Collator sorting, offset pagination, and bounded symlink probes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-ws-20k-"));
+    const extTargetDir = await mkdtemp(join(tmpdir(), "orbis-ws-20k-target-"));
+    tempDirs.push(dir, extTargetDir);
+    const symTarget = join(extTargetDir, "target.txt");
+    await writeFile(symTarget, "linked", "utf8");
+
+    const totalRegularFiles = 20_000;
+    const batchSize = 500;
+    for (let base = 0; base < totalRegularFiles; base += batchSize) {
+      const jobs: Promise<void>[] = [];
+      for (let i = base; i < Math.min(totalRegularFiles, base + batchSize); i += 1) {
+        jobs.push(writeFile(join(dir, `item-${String(i).padStart(5, "0")}.log`), `entry ${i}`, "utf8"));
       }
+      await Promise.all(jobs);
     }
-  });
+    await Promise.all(
+      Array.from({ length: 300 }, (_, idx) =>
+        symlink(symTarget, join(dir, `z-sym-${String(idx).padStart(3, "0")}.log`)),
+      ),
+    );
 
-  it("supports toggling enabled/readOnly, notifies subscribers, and enforces readOnly on write_file and rename", async () => {
-    const stateDir = await makeTempDir("orbis-sw-mut-state-");
-    const rootDir = await makeTempDir("orbis-sw-mut-root-");
-    await mkdir(join(rootDir, "docs"), { recursive: true });
+    const manager = new SharedWorkspaceManager({ homeDir: dir });
 
-    const manager = new SharedWorkspaceManager(stateDir);
-    const events: SharedWorkspaceRoot[][] = [];
-    const unsub = manager.subscribe(roots => events.push(roots));
+    const t0 = performance.now();
+    const page0 = await manager.handleList("l-20k-p0", dir);
+    const elapsedMs = performance.now() - t0;
+    console.log(`[20k benchmark] page0 listed in ${elapsedMs.toFixed(1)} ms (totalEntries=${page0.totalEntries})`);
 
-    const added = await manager.addRoot(rootDir, "项目文档", true);
-    expect(events).toHaveLength(1);
-    expect(events[0]).toHaveLength(1);
+    expect(page0.ok).toBe(true);
+    expect(elapsedMs).toBeLessThan(1_500);
+    // 20,000 regular files + capped 256 probed symlinks = 20,256 visible candidates
+    expect(page0.totalEntries).toBe(20_256);
+    expect(page0.truncated).toBe(true);
+    expect(page0.offset).toBeUndefined();
+    expect(page0.entries).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
+    expect(page0.entries[0]?.name).toBe("item-00000.log");
+    expect(page0.entries[199]?.name).toBe("item-00199.log");
 
-    // Read-only root must reject write_file and rename
-    const deniedWrite = await manager.handleWriteFile("w-1", added.id, "docs/note.md", "utf8", "hello");
-    expect(deniedWrite.ok).toBe(false);
-    expect(deniedWrite.error).toContain("仅查看");
+    // Page 2 via offset=200 seamlessly continues without overlap
+    const page1 = await manager.handleList("l-20k-p1", dir, undefined, 200);
+    expect(page1.ok).toBe(true);
+    expect(page1.offset).toBe(200);
+    expect(page1.truncated).toBe(true);
+    expect(page1.totalEntries).toBe(20_256);
+    expect(page1.entries).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
+    expect(page1.entries[0]?.name).toBe("item-00200.log");
+    expect(page1.entries[199]?.name).toBe("item-00399.log");
+    expect(RelayToDeviceMessageSchema.parse({ ...page1, protocolVersion: PROTOCOL_VERSION }).type).toBe("host.shared_workspace.list.result");
 
-    // Enable write permission via updateRoot
-    const writable = await manager.updateRoot(added.id, { readOnly: false });
-    expect(writable.readOnly).toBe(false);
-    expect(events).toHaveLength(2);
-    expect(events[1]![0]!.readOnly).toBe(false);
+    // Final page via offset=20200 returns remaining 56 items and clears truncated
+    const lastPage = await manager.handleList("l-20k-last", dir, undefined, 20_200);
+    expect(lastPage.ok).toBe(true);
+    expect(lastPage.offset).toBe(20_200);
+    expect(lastPage.truncated).toBeUndefined();
+    expect(lastPage.entries).toHaveLength(56);
 
-    // Write UTF-8 file inside subfolder
-    const okWrite = await manager.handleWriteFile("w-2", added.id, "docs/note.md", "utf8", "# Note\n");
-    expect(okWrite.ok).toBe(true);
-    expect(okWrite.entry?.name).toBe("note.md");
-
-    // Duplicate write without overwrite=true must reject
-    const dupWrite = await manager.handleWriteFile("w-3", added.id, "docs/note.md", "utf8", "# Overwritten\n", false);
-    expect(dupWrite.ok).toBe(false);
-
-    // Overwrite=true succeeds
-    const overWrite = await manager.handleWriteFile("w-4", added.id, "docs/note.md", "utf8", "# Updated\n", true);
-    expect(overWrite.ok).toBe(true);
-
-    // Rename file within directory
-    const renamed = await manager.handleRename("rn-1", added.id, "docs/note.md", "changelog.md");
-    expect(renamed.ok).toBe(true);
-    expect(renamed.newRelPath).toBe("docs/changelog.md");
-
-    // Reject rename with slash / traversal
-    const badRename = await manager.handleRename("rn-2", added.id, "docs/changelog.md", "../outside.md");
-    expect(badRename.ok).toBe(false);
-
-    // Disabling root hides it from mobile handleRootsRead/handleList while keeping it in includeDisabled
-    await manager.updateRoot(added.id, { enabled: false });
-    expect((await manager.handleRootsRead("r-disabled")).roots).toHaveLength(0);
-    expect((await manager.listRoots({ includeDisabled: true }))).toHaveLength(1);
-    expect((await manager.handleList("l-disabled", added.id, "")).ok).toBe(false);
-
-    unsub();
-  });
+    // Server-side query instantly locates deep item #19,988
+    const ts0 = performance.now();
+    const deepHit = await manager.handleList("l-20k-search", dir, "item-19988");
+    const searchMs = performance.now() - ts0;
+    console.log(`[20k benchmark] deep search 'item-19988' finished in ${searchMs.toFixed(1)} ms`);
+    expect(deepHit.ok).toBe(true);
+    expect(searchMs).toBeLessThan(800);
+    expect(deepHit.entries).toHaveLength(1);
+    expect(deepHit.entries[0]?.name).toBe("item-19988.log");
+  }, 30_000);
 });

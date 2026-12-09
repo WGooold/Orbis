@@ -119,7 +119,14 @@ export class KimiRuntime implements AgentBackend {
       : this.#connector.status.state === "not_running" && this.#startFailure ? this.#startFailure.message : this.#connector.status.reason;
   }
   get pid(): number | undefined { return this.#connector.client?.instance.pid; }
+  get endpointUrl(): string | undefined { return this.#connector.client?.endpoint.href; }
   get isStarting(): boolean { return this.#starting !== undefined; }
+  cancelStartup(): void { this.#startRequests.clear(); }
+  disconnectCurrent(reason = "Kimi Code 已断开"): void {
+    this.#startRequests.clear();
+    this.#disconnected(reason);
+    this.#connector.disconnectCurrent(reason);
+  }
   canLaunch(): boolean {
     return this.isReady() || this.#starting !== undefined || (this.#launchCandidate === true && this.#connector.status.state === "not_running");
   }

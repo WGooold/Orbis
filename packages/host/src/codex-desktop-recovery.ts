@@ -43,6 +43,14 @@ export function readDesktopRecoveryStatus(endpointFile: string, duringStartup = 
   } catch { return undefined; }
 }
 
+export function readDesktopRecoveryDetail(endpointFile: string): { at: string; detail: string } | undefined {
+  try {
+    const record = JSON.parse(readFileSync(desktopRecoveryPath(endpointFile), "utf8")) as { schema?: unknown; at?: unknown; detail?: unknown };
+    if (record.schema !== 1 || typeof record.detail !== "string" || record.detail.trim().length === 0) return undefined;
+    return { at: typeof record.at === "string" ? record.at : "", detail: record.detail.trim() };
+  } catch { return undefined; }
+}
+
 function writeRecovery(endpointFile: string, phase: DesktopRecoveryPhase, reason: string, detail?: unknown): void {
   const file = desktopRecoveryPath(endpointFile), temporary = `${file}.${process.pid}.tmp`;
   try {
@@ -87,7 +95,7 @@ export async function recoverNativeDesktop(endpointFile: string, error: unknown,
   const subject = cause === "wrapper" ? "Orbis 未能准备好 Codex 包装器" : "Orbis 未找到可运行的匹配 CLI";
   const app = platform === "darwin" ? "程序坞" : "开始菜单";
   const reason = suspendFailure === undefined
-    ? `${subject}，已暂停桌面接入。请自行完全退出 Codex，再从${app}重新打开；无需重启 Host。`
+    ? `${subject}，已暂停桌面接入。如需暂以原生方式使用，请自行完全退出 Codex 后从${app}重新打开；无需重启 Host。`
     : `${subject}，且未能恢复原生启动入口。请检查用户环境变量 CODEX_CLI_PATH 中的 Orbis 入口；无需重启 Host。`;
   writeRecovery(endpointFile, "native", reason, [String(error), ...(suspendFailure === undefined ? [] : [String(suspendFailure)])].join("\n"));
   return reason;

@@ -696,7 +696,7 @@ ColumnLayout {
                                     enabled: !host.resourceActionBusy
                                     onClicked: root.askConfirm(
                                         "结束 " + String(groupService.label) + "？",
-                                        "由 Orbis 托管的后台服务将被停止，后续会话请求会按需重新拉起。",
+                                        "该本机后台服务将被停止，后续会话请求可按需重新拉起。",
                                         { kind: "terminate_service", serviceId: groupService.id },
                                         true
                                     )

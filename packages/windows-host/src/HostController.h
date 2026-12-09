@@ -143,9 +143,6 @@ class HostController : public QObject {
     Q_PROPERTY(bool resourcesLoading READ resourcesLoading NOTIFY resourcesChanged)
     Q_PROPERTY(bool resourceActionBusy READ resourceActionBusy NOTIFY resourcesChanged)
     Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
-    Q_PROPERTY(QVariantList sharedWorkspaces READ sharedWorkspaces NOTIFY sharedWorkspacesChanged)
-    Q_PROPERTY(bool sharedWorkspacesLoading READ sharedWorkspacesLoading NOTIFY sharedWorkspacesChanged)
-    Q_PROPERTY(QString sharedWorkspaceError READ sharedWorkspaceError NOTIFY sharedWorkspacesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
     Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
@@ -267,9 +264,6 @@ public:
     bool resourcesLoading() const { return m_resourcesReadPending; }
     bool resourceActionBusy() const { return m_resourceActionPending > 0; }
     QString resourceError() const { return m_resourceError; }
-    QVariantList sharedWorkspaces() const { return m_sharedWorkspaces; }
-    bool sharedWorkspacesLoading() const { return m_sharedWorkspacesPending; }
-    QString sharedWorkspaceError() const { return m_sharedWorkspaceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
     QVariantMap tokenUsage() const { return m_tokenUsage; }
@@ -383,12 +377,6 @@ public:
     Q_INVOKABLE void loadTokenUsage(const QVariantMap &params = {});
     Q_INVOKABLE void syncTokenUsage(const QVariantMap &params = {});
     Q_INVOKABLE void clearTokenUsageError();
-    Q_INVOKABLE void refreshSharedWorkspaces();
-    Q_INVOKABLE void addSharedWorkspace(const QString &path, const QString &name = QString());
-    Q_INVOKABLE void updateSharedWorkspace(const QString &rootId, const QVariantMap &patch);
-    Q_INVOKABLE void removeSharedWorkspace(const QString &rootId);
-    Q_INVOKABLE void clearSharedWorkspaceError();
-    Q_INVOKABLE void openSharedWorkspacePath(const QString &path);
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -435,7 +423,6 @@ signals:
     void exitFailed();
     void githubStarChanged();
     void resourcesChanged();
-    void sharedWorkspacesChanged();
     void tokenUsageChanged();
 private:
     friend class HostActivationTest;
@@ -444,7 +431,6 @@ private:
     friend class HostLiveChangeTest;
     friend class OverviewRowHoverTest;
     friend class OrbisBotDesktopTest;
-    friend class SharedWorkspaceDesktopTest;
     friend class TokenUsageDesktopTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
@@ -663,9 +649,6 @@ private:
     QString m_resourceError;
     bool m_resourcesReadPending = false;
     int m_resourceActionPending = 0;
-    QVariantList m_sharedWorkspaces;
-    QString m_sharedWorkspaceError;
-    bool m_sharedWorkspacesPending = false;
     QVariantMap m_tokenUsage;
     QString m_tokenUsageError;
     int m_tokenUsagePending = 0;

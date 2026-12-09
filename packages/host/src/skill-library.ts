@@ -323,7 +323,7 @@ export async function inspectSkillDeployment(input: {
       realpath(destPath).catch(() => resolvedLink),
       realpath(input.ssotSkillDir).catch(() => resolve(input.ssotSkillDir)),
     ]);
-    if (canonicalDest === canonicalSsot) {
+    if (canonicalDest === canonicalSsot || resolvedLink === resolve(input.ssotSkillDir)) {
       return { targetRootExists: true, present: true, owned: true, mode: "symlink", matchesContent: true };
     }
     return {
@@ -374,7 +374,7 @@ export async function deploySkillToTarget(input: {
   deployMode: SkillDeployMode;
   previousDeployedHash?: string | undefined;
   forceOverwrite?: boolean | undefined;
-}): Promise<{ status: "synced" | "target_missing" | "conflict"; mode?: "symlink" | "copy"; deployedHash?: string; detail?: string }> {
+}): Promise<{ status: "synced" | "target_missing" | "conflict"; mode?: "symlink" | "copy"; deployedHash?: string; changed?: boolean; detail?: string }> {
   const inspection = await inspectSkillDeployment({
     ssotSkillDir: input.ssotSkillDir,
     ssotTreeHash: input.ssotTreeHash,
@@ -403,6 +403,7 @@ export async function deploySkillToTarget(input: {
       status: "synced",
       mode: inspection.mode ?? "symlink",
       deployedHash: input.ssotTreeHash,
+      changed: false,
     };
   }
 
@@ -415,7 +416,7 @@ export async function deploySkillToTarget(input: {
   if (desiredMode === "symlink" || desiredMode === "auto") {
     try {
       await symlink(input.ssotSkillDir, destPath, process.platform === "win32" ? "junction" : "dir");
-      return { status: "synced", mode: "symlink", deployedHash: input.ssotTreeHash };
+      return { status: "synced", mode: "symlink", deployedHash: input.ssotTreeHash, changed: true };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (desiredMode === "symlink" || !["EPERM", "EACCES", "ENOSYS", "EXDEV"].includes(code ?? "")) {
@@ -436,7 +437,7 @@ export async function deploySkillToTarget(input: {
     await cp(input.ssotSkillDir, destPath, { recursive: true, dereference: true });
   }
   const copiedHash = await computeSkillTreeHash(destPath);
-  return { status: "synced", mode: "copy", deployedHash: copiedHash };
+  return { status: "synced", mode: "copy", deployedHash: copiedHash, changed: true };
 }
 
 export async function undeploySkillFromTarget(input: {

@@ -152,6 +152,7 @@ struct ChatView: View {
                     connection: actions.connection,
                     agentKind: model.shell.kind,
                     runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
+                    sessionCwd: actions.runtime?.cwd ?? fallbackRuntime.cwd,
                     fullScreen: $sharedWorkspaceState.fullScreen,
                     isDockedSplit: true,
                     onQuickAsk: { text in _ = actions.sendMessage(text) },
@@ -172,6 +173,7 @@ struct ChatView: View {
                 connection: actions.connection,
                 agentKind: model.shell.kind,
                 runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
+                sessionCwd: actions.runtime?.cwd ?? fallbackRuntime.cwd,
                 fullScreen: $sharedWorkspaceState.fullScreen,
                 isDockedSplit: false,
                 onQuickAsk: { text in _ = actions.sendMessage(text) },
@@ -488,7 +490,7 @@ private struct SharedWorkspaceTurnBadgeObserver: ViewModifier {
         content
             .onAppear { wasWorking = isWorking }
             .onChange(of: isWorking) { old, now in
-                if old && !now && !state.isOpen && !connection.sharedWorkspaceRoots.isEmpty {
+                if old && !now && !state.isOpen && connection.supportsSharedWorkspace {
                     state.hasUnreadTurnBadge = true
                 }
                 wasWorking = now

@@ -465,12 +465,11 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     shaper: ShaperProfile;
     hostBulkBytesPerSec?: number;
     relayBulkBytesPerSec?: number;
-  }): Promise<{ rootId: string }> {
+  }): Promise<void> {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-sw-weaknet-state-"));
     workspaceDir = await mkdtemp(join(tmpdir(), "orbis-sw-weaknet-files-"));
 
-    const sharedWorkspaceManager = new SharedWorkspaceManager(stateDir);
-    const added = await sharedWorkspaceManager.addRoot(workspaceDir, "工程共享目录", false);
+    const sharedWorkspaceManager = new SharedWorkspaceManager({ homeDir: workspaceDir });
 
     const pskRoot = randomKey();
     const record: DeviceRecord = {
@@ -529,9 +528,9 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
           void sharedWorkspaceManager
             .handleList(
               msg.requestId as string,
-              msg.rootId as string,
-              (msg.relPath as string) ?? "",
+              (msg.path as string) ?? "",
               msg.query as string | undefined,
+              msg.offset as number | undefined,
             )
             .then((res) => sendHostJson(res));
           return;
@@ -540,8 +539,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
           void sharedWorkspaceManager
             .handleReadFile(
               msg.requestId as string,
-              msg.rootId as string,
-              msg.relPath as string,
+              msg.path as string,
               msg.maxBytes as number | undefined,
               msg.thumbnailMaxPx as number | undefined,
             )
@@ -552,8 +550,8 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
           void sharedWorkspaceManager
             .handleWriteFile(
               msg.requestId as string,
-              msg.rootId as string,
-              msg.relPath as string,
+              msg.directoryPath as string,
+              msg.fileName as string,
               msg.encoding as "utf8" | "base64",
               msg.content as string,
               Boolean(msg.overwrite),
@@ -563,7 +561,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
         }
         if (type === "host.shared_workspace.rename") {
           void sharedWorkspaceManager
-            .handleRename(msg.requestId as string, msg.rootId as string, msg.relPath as string, msg.newName as string)
+            .handleRename(msg.requestId as string, msg.path as string, msg.newName as string)
             .then((res) => sendHostJson(res));
           return;
         }
@@ -600,7 +598,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     await phone.performHandshake();
     pipe.resetMetrics();
 
-    return { rootId: added.id };
+    return;
   }
 
   it("Scenario 1: Host BulkTokenBucket < 1 MB/s admits indivisible 1 MiB chunks via debt repayment instead of deadlocking", async () => {
@@ -675,7 +673,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
   }, 20_000);
 
   it("Scenario 2: Extreme low bandwidth (64 KiB/s / 512 kbps, 180ms RTT) keeps ctl/msg snappy while streaming 1.75 MiB via 128 KiB chunks with zero RTO storms", async () => {
-    const { rootId } = await setupEnvironment({
+    await setupEnvironment({
       shaper: {
         oneWayLatencyMs: 90, // 180ms RTT
         downlinkBytesPerSec: 64 * 1024, // 64 KiB/s (~512 kbps)
@@ -696,8 +694,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     phone!.sendJson({
       type: "host.shared_workspace.read_file",
       requestId: "sw-read-oversized",
-      rootId,
-      relPath: "mockup-bundle.pdf",
+      path: largeFilePath,
       maxBytes: SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
     });
     const oversizedReply = await phone!.waitForJson((m) => m.requestId === "sw-read-oversized");
@@ -762,7 +759,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
       interactiveLatenciesMs.push(Math.round(performance.now() - t1));
 
       const t2 = performance.now();
-      phone!.sendJson({ type: "host.shared_workspace.read_file", requestId: "msg-small-md", rootId, relPath: "notes.md" });
+      phone!.sendJson({ type: "host.shared_workspace.read_file", requestId: "msg-small-md", path: join(workspaceDir!, "notes.md") });
       const mdRes = await phone!.waitForJson((m) => m.requestId === "msg-small-md", 5_000);
       expect(mdRes.channel).toBe("msg");
       expect(mdRes.message).toMatchObject({ ok: true, content: expect.stringContaining("弱网下依然秒开") });
@@ -772,13 +769,12 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
       phone!.sendJson({
         type: "host.shared_workspace.rename",
         requestId: "ctl-rename-mid-dl",
-        rootId,
-        relPath: "notes.md",
+        path: join(workspaceDir!, "notes.md"),
         newName: "notes-renamed.md",
       });
       const renameRes = await phone!.waitForJson((m) => m.requestId === "ctl-rename-mid-dl", 5_000);
       expect(renameRes.channel).toBe("ctl");
-      expect(renameRes.message).toMatchObject({ ok: true, newRelPath: "notes-renamed.md" });
+      expect(renameRes.message).toMatchObject({ ok: true, newPath: join(workspaceDir!, "notes-renamed.md") });
       interactiveLatenciesMs.push(Math.round(performance.now() - t3));
     })();
 
@@ -816,7 +812,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
   }, 65_000);
 
   it("Scenario 3: Congested cellular (128 KiB/s, 150ms RTT, 25% bulk packet loss) recovers dropped chunks cleanly & saves >92% wire bytes on 12-image scroll", async () => {
-    const { rootId } = await setupEnvironment({
+    await setupEnvironment({
       shaper: {
         oneWayLatencyMs: 75, // 150ms RTT
         downlinkBytesPerSec: 128 * 1024, // 128 KiB/s (~1 Mbps)
@@ -849,8 +845,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
           phone!.sendJson({
             type: "host.shared_workspace.read_file",
             requestId: reqId,
-            rootId,
-            relPath: name,
+            path: join(workspaceDir!, name),
             maxBytes: SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
             thumbnailMaxPx: 220,
           });
@@ -935,7 +930,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
   }, 45_000);
 
   it("Scenario 4 & 5: High-RTT (300ms, 96 KiB/s) 2,000-file directory + 2 MB log excerpt + blackhole soft-timeout & zero-rehandshake recovery", async () => {
-    const { rootId } = await setupEnvironment({
+    await setupEnvironment({
       shaper: {
         oneWayLatencyMs: 150, // 300ms RTT
         downlinkBytesPerSec: 96 * 1024, // 96 KiB/s
@@ -962,22 +957,20 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     phone!.sendJson({
       type: "host.shared_workspace.list",
       requestId: "list-2000",
-      rootId,
-      relPath: "massive-logs",
+      path: bigDir,
     });
     const listReply = await phone!.waitForJson((m) => m.requestId === "list-2000", 10_000);
     const listLatencyMs = Math.round(performance.now() - tList);
     expect(listReply.message.entries as unknown[]).toHaveLength(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
     expect(listReply.message).toMatchObject({ ok: true, truncated: true, totalEntries: 2_000 });
-    expect(listReply.byteLength).toBeLessThan(45 * 1024);
+    expect(listReply.byteLength).toBeLessThan(64 * 1024);
 
     // 4B: 服务端全量文件名搜索第 1,998 项（无需分页拉完 2,000 项）
     const tSearch = performance.now();
     phone!.sendJson({
       type: "host.shared_workspace.list",
       requestId: "search-1998",
-      rootId,
-      relPath: "massive-logs",
+      path: bigDir,
       query: "item-1998",
     });
     const searchReply = await phone!.waitForJson((m) => m.requestId === "search-1998", 10_000);
@@ -993,8 +986,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     phone!.sendJson({
       type: "host.shared_workspace.read_file",
       requestId: "read-2mb-log",
-      rootId,
-      relPath: "production.log",
+      path: join(workspaceDir!, "production.log"),
     });
     const logReply = await phone!.waitForJson((m) => m.requestId === "read-2mb-log", 10_000);
     const logLatencyMs = Math.round(performance.now() - tLog);
@@ -1009,8 +1001,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     phone!.sendJson({
       type: "host.shared_workspace.list",
       requestId: "blackhole-req",
-      rootId,
-      relPath: "",
+      path: workspaceDir!,
     });
     await expect(phone!.waitForJson((m) => m.requestId === "blackhole-req", 1_500)).rejects.toThrow(/timed out/);
     expect(phone!.connected).toBe(true);
@@ -1020,8 +1011,7 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
     phone!.sendJson({
       type: "host.shared_workspace.list",
       requestId: "after-blackhole-retry",
-      rootId,
-      relPath: "",
+      path: workspaceDir!,
     });
     const recovered = await phone!.waitForJson((m) => m.requestId === "after-blackhole-retry", 5_000);
     const recoverLatencyMs = Math.round(performance.now() - tRecover);

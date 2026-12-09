@@ -417,7 +417,7 @@ private struct SharedWorkspaceHeaderButton: View {
     let action: () -> Void
 
     var body: some View {
-        OrbisIconButton(symbol: state.isOpen ? "folder.fill" : "folder", label: L10n.tr("共享工作区"), tint: state.isOpen ? accent : nil, action: action)
+        OrbisIconButton(symbol: state.isOpen ? "folder.fill" : "folder", label: L10n.tr("工作区"), tint: state.isOpen ? accent : nil, action: action)
             .overlay(alignment: .topTrailing) {
                 if state.hasUnreadTurnBadge && !state.isOpen {
                     Circle()

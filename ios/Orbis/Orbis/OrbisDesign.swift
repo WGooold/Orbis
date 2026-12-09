@@ -815,19 +815,69 @@ struct NeuToggleStyle: ToggleStyle {
         return Button { configuration.isOn.toggle() } label: {
             HStack(spacing: 12) {
                 configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                ZStack(alignment: on ? .trailing : .leading) {
-                    RoundedRectangle(cornerRadius: 8).fill(p.base)
-                        .overlay { Circle().fill(enabled && on ? p.accent : p.faint).frame(width: 4, height: 4) }
-                        .frame(width: 24, height: 24)
-                        .neuSurface(radius: 8, intensity: enabled ? 0.4 : 0, concentric: false)
-                        .padding(4)
-                }.frame(width: 56, height: 32)
-                    .neuSurface(inset: true, radius: 12, intensity: enabled ? 0.4 : 0, concentric: false)
-                    .animation(reduced || !visualActive ? nil : InteractionMotion.selection, value: on)
+                neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
             }.frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain)
             .accessibilityAddTraits(.isToggle).accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
     }
+}
+
+/// Compact latch switch without an inline label column, for rows that place an info action between title and switch.
+struct NeuCompactToggleStyle: ToggleStyle {
+    let label: String
+    @OrbisVisualActive private var visualActive
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let p = OrbisPalette(scheme)
+        let on = configuration.isOn
+        return Button { configuration.isOn.toggle() } label: {
+            neuSwitchTrack(on: on, enabled: enabled, palette: p, animate: !reduced && visualActive)
+                .frame(minWidth: 60, minHeight: 48)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityLabel(label)
+            .accessibilityAddTraits(.isToggle)
+            .accessibilityValue(on ? L10n.tr("开") : L10n.tr("关"))
+    }
+}
+
+/// Unified mechanical latch pill switch (ADR-0109, matching Host AgentLatch.qml):
+/// 60x30 inset capsule track, 20pt right target socket ring, 24pt circular knob (22pt face + directional relief + 6pt dot).
+private func neuSwitchTrack(on: Bool, enabled: Bool, palette p: OrbisPalette, animate: Bool) -> some View {
+    ZStack(alignment: on ? .trailing : .leading) {
+        Color.clear
+        HStack {
+            Spacer(minLength: 0)
+            Circle()
+                .strokeBorder(enabled && on ? p.accent : p.outline, lineWidth: enabled && on ? 1.5 : 1)
+                .frame(width: 20, height: 20)
+                .padding(.trailing, 5)
+        }
+        ZStack {
+            Circle()
+                .fill(p.light.opacity(enabled ? 0.9 : 0.5))
+                .frame(width: 22, height: 22)
+                .offset(x: -2, y: -2)
+            Circle()
+                .fill(p.shadow.opacity(enabled ? 0.78 : 0.42))
+                .frame(width: 22, height: 22)
+                .offset(x: 2, y: 2)
+            Circle()
+                .fill(p.base)
+                .overlay { Circle().strokeBorder(p.outline, lineWidth: 1) }
+                .overlay { Circle().fill(enabled && on ? p.accent : p.faint).frame(width: 6, height: 6) }
+                .frame(width: 22, height: 22)
+        }
+        .frame(width: 24, height: 24)
+        .padding(.horizontal, 3)
+    }
+    .frame(width: 60, height: 30)
+    .neuSurface(inset: true, radius: 15, intensity: enabled ? 0.4 : 0, concentric: false)
+    .overlay { if !enabled { Capsule().strokeBorder(p.outline, lineWidth: 1) } }
+    .animation(animate ? .timingCurve(0.33, 1, 0.68, 1, duration: 0.26) : nil, value: on)
 }
 
 /// Copy action whose glyph animates into success and restores after 2.5 seconds.

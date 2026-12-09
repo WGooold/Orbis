@@ -811,7 +811,9 @@ describe("host end-to-end over relay", () => {
     device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "agy-hidden", kind: "agy" }));
     expect(await device.receiveReply("agy-hidden")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
     device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_AGY] }));
-    expect(await device.receiveMessage()).toMatchObject({ type: "device.ready" });
+    const ready = await device.receiveMessage() as { type: string; hostFeatures?: string[] };
+    expect(ready).toMatchObject({ type: "device.ready" });
+    expect(ready.hostFeatures).not.toContain("voice.cleanup.provider.v1");
     device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "list", kind: "pi" }));
     const list = await device.receiveReply("list");
     expect(list).toMatchObject({ type: "provider.result", requestId: "list", providers: [{ id: "custom", enabled: false }] });
@@ -833,11 +835,9 @@ describe("host end-to-end over relay", () => {
     expect(agyQuotaReply).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity",
       error: "Antigravity 不支持查询订阅配额" });
     expect(agyQuotaReply).not.toHaveProperty("quota");
-    // FT-VOICE-PROVIDER-01: authenticated discovery returns only saved profile identity, not credentials.
+    // ADR-0064 (v0.1.30): retired voice.cleanup.provider.request returns unavailable immediately so 0.1.30 clients fall back cleanly.
     device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", action: "providers" }));
-    expect(await device.receiveReply("voice-providers")).toMatchObject({ type: "voice.cleanup.provider.result", providers: [{ id: "custom", kind: "pi", name: "Custom" }] });
-    device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-injected", action: "models", kind: "pi", id: "custom", endpoint: "https://another.test/" }));
-    expect(await device.receiveReply("voice-injected")).toMatchObject({ type: "protocol.error", code: "invalid_request" });
+    expect(await device.receiveReply("voice-providers")).toEqual({ type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", error: "unavailable" });
     device.sendData(JSON.stringify({ type: "provider.switch", protocolVersion: PROTOCOL_VERSION, requestId: "switch", kind: "pi", id: "custom", enabled: true }));
     const switched = await device.receiveReply("switch");
     expect(switched).toMatchObject({ type: "provider.result", requestId: "switch", providers: [{ id: "custom", enabled: true }] });

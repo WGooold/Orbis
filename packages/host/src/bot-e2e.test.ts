@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -29,7 +29,6 @@ import { BotManager } from "./bot-manager.js";
 import type { DshConnection } from "./dsh-client.js";
 import { DshRuntime } from "./dsh-runtime.js";
 import { HostService } from "./host-service.js";
-import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 
 const hub = vi.hoisted(() => ({
   hostSocket: undefined as (EventEmitter & { send: (t: string) => void }) | undefined,
@@ -178,8 +177,12 @@ describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
     await mkdir(stateDir, { recursive: true });
     await mkdir(sharedRepoDir, { recursive: true });
     const bot = new BotManager(stateDir);
-    const sharedWs = new SharedWorkspaceManager(stateDir);
-    await sharedWs.addRoot(sharedRepoDir, "Alpha Repo", true);
+    await mkdir(join(stateDir, "pi", "alpha"), { recursive: true });
+    await writeFile(
+      join(stateDir, "pi", "alpha", "s1.jsonl"),
+      JSON.stringify({ type: "session", id: "pi-alpha-1", cwd: sharedRepoDir, timestamp: new Date().toISOString() }) + "\n",
+      "utf8",
+    );
 
     const identity = await loadOrCreateHostIdentity({ dir: stateDir });
     const psk1 = randomBytes(32), psk2 = randomBytes(32);
@@ -196,7 +199,6 @@ describe("HostService E2EE Orbis Bot negotiation (ADR-0102)", () => {
       lan: false,
       reconnect: false,
       botManager: bot,
-      sharedWorkspaceManager: sharedWs,
     });
     await activeHost.start();
     const oldPhone = new MemoryPhone("dev-old", identity.hostId, psk1);

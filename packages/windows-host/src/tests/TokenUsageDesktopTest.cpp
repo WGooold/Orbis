@@ -39,7 +39,7 @@ QQuickItem *findButtonWithText(QQuickItem *root, const QString &text) {
 
 /**
  * Verifies the desktop Host Token Usage subpage under Agent (ADR-0108) & automatic Agent update checks:
- * - Token Usage is removed from the main sidebar (no page-button-9) and reached via Agent's "用量统计" shortcut.
+ * - Token Usage is removed from the main sidebar (no page-button-8) and reached via Agent's "用量统计" shortcut.
  * - Manual "检查更新" button is removed from Agent page in favor of automatic stale/periodic/focus update checks.
  * - Real Node desktop-bridge usage.read / usage.sync scans synthetic local session logs,
  *   supports 14d range, model filtering, unpriced agent display, non-ghosted active agent pills,
@@ -168,8 +168,8 @@ private slots:
 
         QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
 
-        // Verify page-button-9 is removed from the left sidebar
-        QVERIFY2(findVisualItem(window->contentItem(), "page-button-9") == nullptr,
+        // Verify page-button-8 is removed from the left sidebar
+        QVERIFY2(findVisualItem(window->contentItem(), "page-button-8") == nullptr,
                  "Token Usage must be a subpage under Agent, not a top-level sidebar button");
 
         // Wait for initial startup agent detection to settle so we can test stale-based auto check deterministically
@@ -201,7 +201,7 @@ private slots:
         QVERIFY2(usageShortcutBtn && usageShortcutBtn->isVisible() && usageShortcutBtn->isEnabled(),
                  "Agent page must expose enabled '用量统计' shortcut button");
         QVERIFY(QMetaObject::invokeMethod(usageShortcutBtn, "clicked"));
-        QTRY_COMPARE(window->property("page").toInt(), 9);
+        QTRY_COMPARE(window->property("page").toInt(), 8);
         QVERIFY2(agentNavBtn->property("navSelected").toBool(),
                  "Sidebar 'Agent' item must stay highlighted while inside Token Usage subpage");
 
@@ -296,7 +296,7 @@ private slots:
         auto *reopenUsageBtn = findVisualItem(window->contentItem(), "openTokenUsageShortcut");
         QVERIFY(reopenUsageBtn && reopenUsageBtn->isVisible());
         QVERIFY(QMetaObject::invokeMethod(reopenUsageBtn, "clicked"));
-        QTRY_COMPARE(window->property("page").toInt(), 9);
+        QTRY_COMPARE(window->property("page").toInt(), 8);
 
         auto *restoredPane = findVisualItem(window->contentItem(), "tokenUsagePane");
         QTRY_VERIFY_WITH_TIMEOUT(restoredPane && restoredPane->isVisible(), 5000);

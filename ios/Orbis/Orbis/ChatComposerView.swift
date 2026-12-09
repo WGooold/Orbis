@@ -195,9 +195,7 @@ struct ChatComposerView: View, Equatable {
     @State private var photoLoadTask: Task<Void, Never>?
     @State private var voiceInput = VoiceInputController()
     @State private var voiceSavedDraft: String?
-    @State private var voiceCleanupInProgress = false
     @State private var voiceCleanupStatus: String?
-    @State private var voiceCleanupTask: Task<Void, Never>?
     @State private var voiceCleanupRawDraft: String?
     @State private var voiceCleanupCleanedDraft: String?
 
@@ -344,19 +342,16 @@ struct ChatComposerView: View, Equatable {
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("composer-menu-error")
             }
-            if voiceInput.isListening || voiceInput.isFinishing || voiceInput.errorMessage != nil || voiceCleanupInProgress || voiceCleanupStatus != nil {
+            if voiceInput.isListening || voiceInput.isFinishing || voiceInput.errorMessage != nil || voiceCleanupStatus != nil {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: voiceInput.errorMessage == nil ? (voiceCleanupInProgress ? "sparkles" : "waveform") : "exclamationmark.circle")
+                    Image(systemName: voiceInput.errorMessage == nil ? "waveform" : "exclamationmark.circle")
                         .foregroundStyle(voiceInput.errorMessage == nil ? accent : p.error)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(voiceInput.errorMessage.map { L10n.tr($0) } ?? L10n.tr(
-                            voiceInput.isFinishing ? "正在整理语音" : voiceCleanupInProgress ? "正在去除口癖" :
+                            voiceInput.isFinishing ? "正在整理语音" :
                                 voiceCleanupStatus ?? "正在聆听 · 结束后可编辑，不会自动发送"))
                             .font(.orbisCaption()).foregroundStyle(voiceInput.errorMessage == nil ? p.secondary : p.error)
-                        if voiceCleanupInProgress {
-                            Text(L10n.tr("仅将本次识别文字发送到自定义 API"))
-                                .font(.orbisCaption()).foregroundStyle(p.secondary)
-                        } else if voiceInput.isListening || voiceInput.isFinishing {
+                        if voiceInput.isListening || voiceInput.isFinishing {
                             Text(L10n.tr("请勿口述密码等敏感信息"))
                                 .font(.orbisCaption()).foregroundStyle(p.secondary)
                         }
@@ -412,7 +407,7 @@ struct ChatComposerView: View, Equatable {
                                 composerFocus.focused = false
                                 wsState.openHalf()
                             } label: {
-                                Label(L10n.tr("共享工作区"), systemImage: "folder.badge.person.crop")
+                                Label(L10n.tr("工作区"), systemImage: "folder")
                             }
                         }
                     } label: {
@@ -550,8 +545,18 @@ struct ChatComposerView: View, Equatable {
             guard actions.isCurrent, facts.draftRevision == revision, currentDraft == expected,
                   actions.draft == expected else { return }
             let rawDraft = spoken.text
-            if rawDraft != expected { setProgrammaticDraft(rawDraft) }
-            cleanVoiceDraft(spoken, revision: revision)
+            let cleanedText = VoiceTextCleanupRules.clean(spoken.transcript)
+            let cleanedDraft = spoken.replacingTranscript(with: cleanedText)
+            let changed = cleanedDraft != rawDraft
+            let finalDraft = changed ? cleanedDraft : rawDraft
+            if finalDraft != expected { setProgrammaticDraft(finalDraft) }
+            if changed {
+                voiceCleanupRawDraft = rawDraft
+                voiceCleanupCleanedDraft = cleanedDraft
+                voiceCleanupStatus = "已去除明显口癖"
+            } else {
+                cancelVoiceCleanup()
+            }
         }
     }
 
@@ -563,37 +568,7 @@ struct ChatComposerView: View, Equatable {
         setProgrammaticDraft(spoken.text)
     }
 
-    private func cleanVoiceDraft(_ spoken: VoiceDictationDraft, revision: Int) {
-        let rawDraft = spoken.text
-        voiceCleanupTask = Task { @MainActor in
-            let config = await Task.detached { try? SecureStore.shared.voiceCleanupAPIConfig() }.value
-            guard !Task.isCancelled, actions.isCurrent, facts.draftRevision == revision, currentDraft == rawDraft else { return }
-            voiceCleanupInProgress = config != nil
-            let result = await VoiceTextCleanupAPI.clean(spoken.transcript, config: config)
-            guard !Task.isCancelled else { return }
-            voiceCleanupTask = nil
-            voiceCleanupInProgress = false
-            guard actions.isCurrent, facts.draftRevision == revision, currentDraft == rawDraft,
-                  actions.draft == rawDraft else { return }
-            let cleanedDraft = spoken.replacingTranscript(with: result.text)
-            let changed = cleanedDraft != rawDraft
-            if changed {
-                setProgrammaticDraft(cleanedDraft)
-                voiceCleanupRawDraft = rawDraft
-                voiceCleanupCleanedDraft = cleanedDraft
-            }
-            switch result.method {
-            case .rules: voiceCleanupStatus = changed ? "已去除明显口癖" : nil
-            case .api: voiceCleanupStatus = changed ? "已用自定义模型清理口述" : nil
-            case .apiFallback: voiceCleanupStatus = "模型不可用，已使用手机本地规则"
-            }
-        }
-    }
-
     private func cancelVoiceCleanup() {
-        voiceCleanupTask?.cancel()
-        voiceCleanupTask = nil
-        voiceCleanupInProgress = false
         voiceCleanupStatus = nil
         voiceCleanupRawDraft = nil
         voiceCleanupCleanedDraft = nil

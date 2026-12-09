@@ -138,6 +138,17 @@ export class HermesHostConnection {
     void slot.close().catch(() => undefined);
   }
 
+  /** Detach the active gateway connection while keeping the adapter open for future on-demand launches. */
+  async disconnect(): Promise<void> {
+    this.#startRequests.clear();
+    const slot = this.#slot;
+    if (!slot) return;
+    this.#slot = undefined;
+    slot.backend.setEventSink(() => undefined);
+    if (!this.#closed) this.changed(undefined, slot.backend);
+    await slot.close().catch(() => undefined);
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
     const slot = this.#slot;

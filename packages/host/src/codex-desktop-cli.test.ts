@@ -1,14 +1,15 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { testDirectory } from "../../../scripts/test-fixtures/temp-directory.js";
-import { desktopInstallationCli, windowsDesktopCliCandidates, type WindowsDesktopDiscovery } from "./codex-desktop-cli.js";
+import { desktopInstallationCli, matchesWindowsPackageVersion, toWindowsStoreVersion, windowsDesktopCliCandidates, type WindowsDesktopDiscovery } from "./codex-desktop-cli.js";
 
 async function fixture() {
   const root = await testDirectory(join(tmpdir(), "orbis-cli-match-"));
   const local = join(root, "Local");
-  const install = join(root, "WindowsApps", "OpenAI.Codex_26.1106.6628.0_x64__test");
+  const install = join(root, "Program Files", "WindowsApps", "OpenAI.Codex_26.1106.6628.0_x64__test");
   const packaged = join(install, "app", "resources", "codex.exe");
   const discovery: WindowsDesktopDiscovery = { packages: [{ installLocation: install, packageFullName: "OpenAI.Codex_26.1106.6628.0_x64__test" }] };
   const file = async (path: string, value: string) => { await mkdir(dirname(path), { recursive: true }); await writeFile(path, value); return path; };
@@ -43,6 +44,25 @@ describe("matching the launching Desktop's existing CLI", () => {
     expect(desktopInstallationCli({ packages: [newer, old] }, "26.1103.1")).toBe(join(old.installLocation, "app", "resources", "codex.exe"));
   });
 
+  // CODEX-DESKTOP-WIN-STAGE-01: 26.1117+ stamps 5-6 digit DDHHMM patches in --startup-client-info,
+  // while MSIX encodes patch as (DD - 1) * 1440 + HH * 60 + MM to stay <= 65535.
+  it("matches 5-6 digit Desktop client versions against their Windows Store MSIX encoding and Beta packages", () => {
+    expect(toWindowsStoreVersion("26.1123.101703")).toBe("26.1123.13983.0");
+    expect(toWindowsStoreVersion("26.1117.41037")).toBe("26.1117.4957.0");
+    expect(toWindowsStoreVersion("26.305.21430")).toBe("26.305.2310.0");
+    expect(toWindowsStoreVersion("26.1106.6628")).toBeUndefined();
+    expect(matchesWindowsPackageVersion("26.1123.13983.0", "26.1123.101703")).toBe(true);
+    const old = { installLocation: "C:/WindowsApps/old", packageFullName: "OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0" };
+    const current = { installLocation: "C:/WindowsApps/current", packageFullName: "OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0" };
+    expect(desktopInstallationCli({ packages: [old, current] }, "26.1123.101703"))
+      .toBe(join(current.installLocation, "app", "resources", "codex.exe"));
+    expect(desktopInstallationCli({ packages: [old, current] }, "26.1201.99999")).toBeUndefined();
+    // A user with a single installed Codex (or CodexBeta) package is never rejected by an unexpected client version string.
+    const beta = { installLocation: "C:/WindowsApps/beta", packageFullName: "OpenAI.CodexBeta_26.1123.13983.0_arm64__2p2nqsd0c76g0" };
+    expect(desktopInstallationCli({ packages: [beta] }, "26.1201.99999"))
+      .toBe(join(beta.installLocation, "app", "resources", "codex.exe"));
+  });
+
   it("prefers a complete identical official copy, ignoring mtime and incomplete companions", async () => {
     const f = await fixture();
     const valid = await f.copy("valid");
@@ -53,8 +73,40 @@ describe("matching the launching Desktop's existing CLI", () => {
     const candidates = await windowsDesktopCliCandidates({ LOCALAPPDATA: f.local }, f.options);
     expect(candidates.map(cli => cli.command)).toEqual([valid, f.packaged]);
     expect(candidates.map(cli => cli.source)).toEqual(["desktop-cache", "desktop-package"]);
+    expect(candidates[1]?.relocate).toBeUndefined();
     expect(await readdir(join(f.root, "state"))).toEqual(["hashes.json"]);
     expect(JSON.parse(await readFile(f.options.digestCacheFile, "utf8")).schema).toBe(1);
+  });
+
+  // CODEX-DESKTOP-WIN-STAGE-01: Codex Desktop `codexWindowsAppContainedCore` no longer populates
+  // `%LOCALAPPDATA%\OpenAI\Codex\bin` during native launches; relocate on demand and prune after upgrades.
+  it("stages the verified WindowsApps CLI into Orbis cache on demand, reuses it, and prunes stale copies on upgrade", async () => {
+    const f = await fixture();
+    await f.file(join(dirname(f.packaged), "rg.exe"), "bundled-rg");
+    const env = { LOCALAPPDATA: f.local };
+    const initial = await windowsDesktopCliCandidates(env, f.options);
+    expect(initial.map(cli => cli.source)).toEqual(["desktop-package"]);
+    expect(existsSync(join(f.local, "Orbis", "wrapper", "codex-cli"))).toBe(false);
+    const relocated = await initial[0]?.relocate?.();
+    expect(relocated?.source).toBe("orbis-cache");
+    expect(await readFile(relocated!.command, "utf8")).toBe("current-cli");
+    expect(await readFile(join(dirname(relocated!.command), "codex-code-mode-host.exe"), "utf8")).toBe("current-helper");
+    expect(await readFile(join(dirname(relocated!.command), "rg.exe"), "utf8")).toBe("bundled-rg");
+    const firstDir = dirname(relocated!.command);
+
+    // Subsequent calls immediately prefer the verified Orbis cache without attaching another relocator.
+    const next = await windowsDesktopCliCandidates(env, f.options);
+    expect(next.map(cli => cli.source)).toEqual(["orbis-cache", "desktop-package"]);
+    expect(next[0]?.command).toBe(relocated!.command);
+    expect(next[1]?.relocate).toBeUndefined();
+
+    // After a Desktop upgrade, the old staged directory is pruned and not reused.
+    await f.file(f.packaged, "upgraded-cli");
+    await f.file(join(dirname(f.packaged), "codex-code-mode-host.exe"), "upgraded-helper");
+    const upgraded = await windowsDesktopCliCandidates(env, f.options);
+    expect(upgraded.map(cli => cli.source)).toEqual(["desktop-package"]);
+    expect(existsSync(firstDir)).toBe(false);
+    expect(upgraded[0]?.relocate).toBeTypeOf("function");
   });
 
   it("revalidates hashes after upgrade and never selects the old cached runtime", async () => {

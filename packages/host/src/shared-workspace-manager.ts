@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { access, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES,
   SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
   SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES,
+  SHARED_WORKSPACE_DRIVES_PATH,
   SHARED_WORKSPACE_MAX_WRITE_BYTES,
   SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
   type SharedWorkspaceContentEncoding,
@@ -22,8 +23,7 @@ import {
 } from "@orbis/protocol";
 
 const execFileAsync = promisify(execFile);
-
-export const SHARED_WORKSPACES_FILE = "shared-workspaces.json";
+const NATURAL_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
 /** Max symlinks probed per directory listing so pathological symlink farms cannot stall Host I/O. */
 const MAX_SYMLINK_PROBES_PER_LIST = 256;
@@ -43,29 +43,15 @@ const MAX_CONCURRENT_THUMBNAIL_JOBS = 2;
 const LARGE_TEXT_HEAD_BYTES = 64 * 1024;
 const LARGE_TEXT_TAIL_BYTES = 32 * 1024;
 
-type PersistedRoot = {
-  id: string;
-  name: string;
-  path: string;
-  enabled: boolean;
-  readOnly: boolean;
-};
-
-type PersistedState = {
-  version: 1;
-  roots: PersistedRoot[];
-};
-
-export type SharedWorkspaceRootPatch = {
-  name?: string;
-  enabled?: boolean;
-  readOnly?: boolean;
-};
-
 type CachedThumbnail = {
   mimeType: string;
   base64: string;
   byteLength: number;
+};
+
+export type SharedWorkspaceManagerOptions = {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
 };
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -104,26 +90,6 @@ function classifyFile(fileName: string): { mimeType?: string; previewKind: Share
   return { previewKind: "none" };
 }
 
-function isInsideOrSame(rootReal: string, candidateReal: string): boolean {
-  const rel = relative(rootReal, candidateReal);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-}
-
-function normalizeRelPathSegments(relPath: string): string[] | null {
-  const trimmed = relPath.trim();
-  if (trimmed === "" || trimmed === "/") return [];
-  if (trimmed.includes("\0") || trimmed.includes("\\")) return null;
-  const rawSegments = trimmed.replace(/^\/+|\/+$/gu, "").split("/");
-  const segments: string[] = [];
-  for (const segment of rawSegments) {
-    if (segment === "" || segment === "." || segment === "..") return null;
-    // eslint-disable-next-line no-control-regex
-    if (/[\u0000-\u001f\u007f]/u.test(segment)) return null;
-    segments.push(segment);
-  }
-  return segments;
-}
-
 function isValidSingleSegmentName(name: string): boolean {
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > 255) return false;
@@ -131,6 +97,23 @@ function isValidSingleSegmentName(name: string): boolean {
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/u.test(trimmed)) return false;
   return true;
+}
+
+async function listWindowsDrives(): Promise<string[]> {
+  const drives: string[] = [];
+  await Promise.all(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map(async letter => {
+      const root = `${letter}:\\`;
+      try {
+        await access(root);
+        drives.push(root);
+      } catch {
+        // Drive letter not mounted.
+      }
+    }),
+  );
+  drives.sort((a, b) => a.localeCompare(b));
+  return drives;
 }
 
 async function readLargeTextExcerpt(filePath: string, totalSize: number): Promise<string | null> {
@@ -164,24 +147,15 @@ async function readLargeTextExcerpt(filePath: string, totalSize: number): Promis
 }
 
 export class SharedWorkspaceManager {
-  readonly #stateFile: string;
-  #roots: PersistedRoot[] = [];
-  #loaded = false;
-  #loadPromise: Promise<void> | undefined;
-  readonly #listeners = new Set<(roots: SharedWorkspaceRoot[]) => void>();
+  readonly #homeDir: string;
+  readonly #platform: NodeJS.Platform;
   readonly #thumbnailCache = new Map<string, CachedThumbnail>();
   #activeThumbJobs = 0;
   readonly #thumbWaiters: Array<() => void> = [];
 
-  constructor(stateDir: string) {
-    this.#stateFile = join(stateDir, SHARED_WORKSPACES_FILE);
-  }
-
-  subscribe(listener: (roots: SharedWorkspaceRoot[]) => void): () => void {
-    this.#listeners.add(listener);
-    return () => {
-      this.#listeners.delete(listener);
-    };
+  constructor(options?: SharedWorkspaceManagerOptions) {
+    this.#homeDir = options?.homeDir ? resolve(options.homeDir) : homedir();
+    this.#platform = options?.platform ?? process.platform;
   }
 
   async #withThumbSlot<T>(work: () => Promise<T>): Promise<T> {
@@ -212,185 +186,70 @@ export class SharedWorkspaceManager {
     }
   }
 
-  async #notifyChanged(): Promise<void> {
-    if (this.#listeners.size === 0) return;
-    const enabledRoots = await this.listRoots({ includeDisabled: false });
-    for (const listener of this.#listeners) {
+  #resolveInputPath(rawPath: string, allowEmptyAsHome: boolean): string | null {
+    if (rawPath.includes("\0")) return null;
+    const trimmed = rawPath.trim();
+    if (trimmed === "") {
+      return allowEmptyAsHome ? this.#homeDir : null;
+    }
+    if (trimmed === SHARED_WORKSPACE_DRIVES_PATH) {
+      return this.#platform === "win32" ? SHARED_WORKSPACE_DRIVES_PATH : "/";
+    }
+    if (trimmed === "~") {
+      return this.#homeDir;
+    }
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+      return resolve(this.#homeDir, trimmed.slice(2));
+    }
+    return resolve(trimmed);
+  }
+
+  #computeParentPath(dirPath: string): string | undefined {
+    if (dirPath === SHARED_WORKSPACE_DRIVES_PATH) return undefined;
+    const parent = dirname(dirPath);
+    if (parent !== dirPath) return parent;
+    return this.#platform === "win32" ? SHARED_WORKSPACE_DRIVES_PATH : undefined;
+  }
+
+  async listRoots(): Promise<SharedWorkspaceRoot[]> {
+    const roots: SharedWorkspaceRoot[] = [];
+    const seen = new Set<string>();
+    const addIfDirectory = async (kind: SharedWorkspaceRoot["kind"], name: string, candidatePath: string) => {
+      const normalized = this.#platform === "win32" ? candidatePath.toUpperCase() : candidatePath;
+      if (seen.has(normalized)) return;
       try {
-        listener(enabledRoots);
+        const info = await stat(candidatePath);
+        if (!info.isDirectory()) return;
+        seen.add(normalized);
+        roots.push({ kind, name, path: candidatePath });
       } catch {
-        // Listener errors must not break persistence callers.
+        // Skip unavailable system directories.
       }
-    }
-  }
-
-  async #ensureLoaded(): Promise<void> {
-    if (this.#loaded) return;
-    if (!this.#loadPromise) {
-      this.#loadPromise = (async () => {
-        try {
-          const raw = await readFile(this.#stateFile, "utf8");
-          const parsed = JSON.parse(raw) as { roots?: unknown };
-          if (Array.isArray(parsed.roots)) {
-            this.#roots = parsed.roots
-              .filter(
-                (item): item is { id: string; name: string; path: string; enabled?: boolean; readOnly: boolean } => {
-                  if (!item || typeof item !== "object") return false;
-                  const rec = item as Record<string, unknown>;
-                  return (
-                    typeof rec.id === "string" && rec.id.length > 0 &&
-                    typeof rec.name === "string" && rec.name.length > 0 &&
-                    typeof rec.path === "string" && rec.path.length > 0 &&
-                    typeof rec.readOnly === "boolean"
-                  );
-                },
-              )
-              .map(item => ({
-                id: item.id,
-                name: item.name,
-                path: item.path,
-                enabled: item.enabled !== false,
-                readOnly: item.readOnly,
-              }));
-          }
-        } catch (error) {
-          const code = (error as { code?: unknown } | null)?.code;
-          if (code !== "ENOENT") {
-            this.#roots = [];
-          }
-        }
-        this.#loaded = true;
-      })();
-    }
-    await this.#loadPromise;
-  }
-
-  async #persist(): Promise<void> {
-    const dir = dirname(this.#stateFile);
-    await mkdir(dir, { recursive: true });
-    const tmpFile = `${this.#stateFile}.${process.pid}.${Date.now()}.tmp`;
-    const payload: PersistedState = { version: 1, roots: this.#roots };
-    await writeFile(tmpFile, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    await rename(tmpFile, this.#stateFile);
-  }
-
-  async listRoots(options?: { includeDisabled?: boolean }): Promise<SharedWorkspaceRoot[]> {
-    await this.#ensureLoaded();
-    const includeDisabled = options?.includeDisabled === true;
-    const results: SharedWorkspaceRoot[] = [];
-    for (const root of this.#roots) {
-      if (!includeDisabled && !root.enabled) continue;
-      let available = false;
-      try {
-        const info = await stat(root.path);
-        available = info.isDirectory();
-      } catch {
-        available = false;
-      }
-      results.push({
-        id: root.id,
-        name: root.name,
-        path: root.path,
-        enabled: root.enabled,
-        readOnly: root.readOnly,
-        available,
-      });
-    }
-    return results;
-  }
-
-  async addRoot(folderPath: string, customName?: string, readOnly = true): Promise<SharedWorkspaceRoot> {
-    await this.#ensureLoaded();
-    const trimmedPath = folderPath.trim();
-    if (!trimmedPath) {
-      throw new Error("文件夹路径不能为空");
-    }
-    const canonicalPath = await realpath(trimmedPath);
-    const info = await stat(canonicalPath);
-    if (!info.isDirectory()) {
-      throw new Error("只能将文件夹添加为共享工作区");
-    }
-
-    const existing = this.#roots.find(r => r.path === canonicalPath);
-    if (existing) {
-      let mutated = false;
-      if (!existing.enabled) {
-        existing.enabled = true;
-        mutated = true;
-      }
-      if (customName && customName.trim() && existing.name !== customName.trim()) {
-        existing.name = customName.trim().slice(0, 256);
-        mutated = true;
-      }
-      if (mutated) {
-        await this.#persist();
-        await this.#notifyChanged();
-      }
-      return { ...existing, available: true };
-    }
-
-    const derivedName = (customName?.trim() || basename(canonicalPath) || canonicalPath).slice(0, 256);
-    const root: PersistedRoot = {
-      id: `ws-${randomBytes(6).toString("hex")}`,
-      name: derivedName,
-      path: canonicalPath,
-      enabled: true,
-      readOnly,
     };
-    this.#roots.push(root);
-    await this.#persist();
-    await this.#notifyChanged();
-    return { ...root, available: true };
-  }
 
-  async updateRoot(rootId: string, patch: SharedWorkspaceRootPatch): Promise<SharedWorkspaceRoot> {
-    await this.#ensureLoaded();
-    const target = this.#roots.find(r => r.id === rootId);
-    if (!target) {
-      throw new Error("未找到对应的共享目录");
-    }
-    let changed = false;
-    if (typeof patch.name === "string" && patch.name.trim()) {
-      const nextName = patch.name.trim().slice(0, 256);
-      if (target.name !== nextName) {
-        target.name = nextName;
-        changed = true;
+    await addIfDirectory("home", "主目录", this.#homeDir);
+    await addIfDirectory("desktop", "桌面", join(this.#homeDir, "Desktop"));
+    await addIfDirectory("downloads", "下载", join(this.#homeDir, "Downloads"));
+    await addIfDirectory("documents", "文稿", join(this.#homeDir, "Documents"));
+
+    if (this.#platform === "win32") {
+      for (const drive of await listWindowsDrives()) {
+        const key = drive.toUpperCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          roots.push({ kind: "drive", name: drive, path: drive });
+        }
       }
+    } else {
+      await addIfDirectory("root", "/", "/");
     }
-    if (typeof patch.enabled === "boolean" && target.enabled !== patch.enabled) {
-      target.enabled = patch.enabled;
-      changed = true;
-    }
-    if (typeof patch.readOnly === "boolean" && target.readOnly !== patch.readOnly) {
-      target.readOnly = patch.readOnly;
-      changed = true;
-    }
-    if (changed) {
-      await this.#persist();
-      await this.#notifyChanged();
-    }
-    let available = false;
-    try {
-      available = (await stat(target.path)).isDirectory();
-    } catch {
-      available = false;
-    }
-    return { ...target, available };
-  }
 
-  async removeRoot(rootId: string): Promise<boolean> {
-    await this.#ensureLoaded();
-    const before = this.#roots.length;
-    this.#roots = this.#roots.filter(r => r.id !== rootId);
-    if (this.#roots.length === before) return false;
-    await this.#persist();
-    await this.#notifyChanged();
-    return true;
+    return roots;
   }
 
   async handleRootsRead(requestId: string): Promise<SharedWorkspaceRootsResultMessage> {
     try {
-      const roots = await this.listRoots({ includeDisabled: false });
+      const roots = await this.listRoots();
       return {
         type: "host.shared_workspace.roots.result",
         requestId,
@@ -410,77 +269,81 @@ export class SharedWorkspaceManager {
 
   async handleList(
     requestId: string,
-    rootId: string,
-    relPath: string,
+    rawPath: string,
     query?: string,
+    rawOffset?: number,
   ): Promise<SharedWorkspaceListResultMessage> {
-    await this.#ensureLoaded();
     const trimmedQuery = query?.trim().slice(0, 256) ?? "";
     const lowerQuery = trimmedQuery.toLowerCase();
     const queryEcho = trimmedQuery ? { query: trimmedQuery } : {};
+    const requestedOffset = rawOffset !== undefined && Number.isFinite(rawOffset)
+      ? Math.max(0, Math.min(10_000_000, Math.floor(rawOffset)))
+      : 0;
+    const offsetEcho = requestedOffset > 0 ? { offset: requestedOffset } : {};
 
-    const root = this.#roots.find(r => r.id === rootId && r.enabled);
-    if (!root) {
+    const resolvedPath = this.#resolveInputPath(rawPath, true);
+    if (resolvedPath === null) {
       return {
         type: "host.shared_workspace.list.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        path: rawPath,
         ...queryEcho,
-        entries: [],
-        error: "未找到对应的共享目录",
-      };
-    }
-
-    const segments = normalizeRelPathSegments(relPath);
-    if (segments === null) {
-      return {
-        type: "host.shared_workspace.list.result",
-        requestId,
-        ok: false,
-        rootId,
-        relPath,
-        ...queryEcho,
+        ...offsetEcho,
         entries: [],
         error: "路径不合法",
       };
     }
 
-    try {
-      const rootReal = await realpath(root.path);
-      const targetReal = await realpath(join(rootReal, ...segments));
-      if (!isInsideOrSame(rootReal, targetReal)) {
-        return {
-          type: "host.shared_workspace.list.result",
-          requestId,
-          ok: false,
-          rootId,
-          relPath,
-          ...queryEcho,
-          entries: [],
-          error: "路径超出共享目录范围",
-        };
-      }
+    if (resolvedPath === SHARED_WORKSPACE_DRIVES_PATH) {
+      const drives = (await listWindowsDrives()).filter(d => !lowerQuery || d.toLowerCase().includes(lowerQuery));
+      const totalEntries = drives.length;
+      const pageDrives = drives.slice(requestedOffset, requestedOffset + SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
+      const truncated = requestedOffset + pageDrives.length < totalEntries;
+      const entries: SharedWorkspaceEntry[] = pageDrives.map(drive => ({
+        name: drive,
+        path: drive,
+        kind: "directory",
+        sizeBytes: 0,
+        modifiedAtMs: 0,
+        previewKind: "none",
+      }));
+      return {
+        type: "host.shared_workspace.list.result",
+        requestId,
+        ok: true,
+        path: SHARED_WORKSPACE_DRIVES_PATH,
+        ...queryEcho,
+        ...offsetEcho,
+        entries,
+        totalEntries,
+        ...(truncated ? { truncated: true } : {}),
+      };
+    }
 
-      const targetStat = await stat(targetReal);
+    const parentPath = this.#computeParentPath(resolvedPath);
+
+    try {
+      const targetStat = await stat(resolvedPath);
       if (!targetStat.isDirectory()) {
         return {
           type: "host.shared_workspace.list.result",
           requestId,
           ok: false,
-          rootId,
-          relPath,
+          path: resolvedPath,
+          ...(parentPath ? { parentPath } : {}),
           ...queryEcho,
+          ...offsetEcho,
           entries: [],
           error: "目标不是文件夹",
         };
       }
 
-      const dirents = await readdir(targetReal, { withFileTypes: true });
+      const dirents = await readdir(resolvedPath, { withFileTypes: true });
 
       type Candidate = {
         name: string;
+        entryPath: string;
         kind: "directory" | "file";
         statTarget: string;
         preStat?: import("node:fs").Stats;
@@ -493,21 +356,19 @@ export class SharedWorkspaceManager {
         if (lowerQuery && !dirent.name.toLowerCase().includes(lowerQuery)) {
           continue;
         }
-        const entryFull = join(targetReal, dirent.name);
+        const entryFull = join(resolvedPath, dirent.name);
         if (dirent.isDirectory()) {
-          candidates.push({ name: dirent.name, kind: "directory", statTarget: entryFull });
+          candidates.push({ name: dirent.name, entryPath: entryFull, kind: "directory", statTarget: entryFull });
         } else if (dirent.isFile()) {
-          candidates.push({ name: dirent.name, kind: "file", statTarget: entryFull });
+          candidates.push({ name: dirent.name, entryPath: entryFull, kind: "file", statTarget: entryFull });
         } else if (dirent.isSymbolicLink() && symlinkProbes < MAX_SYMLINK_PROBES_PER_LIST) {
           symlinkProbes += 1;
           try {
-            const symReal = await realpath(entryFull);
-            if (!isInsideOrSame(rootReal, symReal)) continue;
-            const symStat = await stat(symReal);
+            const symStat = await stat(entryFull);
             if (symStat.isDirectory()) {
-              candidates.push({ name: dirent.name, kind: "directory", statTarget: symReal, preStat: symStat });
+              candidates.push({ name: dirent.name, entryPath: entryFull, kind: "directory", statTarget: entryFull, preStat: symStat });
             } else if (symStat.isFile()) {
-              candidates.push({ name: dirent.name, kind: "file", statTarget: symReal, preStat: symStat });
+              candidates.push({ name: dirent.name, entryPath: entryFull, kind: "file", statTarget: entryFull, preStat: symStat });
             }
           } catch {
             continue;
@@ -517,12 +378,12 @@ export class SharedWorkspaceManager {
 
       candidates.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
-        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+        return NATURAL_NAME_COLLATOR.compare(a.name, b.name);
       });
 
       const totalEntries = candidates.length;
-      const truncated = totalEntries > SHARED_WORKSPACE_DEFAULT_LIST_LIMIT;
-      const pageCandidates = truncated ? candidates.slice(0, SHARED_WORKSPACE_DEFAULT_LIST_LIMIT) : candidates;
+      const pageCandidates = candidates.slice(requestedOffset, requestedOffset + SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
+      const truncated = requestedOffset + pageCandidates.length < totalEntries;
 
       // Stat only the visible slice (at most 200 items) in bounded parallel batches, never child directories.
       const entries: SharedWorkspaceEntry[] = [];
@@ -532,11 +393,10 @@ export class SharedWorkspaceManager {
           chunk.map(async (candidate): Promise<SharedWorkspaceEntry | null> => {
             try {
               const entryStat = candidate.preStat ?? await stat(candidate.statTarget);
-              const entryRel = [...segments, candidate.name].join("/");
               if (candidate.kind === "directory") {
                 return {
                   name: candidate.name,
-                  relPath: entryRel,
+                  path: candidate.entryPath,
                   kind: "directory",
                   sizeBytes: 0,
                   modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
@@ -546,7 +406,7 @@ export class SharedWorkspaceManager {
               const { mimeType, previewKind } = classifyFile(candidate.name);
               return {
                 name: candidate.name,
-                relPath: entryRel,
+                path: candidate.entryPath,
                 kind: "file",
                 sizeBytes: Math.max(0, entryStat.size),
                 modifiedAtMs: Math.max(0, Math.round(entryStat.mtimeMs)),
@@ -567,9 +427,10 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.list.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: segments.join("/"),
+        path: resolvedPath,
+        ...(parentPath ? { parentPath } : {}),
         ...queryEcho,
+        ...offsetEcho,
         entries,
         totalEntries,
         ...(truncated ? { truncated: true } : {}),
@@ -579,20 +440,19 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.list.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        path: resolvedPath,
+        ...(parentPath ? { parentPath } : {}),
         ...queryEcho,
+        ...offsetEcho,
         entries: [],
-        error: "目录不可读或已移除",
+        error: "目录不存在或无访问权限",
       };
     }
   }
 
   async #readThumbnail(
     requestId: string,
-    rootId: string,
-    normalizedRel: string,
-    targetReal: string,
+    targetPath: string,
     name: string,
     mimeType: string | undefined,
     infoSize: number,
@@ -604,8 +464,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath: normalizedRel,
+        path: targetPath,
         name,
         ...(mimeType ? { mimeType } : {}),
         previewKind: "image",
@@ -617,7 +476,7 @@ export class SharedWorkspaceManager {
     }
 
     const clampedPx = Math.max(64, Math.min(512, Math.round(maxPx)));
-    const cacheKey = `${targetReal}:${modifiedAtMs}:${clampedPx}`;
+    const cacheKey = `${targetPath}:${modifiedAtMs}:${clampedPx}`;
     const cached = this.#thumbnailCache.get(cacheKey);
     if (cached !== undefined) {
       this.#rememberThumbnail(cacheKey, cached);
@@ -625,8 +484,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: normalizedRel,
+        path: targetPath,
         name,
         mimeType: cached.mimeType,
         previewKind: "image",
@@ -640,7 +498,7 @@ export class SharedWorkspaceManager {
     const ext = extname(name).toLowerCase();
     // Already compact raster image: return directly with zero subprocess overhead.
     if (ext !== ".svg" && infoSize <= DIRECT_THUMBNAIL_PASSTHROUGH_BYTES) {
-      const raw = await readFile(targetReal);
+      const raw = await readFile(targetPath);
       const resolvedMime = mimeType ?? "image/png";
       const entry: CachedThumbnail = {
         mimeType: resolvedMime,
@@ -652,8 +510,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: normalizedRel,
+        path: targetPath,
         name,
         mimeType: resolvedMime,
         previewKind: "image",
@@ -665,13 +522,13 @@ export class SharedWorkspaceManager {
     }
 
     // macOS built-in `sips` turns multi-MB screenshots/photos into ~12-25 KB JPEGs in ~20ms.
-    if (process.platform === "darwin" && ext !== ".svg") {
+    if (this.#platform === "darwin" && ext !== ".svg") {
       const tmpOut = join(tmpdir(), `orbis-sw-thumb-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.jpg`);
       try {
         const generated = await this.#withThumbSlot(async () => {
           await execFileAsync(
             "/usr/bin/sips",
-            ["-Z", String(clampedPx), "-s", "format", "jpeg", "-s", "formatOptions", "72", targetReal, "--out", tmpOut],
+            ["-Z", String(clampedPx), "-s", "format", "jpeg", "-s", "formatOptions", "72", targetPath, "--out", tmpOut],
             { timeout: 4_000 },
           );
           return await readFile(tmpOut);
@@ -687,8 +544,7 @@ export class SharedWorkspaceManager {
             type: "host.shared_workspace.read_file.result",
             requestId,
             ok: true,
-            rootId,
-            relPath: normalizedRel,
+            path: targetPath,
             name,
             mimeType: entry.mimeType,
             previewKind: "image",
@@ -707,7 +563,7 @@ export class SharedWorkspaceManager {
 
     // Non-macOS or unsupported format: only send inline if reasonably small so weak links never clog.
     if (ext !== ".svg" && infoSize <= FALLBACK_THUMBNAIL_MAX_BYTES) {
-      const raw = await readFile(targetReal);
+      const raw = await readFile(targetPath);
       const resolvedMime = mimeType ?? "image/png";
       const entry: CachedThumbnail = {
         mimeType: resolvedMime,
@@ -719,8 +575,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: normalizedRel,
+        path: targetPath,
         name,
         mimeType: resolvedMime,
         previewKind: "image",
@@ -735,8 +590,7 @@ export class SharedWorkspaceManager {
       type: "host.shared_workspace.read_file.result",
       requestId,
       ok: false,
-      rootId,
-      relPath: normalizedRel,
+      path: targetPath,
       name,
       ...(mimeType ? { mimeType } : {}),
       previewKind: "image",
@@ -749,73 +603,41 @@ export class SharedWorkspaceManager {
 
   async handleReadFile(
     requestId: string,
-    rootId: string,
-    relPath: string,
+    rawPath: string,
     requestedMaxBytes?: number,
     thumbnailMaxPx?: number,
   ): Promise<SharedWorkspaceReadFileResultMessage> {
-    await this.#ensureLoaded();
-    const root = this.#roots.find(r => r.id === rootId && r.enabled);
-    if (!root) {
+    const targetPath = this.#resolveInputPath(rawPath, false);
+    if (targetPath === null || targetPath === SHARED_WORKSPACE_DRIVES_PATH) {
       return {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "未找到对应的共享目录",
-      };
-    }
-
-    const segments = normalizeRelPathSegments(relPath);
-    if (segments === null || segments.length === 0) {
-      return {
-        type: "host.shared_workspace.read_file.result",
-        requestId,
-        ok: false,
-        rootId,
-        relPath,
+        path: rawPath || "/",
         error: "文件路径不合法",
       };
     }
 
     try {
-      const rootReal = await realpath(root.path);
-      const targetReal = await realpath(join(rootReal, ...segments));
-      if (!isInsideOrSame(rootReal, targetReal)) {
-        return {
-          type: "host.shared_workspace.read_file.result",
-          requestId,
-          ok: false,
-          rootId,
-          relPath,
-          error: "文件路径超出共享目录范围",
-        };
-      }
-
-      const info = await stat(targetReal);
+      const info = await stat(targetPath);
       if (!info.isFile()) {
         return {
           type: "host.shared_workspace.read_file.result",
           requestId,
           ok: false,
-          rootId,
-          relPath,
+          path: targetPath,
           error: "目标不是文件",
         };
       }
 
-      const name = segments.at(-1)!;
-      const normalizedRel = segments.join("/");
+      const name = basename(targetPath) || targetPath;
       const modifiedAtMs = Math.max(0, Math.round(info.mtimeMs));
       const { mimeType, previewKind } = classifyFile(name);
 
       if (thumbnailMaxPx !== undefined && previewKind === "image") {
         return await this.#readThumbnail(
           requestId,
-          rootId,
-          normalizedRel,
-          targetReal,
+          targetPath,
           name,
           mimeType,
           info.size,
@@ -831,14 +653,13 @@ export class SharedWorkspaceManager {
       if (info.size > limit) {
         // Oversized UTF-8 text/log files: stream only a 96 KB head+tail excerpt so logs open instantly without full download.
         if (isTextLike && requestedMaxBytes === undefined) {
-          const excerpt = await readLargeTextExcerpt(targetReal, info.size).catch(() => null);
+          const excerpt = await readLargeTextExcerpt(targetPath, info.size).catch(() => null);
           if (excerpt !== null) {
             return {
               type: "host.shared_workspace.read_file.result",
               requestId,
               ok: true,
-              rootId,
-              relPath: normalizedRel,
+              path: targetPath,
               name,
               ...(mimeType ? { mimeType } : {}),
               previewKind,
@@ -855,8 +676,7 @@ export class SharedWorkspaceManager {
           type: "host.shared_workspace.read_file.result",
           requestId,
           ok: false,
-          rootId,
-          relPath: normalizedRel,
+          path: targetPath,
           name,
           ...(mimeType ? { mimeType } : {}),
           previewKind,
@@ -867,7 +687,7 @@ export class SharedWorkspaceManager {
         };
       }
 
-      const buffer = await readFile(targetReal);
+      const buffer = await readFile(targetPath);
       const sha256 = createHash("sha256").update(buffer).digest("hex");
 
       let encoding: "utf8" | "base64" = "base64";
@@ -889,8 +709,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: normalizedRel,
+        path: targetPath,
         name,
         ...(mimeType ? { mimeType } : {}),
         previewKind,
@@ -905,8 +724,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.read_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        path: targetPath,
         error: "文件不可读或已移除",
       };
     }
@@ -914,55 +732,30 @@ export class SharedWorkspaceManager {
 
   async handleWriteFile(
     requestId: string,
-    rootId: string,
-    relPath: string,
+    rawDirectoryPath: string,
+    rawFileName: string,
     encoding: SharedWorkspaceContentEncoding,
     content: string,
     overwrite = false,
   ): Promise<SharedWorkspaceWriteFileResultMessage> {
-    await this.#ensureLoaded();
-    const root = this.#roots.find(r => r.id === rootId && r.enabled);
-    if (!root) {
+    const dirPath = this.#resolveInputPath(rawDirectoryPath, false);
+    if (dirPath === null || dirPath === SHARED_WORKSPACE_DRIVES_PATH) {
       return {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "未找到对应的共享目录",
-      };
-    }
-    if (root.readOnly) {
-      return {
-        type: "host.shared_workspace.write_file.result",
-        requestId,
-        ok: false,
-        rootId,
-        relPath,
-        error: "当前共享目录为仅查看模式",
+        directoryPath: rawDirectoryPath || "/",
+        error: "目标目录路径不合法",
       };
     }
 
-    const segments = normalizeRelPathSegments(relPath);
-    if (segments === null || segments.length === 0) {
-      return {
-        type: "host.shared_workspace.write_file.result",
-        requestId,
-        ok: false,
-        rootId,
-        relPath,
-        error: "文件路径不合法",
-      };
-    }
-
-    const fileName = segments.at(-1)!;
+    const fileName = rawFileName.trim();
     if (!isValidSingleSegmentName(fileName)) {
       return {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        directoryPath: dirPath,
         error: "文件名不合法",
       };
     }
@@ -975,8 +768,7 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        directoryPath: dirPath,
         error: "文件内容编码无效",
       };
     }
@@ -986,39 +778,24 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        directoryPath: dirPath,
         error: "上传文件超过单文件大小上限（8 MB）",
       };
     }
 
     try {
-      const rootReal = await realpath(root.path);
-      const parentSegments = segments.slice(0, -1);
-      const parentReal = await realpath(join(rootReal, ...parentSegments));
-      if (!isInsideOrSame(rootReal, parentReal)) {
-        return {
-          type: "host.shared_workspace.write_file.result",
-          requestId,
-          ok: false,
-          rootId,
-          relPath,
-          error: "目标目录超出共享目录范围",
-        };
-      }
-      const parentInfo = await stat(parentReal);
+      const parentInfo = await stat(dirPath);
       if (!parentInfo.isDirectory()) {
         return {
           type: "host.shared_workspace.write_file.result",
           requestId,
           ok: false,
-          rootId,
-          relPath,
-          error: "目标父路径不是文件夹",
+          directoryPath: dirPath,
+          error: "目标路径不是文件夹",
         };
       }
 
-      const targetPath = join(parentReal, fileName);
+      const targetPath = join(dirPath, fileName);
       const existingStat = await stat(targetPath).catch(() => undefined);
       if (existingStat) {
         if (existingStat.isDirectory()) {
@@ -1026,8 +803,7 @@ export class SharedWorkspaceManager {
             type: "host.shared_workspace.write_file.result",
             requestId,
             ok: false,
-            rootId,
-            relPath,
+            directoryPath: dirPath,
             error: "已存在同名文件夹",
           };
         }
@@ -1036,40 +812,27 @@ export class SharedWorkspaceManager {
             type: "host.shared_workspace.write_file.result",
             requestId,
             ok: false,
-            rootId,
-            relPath,
+            directoryPath: dirPath,
             error: "已存在同名文件",
-          };
-        }
-        const existingReal = await realpath(targetPath);
-        if (!isInsideOrSame(rootReal, existingReal)) {
-          return {
-            type: "host.shared_workspace.write_file.result",
-            requestId,
-            ok: false,
-            rootId,
-            relPath,
-            error: "目标文件超出共享目录范围",
           };
         }
       }
 
-      const tmpPath = join(parentReal, `.orbis-upload-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`);
+      const tmpPath = join(dirPath, `.orbis-upload-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.tmp`);
       await writeFile(tmpPath, buffer);
       await rename(tmpPath, targetPath);
 
       const finalStat = await stat(targetPath);
       const { mimeType, previewKind } = classifyFile(fileName);
-      const normalizedRel = segments.join("/");
       return {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: normalizedRel,
+        directoryPath: dirPath,
+        path: targetPath,
         entry: {
           name: fileName,
-          relPath: normalizedRel,
+          path: targetPath,
           kind: "file",
           sizeBytes: Math.max(0, finalStat.size),
           modifiedAtMs: Math.max(0, Math.round(finalStat.mtimeMs)),
@@ -1082,51 +845,36 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.write_file.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "写入文件失败，请检查目录权限",
+        directoryPath: dirPath,
+        error: "写入文件失败，请检查系统目录权限",
       };
     }
   }
 
   async handleRename(
     requestId: string,
-    rootId: string,
-    relPath: string,
+    rawPath: string,
     newNameRaw: string,
   ): Promise<SharedWorkspaceRenameResultMessage> {
-    await this.#ensureLoaded();
-    const root = this.#roots.find(r => r.id === rootId && r.enabled);
-    if (!root) {
+    const sourcePath = this.#resolveInputPath(rawPath, false);
+    if (sourcePath === null || sourcePath === SHARED_WORKSPACE_DRIVES_PATH) {
       return {
         type: "host.shared_workspace.rename.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "未找到对应的共享目录",
-      };
-    }
-    if (root.readOnly) {
-      return {
-        type: "host.shared_workspace.rename.result",
-        requestId,
-        ok: false,
-        rootId,
-        relPath,
-        error: "当前共享目录为仅查看模式",
+        path: rawPath || "/",
+        error: "原路径不合法",
       };
     }
 
-    const segments = normalizeRelPathSegments(relPath);
-    if (segments === null || segments.length === 0) {
+    const parentDir = dirname(sourcePath);
+    if (parentDir === sourcePath) {
       return {
         type: "host.shared_workspace.rename.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "原路径不合法",
+        path: sourcePath,
+        error: "根目录不支持重命名",
       };
     }
 
@@ -1136,63 +884,35 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.rename.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
+        path: sourcePath,
         error: "新名称不合法",
       };
     }
 
     try {
-      const rootReal = await realpath(root.path);
-      const sourceReal = await realpath(join(rootReal, ...segments));
-      if (!isInsideOrSame(rootReal, sourceReal) || sourceReal === rootReal) {
+      await stat(sourcePath);
+      const destPath = join(parentDir, newName);
+      if (destPath !== sourcePath && await stat(destPath).then(() => true, () => false)) {
         return {
           type: "host.shared_workspace.rename.result",
           requestId,
           ok: false,
-          rootId,
-          relPath,
-          error: "原路径超出共享目录范围",
-        };
-      }
-
-      const parentSegments = segments.slice(0, -1);
-      const parentReal = await realpath(join(rootReal, ...parentSegments));
-      if (!isInsideOrSame(rootReal, parentReal)) {
-        return {
-          type: "host.shared_workspace.rename.result",
-          requestId,
-          ok: false,
-          rootId,
-          relPath,
-          error: "父目录超出共享目录范围",
-        };
-      }
-
-      const destPath = join(parentReal, newName);
-      if (destPath !== sourceReal && await stat(destPath).then(() => true, () => false)) {
-        return {
-          type: "host.shared_workspace.rename.result",
-          requestId,
-          ok: false,
-          rootId,
-          relPath,
+          path: sourcePath,
           error: "已存在同名文件或文件夹",
         };
       }
 
-      if (destPath !== sourceReal) {
-        await rename(sourceReal, destPath);
+      if (destPath !== sourcePath) {
+        await rename(sourcePath, destPath);
       }
 
       const finalStat = await stat(destPath);
       const isDir = finalStat.isDirectory();
-      const newRelPath = [...parentSegments, newName].join("/");
       let entry: SharedWorkspaceEntry;
       if (isDir) {
         entry = {
           name: newName,
-          relPath: newRelPath,
+          path: destPath,
           kind: "directory",
           sizeBytes: 0,
           modifiedAtMs: Math.max(0, Math.round(finalStat.mtimeMs)),
@@ -1202,7 +922,7 @@ export class SharedWorkspaceManager {
         const { mimeType, previewKind } = classifyFile(newName);
         entry = {
           name: newName,
-          relPath: newRelPath,
+          path: destPath,
           kind: "file",
           sizeBytes: Math.max(0, finalStat.size),
           modifiedAtMs: Math.max(0, Math.round(finalStat.mtimeMs)),
@@ -1215,9 +935,8 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.rename.result",
         requestId,
         ok: true,
-        rootId,
-        relPath: segments.join("/"),
-        newRelPath,
+        path: sourcePath,
+        newPath: destPath,
         entry,
       };
     } catch {
@@ -1225,9 +944,8 @@ export class SharedWorkspaceManager {
         type: "host.shared_workspace.rename.result",
         requestId,
         ok: false,
-        rootId,
-        relPath,
-        error: "重命名失败，请检查文件状态与权限",
+        path: sourcePath,
+        error: "重命名失败，请检查文件状态与系统权限",
       };
     }
   }

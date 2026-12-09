@@ -98,7 +98,7 @@ export function renderBotAgentGuides(input: {
     "- 命令输出永远优先于记忆；需要确认实时状态时直接重新执行命令，不要凭记忆猜测。",
     "- 查看总管状态、任务卡与排队接力任务：`./bin/orbis-bot status`",
     "- 只读全局巡检（待审批、活跃会话、排队任务、等待器与近期仓库）：`./bin/orbis-bot look-around`",
-    "- 查看电脑上已知代码仓库（合并在线会话、历史会话目录与共享工作区）：`./bin/orbis-bot repos`",
+    "- 查看电脑上已知代码仓库（合并在线会话与历史会话目录）：`./bin/orbis-bot repos`",
     "- 查看电脑上活跃会话：`./bin/orbis-bot sessions`",
     `- 派发或串联编码子会话：\`./bin/orbis-bot dispatch [--repo <仓库绝对路径>] [--branch <分支名>] [--after <前序itemId1,itemId2>] [--keep-open] [--agent ${defaultAgent}] [--model <模型ID>] [--thinking <思考深度>] --title "<简短标题>" --prompt "<完整任务说明>"\`（可用 \`--agent\` 为每步指定不同已启用引擎，如 \`claude\`、\`codex\`、\`agy\` 等，实时清单见 \`status\`；传入 \`--after\` 时若省略 \`--repo\`/\`--branch\` 将自动继承前序任务工作树并在前序完成后自动启动）`,
     "- 保留已完成子会话进程不自动回收：`./bin/orbis-bot keep-open --item <itemId>`（子会话显式 `worker-done` 交卷后默认约 3 分钟自动回收闲置进程，保留历史与工作树）",

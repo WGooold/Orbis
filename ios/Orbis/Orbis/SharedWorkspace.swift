@@ -13,7 +13,8 @@ import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
 
-let hostSharedWorkspaceFeature = "host.shared-workspace.v1"
+let hostSharedWorkspaceFeature = "host.workspace.v1"
+let sharedWorkspaceDrivesPath = ":drives:"
 
 func readyAdmitsSharedWorkspace(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature)
@@ -58,27 +59,16 @@ extension EnvironmentValues {
 }
 
 struct SharedWorkspaceRootUi: Identifiable, Equatable {
-    let id: String
+    var id: String { "\(kind):\(path)" }
+    let kind: String // "home" | "desktop" | "downloads" | "documents" | "root" | "drive"
     let name: String
     let path: String
-    let enabled: Bool
-    let readOnly: Bool
-    let available: Bool
-
-    func fullHostPath(for relPath: String) -> String {
-        let trimmedRel = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
-        guard !trimmedRel.isEmpty else { return path }
-        let sep = path.contains("\\") && !path.contains("/") ? "\\" : "/"
-        let cleanRoot = path.hasSuffix(sep) ? String(path.dropLast(sep.count)) : path
-        let adaptedRel = sep == "\\" ? trimmedRel.replacingOccurrences(of: "/", with: "\\") : trimmedRel
-        return cleanRoot + sep + adaptedRel
-    }
 }
 
 struct SharedWorkspaceEntryUi: Identifiable, Equatable {
-    var id: String { relPath }
+    var id: String { path }
     let name: String
-    let relPath: String
+    let path: String
     let kind: String // "directory" | "file"
     let sizeBytes: Int64
     let modifiedAtMs: Int64
@@ -94,14 +84,15 @@ struct SharedWorkspaceEntryUi: Identifiable, Equatable {
 }
 
 struct SharedWorkspaceDirectorySnapshot: Equatable {
+    let path: String
+    let parentPath: String?
     let entries: [SharedWorkspaceEntryUi]
     let truncated: Bool
     let totalEntries: Int?
 }
 
 struct SharedWorkspaceFileContentUi: Equatable {
-    let rootId: String
-    let relPath: String
+    let path: String
     let name: String
     let mimeType: String?
     let previewKind: String
@@ -130,12 +121,105 @@ struct SharedWorkspaceFileContentUi: Equatable {
     }
 }
 
-func sharedWorkspaceThumbnailKey(rootId: String, relPath: String, modifiedAtMs: Int64) -> String {
-    "\(rootId):\(relPath):\(modifiedAtMs)"
+enum SharedWorkspaceFavoritesStore {
+    private static func storageKey(hostId: String) -> String {
+        "orbis.workspace.favorites.\(hostId.isEmpty ? "default" : hostId)"
+    }
+
+    static func load(hostId: String) -> [String] {
+        (UserDefaults.standard.stringArray(forKey: storageKey(hostId: hostId)) ?? [])
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    @discardableResult
+    static func toggle(hostId: String, path: String) -> [String] {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != sharedWorkspaceDrivesPath else { return load(hostId: hostId) }
+        var current = load(hostId: hostId)
+        if let idx = current.firstIndex(of: trimmed) {
+            current.remove(at: idx)
+        } else {
+            current.insert(trimmed, at: 0)
+            if current.count > 16 {
+                current = Array(current.prefix(16))
+            }
+        }
+        UserDefaults.standard.set(current, forKey: storageKey(hostId: hostId))
+        return current
+    }
+
+    private static var didResetPreview = false
+
+    static func resetOnceForPreviewIfNeeded(hostId: String) {
+        guard ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace"), !didResetPreview else { return }
+        didResetPreview = true
+        UserDefaults.standard.removeObject(forKey: storageKey(hostId: hostId))
+    }
 }
 
-func sharedWorkspaceDirCacheKey(rootId: String, relPath: String) -> String {
-    "\(rootId)\u{0000}\(relPath)"
+func sharedWorkspaceThumbnailKey(path: String, modifiedAtMs: Int64) -> String {
+    "\(path):\(modifiedAtMs)"
+}
+
+func sharedWorkspaceDirCacheKey(path: String) -> String {
+    path
+}
+
+func sharedWorkspacePathSegments(_ path: String) -> [(label: String, targetPath: String)] {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return [] }
+    if trimmed == sharedWorkspaceDrivesPath {
+        return [(L10n.tr("全部磁盘"), sharedWorkspaceDrivesPath)]
+    }
+    // Windows drive path (e.g. C:\Users\demo)
+    if trimmed.count >= 2, trimmed[trimmed.index(trimmed.startIndex, offsetBy: 1)] == ":" {
+        let normalized = trimmed.replacingOccurrences(of: "/", with: "\\")
+        let parts = normalized.split(separator: "\\").map(String.init)
+        guard let drive = parts.first else { return [(trimmed, trimmed)] }
+        let driveRoot = drive + "\\"
+        var result: [(String, String)] = [(driveRoot, driveRoot)]
+        var acc = drive
+        for seg in parts.dropFirst() {
+            acc += "\\" + seg
+            result.append((seg, acc))
+        }
+        return result
+    }
+    // POSIX path (e.g. /Volumes/WD1TB/Orbis)
+    let parts = trimmed.split(separator: "/").map(String.init)
+    var result: [(String, String)] = [("/", "/")]
+    var acc = ""
+    for seg in parts {
+        acc += "/" + seg
+        result.append((seg, acc))
+    }
+    return result
+}
+
+func sharedWorkspaceFolderDisplayName(_ path: String) -> String {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed == "/" { return "/" }
+    if trimmed == sharedWorkspaceDrivesPath { return L10n.tr("全部磁盘") }
+    let normalized = trimmed.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    if normalized.isEmpty { return trimmed }
+    return normalized.split(separator: "/").last.map(String.init) ?? trimmed
+}
+
+func sharedWorkspaceParentDirectory(of hostPath: String) -> String {
+    let trimmed = hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return "" }
+    if trimmed.contains("\\") && !trimmed.contains("/") {
+        let cleaned = trimmed.hasSuffix("\\") && trimmed.count > 3 ? String(trimmed.dropLast()) : trimmed
+        if let idx = cleaned.lastIndex(of: "\\") {
+            let prefix = String(cleaned[..<idx])
+            if prefix.count == 2 && prefix.hasSuffix(":") { return prefix + "\\" }
+            return prefix.isEmpty ? cleaned : prefix
+        }
+        return cleaned
+    }
+    let cleaned = trimmed.count > 1 && trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+    let parent = (cleaned as NSString).deletingLastPathComponent
+    return parent.isEmpty ? "/" : parent
 }
 
 func downsampleSharedWorkspaceThumbnail(data: Data, maxPixelSize: Int) -> SharedWorkspacePlatformImage? {
@@ -197,20 +281,22 @@ func buildSharedWorkspaceRootsReadMessage(protocolVersion: Int, requestId: Strin
 func buildSharedWorkspaceListMessage(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
-    query: String = ""
+    path: String,
+    query: String = "",
+    offset: Int = 0
 ) -> [String: Any] {
     var payload: [String: Any] = [
         "type": "host.shared_workspace.list",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
-        "rootId": rootId,
-        "relPath": relPath,
+        "path": path,
     ]
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty {
         payload["query"] = String(trimmed.prefix(256))
+    }
+    if offset > 0 {
+        payload["offset"] = offset
     }
     return payload
 }
@@ -218,8 +304,7 @@ func buildSharedWorkspaceListMessage(
 func buildSharedWorkspaceReadFileMessage(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    path: String,
     maxBytes: Int? = nil,
     thumbnailMaxPx: Int? = nil
 ) -> [String: Any] {
@@ -227,8 +312,7 @@ func buildSharedWorkspaceReadFileMessage(
         "type": "host.shared_workspace.read_file",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
-        "rootId": rootId,
-        "relPath": relPath,
+        "path": path,
     ]
     if let maxBytes {
         payload["maxBytes"] = maxBytes
@@ -242,8 +326,8 @@ func buildSharedWorkspaceReadFileMessage(
 func buildSharedWorkspaceWriteFileMessage(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    directoryPath: String,
+    fileName: String,
     encoding: String,
     content: String,
     overwrite: Bool = true
@@ -252,8 +336,8 @@ func buildSharedWorkspaceWriteFileMessage(
         "type": "host.shared_workspace.write_file",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
-        "rootId": rootId,
-        "relPath": relPath,
+        "directoryPath": directoryPath,
+        "fileName": fileName,
         "encoding": encoding,
         "content": content,
         "overwrite": overwrite,
@@ -263,43 +347,34 @@ func buildSharedWorkspaceWriteFileMessage(
 func buildSharedWorkspaceRenameMessage(
     protocolVersion: Int,
     requestId: String,
-    rootId: String,
-    relPath: String,
+    path: String,
     newName: String
 ) -> [String: Any] {
     [
         "type": "host.shared_workspace.rename",
         "protocolVersion": protocolVersion,
         "requestId": requestId,
-        "rootId": rootId,
-        "relPath": relPath,
+        "path": path,
         "newName": newName,
     ]
 }
 
 func parseSharedWorkspaceRoots(_ raw: [String: Any]) -> [SharedWorkspaceRootUi] {
     (raw["roots"] as? [[String: Any]] ?? []).compactMap { item in
-        guard let id = item["id"] as? String,
+        guard let kind = item["kind"] as? String,
               let name = item["name"] as? String,
               let path = item["path"] as? String else { return nil }
-        return SharedWorkspaceRootUi(
-            id: id,
-            name: name,
-            path: path,
-            enabled: item["enabled"] as? Bool ?? true,
-            readOnly: item["readOnly"] as? Bool ?? true,
-            available: item["available"] as? Bool ?? false
-        )
+        return SharedWorkspaceRootUi(kind: kind, name: name, path: path)
     }
 }
 
 func parseSharedWorkspaceEntries(_ raw: [String: Any]) -> [SharedWorkspaceEntryUi] {
     (raw["entries"] as? [[String: Any]] ?? []).compactMap { item in
         guard let name = item["name"] as? String,
-              let relPath = item["relPath"] as? String else { return nil }
+              let path = item["path"] as? String else { return nil }
         return SharedWorkspaceEntryUi(
             name: name,
-            relPath: relPath,
+            path: path,
             kind: item["kind"] as? String ?? "file",
             sizeBytes: swInt64(item["sizeBytes"]),
             modifiedAtMs: swInt64(item["modifiedAtMs"]),
@@ -313,15 +388,13 @@ func parseSharedWorkspaceEntries(_ raw: [String: Any]) -> [SharedWorkspaceEntryU
 func parseSharedWorkspaceFileContent(_ raw: [String: Any]) -> SharedWorkspaceFileContentUi? {
     let ok = raw["ok"] as? Bool ?? false
     let tooLarge = raw["tooLarge"] as? Bool ?? false
-    guard let rootId = raw["rootId"] as? String,
-          let relPath = raw["relPath"] as? String else { return nil }
-    let name = (raw["name"] as? String) ?? (relPath.split(separator: "/").last.map(String.init) ?? relPath)
+    guard let path = raw["path"] as? String, !path.isEmpty else { return nil }
+    let name = (raw["name"] as? String) ?? sharedWorkspaceFolderDisplayName(path)
 
     if !ok {
         guard tooLarge else { return nil }
         return SharedWorkspaceFileContentUi(
-            rootId: rootId,
-            relPath: relPath,
+            path: path,
             name: name,
             mimeType: raw["mimeType"] as? String,
             previewKind: raw["previewKind"] as? String ?? "none",
@@ -338,8 +411,7 @@ func parseSharedWorkspaceFileContent(_ raw: [String: Any]) -> SharedWorkspaceFil
     guard let encoding = raw["encoding"] as? String,
           let content = raw["content"] as? String else { return nil }
     return SharedWorkspaceFileContentUi(
-        rootId: rootId,
-        relPath: relPath,
+        path: path,
         name: name,
         mimeType: raw["mimeType"] as? String,
         previewKind: raw["previewKind"] as? String ?? "none",
@@ -441,12 +513,20 @@ private struct SharedWorkspaceDetentDriver: UIViewControllerRepresentable {
     }
 }
 
-/// Three-state Shared File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
+private struct WorkspaceQuickPill: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let symbol: String
+    let path: String
+}
+
+/// Zero-config full-disk File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
 struct SharedWorkspaceSheetView: View {
     @ObservedObject var connection: HostConnection
     @ObservedObject private var transfers: FileTransfers
     let agentKind: String?
     let runtimeStatus: String
+    let sessionCwd: String
     @Binding var fullScreen: Bool
     var isDockedSplit: Bool
     let onQuickAsk: (String) -> Void
@@ -457,6 +537,7 @@ struct SharedWorkspaceSheetView: View {
         connection: HostConnection,
         agentKind: String?,
         runtimeStatus: String,
+        sessionCwd: String = "",
         fullScreen: Binding<Bool>,
         isDockedSplit: Bool = false,
         onQuickAsk: @escaping (String) -> Void,
@@ -467,6 +548,7 @@ struct SharedWorkspaceSheetView: View {
         self._transfers = ObservedObject(wrappedValue: connection.transfers)
         self.agentKind = agentKind
         self.runtimeStatus = runtimeStatus
+        self.sessionCwd = sessionCwd
         self._fullScreen = fullScreen
         self.isDockedSplit = isDockedSplit
         self.onQuickAsk = onQuickAsk
@@ -493,23 +575,37 @@ struct SharedWorkspaceSheetView: View {
     @State private var downloadedPreviewData: Data?
     @State private var loadedLocalPath: String?
 
-    // Upload & Rename states
+    // Path Jump, Favorites, Upload & Rename states
+    @State private var favoritePaths: [String] = []
+    @State private var pathJumpEditing = false
+    @State private var pathJumpDraft = ""
+    @FocusState private var pathJumpFocused: Bool
     @State private var uploadPhotoOpen = false
     @State private var uploadPhotoItem: PhotosPickerItem?
     @State private var uploadFileOpen = false
-    @State private var renamingEntryRelPath: String?
+    @State private var renamingEntryPath: String?
     @State private var renameDraft = ""
     @FocusState private var renameFocused: Bool
 
     private var palette: OrbisPalette { OrbisPalette(scheme) }
     private var accent: Color { envAccent ?? palette.agent(agentKind) }
     private var agentDisplayTitle: String { agentTitle(agentKind) }
+    private var hostIdentityKey: String { connection.selectedHost?.hostId ?? "default" }
+    private var currentPath: String { connection.sharedWorkspaceCurrentPath }
+    private var canWriteCurrentDirectory: Bool {
+        !currentPath.isEmpty && currentPath != sharedWorkspaceDrivesPath
+    }
+    private var isCurrentPathFavorited: Bool {
+        favoritePaths.contains(currentPath)
+    }
     private var isAgentWorking: Bool {
         ["running", "compacting", "starting", "background"].contains(runtimeStatus)
     }
 
-    private var folderIdentity: String {
-        "\(connection.sharedWorkspaceCurrentRootId ?? "")\u{0000}\(connection.sharedWorkspaceCurrentRelPath)"
+    private var isRemoteSearchPending: Bool {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == connection.sharedWorkspaceSearchQuery { return false }
+        return connection.sharedWorkspaceTruncated || hadRemoteSearch || !connection.sharedWorkspaceSearchQuery.isEmpty
     }
 
     private var filteredEntries: [SharedWorkspaceEntryUi] {
@@ -518,9 +614,32 @@ struct SharedWorkspaceSheetView: View {
         return connection.sharedWorkspaceEntries.filter { $0.name.lowercased().contains(q) }
     }
 
-    private var activeRoot: SharedWorkspaceRootUi? {
-        connection.sharedWorkspaceRoots.first(where: { $0.id == connection.sharedWorkspaceCurrentRootId })
-            ?? connection.sharedWorkspaceRoots.first
+    private var quickPills: [WorkspaceQuickPill] {
+        var list: [WorkspaceQuickPill] = []
+        var seen = Set<String>()
+        let trimmedCwd = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCwd.isEmpty {
+            seen.insert(trimmedCwd)
+            list.append(WorkspaceQuickPill(id: "session-cwd", title: L10n.tr("当前会话"), symbol: "terminal", path: trimmedCwd))
+        }
+        for root in connection.sharedWorkspaceRoots {
+            guard !seen.contains(root.path) else { continue }
+            seen.insert(root.path)
+            let symbol: String
+            switch root.kind {
+            case "home": symbol = "house"
+            case "desktop": symbol = "desktopcomputer"
+            case "downloads": symbol = "arrow.down.circle"
+            case "documents": symbol = "doc.text"
+            default: symbol = "internaldrive"
+            }
+            list.append(WorkspaceQuickPill(id: root.id, title: L10n.tr(root.name), symbol: symbol, path: root.path))
+        }
+        for fav in favoritePaths where !seen.contains(fav) {
+            seen.insert(fav)
+            list.append(WorkspaceQuickPill(id: "fav:\(fav)", title: sharedWorkspaceFolderDisplayName(fav), symbol: "star.fill", path: fav))
+        }
+        return list
     }
 
     var body: some View {
@@ -553,23 +672,39 @@ struct SharedWorkspaceSheetView: View {
         .onAppear {
             lastObservedWorking = isAgentWorking
             lastObservedMessageCount = connection.messages.count
-            connection.refreshSharedWorkspaceRoots()
+            SharedWorkspaceFavoritesStore.resetOnceForPreviewIfNeeded(hostId: hostIdentityKey)
+            favoritePaths = SharedWorkspaceFavoritesStore.load(hostId: hostIdentityKey)
+            if connection.sharedWorkspaceRoots.isEmpty {
+                connection.refreshSharedWorkspaceRoots()
+            }
+            if connection.sharedWorkspaceCurrentPath.isEmpty {
+                let target = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                connection.listSharedWorkspace(path: target)
+            }
         }
-        .onChange(of: folderIdentity) { _, _ in
+        .onChange(of: sessionCwd) { oldCwd, newCwd in
+            let next = newCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !next.isEmpty, next != oldCwd else { return }
+            connection.clearSharedWorkspacePreview()
+            connection.clearSharedWorkspaceHighlight()
+            connection.listSharedWorkspace(path: next)
+        }
+        .onChange(of: currentPath) { _, _ in
             searchText = ""
             hadRemoteSearch = false
+            renamingEntryPath = nil
         }
-        .task(id: "\(folderIdentity)\u{0000}\(searchText)") {
-            guard let root = activeRoot else { return }
+        .task(id: "\(currentPath)\u{0000}\(searchText)") {
+            guard !currentPath.isEmpty else { return }
             let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
                 guard !Task.isCancelled else { return }
                 hadRemoteSearch = true
-                connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
+                connection.listSharedWorkspace(path: currentPath, query: trimmed)
             } else if hadRemoteSearch {
                 hadRemoteSearch = false
-                connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: "")
+                connection.listSharedWorkspace(path: currentPath, query: "")
             }
         }
         .onChange(of: isAgentWorking) { wasWorking, nowWorking in
@@ -593,13 +728,13 @@ struct SharedWorkspaceSheetView: View {
         }
         .photosPicker(isPresented: $uploadPhotoOpen, selection: $uploadPhotoItem, matching: .images)
         .onChange(of: uploadPhotoItem) { _, item in
-            guard let item, let root = activeRoot, !root.readOnly else { return }
+            guard let item, canWriteCurrentDirectory else { return }
+            let targetDir = currentPath
             uploadPhotoItem = nil
             Task {
                 if let loaded = try? await item.loadTransferable(type: SharedWorkspacePhotoUpload.self) {
                     await MainActor.run {
-                        let rel = joinedRelPath(connection.sharedWorkspaceCurrentRelPath, loaded.fileName)
-                        connection.writeSharedWorkspaceFile(rootId: root.id, relPath: rel, data: loaded.data, overwrite: true)
+                        connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: loaded.fileName, data: loaded.data, overwrite: true)
                         showTransientFeedback(L10n.tr("正在上传 {0}", loaded.fileName))
                     }
                 } else {
@@ -610,14 +745,14 @@ struct SharedWorkspaceSheetView: View {
             }
         }
         .fileImporter(isPresented: $uploadFileOpen, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
-            guard let root = activeRoot, !root.readOnly else { return }
+            guard canWriteCurrentDirectory else { return }
+            let targetDir = currentPath
             if case .success(let urls) = result, let url = urls.first {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let data = try? Data(contentsOf: url) {
                     let fileName = url.lastPathComponent.isEmpty ? "upload.dat" : url.lastPathComponent
-                    let rel = joinedRelPath(connection.sharedWorkspaceCurrentRelPath, fileName)
-                    connection.writeSharedWorkspaceFile(rootId: root.id, relPath: rel, data: data, overwrite: true)
+                    connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: fileName, data: data, overwrite: true)
                     showTransientFeedback(L10n.tr("正在上传 {0}", fileName))
                 } else {
                     showTransientFeedback(L10n.tr("无法读取所选文件"))
@@ -627,14 +762,9 @@ struct SharedWorkspaceSheetView: View {
     }
 
     private func refreshCurrentFolderSilently() {
-        guard let root = activeRoot else { return }
+        let target = currentPath.isEmpty ? sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines) : currentPath
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
-    }
-
-    private func joinedRelPath(_ dirRel: String, _ name: String) -> String {
-        let cleanDir = dirRel.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return cleanDir.isEmpty ? name : "\(cleanDir)/\(name)"
+        connection.listSharedWorkspace(path: target, query: trimmed)
     }
 
     // MARK: - Live Chat Status Banner
@@ -669,21 +799,32 @@ struct SharedWorkspaceSheetView: View {
 
     @ViewBuilder
     private var truncationFooter: some View {
-        if connection.sharedWorkspaceTruncated && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if connection.sharedWorkspaceTruncated && !isRemoteSearchPending {
             let count = connection.sharedWorkspaceEntries.count
             let text: String = {
                 if let total = connection.sharedWorkspaceTotalEntries, total > count {
-                    return L10n.tr("目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件", total, count)
+                    return L10n.tr("已显示 {0} / {1} 项", count, total)
                 }
-                return L10n.tr("当前展示前 {0} 项，可通过搜索查找全部文件", count)
+                return L10n.tr("已显示 {0} 项", count)
             }()
-            Text(text)
-                .font(.orbisCaption().monospacedDigit())
-                .foregroundStyle(palette.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+            VStack(spacing: 8) {
+                Text(text)
+                    .font(.orbisCaption().monospacedDigit())
+                    .foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center)
+                OrbisTextButton(
+                    title: connection.sharedWorkspaceLoadingMore ? L10n.tr("加载中…") : L10n.tr("加载更多文件"),
+                    symbol: "arrow.down.circle"
+                ) {
+                    connection.loadMoreSharedWorkspace()
+                }
+                .frame(minHeight: 48)
+                .disabled(connection.sharedWorkspaceLoadingMore || connection.sharedWorkspaceLoading)
+                .accessibilityIdentifier("sw-load-more")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
     }
 
@@ -692,16 +833,11 @@ struct SharedWorkspaceSheetView: View {
     private var browserView: some View {
         VStack(spacing: 8) {
             // Header
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    Text(L10n.tr("共享工作区"))
+                    Text(L10n.tr("工作区"))
                         .font(.orbisBody(.semibold))
                         .foregroundStyle(palette.text)
-                    if let root = activeRoot {
-                        Text(L10n.tr(root.readOnly ? "仅查看" : "可读写"))
-                            .font(.orbisCaption(.medium))
-                            .foregroundStyle(root.readOnly ? palette.secondary : accent)
-                    }
                     if connection.sharedWorkspaceLoading && !connection.sharedWorkspaceEntries.isEmpty {
                         ProgressView()
                             .controlSize(.mini)
@@ -709,7 +845,33 @@ struct SharedWorkspaceSheetView: View {
                 }
                 Spacer(minLength: 4)
 
-                if let root = activeRoot, !root.readOnly {
+                if canWriteCurrentDirectory {
+                    OrbisIconButton(
+                        symbol: isCurrentPathFavorited ? "star.fill" : "star",
+                        label: isCurrentPathFavorited ? L10n.tr("取消常用目录") : L10n.tr("收藏当前目录"),
+                        tint: isCurrentPathFavorited ? accent : nil,
+                        compact: true
+                    ) {
+                        favoritePaths = SharedWorkspaceFavoritesStore.toggle(hostId: hostIdentityKey, path: currentPath)
+                    }
+                }
+
+                OrbisIconButton(
+                    symbol: "character.cursor.ibeam",
+                    label: L10n.tr("输入路径跳转"),
+                    tint: pathJumpEditing ? accent : nil,
+                    compact: true
+                ) {
+                    if pathJumpEditing {
+                        pathJumpEditing = false
+                    } else {
+                        pathJumpDraft = currentPath == sharedWorkspaceDrivesPath ? "" : currentPath
+                        pathJumpEditing = true
+                        pathJumpFocused = true
+                    }
+                }
+
+                if canWriteCurrentDirectory {
                     Menu {
                         Button {
                             uploadPhotoOpen = true
@@ -757,20 +919,44 @@ struct SharedWorkspaceSheetView: View {
 
             liveChatStatusBanner
 
-            // Authorized Root Switcher
-            if !connection.sharedWorkspaceRoots.isEmpty {
+            // Direct Path Jump Bar
+            if pathJumpEditing {
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("输入电脑目录路径"), text: $pathJumpDraft)
+                        .font(.orbisLabel(mono: true))
+                        .foregroundStyle(palette.text)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .focused($pathJumpFocused)
+                        .onSubmit { submitPathJump() }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .orbisField(focused: pathJumpFocused, radius: 12)
+                    OrbisTextButton(title: L10n.tr("前往")) {
+                        submitPathJump()
+                    }
+                    OrbisTextButton(title: L10n.tr("取消"), tint: palette.secondary) {
+                        pathJumpEditing = false
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            // Quick-Access Shortcuts & Pinned Favorites
+            let pills = quickPills
+            if !pills.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(connection.sharedWorkspaceRoots) { root in
-                            let selected = root.id == activeRoot?.id
+                        ForEach(pills) { pill in
+                            let selected = !currentPath.isEmpty && currentPath == pill.path
                             Button {
                                 connection.clearSharedWorkspaceHighlight()
-                                connection.listSharedWorkspace(rootId: root.id, relPath: "")
+                                connection.listSharedWorkspace(path: pill.path)
                             } label: {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "folder")
+                                    Image(systemName: pill.symbol)
                                         .font(.system(size: 13, weight: .medium))
-                                    Text(root.name)
+                                    Text(pill.title)
                                         .font(.orbisLabel(selected ? .semibold : .regular))
                                         .lineLimit(1)
                                 }
@@ -786,35 +972,35 @@ struct SharedWorkspaceSheetView: View {
                 }
             }
 
-            // Breadcrumb + View Mode Toggle
-            if let root = activeRoot {
+            // Full-Disk Breadcrumb + Parent Up + View Mode Toggle
+            if !currentPath.isEmpty {
                 HStack(spacing: 6) {
+                    if let parent = connection.sharedWorkspaceParentPath {
+                        OrbisIconButton(
+                            symbol: "arrow.up.left",
+                            label: L10n.tr("上一级目录"),
+                            compact: true
+                        ) {
+                            connection.clearSharedWorkspaceHighlight()
+                            connection.listSharedWorkspace(path: parent)
+                        }
+                    }
+
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
-                            Button {
-                                connection.clearSharedWorkspaceHighlight()
-                                connection.listSharedWorkspace(rootId: root.id, relPath: "")
-                            } label: {
-                                Text(root.name)
-                                    .font(.orbisCaption(connection.sharedWorkspaceCurrentRelPath.isEmpty ? .semibold : .regular, mono: true))
-                                    .foregroundStyle(connection.sharedWorkspaceCurrentRelPath.isEmpty ? palette.text : palette.secondary)
-                                    .padding(.horizontal, 6)
-                                    .frame(minHeight: 36)
-                            }
-                            .buttonStyle(.plain)
-
-                            let segments = connection.sharedWorkspaceCurrentRelPath.split(separator: "/").map(String.init)
-                            ForEach(Array(segments.enumerated()), id: \.offset) { idx, seg in
-                                Text("/")
-                                    .font(.orbisCaption(mono: true))
-                                    .foregroundStyle(palette.faint)
-                                let isLast = idx == segments.count - 1
-                                let targetRel = segments.prefix(idx + 1).joined(separator: "/")
+                            let crumbs = sharedWorkspacePathSegments(currentPath)
+                            ForEach(Array(crumbs.enumerated()), id: \.offset) { idx, crumb in
+                                if idx > 0 && crumbs.first?.label != "/" || idx > 1 {
+                                    Text("/")
+                                        .font(.orbisCaption(mono: true))
+                                        .foregroundStyle(palette.faint)
+                                }
+                                let isLast = idx == crumbs.count - 1
                                 Button {
                                     connection.clearSharedWorkspaceHighlight()
-                                    connection.listSharedWorkspace(rootId: root.id, relPath: targetRel)
+                                    connection.listSharedWorkspace(path: crumb.targetPath)
                                 } label: {
-                                    Text(seg)
+                                    Text(crumb.label)
                                         .font(.orbisCaption(isLast ? .semibold : .regular, mono: true))
                                         .foregroundStyle(isLast ? palette.text : palette.secondary)
                                         .padding(.horizontal, 6)
@@ -857,6 +1043,15 @@ struct SharedWorkspaceSheetView: View {
                                 .foregroundStyle(palette.secondary)
                         }
                         .buttonStyle(.plain)
+                    } else if connection.sharedWorkspaceTruncated {
+                        let count = connection.sharedWorkspaceEntries.count
+                        let badge = (connection.sharedWorkspaceTotalEntries ?? 0) > count
+                            ? "\(count) / \(connection.sharedWorkspaceTotalEntries!)"
+                            : "\(count)+"
+                        Text(badge)
+                            .font(.orbisCaption(mono: true).monospacedDigit())
+                            .foregroundStyle(palette.secondary)
+                            .accessibilityIdentifier("sw-truncated-badge")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -865,8 +1060,8 @@ struct SharedWorkspaceSheetView: View {
                 .padding(.horizontal, 16)
             }
 
-            // Inline Rename Bar (when renaming an entry in a writable root)
-            if let renamingRel = renamingEntryRelPath, let root = activeRoot, !root.readOnly {
+            // Inline Rename Bar
+            if let renamingTarget = renamingEntryPath {
                 HStack(spacing: 8) {
                     TextField(L10n.tr("输入新名称"), text: $renameDraft)
                         .font(.orbisLabel(mono: true))
@@ -878,12 +1073,12 @@ struct SharedWorkspaceSheetView: View {
                     OrbisTextButton(title: L10n.tr("保存")) {
                         let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            connection.renameSharedWorkspaceEntry(rootId: root.id, relPath: renamingRel, newName: trimmed)
+                            connection.renameSharedWorkspaceEntry(path: renamingTarget, newName: trimmed)
                         }
-                        renamingEntryRelPath = nil
+                        renamingEntryPath = nil
                     }
                     OrbisTextButton(title: L10n.tr("取消"), tint: palette.secondary) {
-                        renamingEntryRelPath = nil
+                        renamingEntryPath = nil
                     }
                 }
                 .padding(.horizontal, 16)
@@ -896,12 +1091,16 @@ struct SharedWorkspaceSheetView: View {
                         .font(.orbisLabel())
                         .foregroundStyle(palette.error)
                         .multilineTextAlignment(.center)
-                    OrbisTextButton(title: L10n.tr("重试"), symbol: "arrow.clockwise") {
-                        if let root = activeRoot {
+                    HStack(spacing: 12) {
+                        OrbisTextButton(title: L10n.tr("重试"), symbol: "arrow.clockwise") {
+                            let target = currentPath.isEmpty ? sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines) : currentPath
                             let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            connection.listSharedWorkspace(rootId: root.id, relPath: connection.sharedWorkspaceCurrentRelPath, query: trimmed)
-                        } else {
-                            connection.refreshSharedWorkspaceRoots()
+                            connection.listSharedWorkspace(path: target, query: trimmed)
+                        }
+                        if !currentPath.isEmpty {
+                            OrbisTextButton(title: L10n.tr("主目录"), symbol: "house", tint: palette.secondary) {
+                                connection.listSharedWorkspace(path: "")
+                            }
                         }
                     }
                 }
@@ -914,19 +1113,9 @@ struct SharedWorkspaceSheetView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            } else if connection.sharedWorkspaceRoots.isEmpty {
-                VStack(spacing: 10) {
-                    OrbisEmptyState(symbol: "folder", title: L10n.tr("电脑尚未添加共享文件夹"))
-                    Text(L10n.tr("请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹"))
-                        .font(.orbisLabel())
-                        .foregroundStyle(palette.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 24)
-                }
             } else if filteredEntries.isEmpty {
                 let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if connection.sharedWorkspaceLoading {
+                if connection.sharedWorkspaceLoading || isRemoteSearchPending {
                     VStack(spacing: 12) {
                         ProgressView()
                     }
@@ -962,8 +1151,16 @@ struct SharedWorkspaceSheetView: View {
                     }
                     .padding(.bottom, 20)
                 }
+                .accessibilityIdentifier("sw-entries-scroll")
             }
         }
+    }
+
+    private func submitPathJump() {
+        let trimmed = pathJumpDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        pathJumpEditing = false
+        connection.clearSharedWorkspaceHighlight()
+        connection.listSharedWorkspace(path: trimmed)
     }
 
     private func entryIconName(_ entry: SharedWorkspaceEntryUi) -> String {
@@ -999,38 +1196,41 @@ struct SharedWorkspaceSheetView: View {
 
     @ViewBuilder
     private func entryContextMenu(entry: SharedWorkspaceEntryUi) -> some View {
-        if let root = activeRoot {
-            if !entry.isDirectory {
-                Button {
-                    handleEntryTap(entry)
-                } label: {
-                    Label(L10n.tr("直接预览"), systemImage: "eye")
-                }
-            }
+        if !entry.isDirectory {
             Button {
-                let hostPath = root.fullHostPath(for: entry.relPath)
-                onInsertReference(hostPath)
-                showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+                handleEntryTap(entry)
             } label: {
-                Label(L10n.tr("引用到输入框"), systemImage: "at")
+                Label(L10n.tr("直接预览"), systemImage: "eye")
             }
-            if !root.readOnly {
-                Button {
-                    renamingEntryRelPath = entry.relPath
-                    renameDraft = entry.name
-                    renameFocused = true
-                } label: {
-                    Label(L10n.tr("重命名"), systemImage: "pencil")
-                }
+        } else {
+            let pinned = favoritePaths.contains(entry.path)
+            Button {
+                favoritePaths = SharedWorkspaceFavoritesStore.toggle(hostId: hostIdentityKey, path: entry.path)
+            } label: {
+                Label(pinned ? L10n.tr("取消常用目录") : L10n.tr("收藏当前目录"), systemImage: pinned ? "star.slash" : "star")
+            }
+        }
+        Button {
+            onInsertReference(entry.path)
+            showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
+        } label: {
+            Label(L10n.tr("引用到输入框"), systemImage: "at")
+        }
+        if currentPath != sharedWorkspaceDrivesPath {
+            Button {
+                renamingEntryPath = entry.path
+                renameDraft = entry.name
+                renameFocused = true
+            } label: {
+                Label(L10n.tr("重命名"), systemImage: "pencil")
             }
         }
     }
 
     private func gridCard(entry: SharedWorkspaceEntryUi) -> some View {
-        let rootId = activeRoot?.id ?? ""
-        let thumbKey = sharedWorkspaceThumbnailKey(rootId: rootId, relPath: entry.relPath, modifiedAtMs: entry.modifiedAtMs)
+        let thumbKey = sharedWorkspaceThumbnailKey(path: entry.path, modifiedAtMs: entry.modifiedAtMs)
         let thumbnail = connection.sharedWorkspaceThumbnails[thumbKey]
-        let highlighted = connection.sharedWorkspaceHighlightedRelPath == entry.relPath
+        let highlighted = connection.sharedWorkspaceHighlightedPath == entry.path
 
         return Button {
             handleEntryTap(entry)
@@ -1090,17 +1290,16 @@ struct SharedWorkspaceSheetView: View {
         }
         .contextMenu { entryContextMenu(entry: entry) }
         .onAppear {
-            if !rootId.isEmpty && entry.previewKind == "image" {
-                connection.requestSharedWorkspaceThumbnail(rootId: rootId, entry: entry)
+            if entry.previewKind == "image" {
+                connection.requestSharedWorkspaceThumbnail(entry: entry)
             }
         }
     }
 
     private func listRow(entry: SharedWorkspaceEntryUi) -> some View {
-        let rootId = activeRoot?.id ?? ""
-        let thumbKey = sharedWorkspaceThumbnailKey(rootId: rootId, relPath: entry.relPath, modifiedAtMs: entry.modifiedAtMs)
+        let thumbKey = sharedWorkspaceThumbnailKey(path: entry.path, modifiedAtMs: entry.modifiedAtMs)
         let thumbnail = connection.sharedWorkspaceThumbnails[thumbKey]
-        let highlighted = connection.sharedWorkspaceHighlightedRelPath == entry.relPath
+        let highlighted = connection.sharedWorkspaceHighlightedPath == entry.path
 
         return HStack(spacing: 12) {
             Button {
@@ -1153,10 +1352,9 @@ struct SharedWorkspaceSheetView: View {
             }
             .buttonStyle(.plain)
 
-            if !entry.isDirectory, let root = activeRoot {
+            if !entry.isDirectory {
                 Button {
-                    let hostPath = root.fullHostPath(for: entry.relPath)
-                    onInsertReference(hostPath)
+                    onInsertReference(entry.path)
                     showTransientFeedback(L10n.tr("已引用 {0}", entry.name))
                 } label: {
                     Text(L10n.tr("引用"))
@@ -1179,17 +1377,16 @@ struct SharedWorkspaceSheetView: View {
         }
         .contextMenu { entryContextMenu(entry: entry) }
         .onAppear {
-            if !rootId.isEmpty && entry.previewKind == "image" {
-                connection.requestSharedWorkspaceThumbnail(rootId: rootId, entry: entry)
+            if entry.previewKind == "image" {
+                connection.requestSharedWorkspaceThumbnail(entry: entry)
             }
         }
     }
 
     private func handleEntryTap(_ entry: SharedWorkspaceEntryUi) {
-        guard let root = activeRoot else { return }
         connection.clearSharedWorkspaceHighlight()
         if entry.isDirectory {
-            connection.listSharedWorkspace(rootId: root.id, relPath: entry.relPath)
+            connection.listSharedWorkspace(path: entry.path)
         } else {
             if !isDockedSplit { fullScreen = true }
             imageZoom = 1.0
@@ -1197,7 +1394,7 @@ struct SharedWorkspaceSheetView: View {
             markdownRendered = true
             downloadedPreviewData = nil
             loadedLocalPath = nil
-            connection.readSharedWorkspaceFile(rootId: root.id, relPath: entry.relPath)
+            connection.readSharedWorkspaceFile(path: entry.path)
         }
     }
 
@@ -1220,13 +1417,11 @@ struct SharedWorkspaceSheetView: View {
 
     private func previewView(file: SharedWorkspaceFileContentUi) -> some View {
         let siblingImages = connection.sharedWorkspaceEntries.filter { !$0.isDirectory && $0.previewKind == "image" }
-        let currentIdx = siblingImages.firstIndex(where: { $0.relPath == file.relPath })
+        let currentIdx = siblingImages.firstIndex(where: { $0.path == file.path })
         let relTime = formatSharedWorkspaceRelativeTime(file.modifiedAtMs)
         let metaLine = relTime.isEmpty ? formatSharedFileSize(file.sizeBytes) : "\(formatSharedFileSize(file.sizeBytes))  \(relTime)"
-        let fullHostPath = activeRoot?.fullHostPath(for: file.relPath)
-        let downloadTask = fullHostPath.flatMap { path in
-            transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == path })
-        }
+        let fullHostPath = file.path
+        let downloadTask = transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == fullHostPath })
         let effectiveData: Data? = (loadedLocalPath != nil && loadedLocalPath == downloadTask?.localPath ? downloadedPreviewData : nil)
             ?? file.decodedData
 
@@ -1271,9 +1466,9 @@ struct SharedWorkspaceSheetView: View {
                         showTransientFeedback(L10n.tr("已保存到相册"))
                     }
                 } else if file.encoding == "utf8" {
-                    if file.truncated, let hostPath = fullHostPath {
+                    if file.truncated {
                         OrbisIconButton(symbol: "arrow.down.circle", label: L10n.tr("下载完整文件"), tint: accent, compact: true) {
-                            if transfers.download(path: hostPath, displayName: file.name) {
+                            if transfers.download(path: fullHostPath, displayName: file.name) {
                                 showTransientFeedback(L10n.tr("已加入下载队列"))
                             }
                         }
@@ -1351,16 +1546,14 @@ struct SharedWorkspaceSheetView: View {
                                     .foregroundStyle(palette.error)
                                     .multilineTextAlignment(.center)
                             }
-                            if let hostPath = fullHostPath {
-                                let buttonTitle = ["image", "pdf", "text", "html"].contains(file.previewKind)
-                                    ? L10n.tr("分片加载预览")
-                                    : L10n.tr("下载到手机")
-                                OrbisTextButton(title: buttonTitle, symbol: "arrow.down.circle", tint: accent) {
-                                    if let failedTask = downloadTask, ["failed", "paused", "cancelled"].contains(failedTask.status) {
-                                        transfers.restart(failedTask.id)
-                                    } else if transfers.download(path: hostPath, displayName: file.name), file.previewKind == "none" {
-                                        showTransientFeedback(L10n.tr("已加入下载队列"))
-                                    }
+                            let buttonTitle = ["image", "pdf", "text", "html"].contains(file.previewKind)
+                                ? L10n.tr("分片加载预览")
+                                : L10n.tr("下载到手机")
+                            OrbisTextButton(title: buttonTitle, symbol: "arrow.down.circle", tint: accent) {
+                                if let failedTask = downloadTask, ["failed", "paused", "cancelled"].contains(failedTask.status) {
+                                    transfers.restart(failedTask.id)
+                                } else if transfers.download(path: fullHostPath, displayName: file.name), file.previewKind == "none" {
+                                    showTransientFeedback(L10n.tr("已加入下载队列"))
                                 }
                             }
                         }
@@ -1424,7 +1617,7 @@ struct SharedWorkspaceSheetView: View {
                                     imageZoom = 1.0
                                     downloadedPreviewData = nil
                                     loadedLocalPath = nil
-                                    connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: prev.relPath)
+                                    connection.readSharedWorkspaceFile(path: prev.path)
                                 }
                                 .disabled(idx <= 0)
 
@@ -1437,7 +1630,7 @@ struct SharedWorkspaceSheetView: View {
                                     imageZoom = 1.0
                                     downloadedPreviewData = nil
                                     loadedLocalPath = nil
-                                    connection.readSharedWorkspaceFile(rootId: file.rootId, relPath: next.relPath)
+                                    connection.readSharedWorkspaceFile(path: next.path)
                                 }
                                 .disabled(idx >= siblingImages.count - 1)
                             }
@@ -1458,16 +1651,14 @@ struct SharedWorkspaceSheetView: View {
                                     .font(.orbisCaption())
                                     .foregroundStyle(palette.secondary)
                                 Spacer()
-                                if let hostPath = fullHostPath {
-                                    Button(L10n.tr("下载完整文件")) {
-                                        if transfers.download(path: hostPath, displayName: file.name) {
-                                            showTransientFeedback(L10n.tr("已加入下载队列"))
-                                        }
+                                Button(L10n.tr("下载完整文件")) {
+                                    if transfers.download(path: fullHostPath, displayName: file.name) {
+                                        showTransientFeedback(L10n.tr("已加入下载队列"))
                                     }
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(accent)
-                                    .buttonStyle(.plain)
                                 }
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(accent)
+                                .buttonStyle(.plain)
                             }
                             .padding(.horizontal, 20)
                         }
@@ -1494,7 +1685,7 @@ struct SharedWorkspaceSheetView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .task(id: "\(file.rootId):\(file.relPath):\(downloadTask?.status ?? ""):\(downloadTask?.localPath ?? "")") {
+            .task(id: "\(file.path):\(downloadTask?.status ?? ""):\(downloadTask?.localPath ?? "")") {
                 guard file.tooLarge,
                       ["image", "pdf", "text", "html"].contains(file.previewKind),
                       downloadTask?.status == "completed",
@@ -1518,7 +1709,7 @@ struct SharedWorkspaceSheetView: View {
                 if quickAskExpanded {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("@\(file.relPath)")
+                            Text("@\(file.name)")
                                 .font(.orbisCaption(.semibold, mono: true))
                                 .foregroundStyle(accent)
                                 .lineLimit(1)
@@ -1596,11 +1787,9 @@ struct SharedWorkspaceSheetView: View {
                         }
                         .buttonStyle(NeuButtonStyle(selected: true, radius: OrbisRadius.control))
 
-                        if let root = activeRoot {
-                            OrbisTextButton(title: L10n.tr("引用")) {
-                                onInsertReference(root.fullHostPath(for: file.relPath))
-                                showTransientFeedback(L10n.tr("已引用 {0}", file.name))
-                            }
+                        OrbisTextButton(title: L10n.tr("引用")) {
+                            onInsertReference(file.path)
+                            showTransientFeedback(L10n.tr("已引用 {0}", file.name))
                         }
 
                         if !isDockedSplit {
@@ -1617,8 +1806,7 @@ struct SharedWorkspaceSheetView: View {
     private func submitQuickAsk(file: SharedWorkspaceFileContentUi) {
         let trimmed = quickAskText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let fullHostPath = activeRoot?.fullHostPath(for: file.relPath) ?? file.relPath
-        let mention = ComputerPathMention.referenceText(fullHostPath)
+        let mention = ComputerPathMention.referenceText(file.path)
         onQuickAsk("\(mention) \(trimmed)")
         quickAskText = ""
         quickAskFocused = false

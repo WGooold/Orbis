@@ -12,7 +12,7 @@ import { codexDesktopEndpointPath, readCodexDesktopEndpoint } from "./codex-desk
 import { launchCodexDesktop, resolveCodexWrapper } from "./codex-desktop-launcher.js";
 import { CodexDesktopLifecycle, type CodexDesktopLifecycleOptions } from "./codex-desktop-lifecycle.js";
 import { readLaunchdEnvironment } from "./codex-desktop-macos.js";
-import { readDesktopRecoveryStatus } from "./codex-desktop-recovery.js";
+import { readDesktopRecoveryDetail, readDesktopRecoveryStatus } from "./codex-desktop-recovery.js";
 import { CODEX_DESKTOP_ENTRY_NAME, looksLikeOrbisWrapperEntry, readWindowsCodexDesktopEntry } from "./codex-shim-install.js";
 
 export type CodexDesktopIntegrationOptions = Pick<CodexDesktopLifecycleOptions, "onReady" | "onOffline" | "onStatusChange"> & {
@@ -60,6 +60,7 @@ export function createCodexDesktopLifecycle({ stateDir, log, ...callbacks }: Cod
   if (resolveCodexWrapper() === undefined) log("未找到 Orbis 包装器（codex-launcher 或 codex-desktop-wrapper.js），Codex Desktop 将以原生方式打开，无法接入");
   // Reading the system entry costs a process: reuse a settled diagnosis briefly while the status polls.
   let cached: { at: number; value: NoEndpointDiagnosis | undefined } | undefined;
+  let lastLoggedRecoveryKey: string | undefined;
   return new CodexDesktopLifecycle({
     ...callbacks,
     log,
@@ -67,10 +68,22 @@ export function createCodexDesktopLifecycle({ stateDir, log, ...callbacks }: Cod
       const ep = readCodexDesktopEndpoint(endpointPath);
       return ep && { url: ep.url, pid: ep.codexPid ?? ep.bridgePid };
     },
-    resolveStartupFailure: waiting => readDesktopRecoveryStatus(endpointPath, waiting),
+    resolveStartupFailure: waiting => {
+      const status = readDesktopRecoveryStatus(endpointPath, waiting);
+      if (status !== undefined) {
+        const record = readDesktopRecoveryDetail(endpointPath);
+        const key = record === undefined ? undefined : `${record.at}:${record.detail}`;
+        if (record !== undefined && key !== lastLoggedRecoveryKey) {
+          lastLoggedRecoveryKey = key;
+          const summary = record.detail.replace(/\s+/gu, " ").slice(0, 320);
+          log(`[debug] Codex Desktop 恢复详情：${summary}`);
+        }
+      }
+      return status;
+    },
     desktopRefresh: { journalDirectory: join(stateDir, "codex-desktop-refresh"), resolveBridge: () => readCodexDesktopEndpoint(endpointPath)?.refresh },
     // Resolve on every launch: a Host update or move changes where the wrapper lives.
-    launchApp: signal => launchCodexDesktop(resolveCodexWrapper(), endpointPath, signal === undefined ? {} : { signal }),
+    launchApp: signal => launchCodexDesktop(resolveCodexWrapper(), endpointPath, { log, ...(signal === undefined ? {} : { signal }) }),
     reapBackends: () => reapOrphanedDesktopBackends(endpointPath, { log }),
     diagnoseNoEndpoint: async () => {
       if (startingBackendLease(endpointPath) !== undefined) return diagnoseNoEndpoint(endpointPath);

@@ -27,7 +27,6 @@ import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, Agent
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
-import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotManager } from "./bot-manager.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
@@ -250,7 +249,6 @@ export class DesktopRuntime {
 
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
-  readonly #sharedWorkspaces: SharedWorkspaceManager;
   readonly #bot: BotManager;
   readonly #tokenUsage: TokenUsageStore;
   #legacyDshEnabled = false;
@@ -271,6 +269,7 @@ export class DesktopRuntime {
       sharedServices: () => this.#sharedResourceServices(),
       restartService: serviceId => this.#restartResourceService(serviceId),
       terminateService: serviceId => this.#terminateResourceService(serviceId),
+      afterTerminateService: serviceId => this.#afterTerminateResourceService(serviceId),
     });
     this.#agentEnablement = new AgentEnablementController(new AgentEnablementStore(this.#stateDir, async () => {
       if (this.#qa) return {};
@@ -302,7 +301,6 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
-    this.#sharedWorkspaces = new SharedWorkspaceManager(this.#stateDir);
     this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
@@ -1172,7 +1170,6 @@ export class DesktopRuntime {
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
-        sharedWorkspaceManager: this.#sharedWorkspaces,
         botManager: this.#bot,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
@@ -1195,6 +1192,7 @@ export class DesktopRuntime {
         sharedResourceServices: () => this.#sharedResourceServices(),
         restartResourceService: serviceId => this.#restartResourceService(serviceId),
         terminateResourceService: serviceId => this.#terminateResourceService(serviceId),
+        afterTerminateResourceService: serviceId => this.#afterTerminateResourceService(serviceId),
         ...(this.#qa ? { sessionsRoot: join(this.#qa.home, ".pi", "agent", "sessions") } : {}),
         ...(settings.lanPort === undefined ? {} : { lanPort: settings.lanPort }),
         // 终端 Codex 后端在后台接入（见 #prepareCodex）。启动时它可能还没就绪：
@@ -1569,28 +1567,6 @@ export class DesktopRuntime {
     return await this.#tokenUsage.readSnapshot({ ...options, sync: true });
   }
 
-  async listSharedWorkspaces() {
-    return await this.#sharedWorkspaces.listRoots({ includeDisabled: true });
-  }
-
-  async addSharedWorkspace(folderPath: string, name?: string, readOnly = true) {
-    const added = await this.#sharedWorkspaces.addRoot(folderPath, name, readOnly);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return added;
-  }
-
-  async updateSharedWorkspace(rootId: string, patch: { name?: string; enabled?: boolean; readOnly?: boolean }) {
-    const updated = await this.#sharedWorkspaces.updateRoot(rootId, patch);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return updated;
-  }
-
-  async removeSharedWorkspace(rootId: string) {
-    const removed = await this.#sharedWorkspaces.removeRoot(rootId);
-    this.#emit({ event: "sharedWorkspacesChanged", roots: await this.#sharedWorkspaces.listRoots({ includeDisabled: true }) });
-    return { removed };
-  }
-
   async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {
     const raw = input && typeof input === "object" ? input as { requestId?: unknown; action?: unknown } : {};
     const requestId = typeof raw.requestId === "string" && raw.requestId.trim() ? raw.requestId.trim().slice(0, 128) : `desktop:${randomUUID()}`;
@@ -1606,15 +1582,18 @@ export class DesktopRuntime {
     if (this.#codex) {
       const owned = this.#codex.mode === "owned";
       const codexEndpoint = this.#codex.endpoint;
+      const codexRemote = Boolean(codexEndpoint && !isLoopbackEndpoint(codexEndpoint));
+      const codexPid = this.#codex.pid
+        ?? (!codexRemote && codexEndpoint ? await this.#loopbackPids.resolveUrl(codexEndpoint) : null);
       services.push({
         id: "service:codex",
         agentKind: "codex",
         label: "Codex App Server",
-        pid: this.#codex.pid ?? null,
+        pid: codexPid,
         status: this.#codexRuntime?.isReady() ? "running" : "starting",
-        locality: codexEndpoint && !isLoopbackEndpoint(codexEndpoint) ? "remote" : "local",
+        locality: codexRemote ? "remote" : "local",
         ownedProcess: owned,
-        canTerminate: owned,
+        canTerminate: owned || (!codexRemote && codexPid !== null),
         canRestart: owned && this.#desired !== undefined,
       });
     } else if (this.#codexPrepare) {
@@ -1626,20 +1605,21 @@ export class DesktopRuntime {
         status: "starting",
         locality: "local",
         ownedProcess: true,
-        canTerminate: false,
+        canTerminate: true,
         canRestart: false,
       });
     }
     if (this.#codexDesktopLifecycle?.runtime) {
+      const codexDesktopPid = this.#codexDesktopLifecycle.runtime.pid ?? null;
       services.push({
         id: "service:codexDesktop",
         agentKind: "codexDesktop",
         label: "Codex Desktop",
-        pid: this.#codexDesktopLifecycle.runtime.pid ?? null,
+        pid: codexDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: codexDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -1658,20 +1638,23 @@ export class DesktopRuntime {
         status: "running",
         locality: dshRemote ? "remote" : "local",
         ownedProcess: owned,
-        canTerminate: false,
+        canTerminate: !dshRemote && (owned || dshPid !== null),
         canRestart: !externalUrl && !this.#desired && process.platform === "win32",
       });
     }
     if (this.#dshDesktopRuntime?.isReady()) {
+      const dshDesktopPid = this.#dshDesktopLifecycle?.pid
+        ?? this.#dshDesktopRuntime.pid
+        ?? (this.#dshDesktopRuntime.endpointUrl ? await this.#loopbackPids.resolveUrl(this.#dshDesktopRuntime.endpointUrl) : null);
       services.push({
         id: "service:dshDesktop",
         agentKind: "dshDesktop",
         label: "DeepSeek Desktop",
-        pid: this.#dshDesktopLifecycle?.pid ?? null,
+        pid: dshDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: dshDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -1715,7 +1698,38 @@ export class DesktopRuntime {
       this.#emit({ event: "preparation", kind: "codex", state: "idle" });
       return true;
     }
+    if (serviceId === "service:dsh") {
+      const dshUrl = this.#dshRuntime?.endpointUrl ?? process.env.ORBIS_DSH_WEB_URL?.trim();
+      if (dshUrl && !isLoopbackEndpoint(dshUrl)) return false;
+      const previous = this.#dshRuntime;
+      if (previous) {
+        this.#dshRuntime = undefined;
+        this.#service?.detachDshRuntime(previous);
+        await previous.stop().catch(() => undefined);
+      }
+      this.#emit({ event: "preparation", kind: "dsh", state: "idle" });
+      return false;
+    }
+    if (serviceId === "service:dshDesktop") {
+      this.#cancelDshDesktopOpen();
+      const previous = this.#dshDesktopRuntime;
+      if (previous) {
+        this.#dshDesktopRuntime = undefined;
+        this.#service?.detachDshRuntime(previous);
+        await previous.stop().catch(() => undefined);
+      }
+      return false;
+    }
     return false;
+  }
+
+  async #afterTerminateResourceService(serviceId: string): Promise<void> {
+    if (serviceId === "service:codexDesktop") {
+      await this.#codexDesktopLifecycle?.disconnect();
+      this.#publishCodexDesktopRecovery();
+    } else if (serviceId === "service:dshDesktop") {
+      this.#dshDesktopLifecycle?.noteOffline("已手动结束");
+    }
   }
 
   async pair(): Promise<unknown> {
