@@ -17,6 +17,8 @@ ColumnLayout {
     property string detailTab: "agent" // "agent" | "model" | "requests"
     property bool infoExpanded: false
     property bool tokenBreakdownExpanded: false
+    property bool modelsExpanded: false
+    readonly property int collapsedModelLimit: 6
     property int hoveredTrendIndex: -1
     property int hoveredHeatIndex: -1
 
@@ -47,6 +49,16 @@ ColumnLayout {
             base.push(selectedModel)
         }
         return base
+    }
+
+    readonly property var visibleModels: {
+        const all = effectiveModels
+        if (modelsExpanded || all.length <= collapsedModelLimit) return all
+        const sliced = all.slice(0, collapsedModelLimit)
+        if (selectedModel !== "all" && sliced.indexOf(selectedModel) < 0) {
+            sliced[sliced.length - 1] = selectedModel
+        }
+        return sliced
     }
 
     readonly property var rangeOptions: [
@@ -260,8 +272,11 @@ ColumnLayout {
     Card {
         visible: root.infoExpanded
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: infoCol.implicitHeight
         ColumnLayout {
-            Layout.fillWidth: true
+            id: infoCol
+            width: parent.width
             spacing: 6
             Label {
                 text: "数据来源：本机各 Agent 会话日志（无需本地代理）"
@@ -370,7 +385,7 @@ ColumnLayout {
         }
     }
 
-    // Model filter pills
+    // Model filter pills (collapsed to top 6 by default to avoid multi-row chip walls)
     Flow {
         Layout.fillWidth: true
         spacing: 8
@@ -407,7 +422,7 @@ ColumnLayout {
         }
 
         Repeater {
-            model: root.effectiveModels
+            model: root.visibleModels
             delegate: AbstractButton {
                 id: modelPill
                 required property string modelData
@@ -439,14 +454,44 @@ ColumnLayout {
                 }
             }
         }
+
+        AbstractButton {
+            id: moreModelsPill
+            objectName: "usageToggleModels"
+            visible: root.effectiveModels.length > root.collapsedModelLimit
+            implicitHeight: 30
+            leftPadding: 10; rightPadding: 10
+            hoverEnabled: true
+            onClicked: root.modelsExpanded = !root.modelsExpanded
+            contentItem: Label {
+                text: root.modelsExpanded
+                    ? "收起"
+                    : ("+" + (root.effectiveModels.length - root.visibleModels.length) + " 个模型")
+                font.pixelSize: Theme.caption
+                font.weight: Font.Medium
+                color: Theme.accent
+                verticalAlignment: Text.AlignVCenter
+            }
+            background: Surface {
+                anchors.fill: parent
+                anchors.margins: -6
+                margin: 6
+                cornerRadius: Theme.radiusXs
+                inset: moreModelsPill.down
+                opacity: moreModelsPill.hovered || root.modelsExpanded ? 1 : 0.65
+            }
+        }
     }
 
     // Error card
     Card {
         visible: root.errorText.length > 0
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: errorRow.implicitHeight
         RowLayout {
-            Layout.fillWidth: true
+            id: errorRow
+            width: parent.width
             spacing: 10
             SymbolIcon { name: "warning"; color: Theme.danger; width: 18; height: 18 }
             Label {
@@ -472,8 +517,11 @@ ColumnLayout {
 
         Card {
             Layout.fillWidth: true
+            contentWidth: availableWidth
+            contentHeight: kpiTokensCol.implicitHeight
             ColumnLayout {
-                Layout.fillWidth: true
+                id: kpiTokensCol
+                width: parent.width
                 spacing: 6
                 RowLayout {
                     Layout.fillWidth: true
@@ -509,8 +557,11 @@ ColumnLayout {
 
         Card {
             Layout.fillWidth: true
+            contentWidth: availableWidth
+            contentHeight: kpiCostCol.implicitHeight
             ColumnLayout {
-                Layout.fillWidth: true
+                id: kpiCostCol
+                width: parent.width
                 spacing: 6
                 Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label {
@@ -537,8 +588,11 @@ ColumnLayout {
 
         Card {
             Layout.fillWidth: true
+            contentWidth: availableWidth
+            contentHeight: kpiReqCol.implicitHeight
             ColumnLayout {
-                Layout.fillWidth: true
+                id: kpiReqCol
+                width: parent.width
                 spacing: 6
                 Label { text: "请求次数"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label {
@@ -560,8 +614,11 @@ ColumnLayout {
 
         Card {
             Layout.fillWidth: true
+            contentWidth: availableWidth
+            contentHeight: kpiCacheCol.implicitHeight
             ColumnLayout {
-                Layout.fillWidth: true
+                id: kpiCacheCol
+                width: parent.width
                 spacing: 6
                 Label { text: "缓存命中率"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label {
@@ -586,26 +643,33 @@ ColumnLayout {
     Card {
         visible: root.tokenBreakdownExpanded
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: breakdownGrid.implicitHeight
         GridLayout {
-            Layout.fillWidth: true
+            id: breakdownGrid
+            width: parent.width
             columns: 4
-            columnSpacing: 12
+            columnSpacing: 16
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 4
                 Label { text: "新增输入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label { text: root.formatTokens(root.summary.inputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
             }
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 4
                 Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label { text: root.formatTokens(root.summary.outputTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
             }
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 4
                 Label { text: "缓存读取"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label { text: root.formatTokens(root.summary.cacheReadTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.success }
             }
             ColumnLayout {
+                Layout.fillWidth: true
                 spacing: 4
                 Label { text: "缓存写入"; font.pixelSize: Theme.caption; color: Theme.inkMuted }
                 Label { text: root.formatTokens(root.summary.cacheCreationTokens); font.pixelSize: Theme.body; font.weight: Font.DemiBold; color: Theme.ink }
@@ -616,8 +680,11 @@ ColumnLayout {
     // Trend chart card
     Card {
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: trendCol.implicitHeight
         ColumnLayout {
-            Layout.fillWidth: true
+            id: trendCol
+            width: parent.width
             spacing: 12
 
             RowLayout {
@@ -671,12 +738,15 @@ ColumnLayout {
             }
 
             Item {
+                objectName: "usageTrendViewport"
                 Layout.fillWidth: true
-                implicitHeight: 168
+                implicitHeight: 176
 
                 Canvas {
                     id: trendCanvas
                     anchors.fill: parent
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
                     onPaint: {
                         const ctx = getContext("2d")
                         ctx.clearRect(0, 0, width, height)
@@ -708,7 +778,7 @@ ColumnLayout {
                         }
 
                         const slotW = chartW / pts.length
-                        const barW = Math.max(4, Math.min(28, slotW * 0.62))
+                        const barW = Math.max(4, Math.min(32, slotW * 0.58))
 
                         for (let i = 0; i < pts.length; i++) {
                             const v = root.trendValue(pts[i])
@@ -741,13 +811,14 @@ ColumnLayout {
                         required property int index
                         readonly property int count: root.trendPoints.length
                         readonly property int stride: Math.max(1, Math.ceil(count / 8))
+                        readonly property int minEndGap: Math.max(1, Math.ceil(stride * 0.75))
                         readonly property real chartW: Math.max(10, trendCanvas.width - 16)
                         readonly property real slotW: count > 0 ? (chartW / count) : chartW
-                        visible: count > 0 && (index % stride === 0 || index === count - 1)
+                        visible: count > 0 && (index === count - 1 || (index % stride === 0 && (count - 1 - index) >= minEndGap))
                         text: index < count ? String((root.trendPoints[index] && root.trendPoints[index].label) || "") : ""
                         font.pixelSize: Theme.caption
                         color: Theme.inkMuted
-                        x: 8 + index * slotW + slotW / 2 - implicitWidth / 2
+                        x: Math.max(0, Math.min(trendCanvas.width - implicitWidth, 8 + index * slotW + slotW / 2 - implicitWidth / 2))
                         y: trendCanvas.height - implicitHeight - 2
                     }
                 }
@@ -781,8 +852,11 @@ ColumnLayout {
     // 24-week Activity Heatmap Card
     Card {
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: heatmapCol.implicitHeight
         ColumnLayout {
-            Layout.fillWidth: true
+            id: heatmapCol
+            width: parent.width
             spacing: 10
 
             RowLayout {
@@ -816,12 +890,15 @@ ColumnLayout {
             }
 
             Item {
+                objectName: "usageHeatmapViewport"
                 Layout.fillWidth: true
-                implicitHeight: 116
+                implicitHeight: 148
 
                 Canvas {
                     id: heatmapCanvas
                     anchors.fill: parent
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
                     onPaint: {
                         const ctx = getContext("2d")
                         ctx.clearRect(0, 0, width, height)
@@ -830,8 +907,8 @@ ColumnLayout {
 
                         const cols = Math.ceil(cells.length / 7)
                         const rows = 7
-                        const gap = 3
-                        const cellSize = Math.max(8, Math.min(14, Math.floor((width - (cols - 1) * gap) / cols)))
+                        const gap = 4
+                        const cellSize = Math.max(8, Math.min(16, Math.floor((width - (cols - 1) * gap) / cols)))
                         const gridW = cols * cellSize + (cols - 1) * gap
                         const offsetX = Math.max(0, Math.floor((width - gridW) / 2))
                         const offsetY = 4
@@ -846,7 +923,7 @@ ColumnLayout {
                                 ? Qt.alpha(Theme.hairline, Theme.dark ? 0.45 : 0.65)
                                 : Qt.alpha(Theme.accent, [0, 0.25, 0.48, 0.72, 0.96][Math.min(4, lvl)])
                             ctx.beginPath()
-                            ctx.roundedRect(x, y, cellSize, cellSize, 3, 3)
+                            ctx.roundedRect(x, y, cellSize, cellSize, 3.5, 3.5)
                             ctx.fill()
                             if (i === root.hoveredHeatIndex) {
                                 ctx.strokeStyle = Theme.ink
@@ -865,8 +942,8 @@ ColumnLayout {
                         if (cells.length === 0) return
                         const cols = Math.ceil(cells.length / 7)
                         const rows = 7
-                        const gap = 3
-                        const cellSize = Math.max(8, Math.min(14, Math.floor((width - (cols - 1) * gap) / cols)))
+                        const gap = 4
+                        const cellSize = Math.max(8, Math.min(16, Math.floor((width - (cols - 1) * gap) / cols)))
                         const gridW = cols * cellSize + (cols - 1) * gap
                         const offsetX = Math.max(0, Math.floor((width - gridW) / 2))
                         const offsetY = 4
@@ -893,8 +970,11 @@ ColumnLayout {
     // Detail tables card
     Card {
         Layout.fillWidth: true
+        contentWidth: availableWidth
+        contentHeight: detailCol.implicitHeight
         ColumnLayout {
-            Layout.fillWidth: true
+            id: detailCol
+            width: parent.width
             spacing: 12
 
             RowLayout {
@@ -954,12 +1034,12 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.fillWidth: true }
-                    Label { text: "请求"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 56; horizontalAlignment: Text.AlignRight }
-                    Label { text: "新增输入"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
-                    Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
-                    Label { text: "缓存命中"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
-                    Label { text: "总 Tokens"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                    Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                    Label { text: "请求"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                    Label { text: "新增输入"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight }
+                    Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
+                    Label { text: "缓存命中"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                    Label { text: "总 Tokens"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
+                    Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                 }
 
                 Repeater {
@@ -985,17 +1065,17 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                 }
                             }
-                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 56; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 82; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 76; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                             Label {
                                 objectName: "usage-agent-cost-" + modelData.agentKind
                                 text: root.formatCost(modelData.costUsd, modelData.priced)
                                 font.pixelSize: Theme.label
                                 color: modelData.priced === false ? Theme.inkFaint : Theme.ink
-                                Layout.preferredWidth: 78
+                                Layout.preferredWidth: 88
                                 horizontalAlignment: Text.AlignRight
                             }
                         }
@@ -1022,11 +1102,11 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     Label { text: "模型"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.fillWidth: true }
-                    Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 88 }
-                    Label { text: "请求"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
-                    Label { text: "总 Tokens"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                    Label { text: "缓存命中"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
-                    Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                    Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 110 }
+                    Label { text: "请求"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                    Label { text: "总 Tokens"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
+                    Label { text: "缓存命中"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                    Label { text: "估算费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                 }
 
                 Repeater {
@@ -1052,12 +1132,12 @@ ColumnLayout {
                                 font.pixelSize: Theme.caption
                                 color: Theme.agent(modelData.agentKind)
                                 elide: Text.ElideRight
-                                Layout.preferredWidth: 88
+                                Layout.preferredWidth: 110
                             }
-                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 70; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.label; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: String(Number(modelData.requestCount || 0)); font.pixelSize: Theme.label; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.totalTokens); font.pixelSize: Theme.label; font.weight: Font.DemiBold; color: Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatPercent(modelData.cacheHitRate); font.pixelSize: Theme.label; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.label; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 88; horizontalAlignment: Text.AlignRight }
                         }
                     }
                 }
@@ -1081,13 +1161,13 @@ ColumnLayout {
                     visible: root.recentRows.length > 0
                     Layout.fillWidth: true
                     spacing: 8
-                    Label { text: "时间"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 92 }
-                    Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 82 }
+                    Label { text: "时间"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 100 }
+                    Label { text: "Agent"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 100 }
                     Label { text: "模型"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.fillWidth: true }
-                    Label { text: "输入"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                    Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                    Label { text: "缓存读"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
-                    Label { text: "费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                    Label { text: "输入"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                    Label { text: "输出"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                    Label { text: "缓存读"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                    Label { text: "费用"; font.pixelSize: Theme.caption; color: Theme.inkFaint; Layout.preferredWidth: 84; horizontalAlignment: Text.AlignRight }
                 }
 
                 Repeater {
@@ -1100,13 +1180,13 @@ ColumnLayout {
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
-                            Label { text: root.formatRequestTime(modelData.timestampMs); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 92 }
-                            Label { text: root.agentLabel(modelData.agentKind); font.pixelSize: Theme.caption; color: Theme.agent(modelData.agentKind); elide: Text.ElideRight; Layout.preferredWidth: 82 }
+                            Label { text: root.formatRequestTime(modelData.timestampMs); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 100 }
+                            Label { text: root.agentLabel(modelData.agentKind); font.pixelSize: Theme.caption; color: Theme.agent(modelData.agentKind); elide: Text.ElideRight; Layout.preferredWidth: 100 }
                             Label { text: String(modelData.model || "unknown"); font.pixelSize: Theme.caption; color: Theme.ink; elide: Text.ElideRight; Layout.fillWidth: true }
-                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 64; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatTokens(modelData.cacheReadTokens); font.pixelSize: Theme.caption; color: Theme.success; Layout.preferredWidth: 68; horizontalAlignment: Text.AlignRight }
-                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.caption; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.inputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.outputTokens); font.pixelSize: Theme.caption; color: Theme.inkMuted; Layout.preferredWidth: 74; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatTokens(modelData.cacheReadTokens); font.pixelSize: Theme.caption; color: Theme.success; Layout.preferredWidth: 78; horizontalAlignment: Text.AlignRight }
+                            Label { text: root.formatCost(modelData.costUsd, modelData.priced); font.pixelSize: Theme.caption; color: modelData.priced === false ? Theme.inkFaint : Theme.ink; Layout.preferredWidth: 84; horizontalAlignment: Text.AlignRight }
                         }
                     }
                 }
