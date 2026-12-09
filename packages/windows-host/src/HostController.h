@@ -145,6 +145,9 @@ class HostController : public QObject {
     Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
+    Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
+    Q_PROPERTY(bool tokenUsageLoading READ tokenUsageLoading NOTIFY tokenUsageChanged)
+    Q_PROPERTY(QString tokenUsageError READ tokenUsageError NOTIFY tokenUsageChanged)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -263,6 +266,9 @@ public:
     QString resourceError() const { return m_resourceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
+    QVariantMap tokenUsage() const { return m_tokenUsage; }
+    bool tokenUsageLoading() const { return m_tokenUsagePending > 0; }
+    QString tokenUsageError() const { return m_tokenUsageError; }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -347,6 +353,7 @@ public:
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
+    Q_INVOKABLE void checkAgentUpdatesIfStale();
     Q_INVOKABLE void updateHost();
     Q_INVOKABLE void confirmHostUpdate();
     Q_INVOKABLE void dismissHostUpdatePrompt();
@@ -367,6 +374,9 @@ public:
     Q_INVOKABLE void refreshResources(bool force = false);
     Q_INVOKABLE void runResourceAction(const QVariantMap &action);
     Q_INVOKABLE void clearResourceError();
+    Q_INVOKABLE void loadTokenUsage(const QVariantMap &params = {});
+    Q_INVOKABLE void syncTokenUsage(const QVariantMap &params = {});
+    Q_INVOKABLE void clearTokenUsageError();
     Q_INVOKABLE void clearMessage();
     void shutdown();
 #ifdef ORBIS_SMOKE_INTERACTION
@@ -413,6 +423,7 @@ signals:
     void exitFailed();
     void githubStarChanged();
     void resourcesChanged();
+    void tokenUsageChanged();
 private:
     friend class HostActivationTest;
     friend class HostQaActivationTest;
@@ -420,6 +431,7 @@ private:
     friend class HostLiveChangeTest;
     friend class OverviewRowHoverTest;
     friend class OrbisBotDesktopTest;
+    friend class TokenUsageDesktopTest;
     friend class MobileDownloadLayoutTest;
     friend class GitHubStarTest;
     friend class HostUpdatePromptTest;
@@ -612,6 +624,8 @@ private:
     QString m_updateVersion, m_updateInstallerUrl, m_updateChecksumUrl, m_notifiedUpdateVersion;
     qint64 m_lastUpdateCheckAt = 0;
     int m_updateCheckTicks = 0;
+    qint64 m_lastAgentUpdateCheckAt = 0;
+    int m_agentUpdateCheckTicks = 0;
     bool m_updateCheckPending = false;
     bool m_hostUpdatePromptVisible = false;
     bool m_hostUpdatePromptDismissed = false;
@@ -635,4 +649,7 @@ private:
     QString m_resourceError;
     bool m_resourcesReadPending = false;
     int m_resourceActionPending = 0;
+    QVariantMap m_tokenUsage;
+    QString m_tokenUsageError;
+    int m_tokenUsagePending = 0;
 };

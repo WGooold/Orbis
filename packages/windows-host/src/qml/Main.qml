@@ -35,15 +35,20 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "Bot"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "Bot", "用量"]
     // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
     // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口；
-    // 扩展（Skill 与 MCP）收归 Agent 二级页，page 6 保留由 Agent 页入口进入。
+    // 扩展（Skill 与 MCP）与用量统计收归 Agent 二级页，page 6 / page 8 保留由 Agent 页入口进入。
     property var sidebarPageOrder: [0, 1, 2]
-    readonly property int sidebarActivePage: window.page === 6 ? 2 : window.page === 5 ? 0 : window.page
+    readonly property int sidebarActivePage: (window.page === 6 || window.page === 8) ? 2 : window.page === 5 ? 0 : window.page
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
     property var overviewResourceConfirm: null
+    property string usageRange: "7d"
+    property string usageAgent: "all"
+    property string usageModel: "all"
+    property string usageTrendMetric: "tokens"
+    property string usageDetailTab: "agent"
     function formatResourceBytes(bytes) {
         var n = Number(bytes || 0)
         if (!isFinite(n) || n <= 0) return "0 MB"
@@ -939,7 +944,7 @@ ApplicationWindow {
     }
     property bool restoringState: false
     onActiveChanged: if (active) host.checkUpdatesIfStale()
-    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.loadBot() }
+    function selectPage(index) { if (index < 0 || index >= pageNames.length) index = 0; if (page !== index) { page = index; if (window.motionEnabled && !window.restoringState) { pageContent.entryProgress = 0; pageArrival.restart() } } if (index === 2) host.checkAgentUpdatesIfStale(); else if (index === 3) settingsPane.load(); else if (index === 6) host.loadExtensions(); else if (index === 7) host.loadBot(); else if (index === 8) { if (!host.tokenUsage || !host.tokenUsage.summary) host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: false }); host.loadTokenUsage({ range: window.usageRange, agent: window.usageAgent, model: window.usageModel, sync: true, minSyncIntervalMs: 15000 }) } }
     function closeProviderEditor() { providerDialog.close() }
     function requestCloseProviderEditor() { if (providerFormDirty) discardProviderDialog.open(); else closeProviderEditor() }
     function setProviderEditorMode(nativeMode) {
@@ -1747,7 +1752,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -1892,7 +1897,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "管理本机 Bot 的配置、记忆与派发任务。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "管理本机 Bot 的配置、记忆与派发任务。", "统计本机各 Agent 的 Token 消耗与估算费用。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     ActionButton {
@@ -1906,6 +1911,13 @@ ApplicationWindow {
                         id: extensionsBackToAgent
                         objectName: "extensionsBackToAgent"
                         visible: window.page === 6
+                        text: "返回 Agent"
+                        onClicked: window.selectPage(2)
+                    }
+                    ActionButton {
+                        id: usageBackToAgent
+                        objectName: "usageBackToAgent"
+                        visible: window.page === 8
                         text: "返回 Agent"
                         onClicked: window.selectPage(2)
                     }
@@ -2958,8 +2970,8 @@ ApplicationWindow {
                                 ActionButton { text: "停用"; enabled: window.canEditAgent && window.selectedAgents.some(kind => window.agentEnabled(kind)) && !window.selectedAgents.some(kind => window.choiceFor(kind)); onClicked: host.setAgentsEnabled(window.selectedAgents, false) }
                                 SoftToolButton { symbol: "close"; Accessible.name: "取消多选"; onClicked: window.selectedAgents = [] }
                             }
+                            ActionButton { objectName: "openTokenUsageShortcut"; text: "用量统计"; symbol: "bar_chart"; enabled: host.bridgeReady; onClicked: window.selectPage(8) }
                             ActionButton { objectName: "openExtensionsShortcut"; text: "Skill 与 MCP"; symbol: "build"; enabled: host.bridgeReady; onClicked: window.selectPage(6) }
-                            ActionButton { text: "检查更新"; enabled: host.bridgeReady && !host.busy && window.activityKinds.indexOf("agents") < 0; loading: window.activityKinds.indexOf("agents") >= 0; onClicked: host.detectAgents(true) }
                             ActionButton { text: "全部更新到最新（" + window.batchAgentTargets().length + "）"; visible: window.batchAgentTargets().length > 0; enabled: window.canEditAgent && !host.agentInstalling; onClicked: window.showAgentBatch() }
                         }
                         Hint { visible: host.bridgeReady && !window.agentRows.length; text: "无法读取 Agent 设置，请检查 Host 状态目录后重启 Host。"; Layout.fillWidth: true }
@@ -3099,12 +3111,19 @@ ApplicationWindow {
                                                     font.pixelSize: Theme.label
                                                 }
                                                 Label {
+                                                    id: detailVersionStateLabel
                                                     objectName: "agentDetailVersionState"
+                                                    readonly property bool canRecheck: !window.detailVersionMeta.checking && host.bridgeReady && !host.agentInstalling && window.activityKinds.indexOf("agents") < 0
                                                     visible: window.detailPowered && window.detailVersionMeta.managed
                                                         && (window.detailVersionMeta.checking || window.detailVersionMeta.upToDate)
                                                     text: window.detailVersionMeta.checking ? "· 检查更新中" : "· 已是最新"
-                                                    color: Theme.inkFaint
+                                                    color: detailVersionHover.hovered && canRecheck ? Theme.inkMuted : Theme.inkFaint
                                                     font.pixelSize: Theme.label
+                                                    ToolTip.visible: detailVersionHover.hovered && canRecheck
+                                                    ToolTip.delay: 350
+                                                    ToolTip.text: "后台自动检测更新 · 点击立即复查"
+                                                    HoverHandler { id: detailVersionHover; cursorShape: detailVersionStateLabel.canRecheck ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                    TapHandler { enabled: detailVersionStateLabel.canRecheck; onTapped: host.detectAgents(true) }
                                                 }
                                                 Item { Layout.fillWidth: true }
                                             }
@@ -4763,6 +4782,27 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         sourceComponent: OrbisBotPane {
                             controller: host
+                        }
+                    }
+
+                    Loader {
+                        active: window.page === 8
+                        visible: window.page === 8
+                        Layout.fillWidth: true
+                        sourceComponent: TokenUsagePane {
+                            controller: host
+                            Component.onCompleted: {
+                                selectedRange = window.usageRange
+                                selectedAgent = window.usageAgent
+                                selectedModel = window.usageModel
+                                trendMetric = window.usageTrendMetric
+                                detailTab = window.usageDetailTab
+                            }
+                            onSelectedRangeChanged: window.usageRange = selectedRange
+                            onSelectedAgentChanged: window.usageAgent = selectedAgent
+                            onSelectedModelChanged: window.usageModel = selectedModel
+                            onTrendMetricChanged: window.usageTrendMetric = trendMetric
+                            onDetailTabChanged: window.usageDetailTab = detailTab
                         }
                     }
                     Item { Layout.preferredHeight: 30 }

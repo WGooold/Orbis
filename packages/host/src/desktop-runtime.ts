@@ -30,6 +30,7 @@ import { HostService } from "./host-service.js";
 import { BotError, BotManager } from "./bot-manager.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
+import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { AGY_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
@@ -249,6 +250,7 @@ export class DesktopRuntime {
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
   readonly #bot: BotManager;
+  readonly #tokenUsage: TokenUsageStore;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -301,6 +303,22 @@ export class DesktopRuntime {
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
     this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
+    this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
+      ...(this.#qa ? {
+        claudeDir: join(this.#qa.home, ".claude", "projects"),
+        codexDir: join(this.#qa.home, ".codex"),
+        piDir: join(this.#qa.home, ".pi", "agent", "sessions"),
+        dshDir: join(this.#qa.home, ".dsh", "sessions"),
+        opencodeDbPath: join(this.#qa.home, ".local", "share", "opencode", "opencode.db"),
+        kimiDir: join(this.#qa.home, ".kimi-code", "sessions"),
+        agyDirs: [join(this.#qa.home, ".gemini", "antigravity-cli"), join(this.#qa.home, ".gemini", "antigravity"), join(this.#stateDir, "agy-acp")],
+      } : {}),
+      ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
+      ...(providerPaths?.pi ? { piDir: join(providerPaths.pi, "sessions") } : {}),
+      ...(providerPaths?.dsh ? { dshDir: join(providerPaths.dsh, "sessions") } : {}),
+      ...(providerPaths?.claude ? { claudeDir: join(providerPaths.claude, "projects") } : {}),
+      ...(providerPaths?.kimiCode ? { kimiDir: join(providerPaths.kimiCode, "sessions") } : {}),
+    });
     // DeepSeek Web 热加载配置文件，只有它能在有会话运行时应用配置变更；
     // 其他 Agent 的 apply 会重载自己的运行时，所以仍然要求空闲。
     this.#providers = new ProviderManager(this.#stateDir, providerPaths, {
@@ -1541,6 +1559,14 @@ export class DesktopRuntime {
       : await this.#pausedResources.readSnapshot(forceFresh);
   }
 
+  async readTokenUsage(options: TokenUsageReadOptions = {}): Promise<TokenUsageSnapshot> {
+    return await this.#tokenUsage.readSnapshot(options);
+  }
+
+  async syncTokenUsage(options: TokenUsageReadOptions = {}): Promise<TokenUsageSnapshot> {
+    return await this.#tokenUsage.readSnapshot({ ...options, sync: true });
+  }
+
   async runResourceAction(input: unknown): Promise<HostResourcesActionResultMessage> {
     const raw = input && typeof input === "object" ? input as { requestId?: unknown; action?: unknown } : {};
     const requestId = typeof raw.requestId === "string" && raw.requestId.trim() ? raw.requestId.trim().slice(0, 128) : `desktop:${randomUUID()}`;
@@ -2716,6 +2742,7 @@ export class DesktopRuntime {
     if (this.#poll) clearInterval(this.#poll);
     await Promise.all([this.#usage.close(), this.stop(), this.#claudeDetection, this.#claudeLatestCheck, this.#claudeIntegrationTask, this.#routing]);
     await this.#providers.closeRouting();
+    this.#tokenUsage.close();
   }
   cancelInstall(): void {
     this.#batchCancelled = true;

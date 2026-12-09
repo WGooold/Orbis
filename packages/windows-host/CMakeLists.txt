@@ -97,10 +97,11 @@ set_source_files_properties(src/qml/AgentCatalog.js PROPERTIES QT_RESOURCE_ALIAS
 set_source_files_properties(src/qml/ExtensionsPane.qml PROPERTIES QT_RESOURCE_ALIAS ExtensionsPane.qml)
 set_source_files_properties(src/qml/OrbisBotPane.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotPane.qml)
 set_source_files_properties(src/qml/OrbisBotMascot.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotMascot.qml)
+set_source_files_properties(src/qml/TokenUsagePane.qml PROPERTIES QT_RESOURCE_ALIAS TokenUsagePane.qml)
 set(_orbis_host_qml_files
   src/qml/StatusDot.qml src/qml/StatusLabel.qml src/qml/ThemePreview.qml src/qml/Theme.qml src/qml/Surface.qml
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
-  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotMascot.qml
+  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotMascot.qml src/qml/TokenUsagePane.qml
   src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
@@ -240,6 +241,10 @@ if(BUILD_TESTING)
   target_link_libraries(orbis-bot-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME orbis-bot-desktop COMMAND orbis-bot-desktop-test -o -,txt)
 
+  qt_add_executable(token-usage-desktop-test src/tests/TokenUsageDesktopTest.cpp)
+  target_link_libraries(token-usage-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
+  add_test(NAME token-usage-desktop COMMAND token-usage-desktop-test -o -,txt)
+
   qt_add_executable(tray-resource-menu-test src/tests/TrayResourceMenuTest.cpp)
   target_link_libraries(tray-resource-menu-test PRIVATE ${_standard_controller} Qt6::Test)
   add_test(NAME tray-resource-menu COMMAND tray-resource-menu-test -o -,txt)
@@ -248,6 +253,6 @@ if(BUILD_TESTING)
   set_tests_properties(
     host-exit installer-update diagnostic-log motion-text action-button
     provider-model registration-input overview-row-hover mobile-download-layout
-    github-star host-update-prompt orbis-bot-desktop
+    github-star host-update-prompt orbis-bot-desktop token-usage-desktop
     PROPERTIES RESOURCE_LOCK gui_window)
 endif()

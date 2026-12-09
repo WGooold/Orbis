@@ -82,6 +82,22 @@ input.on("line", line => {
         }
         case "resources.read": result = await runtime.readResources(p.force === true); break;
         case "resources.action": result = await runtime.runResourceAction(p); break;
+        case "usage.read": result = await runtime.readTokenUsage({
+          ...(typeof p.range === "string" ? { range: p.range } : {}),
+          ...(typeof p.agent === "string" ? { agent: p.agent } : {}),
+          ...(typeof p.model === "string" ? { model: p.model } : {}),
+          ...(typeof p.sync === "boolean" ? { sync: p.sync } : {}),
+          ...(typeof p.forceSync === "boolean" ? { forceSync: p.forceSync } : {}),
+          ...(typeof p.minSyncIntervalMs === "number" && Number.isFinite(p.minSyncIntervalMs)
+            ? { minSyncIntervalMs: p.minSyncIntervalMs }
+            : {}),
+        }); break;
+        case "usage.sync": result = await runtime.syncTokenUsage({
+          ...(typeof p.range === "string" ? { range: p.range } : {}),
+          ...(typeof p.agent === "string" ? { agent: p.agent } : {}),
+          ...(typeof p.model === "string" ? { model: p.model } : {}),
+          forceSync: p.force === true || p.forceSync === true,
+        }); break;
         case "agent.enablement.read": result = await runtime.readAgentEnablement(); break;
         case "agent.enablement.write": {
           const { scoped, ...choice } = p;
