@@ -385,6 +385,7 @@ export type HostServiceOptions = {
   sharedResourceServices?: () => Promise<readonly ResourceSharedServiceSource[]> | readonly ResourceSharedServiceSource[];
   restartResourceService?: (serviceId: string) => Promise<boolean>;
   terminateResourceService?: (serviceId: string) => Promise<boolean>;
+  afterTerminateResourceService?: (serviceId: string) => Promise<void>;
   log?: (line: string) => void;
   /** 配对成功。调用方负责对外报告；落盘已经由 HostService 完成。 */
   onPaired?: (device: DeviceRecord) => void;
@@ -1167,8 +1168,9 @@ export class HostService {
       runtimes: () => this.#resourceRuntimes(),
       sharedServices: () => this.#resourceSharedServices(),
       closeSession: target => this.#closeSessionFromResources(target),
-      ...(options.restartResourceService === undefined ? {} : { restartService: options.restartResourceService }),
-      ...(options.terminateResourceService === undefined ? {} : { terminateService: options.terminateResourceService }),
+      restartService: serviceId => this.#restartResourceService(serviceId),
+      terminateService: serviceId => this.#terminateResourceService(serviceId),
+      afterTerminateService: serviceId => this.#afterTerminateResourceService(serviceId),
     });
     this.#conversationState = new AgentConversationState(agentStateRegistry);
     this.#toolInventory = new AgentToolInventory(agentStateRegistry);
@@ -1228,7 +1230,7 @@ export class HostService {
     return lease.isCurrent() && this.#agy === runtime && runtime.isReady();
   }
 
-  #startManagedAgy(lease: AgentLifecycleLease): void {
+  #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
     if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
     const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
     this.#backends.push(runtime);
@@ -1263,7 +1265,17 @@ export class HostService {
         this.#agyRetry.unref();
       }
     };
-    void runtime.start();
+    if (autoStart) void runtime.start();
+  }
+
+  async #suspendManagedAgy(): Promise<boolean> {
+    const active = Boolean(this.#agy && (this.#agy.isReady() || this.#agy.isStarting || this.#agy.pid !== undefined));
+    const lease = this.#managedAgents.lease(AGY_KIND);
+    await this.#stopManagedAgy();
+    if (lease?.isCurrent() && !this.#disabledSources.has(AGY_KIND)) {
+      this.#startManagedAgy(lease, false);
+    }
+    return active;
   }
 
   async #stopManagedAgy(): Promise<void> {
@@ -2765,29 +2777,31 @@ export class HostService {
 
     const codexBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codex" && !this.#disabledSources.has("codex"));
     if (codexBackend && !hasService("service:codex")) {
+      const codexPid = codexBackend.pid ?? null;
       services.push({
         id: "service:codex",
         agentKind: "codex",
         label: "Codex App Server",
-        pid: codexBackend.pid ?? null,
+        pid: codexPid,
         status: codexBackend.isReady() ? "running" : "starting",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: true,
         canRestart: false,
       });
     }
     const codexDesktopBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codexDesktop" && !this.#disabledSources.has("codexDesktop"));
     if (codexDesktopBackend && !hasService("service:codexDesktop")) {
+      const codexDesktopPid = codexDesktopBackend.pid ?? null;
       services.push({
         id: "service:codexDesktop",
         agentKind: "codexDesktop",
         label: "Codex Desktop",
-        pid: codexDesktopBackend.pid ?? null,
+        pid: codexDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: codexDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -2804,7 +2818,7 @@ export class HostService {
         status: "running",
         locality: dshRemote ? "remote" : "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: !dshRemote && dshPid !== null,
         canRestart: false,
       });
     }
@@ -2820,7 +2834,7 @@ export class HostService {
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: dshDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -2828,7 +2842,7 @@ export class HostService {
       const ready = this.#openClaw?.isReady() === true;
       if (ready || this.#openClawStart.startup.starting) {
         const launcherPid = this.#options.openClawLauncher?.pid?.();
-        const pid = launcherPid ?? (ready ? await this.#loopbackPids.resolveUrl(this.#openClawStart.url) : null);
+        const pid = launcherPid ?? await this.#loopbackPids.resolveUrl(this.#openClawStart.url);
         services.push({
           id: "service:openclaw",
           agentKind: "openclaw",
@@ -2837,7 +2851,7 @@ export class HostService {
           status: ready ? "running" : "starting",
           locality: "local",
           ownedProcess: launcherPid !== undefined && pid === launcherPid,
-          canTerminate: false,
+          canTerminate: (pid ?? null) !== null || this.#openClawStart.startup.starting,
           canRestart: false,
         });
       }
@@ -2845,7 +2859,7 @@ export class HostService {
     if (this.#hermes?.isLocal && !this.#disabledSources.has("hermes") && !hasService("service:hermes")) {
       const ready = this.#hermes.backend?.isReady() === true;
       if (ready || this.#hermes.starting) {
-        const pid = ready ? await this.#loopbackPids.resolveUrl(this.#hermes.apiOrigin) : null;
+        const pid = this.#hermes.apiOrigin ? await this.#loopbackPids.resolveUrl(this.#hermes.apiOrigin) : null;
         services.push({
           id: "service:hermes",
           agentKind: "hermes",
@@ -2854,7 +2868,7 @@ export class HostService {
           status: ready ? "running" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || this.#hermes.starting,
           canRestart: false,
         });
       }
@@ -2862,15 +2876,16 @@ export class HostService {
     const kimiWeb = this.#kimi[KIMI_KIND];
     if (kimiWeb && !this.#disabledSources.has(KIMI_KIND) && !hasService("service:kimiCode")) {
       if (kimiWeb.isReady() || kimiWeb.isStarting) {
+        const pid = kimiWeb.pid ?? (kimiWeb.endpointUrl ? await this.#loopbackPids.resolveUrl(kimiWeb.endpointUrl) : null);
         services.push({
           id: "service:kimiCode",
           agentKind: "kimiCode",
           label: "Kimi Code Web 服务",
-          pid: kimiWeb.pid ?? null,
+          pid,
           status: kimiWeb.isReady() ? "running" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || kimiWeb.isStarting,
           canRestart: false,
         });
       }
@@ -2878,51 +2893,144 @@ export class HostService {
     const kimiDesktop = this.#kimi[KIMI_DESKTOP_KIND];
     if (kimiDesktop && !this.#disabledSources.has(KIMI_DESKTOP_KIND) && !hasService("service:kimiCodeDesktop")) {
       if (kimiDesktop.isReady() || kimiDesktop.isStarting) {
+        const pid = kimiDesktop.pid ?? (kimiDesktop.endpointUrl ? await this.#loopbackPids.resolveUrl(kimiDesktop.endpointUrl) : null);
         services.push({
           id: "service:kimiCodeDesktop",
           agentKind: "kimiCodeDesktop",
           label: "Kimi Code Desktop",
-          pid: kimiDesktop.pid ?? null,
+          pid,
           status: kimiDesktop.isReady() ? "attached" : "starting",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || kimiDesktop.isStarting,
           canRestart: false,
         });
       }
     }
-    if (this.#opencodeConnection && !hasService("service:opencode")) {
+    if (this.#opencodeConnection && !this.#disabledSources.has(OPENCODE_KIND) && !hasService("service:opencode")) {
       const status = this.#opencodeConnection.status;
-      if (status.state === "ready" || this.#opencodeConnection.starting) {
+      const pid = this.#opencodeConnection.identity?.pid
+        ?? (this.#opencodeConnection.identity?.origin ? await this.#loopbackPids.resolveUrl(this.#opencodeConnection.identity.origin) : null);
+      if (status.state === "ready" || this.#opencodeConnection.starting || pid !== null) {
         services.push({
           id: "service:opencode",
           agentKind: "opencode",
           label: "OpenCode 服务",
-          pid: this.#opencodeConnection.identity?.pid ?? null,
+          pid,
           status: this.#opencodeConnection.starting ? "starting" : "running",
           locality: "local",
           ownedProcess: false,
-          canTerminate: false,
+          canTerminate: pid !== null || this.#opencodeConnection.starting,
           canRestart: false,
         });
       }
     }
-    if (this.#agy && !hasService("service:agy")) {
-      if (this.#agy.isReady() || this.#agy.isStarting) {
+    if (this.#agy && !this.#disabledSources.has(AGY_KIND) && !hasService("service:agy")) {
+      const agyPid = this.#agy.pid ?? null;
+      if (this.#agy.isReady() || this.#agy.isStarting || agyPid !== null) {
         services.push({
           id: "service:agy",
           agentKind: "agy",
           label: "Antigravity ACP 服务",
-          pid: this.#agy.pid ?? null,
+          pid: agyPid,
           status: this.#agy.isReady() ? "running" : "starting",
           locality: "local",
-          ownedProcess: false,
-          canTerminate: false,
-          canRestart: false,
+          ownedProcess: true,
+          canTerminate: true,
+          canRestart: true,
         });
       }
     }
     return services;
+  }
+
+  async #restartResourceService(serviceId: string): Promise<boolean> {
+    if (this.#options.restartResourceService && await this.#options.restartResourceService(serviceId)) {
+      return true;
+    }
+    if (serviceId === "service:agy") {
+      await this.#suspendManagedAgy();
+      return (await this.retryAgyConnection()) === true;
+    }
+    return false;
+  }
+
+  async #terminateResourceService(serviceId: string): Promise<boolean> {
+    if (this.#options.terminateResourceService && await this.#options.terminateResourceService(serviceId)) {
+      return true;
+    }
+    switch (serviceId) {
+      case "service:agy":
+        return await this.#suspendManagedAgy();
+      case "service:opencode": {
+        if (!this.#opencodeConnection) return false;
+        const wasStarting = this.#opencodeConnection.starting;
+        this.#opencodeConnection.cancelStartup();
+        return wasStarting;
+      }
+      case "service:openclaw": {
+        if (!this.#openClawStart?.localEndpoint) return false;
+        const wasStarting = this.#openClawStart.startup.starting;
+        this.#openClawStart.startup.cancel();
+        return wasStarting;
+      }
+      case "service:hermes": {
+        if (!this.#hermes?.isLocal) return false;
+        const wasActive = this.#hermes.starting || this.#hermes.backend?.isReady() === true;
+        await this.#hermes.disconnect();
+        return wasActive;
+      }
+      case "service:kimiCode":
+      case "service:kimiCodeDesktop": {
+        const kind = serviceId === "service:kimiCodeDesktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+        const runtime = this.#kimi[kind];
+        if (!runtime) return false;
+        const wasStarting = runtime.isStarting;
+        runtime.cancelStartup();
+        return wasStarting;
+      }
+      case "service:codex": {
+        const codexBackend = this.#backends.find((b): b is CodexRuntime => b.kind === "codex");
+        if (!codexBackend) return false;
+        this.detachCodexRuntime(codexBackend);
+        await codexBackend.stop().catch(() => undefined);
+        return true;
+      }
+      case "service:dsh":
+      case "service:dshDesktop": {
+        const kind = serviceId === "service:dshDesktop" ? "dshDesktop" : "dsh";
+        const rt = this.#dsh[kind].runtime;
+        if (!rt) return false;
+        if (kind === "dsh" && rt.endpointUrl && !isLoopbackEndpoint(rt.endpointUrl)) return false;
+        this.detachDshRuntime(rt);
+        await rt.stop().catch(() => undefined);
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  async #afterTerminateResourceService(serviceId: string): Promise<void> {
+    await this.#options.afterTerminateResourceService?.(serviceId);
+    switch (serviceId) {
+      case "service:opencode":
+        await this.#opencodeConnection?.refresh().catch(() => undefined);
+        break;
+      case "service:kimiCode":
+      case "service:kimiCodeDesktop": {
+        const kind = serviceId === "service:kimiCodeDesktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
+        this.#kimi[kind]?.disconnectCurrent("Kimi Code 已手动结束");
+        break;
+      }
+      case "service:hermes":
+        if (this.#hermes?.isLocal) await this.#hermes.disconnect();
+        break;
+      case "service:openclaw":
+        this.#invalidateCatalog();
+        this.#broadcastDeviceReady(OPENCLAW_KIND);
+        break;
+    }
   }
 
   async #closeSessionFromResources(target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }): Promise<boolean> {

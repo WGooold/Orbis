@@ -267,6 +267,7 @@ export class DesktopRuntime {
       sharedServices: () => this.#sharedResourceServices(),
       restartService: serviceId => this.#restartResourceService(serviceId),
       terminateService: serviceId => this.#terminateResourceService(serviceId),
+      afterTerminateService: serviceId => this.#afterTerminateResourceService(serviceId),
     });
     this.#agentEnablement = new AgentEnablementController(new AgentEnablementStore(this.#stateDir, async () => {
       if (this.#qa) return {};
@@ -1173,6 +1174,7 @@ export class DesktopRuntime {
         sharedResourceServices: () => this.#sharedResourceServices(),
         restartResourceService: serviceId => this.#restartResourceService(serviceId),
         terminateResourceService: serviceId => this.#terminateResourceService(serviceId),
+        afterTerminateResourceService: serviceId => this.#afterTerminateResourceService(serviceId),
         ...(this.#qa ? { sessionsRoot: join(this.#qa.home, ".pi", "agent", "sessions") } : {}),
         ...(settings.lanPort === undefined ? {} : { lanPort: settings.lanPort }),
         // 终端 Codex 后端在后台接入（见 #prepareCodex）。启动时它可能还没就绪：
@@ -1554,15 +1556,18 @@ export class DesktopRuntime {
     if (this.#codex) {
       const owned = this.#codex.mode === "owned";
       const codexEndpoint = this.#codex.endpoint;
+      const codexRemote = Boolean(codexEndpoint && !isLoopbackEndpoint(codexEndpoint));
+      const codexPid = this.#codex.pid
+        ?? (!codexRemote && codexEndpoint ? await this.#loopbackPids.resolveUrl(codexEndpoint) : null);
       services.push({
         id: "service:codex",
         agentKind: "codex",
         label: "Codex App Server",
-        pid: this.#codex.pid ?? null,
+        pid: codexPid,
         status: this.#codexRuntime?.isReady() ? "running" : "starting",
-        locality: codexEndpoint && !isLoopbackEndpoint(codexEndpoint) ? "remote" : "local",
+        locality: codexRemote ? "remote" : "local",
         ownedProcess: owned,
-        canTerminate: owned,
+        canTerminate: owned || (!codexRemote && codexPid !== null),
         canRestart: owned && this.#desired !== undefined,
       });
     } else if (this.#codexPrepare) {
@@ -1574,20 +1579,21 @@ export class DesktopRuntime {
         status: "starting",
         locality: "local",
         ownedProcess: true,
-        canTerminate: false,
+        canTerminate: true,
         canRestart: false,
       });
     }
     if (this.#codexDesktopLifecycle?.runtime) {
+      const codexDesktopPid = this.#codexDesktopLifecycle.runtime.pid ?? null;
       services.push({
         id: "service:codexDesktop",
         agentKind: "codexDesktop",
         label: "Codex Desktop",
-        pid: this.#codexDesktopLifecycle.runtime.pid ?? null,
+        pid: codexDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: codexDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -1606,20 +1612,23 @@ export class DesktopRuntime {
         status: "running",
         locality: dshRemote ? "remote" : "local",
         ownedProcess: owned,
-        canTerminate: false,
+        canTerminate: !dshRemote && (owned || dshPid !== null),
         canRestart: !externalUrl && !this.#desired && process.platform === "win32",
       });
     }
     if (this.#dshDesktopRuntime?.isReady()) {
+      const dshDesktopPid = this.#dshDesktopLifecycle?.pid
+        ?? this.#dshDesktopRuntime.pid
+        ?? (this.#dshDesktopRuntime.endpointUrl ? await this.#loopbackPids.resolveUrl(this.#dshDesktopRuntime.endpointUrl) : null);
       services.push({
         id: "service:dshDesktop",
         agentKind: "dshDesktop",
         label: "DeepSeek Desktop",
-        pid: this.#dshDesktopLifecycle?.pid ?? null,
+        pid: dshDesktopPid,
         status: "attached",
         locality: "local",
         ownedProcess: false,
-        canTerminate: false,
+        canTerminate: dshDesktopPid !== null,
         canRestart: false,
       });
     }
@@ -1663,7 +1672,38 @@ export class DesktopRuntime {
       this.#emit({ event: "preparation", kind: "codex", state: "idle" });
       return true;
     }
+    if (serviceId === "service:dsh") {
+      const dshUrl = this.#dshRuntime?.endpointUrl ?? process.env.ORBIS_DSH_WEB_URL?.trim();
+      if (dshUrl && !isLoopbackEndpoint(dshUrl)) return false;
+      const previous = this.#dshRuntime;
+      if (previous) {
+        this.#dshRuntime = undefined;
+        this.#service?.detachDshRuntime(previous);
+        await previous.stop().catch(() => undefined);
+      }
+      this.#emit({ event: "preparation", kind: "dsh", state: "idle" });
+      return false;
+    }
+    if (serviceId === "service:dshDesktop") {
+      this.#cancelDshDesktopOpen();
+      const previous = this.#dshDesktopRuntime;
+      if (previous) {
+        this.#dshDesktopRuntime = undefined;
+        this.#service?.detachDshRuntime(previous);
+        await previous.stop().catch(() => undefined);
+      }
+      return false;
+    }
     return false;
+  }
+
+  async #afterTerminateResourceService(serviceId: string): Promise<void> {
+    if (serviceId === "service:codexDesktop") {
+      await this.#codexDesktopLifecycle?.disconnect();
+      this.#publishCodexDesktopRecovery();
+    } else if (serviceId === "service:dshDesktop") {
+      this.#dshDesktopLifecycle?.noteOffline("已手动结束");
+    }
   }
 
   async pair(): Promise<unknown> {

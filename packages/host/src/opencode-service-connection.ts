@@ -179,6 +179,11 @@ export class OpenCodeServiceConnection {
     try { await this.refresh(); } finally { this.#schedule(); }
   }
 
+  /** Cancel an in-flight on-demand launch without closing background discovery. */
+  cancelStartup(): void {
+    this.#startup.cancel();
+  }
+
   /** Release our requests and timer without changing the shared service. */
   close(): void {
     if (this.#lifetime.signal.aborted) return;

@@ -620,6 +620,185 @@ describe("ADR-0064 protocol & lane compatibility for Resource Manager", () => {
     expect(snap.agents?.find(g => g.isTerminalGroup)).toBeUndefined();
     expect(snap.orphanCount).toBe(0);
   });
+  it("enables individual termination for non-Orbis-spawned local services and processes while keeping remote services non-terminable and avoiding false orphans", async () => {
+    const T0 = "1000";
+    const T1 = "1001";
+    let now = 100_000;
+    let liveRows = [
+      { pid: 20, parent: 1, started: T0, executable: "/usr/local/bin/node", label: "node", cpuPercent: 1.0, memoryBytes: 64 * 1024 * 1024 },
+      { pid: 81, parent: 1, started: T1, executable: "/opt/homebrew/bin/opencode", label: "opencode", cpuPercent: 2.5, memoryBytes: 140 * 1024 * 1024 },
+      { pid: 82, parent: 20, started: T1, executable: "/usr/local/bin/agy", label: "agy", cpuPercent: 1.5, memoryBytes: 110 * 1024 * 1024 },
+      { pid: 83, parent: 1, started: T1, executable: "/Applications/DeepSeek.app/Contents/MacOS/DeepSeek", label: "DeepSeek", cpuPercent: 3.0, memoryBytes: 220 * 1024 * 1024 },
+      { pid: 84, parent: 1, started: T1, executable: "/usr/local/bin/pi", label: "pi", cpuPercent: 1.0, memoryBytes: 90 * 1024 * 1024 },
+    ];
+
+    const collector = new HostResourceCollector({
+      platform: "darwin",
+      uid: 501,
+      now: () => now,
+      totalMem: () => 16 * 1024 ** 3,
+      freeMem: () => 8 * 1024 ** 3,
+      cpuCount: () => 8,
+      loadAvg1m: () => 1.0,
+      exec: async file => {
+        if (file.endsWith("memory_pressure")) return "System-wide memory free percentage: 50%\n";
+        if (file.endsWith("top")) {
+          return ["PID MEM", ...liveRows.map(r => `${r.pid} ${Math.round(r.memoryBytes / (1024 * 1024))}M`)].join("\n");
+        }
+        return liveRows.map(r => `${r.pid} ${r.parent} 501 ${r.cpuPercent} ${Math.round(r.memoryBytes / 1024)} ${r.started.padEnd(24, " ")} S ${r.executable}`).join("\n");
+      },
+    });
+
+    let activeRuntimes: ResourceRuntimeSource[] = [
+      {
+        runtimeId: "pi-ext-1",
+        sessionId: "sess-pi-ext-1",
+        agentKind: "pi",
+        title: "External Terminal Pi",
+        cwd: "/Users/test/Orbis",
+        status: "running",
+        locality: "local",
+        pid: 84,
+        ownedProcess: false,
+        canCloseSession: true,
+      },
+    ];
+
+    let activeServices: ResourceSharedServiceSource[] = [
+      {
+        id: "service:opencode",
+        agentKind: "opencode",
+        label: "OpenCode 服务",
+        pid: 81,
+        status: "running",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: true,
+        canRestart: false,
+      },
+      {
+        id: "service:agy",
+        agentKind: "agy",
+        label: "Antigravity ACP 服务",
+        pid: 82,
+        status: "running",
+        locality: "local",
+        ownedProcess: true,
+        canTerminate: true,
+        canRestart: true,
+      },
+      {
+        id: "service:dshDesktop",
+        agentKind: "dshDesktop",
+        label: "DeepSeek Desktop",
+        pid: 83,
+        status: "attached",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: true,
+        canRestart: false,
+      },
+      {
+        id: "service:dsh",
+        agentKind: "dsh",
+        label: "DeepSeek Web 服务",
+        pid: null,
+        status: "running",
+        locality: "remote",
+        ownedProcess: false,
+        canTerminate: false,
+        canRestart: false,
+      },
+    ];
+
+    const stoppedCalls: { pids: number[]; hasPreserve: boolean }[] = [];
+    const hookCalls: string[] = [];
+    const afterHookCalls: string[] = [];
+
+    const manager = new HostResourceManager({
+      collector,
+      hostCorePid: 20,
+      stateDir: "/tmp/orbis-test-state",
+      runtimes: () => activeRuntimes,
+      sharedServices: () => activeServices,
+      closeSession: async () => false,
+      readProcessCommand: async pid => `cmd-${pid}`,
+      liveProcessTable: async (): Promise<ProcessIdentity[]> =>
+        liveRows.map(r => ({ pid: r.pid, parent: r.parent, started: r.started.padEnd(24, " "), executable: r.executable })),
+      stopProcesses: async (owned, preserve) => {
+        stoppedCalls.push({ pids: owned.map(item => item.pid), hasPreserve: preserve !== undefined });
+        const killed = new Set(owned.map(item => item.pid));
+        liveRows = liveRows.filter(item => !killed.has(item.pid));
+      },
+      terminateService: async serviceId => {
+        hookCalls.push(serviceId);
+        if (serviceId === "service:agy") {
+          liveRows = liveRows.filter(item => item.pid !== 82);
+          activeServices = activeServices.filter(item => item.id !== "service:agy");
+          return true;
+        }
+        return false;
+      },
+      afterTerminateService: async serviceId => {
+        afterHookCalls.push(serviceId);
+        if (serviceId === "service:opencode") {
+          activeServices = activeServices.filter(item => item.id !== "service:opencode");
+        }
+        if (serviceId === "service:dshDesktop") {
+          activeServices = activeServices.filter(item => item.id !== "service:dshDesktop");
+        }
+      },
+    });
+
+    const snap = await manager.readSnapshot(true);
+    expect(snap.sharedServices.find(s => s.id === "service:opencode")?.canTerminate).toBe(true);
+    expect(snap.sharedServices.find(s => s.id === "service:agy")?.canTerminate).toBe(true);
+    expect(snap.sharedServices.find(s => s.id === "service:dshDesktop")?.canTerminate).toBe(true);
+    expect(snap.sharedServices.find(s => s.id === "service:dsh")?.canTerminate).toBe(false);
+
+    // Remote service must reject termination cleanly
+    const remoteRes = await manager.executeAction("req-remote", { kind: "terminate_service", serviceId: "service:dsh" });
+    expect(remoteRes.ok).toBe(false);
+    expect(remoteRes.error).toContain("不在当前电脑上");
+
+    // Non-owned local OpenCode service terminates OS PID cleanly and refreshes service state
+    now += 2_000;
+    const ocRes = await manager.executeAction("req-oc", { kind: "terminate_service", serviceId: "service:opencode" });
+    expect(ocRes.ok).toBe(true);
+    expect(ocRes.terminatedCount).toBe(1);
+    expect(hookCalls).toContain("service:opencode");
+    expect(afterHookCalls).toContain("service:opencode");
+    expect(stoppedCalls.at(-1)).toEqual({ pids: [81], hasPreserve: false });
+    expect(ocRes.snapshot?.sharedServices.find(s => s.id === "service:opencode")).toBeUndefined();
+
+    // Antigravity ACP service terminates via hook without double-failing when hook already stopped child PID
+    now += 2_000;
+    const agyRes = await manager.executeAction("req-agy", { kind: "terminate_service", serviceId: "service:agy" });
+    expect(agyRes.ok).toBe(true);
+    expect(agyRes.terminatedCount).toBe(1);
+    expect(agyRes.snapshot?.sharedServices.find(s => s.id === "service:agy")).toBeUndefined();
+
+    // Terminating DeepSeek Desktop from the `进程` tab (terminate_process) routes through service lifecycle and bypasses preserveDshDesktop
+    const dshDesktopProc = agyRes.snapshot?.processes.find(p => p.pid === 83);
+    expect(dshDesktopProc?.canTerminate).toBe(true);
+    now += 2_000;
+    const dshProcRes = await manager.executeAction("req-dsh-proc", {
+      kind: "terminate_process",
+      targetId: dshDesktopProc!.id,
+      pid: 83,
+    });
+    expect(dshProcRes.ok).toBe(true);
+    expect(dshProcRes.terminatedCount).toBe(1);
+    expect(stoppedCalls.at(-1)).toEqual({ pids: [83], hasPreserve: false });
+    expect(afterHookCalls).toContain("service:dshDesktop");
+
+    // If external terminal Pi detaches from Orbis while still running, it must NOT become a false Orbis orphan
+    activeRuntimes = [];
+    now += 2_000;
+    const afterDetach = await manager.readSnapshot(true);
+    expect(afterDetach.orphanCount).toBe(0);
+    expect(afterDetach.processes.find(p => p.pid === 84)).toBeUndefined();
+  });
 });
 
 describe("loopback-listener-pid helpers", () => {

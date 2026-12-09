@@ -568,6 +568,17 @@ export class KimiWebConnector {
     this.#retry.unref();
   }
 
+  /** Drop the active client connection immediately while keeping passive background discovery alive. */
+  disconnectCurrent(reason = "Kimi Code 已断开"): void {
+    const client = this.#client;
+    if (!client) return;
+    this.#client = undefined;
+    client.close();
+    if (!this.#running) return;
+    this.#set("not_running", reason);
+    this.#scheduleRetry();
+  }
+
   async stop(): Promise<void> {
     if (!this.#running && !this.#connecting) return;
     this.#running = false;

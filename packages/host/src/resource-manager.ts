@@ -87,6 +87,7 @@ export type HostResourceManagerOptions = {
   closeSession?: (target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }) => Promise<boolean>;
   restartService?: (serviceId: string) => Promise<boolean>;
   terminateService?: (serviceId: string) => Promise<boolean>;
+  afterTerminateService?: (serviceId: string) => Promise<void>;
   readProcessCommand?: (pid: number) => Promise<string>;
   stopProcesses?: (
     owned: ProcessIdentity[],
@@ -105,6 +106,7 @@ type OwnedRootRecord = {
   sessionId: string | null;
   sessionTitle: string | null;
   startedAt?: number | undefined;
+  ownedByOrbis: boolean;
   source: "spawner" | "claude" | "service" | "registered";
 };
 
@@ -199,6 +201,7 @@ export class HostResourceManager {
   readonly #closeSession: ((target: { runtimeId: string; sessionId: string | null; agentKind: AgentKind }) => Promise<boolean>) | undefined;
   readonly #restartService: ((serviceId: string) => Promise<boolean>) | undefined;
   readonly #terminateService: ((serviceId: string) => Promise<boolean>) | undefined;
+  readonly #afterTerminateService: ((serviceId: string) => Promise<void>) | undefined;
   readonly #readCommand: (pid: number) => Promise<string>;
   readonly #stopProcesses: (
     owned: ProcessIdentity[],
@@ -224,6 +227,7 @@ export class HostResourceManager {
     this.#closeSession = options.closeSession;
     this.#restartService = options.restartService;
     this.#terminateService = options.terminateService;
+    this.#afterTerminateService = options.afterTerminateService;
     this.#readCommand = options.readProcessCommand ?? (pid => processCommand(pid).catch(() => ""));
     this.#stopProcesses = options.stopProcesses ?? ((owned, preserve) => stopOwnedProcesses(owned, undefined, preserve));
     this.#liveTable = options.liveProcessTable ?? processTable;
@@ -251,6 +255,7 @@ export class HostResourceManager {
       sessionId: input.sessionId ?? null,
       sessionTitle: null,
       ...(input.startedAt === undefined ? {} : { startedAt: input.startedAt }),
+      ownedByOrbis: true,
       source: "registered",
     });
   }
@@ -272,11 +277,11 @@ export class HostResourceManager {
 
       switch (action.kind) {
         case "terminate_process": {
-          terminatedCount = await this.#terminateOwnedTargets([{ targetId: action.targetId, pid: action.pid }]);
+          terminatedCount = await this.#terminateProcessTargets(currentSnapshot, [{ targetId: action.targetId, pid: action.pid }]);
           break;
         }
         case "terminate_processes": {
-          terminatedCount = await this.#terminateOwnedTargets(action.targets);
+          terminatedCount = await this.#terminateProcessTargets(currentSnapshot, action.targets);
           break;
         }
         case "terminate_session": {
@@ -287,15 +292,17 @@ export class HostResourceManager {
           const orphanTargets = currentSnapshot.processes
             .filter(item => item.isOrphan && item.canTerminate)
             .map(item => ({ targetId: item.id, pid: item.pid }));
-          terminatedCount = orphanTargets.length > 0 ? await this.#terminateOwnedTargets(orphanTargets) : 0;
+          terminatedCount = orphanTargets.length > 0
+            ? await this.#terminateOwnedTargets(orphanTargets, { preserveDesktop: true })
+            : 0;
           break;
         }
         case "terminate_all_managed": {
           const processTargets = currentSnapshot.processes
-            .filter(item => item.canTerminate && item.kind !== "service")
+            .filter(item => item.canTerminate && item.kind !== "service" && Boolean(this.#ownedRoots.get(item.pid)?.ownedByOrbis))
             .map(item => ({ targetId: item.id, pid: item.pid }));
           if (processTargets.length > 0) {
-            terminatedCount += await this.#terminateOwnedTargets(processTargets);
+            terminatedCount += await this.#terminateOwnedTargets(processTargets, { preserveDesktop: true });
           }
           if (this.#closeSession) {
             for (const ws of currentSnapshot.workspaces) {
@@ -322,16 +329,10 @@ export class HostResourceManager {
         }
         case "terminate_service": {
           const svc = currentSnapshot.sharedServices.find(item => item.id === action.serviceId);
-          if (!svc || !svc.canTerminate) throw new Error("该服务不受 Orbis 托管，无法直接结束");
-          if (this.#terminateService) {
-            const ok = await this.#terminateService(action.serviceId);
-            if (!ok) throw new Error("结束后台服务未完成，请稍后重试");
-            terminatedCount = 1;
-          } else if (svc.pid !== null) {
-            const owned = this.#ownedRoots.get(svc.pid);
-            if (!owned) throw new Error("无法核对后台服务进程身份");
-            terminatedCount = await this.#terminateOwnedTargets([{ targetId: owned.targetId, pid: svc.pid }]);
+          if (!svc || !svc.canTerminate) {
+            throw new Error(svc?.locality === "remote" ? "远程后台服务不在当前电脑上，无法直接结束" : "该后台服务当前无法直接结束");
           }
+          terminatedCount = await this.#terminateServiceItem(svc);
           break;
         }
       }
@@ -357,6 +358,61 @@ export class HostResourceManager {
     }
   }
 
+  async #terminateServiceItem(svc: SharedServiceResourceItem): Promise<number> {
+    const targetOwned = svc.pid !== null ? this.#ownedRoots.get(svc.pid) : undefined;
+    let handledByHook = false;
+    if (this.#terminateService) {
+      handledByHook = await this.#terminateService(svc.id);
+    }
+    let killedCount = 0;
+    if (targetOwned) {
+      killedCount = await this.#terminateOwnedTargets(
+        [{ targetId: targetOwned.targetId, pid: targetOwned.identity.pid }],
+        { preserveDesktop: false },
+      );
+    }
+    if ((handledByHook || killedCount > 0) && this.#afterTerminateService) {
+      await this.#afterTerminateService(svc.id).catch(() => undefined);
+    }
+    if (!handledByHook && killedCount === 0) {
+      throw new Error("结束后台服务未完成，请稍后重试");
+    }
+    return Math.max(killedCount, handledByHook ? 1 : 0);
+  }
+
+  async #terminateProcessTargets(
+    snapshot: HostResourceSnapshot,
+    targets: readonly { targetId: string; pid: number }[],
+  ): Promise<number> {
+    let terminated = 0;
+    const directTargets: { targetId: string; pid: number }[] = [];
+    const handledServices = new Set<string>();
+
+    for (const target of targets) {
+      if (target.pid <= 1 || target.pid === this.#hostCorePid || target.pid === this.#desktopUiPid) {
+        throw new Error("拒绝结束 Orbis 核心或界面进程");
+      }
+      const owned = this.#ownedRoots.get(target.pid);
+      if (!owned || owned.targetId !== target.targetId) {
+        continue;
+      }
+      const svc = snapshot.sharedServices.find(item => item.pid === target.pid && item.canTerminate);
+      if (svc) {
+        if (!handledServices.has(svc.id)) {
+          handledServices.add(svc.id);
+          terminated += await this.#terminateServiceItem(svc);
+        }
+        continue;
+      }
+      directTargets.push(target);
+    }
+
+    if (directTargets.length > 0) {
+      terminated += await this.#terminateOwnedTargets(directTargets, { preserveDesktop: false });
+    }
+    return terminated;
+  }
+
   async #terminateSessionItem(
     snapshot: HostResourceSnapshot,
     action: Extract<HostResourceAction, { kind: "terminate_session" }>,
@@ -370,7 +426,10 @@ export class HostResourceManager {
     if (matched.terminateMode === "process" && matched.pid !== null) {
       const owned = this.#ownedRoots.get(matched.pid);
       if (owned) {
-        const count = await this.#terminateOwnedTargets([{ targetId: owned.targetId, pid: matched.pid }]);
+        const count = await this.#terminateOwnedTargets(
+          [{ targetId: owned.targetId, pid: matched.pid }],
+          { preserveDesktop: false },
+        );
         if (matched.runtimeId && this.#closeSession) {
           await this.#closeSession({
             runtimeId: matched.runtimeId,
@@ -386,14 +445,35 @@ export class HostResourceManager {
         runtimeId: matched.runtimeId,
         sessionId: matched.sessionId,
         agentKind: matched.agentKind,
-      });
-      if (!ok) throw new Error("关闭会话未完成，请在电脑端检查会话状态");
-      return 1;
+      }).catch(() => false);
+      if (ok) return 1;
+      if (matched.pid !== null) {
+        const owned = this.#ownedRoots.get(matched.pid);
+        if (owned) {
+          return await this.#terminateOwnedTargets(
+            [{ targetId: owned.targetId, pid: matched.pid }],
+            { preserveDesktop: false },
+          );
+        }
+      }
+      throw new Error("关闭会话未完成，请在电脑端检查会话状态");
+    }
+    if (matched.pid !== null) {
+      const owned = this.#ownedRoots.get(matched.pid);
+      if (owned) {
+        return await this.#terminateOwnedTargets(
+          [{ targetId: owned.targetId, pid: matched.pid }],
+          { preserveDesktop: false },
+        );
+      }
     }
     throw new Error("无法定位可安全结束的会话进程");
   }
 
-  async #terminateOwnedTargets(targets: readonly { targetId: string; pid: number }[]): Promise<number> {
+  async #terminateOwnedTargets(
+    targets: readonly { targetId: string; pid: number }[],
+    options: { preserveDesktop?: boolean } = {},
+  ): Promise<number> {
     const liveRows = await this.#liveTable();
     const byPid = new Map(liveRows.map(row => [row.pid, row]));
     const verified: ProcessIdentity[] = [];
@@ -417,8 +497,9 @@ export class HostResourceManager {
 
     if (verified.length === 0) return 0;
 
+    const preserveDesktop = options.preserveDesktop ?? true;
     const ownedMap = new Map(verified.map(row => [row.pid, row]));
-    const preserve = this.#stateDir
+    const preserve = preserveDesktop && this.#stateDir
       ? preserveDshDesktop(this.#stateDir, ownedMap, undefined, this.#readCommand)
       : undefined;
 
@@ -450,10 +531,34 @@ export class HostResourceManager {
       }
     }
 
-    // Prune stale owned roots whose OS process exited or had its PID recycled.
+    const runtimeList = this.#runtimes();
+    const spawnedList = this.#spawner?.running ?? [];
+
+    // Map sessionId -> spawned record first so wrapper-launched runtimes (e.g. Windows PowerShell -> node pi)
+    // resolve to their owned root PID rather than splitting the subtree or creating a duplicate child root.
+    const spawnedBySessionId = new Map<string, typeof spawnedList[number]>();
+    for (const sp of spawnedList) {
+      if (sp.sessionId && byPid.has(sp.pid)) {
+        spawnedBySessionId.set(sp.sessionId, sp);
+      }
+    }
+
+    const activeReportedLocalPids = new Set<number>();
+    for (const sp of spawnedList) activeReportedLocalPids.add(sp.pid);
+    for (const rt of runtimeList) {
+      const matchedSpawn = rt.sessionId ? spawnedBySessionId.get(rt.sessionId) : undefined;
+      const rootPid = matchedSpawn?.pid ?? rt.pid;
+      if (rootPid !== undefined && rt.locality !== "remote") activeReportedLocalPids.add(rootPid);
+    }
+    for (const svc of serviceSources) {
+      if (svc.pid !== null && svc.locality !== "remote") activeReportedLocalPids.add(svc.pid);
+    }
+
+    // Prune stale owned roots whose OS process exited, had its PID recycled,
+    // or was an externally launched process that detached from Orbis (never turn external processes into Orbis orphans).
     for (const [pid, record] of this.#ownedRoots) {
       const live = byPid.get(pid);
-      if (!live || !sameProcess(record.identity, live)) {
+      if (!live || !sameProcess(record.identity, live) || (!record.ownedByOrbis && !activeReportedLocalPids.has(pid))) {
         this.#ownedRoots.delete(pid);
         this.#commandCache.delete(record.targetId);
       }
@@ -461,9 +566,6 @@ export class HostResourceManager {
     if (this.#commandCache.size > 256) {
       this.#commandCache.clear();
     }
-
-    const runtimeList = this.#runtimes();
-    const spawnedList = this.#spawner?.running ?? [];
 
     // Register / refresh owned roots from SessionSpawner.
     for (const spawned of spawnedList) {
@@ -481,13 +583,15 @@ export class HostResourceManager {
         sessionId: spawned.sessionId ?? null,
         sessionTitle: null,
         startedAt: spawned.startedAt,
+        ownedByOrbis: true,
         source: "spawner",
       });
     }
 
-    // Register / refresh owned roots from runtime sources (e.g., Claude Code Mods verified PID).
+    // Register / refresh all live local runtime processes (whether spawned by Orbis or user-launched on this computer).
     for (const rt of runtimeList) {
-      if (rt.pid === undefined || !rt.ownedProcess) continue;
+      if (rt.sessionId && spawnedBySessionId.has(rt.sessionId)) continue;
+      if (rt.pid === undefined || rt.locality === "remote") continue;
       const live = byPid.get(rt.pid);
       if (!live || rt.pid === this.#hostCorePid || rt.pid === this.#desktopUiPid) continue;
       const targetId = buildProcessTargetId(live);
@@ -503,17 +607,19 @@ export class HostResourceManager {
         sessionId: rt.sessionId ?? prior?.sessionId ?? null,
         sessionTitle: rt.title,
         ...(rt.startedAt !== undefined ? { startedAt: rt.startedAt } : prior?.startedAt !== undefined ? { startedAt: prior.startedAt } : {}),
+        ownedByOrbis: Boolean(prior?.ownedByOrbis || rt.ownedProcess),
         source: prior?.source ?? "claude",
       });
     }
 
-    // Register / refresh owned shared service roots.
+    // Register / refresh all live local shared service roots (both Orbis-launched and user-launched local services).
     for (const svc of serviceSources) {
-      if (svc.pid === null || !svc.ownedProcess) continue;
+      if (svc.pid === null || svc.locality === "remote") continue;
       const live = byPid.get(svc.pid);
       if (!live || svc.pid === this.#hostCorePid || svc.pid === this.#desktopUiPid) continue;
       const targetId = buildProcessTargetId(live);
       const command = await this.#cachedCommand(targetId, live);
+      const prior = this.#ownedRoots.get(live.pid);
       this.#ownedRoots.set(live.pid, {
         targetId,
         identity: { pid: live.pid, parent: live.parent, started: live.started, executable: live.executable },
@@ -523,18 +629,12 @@ export class HostResourceManager {
         agentKind: svc.agentKind,
         sessionId: null,
         sessionTitle: null,
+        ownedByOrbis: Boolean(prior?.ownedByOrbis || svc.ownedProcess),
         source: "service",
       });
     }
 
-    // Map sessionId -> spawned record first so wrapper-launched runtimes (e.g. Windows PowerShell -> node pi)
-    // resolve to their owned root PID rather than splitting the subtree or losing process ownership.
-    const spawnedBySessionId = new Map<string, typeof spawnedList[number]>();
-    for (const sp of spawnedList) {
-      if (sp.sessionId && byPid.has(sp.pid)) {
-        spawnedBySessionId.set(sp.sessionId, sp);
-      }
-    }
+
 
     // Collect all claimed non-Host roots so Host Core / Desktop UI subtrees never double-count them.
     const nonHostRootPids = new Set<number>();
@@ -587,7 +687,10 @@ export class HostResourceManager {
         cpuPercent: metrics.cpuPercent,
         memoryBytes: metrics.memoryBytes,
         ...(metrics.privateBytes === undefined ? {} : { privateBytes: metrics.privateBytes }),
-        canTerminate: svc.canTerminate && (svc.ownedProcess || Boolean(this.#terminateService)),
+        canTerminate: svcLocality !== "remote" && (
+          (hasLivePid && svc.pid !== null && this.#ownedRoots.has(svc.pid))
+          || (svc.canTerminate && Boolean(this.#terminateService))
+        ),
         canRestart: svc.canRestart && Boolean(this.#restartService),
       });
     }
@@ -630,9 +733,10 @@ export class HostResourceManager {
         ? computeSubtree(pid, byPid, childrenByPid, otherRoots)
         : { pidCount: 0, cpuPercent: 0, memoryBytes: 0 };
 
-      const ownsOsProcess = pid !== null && !isSharedDaemonPid && this.#ownedRoots.has(pid);
+      const ownsOsProcess = pid !== null && !isSharedDaemonPid && Boolean(this.#ownedRoots.get(pid)?.ownedByOrbis);
       const canCloseViaSession = Boolean(rt.canCloseSession && this.#closeSession);
-      const terminateMode = ownsOsProcess ? "process" : canCloseViaSession ? "session" : "none";
+      const canKillLocalProcess = pid !== null && !isSharedDaemonPid && this.#ownedRoots.has(pid);
+      const terminateMode = ownsOsProcess ? "process" : canCloseViaSession ? "session" : canKillLocalProcess ? "process" : "none";
 
       const sessionLocality: ResourceLocality | undefined = rt.locality
         ?? serviceLocalityByKind.get(rt.agentKind)
@@ -718,7 +822,7 @@ export class HostResourceManager {
       const isService = activeServicePids.has(pid) || owned.source === "service";
       const isBoundSession = activeSessionPids.has(pid)
         || (owned.sessionId !== null && activeSessionIds.has(owned.sessionId));
-      const isOrphan = !isService && !isBoundSession;
+      const isOrphan = owned.ownedByOrbis && !isService && !isBoundSession;
       if (isOrphan) orphanCount += 1;
 
       const kind: ManagedProcessKind = isService

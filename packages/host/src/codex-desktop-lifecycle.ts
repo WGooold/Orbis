@@ -245,6 +245,17 @@ export class CodexDesktopLifecycle {
     return this.#starting = pending;
   }
 
+  /** Detach the currently mounted desktop connection without shutting down passive discovery. */
+  async disconnect(): Promise<void> {
+    const runtime = this.#runtime;
+    if (runtime === undefined) return;
+    this.#runtime = undefined;
+    this.#endpoint = undefined;
+    await this.#options.onOffline?.(runtime);
+    await runtime.stop().catch(() => {});
+    this.#setStatus("closed", "Codex Desktop 已断开");
+  }
+
   async stop(): Promise<void> {
     // HOST-DESKTOP-CANCEL-01: invalidate slow reads/handshakes immediately.
     // They release any late connection themselves; pause never waits for native discovery.
