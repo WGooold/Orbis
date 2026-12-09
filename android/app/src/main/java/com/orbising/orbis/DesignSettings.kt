@@ -39,19 +39,12 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     onOpenResources: (() -> Unit)? = null) {
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
-    var voiceOpen by remember { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
     var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
     var telemetryAvailable by remember(state.hostId) { mutableStateOf(false) }
     var telemetryBusy by remember(state.hostId) { mutableStateOf(false) }
     val telemetryScope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
-    var voiceApiEnabled by remember { mutableStateOf(false) }
-    LaunchedEffect(context) {
-        try { voiceApiEnabled = VoiceCleanupApiStore(context).load() != null }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { }
-    }
     LaunchedEffect(model, state.hostId, state.connection) {
         if (model == null || !model.hasActiveRelayPairing()) {
             telemetryStatus = L10n.tr("配对 Relay 后可设置")
@@ -132,15 +125,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     tag = "settings-resources",
                     value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) },
                     onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true },
-                )
-            }
-
-            SettingsListGroup(L10n.tr("语音")) {
-                SettingsRow(
-                    title = L10n.tr("语音清理"),
-                    tag = "settings-voice-cleanup",
-                    value = L10n.tr(if (voiceApiEnabled) "自定义模型 API" else "手机本地规则"),
-                    onClick = { voiceOpen = true },
                 )
             }
 
@@ -274,9 +258,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 }
             }
         }
-    }
-    if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {
-        voiceApiEnabled = it; voiceOpen = false
     }
     if (languageOpen) OrbisChoiceSheet(title = L10n.tr("语言"), onDismiss = { languageOpen = false }) {
         AppLanguage.entries.forEach { choice ->

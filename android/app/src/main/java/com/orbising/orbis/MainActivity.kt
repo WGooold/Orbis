@@ -262,7 +262,10 @@ class MainActivity : ComponentActivity() {
         AppAppearance.configure(this)
         AppUpdateController.configure(this)
         AppUpdateController.checkAutoIfNeeded(this)
-        if (savedInstanceState == null) externalImports.receive(intent)
+        if (savedInstanceState == null) {
+            externalImports.receive(intent)
+            Thread { purgeRetiredVoiceCleanupCredentials(applicationContext) }.start()
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
@@ -2158,9 +2161,6 @@ internal fun ChatScreen(
         voiceLifecycle.addObserver(observer)
         onDispose { voiceLifecycle.removeObserver(observer) }
     }
-    val voiceApiStore = remember(context) { VoiceCleanupApiStore(context) }
-    var voiceCleanupJob by remember(state.hostId, runtimeId, sessionId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var voiceCleanupInProgress by remember(runtimeId, sessionId) { mutableStateOf(false) }
     var voiceCleanupStatus by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     var voiceCleanupRawDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     var voiceCleanupCleanedDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
@@ -2168,15 +2168,9 @@ internal fun ChatScreen(
     var showVoicePrivacyNotice by remember { mutableStateOf(false) }
     var systemSpeechExplained by rememberSaveable { mutableStateOf(false) }
     fun cancelVoiceCleanup() {
-        voiceCleanupJob?.cancel()
-        voiceCleanupJob = null
-        voiceCleanupInProgress = false
         voiceCleanupStatus = null
         voiceCleanupRawDraft = null
         voiceCleanupCleanedDraft = null
-    }
-    DisposableEffect(state.hostId, runtimeId, sessionId) {
-        onDispose { cancelVoiceCleanup() }
     }
     val beginVoiceRecognition: () -> Unit = {
         voicePermissionError = null
@@ -2189,40 +2183,19 @@ internal fun ChatScreen(
                 val base = input
                 val prefix = base + if (base.isBlank() || base.endsWith("\n")) "" else "\n"
                 val rawDraft = prefix + recognized
-                setComposerInput(rawDraft)
-                model.saveDraft(runtimeId, rawDraft)
-                if (!matchesSelectedSlashCommand(rawDraft, selectedSlashCommandName)) selectedSlashCommandName = null
-                voiceCleanupJob = scope.launch {
-                    val config = try { voiceApiStore.load() }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (_: Exception) { null }
-                    if (input != rawDraft || model.state.value.hostId != expectedHost) return@launch
-                    voiceCleanupInProgress = config != null
-                    val provider = config?.provider
-                    val result = if (provider != null) {
-                        try {
-                            val reply = model.requestVoiceProvider(provider, "clean", config.model, recognized)
-                            val text = (reply["text"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-                            VoiceTextCleanupResult(requireNotNull(text?.takeIf { it.isNotBlank() }), VoiceCleanupMethod.Api)
-                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                        catch (_: Exception) { VoiceTextCleanupResult(VoiceTextCleanupRules.clean(recognized), VoiceCleanupMethod.ApiFallback) }
-                    } else VoiceTextCleanupApi.shared.clean(recognized, config)
-                    voiceCleanupInProgress = false
-                    val current = model.state.value
-                    if (current.hostId != expectedHost || current.selectedRuntimeId != runtimeId ||
-                        current.runtimes[runtimeId]?.sessionId != sessionId || input != rawDraft) return@launch
-                    if (result.text != recognized) {
-                        val cleanedDraft = prefix + result.text
-                        setComposerInput(cleanedDraft)
-                        model.saveDraft(runtimeId, cleanedDraft)
-                        voiceCleanupRawDraft = rawDraft
-                        voiceCleanupCleanedDraft = cleanedDraft
-                    }
-                    voiceCleanupStatus = when (result.method) {
-                        VoiceCleanupMethod.ApiFallback -> "模型不可用，已使用手机本地规则"
-                        VoiceCleanupMethod.Api -> "已用自定义模型清理口述".takeIf { result.text != recognized }
-                        VoiceCleanupMethod.Rules -> "已去除明显口癖".takeIf { result.text != recognized }
-                    }
+                val cleaned = VoiceTextCleanupRules.clean(recognized)
+                val changed = cleaned != recognized
+                val cleanedDraft = prefix + cleaned
+                val finalDraft = if (changed) cleanedDraft else rawDraft
+                setComposerInput(finalDraft)
+                model.saveDraft(runtimeId, finalDraft)
+                if (!matchesSelectedSlashCommand(finalDraft, selectedSlashCommandName)) selectedSlashCommandName = null
+                if (changed) {
+                    voiceCleanupRawDraft = rawDraft
+                    voiceCleanupCleanedDraft = cleanedDraft
+                    voiceCleanupStatus = "已去除明显口癖"
+                } else {
+                    cancelVoiceCleanup()
                 }
             }
         }
@@ -2905,7 +2878,7 @@ internal fun ChatScreen(
                             },
                         )
                     }
-                    if (voiceInput.phase != VoiceCapturePhase.Idle || voicePermissionError != null || voiceInput.errorKey != null || voiceCleanupInProgress || voiceCleanupStatus != null) {
+                    if (voiceInput.phase != VoiceCapturePhase.Idle || voicePermissionError != null || voiceInput.errorKey != null || voiceCleanupStatus != null) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2920,7 +2893,6 @@ internal fun ChatScreen(
                                     voicePermissionError != null -> voicePermissionError!!
                                     voiceInput.errorKey != null -> voiceInput.errorKey!!
                                     voiceInput.phase == VoiceCapturePhase.Finishing -> "正在整理语音"
-                                    voiceCleanupInProgress -> "正在去除口癖"
                                     voiceCleanupStatus != null -> voiceCleanupStatus!!
                                     voiceInput.isOnDevice -> "正在聆听 · 本机识别，不会自动发送"
                                     else -> "正在聆听 · 系统识别，不会自动发送"
@@ -2929,10 +2901,7 @@ internal fun ChatScreen(
                                     liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
                                 }, style = MaterialTheme.typography.labelSmall,
                                     color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (voiceCleanupInProgress) {
-                                    Text(L10n.tr("仅将本次识别文字发送到自定义 API"),
-                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                } else if (voiceInput.phase != VoiceCapturePhase.Idle) {
+                                if (voiceInput.phase != VoiceCapturePhase.Idle) {
                                     Text(L10n.tr("请勿口述密码等敏感信息"), style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }

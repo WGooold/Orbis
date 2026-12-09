@@ -2087,29 +2087,6 @@ internal class HostConnection(
         requestAgentProviders(provider.kind, provider.id, false)
     }
 
-    @Volatile private var voiceProviderGeneration = -1
-    private data class VoiceProviderPending(val generation: Int, val reply: kotlinx.coroutines.CompletableDeferred<JsonObject>)
-    private val voiceProviderPending = java.util.concurrent.ConcurrentHashMap<String, VoiceProviderPending>()
-
-    internal suspend fun requestVoiceProvider(action: String, provider: VoiceCleanupProvider?, model: String?, text: String?): JsonObject {
-        val current = mutableState.value
-        val requestGeneration = generation
-        check(current.e2eReady && current.connection == RelayConnection.ONLINE && voiceProviderGeneration == requestGeneration)
-        val requestId = UUID.randomUUID().toString()
-        val pending = VoiceProviderPending(requestGeneration, kotlinx.coroutines.CompletableDeferred())
-        voiceProviderPending[requestId] = pending
-        try {
-            check(generation == requestGeneration && relay.sendDeviceMessage(buildJsonObject {
-                put("type", "voice.cleanup.provider.request"); put("protocolVersion", PROTOCOL_VERSION)
-                put("requestId", requestId); put("action", action)
-                provider?.let { put("kind", it.kind); put("id", it.id) }
-                model?.let { put("model", it) }; text?.let { put("text", it) }
-            }))
-            val reply = kotlinx.coroutines.withTimeoutOrNull(17_000) { pending.reply.await() }
-            return requireNotNull(reply).also { check(generation == requestGeneration && it["error"] == null) }
-        } finally { voiceProviderPending.remove(requestId, pending) }
-    }
-
     private fun requestAgentProviders(kind: String, id: String?, enabled: Boolean) {
         val current = mutableState.value
         val hostId = current.hostId
@@ -3737,17 +3714,10 @@ internal class HostConnection(
                     supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
                     when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
                         "device.ready" -> {
-                            val features = (incomingMessage["hostFeatures"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
-                            voiceProviderGeneration = if ("voice.cleanup.provider.v1" in features) currentGeneration else -1
                             if (interactiveChannel == "ctl" && incomingMessage["deviceId"] == JsonPrimitive(credential.deviceId)) {
                                 browserPreview.authenticated(announcesFilePreview(incomingMessage, credential.deviceId),
                                     announcesFilePreview(incomingMessage, credential.deviceId, ChatFilePreview.NATIVE_FEATURE))
                             }
-                        }
-                        "voice.cleanup.provider.result" -> {
-                            val id = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
-                            if (id != null) voiceProviderPending[id]?.takeIf { it.generation == currentGeneration }?.reply?.complete(incomingMessage)
-                            continue
                         }
                         "host.resources.snapshot" -> {
                             val snapObj = incomingMessage["snapshot"] as? JsonObject

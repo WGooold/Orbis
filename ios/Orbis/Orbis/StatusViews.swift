@@ -12,8 +12,6 @@ struct ConnectionStatusView: View {
     @EnvironmentObject private var overlay: OrbisOverlay
     @State private var connectionOpen = false
     @State private var languageOpen = false
-    @State private var voiceCleanupOpen = false
-    @State private var voiceCleanupUsesAPI = false
     @State private var relayTelemetryEnabled = false
     @State private var relayTelemetryAvailable = false
     @State private var relayTelemetryBusy = false
@@ -52,14 +50,6 @@ struct ConnectionStatusView: View {
                             identifier: "settings-resources",
                             action: onOpenResources
                         )
-                    }
-                    StatusSection(title: L10n.tr("语音"), verticalPadding: 8) {
-                        settingsListRow(
-                            title: L10n.tr("语音清理"),
-                            value: L10n.tr(voiceCleanupUsesAPI ? "自定义模型 API" : "手机本地规则"),
-                            palette: palette,
-                            identifier: "settings-voice-cleanup"
-                        ) { voiceCleanupOpen = true }
                     }
                     StatusSection(title: L10n.tr("隐私"), verticalPadding: 8) {
                         let telemetryTitle = L10n.tr("设备使用统计")
@@ -117,13 +107,7 @@ struct ConnectionStatusView: View {
                 }.padding(16).orbisSheet([.medium])
             }
             .task(id: "\(store.selectedHost?.hostId ?? "")|\(store.connection.rawValue)") { await loadRelayTelemetryConsent() }
-            .task { voiceCleanupUsesAPI = (try? SecureStore.shared.voiceCleanupAPIConfig()) != nil }
-            .orbisBottomSheet(isPresented: $voiceCleanupOpen) {
-                VoiceCleanupSettings(onClose: { voiceCleanupOpen = false }, onSaved: { enabled in
-                    voiceCleanupUsesAPI = enabled
-                    voiceCleanupOpen = false
-                }).orbisSheet([.large])
-            }
+
     }
 
     @MainActor

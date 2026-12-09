@@ -189,7 +189,6 @@ import { ClaudeStartupBlocked } from "./claude-startup.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { ProviderManager, ProviderError } from "./provider-manager.js";
 import { SessionConfigurationStore, SessionConfigurationError, validateSessionConfiguration } from "./session-configuration-store.js";
-import { parseVoiceCleanupRequest, runVoiceCleanup, VOICE_CLEANUP_FEATURE, type VoiceCleanupRequest } from "./voice-cleanup.js";
 import { parseProviderRequest, providerResult, type ProviderRequest } from "./provider-messages.js";
 import type { UsageSnapshot } from "./provider-usage-cache.js";
 
@@ -2323,7 +2322,6 @@ export class HostService {
         RUNTIME_VIEW_CLOSE_FEATURE,
         ...(this.#kimi[KIMI_KIND] || this.#options.createKimiCodeRuntime ? [DEVICE_FEATURE_KIMI_CODE] : []),
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
-        ...(this.#options.providers ? [VOICE_CLEANUP_FEATURE] : []),
       ],
       sessionConfiguration: 1,
         ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
@@ -4134,12 +4132,10 @@ export class HostService {
       return;
     }
     if (message.type === "voice.cleanup.provider.request") {
-      const manager = this.#options.providers;
-      const reply = (result: object): void => this.#sendJsonToDevice(deviceId, {
-        type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, ...result,
+      // ADR-0064 (v0.1.30): retired feature; reply immediately so 0.1.30 clients fall back to local rules without timing out.
+      this.#sendJsonToDevice(deviceId, {
+        type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, error: "unavailable",
       }, "ctl");
-      if (!manager) reply({ error: "unavailable" });
-      else void runVoiceCleanup(manager, message).then(reply, () => reply({ error: "unavailable" }));
       return;
     }
     if (message.type === "provider.list" || message.type === "provider.switch" || message.type === "provider.subscription") {
@@ -6049,7 +6045,18 @@ function isAddressInUse(error: unknown): boolean {
     (error as { code?: unknown }).code === "EADDRINUSE";
 }
 
-function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | VoiceCleanupRequest | undefined {
+type RetiredVoiceCleanupRequest = { type: "voice.cleanup.provider.request"; protocolVersion: number; requestId: string };
+
+function parseRetiredVoiceCleanupRequest(value: unknown): RetiredVoiceCleanupRequest | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  return row.type === "voice.cleanup.provider.request" && row.protocolVersion === PROTOCOL_VERSION
+    && typeof row.requestId === "string" && row.requestId.trim().length > 0 && row.requestId.length <= 128
+    ? { type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: row.requestId }
+    : undefined;
+}
+
+function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | RetiredVoiceCleanupRequest | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload.toString("utf8")) as unknown;
@@ -6058,5 +6065,5 @@ function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryReq
   }
   const result = DeviceE2ePayloadSchema.safeParse(parsed);
   if (result.success) return result.data;
-  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseVoiceCleanupRequest(parsed);
+  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseRetiredVoiceCleanupRequest(parsed);
 }
