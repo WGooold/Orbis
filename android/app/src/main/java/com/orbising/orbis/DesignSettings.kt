@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 /** Design alignment: settings share one card inset, typography scale, and neumorphic controls. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+@Suppress("UNUSED_PARAMETER")
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
     onOpenAgent: () -> Unit = {},
     model: RemoteViewModel? = null,
@@ -39,7 +40,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
     var voiceOpen by remember { mutableStateOf(false) }
-    var extensionsOpen by rememberSaveable { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
     var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
     var telemetryAvailable by remember(state.hostId) { mutableStateOf(false) }
@@ -135,18 +135,6 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 )
             }
 
-            SettingsListGroup("Agent", tag = "settings-agent-enablement") {
-                SettingsRow(title = "Agent", tag = "settings-open-agent", onClick = onOpenAgent)
-                if (mobileAgentExtensionsEnabled) {
-                    SettingsRowDivider()
-                    SettingsRow(
-                        title = L10n.tr("Skill 与 MCP"),
-                        tag = "settings-open-extensions",
-                        onClick = { extensionsOpen = true },
-                    )
-                }
-            }
-
             SettingsListGroup(L10n.tr("语音")) {
                 SettingsRow(
                     title = L10n.tr("语音清理"),
@@ -223,64 +211,73 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 )
             }
 
-            SettingsGroup(L10n.tr("版本"), padding = 16.dp, spacing = 12.dp, tag = "settings-version-group") {
+            SettingsListGroup(L10n.tr("版本"), tag = "settings-version-group") {
                 val availableUpdate = AppUpdateController.availableUpdate
                 val checking = AppUpdateController.checking
                 val currentVersionText = "v${AppUpdateController.currentVersionName.removePrefix("v")}"
+                val detailText = when {
+                    availableUpdate != null -> "$currentVersionText → ${availableUpdate.versionTag}"
+                    checking -> "$currentVersionText · ${L10n.tr("正在检查更新…")}"
+                    AppUpdateController.manualNotice == AppUpdateManualNotice.UpToDate -> "$currentVersionText · ${L10n.tr("已是最新版本")}"
+                    AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> "$currentVersionText · ${L10n.tr("无法检查更新")}"
+                    else -> currentVersionText
+                }
+                val detailColor = when {
+                    availableUpdate != null -> LocalOrbisPalette.current.warning
+                    AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(L10n.tr("当前版本"), style = MaterialTheme.typography.titleMedium)
-                        val subtitle = when {
-                            availableUpdate != null -> L10n.tr("发现新版本 {0}", availableUpdate.versionTag)
-                            checking -> L10n.tr("正在检查更新…")
-                            AppUpdateController.manualNotice == AppUpdateManualNotice.UpToDate -> L10n.tr("已是最新版本")
-                            AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> L10n.tr("无法检查更新，请稍后重试")
-                            else -> ""
-                        }
-                        if (subtitle.isNotEmpty()) {
-                            val subColor = when {
-                                availableUpdate != null -> LocalOrbisPalette.current.warning
-                                AppUpdateController.manualNotice == AppUpdateManualNotice.CheckFailed -> MaterialTheme.colorScheme.error
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                            Text(subtitle, style = MaterialTheme.typography.labelMedium, color = subColor)
-                        }
+                        Text(
+                            detailText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = detailColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    Text(
-                        currentVersionText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (availableUpdate != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            NeumorphIconButton(
+                                onClick = { AppUpdateController.checkManual(context) },
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = L10n.tr("检查更新"),
+                                enabled = !checking,
+                                compact = true,
+                                modifier = Modifier.testTag("settings-check-updates"),
+                            )
+                            SettingsCompactActionPill(
+                                text = L10n.tr("立即更新"),
+                                icon = Icons.Rounded.Download,
+                                accent = true,
+                                enabled = AppUpdateController.phase == AppUpdateUiPhase.Idle,
+                                tag = "settings-update-app",
+                                onClick = { AppUpdateController.startUpdate(context) },
+                            )
+                        }
+                    } else {
+                        SettingsCompactActionPill(
+                            text = if (checking) L10n.tr("检查中…") else L10n.tr("检查更新"),
+                            icon = Icons.Rounded.Refresh,
+                            accent = false,
+                            enabled = !checking,
+                            tag = "settings-check-updates",
+                            onClick = { AppUpdateController.checkManual(context) },
+                        )
+                    }
                 }
-                if (availableUpdate != null) {
-                    NeumorphTextButton(
-                        text = L10n.tr("立即更新"),
-                        onClick = { AppUpdateController.startUpdate(context) },
-                        icon = Icons.Rounded.Download,
-                        filled = true,
-                        enabled = AppUpdateController.phase == AppUpdateUiPhase.Idle,
-                        modifier = Modifier.fillMaxWidth().testTag("settings-update-app"),
-                    )
-                }
-                NeumorphTextButton(
-                    text = if (checking) L10n.tr("正在检查更新…") else L10n.tr("检查更新"),
-                    onClick = { AppUpdateController.checkManual(context) },
-                    icon = Icons.Rounded.Refresh,
-                    filled = false,
-                    enabled = !checking,
-                    modifier = Modifier.fillMaxWidth().testTag("settings-check-updates"),
-                )
             }
         }
     }
     if (voiceOpen && model != null) VoiceCleanupSettings(model, onDismiss = { voiceOpen = false }) {
         voiceApiEnabled = it; voiceOpen = false
     }
-    if (mobileAgentExtensionsEnabled && extensionsOpen && model != null) AgentExtensionsSheet(state, model) { extensionsOpen = false }
     if (languageOpen) OrbisChoiceSheet(title = L10n.tr("语言"), onDismiss = { languageOpen = false }) {
         AppLanguage.entries.forEach { choice ->
             val label = when (choice) { AppLanguage.System -> L10n.tr("跟随手机"); AppLanguage.Chinese -> "简体中文"; AppLanguage.English -> "English" }
@@ -357,6 +354,58 @@ private fun SettingsStatusPill(label: String, color: Color, working: Boolean) {
         ) {
             NeumorphStatusDot(color, working)
             Text(label, style = MaterialTheme.typography.labelMedium, color = color, maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+/** Compact trailing action pill for secondary settings rows (36dp capsule inside 48dp touch target). */
+@Composable
+private fun SettingsCompactActionPill(
+    text: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accent: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    val contentColor = when {
+        !enabled -> LocalOrbisPalette.current.faint
+        accent -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Box(
+        Modifier
+            .heightIn(min = RemoteUi.TouchTarget)
+            .testTag(tag)
+            .orbisKeyboardFocus()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        NeumorphSurface(
+            shape = CircleShape,
+            shadowScale = 0.4f,
+            enabled = enabled,
+        ) {
+            Row(
+                Modifier.heightIn(min = 36.dp).padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(15.dp))
+                Text(
+                    text,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = contentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }

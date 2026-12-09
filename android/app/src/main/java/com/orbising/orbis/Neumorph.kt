@@ -1216,9 +1216,11 @@ fun NeumorphCheckbox(
 }
 
 /**
- * 新拟物开关（orbis-design-system.md §11.3 Switch）：
- * 56×32 凹陷槽（radius-sm 12）+ 24×24 凸起滑块（radius-xs 8），滑块内 4dp 指示点着色。
- * 禁用时无阴影并保留 1px hairline 轮廓，不整体降透明度。
+ * 全端统一机械门栓胶囊开关（ADR-0109，基准实现：Host AgentLatch.qml）：
+ * - 轨道：60×30 凹陷全圆角胶囊（radius 15，inset shadowScale 0.4，内边距 3dp）；禁用去影留 1dp hairline 描边。
+ * - 靶环：右侧开启圆心 20dp 空心圆环（关态 1dp hairline，开态 1.5dp tint）。
+ * - 滑块：24dp 圆形凸起滑块（22dp surfaceBase 面板 + 1dp hairline + 左上高光/右下暗影浮雕，按下反转）+ 6dp 中心指示点。
+ * - 动效：260ms OutCubic 水平滑动（x: 3dp ↔ 33dp），外部命中热区 ≥ 60×48dp。
  */
 @Composable
 fun NeumorphSwitch(
@@ -1226,18 +1228,30 @@ fun NeumorphSwitch(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    tint: Color = MaterialTheme.colorScheme.primary,
 ) {
     val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val colors = rememberNeumorphColors()
+    val hairline = MaterialTheme.colorScheme.outlineVariant
     val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 24.dp else 0.dp,
-        animationSpec = tween(InteractionMotion.duration(InteractionMotion.Selection), easing = InteractionMotion.GlyphEase),
-        label = "switch-thumb",
+        targetValue = if (checked) 33.dp else 3.dp,
+        animationSpec = tween(
+            durationMillis = InteractionMotion.duration(260),
+            easing = androidx.compose.animation.core.CubicBezierEasing(0.33f, 1f, 0.68f, 1f),
+        ),
+        label = "latch-switch-thumb",
     )
-    val dotColor = if (enabled && checked) MaterialTheme.colorScheme.primary else LocalOrbisPalette.current.faint
+    val dotColor = if (enabled && checked) tint else LocalOrbisPalette.current.faint
+    val socketColor = if (enabled && checked) tint else hairline
+    val socketWidth = if (enabled && checked) 1.5.dp else 1.dp
     val onOffDescription = if (checked) L10n.tr("开") else L10n.tr("关")
+    val down = pressed && enabled
+    val highlightShift = if (down) 2.dp else (-2).dp
+    val shadeShift = if (down) (-2).dp else 2.dp
     Box(
         modifier
-            .sizeIn(minWidth = 56.dp, minHeight = RemoteUi.TouchTarget)
+            .sizeIn(minWidth = 60.dp, minHeight = RemoteUi.TouchTarget)
             .orbisKeyboardFocus()
             .semantics { stateDescription = onOffDescription }
             .toggleable(
@@ -1251,23 +1265,50 @@ fun NeumorphSwitch(
         contentAlignment = Alignment.Center,
     ) {
         NeumorphSurface(
-            modifier = Modifier.size(width = 56.dp, height = 32.dp),
-            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.size(width = 60.dp, height = 30.dp),
+            shape = CircleShape,
             style = NeumorphStyle.Pressed,
             shadowScale = 0.4f,
             enabled = enabled,
-            contentPadding = 4.dp,
+            contentPadding = 0.dp,
         ) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                NeumorphSurface(
-                    modifier = Modifier.offset(x = thumbOffset).size(24.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    style = NeumorphStyle.Raised,
-                    shadowScale = 0.4f,
-                    enabled = enabled,
+            Box(Modifier.fillMaxSize()) {
+                // 右侧靶环（20dp，居中于开启态圆心：距右边缘 3 + (24 - 20) / 2 = 5dp）
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 5.dp)
+                        .size(20.dp)
+                        .border(socketWidth, socketColor, CircleShape),
+                )
+                // 圆形凸起滑块（24dp 外框、22dp 面板 + 方向浮雕 + 6dp 中心指示点）
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .offset(x = thumbOffset)
+                        .size(24.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(4.dp).background(dotColor, CircleShape))
+                    Box(
+                        Modifier
+                            .offset(x = highlightShift, y = highlightShift)
+                            .size(22.dp)
+                            .background(colors.lightShadow.copy(alpha = if (enabled) 0.9f else 0.5f), CircleShape),
+                    )
+                    Box(
+                        Modifier
+                            .offset(x = shadeShift, y = shadeShift)
+                            .size(22.dp)
+                            .background(colors.darkShadow.copy(alpha = if (enabled) 0.78f else 0.42f), CircleShape),
+                    )
+                    Box(
+                        Modifier
+                            .size(22.dp)
+                            .background(colors.base, CircleShape)
+                            .border(1.dp, hairline, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(6.dp).background(dotColor, CircleShape))
                     }
                 }
             }

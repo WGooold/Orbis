@@ -14,7 +14,6 @@ struct ConnectionStatusView: View {
     @State private var languageOpen = false
     @State private var voiceCleanupOpen = false
     @State private var voiceCleanupUsesAPI = false
-    @State private var extensionsOpen = false
     @State private var relayTelemetryEnabled = false
     @State private var relayTelemetryAvailable = false
     @State private var relayTelemetryBusy = false
@@ -53,22 +52,6 @@ struct ConnectionStatusView: View {
                             identifier: "settings-resources",
                             action: onOpenResources
                         )
-                    }
-                    StatusSection(title: "Agent", verticalPadding: 8) {
-                        settingsListRow(
-                            title: "Agent",
-                            palette: palette,
-                            identifier: "settings-open-agent",
-                            action: onOpenAgent
-                        )
-                        if mobileAgentExtensionsEnabled {
-                            settingsRowDivider(palette)
-                            settingsListRow(
-                                title: L10n.tr("Skill 与 MCP"),
-                                palette: palette,
-                                identifier: "settings-open-extensions"
-                            ) { extensionsOpen = true }
-                        }
                     }
                     StatusSection(title: L10n.tr("语音"), verticalPadding: 8) {
                         settingsListRow(
@@ -141,7 +124,6 @@ struct ConnectionStatusView: View {
                     voiceCleanupOpen = false
                 }).orbisSheet([.large])
             }
-            .orbisBottomSheet(isPresented: Binding(get: { mobileAgentExtensionsEnabled && extensionsOpen }, set: { extensionsOpen = $0 })) { AgentExtensionsSheetView(onClose: { extensionsOpen = false }).orbisSheet([.large]) }
     }
 
     @MainActor
@@ -2234,63 +2216,90 @@ private struct SettingsVersionSection: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        StatusSection(title: L10n.tr("版本"), verticalPadding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.tr("当前版本")).font(.orbisBody(.semibold))
-                        let subtitle: String = {
-                            if let candidate = updates.availableUpdate {
-                                return L10n.tr("发现新版本 {0}", candidate.versionTag)
-                            }
-                            if updates.checking {
-                                return L10n.tr("正在检查更新…")
-                            }
-                            switch updates.manualNotice {
-                            case .upToDate: return L10n.tr("已是最新版本")
-                            case .checkFailed: return L10n.tr("无法检查更新，请稍后重试")
-                            case nil: return ""
-                            }
-                        }()
-                        if !subtitle.isEmpty {
-                            let color: Color = {
-                                if updates.availableUpdate != nil { return palette.warning }
-                                if updates.manualNotice == .checkFailed { return palette.error }
-                                return palette.secondary
-                            }()
-                            Text(subtitle).font(.orbisLabel()).foregroundStyle(color)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Text("v\(updates.currentVersion)")
+        let currentVersionText = "v\(updates.currentVersion)"
+        let detailText: String = {
+            if let candidate = updates.availableUpdate {
+                return "\(currentVersionText) → \(candidate.versionTag)"
+            }
+            if updates.checking {
+                return "\(currentVersionText) · \(L10n.tr("正在检查更新…"))"
+            }
+            switch updates.manualNotice {
+            case .upToDate: return "\(currentVersionText) · \(L10n.tr("已是最新版本"))"
+            case .checkFailed: return "\(currentVersionText) · \(L10n.tr("无法检查更新"))"
+            case nil: return currentVersionText
+            }
+        }()
+        let detailColor: Color = {
+            if updates.availableUpdate != nil { return palette.warning }
+            if updates.manualNotice == .checkFailed { return palette.error }
+            return palette.secondary
+        }()
+        StatusSection(title: L10n.tr("版本"), verticalPadding: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.tr("当前版本")).font(.orbisBody(.semibold))
+                    Text(detailText)
                         .font(.orbisLabel())
-                        .foregroundStyle(palette.secondary)
-                }.frame(minHeight: 48)
+                        .foregroundStyle(detailColor)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if updates.availableUpdate != nil {
-                    OrbisTextButton(
-                        title: L10n.tr("立即更新"),
-                        symbol: "arrow.down.circle",
-                        tint: palette.accent,
-                        fill: true
-                    ) {
-                        updates.performOneClickUpdate { openURL($0) }
-                    }
-                    .accessibilityIdentifier("settings-update-app")
-                }
+                    HStack(spacing: 4) {
+                        OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("检查更新"), compact: true) {
+                            Task { await updates.checkManual() }
+                        }
+                        .disabled(updates.checking)
+                        .accessibilityIdentifier("settings-check-updates")
 
-                OrbisTextButton(
-                    title: updates.checking ? L10n.tr("正在检查更新…") : L10n.tr("检查更新"),
-                    symbol: "arrow.clockwise",
-                    tint: palette.text,
-                    fill: true,
-                    loading: updates.checking
-                ) {
-                    Task { await updates.checkManual() }
+                        Button {
+                            updates.performOneClickUpdate { openURL($0) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.down.circle").font(.system(size: 14, weight: .medium))
+                                Text(L10n.tr("立即更新")).font(.orbisLabel(.medium)).lineLimit(1)
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 36)
+                            .neuSurface(radius: 18, intensity: 0.4, concentric: false)
+                            .frame(minHeight: 48)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings-update-app")
+                    }
+                } else {
+                    Button {
+                        Task { await updates.checkManual() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if updates.checking {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise").font(.system(size: 14, weight: .medium))
+                            }
+                            Text(updates.checking ? L10n.tr("检查中…") : L10n.tr("检查更新"))
+                                .font(.orbisLabel(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(updates.checking ? palette.faint : palette.text)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .neuSurface(radius: 18, intensity: updates.checking ? 0 : 0.4, concentric: false)
+                        .overlay { if updates.checking { Capsule().strokeBorder(palette.outline, lineWidth: 1) } }
+                        .frame(minHeight: 48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(updates.checking)
+                    .accessibilityIdentifier("settings-check-updates")
                 }
-                .disabled(updates.checking)
-                .accessibilityIdentifier("settings-check-updates")
             }
+            .frame(minHeight: 56)
+            .padding(.vertical, 4)
             .accessibilityIdentifier("settings-version-group")
         }
     }
