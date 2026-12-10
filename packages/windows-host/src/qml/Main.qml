@@ -4328,7 +4328,23 @@ ApplicationWindow {
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            Heading { text: "Gemini 网页端 MCP"; Layout.topMargin: 8 }
+                            RowLayout {
+                                id: geminiMcpHeaderRow
+                                property bool userToggled: false
+                                property bool userOpen: false
+                                readonly property bool guideExpanded: userToggled ? userOpen : (host.geminiMcpEnabled && host.geminiMcpAuthorizedClients === 0)
+                                Layout.fillWidth: true; Layout.topMargin: 8; spacing: 10
+                                Heading { text: "Gemini 网页端 MCP"; Layout.fillWidth: true }
+                                RowTextButton {
+                                    objectName: "toggleGeminiMcpGuideBtn"
+                                    symbol: "info"
+                                    text: geminiMcpHeaderRow.guideExpanded ? "收起使用教程" : "使用教程"
+                                    onClicked: {
+                                        geminiMcpHeaderRow.userOpen = !geminiMcpHeaderRow.guideExpanded
+                                        geminiMcpHeaderRow.userToggled = true
+                                    }
+                                }
+                            }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 14
                                 ColumnLayout {
@@ -4421,6 +4437,122 @@ ApplicationWindow {
                                     visible: host.geminiMcpAuthorizedClients > 0
                                     text: "撤销授权"
                                     onClicked: host.revokeGeminiMcpGrants()
+                                }
+                            }
+                            Item {
+                                id: geminiMcpGuidePanel
+                                objectName: "geminiMcpGuidePanel"
+                                visible: geminiMcpHeaderRow.guideExpanded
+                                Layout.fillWidth: true
+                                Layout.topMargin: 6
+                                implicitHeight: geminiMcpGuideCol.implicitHeight + 32
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
+                                }
+                                ColumnLayout {
+                                    id: geminiMcpGuideCol
+                                    x: 16; y: 16; width: parent.width - 32; spacing: 12
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Label {
+                                            text: "连接与使用步骤"
+                                            color: Theme.ink
+                                            font.pixelSize: Theme.label
+                                            font.weight: Font.DemiBold
+                                            Layout.fillWidth: true
+                                        }
+                                        ActionButton {
+                                            objectName: "openGeminiWebFromGuideBtn"
+                                            text: "打开 Gemini 网页端"
+                                            implicitHeight: 34
+                                            font.pixelSize: Theme.caption
+                                            onClicked: Qt.openUrlExternally("https://gemini.google.com")
+                                        }
+                                    }
+                                    Repeater {
+                                        model: [
+                                            {
+                                                step: "1",
+                                                title: "开启服务并等待证书就绪",
+                                                body: "打开上方开关，首次开启会在本机自动申请专属 HTTPS 证书并连接隧道（约 10 至 30 秒）。状态变为「已就绪」后，下方会生成你的专属 MCP 地址和 8 位一次性授权码。"
+                                            },
+                                            {
+                                                step: "2",
+                                                title: "在 Gemini 网页端添加自定义 MCP",
+                                                body: "点击「复制地址」，打开 Gemini 网页端（gemini.google.com），在设置中找到扩展或连接器（MCP）入口，选择添加自定义 MCP 服务器，粘贴 https://.../mcp 地址并保存。"
+                                            },
+                                            {
+                                                step: "3",
+                                                title: "输入一次性授权码完成配对",
+                                                body: "保存后 Gemini 会弹出本机授权确认页。先核对页面显示的回调域名为 Google 官方域名，再点击上方「复制授权码」，填入 8 位一次性授权码并点击「允许此客户端连接本机」。"
+                                            },
+                                            {
+                                                step: "4",
+                                                title: "开始在对话中操作本机",
+                                                body: "配对成功后即可直接让 Gemini 读写本机文件、搜索目录、查看系统信息或执行终端命令。每个授权码仅限使用一次，配对后自动作废；需要接入新设备或浏览器时，点击「生成新授权码」即可。"
+                                            }
+                                        ]
+                                        delegate: RowLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true; spacing: 10
+                                            Rectangle {
+                                                Layout.preferredWidth: 22; Layout.preferredHeight: 22
+                                                Layout.alignment: Qt.AlignTop; Layout.topMargin: 1
+                                                radius: 11
+                                                color: Qt.alpha(Theme.accent, Theme.dark ? 0.22 : 0.14)
+                                                Label {
+                                                    anchors.centerIn: parent
+                                                    text: modelData.step
+                                                    color: Theme.accent
+                                                    font.pixelSize: 12
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true; spacing: 3
+                                                Label {
+                                                    text: modelData.title
+                                                    color: Theme.ink
+                                                    font.pixelSize: Theme.label
+                                                    font.weight: Font.DemiBold
+                                                    wrapMode: Text.WordWrap
+                                                    Layout.fillWidth: true
+                                                }
+                                                Label {
+                                                    text: modelData.body
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: 12
+                                                    lineHeight: 1.45
+                                                    wrapMode: Text.WordWrap
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 2 }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 4
+                                        Label {
+                                            text: "安全与排查说明"
+                                            color: Theme.ink
+                                            font.pixelSize: Theme.label
+                                            font.weight: Font.DemiBold
+                                            Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: "• 端到端加密：证书私钥仅保留在本机，中继服务器仅按 SNI 转发密文，无法解密任何对话或文件数据。"
+                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: "• 随时断连：关闭上方开关或退出 Orbis Host 会立即切断外部访问；点击「撤销授权」可立即吊销所有已授权客户端。"
+                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: "• 会话失效或连不上：授权页有效时间为 15 分钟，若超时或重复提交请关闭旧标签页，回到 Gemini 重新发起连接，并确认本机 Orbis Host 正在运行。"
+                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                    }
                                 }
                             }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
