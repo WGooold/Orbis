@@ -2,7 +2,7 @@ name: MCP Relay deploy (US)
 
 on:
   push:
-    branches: [feat/gemini-mcp-sni-relay]
+    branches: [main]
     paths:
       - 'deploy/remote-deploy-mcp.sh'
       - '.github/workflows/mcp-relay-deploy.yml'
