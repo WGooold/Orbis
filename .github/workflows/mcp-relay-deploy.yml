@@ -1,0 +1,92 @@
+name: MCP Relay deploy (US)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mcp_domains:
+        description: 'Comma-separated MCP managed domains'
+        required: false
+        type: string
+        default: 'mcp.orbising.com'
+      auth_verify_url:
+        description: 'Main Relay host credential verification endpoint'
+        required: false
+        type: string
+        default: 'https://orbising.com/v1/mcp/verify-host'
+
+concurrency:
+  group: mcp-relay-deploy-us
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-deploy:
+    name: 验证并部署美国 MCP 中继 (45.58.185.226)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      TARGET: ${{ secrets.PI_REMOTE_DEPLOY_TARGET }}
+      PORT: ${{ secrets.PI_REMOTE_SSH_PORT }}
+      SSH_KEY_FILE: /tmp/orbis-mcp-deploy-key
+      SSH_PRIVATE_KEY: ${{ secrets.PI_REMOTE_SSH_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.PI_REMOTE_SSH_KNOWN_HOSTS }}
+      MCP_DOMAINS: ${{ inputs.mcp_domains }}
+      AUTH_VERIFY_URL: ${{ inputs.auth_verify_url }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 验证 Relay 与 Gemini MCP 测试
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run build
+          npm run typecheck
+          npx vitest run packages/host/src/gemini-mcp/gemini-mcp.test.ts
+
+      - name: 打包轻量 MCP Relay 产物
+        run: |
+          set -euo pipefail
+          release="$(git rev-parse --short=12 HEAD)"
+          echo "RELEASE=$release" >> "$GITHUB_ENV"
+          tar -czf "/tmp/orbis-mcp-relay-$release.tar.gz" \
+            package.json package-lock.json \
+            packages/protocol/package.json packages/protocol/dist \
+            packages/relay/package.json packages/relay/dist
+
+      - name: 准备 SSH
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_FILE"
+          chmod 600 "$SSH_KEY_FILE"
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n' > ~/.ssh/config
+
+      - name: 上传并执行远端部署
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20)
+          scp -P "$PORT" "${ssh_opts[@]}" "/tmp/orbis-mcp-relay-$RELEASE.tar.gz" "$TARGET:/tmp/orbis-mcp-relay-$RELEASE.tar.gz"
+          scp -P "$PORT" "${ssh_opts[@]}" deploy/remote-deploy-mcp.sh "$TARGET:/tmp/orbis-remote-deploy-mcp-$RELEASE.sh"
+          ssh -p "$PORT" "${ssh_opts[@]}" "$TARGET" \
+            "bash /tmp/orbis-remote-deploy-mcp-$RELEASE.sh '$RELEASE' '/tmp/orbis-mcp-relay-$RELEASE.tar.gz' '$MCP_DOMAINS' '$AUTH_VERIFY_URL'"
+          ssh -p "$PORT" "${ssh_opts[@]}" "$TARGET" "rm -f /tmp/orbis-remote-deploy-mcp-$RELEASE.sh" || true
+
+      - name: 公网健康核验
+        run: |
+          set -euo pipefail
+          health="$(curl -fsS --max-time 20 https://mcp.orbising.com/healthz)"
+          printf '%s' "$health" | python3 -c 'import json,sys; v=json.load(sys.stdin); assert v["status"] == "ok" and v["commit"] == sys.argv[1]' "$RELEASE"
+          dl_code="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' https://downloads.orbising.com/)"
+          test "$dl_code" = "404" -o "$dl_code" = "200"
