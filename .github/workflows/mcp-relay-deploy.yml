@@ -1,6 +1,13 @@
 name: MCP Relay deploy (US)
 
 on:
+  push:
+    branches: [feat/gemini-mcp-sni-relay]
+    paths:
+      - 'deploy/remote-deploy-mcp.sh'
+      - '.github/workflows/mcp-relay-deploy.yml'
+      - 'packages/relay/**'
+      - 'packages/protocol/**'
   workflow_dispatch:
     inputs:
       mcp_domains:
@@ -33,8 +40,8 @@ jobs:
       SSH_KEY_FILE: /tmp/orbis-mcp-deploy-key
       SSH_PRIVATE_KEY: ${{ secrets.PI_REMOTE_SSH_KEY }}
       SSH_KNOWN_HOSTS: ${{ secrets.PI_REMOTE_SSH_KNOWN_HOSTS }}
-      MCP_DOMAINS: ${{ inputs.mcp_domains }}
-      AUTH_VERIFY_URL: ${{ inputs.auth_verify_url }}
+      MCP_DOMAINS: ${{ inputs.mcp_domains || 'mcp.orbising.com' }}
+      AUTH_VERIFY_URL: ${{ inputs.auth_verify_url || 'https://orbising.com/v1/mcp/verify-host' }}
     steps:
       - uses: actions/checkout@v5
         with:
