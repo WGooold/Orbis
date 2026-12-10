@@ -768,4 +768,100 @@ describe("TokenUsageStore", () => {
       store2.close();
     });
   });
+
+  it("dynamically scans default Orbis Bot and runtime-created multi-project Bots (ADR-0107 / ADR-0111) under orbisBot", async () => {
+    await withTempDir(async (root) => {
+      const stateDir = join(root, "state");
+      const emptyDir = join(root, "empty");
+      const now = Date.UTC(2026, 11, 10, 10, 0, 0);
+
+      // 1. Default Orbis Bot Foreman session (<stateDir>/bot/home/sessions)
+      const defaultBotSessDir = join(stateDir, "bot", "home", "sessions", "--default-bot--");
+      mkdirSync(defaultBotSessDir, { recursive: true });
+      writeFileSync(
+        join(defaultBotSessDir, "2026-12-10_bot-default.jsonl"),
+        [
+          JSON.stringify({ kind: "header", version: 4, id: "bot-default-1", createdAt: now - 300_000, cwd: defaultBotSessDir }),
+          JSON.stringify({
+            kind: "entry",
+            lane: "main",
+            id: "entry-1",
+            type: "message",
+            parentId: null,
+            seq: 1,
+            timestamp: now - 240_000,
+            message: {
+              role: "assistant",
+              model: "gpt-6.1-sol",
+              usage: { input: 2000, output: 400, cacheRead: 1000, cacheWrite: 0, cost: { total: 0.015 } },
+            },
+          }),
+          // Pi-agent-core auxiliary record entry (must not double-count!)
+          JSON.stringify({
+            kind: "record",
+            id: "rec-1",
+            lane: "main",
+            type: "usage",
+            seq: 2,
+            timestamp: now - 240_000,
+            usage: { input: 2000, output: 400 },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const store = new TokenUsageStore(stateDir, {
+        botStateDir: stateDir,
+        claudeDir: emptyDir,
+        codexDir: emptyDir,
+        piDir: emptyDir,
+        dshDir: emptyDir,
+        opencodeDbPath: join(emptyDir, "none.db"),
+        kimiDir: emptyDir,
+        agyDirs: [emptyDir],
+      });
+
+      const snap1 = await store.readSnapshot({ range: "7d", sync: true, nowMs: now });
+      expect(snap1.availableAgents).toEqual(["orbisBot"]);
+      expect(snap1.summary.requestCount).toBe(1);
+      expect(snap1.summary.inputTokens).toBe(2000);
+      expect(snap1.summary.outputTokens).toBe(400);
+      expect(snap1.summary.cacheReadTokens).toBe(1000);
+
+      // 2. Dynamically create a new Project Bot (<stateDir>/bots/mall-suite/home/sessions) WITHOUT recreating TokenUsageStore
+      const projectBotSessDir = join(stateDir, "bots", "mall-suite", "home", "sessions", "--mall-suite--");
+      mkdirSync(projectBotSessDir, { recursive: true });
+      writeFileSync(
+        join(projectBotSessDir, "2026-12-10_bot-mall.jsonl"),
+        [
+          JSON.stringify({ kind: "header", version: 4, id: "bot-mall-1", createdAt: now - 120_000, cwd: projectBotSessDir }),
+          JSON.stringify({
+            kind: "entry",
+            lane: "main",
+            id: "entry-mall-1",
+            type: "message",
+            parentId: null,
+            seq: 1,
+            timestamp: now - 60_000,
+            message: {
+              role: "assistant",
+              model: "claude-sonnet-4-6",
+              usage: { input: 1500, output: 300, cacheRead: 500, cacheWrite: 200 },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const snap2 = await store.readSnapshot({ range: "7d", sync: true, nowMs: now });
+      expect(snap2.filesScanned).toBe(1);
+      expect(snap2.summary.requestCount).toBe(2);
+      expect(snap2.summary.inputTokens).toBe(3500);
+      expect(snap2.summary.outputTokens).toBe(700);
+      expect(snap2.summary.cacheReadTokens).toBe(1500);
+      expect(snap2.summary.cacheCreationTokens).toBe(200);
+      expect(snap2.byAgent).toHaveLength(1);
+      expect(snap2.byAgent[0]?.agentKind).toBe("orbisBot");
+
+      store.close();
+    });
+  });
 });

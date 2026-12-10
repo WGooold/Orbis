@@ -18,6 +18,7 @@ struct ChatNativeTranscriptEnvironment {
         let displayScale: CGFloat
         let enabled: Bool
         let keyboardNavigation: Bool
+        let botChatIdentity: OrbisBotChatIdentity?
     }
 
     struct ReconfigurationKey: Equatable {
@@ -64,6 +65,7 @@ struct ChatNativeTranscriptEnvironment {
             .environment(\.orbisAccent, values.accent)
             .environment(\.orbisSurface, values.surface)
             .environment(\.orbisKeyboardNavigation, values.keyboardNavigation)
+            .environment(\.orbisBotChatIdentity, values.botChatIdentity)
             .environment(\.colorScheme, values.colorScheme)
             .environment(\.locale, values.locale)
             .environment(\.layoutDirection, values.layoutDirection)
@@ -94,6 +96,7 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
     @Environment(\.orbisAccent) private var accent
     @Environment(\.orbisSurface) private var surface
     @Environment(\.orbisKeyboardNavigation) private var keyboardNavigation
+    @Environment(\.orbisBotChatIdentity) private var botChatIdentity
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
@@ -114,7 +117,8 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
                           reduceMotion: reduceMotion, locale: locale,
                           layoutDirection: layoutDirection, dynamicTypeSize: dynamicTypeSize,
                           displayScale: displayScale, enabled: enabled,
-                          keyboardNavigation: keyboardNavigation),
+                          keyboardNavigation: keyboardNavigation,
+                          botChatIdentity: botChatIdentity),
             overlay: overlay, storeReference: storeReference, fileActions: fileActions, openFilePreview: openFilePreview,
             downloadFlight: downloadFlight, sendFlight: sendFlight,
             visualActivity: visualActivity, interactions: interactions, readingInteraction: readingInteraction))

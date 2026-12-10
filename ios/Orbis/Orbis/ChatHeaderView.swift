@@ -191,6 +191,7 @@ struct ChatNoticesRegion: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @Environment(\.orbisVisualActive) private var visualActive
+    @Environment(\.orbisBotChatIdentity) private var botChatIdentity
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.model === rhs.model && lhs.actions == rhs.actions && lhs.mountToken == rhs.mountToken }
     private var showQuestion: Bool { viewport.showQuestionReminder && viewport.readingQuestion != nil }
     private var facts: ChatNoticesState { model.notices }
@@ -310,7 +311,7 @@ struct ChatNoticesRegion: View, Equatable {
                     Text(question.text).font(.orbisLabel()).foregroundStyle(p.text)
                         .lineLimit(1).multilineTextAlignment(.leading)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-                OrbisActionSymbol(systemName: "arrow.up.left").font(.orbisLabel(.medium)).foregroundStyle(p.agent(model.shell.kind))
+                OrbisActionSymbol(systemName: "arrow.up.left").font(.orbisLabel(.medium)).foregroundStyle(botChatIdentity != nil ? p.accent : p.agent(model.shell.kind))
                     .accessibilityHidden(true)
             }.padding(.horizontal, 14).padding(.vertical, 10).frame(minHeight: 48)
         }.buttonStyle(NeuButtonStyle())
@@ -334,6 +335,7 @@ struct ChatHeaderView: View, Equatable {
     @Environment(\.orbisFoldReading) private var foldReading
     @Environment(\.orbisOpenSessionDirectory) private var openDirectory
     @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
+    @Environment(\.orbisBotChatIdentity) private var botChatIdentity
     let composerFocus: ChatComposerFocus
     let downloadFlight: DownloadFlight
     let onBack: () -> Void
@@ -363,8 +365,12 @@ struct ChatHeaderView: View, Equatable {
         } title: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    AgentEmblem(kind: kind, size: 18, recessed: false)
-                    OrbisMotionText(facts.displayName).font(.orbisBody(.semibold)).lineLimit(1)
+                    if let bot = botChatIdentity {
+                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, size: 20)
+                    } else {
+                        AgentEmblem(kind: kind, size: 18, recessed: false)
+                    }
+                    OrbisMotionText(botChatIdentity?.name ?? facts.displayName).font(.orbisBody(.semibold)).lineLimit(1)
                 }
                 HStack(spacing: 8) {
                     if facts.connection == .secured {
@@ -389,13 +395,13 @@ struct ChatHeaderView: View, Equatable {
                 }
             }.contentShape(Rectangle()).onTapGesture { if actions.isCurrent { composerFocus.focused = false; runtimeInfoOpen = true } }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(L10n.tr("{0}，{1}，{2}", agentTitle(kind), facts.displayName, facts.connection == .secured ? runtime.presentationTitle : connectionTitle(facts.connection)))
+                .accessibilityLabel(L10n.tr("{0}，{1}，{2}", botChatIdentity?.name ?? agentTitle(kind), facts.displayName, facts.connection == .secured ? runtime.presentationTitle : connectionTitle(facts.connection)))
                 .modifier(ChatTitleDiagnostics(value: [presentation.model, presentation.thinking, presentation.indicator].compactMap { $0 }.joined(separator: " · ")))
                 .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
             if actions.connection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
-                SharedWorkspaceHeaderButton(state: wsState, accent: p.agent(kind)) {
+                SharedWorkspaceHeaderButton(state: wsState, accent: botChatIdentity != nil ? p.accent : p.agent(kind)) {
                     composerFocus.focused = false
                     wsState.toggle()
                 }

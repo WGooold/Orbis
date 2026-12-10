@@ -143,15 +143,17 @@ struct DownloadBrowserView: View {
     let initialPath: String?
     let onDismiss: () -> Void
     let onSelectPath: ((String) -> Void)?
+    let directoriesOnly: Bool
     @State private var selected: Set<String> = []
     @State private var pathInput = ""
     @FocusState private var pathFocused: Bool
 
-    init(owner: HostConnection, initialPath: String? = nil, onDismiss: @escaping () -> Void, onSelectPath: ((String) -> Void)? = nil) {
+    init(owner: HostConnection, initialPath: String? = nil, onDismiss: @escaping () -> Void, onSelectPath: ((String) -> Void)? = nil, directoriesOnly: Bool = false) {
         self.owner = owner
         self.initialPath = initialPath
         self.onDismiss = onDismiss
         self.onSelectPath = onSelectPath
+        self.directoriesOnly = directoriesOnly
     }
 
     private var remembersPath: Bool { onSelectPath == nil }
@@ -165,7 +167,7 @@ struct DownloadBrowserView: View {
     }
     private var trimmedPath: String { pathInput.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var sortedEntries: [BrowseEntry] {
-        (directory?.entries ?? []).sorted {
+        (directory?.entries ?? []).filter { !directoriesOnly || $0.isDir }.sorted {
             ($0.isDir ? 0 : 1, $0.name) < ($1.isDir ? 0 : 1, $1.name)
         }
     }
@@ -179,9 +181,16 @@ struct DownloadBrowserView: View {
     private func downloadSelected() {
         guard owner.connection == .secured, directory?.loading == false, directory?.error == nil else { return }
         if let onSelectPath {
-            guard let entry = selectedReference else { return }
-            onSelectPath(remoteBrowsePath(parent: directory?.path, name: entry.name))
-            onDismiss()
+            if let entry = selectedReference {
+                onSelectPath(remoteBrowsePath(parent: directory?.path, name: entry.name))
+                onDismiss()
+                return
+            }
+            if directoriesOnly, let curPath = directory?.path, !curPath.isEmpty {
+                onSelectPath(curPath)
+                onDismiss()
+                return
+            }
             return
         }
         guard !selectedFiles.isEmpty else { return }
@@ -281,11 +290,12 @@ struct DownloadBrowserView: View {
 
     private var downloadFooter: some View {
         OrbisActionButton(
-            title: onSelectPath != nil ? L10n.tr("引用到输入框") : selectedFiles.count > 1 ? L10n.tr("下载所选 {0} 个文件", selectedFiles.count) : L10n.tr("下载到手机"),
+            title: directoriesOnly ? (selectedReference != nil ? L10n.tr("添加所选目录") : L10n.tr("添加当前目录")) : (onSelectPath != nil ? L10n.tr("引用到输入框") : selectedFiles.count > 1 ? L10n.tr("下载所选 {0} 个文件", selectedFiles.count) : L10n.tr("下载到手机")),
             symbol: onSelectPath != nil ? "checkmark" : "arrow.down.to.line",
             action: downloadSelected
         )
-        .disabled((onSelectPath != nil ? selectedReference == nil : selectedFiles.isEmpty) || directory?.loading != false || directory?.error != nil || owner.connection != .secured)
+        .disabled((directoriesOnly ? (selectedReference == nil && (directory?.path?.isEmpty ?? true)) : (onSelectPath != nil ? selectedReference == nil : selectedFiles.isEmpty)) || directory?.loading != false || directory?.error != nil || owner.connection != .secured)
+        .accessibilityIdentifier("download-browser-confirm")
         .padding(.horizontal, 24)
         .padding(.bottom, 24)
     }

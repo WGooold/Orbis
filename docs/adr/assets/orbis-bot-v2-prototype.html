@@ -1,0 +1,2002 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-ob="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orbis Bot v2 交互稿（方案 A 零重复工作台）</title>
+  <style>
+    /* Official Orbis Design Tokens (ADR-0051 / ADR-0070 / packages/relay/src/web/tokens.css) */
+    :root, [data-ob="light"] {
+      --surface-base: #e6ebf4;
+      --surface-lift: #edf1f8;
+      --surface-top: #f3f6fb;
+      --highlight: #ffffff;
+      --shade: #a6b2c6;
+      --hairline: #c9d1de;
+      --scrim: rgba(42, 51, 68, 0.42);
+      --ink: #232a36;
+      --ink-muted: #4a5364;
+      --ink-faint: #737d90;
+      --accent: #2f5287;
+      --accent-soft: #d0d9e7;
+      --on-accent: #ffffff;
+      --focus-ring: var(--accent);
+      --success: #1a6a4d;
+      --warning: #845000;
+      --danger: #ad241c;
+      --raised-sm: 2px 2px 5px #a6b2c68c, -2px -2px 5px #ffffffe6;
+      --raised-md: 4px 4px 10px #a6b2c68c, -4px -4px 10px #ffffffe6;
+      --raised-lg: 8px 8px 22px #a6b2c68c, -8px -8px 22px #ffffffe6;
+      --inset-sm: inset 2px 2px 4px #a6b2c68c, inset -2px -2px 4px #ffffffe6;
+      --inset-md: inset 3px 3px 7px #a6b2c68c, inset -3px -3px 7px #ffffffe6;
+      --modal-shadow: 0 -10px 32px rgba(42, 51, 68, 0.22);
+      --modal-border: transparent;
+      --bot-top: #f7f9fd;
+      --bot-bottom: #dce3ef;
+      --bot-border: #bcc7d9;
+      --bot-screen: #1e2736;
+      --bot-eye: #9ad2ff;
+      color-scheme: light;
+    }
+    [data-ob="dark"] {
+      --surface-base: #23262e;
+      --surface-lift: #292d36;
+      --surface-top: #2f333d;
+      --highlight: #343946;
+      --shade: #0a0c11;
+      --hairline: #3a4150;
+      --scrim: rgba(5, 7, 10, 0.62);
+      --ink: #dde1e9;
+      --ink-muted: #b8c0ce;
+      --ink-faint: #858d9c;
+      --accent: #afc6e6;
+      --accent-soft: #343944;
+      --on-accent: #16233a;
+      --focus-ring: var(--accent);
+      --success: #84d6b3;
+      --warning: #f2c26b;
+      --danger: #ffb4ab;
+      --raised-sm: 2px 2px 5px #0a0c11b3, -2px -2px 5px #343946cc;
+      --raised-md: 4px 4px 10px #0a0c11b3, -4px -4px 10px #343946cc;
+      --raised-lg: 8px 8px 22px #0a0c11b3, -8px -8px 22px #343946cc;
+      --inset-sm: inset 2px 2px 4px #0a0c11b3, inset -2px -2px 4px #343946cc;
+      --inset-md: inset 3px 3px 7px #0a0c11b3, inset -3px -3px 7px #343946cc;
+      --modal-shadow: 0 -14px 38px rgba(0, 0, 0, 0.52);
+      --modal-border: rgba(255, 255, 255, 0.08);
+      --bot-top: #3c4352;
+      --bot-bottom: #292e39;
+      --bot-border: #4f586b;
+      --bot-screen: #131720;
+      --bot-eye: #c4dcf5;
+      color-scheme: dark;
+    }
+    [data-ob="sage-light"] {
+      --surface-base: #e0e7df;
+      --surface-lift: #e8eee5;
+      --surface-top: #f0f5ed;
+      --highlight: #f8fbf5;
+      --shade: #b2c0b0;
+      --hairline: #c7d1c5;
+      --scrim: rgba(32, 54, 38, 0.40);
+      --ink: #2f4235;
+      --ink-muted: #4f6153;
+      --ink-faint: #6e7f6f;
+      --accent: #41603f;
+      --accent-soft: #d3dcd2;
+      --on-accent: #ffffff;
+      --focus-ring: var(--accent);
+      --success: #1a6a4d;
+      --warning: #845000;
+      --danger: #ad241c;
+      --raised-sm: 2px 2px 5px #b2c0b08c, -2px -2px 5px #f8fbf5e6;
+      --raised-md: 4px 4px 10px #b2c0b08c, -4px -4px 10px #f8fbf5e6;
+      --raised-lg: 8px 8px 22px #b2c0b08c, -8px -8px 22px #f8fbf5e6;
+      --inset-sm: inset 2px 2px 4px #b2c0b08c, inset -2px -2px 4px #f8fbf5e6;
+      --inset-md: inset 3px 3px 7px #b2c0b08c, inset -3px -3px 7px #f8fbf5e6;
+      --modal-shadow: 0 -10px 32px rgba(32, 54, 38, 0.22);
+      --modal-border: transparent;
+      --bot-top: #f4f8f2;
+      --bot-bottom: #d5e0d4;
+      --bot-border: #b8c7b6;
+      --bot-screen: #1f2e25;
+      --bot-eye: #a8e6b8;
+      color-scheme: light;
+    }
+    [data-ob="sage-dark"] {
+      --surface-base: #33393d;
+      --surface-lift: #3a4246;
+      --surface-top: #424b50;
+      --highlight: #4a555a;
+      --shade: #1c2427;
+      --hairline: #4a5653;
+      --scrim: rgba(11, 18, 20, 0.62);
+      --ink: #eff3f0;
+      --ink-muted: #bac7c2;
+      --ink-faint: #8e9c97;
+      --accent: #a9ddc1;
+      --accent-soft: #414d4d;
+      --on-accent: #173322;
+      --focus-ring: var(--accent);
+      --success: #8fddb8;
+      --warning: #f2c26b;
+      --danger: #ffb4ab;
+      --raised-sm: 2px 2px 5px #1c2427b3, -2px -2px 5px #4a555acc;
+      --raised-md: 4px 4px 10px #1c2427b3, -4px -4px 10px #4a555acc;
+      --raised-lg: 8px 8px 22px #1c2427b3, -8px -8px 22px #4a555acc;
+      --inset-sm: inset 2px 2px 4px #1c2427b3, inset -2px -2px 4px #4a555acc;
+      --inset-md: inset 3px 3px 7px #1c2427b3, inset -3px -3px 7px #4a555acc;
+      --modal-shadow: 0 -14px 38px rgba(0, 0, 0, 0.50);
+      --modal-border: rgba(255, 255, 255, 0.08);
+      --bot-top: #455054;
+      --bot-bottom: #323b3e;
+      --bot-border: #586669;
+      --bot-screen: #151c19;
+      --bot-eye: #c2f0d5;
+      color-scheme: dark;
+    }
+
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+      --radius-xs: 8px;
+      --radius-sm: 12px;
+      --radius-md: 16px;
+      --radius-lg: 24px;
+      --radius-full: 999px;
+      --touch-target: 48px;
+      --control-height: 48px;
+      --field-height: 56px;
+      --dur-press: 80ms;
+      --dur-release: 200ms;
+      --dur-state: 180ms;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-emph: cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      background: var(--surface-base);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 24px;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input { font: inherit; color: inherit; font-variant-numeric: tabular-nums; }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+    /* M28: Activity Status Dot with Orbiting Arc */
+    .orbit-dot {
+      position: relative;
+      width: 14px;
+      height: 14px;
+      display: inline-grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .orbit-dot .core {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--success);
+    }
+    .orbit-dot.warn .core { background: var(--warning); }
+    .orbit-dot.idle .core {
+      background: transparent;
+      border: 1.5px solid var(--ink-faint);
+      width: 7px;
+      height: 7px;
+    }
+    .orbit-dot.active::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      border: 1.5px solid transparent;
+      border-top-color: var(--accent);
+      border-right-color: var(--accent);
+      animation: orbit-spin 1.4s linear infinite;
+    }
+    @keyframes orbit-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      .orbit-dot.active::after { animation: none; }
+    }
+
+    /* S34 / M25 Unified Neumorphic Controls */
+    .neu-btn {
+      min-height: var(--control-height);
+      padding: 0 16px;
+      border: none;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      color: var(--ink);
+      font-size: 15px;
+      font-weight: 600;
+      box-shadow: var(--raised-md);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      transition: background-color var(--dur-state) var(--ease-out), box-shadow var(--dur-release) var(--ease-emph), color var(--dur-state) var(--ease-out);
+    }
+    .neu-btn:hover { background: var(--surface-lift); }
+    .neu-btn:active { box-shadow: var(--inset-md); transition-duration: var(--dur-press); }
+    .neu-btn:active > span { transform: scale(0.97); }
+    .neu-btn.primary { color: var(--accent); }
+    .neu-btn.filled { background: var(--accent); color: var(--on-accent); }
+    .neu-btn.filled:hover { filter: brightness(1.06); background: var(--accent); }
+    .neu-btn.filled:active { box-shadow: var(--raised-sm); filter: brightness(0.95); }
+    .neu-btn.danger { color: var(--danger); }
+    .neu-btn.small { font-size: 13px; padding: 0 13px; }
+    .neu-btn.flat { background: transparent; box-shadow: none; color: var(--ink-muted); }
+    .neu-btn.flat:hover { background: var(--surface-lift); color: var(--ink); }
+    .neu-btn.flat:active { background: var(--surface-base); box-shadow: var(--inset-sm); }
+    .neu-btn[aria-pressed="true"] { color: var(--accent); box-shadow: var(--inset-sm); background: var(--surface-base); }
+    .neu-btn:disabled {
+      cursor: default;
+      color: var(--ink-faint);
+      background: var(--surface-base);
+      box-shadow: none;
+      border: 1px solid var(--hairline);
+    }
+
+    .neu-icon {
+      width: var(--touch-target);
+      height: var(--touch-target);
+      min-width: var(--touch-target);
+      min-height: var(--touch-target);
+      border: none;
+      border-radius: var(--radius-full);
+      background: var(--surface-base);
+      color: var(--ink-muted);
+      box-shadow: var(--raised-sm);
+      cursor: pointer;
+      display: inline-grid;
+      place-items: center;
+      transition: background-color var(--dur-state) var(--ease-out), box-shadow var(--dur-release) var(--ease-emph);
+    }
+    .neu-icon:hover { background: var(--surface-lift); color: var(--ink); }
+    .neu-icon:active { box-shadow: var(--inset-sm); transition-duration: var(--dur-press); }
+    .neu-icon:disabled { cursor: default; opacity: 0.45; box-shadow: none; border: 1px solid var(--hairline); }
+
+    /* Quiet Stage */
+    .stage {
+      min-height: 100vh;
+      padding: 18px 24px 36px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+    .deck-bar {
+      width: 100%;
+      max-width: 1020px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .scene-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      overflow-x: auto;
+      max-width: 100%;
+    }
+    .scene-tab {
+      min-height: var(--touch-target);
+      padding: 0 14px;
+      border: none;
+      border-radius: var(--radius-md);
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: box-shadow var(--dur-release) var(--ease-emph), color var(--dur-state) var(--ease-out);
+    }
+    .scene-tab:hover { color: var(--ink); }
+    .scene-tab.active {
+      background: var(--surface-base);
+      color: var(--accent);
+      font-weight: 600;
+      box-shadow: var(--raised-sm);
+    }
+
+    .deck-tools { display: flex; align-items: center; gap: 10px; }
+    .swatch-tray {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      min-height: var(--touch-target);
+      border-radius: var(--radius-full);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+    }
+    .swatch {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      cursor: pointer;
+      padding: 0;
+    }
+    .swatch.active { border-color: var(--accent); }
+
+    /* Device Frame */
+    .device {
+      width: 393px;
+      height: 824px;
+      border-radius: 44px;
+      background: var(--surface-base);
+      box-shadow: var(--raised-lg);
+      border: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+      transition: width 0.24s var(--ease-out), height 0.24s var(--ease-out), border-radius 0.24s var(--ease-out);
+    }
+    .device.desktop {
+      width: 960px;
+      max-width: 100%;
+      height: 736px;
+      border-radius: var(--radius-lg);
+      display: grid;
+      grid-template-columns: 244px minmax(0, 1fr);
+    }
+
+    .rail {
+      display: none;
+      background: var(--surface-base);
+      border-right: 1px solid var(--hairline);
+      padding: 16px 12px;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .device.desktop .rail { display: flex; }
+    .rail-head { font-size: 12px; color: var(--ink-faint); padding: 4px 12px; }
+    .rail-item {
+      min-height: var(--touch-target);
+      padding: 0 12px;
+      border-radius: var(--radius-md);
+      font-size: 13px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .rail-item.active { color: var(--accent); font-weight: 600; box-shadow: var(--inset-sm); }
+
+    .viewport {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      position: relative;
+      background: var(--surface-base);
+    }
+
+    .statusbar {
+      height: 36px;
+      padding: 10px 24px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink);
+      flex-shrink: 0;
+    }
+    .device.desktop .statusbar { display: none; }
+
+    /* Minimal Top Bar */
+    .topbar {
+      padding: 6px 16px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .id-text { min-width: 0; }
+    .id-title { display: flex; align-items: center; gap: 8px; font-size: 15px; line-height: 22px; font-weight: 600; }
+    .id-sub { font-size: 12px; line-height: 18px; color: var(--ink-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .top-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    /* Timeline Stepper (Demo Control inside Staggered Scene) */
+    .time-bar {
+      margin: 0 16px 8px;
+      padding: 5px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .time-step {
+      min-height: 44px;
+      padding: 4px 4px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      line-height: 16px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: center;
+    }
+    .time-step.active {
+      background: var(--surface-base);
+      color: var(--accent);
+      font-weight: 600;
+      box-shadow: var(--raised-sm);
+    }
+
+    /* Zone 1: Single Source of Truth — Top Live Workbench */
+    .workbench-wrap {
+      padding: 0 16px 8px;
+      flex-shrink: 0;
+    }
+    .wb-trigger {
+      width: 100%;
+      min-height: var(--touch-target);
+      padding: 0 14px;
+      border: none;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--raised-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--ink-muted);
+      transition: background-color var(--dur-state) var(--ease-out), box-shadow var(--dur-release) var(--ease-emph);
+    }
+    .wb-trigger:hover { background: var(--surface-lift); }
+    .wb-trigger:active { box-shadow: var(--inset-sm); }
+    .wb-trigger[aria-expanded="true"] { box-shadow: var(--inset-sm); color: var(--ink); }
+    .wb-left { display: flex; align-items: center; gap: 10px; }
+    .wb-left strong { color: var(--ink); font-weight: 600; }
+
+    .wb-panel {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--inset-md);
+      max-height: 360px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .wb-group {
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-faint);
+      padding: 2px 4px 0;
+    }
+    .wb-item {
+      padding: 12px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--raised-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .wb-item-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .wb-title { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ink); }
+    .wb-sub { font-size: 12px; line-height: 18px; color: var(--ink-muted); margin-top: 2px; }
+    .origin-tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: var(--radius-full);
+      background: var(--surface-lift);
+      color: var(--ink-muted);
+      font-size: 12px;
+      line-height: 18px;
+      font-weight: 500;
+      margin-right: 6px;
+    }
+    .state-tag { font-size: 12px; line-height: 18px; font-weight: 600; color: var(--accent); flex-shrink: 0; }
+    .state-tag.ok { color: var(--success); }
+    .state-tag.warn { color: var(--warning); }
+
+    .steps-mini {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+    }
+    .step-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+    }
+    .step-line.now { color: var(--ink); font-weight: 600; }
+    .step-left { display: flex; align-items: center; gap: 8px; }
+    .actions-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* Zone 2: Clean Conversation Stream (Zero Duplicate Task Cards!) */
+    .stream {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .msg-bot {
+      align-self: flex-start;
+      max-width: 90%;
+      font-size: 15px;
+      line-height: 24px;
+      color: var(--ink);
+    }
+    .msg-user {
+      align-self: flex-end;
+      max-width: 84%;
+      padding: 12px 16px;
+      border-radius: var(--radius-lg) var(--radius-lg) var(--radius-xs) var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--inset-md);
+      font-size: 15px;
+      line-height: 24px;
+      color: var(--ink);
+    }
+    .attach-note {
+      margin-top: 8px;
+      padding: 6px 10px;
+      border-radius: var(--radius-xs);
+      background: var(--surface-lift);
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+    }
+
+    /* Single-line Settled Archive Pill in Stream (Only appears AFTER closing a task) */
+    .settled-line {
+      width: 100%;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+      line-height: 20px;
+      color: var(--ink-muted);
+    }
+    .settled-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .settled-title {
+      color: var(--ink);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mem-well {
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mem-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+    .mono-well {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+      white-space: pre-wrap;
+    }
+    .toast-inline {
+      align-self: center;
+      padding: 6px 14px;
+      border-radius: var(--radius-full);
+      background: var(--surface-lift);
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+    }
+
+    /* Zone 3: Decision Dock */
+    .dock {
+      margin: 0 16px 10px;
+      padding: 14px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-lift);
+      box-shadow: var(--raised-md);
+      border-left: 4px solid var(--warning);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .dock-label { font-size: 13px; font-weight: 600; color: var(--warning); }
+
+    /* Composer (56px) */
+    .composer-area {
+      padding: 6px 16px 18px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .degraded-bar {
+      padding: 8px 12px;
+      border-radius: var(--radius-md);
+      background: var(--surface-lift);
+      border: 1px solid var(--hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .composer {
+      min-height: var(--field-height);
+      padding: 4px 4px 4px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--inset-md);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .composer input {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      font-size: 15px;
+      line-height: 24px;
+      color: var(--ink);
+    }
+    .composer input::placeholder { color: var(--ink-faint); }
+    .composer input:disabled { color: var(--ink-faint); }
+
+    /* Lock Screen */
+    .lockscreen {
+      flex: 1;
+      padding: 16px 18px 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: var(--surface-base);
+    }
+    .island {
+      align-self: center;
+      width: 312px;
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: var(--radius-full);
+      background: #14171f;
+      color: #f3f6fb;
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .clock { text-align: center; margin-top: 20px; }
+    .clock-time { font-size: 56px; font-weight: 600; line-height: 1.05; letter-spacing: -0.03em; }
+    .clock-date { font-size: 13px; color: var(--ink-muted); margin-top: 6px; }
+    .push-stack { display: flex; flex-direction: column; gap: 12px; }
+    .push-card {
+      width: 100%;
+      border: none;
+      text-align: left;
+      padding: 14px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--raised-md);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .push-card:active { box-shadow: var(--inset-md); }
+
+    /* Share Sheet */
+    .share-view {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px;
+      gap: 16px;
+    }
+    .shot-box {
+      padding: 28px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--inset-md);
+      text-align: center;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+    .share-card {
+      padding: 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--raised-md);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* S67 Modal Sheet above Scrim */
+    .scrim {
+      position: absolute;
+      inset: 0;
+      background: var(--scrim);
+      display: flex;
+      align-items: flex-end;
+      z-index: 30;
+    }
+    .sheet {
+      width: 100%;
+      max-height: 78%;
+      overflow-y: auto;
+      background: var(--surface-top);
+      border-top: 1px solid var(--modal-border);
+      border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+      padding: 16px 16px 24px;
+      box-shadow: var(--modal-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .sheet-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 20px;
+      line-height: 28px;
+      font-weight: 600;
+    }
+    .sheet-row {
+      width: 100%;
+      min-height: var(--touch-target);
+      padding: 12px 14px;
+      border: none;
+      border-radius: var(--radius-md);
+      background: var(--surface-top);
+      box-shadow: var(--raised-sm);
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .sheet-row[aria-checked="true"] { box-shadow: var(--inset-sm); color: var(--accent); }
+    .diff-add { color: var(--success); }
+    .diff-del { color: var(--danger); }
+
+    /* Classic Mode Home & Bottom Nav + Direct Session Drill-Down */
+    .classic-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 8px 16px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .classic-card {
+      width: 100%;
+      border: none;
+      text-align: left;
+      padding: 14px 16px;
+      border-radius: var(--radius-lg);
+      background: var(--surface-base);
+      box-shadow: var(--raised-md);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: background-color var(--dur-state) var(--ease-out), box-shadow var(--dur-release) var(--ease-emph);
+    }
+    .classic-card:hover { background: var(--surface-lift); }
+    .classic-card:active { box-shadow: var(--inset-md); }
+    .classic-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink-faint);
+    }
+    .classic-tabbar {
+      padding: 8px 16px 16px;
+      border-top: 1px solid var(--hairline);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .drill-bar {
+      padding: 6px 16px 10px;
+      border-bottom: 1px solid var(--hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .drill-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mode-switch-bar {
+      display: inline-flex;
+      padding: 4px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      gap: 4px;
+    }
+
+    /* Multi-Agent Collaboration & Interactive Topology Visualization */
+    .collab-seg {
+      margin: 0 16px 8px;
+      padding: 5px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .collab-mini-btn {
+      width: 100%;
+      min-height: 54px;
+      padding: 8px 10px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: var(--surface-base);
+      box-shadow: var(--inset-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      text-align: left;
+      transition: background-color var(--dur-state) var(--ease-out);
+    }
+    .collab-mini-btn:hover { background: var(--surface-lift); }
+    .collab-mini-svg { flex: 1; height: 34px; display: block; }
+    .canvas-sheet {
+      width: 100%;
+      max-height: 88%;
+      overflow-y: auto;
+      background: var(--surface-top);
+      border-top: 1px solid var(--modal-border);
+      border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+      padding: 16px 16px 24px;
+      box-shadow: var(--modal-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .device.desktop .scrim.center-modal {
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .device.desktop .canvas-sheet {
+      max-width: 720px;
+      max-height: 92%;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--hairline);
+    }
+    .topo-svg-box {
+      padding: 10px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--inset-md);
+      overflow-x: auto;
+    }
+    .topo-svg { width: 100%; height: auto; display: block; }
+    .topo-node { cursor: pointer; }
+    .topo-edge-flow {
+      stroke-dasharray: 5 5;
+      animation: topo-dash 1.2s linear infinite;
+    }
+    @keyframes topo-dash { to { stroke-dashoffset: -20; } }
+    @media (prefers-reduced-motion: reduce) {
+      .topo-edge-flow { animation: none; }
+    }
+    .inspector-card {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--surface-base);
+      box-shadow: var(--raised-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .inspector-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12px;
+      line-height: 18px;
+      color: var(--ink-muted);
+    }
+    .meta-pill {
+      padding: 2px 8px;
+      border-radius: var(--radius-full);
+      background: var(--surface-lift);
+      color: var(--ink-muted);
+      font-size: 12px;
+    }
+    .meta-pill.accent { color: var(--accent); font-weight: 600; }
+    .meta-pill.ok { color: var(--success); font-weight: 600; }
+    .meta-pill.warn { color: var(--warning); font-weight: 600; }
+
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script>
+    const SCENES = [
+      { id: "collab", label: "多 Agent 协作" },
+      { id: "staggered", label: "陆续完工" },
+      { id: "relay", label: "串联与换将" },
+      { id: "lock", label: "锁屏直达" },
+      { id: "share", label: "截图分享" },
+      { id: "memory", label: "规矩与降级" }
+    ];
+
+    const PERMS = [
+      { id: "read", label: "只读代批", desc: "只读查询自动放行，修改文件与推送需你拍板" },
+      { id: "worktree", label: "工作树代批", desc: "独立工作树内改代码与跑测试自动放行，合入主分支需你拍板" },
+      { id: "manual", label: "全部我拍板", desc: "所有外部工具动作均交由你逐条确认" }
+    ];
+
+    const state = {
+      appMode: "bot", // "bot" | "classic"
+      directSession: null, // { id, title, worker, where, detail } when drilled down
+      scene: "collab",
+      collabMode: "dag", // "dag" | "review_loop" | "race"
+      collabStep: 0,
+      selectedNodeId: "n_ios",
+      raceWinner: null,
+      ob: "light",
+      device: "mobile",
+      permIdx: 0,
+      stageIdx: 3, // 0: 09:10, 1: 09:18, 2: 09:26, 3: 09:40
+      wbOpen: true,
+      sheet: null, // null | "perm" | "diff" | "settings" | "collab" | "all-sessions"
+      diffTaskId: "tA",
+      noModel: false,
+      swapped: false,
+      reworkRound: 1,
+      memExpanded: false,
+      memRevoked: false,
+      input: "",
+      toast: "",
+      settledLog: [], // Items moved out of Top Workbench into single-line stream archive
+      closedIds: {},
+      unwatchedExternal: [
+        { id: "ext1", title: "orbis-cli 清理旧日志脚本", sub: "Codex 空闲中" }
+      ],
+      watchedExternalAdded: false,
+      extraChat: []
+    };
+
+    function getCollabGroup() {
+      const done = state.collabStep > 0;
+      if (state.collabMode === "dag") {
+        return {
+          id: "cg_dag",
+          mode: "dag",
+          modeLabel: "并行分治 DAG",
+          title: "双端工作台与协议协同改造",
+          status: done ? "completed" : "running",
+          progressText: done ? "5/5 节点完成 待合回 main" : "并行 2/3 完成  iOS 视图施工中",
+          nodes: [
+            { id: "n_plan", label: "总管拆解", engine: "Pi Core", role: "规划", status: "completed", branch: "契约黑板", diff: "3 份子任务", x: 180, y: 34, summary: "已划定 protocol / ios / android 互不重叠的文件边界并写入共享契约" },
+            { id: "n_proto", label: "协议扩展", engine: "Codex", role: "实现", status: "completed", branch: "bot/dag-proto", diff: "+84 / -12", x: 64, y: 126, summary: "host-bot.ts 已补齐 collabGroups 结构与严格 v1 兼容裁剪测试" },
+            { id: "n_ios", label: "iOS 视图", engine: "Claude", role: "实现", status: done ? "completed" : "running", branch: "bot/dag-ios", diff: done ? "+162 / -18" : "+118 / -9", x: 180, y: 126, summary: done ? "SwiftUI 协作组卡与分层拓扑画布已通过单测" : "正在补齐 Canvas 节点点选联动与深色对比度" },
+            { id: "n_and", label: "Android 视图", engine: "Pi", role: "实现", status: "completed", branch: "bot/dag-and", diff: "+148 / -15", x: 296, y: 126, summary: "Compose 分层拓扑画布与节点检视器已通过单测" },
+            { id: "n_int", label: "汇聚集成", engine: "Codex", role: "集成", status: done ? "completed" : "queued", branch: "bot/dag-int", diff: done ? "全量单测绿灯" : "等待全部上游", x: 180, y: 218, summary: done ? "已按拓扑序合入 3 条分支并跑通 Protocol + iOS + Android 回归" : "排队中：joinMode=all，等待 iOS 节点绿灯后自动合入验证" }
+          ],
+          edges: [
+            { from: "n_plan", to: "n_proto", active: false },
+            { from: "n_plan", to: "n_ios", active: !done },
+            { from: "n_plan", to: "n_and", active: false },
+            { from: "n_proto", to: "n_int", active: false },
+            { from: "n_ios", to: "n_int", active: !done },
+            { from: "n_and", to: "n_int", active: false }
+          ]
+        };
+      }
+      if (state.collabMode === "review_loop") {
+        return {
+          id: "cg_loop",
+          mode: "review_loop",
+          modeLabel: "审查闭环 第 2/3 轮",
+          title: "QUIC 重连状态机防抖修复",
+          status: done ? "completed" : "running",
+          progressText: done ? "第 2 轮审查通过 待合回 main" : "第 2/3 轮修订中  同工作树只读复核",
+          nodes: [
+            { id: "n_impl", label: "编码工人", engine: "Codex", role: "主写", status: done ? "completed" : "running", branch: "bot/quic-debounce", diff: "+64 / -21", x: 74, y: 82, summary: done ? "已按第 1 轮审查意见补齐断网重入锁并通过压力单测" : "正在按审查意见修复断网重入锁与退避抖动上限" },
+            { id: "n_rev", label: "独立审查", engine: "Claude", role: "只读审查", status: done ? "completed" : "needs_you", branch: "共享只读", diff: done ? "通过验收" : "第 1 轮打回", x: 196, y: 82, summary: done ? "结论 approve：无竞态泄漏，边界单测覆盖完整" : "结论 request_changes：检测到重连回调并发重入风险，已自动打回进入第 2 轮" },
+            { id: "n_gate", label: "交付结项", engine: "Orbis Bot", role: "收口", status: done ? "completed" : "queued", branch: "待合回", diff: done ? "可一键合回" : "等待通过", x: 306, y: 82, summary: done ? "审查通过，已在顶部工作台开放 Diff 审阅与合回清场" : "等待审查节点返回 approve 后解锁" }
+          ],
+          edges: [
+            { from: "n_impl", to: "n_rev", active: !done },
+            { from: "n_rev", to: "n_gate", active: done }
+          ],
+          loopEdge: { from: "n_rev", to: "n_impl", label: done ? "第 2 轮已收敛" : "打回修订 第 2/3 轮", active: !done }
+        };
+      }
+      const w = state.raceWinner;
+      return {
+        id: "cg_race",
+        mode: "race",
+        modeLabel: w ? "赛马已择优" : "同题赛马待择优",
+        title: "桌面端深色阴影渲染卡顿攻坚",
+        status: w ? "completed" : "needs_you",
+        progressText: w ? "已锁定胜出分支 其余 2 路已自动清场" : "3 路隔离分支已跑完 请在拍板坞或画布择优",
+        nodes: [
+          { id: "n_r0", label: "同题派发", engine: "Pi Core", role: "发令", status: "completed", branch: "3 路隔离", diff: "统一基准用例", x: 180, y: 34, summary: "已将同一渲染卡顿复现脚本派发至 3 个互不可见的隔离工作树" },
+          { id: "n_r1", label: "方案甲", engine: "Codex", role: "选手", status: w ? (w === "n_r1" ? "completed" : "skipped") : "completed", branch: "bot/race-codex", diff: "+36 / -14", x: 64, y: 128, summary: "耗时 2m18s，单测全绿：离屏 Layer 缓存降低重绘耗时 68%" },
+          { id: "n_r2", label: "方案乙", engine: "Claude", role: "选手", status: w ? (w === "n_r2" ? "completed" : "skipped") : "completed", branch: "bot/race-claude", diff: "+58 / -29", x: 180, y: 128, summary: "耗时 3m04s，单测全绿：重构 QSGGeometryNode 批量绘制" },
+          { id: "n_r3", label: "方案丙", engine: "Pi", role: "选手", status: w ? (w === "n_r3" ? "completed" : "skipped") : "needs_you", branch: "bot/race-pi", diff: "+22 / -8", x: 296, y: 128, summary: "耗时 2m45s，1 项多屏 DPI 边界用例待补：最小改动节流重绘" }
+        ],
+        edges: [
+          { from: "n_r0", to: "n_r1", active: !w || w === "n_r1" },
+          { from: "n_r0", to: "n_r2", active: !w || w === "n_r2" },
+          { from: "n_r0", to: "n_r3", active: !w || w === "n_r3" }
+        ]
+      };
+    }
+
+    function setCollabMode(mode) {
+      state.collabMode = mode;
+      state.collabStep = 0;
+      state.raceWinner = null;
+      state.sheet = null;
+      state.wbOpen = true;
+      state.toast = "";
+      state.selectedNodeId = mode === "dag" ? "n_ios" : (mode === "review_loop" ? "n_rev" : "n_r1");
+      render();
+    }
+
+    function advanceCollab() {
+      state.collabStep = 1;
+      state.toast = state.collabMode === "dag"
+        ? "iOS 节点已完成，汇聚集成节点自动解锁并跑通全量回归"
+        : "第 2 轮独立审查返回通过，已解锁顶部工作台待合回";
+      render();
+    }
+
+    function pickRaceWinner(nodeId) {
+      state.raceWinner = nodeId;
+      state.selectedNodeId = nodeId;
+      const g = getCollabGroup();
+      const winner = g.nodes.find(n => n.id === nodeId);
+      state.toast = "已采纳 " + (winner ? winner.label + " " + winner.engine : "") + "，其余落选工作树已自动清理";
+      render();
+    }
+
+    function settleCollabGroup() {
+      const g = getCollabGroup();
+      state.closedIds[g.id] = true;
+      state.sheet = null;
+      state.settledLog.push({
+        id: g.id,
+        originLabel: g.modeLabel,
+        title: g.title,
+        summary: "已合回 main 并全组清理临时工作树"
+      });
+      state.toast = "已合回 main 并全组清理临时工作树 " + g.title;
+      render();
+    }
+
+    function nodeStatusColor(status) {
+      if (status === "completed") return "var(--success)";
+      if (status === "running") return "var(--accent)";
+      if (status === "needs_you") return "var(--warning)";
+      return "var(--ink-faint)";
+    }
+
+    function nodeStatusLabel(status) {
+      if (status === "completed") return "已完成";
+      if (status === "running") return "执行中";
+      if (status === "needs_you") return "待关注";
+      if (status === "skipped") return "已清场";
+      return "排队中";
+    }
+
+    function renderMiniTopologySvg(g) {
+      if (g.mode === "review_loop") {
+        const c0 = nodeStatusColor(g.nodes[0].status);
+        const c1 = nodeStatusColor(g.nodes[1].status);
+        const c2 = nodeStatusColor(g.nodes[2].status);
+        return '<svg class="collab-mini-svg" viewBox="0 0 180 34" fill="none">' +
+          '<line x1="28" y1="13" x2="82" y2="13" stroke="var(--hairline)" stroke-width="2"/>' +
+          '<line x1="98" y1="13" x2="152" y2="13" stroke="var(--hairline)" stroke-width="2"/>' +
+          '<path d="M 90 19 Q 59 32 28 19" stroke="' + (g.loopEdge.active ? 'var(--warning)' : 'var(--hairline)') + '" stroke-width="1.6" stroke-dasharray="3 3" fill="none"/>' +
+          '<circle cx="24" cy="13" r="6" fill="' + c0 + '"/>' +
+          '<circle cx="90" cy="13" r="6" fill="' + c1 + '"/>' +
+          '<circle cx="156" cy="13" r="6" fill="' + c2 + '"/>' +
+        '</svg>';
+      }
+      const cTop = nodeStatusColor(g.nodes[0].status);
+      const cL = nodeStatusColor(g.nodes[1].status);
+      const cM = nodeStatusColor(g.nodes[2].status);
+      const cR = nodeStatusColor(g.nodes[3].status);
+      const hasInt = g.nodes.length > 4;
+      const cEnd = hasInt ? nodeStatusColor(g.nodes[4].status) : "var(--warning)";
+      return '<svg class="collab-mini-svg" viewBox="0 0 180 34" fill="none">' +
+        '<path d="M 24 17 L 78 7 M 24 17 L 78 17 M 24 17 L 78 27" stroke="var(--hairline)" stroke-width="1.6"/>' +
+        (hasInt ? '<path d="M 92 7 L 150 17 M 92 17 L 150 17 M 92 27 L 150 17" stroke="var(--hairline)" stroke-width="1.6"/>' : '') +
+        '<circle cx="20" cy="17" r="5.5" fill="' + cTop + '"/>' +
+        '<circle cx="85" cy="7" r="5" fill="' + cL + '"/>' +
+        '<circle cx="85" cy="17" r="5" fill="' + cM + '"/>' +
+        '<circle cx="85" cy="27" r="5" fill="' + cR + '"/>' +
+        (hasInt ? '<circle cx="156" cy="17" r="5.5" fill="' + cEnd + '"/>' : '<rect x="132" y="10" width="42" height="14" rx="7" fill="var(--surface-lift)" stroke="' + cEnd + '" stroke-width="1.2"/><text x="153" y="20" text-anchor="middle" font-size="9" fill="' + cEnd + '">' + (state.raceWinner ? "已选" : "择优") + '</text>') +
+      '</svg>';
+    }
+
+    function renderCollabWorkbench() {
+      const g = getCollabGroup();
+      const closed = !!state.closedIds[g.id];
+      const dotCls = closed ? "idle" : (g.status === "needs_you" ? "warn" : (g.status === "running" ? "active" : ""));
+      const summary = closed
+        ? "协作组已结项 并清理全部临时工作树"
+        : '<strong>1 个协作组</strong>  <span style="color:' + (g.status === "completed" ? "var(--success)" : (g.status === "needs_you" ? "var(--warning)" : "var(--accent)")) + '">' + g.progressText + '</span>';
+
+      let h = '<div class="workbench-wrap">' +
+        '<button class="wb-trigger" aria-expanded="' + state.wbOpen + '" onclick="state.wbOpen=!state.wbOpen;render()">' +
+          '<div class="wb-left"><span class="orbit-dot ' + dotCls + '"><span class="core"></span></span><span>' + summary + '</span></div>' +
+          '<span>' + (state.wbOpen ? '收起' : '工作台') + '</span>' +
+        '</button>';
+
+      if (state.wbOpen) {
+        h += '<div class="wb-panel">';
+        if (closed) {
+          h += '<div class="wb-sub" style="padding:8px 4px">该协作组已合回 main，所有临时分支与工作树均已回收；下方对话流已沉淀单行归档。</div>';
+        } else {
+          const badgeCls = g.status === "completed" ? "ok" : (g.status === "needs_you" ? "warn" : "");
+          const badgeTxt = g.status === "completed" ? "待合回" : (g.status === "needs_you" ? "待拍板" : "协作中");
+          h += '<div class="wb-group">多 Agent 协作组（单卡聚合  对话流零重复大卡）</div>';
+          h += '<div class="wb-item">' +
+            '<div class="wb-item-top">' +
+              '<div><div class="wb-title"><span class="origin-tag">' + g.modeLabel + '</span>' + g.title + '</div><div class="wb-sub">' + g.progressText + '</div></div>' +
+              '<span class="state-tag ' + badgeCls + '">' + badgeTxt + '</span>' +
+            '</div>' +
+            '<button class="collab-mini-btn" onclick="state.sheet=\'collab\';render()">' +
+              renderMiniTopologySvg(g) +
+              '<span style="font-size:12px;font-weight:600;color:var(--accent);flex-shrink:0">拓扑画布</span>' +
+            '</button>' +
+            '<div class="actions-row">';
+          if (g.status === "completed") {
+            h += '<button class="neu-btn filled small" onclick="settleCollabGroup()"><span>合回 main 并全组清场</span></button>';
+          } else if (g.mode !== "race") {
+            h += '<button class="neu-btn primary small" onclick="advanceCollab()"><span>' + (g.mode === "dag" ? "模拟并行完成并汇聚" : "模拟第 2 轮审查通过") + '</span></button>';
+          }
+          h += '<button class="neu-btn small" onclick="state.sheet=\'collab\';render()"><span>打开拓扑画布</span></button>' +
+            '</div>' +
+          '</div>';
+        }
+        h += '</div>';
+      }
+      h += '</div>';
+      return h;
+    }
+
+    function renderCollabCanvasSheet() {
+      const g = getCollabGroup();
+      const byId = {};
+      g.nodes.forEach(n => { byId[n.id] = n; });
+      const sel = byId[state.selectedNodeId] || g.nodes[0];
+      const svgH = g.mode === "review_loop" ? 176 : (g.mode === "race" ? 186 : 264);
+
+      let edgesSvg = g.edges.map(e => {
+        const a = byId[e.from], b = byId[e.to];
+        if (!a || !b) return "";
+        const stroke = e.active ? "var(--accent)" : "var(--hairline)";
+        const cls = e.active ? ' class="topo-edge-flow"' : '';
+        if (g.mode === "review_loop") {
+          return '<line x1="' + (a.x + 44) + '" y1="' + a.y + '" x2="' + (b.x - 44) + '" y2="' + b.y + '" stroke="' + stroke + '" stroke-width="2"' + cls + '/>';
+        }
+        const midY = (a.y + b.y) / 2;
+        return '<path d="M ' + a.x + ' ' + (a.y + 22) + ' C ' + a.x + ' ' + midY + ', ' + b.x + ' ' + midY + ', ' + b.x + ' ' + (b.y - 22) + '" stroke="' + stroke + '" stroke-width="2" fill="none"' + cls + '/>';
+      }).join("");
+
+      if (g.loopEdge) {
+        const a = byId[g.loopEdge.from], b = byId[g.loopEdge.to];
+        const stroke = g.loopEdge.active ? "var(--warning)" : "var(--success)";
+        edgesSvg += '<path d="M ' + a.x + ' ' + (a.y + 24) + ' Q ' + ((a.x + b.x) / 2) + ' ' + (a.y + 76) + ' ' + b.x + ' ' + (b.y + 24) + '" stroke="' + stroke + '" stroke-width="2" fill="none"' + (g.loopEdge.active ? ' class="topo-edge-flow"' : '') + '/>' +
+          '<rect x="86" y="136" width="98" height="22" rx="11" fill="var(--surface-top)" stroke="' + stroke + '" stroke-width="1.2"/>' +
+          '<text x="135" y="151" text-anchor="middle" font-size="11" font-weight="600" fill="' + stroke + '">' + g.loopEdge.label + '</text>';
+      }
+
+      let nodesSvg = g.nodes.map(n => {
+        const isSel = n.id === sel.id;
+        const col = nodeStatusColor(n.status);
+        const w = g.mode === "review_loop" ? 88 : 96;
+        const h = 44;
+        const rx = n.x - w / 2;
+        const ry = n.y - h / 2;
+        const opacity = n.status === "skipped" ? "0.45" : "1";
+        return '<g class="topo-node" opacity="' + opacity + '" onclick="state.selectedNodeId=\'' + n.id + '\';render()">' +
+          '<rect x="' + rx + '" y="' + ry + '" width="' + w + '" height="' + h + '" rx="14" fill="var(--surface-top)" stroke="' + (isSel ? 'var(--accent)' : col) + '" stroke-width="' + (isSel ? '2.4' : '1.4') + '"/>' +
+          '<circle cx="' + (rx + 12) + '" cy="' + (ry + 15) + '" r="4" fill="' + col + '"/>' +
+          '<text x="' + (rx + 21) + '" y="' + (ry + 19) + '" font-size="12" font-weight="600" fill="var(--ink)">' + n.label + '</text>' +
+          '<text x="' + (rx + 12) + '" y="' + (ry + 35) + '" font-size="11" fill="var(--ink-muted)">' + n.engine + '  ' + nodeStatusLabel(n.status) + '</text>' +
+        '</g>';
+      }).join("");
+
+      const statusCls = sel.status === "completed" ? "ok" : (sel.status === "needs_you" ? "warn" : (sel.status === "running" ? "accent" : ""));
+
+      let actions = '<button class="neu-btn small" onclick="openOriginSession(\'tA\')"><span>打开原会话</span></button>';
+      if (g.mode === "race" && sel.id !== "n_r0" && !state.raceWinner) {
+        actions = '<button class="neu-btn filled small" onclick="pickRaceWinner(\'' + sel.id + '\')"><span>采用此方案并清场其余分支</span></button>' + actions;
+      } else if (g.status === "completed") {
+        actions = '<button class="neu-btn filled small" onclick="settleCollabGroup()"><span>合回 main 并全组清场</span></button>' + actions;
+      } else if (g.mode !== "race") {
+        actions = '<button class="neu-btn primary small" onclick="advanceCollab()"><span>' + (g.mode === "dag" ? "模拟推进至汇聚完成" : "模拟本轮审查通过") + '</span></button>' + actions;
+      }
+
+      return '<div class="scrim center-modal" onclick="state.sheet=null;render()"><div class="canvas-sheet" onclick="event.stopPropagation()">' +
+        '<div class="sheet-head"><span>协作拓扑画布</span><button class="neu-btn flat small" onclick="state.sheet=null;render()"><span>关闭</span></button></div>' +
+        '<div class="wb-sub">' + g.modeLabel + '  ' + g.title + '（点选任意节点查看分支、交接包并直达原会话）</div>' +
+        '<div class="topo-svg-box">' +
+          '<svg class="topo-svg" viewBox="0 0 360 ' + svgH + '" fill="none">' + edgesSvg + nodesSvg + '</svg>' +
+        '</div>' +
+        '<div class="inspector-card">' +
+          '<div class="wb-item-top">' +
+            '<div class="wb-title">' + sel.label + '  ' + sel.engine + '</div>' +
+            '<span class="meta-pill ' + statusCls + '">' + nodeStatusLabel(sel.status) + '</span>' +
+          '</div>' +
+          '<div class="inspector-meta">' +
+            '<span class="meta-pill">角色 ' + sel.role + '</span>' +
+            '<span class="meta-pill">工作树 ' + sel.branch + '</span>' +
+            '<span class="meta-pill">' + sel.diff + '</span>' +
+          '</div>' +
+          '<div class="mono-well">共享交接包：' + sel.summary + '</div>' +
+          '<div class="actions-row">' + actions + '</div>' +
+        '</div>' +
+      '</div></div>';
+    }
+
+    function botMascot(size) {
+      return '<svg width="' + size + '" height="' + size + '" viewBox="0 0 48 48" fill="none">' +
+        '<defs><linearGradient id="cb" x1="0" y1="0" x2="0" y2="1">' +
+          '<stop offset="0%" stop-color="var(--bot-top)"/>' +
+          '<stop offset="100%" stop-color="var(--bot-bottom)"/>' +
+        '</linearGradient></defs>' +
+        '<ellipse cx="24" cy="43" rx="11" ry="1.8" fill="var(--shade)" opacity="0.35"/>' +
+        '<line x1="24" y1="7" x2="24" y2="13" stroke="var(--bot-border)" stroke-width="2.2" stroke-linecap="round"/>' +
+        '<circle cx="24" cy="6.5" r="2.4" fill="var(--accent)"/>' +
+        '<rect x="7" y="13" width="34" height="26" rx="10" fill="url(#cb)" stroke="var(--bot-border)" stroke-width="1.4"/>' +
+        '<rect x="11.5" y="18" width="25" height="15" rx="6" fill="var(--bot-screen)"/>' +
+        '<rect x="17" y="22.5" width="3.8" height="6" rx="1.9" fill="var(--bot-eye)"/>' +
+        '<rect x="27.2" y="22.5" width="3.8" height="6" rx="1.9" fill="var(--bot-eye)"/>' +
+      '</svg>';
+    }
+
+    function getActiveWorkbenchItems() {
+      if (state.scene === "relay") {
+        const items = [
+          {
+            id: "r1",
+            origin: "spawned",
+            originLabel: "跨引擎串联",
+            title: "host.bot.v2 协议改造",
+            worker: "Claude 审阅中",
+            status: "running",
+            detail: "第 2 步 共 3 步（Codex 已写完单测，Claude 审阅后自动盯构建）",
+            steps: [
+              { label: "Codex 协议与单测", time: "4m12s", state: "done" },
+              { label: "Claude 兼容性审阅", time: "进行中", state: "run" },
+              { label: "全量构建守卫", time: "排队中", state: "idle" }
+            ]
+          },
+          {
+            id: "r2",
+            origin: "spawned",
+            originLabel: "派单工作树",
+            title: "重构鉴权令牌刷新重连逻辑",
+            worker: state.swapped ? "Claude 接棒" : "Codex 限流",
+            status: state.swapped ? "running" : "quota",
+            detail: state.swapped
+              ? "Claude 已在同一工作树读取前序 3 处改动，继续补齐边界用例"
+              : "Codex 触发每小时配额上限，工作树改动完整保留，可直接换将"
+          }
+        ];
+        return items.filter(x => !state.closedIds[x.id]);
+      }
+
+      const t = state.stageIdx;
+      const list = [
+        {
+          id: "tA",
+          origin: "spawned",
+          originLabel: "派单工作树",
+          title: "修复 iOS 底部安全区遮挡" + (state.reworkRound > 1 ? " 第 " + state.reworkRound + " 轮" : ""),
+          worker: "Codex",
+          where: "bot/ios-inset",
+          status: t === 0 ? "running" : "review",
+          detail: t === 0
+            ? "正在运行 SwiftPM 单测 6/12"
+            : (state.reworkRound > 1 ? "返工完工 (+41 / -11) 横屏边距已补齐" : "09:18 完工 (+28 / -9) 单测通过")
+        },
+        {
+          id: "tB",
+          origin: "watched",
+          originLabel: "盯梢会话",
+          title: "排查 Relay 重连耗时抖动",
+          worker: "Claude",
+          where: "电脑主目录会话",
+          status: t <= 1 ? "running" : (t === 2 ? "needs_you" : "watch_done"),
+          detail: t <= 1
+            ? "盯梢中 正在采样 QUIC 握手日志"
+            : (t === 2 ? "09:24 原会话等待确认：执行线上只读拨测脚本" : "09:31 盯梢完工：已定位重连退避阈值偏小，原会话已给补丁")
+        },
+        {
+          id: "tC",
+          origin: "watched",
+          originLabel: "盯梢会话",
+          title: "跑桌面端双屏阴影 CTest 回归",
+          worker: "Codex",
+          where: "电脑终端会话",
+          status: t < 3 ? "running" : "watch_done",
+          detail: t === 0 ? "盯梢中 编译测试目标" : (t <= 2 ? "盯梢中 CTest 7/10" : "09:40 盯梢完工：10 项测试全绿，无帧率回退")
+        }
+      ];
+      if (state.watchedExternalAdded) {
+        list.push({
+          id: "ext1",
+          origin: "watched",
+          originLabel: "盯梢会话",
+          title: "orbis-cli 清理旧日志脚本",
+          worker: "Codex",
+          where: "电脑终端会话",
+          status: "running",
+          detail: "刚加入盯梢，遇阻或跑完将直接通知"
+        });
+      }
+      return list.filter(x => !state.closedIds[x.id]);
+    }
+
+    function setScene(id) {
+      state.scene = id;
+      state.sheet = null;
+      state.toast = "";
+      state.noModel = false;
+      state.wbOpen = (id === "collab" || id === "staggered" || id === "relay");
+      render();
+    }
+
+    function setOb(ob) {
+      state.ob = ob;
+      document.documentElement.setAttribute("data-ob", ob);
+      render();
+    }
+
+    function setStage(idx) {
+      state.stageIdx = idx;
+      state.closedIds = {};
+      state.settledLog = [];
+      state.toast = "";
+      state.wbOpen = (idx === 1 || idx === 3);
+      render();
+    }
+
+    function settleItem(id) {
+      const item = getActiveWorkbenchItems().find(x => x.id === id);
+      if (!item) return;
+      state.closedIds[id] = true;
+      state.sheet = null;
+      const summary = item.origin === "spawned"
+        ? "已合回 main 并清理工作树"
+        : "已知晓结项（电脑原会话保留）";
+      state.settledLog.push({
+        id: item.id,
+        originLabel: item.originLabel,
+        title: item.title,
+        summary: summary
+      });
+      state.toast = summary + " " + item.title;
+      render();
+    }
+
+    function startRework() {
+      state.reworkRound += 1;
+      state.sheet = null;
+      state.extraChat.push({ role: "user", text: "横屏下底部还差 8pt 间距，在原分支再补一下" });
+      state.extraChat.push({ role: "bot", text: "已退回原工作树发起第 " + state.reworkRound + " 轮返工，进度仍在上方工作台里更新。" });
+      render();
+    }
+
+    const ALL_HOST_SESSIONS = [
+      { id: "tA", title: "修复 iOS 底部安全区遮挡", worker: "Codex", where: "orbis / bot/ios-inset", status: "单测通过 (+28 / -9)", log: "$ swift test --filter OrbisBotTests\nTest Suite All tests passed (12/12).\n已调整底部输入安全区边距。" },
+      { id: "tB", title: "排查 Relay 重连耗时抖动", worker: "Claude", where: "orbis-relay / main", status: "已定位退避阈值", log: "分析 QUIC 握手日志完成：重连退避上限 32s 偏高，建议收敛至 8s 并保留抖动窗口。" },
+      { id: "tC", title: "跑桌面端双屏阴影 CTest 回归", worker: "Codex", where: "orbis / main", status: "CTest 10/10 全绿", log: "$ ctest --output-on-failure\n100% tests passed, 0 tests failed out of 10." },
+      { id: "ext1", title: "orbis-cli 清理旧日志脚本", worker: "Codex", where: "orbis / scripts", status: "电脑端空闲", log: "等待新的终端指令。" }
+    ];
+
+    function setAppMode(mode) {
+      state.appMode = mode;
+      state.directSession = null;
+      state.sheet = null;
+      state.toast = "";
+      render();
+    }
+
+    function openOriginSession(id) {
+      const found = ALL_HOST_SESSIONS.find(x => x.id === id) || ALL_HOST_SESSIONS[0];
+      state.directSession = found;
+      state.sheet = null;
+      render();
+    }
+
+    function closeDirectSession() {
+      state.directSession = null;
+      render();
+    }
+
+    function sendMsg() {
+      const t = state.input.trim();
+      if (!t || state.noModel) return;
+      state.extraChat.push({ role: "user", text: t });
+      state.extraChat.push({ role: "bot", text: "收到，已挂入上方工作台推进，完成后你可以直接在顶部过目，不用回来翻聊天记录。" });
+      state.input = "";
+      render();
+    }
+
+    function renderLock() {
+      return '<div class="lockscreen">' +
+        '<div class="island">' +
+          '<span>Orbis 总管</span>' +
+          '<span style="color:#84d6b3">2 项运行 1 项待过目</span>' +
+        '</div>' +
+        '<div class="clock">' +
+          '<div class="clock-time">09:42</div>' +
+          '<div class="clock-date">12月4日 星期五</div>' +
+        '</div>' +
+        '<div class="push-stack">' +
+          '<button class="push-card" onclick="state.stageIdx=2;state.wbOpen=false;setScene(\'staggered\')">' +
+            '<div style="display:flex;justify-content:space-between;font-size:12px">' +
+              '<span style="color:var(--warning);font-weight:600">Orbis Bot 盯梢会话待拍板</span>' +
+              '<span style="color:var(--ink-faint)">刚刚</span>' +
+            '</div>' +
+            '<div style="font-size:15px;font-weight:600">Claude 请求执行线上只读拨测脚本</div>' +
+            '<div style="font-size:13px;color:var(--ink-muted)">点开直达底部拍板坞</div>' +
+          '</button>' +
+          '<button class="push-card" onclick="state.stageIdx=3;state.wbOpen=true;setScene(\'staggered\')">' +
+            '<div style="display:flex;justify-content:space-between;font-size:12px">' +
+              '<span style="color:var(--success);font-weight:600">Orbis Bot 3 项已跑完</span>' +
+              '<span style="color:var(--ink-faint)">2 分钟前</span>' +
+            '</div>' +
+            '<div style="font-size:15px;font-weight:600">1 项派单待合回 2 项盯梢待过目</div>' +
+            '<div style="font-size:13px;color:var(--ink-muted)">点开直达顶部工作台集中处理</div>' +
+          '</button>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderShare() {
+      return '<div class="share-view">' +
+        '<div class="shot-box">' +
+          '<div style="font-size:15px;font-weight:600;color:var(--ink);margin-bottom:4px">IMG_4821.PNG</div>' +
+          '<div>深色模式下次级按钮文字对比度不足</div>' +
+        '</div>' +
+        '<div class="share-card">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between">' +
+            '<div style="display:flex;align-items:center;gap:10px">' +
+              botMascot(38) +
+              '<div>' +
+                '<div class="wb-title">交给 Orbis Bot 处理</div>' +
+                '<div class="wb-sub">自动选派引擎并原样透传截屏</div>' +
+              '</div>' +
+            '</div>' +
+            '<span class="state-tag">默认</span>' +
+          '</div>' +
+          '<div class="composer">' +
+            '<input value="深色模式下按钮文字看不清，帮我修一下" readonly />' +
+          '</div>' +
+          '<button class="neu-btn filled" style="width:100%" onclick="state.extraChat=[{role:\'user\',text:\'深色模式下按钮文字看不清，帮我修一下\',attach:\'IMG_4821.PNG 已透传给工人\'},{role:\'bot\',text:\'收到截屏。我已在上方工作台派 Codex 处理深色按钮对比度，修完后你直接在顶部验收。\'}];state.stageIdx=0;state.wbOpen=false;setScene(\'staggered\')"><span>发送给总管</span></button>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderWorkbench() {
+      if (state.scene === "collab") {
+        return renderCollabWorkbench();
+      }
+      const items = getActiveWorkbenchItems();
+      const ready = items.filter(x => x.status === "review" || x.status === "watch_done");
+      const active = items.filter(x => x.status === "running" || x.status === "needs_you" || x.status === "quota");
+
+      let summary = "";
+      if (items.length === 0) {
+        summary = "工作台已清空 所有事项均已结项";
+      } else {
+        if (active.length > 0) summary += "<strong>" + active.length + " 项进行中</strong> ";
+        if (ready.length > 0) summary += '<strong style="color:var(--success)">' + ready.length + ' 项待你过目</strong>';
+      }
+
+      const dotCls = active.length > 0 ? "active" : (ready.length > 0 ? "" : "idle");
+
+      let h = '<div class="workbench-wrap">' +
+        '<button class="wb-trigger" aria-expanded="' + state.wbOpen + '" onclick="state.wbOpen=!state.wbOpen;render()">' +
+          '<div class="wb-left"><span class="orbit-dot ' + dotCls + '"><span class="core"></span></span><span>' + summary + '</span></div>' +
+          '<span>' + (state.wbOpen ? '收起' : '工作台') + '</span>' +
+        '</button>';
+
+      if (state.wbOpen) {
+        h += '<div class="wb-panel">';
+        if (ready.length > 0) {
+          h += '<div class="wb-group">已完工 待你过目（结项后移入下方对话归档）</div>';
+          ready.forEach(tk => {
+            const btns = tk.origin === "spawned"
+              ? '<button class="neu-btn filled small" onclick="settleItem(\'' + tk.id + '\')"><span>合回 main</span></button>' +
+                '<button class="neu-btn small" onclick="state.diffTaskId=\'' + tk.id + '\';state.sheet=\'diff\';render()"><span>查看 Diff</span></button>'
+              : '<button class="neu-btn filled small" onclick="settleItem(\'' + tk.id + '\')"><span>知晓结项</span></button>' +
+                '<button class="neu-btn small" onclick="openOriginSession(\'' + tk.id + '\')"><span>打开原会话</span></button>';
+            h += '<div class="wb-item">' +
+              '<div class="wb-item-top">' +
+                '<div><div class="wb-title"><span class="origin-tag">' + tk.originLabel + '</span>' + tk.title + '</div><div class="wb-sub">' + tk.detail + '</div></div>' +
+                '<span class="state-tag ok">' + (tk.origin === "spawned" ? "待合回" : "已跑完") + '</span>' +
+              '</div>' +
+              '<div class="actions-row">' + btns + '</div>' +
+            '</div>';
+          });
+        }
+
+        if (active.length > 0) {
+          h += '<div class="wb-group">在途施工与盯梢</div>';
+          active.forEach(tk => {
+            let extra = "";
+            if (tk.steps) {
+              extra += '<div class="steps-mini">' + tk.steps.map(st =>
+                '<div class="step-line' + (st.state === "run" ? " now" : "") + '"><div class="step-left"><span class="orbit-dot ' + (st.state === "run" ? "active" : (st.state === "idle" ? "idle" : "")) + '"><span class="core"></span></span><span>' + st.label + '</span></div><span>' + st.time + '</span></div>'
+              ).join("") + '</div>';
+            }
+            if (tk.status === "quota") {
+              extra += '<div class="actions-row">' +
+                '<button class="neu-btn filled small" onclick="state.swapped=true;state.toast=\'已在原工作树无缝切换 Claude 接棒\';render()"><span>原工作树换 Claude 接棒</span></button>' +
+              '</div>';
+            }
+            h += '<div class="wb-item">' +
+              '<div class="wb-item-top">' +
+                '<div><div class="wb-title"><span class="origin-tag">' + tk.originLabel + '</span>' + tk.title + '</div><div class="wb-sub">' + tk.detail + '</div></div>' +
+                '<span class="state-tag ' + (tk.status === "needs_you" || tk.status === "quota" ? "warn" : "") + '">' +
+                  (tk.status === "needs_you" ? "待拍板" : (tk.status === "quota" ? "限流" : (tk.origin === "watched" ? "盯梢中" : "施工中"))) +
+                '</span>' +
+              '</div>' +
+              extra +
+            '</div>';
+          });
+        }
+
+        if (state.scene === "staggered" && !state.watchedExternalAdded) {
+          h += '<div class="wb-group">电脑其他运行会话</div>';
+          state.unwatchedExternal.forEach(ex => {
+            h += '<div class="wb-item">' +
+              '<div class="wb-item-top">' +
+                '<div><div class="wb-title">' + ex.title + '</div><div class="wb-sub">' + ex.sub + '</div></div>' +
+                '<button class="neu-btn small" onclick="state.watchedExternalAdded=true;state.toast=\'已加入顶部工作台盯梢，不打扰对话流\';render()"><span>让 Bot 盯着</span></button>' +
+              '</div>' +
+            '</div>';
+          });
+        }
+
+        if (items.length === 0 && state.watchedExternalAdded) {
+          h += '<div class="wb-sub" style="padding:8px 4px">全部事项已结项并沉淀至下方对话归档。</div>';
+        }
+        h += '</div>';
+      }
+
+      h += '</div>';
+      return h;
+    }
+
+    function renderStream() {
+      let body = "";
+
+      if (state.scene === "collab") {
+        if (state.collabMode === "dag") {
+          body += '<div class="msg-user">把协作协议、iOS 拓扑视图和 Android 视图拆给三个 Agent 并行做，全部跑通后再自动合入做一次回归</div>';
+          body += '<div class="msg-bot">已建成并行分治协作组并挂入上方工作台。协议与 Android 两个分支已经绿灯，Claude 正在补 iOS 视图；点顶部微缩拓扑条可以随时打开完整画布查看连线与交接包。</div>';
+        } else if (state.collabMode === "review_loop") {
+          body += '<div class="msg-user">让 Codex 修 QUIC 重连防抖，Claude 在同一工作树只读审查，有问题自动打回，最多 3 轮</div>';
+          body += '<div class="msg-bot">已启动编码审查闭环。第 1 轮 Claude 发现断网重入竞态并已自动打回，目前正在第 2 轮修订；达到上限或通过验收都会直接在顶部工作台与底部拍板坞提示你。</div>';
+        } else {
+          body += '<div class="msg-user">桌面端深色阴影卡顿比较棘手，让 Codex、Claude 和 Pi 各自隔离分支赛马解一下，跑完给我对比择优</div>';
+          body += '<div class="msg-bot">3 路隔离工作树都已跑完。你可以直接在底部拍板坞一键采纳胜出方案，或点开顶部拓扑画布逐个对比 Diff 与单测；选定后其余落选分支会自动清理。</div>';
+        }
+      } else if (state.scene === "staggered") {
+        body += '<div class="msg-user">帮我修一下 iOS 底部安全区；另外电脑上那两个 Claude 和 Codex 会话你也帮我盯着点</div>';
+        body += '<div class="msg-bot">好，3 件事都挂在上方工作台里了。下面对话流不插重复卡片，哪件先跑完你直接在上面过目结项。</div>';
+        if (state.stageIdx >= 2) {
+          body += '<div class="msg-user">下午发版前再提醒我核对一下版本号</div>';
+          body += '<div class="msg-bot">记下了。就算我们继续聊很多屏，未过目的派单和盯梢都留在顶部工作台，结项后才会在这里落一行归档记录。</div>';
+        }
+      } else if (state.scene === "relay") {
+        body += '<div class="msg-user">把协议改造按 Codex 写完、Claude 审阅、再盯全量构建串起来；鉴权刷新那个也一起跑</div>';
+        body += '<div class="msg-bot">已安排进上方工作台。Codex 刚在鉴权任务遇到配额上限，工作树改动完整保留，你可以在顶部直接一键换 Claude 接棒。</div>';
+      } else if (state.scene === "memory") {
+        body += '<div class="msg-user">记住：这个仓库跑测试一律加 --bail，不要动 Cargo.lock</div>';
+        body += '<div class="mem-well">' +
+          '<div class="mem-head">' +
+            '<span>' + (state.memRevoked ? '已撤回该条规矩' : '已记入仓库长期规矩') + '</span>' +
+            '<div style="display:flex;gap:4px">' +
+              '<button class="neu-btn flat small" onclick="state.memExpanded=!state.memExpanded;render()"><span>' + (state.memExpanded ? '收起' : '查看') + '</span></button>' +
+              '<button class="neu-btn flat small danger" onclick="state.memRevoked=!state.memRevoked;render()"><span>' + (state.memRevoked ? '恢复' : '撤回') + '</span></button>' +
+            '</div>' +
+          '</div>' +
+          (state.memExpanded ? '<div class="mono-well">[orbis] 运行单测默认附带 --bail；禁止自动修改 Cargo.lock</div>' : '') +
+        '</div>';
+        body += '<div class="msg-bot">如果暂未配置推理模型，下面输入会提示一键复用电脑已登录凭证，但顶部工作台的盯梢与底部拍板仍然零门槛可用。</div>';
+        body += '<div class="actions-row"><button class="neu-btn primary small" onclick="state.noModel=!state.noModel;render()"><span>' + (state.noModel ? '恢复已配模型态' : '切换未配模型降级态') + '</span></button></div>';
+      }
+
+      /* Single-line settled archive rows ONLY after user closes tasks in Top Workbench */
+      state.settledLog.forEach(entry => {
+        body += '<div class="settled-line">' +
+          '<div class="settled-left">' +
+            '<span class="state-tag ok">已结项</span>' +
+            '<span class="settled-title">' + entry.title + '</span>' +
+          '</div>' +
+          '<span style="font-size:12px;color:var(--ink-faint);flex-shrink:0">' + entry.originLabel + '</span>' +
+        '</div>';
+      });
+
+      state.extraChat.forEach(m => {
+        if (m.role === "user") {
+          body += '<div class="msg-user">' + m.text + (m.attach ? '<div class="attach-note">' + m.attach + '</div>' : '') + '</div>';
+        } else {
+          body += '<div class="msg-bot">' + m.text + '</div>';
+        }
+      });
+
+      if (state.toast) {
+        body += '<div class="toast-inline">' + state.toast + '</div>';
+      }
+
+      return body;
+    }
+
+    function renderDirectSession() {
+      const s = state.directSession;
+      const backLabel = state.appMode === "bot" ? "返回总管" : "返回列表";
+      return '<div class="drill-bar">' +
+        '<button class="neu-btn flat small" onclick="closeDirectSession()"><span>' + backLabel + '</span></button>' +
+        '<div style="min-width:0;text-align:center;flex:1">' +
+          '<div class="wb-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + s.title + '</div>' +
+          '<div class="wb-sub">' + s.worker + ' ' + s.where + '</div>' +
+        '</div>' +
+        '<span class="state-tag">' + (state.appMode === "bot" ? "底层透视" : "直连") + '</span>' +
+      '</div>' +
+      '<div class="drill-body">' +
+        '<div class="wb-sub">' + (state.appMode === "bot"
+          ? "你正从 Bot 模式深藏入口查看底层原会话；推送与汇总仍由总管统一归口。"
+          : "普通直连会话模式：通知与审批直接归属当前会话。") + '</div>' +
+        '<div class="mono-well">' + s.log + '</div>' +
+        '<div class="msg-bot">当前状态：' + s.status + '。如需临时手操可直接在此输入，退回后继续由总管值守。</div>' +
+      '</div>' +
+      '<div class="composer-area">' +
+        '<div class="composer">' +
+          '<input placeholder="向 ' + s.worker + ' 原会话直接发送消息" />' +
+          '<button class="neu-icon" onclick="closeDirectSession()" aria-label="返回"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>' +
+        '</div>' +
+      '</div>';
+    }
+
+    function renderClassicMode() {
+      let h = '<div class="topbar">' +
+        '<div class="identity">' +
+          '<div class="id-text">' +
+            '<div class="id-title"><span>会话</span><span class="orbit-dot active"><span class="core"></span></span></div>' +
+            '<div class="id-sub">普通模式 通知直达各原会话</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="top-right">' +
+          '<button class="neu-btn primary small" onclick="setAppMode(\'bot\')"><span>切到 Bot 模式</span></button>' +
+          '<button class="neu-icon" onclick="state.sheet=\'settings\';render()" aria-label="设置">' +
+            '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>' +
+          '</button>' +
+        '</div>' +
+      '</div>';
+
+      h += '<div class="classic-list">';
+      ALL_HOST_SESSIONS.forEach(s => {
+        h += '<button class="classic-card" onclick="openOriginSession(\'' + s.id + '\')">' +
+          '<div class="wb-title">' + s.title + '</div>' +
+          '<div class="classic-row"><span>' + s.where + '</span></div>' +
+          '<div class="classic-row"><span style="color:var(--ink-muted)">' + s.worker + '</span><span style="color:var(--success)">' + s.status + '</span></div>' +
+        '</button>';
+      });
+      h += '</div>';
+
+      h += '<div class="classic-tabbar">' +
+        '<button class="neu-btn small" aria-pressed="true"><span>聊天</span></button>' +
+        '<button class="neu-btn flat small" onclick="state.toast=\'普通模式下保留原有供应商双圈页\';render()"><span>供应商</span></button>' +
+        '<button class="neu-btn flat small" onclick="state.sheet=\'settings\';render()"><span>设置</span></button>' +
+      '</div>';
+
+      if (state.sheet === "settings") {
+        h += renderSettingsSheet();
+      }
+      return h;
+    }
+
+    function renderSettingsSheet() {
+      return '<div class="scrim" onclick="state.sheet=null;render()"><div class="sheet" onclick="event.stopPropagation()">' +
+        '<div class="sheet-head"><span>模式与总管设置</span><button class="neu-btn flat small" onclick="state.sheet=null;render()"><span>完成</span></button></div>' +
+        '<div class="wb-group">使用模式（底层会话数据完全共用，随时无损互切）</div>' +
+        '<button class="sheet-row" aria-checked="' + (state.appMode === "bot") + '" onclick="setAppMode(\'bot\')">' +
+          '<div><div style="font-size:15px;font-weight:600">Bot 模式</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">首屏直达总管，推送全量归口，普通会话收入二级入口</div></div>' +
+          (state.appMode === "bot" ? '<span class="state-tag">当前</span>' : '') +
+        '</button>' +
+        '<button class="sheet-row" aria-checked="' + (state.appMode === "classic") + '" onclick="setAppMode(\'classic\')">' +
+          '<div><div style="font-size:15px;font-weight:600">普通聊天模式</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">经典多会话首页，直连各编码 Agent，通知归属原会话</div></div>' +
+          (state.appMode === "classic" ? '<span class="state-tag">当前</span>' : '') +
+        '</button>' +
+        (state.appMode === "bot"
+          ? '<div class="wb-group">深藏底层入口</div>' +
+            '<button class="sheet-row" onclick="state.sheet=\'all-sessions\';render()">' +
+              '<div><div style="font-size:15px;font-weight:600">电脑全部会话（底层直连）</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">按需钻入任意编码 Agent 原始终端，平时不占主导航</div></div>' +
+              '<span class="state-tag">' + ALL_HOST_SESSIONS.length + ' 项</span>' +
+            '</button>'
+          : '') +
+        '<div class="wb-group">总管运行状态</div>' +
+        '<div class="sheet-row"><div><div style="font-size:15px;font-weight:600">总管推理模型</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">自动跟随电脑已登录凭证</div></div><span class="state-tag ok">自动</span></div>' +
+        '<div class="sheet-row"><div><div style="font-size:15px;font-weight:600">合盖防休眠守卫</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">在途任务自动持锁</div></div><span class="state-tag ok">已开启</span></div>' +
+      '</div></div>';
+    }
+
+    function renderAllSessionsSheet() {
+      let rows = ALL_HOST_SESSIONS.map(s =>
+        '<button class="sheet-row" onclick="openOriginSession(\'' + s.id + '\')">' +
+          '<div><div style="font-size:14px;font-weight:600">' + s.title + '</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">' + s.worker + ' ' + s.where + '</div></div>' +
+          '<span class="state-tag">进入</span>' +
+        '</button>'
+      ).join("");
+      return '<div class="scrim" onclick="state.sheet=null;render()"><div class="sheet" onclick="event.stopPropagation()">' +
+        '<div class="sheet-head"><span>电脑全部会话</span><button class="neu-btn flat small" onclick="state.sheet=\'settings\';render()"><span>返回</span></button></div>' +
+        rows +
+      '</div></div>';
+    }
+
+    function renderMain() {
+      const perm = PERMS[state.permIdx];
+      const activeCount = getActiveWorkbenchItems().length;
+
+      let h = '<div class="topbar">' +
+        '<div class="identity">' +
+          botMascot(40) +
+          '<div class="id-text">' +
+            '<div class="id-title"><span>Orbis Bot</span><span class="orbit-dot' + (state.noModel ? ' warn' : (activeCount > 0 ? ' active' : ' idle')) + '"><span class="core"></span></span></div>' +
+            '<div class="id-sub">' + (state.noModel ? '电脑在线 仅守卫模式' : '电脑在线') + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="top-right">' +
+          '<button class="neu-btn small" onclick="state.sheet=\'perm\';render()"><span>' + perm.label + '</span></button>' +
+          '<button class="neu-icon" onclick="state.sheet=\'settings\';render()" aria-label="设置">' +
+            '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>' +
+          '</button>' +
+        '</div>' +
+      '</div>';
+
+      if (state.scene === "staggered") {
+        const stages = [
+          { t: "09:10", l: "1派单 2盯梢" },
+          { t: "09:18", l: "派单先完工" },
+          { t: "09:26", l: "盯梢卡审批" },
+          { t: "09:40", l: "全部待过目" }
+        ];
+        h += '<div class="time-bar">' + stages.map((st, idx) =>
+          '<button class="time-step' + (state.stageIdx === idx ? ' active' : '') + '" onclick="setStage(' + idx + ')"><div>' + st.t + '</div><div>' + st.l + '</div></button>'
+        ).join("") + '</div>';
+      } else if (state.scene === "collab") {
+        const modes = [
+          { id: "dag", t: "并行分治", l: "扇出扇入 DAG" },
+          { id: "review_loop", t: "审查闭环", l: "有界回环迭代" },
+          { id: "race", t: "同题赛马", l: "三路对比择优" }
+        ];
+        h += '<div class="collab-seg">' + modes.map(m =>
+          '<button class="time-step' + (state.collabMode === m.id ? ' active' : '') + '" onclick="setCollabMode(\'' + m.id + '\')"><div>' + m.t + '</div><div>' + m.l + '</div></button>'
+        ).join("") + '</div>';
+      }
+
+      h += renderWorkbench();
+      h += '<div class="stream">' + renderStream() + '</div>';
+
+      if (state.scene === "staggered" && state.stageIdx === 2) {
+        h += '<div class="dock">' +
+          '<div class="dock-head"><span class="dock-label">盯梢会话待拍板 Claude</span><span class="wb-sub">09:24 原会话阻塞</span></div>' +
+          '<div class="wb-sub">排查 Relay 重连耗时：请求执行线上只读拨测脚本（批准后直接透传回电脑原会话）</div>' +
+          '<div class="actions-row">' +
+            '<button class="neu-btn filled small" onclick="setStage(3)"><span>批准继续（推进到 09:40）</span></button>' +
+            '<button class="neu-btn flat small danger" onclick="state.toast=\'已驳回线上拨测脚本\';render()"><span>驳回</span></button>' +
+          '</div>' +
+        '</div>';
+      } else if (state.scene === "collab" && state.collabMode === "race" && !state.raceWinner && !state.closedIds["cg_race"]) {
+        h += '<div class="dock">' +
+          '<div class="dock-head"><span class="dock-label">同题赛马待你择优</span><span class="wb-sub">3 路独立工作树已完成</span></div>' +
+          '<div class="wb-sub">方案甲 Codex（2m18s  +36/-14 全绿）  方案乙 Claude（3m04s  +58/-29 全绿）  方案丙 Pi（待补 1 用例）</div>' +
+          '<div class="actions-row">' +
+            '<button class="neu-btn filled small" onclick="pickRaceWinner(\'n_r1\')"><span>采用方案甲 Codex</span></button>' +
+            '<button class="neu-btn small" onclick="pickRaceWinner(\'n_r2\')"><span>采用方案乙 Claude</span></button>' +
+            '<button class="neu-btn flat small primary" onclick="state.sheet=\'collab\';render()"><span>画布对比</span></button>' +
+          '</div>' +
+        '</div>';
+      }
+
+      h += '<div class="composer-area">';
+      if (state.noModel) {
+        h += '<div class="degraded-bar">' +
+          '<span>未配置总管模型 顶部工作台与拍板照常可用</span>' +
+          '<button class="neu-btn flat small primary" onclick="state.noModel=false;render()"><span>复用电脑凭证</span></button>' +
+        '</div>';
+      }
+      h += '<div class="composer">' +
+        '<input placeholder="' + (state.noModel ? '复用电脑已登录凭证后即可对话派单' : '交代任务、纠偏或立一条规矩') + '" value="' + state.input.replace(/"/g, '&quot;') + '"' + (state.noModel ? ' disabled' : '') + ' oninput="state.input=this.value" onkeydown="if(event.key===\'Enter\')sendMsg()" />' +
+        '<button class="neu-icon"' + (state.noModel ? ' disabled' : '') + ' onclick="sendMsg()" aria-label="发送">' +
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>' +
+        '</button>' +
+      '</div></div>';
+
+      if (state.sheet === "perm") {
+        h += '<div class="scrim" onclick="state.sheet=null;render()"><div class="sheet" onclick="event.stopPropagation()">' +
+          '<div class="sheet-head"><span>自动代批范围</span><button class="neu-btn flat small" onclick="state.sheet=null;render()"><span>关闭</span></button></div>';
+        PERMS.forEach((p, i) => {
+          h += '<button class="sheet-row" aria-checked="' + (state.permIdx === i) + '" onclick="state.permIdx=' + i + ';state.sheet=null;render()">' +
+            '<div><div style="font-size:15px;font-weight:600">' + p.label + '</div><div style="font-size:12px;color:var(--ink-faint);margin-top:2px">' + p.desc + '</div></div>' +
+            (state.permIdx === i ? '<span class="state-tag">当前</span>' : '') +
+          '</button>';
+        });
+        h += '</div></div>';
+      } else if (state.sheet === "diff") {
+        h += '<div class="scrim" onclick="state.sheet=null;render()"><div class="sheet" onclick="event.stopPropagation()">' +
+          '<div class="sheet-head"><span>OrbisBotViews.swift</span><button class="neu-btn flat small" onclick="state.sheet=null;render()"><span>关闭</span></button></div>' +
+          '<div class="mono-well">@@ -412,6 +412,11 @@ struct OrbisBotSingleStreamView {\n' +
+          '<span class="diff-del">-  .padding(.bottom, 8)</span>\n' +
+          '<span class="diff-add">+  .safeAreaInset(edge: .bottom, spacing: 0) {</span>\n' +
+          '<span class="diff-add">+      BotComposerDock(store: store)</span>\n' +
+          '<span class="diff-add">+  }</span></div>' +
+          '<div class="actions-row">' +
+            '<button class="neu-btn filled small" onclick="settleItem(\'' + state.diffTaskId + '\')"><span>合回 main 并结项</span></button>' +
+            '<button class="neu-btn small" onclick="startRework()"><span>原分支打回返工</span></button>' +
+          '</div>' +
+        '</div></div>';
+      } else if (state.sheet === "collab") {
+        h += renderCollabCanvasSheet();
+      } else if (state.sheet === "settings") {
+        h += renderSettingsSheet();
+      } else if (state.sheet === "all-sessions") {
+        h += renderAllSessionsSheet();
+      }
+
+      return h;
+    }
+
+    function render() {
+      const isDesktop = state.device === "desktop" && state.scene !== "lock" && state.scene !== "share";
+      const tabs = SCENES.map(s =>
+        '<button class="scene-tab' + (state.scene === s.id ? ' active' : '') + '" onclick="setScene(\'' + s.id + '\')">' + s.label + '</button>'
+      ).join("");
+
+      const swatches = [
+        { id: "light", bg: "#e6ebf4", label: "雾蓝浅色" },
+        { id: "dark", bg: "#23262e", label: "雾蓝深色" },
+        { id: "sage-light", bg: "#e0e7df", label: "灰绿浅色" },
+        { id: "sage-dark", bg: "#33393d", label: "灰绿深色" }
+      ].map(sw =>
+        '<button class="swatch' + (state.ob === sw.id ? ' active' : '') + '" style="background:' + sw.bg + '" title="' + sw.label + '" aria-label="' + sw.label + '" onclick="setOb(\'' + sw.id + '\')"></button>'
+      ).join("");
+
+      let inner = "";
+      if (state.directSession) inner = renderDirectSession();
+      else if (state.appMode === "classic") inner = renderClassicMode();
+      else if (state.scene === "lock") inner = renderLock();
+      else if (state.scene === "share") inner = renderShare();
+      else inner = renderMain();
+
+      document.getElementById("app").innerHTML =
+        '<div class="stage">' +
+          '<div class="deck-bar">' +
+            '<div class="scene-strip">' + tabs + '</div>' +
+            '<div class="deck-tools">' +
+              '<div class="mode-switch-bar">' +
+                '<button class="scene-tab' + (state.appMode === "bot" ? ' active' : '') + '" onclick="setAppMode(\'bot\')">Bot 模式</button>' +
+                '<button class="scene-tab' + (state.appMode === "classic" ? ' active' : '') + '" onclick="setAppMode(\'classic\')">普通模式</button>' +
+              '</div>' +
+              '<button class="neu-btn small" aria-pressed="' + (state.device === "mobile") + '" onclick="state.device=\'mobile\';render()"><span>手机</span></button>' +
+              '<button class="neu-btn small" aria-pressed="' + (state.device === "desktop") + '" onclick="state.device=\'desktop\';render()"><span>电脑</span></button>' +
+              '<div class="swatch-tray">' + swatches + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="device' + (isDesktop ? ' desktop' : '') + '">' +
+            '<div class="rail">' +
+              '<div class="rail-head">电脑工作区</div>' +
+              '<div class="rail-item active"><span>Orbis Bot</span><span class="orbit-dot active"><span class="core"></span></span></div>' +
+              '<div class="rail-item"><span>orbis Codex</span><span>运行中</span></div>' +
+              '<div class="rail-item"><span>orbis-relay Claude</span><span>盯守中</span></div>' +
+            '</div>' +
+            '<div class="viewport">' +
+              '<div class="statusbar"><span>09:42</span><span>5G</span></div>' +
+              inner +
+            '</div>' +
+          '</div>' +
+        '</div>';
+    }
+
+    render();
+  </script>
+</body>
+</html>

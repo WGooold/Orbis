@@ -67,6 +67,7 @@ struct ChatView: View {
     @Environment(\.orbisVisualActive) private var visualActive
     @Environment(\.orbisFoldReading) private var foldReading
     @Environment(\.orbisIsBotMainChat) private var isBotMainChat
+    @Environment(\.orbisBotChatIdentity) private var envBotChatIdentity
     let onBack: () -> Void
     let onHistory: () -> Void
     let onDownloads: () -> Void
@@ -80,7 +81,17 @@ struct ChatView: View {
     @State private var composerFocus = ChatComposerFocus()
     @StateObject private var sharedWorkspaceState = SharedWorkspacePresentationState()
     @State private var outerWidth: CGFloat = 390
-    private var accent: Color { OrbisPalette(scheme).agent(model.shell.kind) }
+    private var resolvedBotIdentity: OrbisBotChatIdentity? {
+        envBotChatIdentity ?? resolveBotChatIdentity(
+            runtimeId: actions.runtimeId,
+            runtime: actions.runtime ?? fallbackRuntime,
+            snapshot: actions.connection.botSnapshot,
+            forceBot: isBotMainChat
+        )
+    }
+    private var accent: Color {
+        (isBotMainChat || resolvedBotIdentity != nil) ? OrbisPalette(scheme).accent : OrbisPalette(scheme).agent(model.shell.kind)
+    }
 
     init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void,
           onDownloads: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void,
@@ -150,9 +161,10 @@ struct ChatView: View {
                     .frame(width: 1)
                 SharedWorkspaceSheetView(
                     connection: actions.connection,
-                    agentKind: model.shell.kind,
+                    agentKind: (isBotMainChat || resolvedBotIdentity != nil) ? nil : model.shell.kind,
+                    agentTitleOverride: resolvedBotIdentity?.name ?? (isBotMainChat ? (actions.connection.botSnapshot?.name ?? "Orbis Bot") : nil),
                     runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
-                    sessionCwd: actions.runtime?.cwd ?? fallbackRuntime.cwd,
+                    sessionCwd: (isBotMainChat || resolvedBotIdentity != nil) ? (actions.connection.botSnapshot?.projectDirs.first ?? "") : (actions.runtime?.cwd ?? fallbackRuntime.cwd),
                     fullScreen: $sharedWorkspaceState.fullScreen,
                     isDockedSplit: true,
                     onQuickAsk: { text in _ = actions.sendMessage(text) },
@@ -171,9 +183,10 @@ struct ChatView: View {
         .orbisBottomSheet(isPresented: phoneSheetPresented) {
             SharedWorkspaceSheetView(
                 connection: actions.connection,
-                agentKind: model.shell.kind,
+                agentKind: (isBotMainChat || resolvedBotIdentity != nil) ? nil : model.shell.kind,
+                agentTitleOverride: resolvedBotIdentity?.name ?? (isBotMainChat ? (actions.connection.botSnapshot?.name ?? "Orbis Bot") : nil),
                 runtimeStatus: actions.runtime?.status ?? fallbackRuntime.status,
-                sessionCwd: actions.runtime?.cwd ?? fallbackRuntime.cwd,
+                sessionCwd: (isBotMainChat || resolvedBotIdentity != nil) ? (actions.connection.botSnapshot?.projectDirs.first ?? "") : (actions.runtime?.cwd ?? fallbackRuntime.cwd),
                 fullScreen: $sharedWorkspaceState.fullScreen,
                 isDockedSplit: false,
                 onQuickAsk: { text in _ = actions.sendMessage(text) },
@@ -182,6 +195,7 @@ struct ChatView: View {
             )
             .orbisSheet([.medium, .large])
         }
+            .environment(\.orbisBotChatIdentity, resolvedBotIdentity)
             .modifier(ChatComposerFocusRegion(focus: composerFocus, actions: actions))
             .background(OrbisPalette(scheme).base.ignoresSafeArea()).tint(accent).environment(\.orbisAccent, accent)
             .downloadFlightHost(downloadFlight).messageSendFlightHost(sendFlight)
@@ -500,9 +514,19 @@ private struct SharedWorkspaceTurnBadgeObserver: ViewModifier {
 
 
 private struct OrbisIsBotMainChatKey: EnvironmentKey { static let defaultValue = false }
+private struct OrbisBotChatIdentityKey: EnvironmentKey { static let defaultValue: OrbisBotChatIdentity? = nil }
+private struct OrbisBotFormationCoordinatorKey: EnvironmentKey { static let defaultValue: OrbisBotFormationCoordinator? = nil }
 extension EnvironmentValues {
     var orbisIsBotMainChat: Bool {
         get { self[OrbisIsBotMainChatKey.self] }
         set { self[OrbisIsBotMainChatKey.self] = newValue }
+    }
+    var orbisBotChatIdentity: OrbisBotChatIdentity? {
+        get { self[OrbisBotChatIdentityKey.self] }
+        set { self[OrbisBotChatIdentityKey.self] = newValue }
+    }
+    var orbisBotFormationCoordinator: OrbisBotFormationCoordinator? {
+        get { self[OrbisBotFormationCoordinatorKey.self] }
+        set { self[OrbisBotFormationCoordinatorKey.self] = newValue }
     }
 }

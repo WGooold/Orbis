@@ -2,7 +2,7 @@
 
 - 日期：2026-12-06
 - 状态：Accepted（已实现并验证）
-- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)
+- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)、[ADR-0107](0107-proactive-foreman-orbis-bot.md)、[ADR-0111](0111-project-scoped-multi-bot-and-directory-boundaries.md)
 
 ## 背景
 
@@ -19,6 +19,7 @@ Orbis Host 已在同一台电脑上统一承载多个编码 Agent（Claude Code�
 
 | Agent 家族 | 数据来源路径 | 核心解析规则 |
 |---|---|---|
+| `orbisBot` | `<hostStateDir>/bot/home/sessions/**/*.jsonl` 与 `<hostStateDir>/bots/*/home/sessions/**/*.jsonl`（兼容 `<hostStateDir>/bot-home/sessions`，每次同步动态枚举多项目 Bot 目录） | 提取内置 Pi Core（`JsonlSessionRepo` v4）写入的 `type === "message"` 且 `message.role === "assistant"` 中的 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`cost.total`、`responseModel`/`model`），独立归属为 `Orbis Bot`；其派发的底层编码 Worker 会话则由各编码 Agent 自身日志统计，零双算、零漏算。 |
 | `claude` | `~/.claude/projects/**/*.jsonl`（深度覆盖 `subagents/workflows/wf_*`） | 提取 `type === "assistant"` 且含 `message.usage` 的记录；按 `message.id` 去重，终态（含 `stop_reason`）优先于流式半截分片，支持 16MB 分块增量续读超大日志及嵌套 `cache_creation` 计数。 |
 | `codex` | `~/.codex/sessions/**/*.jsonl(.zst)` 与 `archived_sessions/**/*.jsonl(.zst)`（受 `CODEX_HOME` 影响，同目录普通形态与 `.zst` 自动去重） | 追踪 `turn_context`、`thread_settings_applied` 与 `token_count` 模型切换；按限额桶签名去重后优先采用 `last_token_usage`（缺失时回退累计高水位差值），兼容顶层 `token_usage_record` 远程压缩记录；将 `cached_input_tokens` 与 `cache_write_input_tokens` 从 `input_tokens` 拆出，去重主键绑定去掉 `.zst` 的逻辑线程标识，确保压缩/解压/归档不双算。 |
 | `pi` | `~/.pi/agent/sessions/**/*.jsonl`（受 `PI_CODING_AGENT_DIR` 影响） | 提取 `type === "message"` 且 `message.role === "assistant"` 中的 `message.usage`（`input`、`output`、`cacheRead`、`cacheWrite`、`cost.total`、`responseModel`/`model`）。 |

@@ -287,6 +287,14 @@ struct ExternalImportInboxView: View {
     }
 
     /// Live, ordered choices across computers; only the foreground computer's open chat counts as current.
+    private var preferBotImportTarget: Bool {
+        resolveEffectiveBotMode(
+            storedMode: UserDefaults.standard.string(forKey: OrbisAppMode.storageKey),
+            supportsHostBot: store.supportsHostBot,
+            botSnapshot: store.botSnapshot
+        )
+    }
+
     private var groups: [[ExternalImportChoice]] {
         let choices = store.hosts.flatMap { host in
             host.connection.externalImportChoices().map { choice in
@@ -295,7 +303,7 @@ struct ExternalImportInboxView: View {
                 return choice
             }
         }
-        return ExternalImportChoice.ordered(choices, recent: model.recent)
+        return ExternalImportChoice.ordered(choices, recent: model.recent, preferBot: preferBotImportTarget)
     }
 
     var body: some View {
@@ -340,7 +348,8 @@ struct ExternalImportInboxView: View {
             launchHost = nil
             expanded = false
             note = batch?.note ?? batch?.attempt?.instruction ?? batch?.launch?.instruction ?? ""
-            choice = batch?.destination?.target
+            let defaultBot = preferBotImportTarget ? groups.flatMap { $0 }.first(where: { $0.isBotMain })?.destination.target : nil
+            choice = batch?.destination?.target ?? defaultBot
         }
         .task(id: model.autoSending) { await resumeRequestedSend() }
         .accessibilityIdentifier("external-import-sheet")
@@ -401,7 +410,7 @@ struct ExternalImportInboxView: View {
         case .awaitingReceipt:
             if let destination = batch.destination {
                 targetRow(destination.sessionName, notes: [destination.hostName, directoryTitle(destination.target.cwd)],
-                          agent: agent(for: destination.target), selected: true).neuSurface(inset: true, radius: 14)
+                          agent: agent(for: destination.target), botAvatarId: botAvatar(for: destination.target), selected: true).neuSurface(inset: true, radius: 14)
             }
             if !delivering { status(L10n.tr("未收到电脑确认")) }
         case .awaitingLaunch:
@@ -422,7 +431,7 @@ struct ExternalImportInboxView: View {
         if batch.launch != nil, let destination = batch.destination {
             // A Session created for this content stays its only target.
             targetRow(destination.sessionName, notes: [destination.hostName, directoryTitle(destination.target.cwd)],
-                      agent: agent(for: destination.target), selected: true).neuSurface(inset: true, radius: 14)
+                      agent: agent(for: destination.target), botAvatarId: botAvatar(for: destination.target), selected: true).neuSurface(inset: true, radius: 14)
         } else {
             let groups = groups
             if groups.isEmpty {
@@ -447,7 +456,7 @@ struct ExternalImportInboxView: View {
                                           notes: [directoryTitle(option.destination.target.cwd),
                                                   option.running ? L10n.tr("运行中") : nil,
                                                   option.id == model.recent ? L10n.tr("最近使用") : nil],
-                                          agent: option.agentKind, selected: selected)
+                                          agent: option.agentKind, botAvatarId: option.botAvatarId, selected: selected)
                             }
                             // Shared selection language: raised at rest, pressed in once chosen.
                             .buttonStyle(NeuButtonStyle(selected: selected, radius: 14)).disabled(!actionable)
@@ -511,7 +520,7 @@ struct ExternalImportInboxView: View {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 52)).foregroundStyle(palette.success)
                 .symbolEffect(.bounce, value: destination.target).accessibilityHidden(true)
             targetRow(destination.sessionName, notes: [destination.hostName, directoryTitle(destination.target.cwd)],
-                      agent: agent(for: destination.target), selected: false, indicator: false)
+                      agent: agent(for: destination.target), botAvatarId: botAvatar(for: destination.target), selected: false, indicator: false)
                 .neuSurface(radius: 14).accessibilityIdentifier("external-import-completed")
         }.frame(maxWidth: .infinity).padding(.top, 16)
     }
@@ -637,10 +646,11 @@ struct ExternalImportInboxView: View {
 
     // MARK: Rows
 
-    private func targetRow(_ title: String, notes: [String?], agent: String?, selected: Bool, indicator: Bool = true) -> some View {
+    private func targetRow(_ title: String, notes: [String?], agent: String?, botAvatarId: String? = nil, selected: Bool, indicator: Bool = true) -> some View {
         HStack(spacing: 12) {
             Group {
-                if let agent { AgentEmblem(kind: agent, size: 24, recessed: false) }
+                if let botAvatarId { OrbisBotCharacterAvatar(avatarId: botAvatarId, size: 24) }
+                else if let agent { AgentEmblem(kind: agent, size: 24, recessed: false) }
                 else { Image(systemName: "bubble.left").foregroundStyle(palette.accent) }
             }.frame(width: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
@@ -664,6 +674,12 @@ struct ExternalImportInboxView: View {
         guard let connection = store.connection(for: target.hostId),
               let runtime = connection.runtimes.first(where: { $0.sessionId == target.sessionId }) else { return nil }
         return connection.agentKind(runtime)
+    }
+
+    private func botAvatar(for target: ExternalImportTarget) -> String? {
+        guard let connection = store.connection(for: target.hostId) else { return nil }
+        let runtime = connection.runtimes.first(where: { $0.sessionId == target.sessionId })
+        return resolveBotChatIdentity(runtimeId: runtime?.runtimeId ?? target.sessionId, runtime: runtime, snapshot: connection.botSnapshot)?.avatarId
     }
 
     private func statusLine(_ batch: ExternalImportBatch) -> String {

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import OrbisCore
 
-@Suite("HostBot (ADR-0102)")
+@Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
     private final class Storage: SecureStorage {
         var hosts = [HostPairing(
@@ -37,8 +37,8 @@ struct HostBotTests {
             sent.append(object)
             return true
         }
-        func emit(_ object: [String: Any]) async {
-            receive?(object, "ctl")
+        func emit(_ object: [String: Any], channel: String? = "ctl") async {
+            receive?(object, channel)
             await drain?()
         }
     }
@@ -48,9 +48,7 @@ struct HostBotTests {
             "revision": 3,
             "enabled": true,
             "name": "电脑总管",
-            "agentKind": "codex",
             "availableAgents": ["claude", "codex"],
-            "spawnMode": "auto",
             "homeDir": "/Users/test/.orbis/bot/home",
             "status": "idle",
             "soul": "Rule",
@@ -66,24 +64,22 @@ struct HostBotTests {
         return dict
     }
 
-    @Test("Negotiates host.bot.v1, parses managed IDs, and isolates Bot/Worker runtimes and sessions")
+    @Test("Negotiates host.bot.v2, parses workbench/deskDigest/settledRecords, and preserves watched session independence")
     func negotiateParseAndIsolate() {
         let ready: [String: Any] = [
             "type": "device.ready",
-            "protocolVersion": 19,
-            "hostFeatures": ["device.features", "host.bot.v1"],
-            "deviceFeatures": ["host.bot.v1"],
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", "host.bot.v2"],
+            "deviceFeatures": ["host.bot.v2"],
         ]
-        #expect(deviceAgentFeatures(ready).contains("host.bot.v1"))
+        #expect(deviceAgentFeatures(ready).contains("host.bot.v2"))
         #expect(readyAdmitsHostBot(ready))
 
         let snap = parseHostBotSnapshot([
             "revision": 3,
             "enabled": true,
             "name": "电脑总管",
-            "agentKind": "claude",
             "availableAgents": ["claude", "codex"],
-            "spawnMode": "auto",
             "homeDir": "/Users/test/.orbis/bot/home",
             "sessionId": "s-bot-active",
             "runtimeId": "rt-bot-active",
@@ -94,47 +90,95 @@ struct HostBotTests {
             "needsYouCount": 1,
             "managedRuntimeIds": ["rt-bot-retired"],
             "managedSessionIds": ["s-bot-retired"],
-            "items": [[
-                "id": "item-1", "title": "修复界面", "repoPath": "/repo", "cwd": "/wt/fix",
-                "agentKind": "codex", "sessionId": "s-worker-1", "runtimeId": "rt-worker-1",
-                "status": "needs_you", "pendingPrompt": "确认提交",
-                "createdAt": 10, "updatedAt": 20,
+            "modelLabel": "Claude Sonnet 4.5",
+            "modelReady": true,
+            "deskDigest": [
+                "generatedAt": 100,
+                "gitReady": true,
+                "externalSessions": [[
+                    "runtimeId": "rt-ext-1",
+                    "sessionId": "s-ext-1",
+                    "agentKind": "codex",
+                    "title": "外部独立会话",
+                    "cwd": "/Users/test/app",
+                    "status": "running",
+                    "watched": true,
+                    "updatedAt": 99,
+                ]],
+                "recentWorkspaces": [],
+            ],
+            "settledRecords": [[
+                "id": "settled-1",
+                "origin": "dispatched",
+                "title": "整理日志",
+                "summary": "已合回并清理工作树",
+                "settledAt": 88,
+                "worktreeCleaned": true,
             ]],
+            "items": [
+                [
+                    "id": "item-1", "title": "修复界面", "repoPath": "/repo", "cwd": "/wt/fix",
+                    "agentKind": "codex", "sessionId": "s-worker-1", "runtimeId": "rt-worker-1",
+                    "status": "needs_you", "pendingPrompt": "确认提交", "origin": "dispatched",
+                    "round": 2,
+                    "pendingAction": [
+                        "requestId": "act-1", "kind": "approval", "title": "修改文件",
+                        "prompt": "允许修改视图文件", "options": [["id": "approve_once", "label": "批准一次", "tone": "primary"]],
+                        "createdAt": 20,
+                    ],
+                    "createdAt": 10, "updatedAt": 20,
+                ],
+                [
+                    "id": "watch-1", "title": "外部独立会话", "repoPath": "/Users/test/app", "cwd": "/Users/test/app",
+                    "agentKind": "codex", "sessionId": "s-ext-1", "runtimeId": "rt-ext-1",
+                    "status": "running", "origin": "watched",
+                    "createdAt": 15, "updatedAt": 25,
+                ],
+            ],
         ])
         #expect(snap?.name == "电脑总管")
         #expect(snap?.needsYouCount == 1)
         #expect(botTabBadgeTone(snap) == "warning")
-        #expect(snap?.managedRuntimeIds.contains("rt-bot-retired") == true)
-        #expect(snap?.managedRuntimeIds.contains("rt-worker-1") == true)
-        #expect(snap?.managedSessionIds.contains("s-bot-retired") == true)
+        #expect(snap?.deskDigest?.externalSessions.count == 1)
+        #expect(snap?.settledRecords.count == 1)
+        #expect(snap?.items.first?.pendingAction?.requestId == "act-1")
+        #expect(snap?.items.first?.round == 2)
+        #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
+        #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
+        #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)
 
-        let botMain = RuntimeSummary(runtimeId: "rt-bot-active", name: "Bot", cwd: "/Users/test/.orbis/bot/home", status: "idle", sessionId: "s-bot-active", agentKind: "claude")
+        let legacyV1Ready: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", "host.bot.v1"],
+            "deviceFeatures": ["host.bot.v1"],
+        ]
+        #expect(!deviceAgentFeatures(legacyV1Ready).contains("host.bot.v1"))
+        #expect(!readyAdmitsHostBot(legacyV1Ready))
+
+        let frameZeroWorker = RuntimeSummary(runtimeId: "codex:worker-0", name: "W", cwd: "/wt", status: "running", sessionId: "s-w0", agentKind: "codex", botRole: "worker")
+        #expect(isBotOwnedRuntime(frameZeroWorker, snapshot: nil) == true)
+
+        let botMain = RuntimeSummary(runtimeId: "rt-bot-active", name: "Bot", cwd: "/Users/test/.orbis/bot/home", status: "idle", sessionId: "s-bot-active", agentKind: "pi")
         let workerRt = RuntimeSummary(runtimeId: "rt-worker-1", name: "Worker", cwd: "/wt/fix", status: "running", sessionId: "s-worker-1", agentKind: "codex")
-        let retiredRt = RuntimeSummary(runtimeId: "rt-bot-retired", name: "Old Bot", cwd: "/Users/test/.orbis/bot/home", status: "idle", sessionId: "s-bot-retired", agentKind: "codex")
-        let normalRt = RuntimeSummary(runtimeId: "rt-user-1", name: "User App", cwd: "/Users/test/app", status: "idle", sessionId: "s-user-1", agentKind: "claude")
+        let watchedExtRt = RuntimeSummary(runtimeId: "rt-ext-1", name: "External", cwd: "/Users/test/app", status: "running", sessionId: "s-ext-1", agentKind: "codex")
 
         #expect(isBotMainRuntime(botMain, snapshot: snap) == true)
-        #expect(isBotMainRuntime(workerRt, snapshot: snap) == false)
-        #expect(isBotOwnedRuntime(botMain, snapshot: snap) == true)
         #expect(isBotOwnedRuntime(workerRt, snapshot: snap) == true)
-        #expect(isBotOwnedRuntime(retiredRt, snapshot: snap) == true)
-        #expect(isBotOwnedRuntime(normalRt, snapshot: snap) == false)
+        // Non-invasive watched external session remains owned by user in Classic mode
+        #expect(isBotOwnedRuntime(watchedExtRt, snapshot: snap) == false)
 
-        #expect(isBotOwnedSession(sessionId: "s-bot-active", cwd: "/Users/test/.orbis/bot/home", snapshot: snap) == true)
-        #expect(isBotOwnedSession(sessionId: "codex-history:s-worker-1", cwd: "/wt/fix", snapshot: snap) == true)
-        #expect(isBotOwnedSession(sessionId: "s-bot-retired", cwd: "/other", snapshot: snap) == true)
-        #expect(isBotOwnedSession(sessionId: "s-user-1", cwd: "/Users/test/app", snapshot: snap) == false)
+        let watchMsg = buildHostBotWatchMessage(protocolVersion: orbisProtocolVersion, requestId: "w1", runtimeId: "rt-ext-1", watch: true)
+        #expect(watchMsg["type"] as? String == "host.bot.watch")
+        #expect(watchMsg["watch"] as? Bool == true)
 
-        let desktopInBotHome = RuntimeSummary(runtimeId: "codex-desktop:user-in-bot-home", name: "Codex", cwd: "/Users/test/.orbis/bot/home", status: "idle", sessionId: "codex-desktop:user-in-bot-home", agentKind: "codexDesktop")
-        #expect(isBotMainRuntime(desktopInBotHome, snapshot: snap) == false)
-        #expect(isBotOwnedRuntime(desktopInBotHome, snapshot: snap) == false)
-        #expect(isBotOwnedSession(sessionId: desktopInBotHome.sessionId, cwd: desktopInBotHome.cwd, snapshot: snap) == false)
+        let respondMsg = buildHostBotRespondMessage(protocolVersion: orbisProtocolVersion, requestId: "r1", itemId: "item-1", actionRequestId: "act-1", decision: "approve_once")
+        #expect(respondMsg["type"] as? String == "host.bot.respond")
+        #expect(respondMsg["decision"] as? String == "approve_once")
 
-        let dismissSingle = buildHostBotDismissMessage(protocolVersion: 19, requestId: "r1", itemId: "item-1")
-        #expect(dismissSingle["itemId"] as? String == "item-1")
-        #expect(dismissSingle["clearCompleted"] == nil)
-        let dismissCompleted = buildHostBotDismissMessage(protocolVersion: 19, requestId: "r2", clearCompleted: true)
-        #expect(dismissCompleted["clearCompleted"] as? Bool == true)
+        let ctrlMsg = buildHostBotControlMessage(protocolVersion: orbisProtocolVersion, requestId: "c1", action: "settle_item", itemId: "watch-1")
+        #expect(ctrlMsg["type"] as? String == "host.bot.control")
+        #expect(ctrlMsg["action"] as? String == "settle_item")
     }
 
     @Test("OrbisStore clears botBusy and surfaces error on protocol.error and wake timeout")
@@ -149,8 +193,8 @@ struct HostBotTests {
             "protocolVersion": orbisProtocolVersion,
             "modelEpoch": "epoch-1",
             "runtimes": [],
-            "hostFeatures": ["device.features", "host.bot.v1"],
-            "deviceFeatures": ["host.bot.v1"],
+            "hostFeatures": ["device.features", "host.bot.v2"],
+            "deviceFeatures": ["host.bot.v2"],
             "dshDesktop": NSNull(),
         ])
         #expect(store.connection == .secured)
@@ -169,14 +213,13 @@ struct HostBotTests {
             "protocolVersion": orbisProtocolVersion,
             "requestId": reqId,
             "code": "bot_operation_failed",
-            "message": "无法打开 Codex 终端窗口",
+            "message": "无法连接总管运行核",
         ])
         #expect(!store.botBusy)
-        #expect(store.botError == "无法打开 Codex 终端窗口")
+        #expect(store.botError == "无法连接总管运行核")
         #expect(callbackValues.count == 1)
         #expect(callbackValues[0] == nil)
 
-        // Timeout convergence when Host never responds
         store.activeConnection.botOpenTimeoutNanoseconds = 30_000_000
         store.openHostBot(prompt: nil) { rid in
             callbackValues.append(rid)
@@ -191,9 +234,9 @@ struct HostBotTests {
         #expect(callbackValues[1] == nil)
     }
 
-    @Test("host.bot.result injects provisional Bot runtime and selects it even before runtime.online arrives")
+    @Test("host.bot.result injects provisional Bot runtime and externalImportChoices prioritizes Bot in Bot mode")
     @MainActor
-    func botResultBeforeRuntimeOnlineSelectsBotImmediately() async throws {
+    func botResultAndExternalImportPriority() async throws {
         let transport = Transport()
         let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
         transport.drain = { [weak store] in await store?.waitForPendingEvents() }
@@ -210,12 +253,11 @@ struct HostBotTests {
                 "sessionId": "s-user-1",
                 "agentKind": "claude",
             ]],
-            "hostFeatures": ["device.features", "host.bot.v1"],
-            "deviceFeatures": ["host.bot.v1"],
+            "hostFeatures": ["device.features", "host.bot.v2"],
+            "deviceFeatures": ["host.bot.v2"],
             "dshDesktop": NSNull(),
         ])
         store.selectRuntime("rt-user-1")
-        #expect(store.selectedRuntimeId == "rt-user-1")
 
         var callbackRuntimeId: String?
         store.openHostBot(prompt: nil) { rid in
@@ -231,7 +273,6 @@ struct HostBotTests {
             "requestId": reqId,
             "status": "applied",
             "activated": [
-                "agentKind": "codex",
                 "sessionId": "s-bot-live",
                 "runtimeId": "rt-bot-live",
             ],
@@ -239,24 +280,512 @@ struct HostBotTests {
         ])
 
         #expect(!store.botBusy)
-        #expect(store.botError == nil)
         #expect(callbackRuntimeId == "rt-bot-live")
         #expect(store.selectedRuntimeId == "rt-bot-live")
-        #expect(store.runtimes.contains(where: { $0.runtimeId == "rt-bot-live" }))
 
-        await transport.emit([
-            "type": "runtime.online",
-            "protocolVersion": orbisProtocolVersion,
-            "runtime": [
-                "runtimeId": "rt-bot-live",
-                "name": "电脑总管",
-                "cwd": "/Users/test/.orbis/bot/home",
-                "status": "idle",
-                "sessionId": "s-bot-live",
-                "agentKind": "codex",
+        let dummyHost = HostPairing(
+            hostId: "host-1", hostName: "Mac", hostPub: "pub", pskRoot: "psk",
+            relay: RelayCredential(relayUrl: "wss://r", deviceId: "d", credential: "c"), lan: []
+        )
+        let normalChoice = ExternalImportChoice(
+            destination: ExternalImportDestination(target: .init(hostId: "host-1", pairingKey: "pk", sessionId: "s-user-1", cwd: "/app"), hostName: "Mac", sessionName: "App Repo"),
+            agentKind: "claude", running: false, current: true, isBotMain: false
+        )
+        let botChoice = ExternalImportChoice(
+            destination: ExternalImportDestination(target: .init(hostId: "host-1", pairingKey: "pk", sessionId: "s-bot-live", cwd: "/bot"), hostName: "Mac", sessionName: "Orbis Bot"),
+            agentKind: "codex", running: false, current: false, isBotMain: true
+        )
+        let orderedInBotMode = ExternalImportChoice.ordered([normalChoice, botChoice], recent: normalChoice.destination.target, preferBot: true)
+        #expect(orderedInBotMode.first?.first?.isBotMain == true)
+        _ = dummyHost
+    }
+
+    @Test("Parses Pi Core availableModels and serializes botModelAutoSentinel as NSNull")
+    func piCoreModelOptionsParseAndAutoResetSerializesNull() {
+        let snap = parseHostBotSnapshot([
+            "revision": 7,
+            "enabled": true,
+            "name": "Orbis Bot",
+            "homeDir": "/Users/test/.orbis/bots/default",
+            "status": "idle",
+            "soul": "",
+            "memory": "",
+            "runningCount": 0,
+            "needsYouCount": 0,
+            "items": [],
+            "modelId": "linkbus/gpt-6-astra",
+            "modelLabel": "GPT-6 Astra",
+            "modelReady": true,
+            "availableModels": [
+                [
+                    "id": "linkbus/gpt-6-astra",
+                    "provider": "linkbus",
+                    "providerLabel": "Pi · LinkBus",
+                    "modelId": "gpt-6-astra",
+                    "label": "GPT-6 Astra",
+                ],
+                [
+                    "id": "orbis-claude/claude-sonnet-4-6",
+                    "provider": "orbis-claude",
+                    "providerLabel": "Claude · LinkBus Relay",
+                    "modelId": "claude-sonnet-4-6",
+                    "label": "claude-sonnet-4-6",
+                ],
             ],
         ])
-        #expect(store.runtimes.filter { $0.runtimeId == "rt-bot-live" }.count == 1)
-        #expect(store.selectedRuntimeId == "rt-bot-live")
+        #expect(snap?.modelId == "linkbus/gpt-6-astra")
+        #expect(snap?.availableModels.count == 2)
+        #expect(snap?.availableModels.first?.providerLabel == "Pi · LinkBus")
+
+        let pinMsg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-1",
+            expectedRevision: 7,
+            modelId: "orbis-claude/claude-sonnet-4-6",
+            thinkingLevel: "high"
+        )
+        #expect(pinMsg["modelId"] as? String == "orbis-claude/claude-sonnet-4-6")
+        #expect(pinMsg["thinkingLevel"] as? String == "high")
+
+        let resetMsg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-2",
+            expectedRevision: 8,
+            modelId: botModelAutoSentinel
+        )
+        #expect(resetMsg["modelId"] is NSNull)
+    }
+
+    @Test("resolveBotChatIdentity resolves ceramic mascot avatar and bot name instead of standalone Pi")
+    func resolveBotChatIdentityDistinguishesBotFromUserPi() {
+        let snap = parseHostBotSnapshot([
+            "enabled": true,
+            "revision": 3,
+            "name": "小柴总管",
+            "avatarId": "rocket",
+            "status": "idle",
+            "runtimeId": "orbis-bot",
+            "sessionId": "orbis-bot",
+            "homeDir": "/tmp/bot",
+            "bots": [
+                [
+                    "id": "default",
+                    "name": "小柴总管",
+                    "avatarId": "rocket",
+                    "enabled": true,
+                    "status": "idle",
+                    "runtimeId": "orbis-bot",
+                    "sessionId": "orbis-bot",
+                    "homeDir": "/tmp/bot",
+                ],
+                [
+                    "id": "reviewer",
+                    "name": "猫头鹰审校",
+                    "avatarId": "pixel",
+                    "enabled": true,
+                    "status": "idle",
+                    "runtimeId": "orbis-bot:reviewer",
+                    "sessionId": "orbis-bot:reviewer",
+                    "homeDir": "/tmp/bots/reviewer",
+                ],
+            ],
+        ])
+        #expect(snap != nil)
+
+        let defaultRt = RuntimeSummary(
+            runtimeId: "orbis-bot",
+            name: "pi",
+            cwd: "/tmp/bot",
+            status: "idle",
+            sessionId: "orbis-bot",
+            agentKind: "pi",
+            botRole: "foreman"
+        )
+        let defaultId = resolveBotChatIdentity(runtimeId: "orbis-bot", runtime: defaultRt, snapshot: snap)
+        #expect(defaultId == OrbisBotChatIdentity(name: "小柴总管", avatarId: "rocket"))
+
+        let reviewerRt = RuntimeSummary(
+            runtimeId: "orbis-bot:reviewer",
+            name: "pi",
+            cwd: "/tmp/bots/reviewer",
+            status: "idle",
+            sessionId: "orbis-bot:reviewer",
+            agentKind: "pi",
+            botRole: "foreman"
+        )
+        let reviewerId = resolveBotChatIdentity(runtimeId: "orbis-bot:reviewer", runtime: reviewerRt, snapshot: snap)
+        #expect(reviewerId == OrbisBotChatIdentity(name: "猫头鹰审校", avatarId: "pixel"))
+
+        let userPi = RuntimeSummary(
+            runtimeId: "pi-user-1",
+            name: "pi",
+            cwd: "/Users/dev/app",
+            status: "idle",
+            sessionId: "sess-user-pi",
+            agentKind: "pi",
+            botRole: "user"
+        )
+        #expect(resolveBotChatIdentity(runtimeId: "pi-user-1", runtime: userPi, snapshot: snap) == nil)
+    }
+
+    @Test("selectHostBot projects optimistic snapshot and runtime synchronously without cold-shell flash or stale snapback")
+    @MainActor
+    func optimisticBotSwitchStaysMountedAndIgnoresStaleSnapshots() async {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.bot.v2"],
+            "deviceFeatures": ["host.bot.v2"],
+            "dshDesktop": NSNull(),
+        ])
+
+        await transport.emit([
+            "type": "host.bot.snapshot",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "init-default",
+            "snapshot": [
+                "revision": 2,
+                "enabled": true,
+                "botId": "default",
+                "name": "主总管",
+                "avatarId": "mochi",
+                "homeDir": "/tmp/bot",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "status": "idle",
+                "soul": "",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+                "bots": [
+                    [
+                        "id": "default",
+                        "name": "主总管",
+                        "avatarId": "mochi",
+                        "enabled": true,
+                        "status": "idle",
+                        "runtimeId": "orbis-bot",
+                        "sessionId": "orbis-bot",
+                        "homeDir": "/tmp/bot",
+                        "runningCount": 0,
+                        "needsYouCount": 0,
+                        "isDefault": true,
+                    ],
+                    [
+                        "id": "reviewer",
+                        "name": "审校专员",
+                        "avatarId": "pixel",
+                        "enabled": true,
+                        "status": "running",
+                        "runtimeId": "orbis-bot:reviewer",
+                        "sessionId": "orbis-bot:reviewer",
+                        "homeDir": "/tmp/bots/reviewer",
+                        "runningCount": 1,
+                        "needsYouCount": 0,
+                        "isDefault": false,
+                    ],
+                ],
+            ],
+        ])
+        store.selectRuntime("orbis-bot")
+        #expect(store.selectedRuntimeId == "orbis-bot")
+
+        // Tap 'reviewer' -> synchronous 0ms switch before network response arrives!
+        store.selectHostBot("reviewer")
+        #expect(store.botSnapshot?.botId == "reviewer")
+        #expect(store.botSnapshot?.name == "审校专员")
+        #expect(store.botSnapshot?.avatarId == "pixel")
+        #expect(store.selectedRuntimeId == "orbis-bot:reviewer")
+        #expect(store.activeConnection.runtimes.contains(where: { $0.runtimeId == "orbis-bot:reviewer" }))
+
+        // Late out-of-order snapshot for 'default' arrives with requestId -> cached, does NOT hijack active 'reviewer'!
+        await transport.emit([
+            "type": "host.bot.snapshot",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "late-default",
+            "snapshot": [
+                "revision": 3,
+                "enabled": true,
+                "botId": "default",
+                "name": "主总管",
+                "avatarId": "mochi",
+                "homeDir": "/tmp/bot",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "status": "idle",
+                "soul": "",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+                "bots": [
+                    [
+                        "id": "default",
+                        "name": "主总管",
+                        "avatarId": "mochi",
+                        "enabled": true,
+                        "status": "idle",
+                        "runtimeId": "orbis-bot",
+                        "sessionId": "orbis-bot",
+                        "homeDir": "/tmp/bot",
+                        "runningCount": 0,
+                        "needsYouCount": 0,
+                        "isDefault": true,
+                    ],
+                    [
+                        "id": "reviewer",
+                        "name": "审校专员",
+                        "avatarId": "pixel",
+                        "enabled": true,
+                        "status": "running",
+                        "runtimeId": "orbis-bot:reviewer",
+                        "sessionId": "orbis-bot:reviewer",
+                        "homeDir": "/tmp/bots/reviewer",
+                        "runningCount": 1,
+                        "needsYouCount": 0,
+                        "isDefault": false,
+                    ],
+                ],
+            ],
+        ])
+        #expect(store.botSnapshot?.botId == "reviewer")
+        #expect(store.selectedRuntimeId == "orbis-bot:reviewer")
+        #expect(store.chatScreens.actions.runtime?.runtimeId == "orbis-bot:reviewer")
+
+        // Synchronous ChatScreenModel projection on selectHostBot (0-frame lag, never drops to coldShell):
+        store.selectHostBot("default")
+        #expect(store.selectedRuntimeId == "orbis-bot")
+        #expect(store.chatScreens.actions.runtime?.runtimeId == "orbis-bot")
+
+        store.selectHostBot("reviewer")
+        #expect(store.selectedRuntimeId == "orbis-bot:reviewer")
+        #expect(store.chatScreens.actions.runtime?.runtimeId == "orbis-bot:reviewer")
+
+        // Even if a warming secondary bot snapshot arrives with nil runtimeId while enabled == true,
+        // selectedRuntimeId and effectiveBotRuntime stay locked to "orbis-bot:reviewer".
+        await transport.emit([
+            "type": "host.bot.snapshot",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "warming-reviewer",
+            "snapshot": [
+                "revision": 4,
+                "enabled": true,
+                "botId": "reviewer",
+                "name": "审校专员",
+                "avatarId": "pixel",
+                "homeDir": "/tmp/bots/reviewer",
+                "status": "idle",
+                "soul": "",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+            ],
+        ])
+        #expect(store.selectedRuntimeId == "orbis-bot:reviewer")
+        #expect(resolveEffectiveBotRuntime(runtimes: store.runtimes, snapshot: store.botSnapshot)?.runtimeId == "orbis-bot:reviewer")
+
+        // Populate messages in both Bots (including background message arrival while viewing the other Bot)
+        // and verify Frame-0 synchronous switch NEVER flashes empty chatTranscript.rows!
+        await transport.emit([
+            "type": "runtime.event",
+            "runtimeId": "orbis-bot:reviewer",
+            "sequence": 1,
+            "event": [
+                "type": "message.finished",
+                "message": [
+                    "messageId": "msg-rev-1",
+                    "role": "assistant",
+                    "timestamp": 1000,
+                    "content": [["type": "text", "text": "审校结果已生成"]],
+                ],
+            ],
+        ], channel: "msg")
+        await transport.emit([
+            "type": "runtime.event",
+            "runtimeId": "orbis-bot",
+            "sequence": 1,
+            "event": [
+                "type": "message.finished",
+                "message": [
+                    "messageId": "msg-def-1",
+                    "role": "assistant",
+                    "timestamp": 2000,
+                    "content": [["type": "text", "text": "主总管汇报完毕"]],
+                ],
+            ],
+        ], channel: "msg")
+        #expect(!store.chatTranscript.rows.isEmpty)
+
+        // Switch synchronously without awaiting any async actor hop: rows must be non-empty on Frame 0!
+        store.selectHostBot("default")
+        #expect(store.selectedRuntimeId == "orbis-bot")
+        #expect(!store.chatTranscript.rows.isEmpty)
+        #expect(!store.chatScreens.transcript.transcript.rows.isEmpty)
+
+        store.selectHostBot("reviewer")
+        #expect(store.selectedRuntimeId == "orbis-bot:reviewer")
+        #expect(!store.chatTranscript.rows.isEmpty)
+        #expect(!store.chatScreens.transcript.transcript.rows.isEmpty)
+    }
+
+    @Test("ADR-0110 formation prefixes, orthogonal graph parsing, pick_one candidates, and control agentKind")
+    func adr0110FormationPrefixesAndOrthogonalGraphParsing() {
+        #expect(applyBotFormationPrefix(.auto, rawInput: "重构网络层") == "重构网络层")
+        #expect(applyBotFormationPrefix(.review, rawInput: "重构网络层") == "[协作：写+审] 重构网络层")
+        #expect(applyBotFormationPrefix(.compare, rawInput: "重构网络层") == "[协作：双模型比稿] 重构网络层")
+        #expect(applyBotFormationPrefix(.decompose, rawInput: "重构网络层") == "[协作：拆解并行] 重构网络层")
+        #expect(applyBotFormationPrefix(.review, rawInput: "/status") == "/status")
+        #expect(applyBotFormationPrefix(.review, rawInput: "[协作：双模型比稿] 重构网络层") == "[协作：双模型比稿] 重构网络层")
+
+        let swapMsg = buildHostBotControlMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "ctrl-swap-1",
+            action: "set_collab_node_agent",
+            groupId: "g-1",
+            nodeId: "impl",
+            agentKind: "claude"
+        )
+        #expect(swapMsg["action"] as? String == "set_collab_node_agent")
+        #expect(swapMsg["agentKind"] as? String == "claude")
+
+        let snap = parseHostBotSnapshot([
+            "revision": 9,
+            "enabled": true,
+            "name": "总管",
+            "homeDir": "/tmp/bot",
+            "status": "needs_you",
+            "items": [[
+                "id": "item-standalone",
+                "title": "独立任务",
+                "repoPath": "/repo",
+                "cwd": "/wt/1",
+                "agentKind": "codex",
+                "status": "completed",
+                "createdAt": 1,
+                "updatedAt": 2,
+            ]],
+            "collabGroups": [[
+                "groupId": "g-graph-1",
+                "title": "混合自由拓扑",
+                "mode": "graph",
+                "status": "needs_you",
+                "repoPath": "/repo",
+                "maxRounds": 3,
+                "currentRound": 2,
+                "nodes": [
+                    [
+                        "nodeId": "c1", "title": "候选 A", "role": "contestant", "agentKind": "codex",
+                        "status": "completed", "layer": 0, "dependsOn": [], "joinMode": "all",
+                    ],
+                    [
+                        "nodeId": "c2", "title": "候选 B", "role": "contestant", "agentKind": "claude",
+                        "status": "completed", "layer": 0, "dependsOn": [], "joinMode": "all",
+                    ],
+                    [
+                        "nodeId": "gate", "title": "集成定标", "role": "integrator", "agentKind": "claude",
+                        "status": "queued", "layer": 1, "dependsOn": ["c1", "c2"], "joinMode": "pick_one",
+                    ],
+                    [
+                        "nodeId": "rev", "title": "安全审查", "role": "reviewer", "agentKind": "pi",
+                        "status": "needs_you", "layer": 2, "dependsOn": ["gate"], "joinMode": "all",
+                        "workspaceFrom": "gate", "readOnly": true,
+                        "reworkTarget": ["nodeId": "gate", "maxRounds": 2],
+                    ],
+                ],
+                "edges": [],
+                "sharedArtifacts": [],
+            ]],
+        ])
+        let group = snap?.collabGroups.first
+        #expect(group?.mode == "graph")
+        #expect(snap?.items.first?.pipelineGroupId == nil)
+        let revNode = group?.nodes.first { $0.nodeId == "rev" }
+        #expect(revNode?.workspaceFrom == "gate")
+        #expect(revNode?.readOnly == true)
+        #expect(revNode?.reworkTargetNodeId == "gate")
+        #expect(revNode?.reworkMaxRounds == 2)
+        if let group {
+            let winners = pendingWinnerCandidates(group)
+            #expect(winners.map(\.nodeId) == ["c1", "c2"])
+            #expect(pendingEscalatedReviewer(group)?.nodeId == "rev")
+        }
+    }
+
+    @Test("ADR-0111 projectDirs, knownDirectories, scope summary, and optimistic project scope switch")
+    func adr0111ProjectDirsAndScopeFormatting() {
+        #expect(formatBotProjectScope([]) == nil)
+        #expect(formatBotProjectScope(["/Users/dev/orbis"]) == "orbis")
+        #expect(formatBotProjectScope(["/Users/dev/api-server/", "/Users/dev/web-app"]) == "api-server · web-app")
+        #expect(formatBotProjectScope(["/a/one", "/a/two", "/a/three"])?.contains("3") == true)
+
+        let createMsg = buildHostBotCreateMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cr-1",
+            name: "电商后台",
+            avatarId: "rocket",
+            projectDirs: [" /Users/dev/api-server ", "/Users/dev/web-app", "  "]
+        )
+        #expect(createMsg["type"] as? String == "host.bot.create")
+        #expect(createMsg["name"] as? String == "电商后台")
+        #expect(createMsg["projectDirs"] as? [String] == ["/Users/dev/api-server", "/Users/dev/web-app"])
+        #expect(createMsg["templateId"] == nil)
+
+        let cfgClearMsg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-dirs-1",
+            expectedRevision: 4,
+            projectDirs: []
+        )
+        #expect(cfgClearMsg["projectDirs"] as? [String] == [])
+
+        let snap = parseHostBotSnapshot([
+            "revision": 5,
+            "enabled": true,
+            "botId": "default",
+            "name": "Orbis Bot",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "items": [],
+            "projectDirs": [],
+            "knownDirectories": ["/Users/dev/api-server", "/Users/dev/web-app", "/Users/dev/other-repo"],
+            "bots": [
+                [
+                    "id": "default",
+                    "name": "Orbis Bot",
+                    "specialty": "全部工作区",
+                    "enabled": true,
+                    "status": "idle",
+                    "runtimeId": "orbis-bot",
+                    "isDefault": true,
+                    "projectDirs": [],
+                ],
+                [
+                    "id": "proj-shop",
+                    "name": "电商后台",
+                    "specialty": "api-server · web-app",
+                    "enabled": true,
+                    "status": "idle",
+                    "runtimeId": "orbis-bot:proj-shop",
+                    "isDefault": false,
+                    "projectDirs": ["/Users/dev/api-server", "/Users/dev/web-app"],
+                ],
+            ],
+        ])
+        #expect(snap?.knownDirectories == ["/Users/dev/api-server", "/Users/dev/web-app", "/Users/dev/other-repo"])
+        #expect(snap?.bots.count == 2)
+        #expect(snap?.bots.last?.projectDirs == ["/Users/dev/api-server", "/Users/dev/web-app"])
+
+        let projected = projectOptimisticBotSnapshot(current: snap, cachedById: [:], targetBotId: "proj-shop")
+        #expect(projected?.botId == "proj-shop")
+        #expect(projected?.projectDirs == ["/Users/dev/api-server", "/Users/dev/web-app"])
+        #expect(projected?.knownDirectories.count == 3)
     }
 }

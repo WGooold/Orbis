@@ -181,6 +181,7 @@ ColumnLayout {
     }
 
     function agentLabel(kind) {
+        if (kind === "orbisBot") return "Orbis Bot"
         return AgentCatalog.hostAgentName(kind) || kind
     }
 
@@ -846,7 +847,7 @@ ColumnLayout {
                 Layout.fillWidth: true
             }
             Label {
-                text: "已覆盖：Claude Code、Codex、Pi、DeepSeek、OpenCode、Kimi Code、Antigravity。OpenClaw 与 Hermes 当前暂不支持本地 Token 日志统计。"
+                text: "已覆盖：Orbis Bot（含多项目 Bot 总管会话）、Claude Code、Codex、Pi、DeepSeek、OpenCode、Kimi Code、Antigravity。OpenClaw 与 Hermes 当前暂不支持本地 Token 日志统计。"
                 font.pixelSize: Theme.caption
                 color: Theme.inkMuted
                 wrapMode: Text.WordWrap

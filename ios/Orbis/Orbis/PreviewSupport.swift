@@ -760,7 +760,6 @@ private final class PreviewTransport: OrbisTransport {
     ]
     private var extensionDrifted = true
     private var botRevision = 1
-    private var botAgentKind = "claude"
     private var botSoul = "优先在隔离分支完成改动并验证。"
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
     private var botSessionId = "bot-session-1"
@@ -771,37 +770,174 @@ private final class PreviewTransport: OrbisTransport {
         [
             "revision": botRevision,
             "enabled": true,
-            "name": "Bot",
-            "agentKind": botAgentKind,
-            "availableAgents": ["claude", "codex", "pi"],
-            "spawnMode": "worktree",
-            "homeDir": "/Projects",
+            "name": "Orbis Bot",
+            "homeDir": "/Projects/.orbis-bot",
             "worktreeRoot": "/Projects/worktrees",
             "sessionId": botSessionId,
             "runtimeId": "preview-codex",
-            "status": "running",
+            "status": "needs_you",
             "soul": botSoul,
             "memory": botMemory,
-            "runningCount": 1,
+            "modelId": NSNull(),
+            "modelLabel": "Claude Sonnet 4.5",
+            "modelReady": true,
+            "availableModels": [
+                [
+                    "id": "orbis-claude/claude-sonnet-4-5",
+                    "provider": "orbis-claude",
+                    "providerLabel": "Claude · LinkBus",
+                    "modelId": "claude-sonnet-4-5",
+                    "label": "Claude Sonnet 4.5"
+                ],
+                [
+                    "id": "openai-codex/gpt-5.2-codex",
+                    "provider": "openai-codex",
+                    "providerLabel": "Codex · ChatGPT Pro",
+                    "modelId": "gpt-5.2-codex",
+                    "label": "GPT-5.2 Codex"
+                ],
+                [
+                    "id": "deepseek/deepseek-v4-pro",
+                    "provider": "deepseek",
+                    "providerLabel": "DeepSeek",
+                    "modelId": "deepseek-v4-pro",
+                    "label": "DeepSeek V4 Pro"
+                ]
+            ],
+            "availableAgents": ["claude", "codex", "pi"],
+            "thinkingLevel": "high",
+            "runningCount": 2,
             "needsYouCount": 1,
+            "collabGroups": [
+                [
+                    "groupId": "cg-preview-dag",
+                    "title": "多 Agent 协作画布双端联调",
+                    "mode": "dag",
+                    "status": "running",
+                    "repoPath": "/Projects/orbis",
+                    "maxRounds": 3,
+                    "currentRound": 1,
+                    "nodes": [
+                        [
+                            "nodeId": "proto",
+                            "title": "协议扩展",
+                            "role": "implementer",
+                            "agentKind": "codex",
+                            "status": "completed",
+                            "layer": 0,
+                            "dependsOn": [],
+                            "joinMode": "all",
+                            "branch": "bot/dag-proto",
+                            "round": 1,
+                            "summary": "host-bot.ts 与单测全绿",
+                            "diffAdditions": 118,
+                            "diffDeletions": 12,
+                            "updatedAt": 1793232010000,
+                        ],
+                        [
+                            "nodeId": "ios",
+                            "itemId": "dispatch-2",
+                            "title": "iOS 视图",
+                            "role": "implementer",
+                            "agentKind": "claude",
+                            "status": "running",
+                            "layer": 1,
+                            "dependsOn": ["proto"],
+                            "joinMode": "all",
+                            "branch": "bot/dag-ios",
+                            "round": 1,
+                            "activitySummary": "正在渲染微缩拓扑带与交互画布",
+                            "diffAdditions": 246,
+                            "diffDeletions": 18,
+                            "updatedAt": 1793232030000,
+                        ],
+                        [
+                            "nodeId": "android",
+                            "title": "Android 视图",
+                            "role": "implementer",
+                            "agentKind": "pi",
+                            "status": "running",
+                            "layer": 1,
+                            "dependsOn": ["proto"],
+                            "joinMode": "all",
+                            "branch": "bot/dag-android",
+                            "round": 1,
+                            "activitySummary": "正在联调 Compose 画布",
+                            "diffAdditions": 212,
+                            "diffDeletions": 9,
+                            "updatedAt": 1793232035000,
+                        ],
+                        [
+                            "nodeId": "integrate",
+                            "title": "汇聚集成",
+                            "role": "integrator",
+                            "agentKind": "codex",
+                            "status": "queued",
+                            "layer": 2,
+                            "dependsOn": ["ios", "android"],
+                            "joinMode": "all",
+                            "round": 1,
+                            "activitySummary": "等待前置双端节点全部完成",
+                            "updatedAt": 1793232035000,
+                        ],
+                    ],
+                    "edges": [
+                        ["fromNodeId": "proto", "toNodeId": "ios", "kind": "depends_on", "active": true],
+                        ["fromNodeId": "proto", "toNodeId": "android", "kind": "depends_on", "active": true],
+                        ["fromNodeId": "ios", "toNodeId": "integrate", "kind": "depends_on", "active": false],
+                        ["fromNodeId": "android", "toNodeId": "integrate", "kind": "depends_on", "active": false],
+                    ],
+                    "sharedArtifacts": [
+                        [
+                            "id": "art-1",
+                            "nodeId": "proto",
+                            "kind": "contract",
+                            "summary": "协议层已冻结 collabGroups 与多模式编排字段",
+                            "files": ["packages/protocol/src/host-bot.ts"],
+                            "createdAt": 1793232010000,
+                        ],
+                    ],
+                    "createdAt": 1793231950000,
+                    "updatedAt": 1793232035000,
+                ],
+            ],
+            "settledRecords": [
+                [
+                    "id": "settled-1",
+                    "origin": "dispatched",
+                    "title": "清理旧版协议分流",
+                    "summary": "20 项单测通过",
+                    "settledAt": 1793231800000,
+                    "worktreeCleaned": true,
+                ]
+            ],
             "items": [
                 [
                     "id": "dispatch-1",
+                    "origin": "dispatched",
+                    "round": 2,
                     "title": "修复资源管理内存采样",
                     "repoPath": "/Projects/orbis",
-                    "cwd": "/Projects/orbis",
+                    "cwd": "/Projects/worktrees/fix-resources",
                     "branch": "fix/resources",
-                    "agentKind": "codex",
-                    "sessionId": "session-1",
-                    "runtimeId": "preview-codex",
+                    "agentKind": "dsh",
+                    "sessionId": "session-3",
+                    "runtimeId": "preview-dsh",
                     "status": "needs_you",
                     "summary": "等待确认执行清理脚本",
-                    "pendingPrompt": "是否继续？",
+                    "pendingPrompt": "是否允许执行清理脚本",
+                    "pendingAction": [
+                        "requestId": "act-preview-1",
+                        "kind": "approval",
+                        "title": "允许执行清理脚本",
+                        "prompt": "需要在隔离工作树执行清理校验",
+                    ],
                     "createdAt": 1793232000000,
                     "updatedAt": 1793232050000,
                 ],
                 [
                     "id": "dispatch-2",
+                    "origin": "watched",
                     "title": "补齐移动端回归用例",
                     "repoPath": "/Projects/website",
                     "cwd": "/Projects/website",
@@ -1117,6 +1253,9 @@ private final class PreviewTransport: OrbisTransport {
                 ready["deviceFeatures"] = negotiatedFeatures
             }
             receive(ready, "ctl")
+            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot") {
+                receive(["type": "host.bot.snapshot", "requestId": "preview-bot-init", "snapshot": self.previewBotSnapshot()], "ctl")
+            }
             var path: [String: Any] = ["type": "device.path", "path": "relay"]
             if !ProcessInfo.processInfo.arguments.contains("--preview-no-rtt") { path["rttMs"] = 42 }
             receive(path, "ctl")
@@ -1561,9 +1700,8 @@ private final class PreviewTransport: OrbisTransport {
         } else if object["type"] as? String == "host.bot.open" {
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "snapshot": previewBotSnapshot(),
-                      "activated": ["agentKind": botAgentKind, "sessionId": botSessionId, "runtimeId": "preview-codex"]], "ctl")
+                      "activated": ["sessionId": botSessionId, "runtimeId": "preview-codex"]], "ctl")
         } else if object["type"] as? String == "host.bot.configure" {
-            if let kind = object["agentKind"] as? String, !kind.isEmpty { botAgentKind = kind }
             if let soul = object["soul"] as? String { botSoul = soul }
             if let memory = object["memory"] as? String { botMemory = memory }
             botRevision += 1
@@ -1574,6 +1712,10 @@ private final class PreviewTransport: OrbisTransport {
             botSessionId = "bot-session-\(botRevision)"
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "snapshot": previewBotSnapshot()], "ctl")
+        } else if ["host.bot.watch", "host.bot.respond", "host.bot.control"].contains(object["type"] as? String ?? "") {
+            botRevision += 1
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
+                      "status": "applied", "snapshot": previewBotSnapshot()], "ctl")
         } else if object["type"] as? String == "host.resources.read" {
             receive?(["type": "host.resources.snapshot", "requestId": object["requestId"]!,
                       "snapshot": previewResourcesSnapshot()], "ctl")

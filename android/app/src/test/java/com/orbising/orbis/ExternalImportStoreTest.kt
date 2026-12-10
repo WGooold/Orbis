@@ -56,18 +56,25 @@ class ExternalImportStoreTest {
         assertFalse(File(root, "ready-${removed.single().id}").exists())
     }
 
-    // OI-08: ordering may lift the last target and the open chat, but never drops or merges same-ID sessions across computers.
-    @Test fun pickerOrderLeadsWithRecentThenOpenChat() {
-        fun choice(host: String, session: String, current: Boolean = false) = ExternalImportChoice(
-            ExternalImportDestination(ExternalImportTarget(host, "pair-$host", session, "/work"), host, session), "pi", false, current)
-        val choices = listOf(choice("a", "s1"), choice("a", "s2", current = true), choice("b", "s1"), choice("b", "s3"))
-        val recent = choices[3].destination.target
-        val ordered = orderImportChoices(choices, recent)
-        assertEquals(listOf(listOf("b/s3", "b/s1"), listOf("a/s2", "a/s1")),
-            ordered.map { group -> group.map { "${it.destination.target.hostId}/${it.destination.target.sessionId}" } })
-        assertEquals(listOf(listOf("a/s1", "a/s2"), listOf("b/s1", "b/s3")),
-            orderImportChoices(choices.map { it.copy(current = false) }, null)
-                .map { group -> group.map { "${it.destination.target.hostId}/${it.destination.target.sessionId}" } })
+    // OI-08 / ADR-0107: Bot mode leads with Orbis Bot; Classic mode leads with recent then open chat.
+    @Test fun pickerOrderLeadsWithBotInBotModeOrRecentThenOpenChat() {
+        fun choice(host: String, session: String, current: Boolean = false, isBotMain: Boolean = false) = ExternalImportChoice(
+            ExternalImportDestination(ExternalImportTarget(host, "pair-$host", session, "/work"), host, session),
+            "pi", false, current, isBotMain)
+        val choices = listOf(
+            choice("a", "s1"),
+            choice("a", "s-bot", isBotMain = true),
+            choice("a", "s2", current = true),
+            choice("b", "s1"),
+            choice("b", "s3"),
+        )
+        val recent = choices[4].destination.target
+        val orderedClassic = orderImportChoices(choices, recent, preferBot = false)
+        assertEquals(listOf(listOf("b/s3", "b/s1"), listOf("a/s2", "a/s1", "a/s-bot")),
+            orderedClassic.map { group -> group.map { "${it.destination.target.hostId}/${it.destination.target.sessionId}" } })
+        val orderedBot = orderImportChoices(choices, recent, preferBot = true)
+        assertEquals(listOf(listOf("a/s-bot", "a/s2", "a/s1"), listOf("b/s3", "b/s1")),
+            orderedBot.map { group -> group.map { "${it.destination.target.hostId}/${it.destination.target.sessionId}" } })
     }
 
     @Test fun requiresLiveUnambiguousSessionAndBindsThePairing() {

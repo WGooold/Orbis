@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import {
   AGENT_CATALOG_ENTRIES,
+  isBotRuntimeId,
   type AgentKind,
   type AgentResourceGroup,
   type HostResourceAction,
@@ -948,8 +949,13 @@ export class HostResourceManager {
       if (list.length < MAX_SERVICES_PER_AGENT) { list.push(svc); servicesByAgent.set(svc.agentKind, list); }
     }
     const sessionsByAgent = new Map<AgentKind, SessionResourceItem[]>();
+    const botSessions: SessionResourceItem[] = [];
     for (const wsSessions of sessionsByWorkspace.values()) {
       for (const s of wsSessions) {
+        if (s.runtimeId !== null && isBotRuntimeId(s.runtimeId)) {
+          if (botSessions.length < MAX_SESSIONS_PER_WORKSPACE) botSessions.push(s);
+          continue;
+        }
         const list = sessionsByAgent.get(s.agentKind) ?? [];
         if (list.length < MAX_SESSIONS_PER_WORKSPACE) { list.push(s); sessionsByAgent.set(s.agentKind, list); }
       }
@@ -961,6 +967,29 @@ export class HostResourceManager {
     const agentKinds = new Set<AgentKind>([...servicesByAgent.keys(), ...sessionsByAgent.keys()]);
     const agentHistoryKeys = new Set<string>();
     const agents: AgentResourceGroup[] = [];
+
+    if (botSessions.length > 0) {
+      botSessions.sort((a, b) => {
+        if ((a.status === "running") !== (b.status === "running")) return a.status === "running" ? -1 : 1;
+        if (b.memoryBytes !== a.memoryBytes) return b.memoryBytes - a.memoryBytes;
+        return a.title.localeCompare(b.title);
+      });
+      const botHistoryKey = "agent:orbisBot";
+      agentHistoryKeys.add(botHistoryKey);
+      agents.push({
+        id: botHistoryKey,
+        agentKind: null,
+        label: "Orbis Bot",
+        isTerminalGroup: false,
+        locality: "local",
+        cpuPercent: 0,
+        memoryBytes: 0,
+        history: pushHistory(this.#agentHistory, botHistoryKey, 0),
+        services: [],
+        sessions: botSessions,
+        processes: [],
+      });
+    }
 
     for (const kind of agentKinds) {
       const services = servicesByAgent.get(kind) ?? [];

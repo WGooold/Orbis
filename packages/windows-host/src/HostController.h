@@ -145,6 +145,7 @@ class HostController : public QObject {
     Q_PROPERTY(QString resourceError READ resourceError NOTIFY resourcesChanged)
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
+    Q_PROPERTY(QString selectedBotId READ selectedBotId NOTIFY selectedBotIdChanged)
     Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
     Q_PROPERTY(bool tokenUsageLoading READ tokenUsageLoading NOTIFY tokenUsageChanged)
     Q_PROPERTY(QString tokenUsageError READ tokenUsageError NOTIFY tokenUsageChanged)
@@ -266,6 +267,7 @@ public:
     QString resourceError() const { return m_resourceError; }
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
+    QString selectedBotId() const { return m_selectedBotId; }
     QVariantMap tokenUsage() const { return m_tokenUsage; }
     bool tokenUsageLoading() const { return m_tokenUsagePending > 0; }
     QString tokenUsageError() const { return m_tokenUsageError; }
@@ -336,11 +338,17 @@ public:
     Q_INVOKABLE void importExtensions(const QStringList &sources = {});
     Q_INVOKABLE void resyncExtensions(const QString &target = {});
     Q_INVOKABLE QString pickSkillDirectory();
-    Q_INVOKABLE void loadBot();
+    Q_INVOKABLE void loadBot(const QString &botId = {});
+    Q_INVOKABLE void selectBot(const QString &botId);
+    Q_INVOKABLE void createBot(const QString &name = {}, const QString &templateId = {}, const QString &soul = {}, const QString &avatarColor = {}, const QString &avatarId = {}, const QVariantList &projectDirs = {});
+    Q_INVOKABLE void deleteBot(const QString &botId);
     Q_INVOKABLE void saveBot(const QVariantMap &draft);
     Q_INVOKABLE void resetBotSession();
     Q_INVOKABLE void dismissBotItem(const QString &itemId);
     Q_INVOKABLE void clearCompletedBotItems();
+    Q_INVOKABLE void watchBotSession(const QString &runtimeId, bool watch = true);
+    Q_INVOKABLE void respondBotAction(const QString &itemId, const QString &actionRequestId, const QString &decision, const QString &optionId = {}, const QString &note = {});
+    Q_INVOKABLE void controlBot(const QString &action, const QString &itemId = {}, const QString &memoryEntry = {}, bool force = false, const QString &groupId = {}, const QString &nodeId = {});
     Q_INVOKABLE void openBotPath(const QString &path);
     Q_INVOKABLE QString pickBotWorktreeRoot(const QString &currentPath = {});
     Q_INVOKABLE void restartDshServer();
@@ -414,6 +422,7 @@ signals:
     void extensionMcpLoaded(const QVariantMap &detail);
     void extensionSaved(const QString &kind);
     void hostBotChanged();
+    void selectedBotIdChanged();
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();
     void updateConfirmationRequested();
@@ -483,7 +492,7 @@ private:
     bool canEditAgySetup() const;
     void applyAgentEnablement(const QJsonObject &snapshot, bool announce = false);
     void applyAgentExtensions(const QJsonObject &snapshot);
-    void applyHostBot(const QJsonObject &snapshot);
+    void applyHostBot(const QJsonObject &snapshot, bool forceSwitch = false);
     void enqueueAgentChoices(const QStringList &kinds, bool enabled, double expectedRevision, bool batch);
     void pumpAgentChoices();
     void failAgentChoice();
@@ -602,6 +611,9 @@ private:
     QString m_piDefaultProvider;
     QVariantMap m_agentExtensions;
     QVariantMap m_hostBot;
+    QHash<QString, QVariantMap> m_botSnapshots;
+    QSet<QString> m_prefetchedBotIds;
+    QString m_selectedBotId = QStringLiteral("default");
     int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;

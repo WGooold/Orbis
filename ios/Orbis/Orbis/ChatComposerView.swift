@@ -174,6 +174,7 @@ struct ChatComposerView: View, Equatable {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.orbisFoldReading) private var foldReading
     @Environment(\.orbisIsBotMainChat) private var isBotMainChat
+    @Environment(\.orbisBotFormationCoordinator) private var botFormationCoordinator
     @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
     let composerFocus: ChatComposerFocus
     let sendFlight: MessageSendFlight
@@ -283,6 +284,12 @@ struct ChatComposerView: View, Equatable {
             }
             if !slash {
                 if isBotMainChat {
+                    if let coord = botFormationCoordinator {
+                        OrbisBotCoordinatorFormationBar(
+                            coordinator: coord,
+                            enabled: facts.canSend && !voiceInput.isActive
+                        )
+                    }
                     if let permissions = runtime.permissionManagement {
                         HStack {
                             Spacer(minLength: 0)
@@ -723,13 +730,23 @@ struct ChatComposerView: View, Equatable {
             return
         }
         let text = currentDraft
+        let outgoingText: String = {
+            if isBotMainChat && !slash && !text.isEmpty, let coord = botFormationCoordinator {
+                return applyBotFormationPrefix(coord.selected, rawInput: text)
+            }
+            return text
+        }()
         let existing = Set(actions.pendingSends.items.map(\.messageId))
         let accepted: Bool
         // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
         let messageSlash = slash && command.map(actions.producesMessage) == true
         if slash, let command { accepted = actions.executeSlash(command.name, args: commandArguments(command), composerDraft: messageSlash ? nil : text) }
-        else { accepted = actions.sendMessage(text.isEmpty ? "请查看附件。" : text, delivery: delivery, attachmentIds: Set(attachments.map(\.id))) }
+        else { accepted = actions.sendMessage(text.isEmpty ? "请查看附件。" : outgoingText, delivery: delivery, attachmentIds: Set(attachments.map(\.id))) }
         if accepted {
+            if isBotMainChat && !slash {
+                botFormationCoordinator?.selected = .auto
+                composerFocus.focused = false
+            }
             cancelVoiceCleanup()
             onAcceptedSend(existing)
             OrbisHaptics.commit()

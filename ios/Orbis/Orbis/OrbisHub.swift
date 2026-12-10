@@ -120,10 +120,15 @@ final class OrbisStore: ObservableObject {
 
     private func install(_ pairing: HostPairing, connect: Bool) {
         observations.removeValue(forKey: pairing.hostId)?.cancel()
-        connections.removeValue(forKey: pairing.hostId)?.shutdown(); started.remove(pairing.hostId)
+        if let prev = connections.removeValue(forKey: pairing.hostId) { prev.didChangeRuntimeSelection = nil; prev.shutdown() }
+        started.remove(pairing.hostId)
         let connection = HostConnection(secure: secure, transport: factory(pairing), deviceName: deviceName,
             autoConnect: false, preferences: preferences, transferRoot: root, initialPairing: pairing, isolated: true, historyWorker: historyWorker, localStores: localStores)
         connection.didUpdatePairing = { [weak self] updated in self?.updatePairing(updated) }
+        connection.didChangeRuntimeSelection = { [weak self] in
+            guard let self, self.screenPublicationsReady else { return }
+            self.chatScreens.refresh()
+        }
         connections[pairing.hostId] = connection
         observations[pairing.hostId] = connection.objectWillChange.sink { [weak self] _ in self?.publishChanges(hostId: pairing.hostId) }
         if connect { started.insert(pairing.hostId); connection.connect(hostId: pairing.hostId) }
@@ -447,12 +452,24 @@ final class OrbisStore: ObservableObject {
     var botBusy: Bool { activeConnection.botBusy }
     var botError: String? { activeConnection.botError }
     func refreshHostBot() { activeConnection.refreshHostBot() }
+    func selectHostBot(_ botId: String) { activeConnection.selectHostBot(botId); chatScreens.refresh() }
+    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
+        activeConnection.createHostBot(name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs)
+    }
+    func deleteHostBot(_ botId: String) { activeConnection.deleteHostBot(botId) }
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) { activeConnection.openHostBot(prompt: prompt, completion: completion) }
-    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil) {
-        activeConnection.configureHostBot(expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
+        activeConnection.configureHostBot(expectedRevision: expectedRevision, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) { activeConnection.dismissHostBotItem(itemId: itemId, clearCompleted: clearCompleted) }
+    func watchHostBotSession(runtimeId: String, watch: Bool) { activeConnection.watchHostBotSession(runtimeId: runtimeId, watch: watch) }
+    func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {
+        activeConnection.respondHostBotAction(itemId: itemId, actionRequestId: actionRequestId, decision: decision, optionId: optionId, note: note)
+    }
+    func controlHostBot(action: String, itemId: String? = nil, groupId: String? = nil, nodeId: String? = nil, memoryEntry: String? = nil, force: Bool? = nil, agentKind: String? = nil) {
+        activeConnection.controlHostBot(action: action, itemId: itemId, groupId: groupId, nodeId: nodeId, memoryEntry: memoryEntry, force: force, agentKind: agentKind)
+    }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {
         for connection in Array(connections.values) { await connection.waitForPendingEvents() }

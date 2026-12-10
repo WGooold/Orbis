@@ -525,6 +525,7 @@ struct SharedWorkspaceSheetView: View {
     @ObservedObject var connection: HostConnection
     @ObservedObject private var transfers: FileTransfers
     let agentKind: String?
+    let agentTitleOverride: String?
     let runtimeStatus: String
     let sessionCwd: String
     @Binding var fullScreen: Bool
@@ -536,6 +537,7 @@ struct SharedWorkspaceSheetView: View {
     init(
         connection: HostConnection,
         agentKind: String?,
+        agentTitleOverride: String? = nil,
         runtimeStatus: String,
         sessionCwd: String = "",
         fullScreen: Binding<Bool>,
@@ -547,6 +549,7 @@ struct SharedWorkspaceSheetView: View {
         self.connection = connection
         self._transfers = ObservedObject(wrappedValue: connection.transfers)
         self.agentKind = agentKind
+        self.agentTitleOverride = agentTitleOverride
         self.runtimeStatus = runtimeStatus
         self.sessionCwd = sessionCwd
         self._fullScreen = fullScreen
@@ -588,8 +591,8 @@ struct SharedWorkspaceSheetView: View {
     @FocusState private var renameFocused: Bool
 
     private var palette: OrbisPalette { OrbisPalette(scheme) }
-    private var accent: Color { envAccent ?? palette.agent(agentKind) }
-    private var agentDisplayTitle: String { agentTitle(agentKind) }
+    private var accent: Color { envAccent ?? (agentKind == nil ? palette.accent : palette.agent(agentKind)) }
+    private var agentDisplayTitle: String { agentTitleOverride ?? agentTitle(agentKind) }
     private var hostIdentityKey: String { connection.selectedHost?.hostId ?? "default" }
     private var currentPath: String { connection.sharedWorkspaceCurrentPath }
     private var canWriteCurrentDirectory: Bool {

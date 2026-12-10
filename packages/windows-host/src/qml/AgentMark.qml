@@ -7,12 +7,23 @@ Item {
     id: mark
     property string kind: ""
     property color tint: Theme.agent(kind)
-    readonly property string imageSource: AgentMarks.source(kind, tint, Theme.dark)
-    readonly property bool hasMark: imageSource.length > 0
+    readonly property bool isOrbisBot: kind === "orbisBot"
+    readonly property string imageSource: isOrbisBot ? "" : AgentMarks.source(kind, tint, Theme.dark)
+    readonly property bool hasMark: isOrbisBot || imageSource.length > 0
     implicitWidth: Theme.iconMd
     implicitHeight: Theme.iconMd
     Accessible.ignored: true
+    SymbolIcon {
+        visible: mark.isOrbisBot
+        anchors.centerIn: parent
+        name: "bot"
+        color: mark.tint
+        width: Math.min(mark.width, mark.height) * 0.9
+        height: width
+        Accessible.ignored: true
+    }
     Image {
+        visible: !mark.isOrbisBot
         objectName: "agentMarkImage"
         anchors.centerIn: parent
         width: Math.min(mark.width, mark.height) * 0.9

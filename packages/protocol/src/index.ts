@@ -23,7 +23,7 @@ import {
 } from "./shared-workspace.js";
 export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
-import { HostBotReadSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotUpdateSchema } from "./host-bot.js";
+import { BotRuntimeRoleSchema, HostBotReadSchema, HostBotCreateSchema, HostBotDeleteSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotWatchSchema, HostBotRespondSchema, HostBotControlSchema, HostBotUpdateSchema } from "./host-bot.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
@@ -269,6 +269,8 @@ export const RuntimeMetadataSchema = z.strictObject({
   permissionManagement: PermissionManagementSchema.optional(),
   /** ADR-0064 / claude.send-now.v1: runtime can abort active turn and submit immediately. */
   steerSupported: z.boolean().optional(),
+  /** ADR-0107 / host.bot.v2: Host-stamped ownership role (projected only to host.bot.v2 devices). */
+  botRole: BotRuntimeRoleSchema.optional(),
 });
 export type RuntimeMetadata = z.infer<typeof RuntimeMetadataSchema>;
 
@@ -1354,10 +1356,15 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentExtensionsMcpToggleSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   AgentExtensionsResyncSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotReadSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotCreateSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotDeleteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotOpenSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotConfigureSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotItemDismissSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotResetSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotWatchSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotRespondSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotControlSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),

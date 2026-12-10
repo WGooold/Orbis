@@ -16,7 +16,7 @@ await stageQaActivation(output, undefined);
 await writeFile(join(output, "package.json"), JSON.stringify({ name: "orbis-host-runtime", private: true, type: "module", version: "0.1.0" }, null, 2));
 await cp(join(root, "LICENSE"), join(output, "LICENSE"));
 await cp(join(root, "THIRD-PARTY-NOTICES.md"), join(output, "THIRD-PARTY-NOTICES.md"));
-const copied = new Set();
+const copied = new Map();
 const inventory = [];
 
 async function locate(name, from) {
@@ -29,9 +29,13 @@ async function locate(name, from) {
 }
 
 async function bundle(source, target) {
-  if (copied.has(target)) return;
-  copied.add(target);
   const actual = await realpath(source);
+  const existing = copied.get(target);
+  if (existing) {
+    if (existing === actual) return;
+    throw new Error(`Conflicting runtime dependency target ${target}: ${existing} vs ${actual}`);
+  }
+  copied.set(target, actual);
   const manifest = JSON.parse(await readFile(join(actual, "package.json"), "utf8"));
   await mkdir(target, { recursive: true });
   const workspace = actual.startsWith(join(root, "packages") + sep);
@@ -48,18 +52,25 @@ async function bundle(source, target) {
   // then mistakes for the user's installation.
   const dependencies = { ...manifest.dependencies, ...manifest.optionalDependencies, ...(workspace ? {} : manifest.peerDependencies) };
   for (const name of Object.keys(dependencies)) {
-    const dependency = await locate(name, actual);
+    if (name.split("/").some(part => !part || part === "." || part === ".." || part.includes(":") || part.includes("\\"))) {
+      throw new Error(`Invalid runtime dependency name: ${name}`);
+    }
+    const dependency = (await locate(name, source)) ?? (await locate(name, actual));
     if (!dependency) {
       if (manifest.optionalDependencies?.[name] || manifest.peerDependenciesMeta?.[name]?.optional) continue;
       throw new Error(`Missing runtime dependency ${name} required by ${manifest.name}`);
     }
-    // A worktree may junction third-party packages to another checkout. Their nested resolution
-    // then returns that checkout's drive/path; retain npm's node_modules suffix in the package.
-    const local = relative(join(root, "node_modules"), dependency);
-    const rel = local.startsWith("..") || isAbsolute(local)
-      ? dependency.match(/(?:^|[\\/])node_modules[\\/](.+)$/)?.[1] : local;
-    if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).some(part => part === ".." || part.includes(":"))) throw new Error(`Invalid runtime dependency path: ${name}`);
-    await bundle(dependency, join(output, "node_modules", rel));
+    const depActual = await realpath(dependency);
+    // Place dependencies where Node's runtime module loader resolves them from `target`:
+    // hoist to `output/node_modules/<name>` unless a different version is already hoisted there,
+    // in which case nest under `target/node_modules/<name>` rather than preserving unreachable
+    // symlink-target paths such as `pi-coding-agent/node_modules/...`.
+    const hoistedTarget = join(output, "node_modules", ...name.split("/"));
+    const hoistedActual = copied.get(hoistedTarget);
+    const depTarget = !hoistedActual || hoistedActual === depActual
+      ? hoistedTarget
+      : join(target, "node_modules", ...name.split("/"));
+    await bundle(dependency, depTarget);
   }
 }
 

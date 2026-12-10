@@ -1,0 +1,536 @@
+import type { HarnessTool } from "@earendil-works/pi-agent-core";
+import type { AgentKind, BotCollabJoinMode, BotCollabMode, BotCollabRole } from "@orbis/protocol";
+import Type from "typebox";
+
+export interface BotForemanCollabNodeToolInput {
+  nodeId: string;
+  title: string;
+  role: BotCollabRole;
+  agentKind: AgentKind;
+  prompt: string;
+  dependsOn?: string[];
+  joinMode?: BotCollabJoinMode;
+  branch?: string;
+  workspaceFrom?: string;
+  readOnly?: boolean;
+  reworkToNodeId?: string;
+  maxReworkRounds?: number;
+}
+
+/**
+ * Typed callback surface injected by BotManager into the Pi Core foreman tools.
+ * Strictly foreman-scoped: zero bash execution and zero arbitrary code-editing tools.
+ */
+export interface BotForemanToolCallbacks {
+  // 1. Sensing & cross-agent history
+  listWorkspaces(args: { refreshGit?: boolean; limit?: number }): Promise<unknown>;
+  searchHistory(args: { query?: string; repoPath?: string; agentKind?: AgentKind; limit?: number }): Promise<unknown>;
+  readSession(args: { sessionId: string; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
+  lookAround(): Promise<unknown>;
+
+  // 2. Watch, dispatch, pipeline, steer, rework & worktree cleanup
+  watchSession(args: { runtimeId: string }): Promise<unknown>;
+  unwatchSession(args: { runtimeId: string }): Promise<unknown>;
+  resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
+  dispatchWorker(args: {
+    title: string;
+    repoPath?: string;
+    prompt: string;
+    agentKind?: AgentKind;
+    branch?: string;
+    afterIds?: string[];
+    attachments?: string[];
+    inheritCwd?: string;
+  }): Promise<unknown>;
+  sendToWorker(args: {
+    itemId: string;
+    message: string;
+    attachments?: string[];
+    rework?: boolean;
+  }): Promise<unknown>;
+  stopWorker(args: { itemId: string }): Promise<unknown>;
+  cancelQueuedWorker(args: { itemId: string }): Promise<unknown>;
+  cleanupWorktree(args: { itemId: string; force?: boolean }): Promise<unknown>;
+
+  // 2b. Orthogonal multi-agent collaborative orchestration (ADR-0110)
+  orchestrateCollaboration?(args: {
+    title: string;
+    mode?: BotCollabMode;
+    draft?: boolean;
+    repoPath?: string;
+    maxRounds?: number;
+    initialContract?: string;
+    nodes: BotForemanCollabNodeToolInput[];
+  }): Promise<unknown>;
+  addCollabNode?(
+    args: {
+      groupId: string;
+    } & BotForemanCollabNodeToolInput,
+  ): Promise<unknown>;
+  selectRaceWinner?(args: { groupId: string; nodeId: string }): Promise<unknown>;
+  cancelCollabGroup?(args: { groupId: string }): Promise<unknown>;
+
+  // 3. Approvals & 0-Token waits
+  listApprovals(): Promise<unknown>;
+  resolveApproval(args: {
+    itemId: string;
+    actionRequestId: string;
+    decision: "approve_once" | "reject" | "select";
+    optionId?: string;
+    note?: string;
+  }): Promise<unknown>;
+  waitCondition(args: {
+    label: string;
+    afterSeconds?: number;
+    command?: string;
+    cwd?: string;
+    pollIntervalSeconds?: number;
+  }): Promise<unknown>;
+  cancelWait(args: { waitId: string }): Promise<unknown>;
+
+  // 4. Memory governance (preserving v1 SOUL/MEMORY/topic/25%-cap/14-day-tombstone guardrails)
+  memoryShow(args: { target?: "soul" | "memory" | "all"; topic?: string }): Promise<unknown>;
+  memorySearch(args: { query: string }): Promise<unknown>;
+  memoryUpdate(args: { target: "soul" | "memory" | "topic"; topic?: string; entry: string }): Promise<unknown>;
+  memoryForget(args: { entry: string }): Promise<unknown>;
+  memoryDemote(args: { entry: string; topic: string }): Promise<unknown>;
+  memoryRetire(args: { entries: string[]; reason?: string }): Promise<unknown>;
+
+  // 5. Multi-bot roster & peer delegation
+  listBots?(): Promise<unknown>;
+  askBot?(args: { targetBot: string; prompt: string }): Promise<unknown>;
+}
+
+function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
+  const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+  return {
+    content: [{ type: "text", text }],
+    details: payload,
+  };
+}
+
+function makeTool<TArgs>(
+  name: string,
+  label: string,
+  description: string,
+  parameters: ReturnType<typeof Type.Object>,
+  handler: (args: TArgs) => Promise<unknown>,
+  replay: "safe" | "never" = "never",
+): HarnessTool {
+  return {
+    name,
+    label,
+    description,
+    parameters: parameters as unknown as HarnessTool["parameters"],
+    replay,
+    async execute(_toolCallId: string, params: unknown) {
+      const result = await handler((params ?? {}) as TArgs);
+      return toToolResult(result);
+    },
+  };
+}
+
+const AgentKindUnion = Type.Union([
+  Type.Literal("claude"),
+  Type.Literal("codex"),
+  Type.Literal("codexDesktop"),
+  Type.Literal("pi"),
+  Type.Literal("dsh"),
+  Type.Literal("dshDesktop"),
+  Type.Literal("kimiCode"),
+  Type.Literal("kimiCodeDesktop"),
+  Type.Literal("opencode"),
+  Type.Literal("hermes"),
+  Type.Literal("openclaw"),
+  Type.Literal("agy"),
+]);
+
+const CollabRoleUnion = Type.Union([
+  Type.Literal("planner"),
+  Type.Literal("implementer"),
+  Type.Literal("reviewer"),
+  Type.Literal("integrator"),
+  Type.Literal("contestant"),
+]);
+
+const CollabJoinModeUnion = Type.Union([
+  Type.Literal("all"),
+  Type.Literal("any"),
+  Type.Literal("pick_one"),
+]);
+
+const CollabNodeToolFields = {
+  nodeId: Type.String({ minLength: 1 }),
+  title: Type.String({ minLength: 1 }),
+  role: CollabRoleUnion,
+  agentKind: AgentKindUnion,
+  prompt: Type.String({ minLength: 1 }),
+  dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  joinMode: Type.Optional(CollabJoinModeUnion),
+  branch: Type.Optional(Type.String()),
+  workspaceFrom: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description: "复用指定上游祖先节点的同一 Git Worktree（常用于只读审查者或同分支接力工序）；缺省则创建独立工作树",
+    }),
+  ),
+  readOnly: Type.Optional(Type.Boolean({ description: "是否声明为只读校验/审查节点" })),
+  reworkToNodeId: Type.Optional(
+    Type.String({
+      minLength: 1,
+      description: "当本节点审查给出 verdict=request_changes 时，自动打回重跑的上游祖先节点 ID",
+    }),
+  ),
+  maxReworkRounds: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: 5,
+      description: "有界打回最大轮次（1..5，默认 3），触顶自动暂停交由用户拍板",
+    }),
+  ),
+};
+
+/**
+ * Creates the full ADR-0107 / ADR-0110 typed foreman HarnessTool registry for Pi Core AgentHarness.
+ */
+export function createBotForemanTools(cb: BotForemanToolCallbacks): HarnessTool[] {
+  return [
+    makeTool(
+      "list_workspaces",
+      "查看电脑工作区",
+      "列出电脑上各编码 Agent 最近活跃的 Git 仓库、分支与未提交文件状态。",
+      Type.Object({
+        refreshGit: Type.Optional(Type.Boolean()),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 32 })),
+      }),
+      (args: { refreshGit?: boolean; limit?: number }) => cb.listWorkspaces(args),
+      "safe",
+    ),
+    makeTool(
+      "search_history",
+      "检索跨 Agent 历史会话",
+      "跨 Claude、Codex、Pi、DSH 等编码 Agent 离线历史搜索会话标题、首句与工作目录。",
+      Type.Object({
+        query: Type.Optional(Type.String()),
+        repoPath: Type.Optional(Type.String()),
+        agentKind: Type.Optional(AgentKindUnion),
+        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+      }),
+      (args: { query?: string; repoPath?: string; agentKind?: AgentKind; limit?: number }) => cb.searchHistory(args),
+      "safe",
+    ),
+    makeTool(
+      "read_session",
+      "读取会话尾部记录",
+      "有界读取指定在线或离线编码会话的最近消息摘要（受 64KB 与条数限制）。",
+      Type.Object({
+        sessionId: Type.String({ minLength: 1 }),
+        maxMessages: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+        maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: 65536 })),
+      }),
+      (args: { sessionId: string; maxMessages?: number; maxBytes?: number }) => cb.readSession(args),
+      "safe",
+    ),
+    makeTool(
+      "look_around",
+      "巡检电脑现场",
+      "巡检当前在途任务、外部活跃会话、待确认请求与停滞脏工作树。",
+      Type.Object({}),
+      () => cb.lookAround(),
+      "safe",
+    ),
+    makeTool(
+      "watch_session",
+      "跟踪外部会话",
+      "非侵入地将电脑上正在运行的外部编码会话纳入工作台跟踪。",
+      Type.Object({ runtimeId: Type.String({ minLength: 1 }) }),
+      (args: { runtimeId: string }) => cb.watchSession(args),
+    ),
+    makeTool(
+      "unwatch_session",
+      "取消跟踪外部会话",
+      "将外部会话移出跟踪列表，不关闭电脑原会话进程。",
+      Type.Object({ runtimeId: Type.String({ minLength: 1 }) }),
+      (args: { runtimeId: string }) => cb.unwatchSession(args),
+    ),
+    makeTool(
+      "resume_session",
+      "恢复历史编码会话",
+      "按历史 sessionId 恢复指定编码 Agent 会话，可选直接纳入跟踪列表。",
+      Type.Object({
+        sessionId: Type.String({ minLength: 1 }),
+        agentKind: AgentKindUnion,
+        watch: Type.Optional(Type.Boolean()),
+      }),
+      (args: { sessionId: string; agentKind: AgentKind; watch?: boolean }) => cb.resumeSession(args),
+    ),
+    makeTool(
+      "dispatch_worker",
+      "派发编码工人任务",
+      "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。",
+      Type.Object({
+        title: Type.String({ minLength: 1 }),
+        repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
+        prompt: Type.String({ minLength: 1 }),
+        agentKind: Type.Optional(AgentKindUnion),
+        branch: Type.Optional(Type.String()),
+        afterIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        inheritCwd: Type.Optional(Type.String()),
+      }),
+      (args: {
+        title: string;
+        repoPath?: string;
+        prompt: string;
+        agentKind?: AgentKind;
+        branch?: string;
+        afterIds?: string[];
+        attachments?: string[];
+        inheritCwd?: string;
+      }) => cb.dispatchWorker(args),
+    ),
+    makeTool(
+      "send_to_worker",
+      "向工人发送纠偏或返工指令",
+      "向在途工人发送纠偏指令，或对已完工派单任务原位重开进入下一轮返工（round + 1）。",
+      Type.Object({
+        itemId: Type.String({ minLength: 1 }),
+        message: Type.String({ minLength: 1 }),
+        attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        rework: Type.Optional(Type.Boolean()),
+      }),
+      (args: { itemId: string; message: string; attachments?: string[]; rework?: boolean }) => cb.sendToWorker(args),
+    ),
+    makeTool(
+      "stop_worker",
+      "停止运行中的子任务",
+      "立即中止指定任务当前正在运行的工人回合。",
+      Type.Object({ itemId: Type.String({ minLength: 1 }) }),
+      (args: { itemId: string }) => cb.stopWorker(args),
+    ),
+    makeTool(
+      "cancel_queued_worker",
+      "取消排队中的后置工序",
+      "取消尚未启动的串联接力后置任务。",
+      Type.Object({ itemId: Type.String({ minLength: 1 }) }),
+      (args: { itemId: string }) => cb.cancelQueuedWorker(args),
+    ),
+    makeTool(
+      "cleanup_worktree",
+      "安全清理临时工作树",
+      "校验总管创建的临时工作树无未提交脏文件且已合入后，安全移除目录并更新结项状态。",
+      Type.Object({
+        itemId: Type.String({ minLength: 1 }),
+        force: Type.Optional(Type.Boolean()),
+      }),
+      (args: { itemId: string; force?: boolean }) => cb.cleanupWorktree(args),
+    ),
+    ...(cb.orchestrateCollaboration
+      ? [
+          makeTool(
+            "orchestrate_collaboration",
+            "编排多 Agent 自由协作拓扑图",
+            "基于四项正交原语（workspaceFrom 共享工作树、dependsOn + joinMode all/any/pick_one 依赖与局部比稿定标门、reworkToNodeId 有界打回回边、draft 零 Token 草案预览）编排任意多 Agent 协作图并实时投影至工作台画布。当节点数 >= 4 或用户指定拆解并行时请设置 draft=true 供用户先预览确认再启动。",
+            Type.Object({
+              title: Type.String({ minLength: 1 }),
+              mode: Type.Optional(
+                Type.Union([
+                  Type.Literal("graph"),
+                  Type.Literal("dag"),
+                  Type.Literal("review_loop"),
+                  Type.Literal("race"),
+                ]),
+              ),
+              draft: Type.Optional(
+                Type.Boolean({
+                  description: "为 true 时仅生成 0 Token 协作草案投影在工作台，等待用户点击开始执行后再真正拉起编码进程",
+                }),
+              ),
+              repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
+              maxRounds: Type.Optional(Type.Integer({ minimum: 1, maximum: 5 })),
+              initialContract: Type.Optional(Type.String()),
+              nodes: Type.Array(Type.Object(CollabNodeToolFields), { minItems: 1, maxItems: 16 }),
+            }),
+            (args: Parameters<NonNullable<BotForemanToolCallbacks["orchestrateCollaboration"]>>[0]) =>
+              cb.orchestrateCollaboration!(args),
+          ),
+        ]
+      : []),
+    ...(cb.addCollabNode
+      ? [
+          makeTool(
+            "add_collab_node",
+            "向协作组动态加派节点",
+            "向草案或运行中的协作组动态追加新的实现、比稿、集成或只读审查节点（支持 workspaceFrom 与 reworkToNodeId）并重算拓扑层级。",
+            Type.Object({
+              groupId: Type.String({ minLength: 1 }),
+              ...CollabNodeToolFields,
+            }),
+            (args: Parameters<NonNullable<BotForemanToolCallbacks["addCollabNode"]>>[0]) =>
+              cb.addCollabNode!(args),
+          ),
+        ]
+      : []),
+    ...(cb.selectRaceWinner
+      ? [
+          makeTool(
+            "select_race_winner",
+            "选定胜出方案",
+            "选定多方案比稿或 pick_one 闸门的胜出节点，保留该分支、解锁下游工序并自动清理其余落选工作树。",
+            Type.Object({
+              groupId: Type.String({ minLength: 1 }),
+              nodeId: Type.String({ minLength: 1 }),
+            }),
+            (args: { groupId: string; nodeId: string }) => cb.selectRaceWinner!(args),
+          ),
+        ]
+      : []),
+    ...(cb.cancelCollabGroup
+      ? [
+          makeTool(
+            "cancel_collab_group",
+            "停止并取消协作组",
+            "中止指定协作组内所有运行中的节点并取消尚未启动的排队节点。",
+            Type.Object({ groupId: Type.String({ minLength: 1 }) }),
+            (args: { groupId: string }) => cb.cancelCollabGroup!(args),
+          ),
+        ]
+      : []),
+    makeTool(
+      "list_approvals",
+      "查看待确认请求",
+      "列出当前所有待审批工具调用与工人提问。",
+      Type.Object({}),
+      () => cb.listApprovals(),
+      "safe",
+    ),
+    makeTool(
+      "resolve_approval",
+      "处理审批请求",
+      "受控单次放行低风险请求或拒绝越界请求（严禁永久放行）。",
+      Type.Object({
+        itemId: Type.String({ minLength: 1 }),
+        actionRequestId: Type.String({ minLength: 1 }),
+        decision: Type.Union([Type.Literal("approve_once"), Type.Literal("reject"), Type.Literal("select")]),
+        optionId: Type.Optional(Type.String()),
+        note: Type.Optional(Type.String()),
+      }),
+      (args: {
+        itemId: string;
+        actionRequestId: string;
+        decision: "approve_once" | "reject" | "select";
+        optionId?: string;
+        note?: string;
+      }) => cb.resolveApproval(args),
+    ),
+    makeTool(
+      "wait_condition",
+      "登记零 Token 守卫等待",
+      "登记定时提醒或只读命令退出码周期检查（等待期间零大模型消耗）。",
+      Type.Object({
+        label: Type.String({ minLength: 1 }),
+        afterSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 86400 })),
+        command: Type.Optional(Type.String()),
+        cwd: Type.Optional(Type.String()),
+        pollIntervalSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 3600 })),
+      }),
+      (args: {
+        label: string;
+        afterSeconds?: number;
+        command?: string;
+        cwd?: string;
+        pollIntervalSeconds?: number;
+      }) => cb.waitCondition(args),
+    ),
+    makeTool(
+      "cancel_wait",
+      "取消零 Token 守卫等待",
+      "取消已登记的定时提醒或条件检查器。",
+      Type.Object({ waitId: Type.String({ minLength: 1 }) }),
+      (args: { waitId: string }) => cb.cancelWait(args),
+    ),
+    makeTool(
+      "memory_show",
+      "查看 Bot 准则与长期记忆",
+      "读取 SOUL.md、MEMORY.md 或专题记忆内容。",
+      Type.Object({
+        target: Type.Optional(Type.Union([Type.Literal("soul"), Type.Literal("memory"), Type.Literal("all")])),
+        topic: Type.Optional(Type.String()),
+      }),
+      (args: { target?: "soul" | "memory" | "all"; topic?: string }) => cb.memoryShow(args),
+      "safe",
+    ),
+    makeTool(
+      "memory_search",
+      "检索记忆条目",
+      "按关键词检索长期记忆、专题记忆与历史工作日志。",
+      Type.Object({ query: Type.String({ minLength: 1 }) }),
+      (args: { query: string }) => cb.memorySearch(args),
+      "safe",
+    ),
+    makeTool(
+      "memory_update",
+      "更新准则或长期记忆",
+      "将用户明确立下的规矩或长期偏好记入 SOUL.md / MEMORY.md / 专题文件。",
+      Type.Object({
+        target: Type.Union([Type.Literal("soul"), Type.Literal("memory"), Type.Literal("topic")]),
+        topic: Type.Optional(Type.String()),
+        entry: Type.String({ minLength: 1 }),
+      }),
+      (args: { target: "soul" | "memory" | "topic"; topic?: string; entry: string }) => cb.memoryUpdate(args),
+    ),
+    makeTool(
+      "memory_forget",
+      "撤回记忆并写入 14 天防回写墓碑",
+      "移除指定记忆条目并登记 14 天防回写墓碑（forgotten）。",
+      Type.Object({ entry: Type.String({ minLength: 1 }) }),
+      (args: { entry: string }) => cb.memoryForget(args),
+    ),
+    makeTool(
+      "memory_demote",
+      "下沉记忆至专题文件",
+      "将 MEMORY.md 中的条目下沉到 memory/<topic>.md 保持主记忆精简。",
+      Type.Object({
+        entry: Type.String({ minLength: 1 }),
+        topic: Type.String({ minLength: 1 }),
+      }),
+      (args: { entry: string; topic: string }) => cb.memoryDemote(args),
+    ),
+    makeTool(
+      "memory_retire",
+      "归档过期记忆（受 25% 上限保护）",
+      "将已失效条目归档至 memory/archive.md，单次归档受 25% 行数保护上限约束。",
+      Type.Object({
+        entries: Type.Array(Type.String({ minLength: 1 })),
+        reason: Type.Optional(Type.String()),
+      }),
+      (args: { entries: string[]; reason?: string }) => cb.memoryRetire(args),
+    ),
+    ...(cb.listBots
+      ? [
+          makeTool(
+            "list_bots",
+            "查看本机 Bot 花名册",
+            "列出当前电脑上所有已配置的 Bot、专长描述、启用状态与当前任务统计。",
+            Type.Object({}),
+            () => cb.listBots!(),
+            "safe",
+          ),
+        ]
+      : []),
+    ...(cb.askBot
+      ? [
+          makeTool(
+            "ask_bot",
+            "向其他 Bot 咨询或委派",
+            "按名称或 botId 向本机另一个专长 Bot 发送问题或子任务并获取回复。",
+            Type.Object({
+              targetBot: Type.String({ minLength: 1, description: "目标 Bot 名称或 botId" }),
+              prompt: Type.String({ minLength: 1, description: "要发送的问题或委派说明" }),
+            }),
+            (args: { targetBot: string; prompt: string }) => cb.askBot!(args),
+          ),
+        ]
+      : []),
+  ];
+}

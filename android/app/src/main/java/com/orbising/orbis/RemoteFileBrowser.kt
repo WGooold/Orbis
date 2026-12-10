@@ -195,6 +195,7 @@ internal fun DownloadFileSheet(
     onDownload: (String) -> Unit,
     onOpen: () -> Unit = { onBrowse(null) },
     onSelectPath: ((String) -> Unit)? = null,
+    directoriesOnly: Boolean = false,
 ) {
     val browse = state.sessionBrowse?.takeIf { it.forDownload }
     val connected = state.connection == RelayConnection.ONLINE && state.e2eReady
@@ -202,8 +203,10 @@ internal fun DownloadFileSheet(
     var selectedDirectory by remember(browse?.path) { mutableStateOf<String?>(null) }
     val selected = browse?.entries.orEmpty().filter { !it.isDir && it.name in selectedFiles }
     val selectedFolder = browse?.entries?.firstOrNull { it.isDir && it.name == selectedDirectory }
-    val selectedName = selectedFolder?.name ?: selected.singleOrNull()?.name
+    val selectedName = if (directoriesOnly) selectedFolder?.name else (selectedFolder?.name ?: selected.singleOrNull()?.name)
     val selectedPath = selectedName?.let { remoteBrowsePath(browse?.path, it) }
+    val currentDirPath = browse?.path?.takeIf { it.isNotBlank() }
+    val effectiveDirPath = selectedPath ?: currentDirPath
     // FILE-BROWSER-02: the opening (or reconnection), not a changed saved path, triggers a read.
     LaunchedEffect(connected, state.hostId) {
         if (connected) onOpen()
@@ -219,7 +222,10 @@ internal fun DownloadFileSheet(
         },
     ) {
         val confirmDownload = sheetCloseAction {
-            if (onSelectPath != null) {
+            if (directoriesOnly && onSelectPath != null) {
+                effectiveDirPath?.let(onSelectPath)
+                if (effectiveDirPath != null) onDismiss()
+            } else if (onSelectPath != null) {
                 selectedPath?.let(onSelectPath)
                 if (selectedPath != null) onDismiss()
             } else if (selected.isNotEmpty()) {
@@ -239,7 +245,7 @@ internal fun DownloadFileSheet(
             selectedFiles = emptySet()
             selectedDirectory = if (selectedDirectory == name) null else name
         }
-        val canCommitSelection = if (onSelectPath != null) selectedPath != null else selected.isNotEmpty()
+        val canCommitSelection = if (directoriesOnly) (effectiveDirPath != null) else if (onSelectPath != null) selectedPath != null else selected.isNotEmpty()
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
             // A compact window cannot fit browser chrome plus a fixed footer. Keep them in one
             // scroll range and retain the browser's bounded lazy list within it.
@@ -247,19 +253,28 @@ internal fun DownloadFileSheet(
             Column(Modifier.fillMaxWidth().then(if (scrollAll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = RemoteUi.PagePadding).padding(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(L10n.tr(if (onSelectPath != null) "选择电脑上的文件或目录" else "选择电脑上的文件"),
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (directoriesOnly) L10n.tr("浏览电脑目录")
+                    else if (onSelectPath != null) L10n.tr("选择电脑上的文件或目录")
+                    else L10n.tr("选择电脑上的文件"),
+                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                )
                 RemoteDirectoryBrowser(
                     browse, connected, onBrowse, onBrowseInto, onBrowseUp,
                     modifier = Modifier.fillMaxWidth().then(if (scrollAll) Modifier.heightIn(max = 320.dp) else Modifier.weight(1f, fill = false)),
-                    showFiles = true, selectedFiles = selectedFiles, selectedDirectories = setOfNotNull(selectedFolder?.name),
+                    showFiles = !directoriesOnly, selectedFiles = selectedFiles, selectedDirectories = setOfNotNull(selectedFolder?.name),
                     onSelectFile = toggleFile, onSelectDirectory = toggleDirectory.takeIf { onSelectPath != null },
                 )
-                FileNameText(selectedName.orEmpty(), Modifier.fillMaxWidth().height(24.dp),
+                FileNameText((selectedName ?: if (directoriesOnly) currentDirPath else null).orEmpty(), Modifier.fillMaxWidth().height(24.dp),
                     style = MaterialTheme.typography.labelSmall)
                 NeumorphActionButton(
-                    text = if (onSelectPath != null) L10n.tr("引用到输入框") else if (selected.size <= 1) L10n.tr("下载到手机") else L10n.tr("下载所选 {0} 个文件", selected.size),
-                    icon = if (onSelectPath != null) OrbisSymbols.Check else OrbisSymbols.Download, modifier = Modifier.fillMaxWidth(),
+                    text = if (directoriesOnly) {
+                        if (selectedPath != null) L10n.tr("添加所选目录") else L10n.tr("添加当前目录")
+                    } else if (onSelectPath != null) L10n.tr("引用到输入框")
+                    else if (selected.size <= 1) L10n.tr("下载到手机")
+                    else L10n.tr("下载所选 {0} 个文件", selected.size),
+                    icon = if (onSelectPath != null) OrbisSymbols.Check else OrbisSymbols.Download,
+                    modifier = Modifier.fillMaxWidth().testTag("download-browser-confirm"),
                     enabled = connected && browse?.isLoading == false && browse.error == null && canCommitSelection,
                     onClick = confirmDownload,
                 )

@@ -96,12 +96,13 @@ set_source_files_properties(src/qml/AgentMarks.js PROPERTIES QT_RESOURCE_ALIAS A
 set_source_files_properties(src/qml/AgentCatalog.js PROPERTIES QT_RESOURCE_ALIAS AgentCatalog.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 set_source_files_properties(src/qml/ExtensionsPane.qml PROPERTIES QT_RESOURCE_ALIAS ExtensionsPane.qml)
 set_source_files_properties(src/qml/OrbisBotPane.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotPane.qml)
-set_source_files_properties(src/qml/OrbisBotMascot.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotMascot.qml)
+set_source_files_properties(src/qml/OrbisBotAvatar.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotAvatar.qml)
+set_source_files_properties(src/qml/OrbisBotCollabCanvas.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotCollabCanvas.qml)
 set_source_files_properties(src/qml/TokenUsagePane.qml PROPERTIES QT_RESOURCE_ALIAS TokenUsagePane.qml)
 set(_orbis_host_qml_files
   src/qml/StatusDot.qml src/qml/StatusLabel.qml src/qml/ThemePreview.qml src/qml/Theme.qml src/qml/Surface.qml
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
-  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotMascot.qml src/qml/TokenUsagePane.qml
+  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotAvatar.qml src/qml/OrbisBotCollabCanvas.qml src/qml/TokenUsagePane.qml
   src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
@@ -109,6 +110,11 @@ set(agent_mark_dir src/assets/agents)
 set(agent_mark_files ${agent_mark_dir}/kimi-code.svg ${agent_mark_dir}/opencode-light.svg
                      ${agent_mark_dir}/opencode-dark.svg ${agent_mark_dir}/hermes-light.svg ${agent_mark_dir}/hermes-dark.svg)
 qt_add_resources(OrbisHost agent_marks PREFIX "/agent-marks" BASE ${agent_mark_dir} FILES ${agent_mark_files})
+set(bot_avatar_dir src/assets/bot-avatars)
+set(bot_avatar_files
+  ${bot_avatar_dir}/mochi.png ${bot_avatar_dir}/pixel.png ${bot_avatar_dir}/rocket.png ${bot_avatar_dir}/loupe.png
+  ${bot_avatar_dir}/boba.png ${bot_avatar_dir}/cloud.png ${bot_avatar_dir}/pebble.png ${bot_avatar_dir}/sprout.png)
+qt_add_resources(OrbisHost bot_avatars PREFIX "/bot-avatars" BASE ${bot_avatar_dir} FILES ${bot_avatar_files})
 target_compile_definitions(OrbisHost PRIVATE ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
 target_link_libraries(OrbisHost PRIVATE orbis-host-controller Qt6::Quick Qt6::QuickControls2)
 target_include_directories(OrbisHost PRIVATE src)
@@ -215,6 +221,7 @@ if(BUILD_TESTING)
   qt_add_resources(orbis-test-host-qml shared_test_qml PREFIX "/qt/qml/Orbis/Host" FILES "${CMAKE_CURRENT_BINARY_DIR}/Orbis/Host/qmldir" ${_orbis_host_qml_files})
   qt_add_resources(orbis-test-host-qml shared_test_branding PREFIX "/" FILES src/assets/orbis.png)
   qt_add_resources(orbis-test-host-qml shared_test_marks PREFIX "/agent-marks" BASE ${agent_mark_dir} FILES ${agent_mark_files})
+  qt_add_resources(orbis-test-host-qml shared_test_bot_avatars PREFIX "/bot-avatars" BASE ${bot_avatar_dir} FILES ${bot_avatar_files})
 
   qt_add_executable(overview-row-hover-test src/tests/OverviewRowHoverTest.cpp)
   target_link_libraries(overview-row-hover-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
@@ -237,8 +244,10 @@ if(BUILD_TESTING)
   target_link_libraries(host-update-prompt-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
   add_test(NAME host-update-prompt COMMAND host-update-prompt-test -o -,txt)
 
+  get_filename_component(_orbis_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
   qt_add_executable(orbis-bot-desktop-test src/tests/OrbisBotDesktopTest.cpp)
   target_link_libraries(orbis-bot-desktop-test PRIVATE orbis-test-host-qml ${_standard_controller} orbis-neu-surface Qt6::QuickControls2 Qt6::Test)
+  target_compile_definitions(orbis-bot-desktop-test PRIVATE ORBIS_DEFAULT_WORKTREE_ROOT="${_orbis_repo_root}")
   add_test(NAME orbis-bot-desktop COMMAND orbis-bot-desktop-test -o -,txt)
 
   qt_add_executable(token-usage-desktop-test src/tests/TokenUsageDesktopTest.cpp)

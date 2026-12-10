@@ -13,7 +13,6 @@ import {
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
   SkillDeployModeSchema,
-  BotSpawnModeSchema,
   type HostBotSnapshot,
   hostRecoveryProof,
   type AgentDisableReview,
@@ -27,7 +26,8 @@ import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, Agent
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
-import { BotError, BotManager } from "./bot-manager.js";
+import { BotError } from "./bot-manager.js";
+import { BotFleetManager } from "./bot-fleet.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
@@ -249,7 +249,7 @@ export class DesktopRuntime {
 
   readonly #agentEnablement: AgentEnablementController;
   readonly #extensions: ExtensionManager;
-  readonly #bot: BotManager;
+  readonly #bot: BotFleetManager;
   readonly #tokenUsage: TokenUsageStore;
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
@@ -301,9 +301,11 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
-    this.#bot = new BotManager(this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir);
+    const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
+    this.#bot = new BotFleetManager(botStateDir);
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
+      botStateDir,
       ...(this.#qa ? {
         claudeDir: join(this.#qa.home, ".claude", "projects"),
         codexDir: join(this.#qa.home, ".codex"),
@@ -326,11 +328,14 @@ export class DesktopRuntime {
         if (!hotSwitch) this.#service?.assertProviderLaunchGateReady(kind);
       },
       afterApply: async (kind, hotSwitch) => {
+        this.#bot.invalidateModels();
         if (!hotSwitch) await this.#service?.reloadProviderConfiguration(kind, await this.#providers.environment(kind), true);
         this.#emit({ event: "providersChanged", kind });
+        void this.#bot.read().then(snapshot => this.#emit({ event: "botChanged", snapshot })).catch(() => undefined);
       },
       proxyStatus: () => { this.#emit({ event: "proxyStatusChanged" }); void this.#service?.refreshProviderFacts(); },
     });
+    this.#bot.attachProviders(this.#providers);
     this.#usage = new ProviderUsageCache(() => this.#providers.usageProfiles(), (profile, usage) => {
       this.#emit({ event: "providerUsageChanged", kind: profile.kind, providerId: profile.id, usage });
       void this.#service?.refreshProviderFacts();
@@ -2290,7 +2295,9 @@ export class DesktopRuntime {
       else if (operation === "copy") result = await this.#providers.copy(selected, String(params.id));
       else result = await this.#providers.remove(selected, String(params.id));
       if (operation === "save" || operation === "remove") this.#usage.invalidate(selected, String(params.id));
+      this.#bot.invalidateModels();
       this.#service?.announceProviderChange(selected);
+      void this.#bot.read().then(snapshot => this.#emit({ event: "botChanged", snapshot })).catch(() => undefined);
       return result;
     };
     if (operation === "copy") return work();
@@ -2685,28 +2692,51 @@ export class DesktopRuntime {
     });
   }
 
-  readBot(): Promise<HostBotSnapshot> {
-    return this.#bot.read();
+  readBot(input?: Record<string, unknown>): Promise<HostBotSnapshot> {
+    const botId = typeof input?.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined;
+    return this.#bot.read(botId);
+  }
+
+  createBot(input: Record<string, unknown>) {
+    return this.#bot.create({
+      ...(typeof input.name === "string" ? { name: input.name } : {}),
+      ...(typeof input.templateId === "string" && input.templateId.trim() ? { templateId: input.templateId.trim() } : {}),
+      ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
+      ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
+      ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
+      ...(input.modelId === null || typeof input.modelId === "string" ? { modelId: input.modelId } : {}),
+      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
+      ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
+    });
+  }
+
+  deleteBot(input: Record<string, unknown>) {
+    const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+    if (!botId) throw new BotError("缺少目标 Bot 编号");
+    return this.#bot.delete(botId);
   }
 
   saveBot(input: Record<string, unknown>) {
-    const ak = input.agentKind !== undefined ? AgentKindSchema.safeParse(input.agentKind) : undefined;
-    if (ak && !ak.success) throw new BotError("无效的承载 Agent");
-    const sm = input.spawnMode !== undefined ? BotSpawnModeSchema.safeParse(input.spawnMode) : undefined;
-    if (sm && !sm.success) throw new BotError("无效的启动模式");
     return this.#bot.configure({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+      ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
+      ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
       ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(typeof input.autoTidyUp === "boolean" ? { autoTidyUp: input.autoTidyUp } : {}),
       ...(typeof input.lookAroundEnabled === "boolean" ? { lookAroundEnabled: input.lookAroundEnabled } : {}),
       ...(typeof input.lookAroundIntervalMinutes === "number" ? { lookAroundIntervalMinutes: input.lookAroundIntervalMinutes } : {}),
       ...(typeof input.name === "string" ? { name: input.name } : {}),
-      ...(ak?.success ? { agentKind: ak.data } : {}),
-      ...(sm?.success ? { spawnMode: sm.data } : {}),
       ...(input.worktreeRoot === null || typeof input.worktreeRoot === "string" ? { worktreeRoot: input.worktreeRoot } : {}),
       ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
       ...(typeof input.memory === "string" ? { memory: input.memory } : {}),
+      ...(input.modelId === null || typeof input.modelId === "string"
+        ? { modelId: typeof input.modelId === "string" ? (input.modelId.trim() || null) : null }
+        : {}),
+      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
   }
 
@@ -2721,12 +2751,49 @@ export class DesktopRuntime {
     return { ok: await starOrbisRepo() };
   }
 
-  resetBotSession() { return this.#bot.resetSession(); }
+  resetBotSession(input?: Record<string, unknown>) { return this.#bot.resetSession(typeof input?.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined); }
 
   dismissBotItem(input: Record<string, unknown>) {
     return this.#bot.dismissItem({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.itemId === "string" ? { itemId: input.itemId } : {}),
       ...(typeof input.clearCompleted === "boolean" ? { clearCompleted: input.clearCompleted } : {}),
+    });
+  }
+
+  watchBotSession(input: Record<string, unknown>) {
+    const runtimeId = typeof input.runtimeId === "string" ? input.runtimeId.trim() : "";
+    if (!runtimeId) throw new BotError("缺少目标会话编号");
+    const botId = typeof input.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined;
+    return this.#bot.watchExternalSession({ ...(botId ? { botId } : {}), runtimeId, watch: input.watch !== false });
+  }
+
+  respondBotAction(input: Record<string, unknown>) {
+    const itemId = typeof input.itemId === "string" ? input.itemId.trim() : "";
+    const actionRequestId = typeof input.actionRequestId === "string" ? input.actionRequestId.trim() : "";
+    const decision = typeof input.decision === "string" ? input.decision : "approve_once";
+    if (!itemId || !actionRequestId) throw new BotError("缺少待确认事项参数");
+    return this.#bot.respondPendingAction({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+      itemId,
+      actionRequestId,
+      decision: decision as import("@orbis/protocol").HostBotRespondDecision,
+      ...(typeof input.optionId === "string" ? { optionId: input.optionId } : {}),
+      ...(typeof input.note === "string" ? { note: input.note } : {}),
+    });
+  }
+
+  controlBot(input: Record<string, unknown>) {
+    const action = typeof input.action === "string" ? input.action : "refresh_desk";
+    return this.#bot.handleControl({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+      action: action as import("@orbis/protocol").HostBotControlAction,
+      ...(typeof input.itemId === "string" ? { itemId: input.itemId } : {}),
+      ...(typeof input.groupId === "string" && input.groupId.trim() ? { groupId: input.groupId.trim() } : {}),
+      ...(typeof input.nodeId === "string" && input.nodeId.trim() ? { nodeId: input.nodeId.trim() } : {}),
+      ...(typeof input.agentKind === "string" && input.agentKind.trim() ? { agentKind: input.agentKind.trim() as AgentKind } : {}),
+      ...(typeof input.memoryEntry === "string" ? { memoryEntry: input.memoryEntry } : {}),
+      ...(typeof input.force === "boolean" ? { force: input.force } : {}),
     });
   }
 

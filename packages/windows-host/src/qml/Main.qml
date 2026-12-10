@@ -1608,7 +1608,7 @@ ApplicationWindow {
                     readonly property string botStatusCaption: !botEnabled ? "未启用"
                         : botNeedsYou > 0 ? (botNeedsYou + " 个等待审批")
                         : botRunning > 0 ? (botRunning + " 个运行中")
-                        : botSnap.status === "running" ? "运行中" : "值班中"
+                        : botSnap.status === "running" ? "运行中" : "空闲"
                     readonly property color botStatusColor: !botEnabled ? Theme.inkFaint
                         : botNeedsYou > 0 ? Theme.warning
                         : (botRunning > 0 || botSnap.status === "running") ? Theme.success : Theme.inkMuted
@@ -1620,25 +1620,25 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     Layout.bottomMargin: 6
                     implicitHeight: 68
-                    padding: 0
+                    leftPadding: 10
+                    rightPadding: 12
+                    topPadding: 0
+                    bottomPadding: 0
                     hoverEnabled: true
-                    onClicked: {
-                        sidebarMascot.poke()
-                        window.selectPage(7)
-                    }
-                    contentItem: RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 10
-                        anchors.rightMargin: 12
-                        spacing: 10
-                        OrbisBotMascot {
-                            id: sidebarMascot
-                            objectName: "sidebarBotMascot"
-                            Layout.preferredWidth: 46
-                            Layout.preferredHeight: 46
+                    onClicked: window.selectPage(7)
+                    contentItem: Item {
+                        clip: true
+                        RowLayout {
+                            anchors.fill: parent
+                            spacing: 10
+                        OrbisBotAvatar {
+                            id: sidebarBotAvatar
+                            objectName: "sidebarBotAvatar"
+                            Layout.preferredWidth: 42
+                            Layout.preferredHeight: 42
+                            avatarId: botSpotlightBtn.botSnap.avatarId || "mochi"
                             status: botSpotlightBtn.botMascotState
-                            agentKind: botSpotlightBtn.botSnap.agentKind || ""
-                            hovered: botSpotlightBtn.hovered
+                            showStatusDot: false
                         }
                         ColumnLayout {
                             Layout.fillWidth: true
@@ -1656,9 +1656,9 @@ ApplicationWindow {
                                 }
                                 Rectangle {
                                     visible: botSpotlightBtn.botNeedsYou > 0
-                                    implicitHeight: 18
-                                    implicitWidth: Math.max(18, botBadgeLbl.implicitWidth + 10)
-                                    radius: 9
+                                    implicitHeight: 20
+                                    implicitWidth: Math.max(20, Theme.capsuleWidth(20, botBadgeLbl.implicitWidth, false, false, 0, 0))
+                                    radius: 10
                                     color: Theme.warning
                                     Label {
                                         id: botBadgeLbl
@@ -1687,6 +1687,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                 }
                             }
+                        }
                         }
                     }
                     background: Item {
@@ -2015,7 +2016,7 @@ ApplicationWindow {
                         }
                     }
                     Rectangle {
-                        implicitWidth: statusLabel.implicitWidth + 32; implicitHeight: 32; radius: 16
+                        implicitWidth: Theme.capsuleWidth(32, statusLabel.implicitWidth, false, false, 0, 0); implicitHeight: 32; radius: 16
                         color: host.state === "connected" ? Theme.surfaceBase : Theme.surfaceBase
                         MotionText { id: statusLabel; anchors.centerIn: parent; text: stateText(); color: host.state === "connected" ? Theme.success : Theme.inkMuted; font.pixelSize: Theme.caption }
                     }
@@ -2339,7 +2340,7 @@ ApplicationWindow {
                                 }
                                 Rectangle {
                                     visible: overviewResourceStrip.orphanCount > 0
-                                    implicitHeight: 24; implicitWidth: orphanPillLabel.implicitWidth + 16; radius: 12
+                                    implicitHeight: 24; implicitWidth: Theme.capsuleWidth(24, orphanPillLabel.implicitWidth, false, false, 0, 0); radius: 12
                                     color: Qt.alpha(Theme.warning, 0.14)
                                     Label {
                                         id: orphanPillLabel; anchors.centerIn: parent
@@ -4331,7 +4332,7 @@ ApplicationWindow {
                             Heading { text: "Orbis Bot"; Layout.topMargin: 8 }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 14
-                                Label { text: "允许 Bot 代批低风险权限"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium; Layout.fillWidth: true }
+                                Label { text: "允许自动审批低风险权限"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium; Layout.fillWidth: true }
                                 AgentLatch {
                                     objectName: "toggleBotDelegationBtn"
                                     powered: settingsPane.botAllowDelegation
@@ -4341,7 +4342,7 @@ ApplicationWindow {
                             }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 14
-                                Label { text: "定时巡检"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium }
+                                Label { text: "定时检查"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium }
                                 Item { Layout.fillWidth: true }
                                 Item {
                                     visible: settingsPane.botLookAroundEnabled
@@ -4782,6 +4783,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         sourceComponent: OrbisBotPane {
                             controller: host
+                            onOpenProvidersRequested: window.goAgent("")
                         }
                     }
 

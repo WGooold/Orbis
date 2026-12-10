@@ -1,0 +1,751 @@
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import {
+  ORBIS_DEFAULT_BOT_ID,
+  botRuntimeId,
+  isBotRuntimeId,
+  type AgentKind,
+  type BotSummary,
+  type BotTemplate,
+  type BotThinkingLevel,
+  type HostBotActivatedTarget,
+  type HostBotControlAction,
+  type HostBotRespondDecision,
+  type HostBotResultStatus,
+  type HostBotSnapshot,
+} from "@orbis/protocol";
+import { BotError, BotManager, type BotHostCallbacks, type BotManagerOptions } from "./bot-manager.js";
+import {
+  BUILTIN_BOT_TEMPLATES,
+  buildProjectBotDefaultSoul,
+  extractSoulSpecialty,
+  findBotTemplate,
+  formatProjectScopeSummary,
+  normalizeProjectDirs,
+  pathBasename,
+  generateBotId,
+  pickAvatarColor,
+  pickAvatarId,
+} from "./bot-templates.js";
+import type { ProviderManager } from "./provider-manager.js";
+
+const REGISTRY_FILE = "bots-registry.json";
+const MAX_BOTS = 32;
+
+type PersistedBotRegistryEntry = {
+  id: string;
+  createdAt: number;
+  avatarColor?: string | null;
+  avatarId?: string | null;
+};
+
+type PersistedBotRegistry = {
+  version: 1;
+  bots: PersistedBotRegistryEntry[];
+};
+
+async function writeAtomicJson(path: string, data: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+  await rename(tmp, path);
+}
+
+export type BotFleetAskHandler = (params: {
+  fromBotId: string;
+  targetBotId: string;
+  targetBotName: string;
+  prompt: string;
+  depth: number;
+}) => Promise<{ ok: boolean; reply?: string; error?: string }>;
+
+/**
+ * Multi-Bot Fleet Manager (ADR-0107 Pure Pi Core):
+ * - Default bot (`default`) lives in `~/.orbis/orbis-bot.json` + `~/.orbis/bot/` with runtimeId `orbis-bot`
+ * - Secondary bots live in isolated `~/.orbis/bots/<botId>/` directories with runtimeId `orbis-bot:<botId>`
+ * - Every bot runs in-process on Pi Core (`BotCoreEngine`) and delegates peer queries via `ask_bot`
+ */
+export class BotFleetManager {
+  readonly #stateDir: string;
+  readonly #registryPath: string;
+  readonly #botsDir: string;
+  readonly #options: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "modelResolver">;
+  readonly #managers = new Map<string, BotManager>();
+  readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
+  #callbacks: BotHostCallbacks | undefined;
+  #providers: ProviderManager | undefined;
+  #loaded = false;
+  #registry: PersistedBotRegistry = { version: 1, bots: [] };
+  #askHandler: BotFleetAskHandler | undefined;
+  readonly #activeAskDepth = new Map<string, number>();
+
+  constructor(
+    stateDir: string,
+    options?: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "providers" | "modelResolver">,
+  ) {
+    this.#stateDir = resolve(stateDir);
+    this.#registryPath = join(this.#stateDir, REGISTRY_FILE);
+    this.#botsDir = join(this.#stateDir, "bots");
+    this.#providers = options?.providers;
+    this.#options = {
+      ...(options?.autoReleaseMs !== undefined ? { autoReleaseMs: options.autoReleaseMs } : {}),
+      ...(options?.power !== undefined ? { power: options.power } : {}),
+      ...(options?.modelResolver !== undefined ? { modelResolver: options.modelResolver } : {}),
+    };
+    const defaultBot = this.#createManagerInstance(ORBIS_DEFAULT_BOT_ID, {
+      isDefault: true,
+      avatarColor: pickAvatarColor(0),
+      avatarId: pickAvatarId(0),
+    });
+    this.#managers.set(ORBIS_DEFAULT_BOT_ID, defaultBot);
+  }
+
+  get defaultManager(): BotManager {
+    return this.#managers.get(ORBIS_DEFAULT_BOT_ID)!;
+  }
+
+  setAskHandler(handler: BotFleetAskHandler | undefined): void {
+    this.#askHandler = handler;
+  }
+
+  attachProviders(providers: ProviderManager | undefined): void {
+    this.#providers = providers;
+    for (const manager of this.#managers.values()) {
+      manager.attachProviders(providers);
+    }
+  }
+
+  invalidateModels(): void {
+    for (const manager of this.#managers.values()) {
+      manager.invalidateModels();
+    }
+  }
+
+  subscribe(listener: (snapshot: HostBotSnapshot) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  attachHost(callbacks: BotHostCallbacks | undefined): void {
+    this.#callbacks = callbacks;
+    for (const manager of this.#managers.values()) {
+      manager.attachHost(this.#wrapCallbacks(manager.botId, callbacks));
+    }
+  }
+
+  dispose(): void {
+    for (const manager of this.#managers.values()) {
+      manager.dispose();
+    }
+  }
+
+  async warmup(): Promise<void> {
+    await this.#ensureLoaded();
+    await Promise.all([...this.#managers.values()].map((m) => m.warmup()));
+  }
+
+  async ensureLoaded(): Promise<void> {
+    await this.#ensureLoaded();
+  }
+
+  listBotIds(): string[] {
+    return [...this.#managers.keys()];
+  }
+
+  async listManagers(): Promise<readonly BotManager[]> {
+    await this.#ensureLoaded();
+    return [...this.#managers.values()];
+  }
+
+  async resolveManager(botId?: string | null): Promise<BotManager | null> {
+    await this.#ensureLoaded();
+    const id = this.#normalizeBotId(botId);
+    return this.#managers.get(id) ?? null;
+  }
+
+  getManagerSync(botId?: string | null): BotManager {
+    const id = this.#normalizeBotId(botId);
+    return this.#managers.get(id) ?? this.defaultManager;
+  }
+
+  async getManager(botId?: string | null): Promise<BotManager> {
+    await this.#ensureLoaded();
+    const id = this.#normalizeBotId(botId);
+    const manager = this.#managers.get(id);
+    if (!manager) {
+      throw new BotError(`未找到 Bot: ${id}`);
+    }
+    return manager;
+  }
+
+  botHistoryPath(botId?: string | null): string {
+    const id = this.#normalizeBotId(botId);
+    if (id === ORBIS_DEFAULT_BOT_ID) {
+      return join(this.#stateDir, "bot", "history.jsonl");
+    }
+    return join(this.#botsDir, id, "history.jsonl");
+  }
+
+  async listSummaries(): Promise<BotSummary[]> {
+    await this.#ensureLoaded();
+    const entries = [...this.#managers.values()];
+    const snapshots = await Promise.all(entries.map((m) => m.read()));
+    return snapshots.map((snap) => ({
+      id: snap.botId ?? ORBIS_DEFAULT_BOT_ID,
+      name: snap.name,
+      specialty: snap.specialty ?? extractSoulSpecialty(snap.soul),
+      avatarColor: snap.avatarColor ?? null,
+      avatarId: snap.avatarId ?? null,
+      enabled: snap.enabled,
+      status: snap.status,
+      runtimeId: snap.runtimeId ?? botRuntimeId(snap.botId),
+      sessionId: snap.sessionId ?? snap.runtimeId ?? botRuntimeId(snap.botId),
+      homeDir: snap.homeDir,
+      modelLabel: snap.modelLabel ?? null,
+      modelReady: snap.modelReady,
+      thinkingLevel: snap.thinkingLevel,
+      allowApprovalDelegation: snap.allowApprovalDelegation,
+      runningCount: snap.runningCount,
+      needsYouCount: snap.needsYouCount,
+      updatedAt: Date.now(),
+      isDefault: snap.isDefault ?? (snap.botId === ORBIS_DEFAULT_BOT_ID),
+      projectDirs: snap.projectDirs ?? [],
+    }));
+  }
+
+  async #collectFleetTargets(excludeBotId?: string): Promise<{
+    homeDirs: Set<string>;
+    runtimeIds: Set<string>;
+    sessionIds: Set<string>;
+  }> {
+    await this.#ensureLoaded();
+    const homeDirs = new Set<string>();
+    const runtimeIds = new Set<string>();
+    const sessionIds = new Set<string>();
+    const managers = [...this.#managers.values()].filter((m) => m.botId !== excludeBotId);
+    const sets = await Promise.all(managers.map((m) => m.ownedTargetSet()));
+    for (const s of sets) {
+      homeDirs.add(s.homeDir);
+      for (const rid of s.runtimeIds) runtimeIds.add(rid);
+      for (const sid of s.sessionIds) sessionIds.add(sid);
+    }
+    return { homeDirs, runtimeIds, sessionIds };
+  }
+
+  async collectOwnedTargets(): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
+    const all = await this.#collectFleetTargets();
+    return {
+      homeDirs: [...all.homeDirs],
+      runtimeIds: [...all.runtimeIds],
+      sessionIds: [...all.sessionIds],
+    };
+  }
+
+  static #isInternalBotStatePath(candidate: string | null | undefined): boolean {
+    const norm = (candidate ?? "").trim().replace(/[\\/]+$/, "");
+    if (!norm) return false;
+    return /[\\/]\.orbis(?:-[^\\/]+)?[\\/]bots?(?:[\\/]|$)/i.test(norm);
+  }
+
+  static #isUnderAnyDir(candidate: string | null | undefined, dirs: ReadonlySet<string>): boolean {
+    const norm = (candidate ?? "").trim().replace(/[\\/]+$/, "");
+    if (!norm) return false;
+    for (const dir of dirs) {
+      const d = dir.trim().replace(/[\\/]+$/, "");
+      if (!d) continue;
+      if (norm === d || norm.startsWith(`${d}/`) || norm.startsWith(`${d}\\`)) return true;
+    }
+    return false;
+  }
+
+  async enrichSnapshot(snapshot: HostBotSnapshot): Promise<HostBotSnapshot> {
+    const [bots, allTargets] = await Promise.all([this.listSummaries(), this.#collectFleetTargets()]);
+    const templates: BotTemplate[] = [...BUILTIN_BOT_TEMPLATES];
+    const mergedRuntimeIds = [
+      ...new Set([...(snapshot.managedRuntimeIds ?? []), ...allTargets.runtimeIds]),
+    ].slice(0, 512);
+    const mergedSessionIds = [
+      ...new Set([...(snapshot.managedSessionIds ?? []), ...allTargets.sessionIds]),
+    ].slice(0, 512);
+    const peerTargets = await this.#collectFleetTargets(snapshot.botId ?? ORBIS_DEFAULT_BOT_ID);
+    const filteredExternal = snapshot.deskDigest?.externalSessions
+      ? snapshot.deskDigest.externalSessions.filter((s) => {
+          if (isBotRuntimeId(s.runtimeId) || (s.sessionId && isBotRuntimeId(s.sessionId))) return false;
+          if (BotFleetManager.#isUnderAnyDir(s.cwd, allTargets.homeDirs) || BotFleetManager.#isInternalBotStatePath(s.cwd)) return false;
+          if (peerTargets.runtimeIds.has(s.runtimeId)) return false;
+          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          return true;
+        })
+      : undefined;
+    return {
+      ...snapshot,
+      botId: snapshot.botId ?? ORBIS_DEFAULT_BOT_ID,
+      isDefault: snapshot.isDefault ?? (snapshot.botId === undefined || snapshot.botId === ORBIS_DEFAULT_BOT_ID),
+      managedRuntimeIds: mergedRuntimeIds,
+      managedSessionIds: mergedSessionIds,
+      ...(snapshot.deskDigest && filteredExternal
+        ? { deskDigest: { ...snapshot.deskDigest, externalSessions: filteredExternal } }
+        : {}),
+      knownDirectories: (snapshot.knownDirectories ?? []).filter(
+        (d) => !BotFleetManager.#isUnderAnyDir(d, allTargets.homeDirs) && !BotFleetManager.#isInternalBotStatePath(d),
+      ),
+      bots,
+      templates,
+    };
+  }
+
+  async read(botId?: string | null): Promise<HostBotSnapshot> {
+    const manager = await this.getManager(botId);
+    let snap = await manager.read();
+    if (
+      snap.enabled &&
+      snap.runtimeId &&
+      this.#callbacks?.ensureForemanOnline &&
+      this.#callbacks.foremanRuntimeStatus?.(snap.runtimeId) === "offline"
+    ) {
+      await this.#callbacks.ensureForemanOnline(manager.botId).catch(() => null);
+      snap = await manager.read();
+    }
+    return this.enrichSnapshot(snap);
+  }
+
+  async create(input: {
+    name?: string;
+    templateId?: string;
+    soul?: string;
+    avatarColor?: string | null;
+    avatarId?: string | null;
+    modelId?: string | null;
+    thinkingLevel?: BotThinkingLevel;
+    allowApprovalDelegation?: boolean;
+    projectDirs?: readonly string[];
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    await this.#ensureLoaded();
+    if (this.#managers.size >= MAX_BOTS) {
+      return {
+        status: "error",
+        message: `最多支持创建 ${MAX_BOTS} 个 Bot`,
+        snapshot: await this.read(ORBIS_DEFAULT_BOT_ID),
+      };
+    }
+    const projectDirs = normalizeProjectDirs(input.projectDirs);
+    const tpl = findBotTemplate(input.templateId);
+    const defaultProjectName = projectDirs.length > 0 ? pathBasename(projectDirs[0]!) : undefined;
+    const requestedName =
+      input.name?.trim() || defaultProjectName || tpl?.name || `项目 Bot ${this.#managers.size + 1}`;
+    const existingIds = new Set(this.#managers.keys());
+    const botId = generateBotId(requestedName, existingIds);
+    const avatarColor =
+      input.avatarColor?.trim() || tpl?.avatarColor || pickAvatarColor(this.#managers.size);
+    const avatarId =
+      input.avatarId?.trim() || tpl?.avatarId || pickAvatarId(this.#managers.size);
+    const initialSoul = input.soul?.trim()
+      ? input.soul
+      : tpl?.defaultSoul ?? buildProjectBotDefaultSoul(requestedName);
+
+    const manager = this.#createManagerInstance(botId, {
+      isDefault: false,
+      defaultName: requestedName,
+      avatarColor,
+      avatarId,
+      ...(initialSoul ? { initialSoul } : {}),
+    });
+    if (this.#callbacks) {
+      manager.attachHost(this.#wrapCallbacks(botId, this.#callbacks));
+    }
+    this.#managers.set(botId, manager);
+    this.#registry.bots.push({ id: botId, createdAt: Date.now(), avatarColor, avatarId });
+    await writeAtomicJson(this.#registryPath, this.#registry);
+
+    await manager.ensureHome();
+    await manager.configure({
+      name: requestedName,
+      avatarColor,
+      avatarId,
+      ...(initialSoul ? { soul: initialSoul } : {}),
+      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      thinkingLevel: input.thinkingLevel ?? tpl?.defaultThinkingLevel ?? "medium",
+      allowApprovalDelegation:
+        input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
+      ...(projectDirs.length > 0 ? { projectDirs } : {}),
+    });
+
+    await this.#callbacks?.ensureForemanOnline?.(botId).catch(() => null);
+    const snapshot = await this.read(botId);
+    this.#emit(snapshot);
+    return { status: "applied", message: `已创建 ${snapshot.name}`, snapshot };
+  }
+
+  async delete(botId: string): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    await this.#ensureLoaded();
+    const id = this.#normalizeBotId(botId);
+    if (id === ORBIS_DEFAULT_BOT_ID) {
+      return {
+        status: "error",
+        message: "默认 Bot 不可删除",
+        snapshot: await this.read(ORBIS_DEFAULT_BOT_ID),
+      };
+    }
+    const manager = this.#managers.get(id);
+    if (!manager) {
+      return {
+        status: "error",
+        message: `未找到 Bot: ${id}`,
+        snapshot: await this.read(ORBIS_DEFAULT_BOT_ID),
+      };
+    }
+    await this.#callbacks?.takeForemanOffline?.(id, "bot_deleted").catch(() => undefined);
+    manager.dispose();
+    this.#managers.delete(id);
+    this.#registry.bots = this.#registry.bots.filter((entry) => entry.id !== id);
+    await writeAtomicJson(this.#registryPath, this.#registry);
+    await rm(join(this.#botsDir, id), { recursive: true, force: true }).catch(() => {});
+
+    const fallback = await this.read(ORBIS_DEFAULT_BOT_ID);
+    this.#emit(fallback);
+    return { status: "applied", message: "已删除 Bot", snapshot: fallback };
+  }
+
+  async open(input: { botId?: string; prompt?: string } = {}): Promise<{
+    status: HostBotResultStatus;
+    message?: string;
+    activated?: HostBotActivatedTarget;
+    snapshot: HostBotSnapshot;
+  }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.open({
+      ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async configure(
+    patch: Parameters<BotManager["configure"]>[0] & { botId?: string },
+  ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const { botId, ...rest } = patch;
+    const manager = await this.getManager(botId);
+    const res = await manager.configure(rest);
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    if (res.status === "applied") this.#emit(enriched);
+    return { ...res, snapshot: enriched };
+  }
+
+  async resetSession(
+    botId?: string,
+  ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(botId);
+    const res = await manager.resetSession();
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    this.#emit(enriched);
+    return { ...res, snapshot: enriched };
+  }
+
+  async dismissItem(
+    input: { botId?: string; itemId?: string; clearCompleted?: boolean },
+  ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.dismissItem({
+      ...(input.itemId !== undefined ? { itemId: input.itemId } : {}),
+      ...(input.clearCompleted !== undefined ? { clearCompleted: input.clearCompleted } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async watchExternalSession(
+    input: { botId?: string; runtimeId: string; watch: boolean },
+  ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.watchExternalSession({ runtimeId: input.runtimeId, watch: input.watch });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async respondPendingAction(input: {
+    botId?: string;
+    itemId: string;
+    actionRequestId: string;
+    decision: HostBotRespondDecision;
+    optionId?: string;
+    note?: string;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.respondPendingAction({
+      itemId: input.itemId,
+      actionRequestId: input.actionRequestId,
+      decision: input.decision,
+      ...(input.optionId !== undefined ? { optionId: input.optionId } : {}),
+      ...(input.note !== undefined ? { note: input.note } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async handleControl(input: {
+    botId?: string;
+    action: HostBotControlAction;
+    itemId?: string;
+    groupId?: string;
+    nodeId?: string;
+    agentKind?: AgentKind;
+    memoryEntry?: string;
+    force?: boolean;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.handleControl({
+      action: input.action,
+      ...(input.itemId !== undefined ? { itemId: input.itemId } : {}),
+      ...(input.groupId !== undefined ? { groupId: input.groupId } : {}),
+      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
+      ...(input.agentKind !== undefined ? { agentKind: input.agentKind } : {}),
+      ...(input.memoryEntry !== undefined ? { memoryEntry: input.memoryEntry } : {}),
+      ...(input.force !== undefined ? { force: input.force } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  ownsBotRuntime(runtimeId: string): boolean {
+    if (!isBotRuntimeId(runtimeId)) return false;
+    for (const manager of this.#managers.values()) {
+      if (manager.ownsBotRuntime(runtimeId)) return true;
+    }
+    return false;
+  }
+
+  async observeRuntimeUpdate(
+    update: Parameters<BotManager["observeRuntimeUpdate"]>[0],
+  ): Promise<void> {
+    await this.#ensureLoaded();
+    await Promise.all([...this.#managers.values()].map((m) => m.observeRuntimeUpdate(update)));
+  }
+
+  async handleLoopbackRpc(body: unknown): Promise<{ ok: boolean; text?: string; error?: string; data?: unknown }> {
+    await this.#ensureLoaded();
+    const raw = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+    const botId = typeof raw.botId === "string" ? raw.botId : undefined;
+    const manager = await this.getManager(botId);
+    return manager.handleLoopbackRpc(body);
+  }
+
+  /**
+   * Peer Bot delegation invoked by `ask_bot` tool.
+   * Enforces max recursion depth (2) and blocks self-calls or disabled targets.
+   */
+  async askPeerBot(
+    fromBotId: string,
+    targetRef: string,
+    prompt: string,
+  ): Promise<{ ok: boolean; botId?: string; botName?: string; reply?: string; error?: string }> {
+    await this.#ensureLoaded();
+    const trimmedRef = targetRef.trim();
+    if (!trimmedRef) return { ok: false, error: "缺少目标 Bot 名称或标识" };
+    const summaries = await this.listSummaries();
+    const target =
+      summaries.find((b) => b.id === trimmedRef) ??
+      summaries.find((b) => b.name.toLowerCase() === trimmedRef.toLowerCase());
+    if (!target) {
+      return {
+        ok: false,
+        error: `未找到目标 Bot「${trimmedRef}」。可用 Bot：${summaries.map((b) => `${b.name}(${b.id})`).join("、")}`,
+      };
+    }
+    if (target.id === fromBotId) {
+      return { ok: false, error: "不能向当前 Bot 自身发起 ask_bot 调用" };
+    }
+    if (!target.enabled) {
+      return { ok: false, botId: target.id, botName: target.name, error: `目标 Bot「${target.name}」当前已停用` };
+    }
+    const currentDepth = this.#activeAskDepth.get(fromBotId) ?? 0;
+    if (currentDepth >= 2) {
+      return { ok: false, botId: target.id, botName: target.name, error: "已达到多 Bot 协作调用深度上限" };
+    }
+    const handler: BotFleetAskHandler =
+      this.#askHandler ??
+      (async ({ fromBotId: senderId, targetBotId, prompt: delegatedPrompt }) => {
+        const targetManager = await this.getManager(targetBotId);
+        await targetManager.ensureHome();
+        const cfg = await targetManager.readIdentityConfig();
+        await targetManager.coreEngine.setThinkingLevel(cfg.thinkingLevel);
+        const res = await targetManager.coreEngine.prompt(
+          `[来自协作 Bot「${senderId}」的委派请求]\n${delegatedPrompt}`,
+        );
+        if (!res.ok) {
+          return { ok: false, error: res.errorMessage ?? "目标 Bot 未能完成回复" };
+        }
+        return { ok: true, reply: res.text };
+      });
+    const nextDepth = currentDepth + 1;
+    this.#activeAskDepth.set(target.id, nextDepth);
+    try {
+      const res = await handler({
+        fromBotId,
+        targetBotId: target.id,
+        targetBotName: target.name,
+        prompt,
+        depth: nextDepth,
+      });
+      return { ...res, botId: target.id, botName: target.name };
+    } finally {
+      if (nextDepth <= 1) this.#activeAskDepth.delete(target.id);
+      else this.#activeAskDepth.set(target.id, nextDepth - 1);
+    }
+  }
+
+  #normalizeBotId(botId?: string | null): string {
+    const trimmed = typeof botId === "string" ? botId.trim() : "";
+    return trimmed || ORBIS_DEFAULT_BOT_ID;
+  }
+
+  #createManagerInstance(
+    botId: string,
+    opts: {
+      isDefault: boolean;
+      defaultName?: string;
+      avatarColor?: string | null;
+      avatarId?: string | null;
+      initialSoul?: string;
+    },
+  ): BotManager {
+    const manager = opts.isDefault
+      ? new BotManager(this.#stateDir, {
+          ...this.#options,
+          ...(this.#providers ? { providers: this.#providers } : {}),
+          botId: ORBIS_DEFAULT_BOT_ID,
+          isDefault: true,
+          defaultName: opts.defaultName ?? "Orbis Bot",
+          avatarColor: opts.avatarColor ?? pickAvatarColor(0),
+          avatarId: opts.avatarId ?? pickAvatarId(0),
+        })
+      : (() => {
+          const rootDir = join(this.#botsDir, botId);
+          return new BotManager(this.#stateDir, {
+            ...this.#options,
+            ...(this.#providers ? { providers: this.#providers } : {}),
+            botId,
+            isDefault: false,
+            ledgerPath: join(rootDir, "orbis-bot.json"),
+            internalStatePath: join(rootDir, "internal-state.json"),
+            homeDir: join(rootDir, "home"),
+            defaultName: opts.defaultName ?? botId,
+            avatarColor: opts.avatarColor ?? null,
+            avatarId: opts.avatarId ?? null,
+            ...(opts.initialSoul ? { initialSoul: opts.initialSoul } : {}),
+          });
+        })();
+
+    manager.setPeerCallbacks({
+      listBots: async () => {
+        const summaries = await this.listSummaries();
+        return summaries
+          .filter((b) => b.id !== botId)
+          .map((b) => ({
+            id: b.id,
+            name: b.name,
+            specialty: b.specialty ?? null,
+            enabled: b.enabled,
+          }));
+      },
+      askBot: (targetBot, prompt) => this.askPeerBot(botId, targetBot, prompt),
+    });
+
+    return manager;
+  }
+
+  #wrapCallbacks(botId: string, callbacks: BotHostCallbacks | undefined): BotHostCallbacks | undefined {
+    if (!callbacks) return undefined;
+    const botRootDirs = new Set<string>([join(this.#stateDir, "bot"), this.#botsDir]);
+    return {
+      ...callbacks,
+      listSessions: async () => {
+        const [sessions, peerTargets, allTargets] = await Promise.all([
+          callbacks.listSessions(),
+          this.#collectFleetTargets(botId),
+          this.#collectFleetTargets(),
+        ]);
+        return sessions.filter((s) => {
+          if (s.runtimeId && isBotRuntimeId(s.runtimeId)) return false;
+          if (isBotRuntimeId(s.sessionId)) return false;
+          if (
+            BotFleetManager.#isUnderAnyDir(s.cwd, allTargets.homeDirs) ||
+            BotFleetManager.#isUnderAnyDir(s.cwd, botRootDirs) ||
+            BotFleetManager.#isInternalBotStatePath(s.cwd)
+          ) {
+            return false;
+          }
+          if (s.runtimeId && peerTargets.runtimeIds.has(s.runtimeId)) return false;
+          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          return true;
+        });
+      },
+      ...(callbacks.listKnownDirectories
+        ? {
+            listKnownDirectories: async () => {
+              const [dirs, allTargets] = await Promise.all([
+                callbacks.listKnownDirectories!(),
+                this.#collectFleetTargets(),
+              ]);
+              return dirs.filter(
+                (d) =>
+                  !BotFleetManager.#isUnderAnyDir(d, allTargets.homeDirs) &&
+                  !BotFleetManager.#isUnderAnyDir(d, botRootDirs) &&
+                  !BotFleetManager.#isInternalBotStatePath(d),
+              );
+            },
+          }
+        : {}),
+      onChanged: (snapshot) => {
+        void this.enrichSnapshot({ ...snapshot, botId })
+          .then((enriched) => {
+            callbacks.onChanged?.(enriched);
+            this.#emit(enriched);
+          })
+          .catch(() => {
+            callbacks.onChanged?.(snapshot);
+            this.#emit(snapshot);
+          });
+      },
+    };
+  }
+
+  #emit(snapshot: HostBotSnapshot): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
+  async #ensureLoaded(): Promise<void> {
+    if (this.#loaded) return;
+    this.#loaded = true;
+    try {
+      const raw = JSON.parse(await readFile(this.#registryPath, "utf8")) as Partial<PersistedBotRegistry>;
+      const entries = Array.isArray(raw.bots) ? raw.bots : [];
+      this.#registry = {
+        version: 1,
+        bots: entries.filter(
+          (e): e is PersistedBotRegistryEntry =>
+            Boolean(e && typeof e.id === "string" && e.id.trim() && e.id !== ORBIS_DEFAULT_BOT_ID),
+        ),
+      };
+      for (const entry of this.#registry.bots) {
+        if (this.#managers.has(entry.id)) continue;
+        const manager = this.#createManagerInstance(entry.id, {
+          isDefault: false,
+          avatarColor: entry.avatarColor ?? null,
+          avatarId: entry.avatarId ?? null,
+        });
+        if (this.#callbacks) {
+          manager.attachHost(this.#wrapCallbacks(entry.id, this.#callbacks));
+        }
+        this.#managers.set(entry.id, manager);
+      }
+    } catch {
+      this.#registry = { version: 1, bots: [] };
+    }
+  }
+}

@@ -1,0 +1,311 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import type {
+  AgentKind,
+  BotDeskDigest,
+  BotDeskSession,
+  BotDeskWorkspace,
+} from "@orbis/protocol";
+
+const execFileAsync = promisify(execFile);
+
+export interface BotHistorySessionRecord {
+  sessionId: string;
+  runtimeId: string | null;
+  agentKind: AgentKind;
+  cwd: string;
+  repoPath: string | null;
+  title: string;
+  firstMessage: string | null;
+  modifiedAt: number;
+  online: boolean;
+  status: "running" | "idle" | "needs_you";
+  transcriptPath?: string | null;
+}
+
+export interface BotHistoryMessage {
+  role: "user" | "assistant" | "system";
+  text: string;
+  timestamp?: number;
+}
+
+export interface BotHistorySearchQuery {
+  query?: string;
+  repoPath?: string;
+  agentKind?: AgentKind;
+  limit?: number;
+}
+
+export interface BotHistoryProvider {
+  listSessions(): Promise<BotHistorySessionRecord[]> | BotHistorySessionRecord[];
+  readSessionTranscript?(
+    session: BotHistorySessionRecord,
+    maxMessages: number,
+    maxBytes: number,
+  ): Promise<BotHistoryMessage[]>;
+}
+
+interface GitCacheEntry {
+  branch: string | null;
+  dirtyCount: number | null;
+  checkedAt: number;
+}
+
+const DEFAULT_GIT_TTL_MS = 30_000;
+const DEFAULT_GIT_TIMEOUT_MS = 1_200;
+const DEFAULT_MAX_READ_BYTES = 64 * 1024;
+const DEFAULT_MAX_READ_MESSAGES = 20;
+
+/**
+ * ADR-0107: Cross-agent workspace & offline session history reader plus two-phase
+ * 0-Token desk digest synthesis with bounded Git status caching (1.2s timeout, 30s TTL).
+ */
+export class BotHistoryService {
+  private readonly provider: BotHistoryProvider;
+  private readonly gitCache = new Map<string, GitCacheEntry>();
+  private readonly gitTtlMs: number;
+  private readonly gitTimeoutMs: number;
+
+  constructor(
+    provider: BotHistoryProvider,
+    options?: { gitTtlMs?: number; gitTimeoutMs?: number },
+  ) {
+    this.provider = provider;
+    this.gitTtlMs = options?.gitTtlMs ?? DEFAULT_GIT_TTL_MS;
+    this.gitTimeoutMs = options?.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  }
+
+  async listWorkspaces(options?: { refreshGit?: boolean; limit?: number }): Promise<BotDeskWorkspace[]> {
+    const sessions = await this.provider.listSessions();
+    const byRepo = new Map<
+      string,
+      {
+        repoPath: string;
+        name: string;
+        lastActiveAt: number;
+        agents: Set<AgentKind>;
+      }
+    >();
+
+    for (const s of sessions) {
+      const repoPath = s.repoPath || s.cwd;
+      if (!repoPath) continue;
+      const existing = byRepo.get(repoPath);
+      if (!existing) {
+        byRepo.set(repoPath, {
+          repoPath,
+          name: path.basename(repoPath) || repoPath,
+          lastActiveAt: s.modifiedAt,
+          agents: new Set([s.agentKind]),
+        });
+      } else {
+        existing.lastActiveAt = Math.max(existing.lastActiveAt, s.modifiedAt);
+        existing.agents.add(s.agentKind);
+      }
+    }
+
+    const sorted = [...byRepo.values()]
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+      .slice(0, Math.min(32, Math.max(1, options?.limit ?? 16)));
+
+    const now = Date.now();
+    const workspaces: BotDeskWorkspace[] = [];
+    for (const entry of sorted) {
+      const cached = this.gitCache.get(entry.repoPath);
+      let branch: string | null = cached?.branch ?? null;
+      let dirtyCount: number | null = cached?.dirtyCount ?? null;
+
+      if (options?.refreshGit && (!cached || now - cached.checkedAt >= this.gitTtlMs)) {
+        const probed = await this.probeGitStatus(entry.repoPath);
+        this.gitCache.set(entry.repoPath, { ...probed, checkedAt: Date.now() });
+        branch = probed.branch;
+        dirtyCount = probed.dirtyCount;
+      }
+
+      workspaces.push({
+        repoPath: entry.repoPath,
+        name: entry.name,
+        branch,
+        dirtyCount,
+        lastActiveAt: entry.lastActiveAt,
+        agents: [...entry.agents],
+      });
+    }
+    return workspaces;
+  }
+
+  async searchHistory(params: BotHistorySearchQuery = {}): Promise<BotHistorySessionRecord[]> {
+    const sessions = await this.provider.listSessions();
+    const q = (params.query ?? "").trim().toLowerCase();
+    const repoFilter = (params.repoPath ?? "").trim();
+    const limit = Math.min(50, Math.max(1, params.limit ?? 20));
+
+    return sessions
+      .filter((s) => {
+        if (params.agentKind && s.agentKind !== params.agentKind) return false;
+        if (repoFilter && s.repoPath !== repoFilter && s.cwd !== repoFilter && !s.cwd.startsWith(repoFilter + path.sep)) {
+          return false;
+        }
+        if (!q) return true;
+        const haystack = `${s.title}\n${s.firstMessage ?? ""}\n${s.cwd}\n${s.sessionId}`.toLowerCase();
+        return haystack.includes(q);
+      })
+      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .slice(0, limit);
+  }
+
+  async readSession(
+    sessionId: string,
+    options?: { maxMessages?: number; maxBytes?: number },
+  ): Promise<{ session: BotHistorySessionRecord | null; messages: BotHistoryMessage[]; truncated: boolean }> {
+    const sessions = await this.provider.listSessions();
+    const found = sessions.find((s) => s.sessionId === sessionId || s.runtimeId === sessionId) ?? null;
+    if (!found) {
+      return { session: null, messages: [], truncated: false };
+    }
+
+    const maxMessages = Math.min(50, Math.max(1, options?.maxMessages ?? DEFAULT_MAX_READ_MESSAGES));
+    const maxBytes = Math.min(DEFAULT_MAX_READ_BYTES, Math.max(1024, options?.maxBytes ?? DEFAULT_MAX_READ_BYTES));
+
+    if (this.provider.readSessionTranscript) {
+      const msgs = await this.provider.readSessionTranscript(found, maxMessages, maxBytes);
+      return {
+        session: found,
+        messages: this.clampMessages(msgs, maxMessages, maxBytes),
+        truncated: msgs.length > maxMessages,
+      };
+    }
+
+    if (found.transcriptPath) {
+      const msgs = await this.readJsonlTail(found.transcriptPath, maxMessages, maxBytes);
+      return { session: found, messages: msgs, truncated: msgs.length >= maxMessages };
+    }
+
+    return { session: found, messages: [], truncated: false };
+  }
+
+  async buildDeskDigest(
+    watchedRuntimeIds: ReadonlySet<string>,
+    options?: { refreshGit?: boolean },
+  ): Promise<BotDeskDigest> {
+    const sessions = await this.provider.listSessions();
+    const externalSessions: BotDeskSession[] = sessions
+      .filter((s) => s.online && s.runtimeId)
+      .sort((a, b) => b.modifiedAt - a.modifiedAt)
+      .slice(0, 64)
+      .map((s) => ({
+        runtimeId: s.runtimeId!,
+        sessionId: s.sessionId,
+        agentKind: s.agentKind,
+        title: s.title,
+        cwd: s.cwd,
+        status: s.status,
+        watched: watchedRuntimeIds.has(s.runtimeId!),
+        updatedAt: s.modifiedAt,
+      }));
+
+    const recentWorkspaces = await this.listWorkspaces({
+      refreshGit: options?.refreshGit ?? false,
+      limit: 16,
+    });
+
+    const gitReady = recentWorkspaces.every((w) => w.dirtyCount !== null || !options?.refreshGit);
+    return {
+      generatedAt: Date.now(),
+      gitReady,
+      externalSessions,
+      recentWorkspaces,
+    };
+  }
+
+  private clampMessages(
+    messages: BotHistoryMessage[],
+    maxMessages: number,
+    maxBytes: number,
+  ): BotHistoryMessage[] {
+    const tail = messages.slice(-maxMessages);
+    const out: BotHistoryMessage[] = [];
+    let totalBytes = 0;
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const item = tail[i]!;
+      const size = Buffer.byteLength(item.text, "utf8");
+      if (totalBytes + size > maxBytes && out.length > 0) break;
+      totalBytes += size;
+      out.unshift(item);
+    }
+    return out;
+  }
+
+  private async readJsonlTail(
+    filePath: string,
+    maxMessages: number,
+    maxBytes: number,
+  ): Promise<BotHistoryMessage[]> {
+    try {
+      const stat = await fs.stat(filePath);
+      const readSize = Math.min(stat.size, maxBytes * 2);
+      const handle = await fs.open(filePath, "r");
+      try {
+        const buffer = Buffer.alloc(readSize);
+        await handle.read(buffer, 0, readSize, Math.max(0, stat.size - readSize));
+        const lines = buffer.toString("utf8").split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
+        const parsed: BotHistoryMessage[] = [];
+        for (const line of lines) {
+          try {
+            const obj = JSON.parse(line) as Record<string, unknown>;
+            const role = obj.role === "user" || obj.role === "assistant" ? obj.role : null;
+            if (!role) continue;
+            const rawContent = obj.content ?? obj.text;
+            const text =
+              typeof rawContent === "string"
+                ? rawContent
+                : Array.isArray(rawContent)
+                  ? rawContent
+                      .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text: unknown }).text) : ""))
+                      .filter(Boolean)
+                      .join("\n")
+                  : "";
+            if (!text.trim()) continue;
+            const msg: BotHistoryMessage = {
+              role,
+              text: text.slice(0, 4096),
+            };
+            if (typeof obj.timestamp === "number") {
+              msg.timestamp = obj.timestamp;
+            }
+            parsed.push(msg);
+          } catch {
+            // Skip partial leading line or non-message JSONL entry.
+          }
+        }
+        return this.clampMessages(parsed, maxMessages, maxBytes);
+      } finally {
+        await handle.close();
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  private async probeGitStatus(repoPath: string): Promise<{ branch: string | null; dirtyCount: number | null }> {
+    try {
+      const [{ stdout: branchOut }, { stdout: statusOut }] = await Promise.all([
+        execFileAsync("git", ["-C", repoPath, "rev-parse", "--abbrev-ref", "HEAD"], {
+          timeout: this.gitTimeoutMs,
+          maxBuffer: 64 * 1024,
+        }),
+        execFileAsync("git", ["-C", repoPath, "status", "--porcelain"], {
+          timeout: this.gitTimeoutMs,
+          maxBuffer: 256 * 1024,
+        }),
+      ]);
+      const branch = branchOut.trim() || null;
+      const dirtyLines = statusOut.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      return { branch, dirtyCount: dirtyLines.length };
+    } catch {
+      return { branch: null, dirtyCount: null };
+    }
+  }
+}

@@ -76,9 +76,13 @@ struct PairingEntryView: View {
     }
 
     private func submit(_ raw: String) {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\u{201C}", with: "\"")
+            .replacingOccurrences(of: "\u{201D}", with: "\"")
         do {
-            _ = try PairingQR.parse(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-            validationError = nil; codeFocused = false; onCode(raw)
+            _ = try PairingQR.parse(normalized)
+            validationError = nil; codeFocused = false; onCode(normalized)
         } catch { validationError = error.localizedDescription }
     }
 }

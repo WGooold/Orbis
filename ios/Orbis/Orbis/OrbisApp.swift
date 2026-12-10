@@ -3,6 +3,17 @@ import SwiftUI
 import UIKit
 #endif
 
+#if DEBUG
+private final class DebugEphemeralSecureStore: SecureStorage {
+    private let identity = DeviceIdentity.generate()
+    private var storedPairings: [HostPairing] = []
+    func deviceIdentity() throws -> DeviceIdentity { identity }
+    func savePairings(_ pairings: [HostPairing]) throws { storedPairings = pairings }
+    func pairings() -> [HostPairing] { storedPairings }
+    func confirmedPairings() -> [HostPairing]? { storedPairings }
+}
+#endif
+
 @main
 struct OrbisApp: App {
     @UIApplicationDelegateAdaptor(OrbisAppDelegate.self) private var appDelegate
@@ -24,6 +35,7 @@ struct OrbisApp: App {
             UserDefaults.standard.set("mist", forKey: "orbis.appearance")
             UserDefaults.standard.set("light", forKey: "orbis.colorMode")
             UserDefaults.standard.set("codex", forKey: "orbis.lastDraftAgent")
+            OrbisAppModePreference.shared.select(ProcessInfo.processInfo.arguments.contains("--preview-host-bot") ? .bot : .classic)
         }
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") }),
            let defaults = UserDefaults(suiteName: "orbis.preview.language") {
@@ -36,6 +48,9 @@ struct OrbisApp: App {
         if let argument = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-screen=") }),
            let screen = argument.split(separator: "=").last {
             _store = StateObject(wrappedValue: makePreviewStore(screen: String(screen)))
+        } else if ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
+                    || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil {
+            _store = StateObject(wrappedValue: OrbisStore(secure: DebugEphemeralSecureStore()))
         }
         #endif
     }
@@ -79,6 +94,19 @@ struct OrbisApp: App {
             .task {
                 prepareReplyNotifications()
                 Task.detached { SecureStore.shared.deleteRetiredVoiceCleanupAPIConfig() }
+                #if DEBUG
+                if store.pairings.isEmpty {
+                    if let b64 = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"],
+                       let decoded = Data(base64Encoded: b64.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       let qrText = String(data: decoded, encoding: .utf8),
+                       !qrText.isEmpty {
+                        store.pair(from: qrText)
+                    } else if let autoPairQR = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"],
+                              !autoPairQR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        store.pair(from: autoPairQR)
+                    }
+                }
+                #endif
             }
             .onChange(of: store.pairings) { _, _ in prepareReplyNotifications() }
             .onChange(of: AppLocalization.shared.language) { _, _ in prepareReplyNotifications() }
@@ -96,7 +124,11 @@ struct OrbisApp: App {
     }
     private func prepareReplyNotifications() {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") }) { return }
+        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") })
+            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] != nil
+            || ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR"] != nil {
+            return
+        }
         #endif
         OrbisAppDelegate.updatePairings(store.pairings)
         ReplyCompletionNotifications.shared.bind(store, foreground: scenePhase == .active)

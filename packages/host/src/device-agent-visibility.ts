@@ -1,4 +1,4 @@
-import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, type AgentKind } from "@orbis/protocol";
+import { DEVICE_FEATURE_AGY, DEVICE_FEATURE_DSH_DESKTOP, DEVICE_FEATURE_KIMI_CODE, DEVICE_FEATURE_KIMI_CODE_DESKTOP, DEVICE_FEATURE_OPENCLAW, DEVICE_FEATURE_HERMES, DEVICE_FEATURE_OPENCODE, AgentKindSchema, isBotRuntimeId, type AgentKind } from "@orbis/protocol";
 import { kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND } from "./kimi-sessions.js";
 export const DSH_DESKTOP_KIND = "dshDesktop" satisfies AgentKind;
 export const OPENCODE_KIND = "opencode" satisfies AgentKind;
@@ -42,6 +42,9 @@ export const allowsRuntime = (view: AgentView, id: unknown): boolean => typeof i
 });
 export function allowsAgentIdentity(view: AgentView, value: object): boolean {
   const row = value as Obj;
+  if ((typeof row.runtimeId === "string" && isBotRuntimeId(row.runtimeId)) || (typeof row.sessionId === "string" && isBotRuntimeId(row.sessionId))) {
+    return true;
+  }
   return allowsAgent(view, row.agentKind) && allowsAgent(view, row.kind) && allowsRuntime(view, row.sessionId) && allowsRuntime(view, row.runtimeId);
 }
 
@@ -57,7 +60,6 @@ export function allowsAgentRequest(view: AgentView, message: object): boolean {
   if (row.type === "transport.fields.read") return allowsAgent(view, row.backend);
   switch (row.type) {
     case "session.activate": return safeIdentity(view, row.target);
-    case "host.bot.configure": return row.agentKind === undefined || allowsAgent(view, row.agentKind);
     case "session.catalog.query": return safeIdentity(view, row.query);
     case "runtime.command": return safeIdentity(view, row.command) && safeIdentity(view, object(row.command)?.agent);
     default: return true;
@@ -176,9 +178,8 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
   const availableAgents = Array.isArray(snap.availableAgents)
     ? snap.availableAgents.filter((k) => allowsAgent(view, k))
     : snap.availableAgents;
-  const agentKind = snap.agentKind && allowsAgent(view, snap.agentKind) ? snap.agentKind : null;
   const items = Array.isArray(snap.items) ? snap.items.filter((row) => safeIdentity(view, row)) : [];
   const runningCount = items.filter((row) => object(row)?.status === "running").length;
   const needsYouCount = items.filter((row) => object(row)?.status === "needs_you").length;
-  return { ...snap, availableAgents, agentKind, items, runningCount, needsYouCount };
+  return { ...snap, availableAgents, items, runningCount, needsYouCount };
 }

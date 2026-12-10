@@ -389,6 +389,7 @@ final class HostConnection: ObservableObject {
     private var runtimeIndex: [String: RuntimeSummary] = [:]
     @Published private(set) var messages: [ChatMessage] = [] { didSet { scheduleTranscript() } }
     @Published private(set) var selectedRuntimeId: String? { didSet { directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
+    var didChangeRuntimeSelection: (() -> Void)?
     @Published private(set) var connection: ConnectionState = .offline { didSet { markHomeMetadataChanged(); directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
     @Published private(set) var activePath: String? { didSet { homeViewRevision &+= 1 } }
     @Published private(set) var feedback = FeedbackState()
@@ -952,12 +953,17 @@ final class HostConnection: ObservableObject {
     func externalImportChoices() -> [ExternalImportChoice] {
         guard let host = selectedHost else { return [] }
         let pairingKey = PushNotificationIdentity.pairingKey(host)
+        let snap = botSnapshot
         return externalImportRuntimes().compactMap { runtime in
             guard let sessionId = runtime.sessionId else { return nil }
+            let isBotMain = isBotMainRuntime(runtime, snapshot: snap)
+            if isBotOwnedRuntime(runtime, snapshot: snap) && !isBotMain { return nil }
+            let displayName = isBotMain ? (snap?.name ?? "Orbis Bot") : (directoryCatalog.titles[sessionId] ?? sessionTitle(runtime: runtime, session: sessionIndex[sessionId]))
             return ExternalImportChoice(destination: ExternalImportDestination(target: .init(hostId: host.hostId, pairingKey: pairingKey,
                 sessionId: sessionId, cwd: runtime.cwd), hostName: host.hostName,
-                sessionName: directoryCatalog.titles[sessionId] ?? sessionTitle(runtime: runtime, session: sessionIndex[sessionId])),
-                agentKind: agentKind(runtime), running: runtime.status == "running", current: runtime.runtimeId == selectedRuntimeId)
+                sessionName: displayName),
+                agentKind: agentKind(runtime), running: runtime.status == "running", current: runtime.runtimeId == selectedRuntimeId,
+                isBotMain: isBotMain, botAvatarId: isBotMain ? resolvedBotAvatarId(snap?.avatarId) : nil)
         }
     }
 
@@ -971,7 +977,7 @@ final class HostConnection: ObservableObject {
         let counts = Dictionary(grouping: runtimes.compactMap(\.sessionId), by: { $0 }).mapValues(\.count)
         let closing = closingRuntimeIds, archiving = OperationKinds.archiveOverrides(ledger), enabled = enabledAgentKinds
         return runtimes.filter { runtime in
-            guard enabled?.contains(agentKind(runtime) ?? "pi") != false, let id = runtime.sessionId, !id.isEmpty, counts[id] == 1, !runtime.cwd.isEmpty,
+            guard (isAnyBotMainRuntime(runtime, snapshot: botSnapshot) || enabled?.contains(agentKind(runtime) ?? "pi") != false), let id = runtime.sessionId, !id.isEmpty, counts[id] == 1, !runtime.cwd.isEmpty,
                   ["idle", "running"].contains(runtime.status), !closing.contains(runtime.runtimeId),
                   archiving[id] == nil else { return false }
             guard let session = sessionIndex[id] else { return true }
@@ -983,6 +989,10 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsHostBot = false {
         didSet { if oldValue != supportsHostBot { markHomeMetadataChanged() } }
     }
+    @Published private(set) var selectedBotId: String = "default"
+    private var botSnapshotsById: [String: HostBotSnapshotUi] = [:]
+    private var prefetchedBotSnapshotIds: Set<String> = []
+    func hasConfirmedBaseline(_ runtimeId: String) -> Bool { appliedBaselines[runtimeId] != nil }
     @Published private(set) var botSnapshot: HostBotSnapshotUi? {
         didSet {
             if oldValue != botSnapshot {
@@ -1066,6 +1076,7 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceReadReqId = nil
         sharedWorkspaceMutateReqId = nil
         supportsHostBot = false
+        selectedBotId = "default"
         botSnapshot = nil
         botBusy = false
         botError = nil
@@ -1424,10 +1435,17 @@ final class HostConnection: ObservableObject {
     private var committingTranscript = false
     private var visibleMessageIds: Set<String> = []
     private var cachedPublications: [String: ChatPublication] = [:]
+    private var cachedPublicationsByRuntime: [String: ChatPublication] = [:]
     private var renderedMessageToken: UUID?
 
     private var currentTranscriptIdentity: String {
         "\(selectedHostId ?? "")|\(selectedRuntimeId ?? "")|\(selectedRuntime?.sessionId ?? "")|\(selectedRuntimeId.flatMap { branchGenerations[$0] } ?? 0)"
+    }
+
+    private func transcriptRuntimeCacheKey(from identity: String) -> String {
+        let parts = identity.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 4 else { return identity }
+        return "\(parts[0])|\(parts[1])|\(parts[3])"
     }
 
     private func scheduleTranscript(_ input: ChatPublicationInput? = nil) {
@@ -1458,8 +1476,13 @@ final class HostConnection: ObservableObject {
                     if self.chatTranscript.contentRevision != next.transcript.contentRevision { self.chatTranscript = next.transcript }
                     self.visibleMessageIds = next.messageIds
                     self.cachedPublications[owner] = next
-                    while self.cachedPublications.count > 4, let old = self.cachedPublications.keys.first(where: { $0 != owner }) {
+                    while self.cachedPublications.count > 16, let old = self.cachedPublications.keys.first(where: { $0 != owner }) {
                         self.cachedPublications[old] = nil
+                    }
+                    let rtKey = self.transcriptRuntimeCacheKey(from: owner)
+                    self.cachedPublicationsByRuntime[rtKey] = next
+                    while self.cachedPublicationsByRuntime.count > 16, let oldRt = self.cachedPublicationsByRuntime.keys.first(where: { $0 != rtKey }) {
+                        self.cachedPublicationsByRuntime[oldRt] = nil
                     }
                     self.committingTranscript = false
                     self.renderedTranscriptIdentity = owner
@@ -1967,6 +1990,7 @@ final class HostConnection: ObservableObject {
                 self.runtimeEventSequences = [:]
                 self.sourcePositions = [:]
                 self.appliedBaselines = [:]
+                self.prefetchedBotSnapshotIds = []
                 self.clearSyncs()
             }
             // Transient reconnect errors stay in the connection indicator.
@@ -1986,6 +2010,7 @@ final class HostConnection: ObservableObject {
         if let runtime = selectedRuntime { seedCachedHistory(runtime) }
         publishMessages()
         if let runtime = selectedRuntime { saveLastSession(runtime); agentState.subscribe(runtime: runtime); syncSession(runtime, force: true) }
+        didChangeRuntimeSelection?()
         // The visible ChatView owns the initial Git refresh and its polling lifetime.
     }
 
@@ -1995,6 +2020,7 @@ final class HostConnection: ObservableObject {
         selectedRuntimeId = nil; selectedOfflineSession = nil; cachedHistoryOptions = []
         cancelForegroundReads(except: nil)
         publishMessages()
+        didChangeRuntimeSelection?()
     }
 
     func refreshWorkingBranch() {
@@ -4388,7 +4414,8 @@ final class HostConnection: ObservableObject {
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
-               features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature))
+               features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
+               features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -4693,7 +4720,55 @@ final class HostConnection: ObservableObject {
         case "host.bot.snapshot":
             guard channel != nil else { return }
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+                if let prevCached = botSnapshotsById[parsed.botId], prevCached.revision > 0, parsed.revision < prevCached.revision {
+                    // Keep newer cached revision
+                } else {
+                    botSnapshotsById[parsed.botId] = parsed
+                }
+                prefetchedBotSnapshotIds.insert(parsed.botId)
+                let fleetKnowsSelection = parsed.bots.contains(where: { $0.id == selectedBotId }) ||
+                    (botSnapshot?.bots.contains(where: { $0.id == selectedBotId }) == true)
+                if var cur = botSnapshot, parsed.botId != selectedBotId, fleetKnowsSelection {
+                    if !parsed.bots.isEmpty { cur.bots = parsed.bots }
+                    if !parsed.templates.isEmpty { cur.templates = parsed.templates }
+                    if !parsed.knownDirectories.isEmpty { cur.knownDirectories = parsed.knownDirectories }
+                    if !parsed.availableModels.isEmpty { cur.availableModels = parsed.availableModels }
+                    if cur.modelId == nil {
+                        cur.modelReady = parsed.modelReady
+                        if parsed.modelId == nil { cur.modelLabel = parsed.modelLabel }
+                    }
+                    cur.managedRuntimeIds = cur.managedRuntimeIds.union(parsed.managedRuntimeIds)
+                    cur.managedSessionIds = cur.managedSessionIds.union(parsed.managedSessionIds)
+                    botSnapshotsById[cur.botId] = cur
+                    botSnapshot = cur
+                    prefetchFleetBotsIfNeeded()
+                    return
+                }
+                let prev = botSnapshot
+                selectedBotId = parsed.botId
+                let fallbackRid = (parsed.runtimeId?.isEmpty == false) ? parsed.runtimeId! : canonicalBotRuntimeId(parsed.botId)
+                if parsed.enabled, !fallbackRid.isEmpty, !runtimes.contains(where: { isBotMainRuntime($0, snapshot: parsed) }) {
+                    runtimes.append(reprojectRuntime(RuntimeSummary(
+                        runtimeId: fallbackRid,
+                        name: parsed.name,
+                        cwd: parsed.homeDir,
+                        status: parsed.status,
+                        sessionId: parsed.sessionId ?? fallbackRid,
+                        agentKind: "pi",
+                        botRole: "foreman"
+                    )))
+                }
                 botSnapshot = parsed
+                let newActiveRt = runtimes.first(where: { isBotMainRuntime($0, snapshot: parsed) })
+                let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: parsed) || isAnyBotMainRuntime($0, snapshot: prev) } ?? false
+                if let newActiveRt {
+                    if wasViewingBot, selectedRuntimeId != newActiveRt.runtimeId {
+                        selectRuntime(newActiveRt.runtimeId)
+                    }
+                } else if !parsed.enabled, wasViewingBot {
+                    clearRuntimeSelection()
+                }
+                prefetchFleetBotsIfNeeded()
             }
         case "host.bot.result":
             guard channel != nil else { return }
@@ -4709,11 +4784,15 @@ final class HostConnection: ObservableObject {
             let errMessage = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             botError = status == "error" ? (errMessage?.isEmpty == false ? errMessage : L10n.tr("唤醒 Bot 失败，请重试")) : nil
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+                botSnapshotsById[parsed.botId] = parsed
+                prefetchedBotSnapshotIds.insert(parsed.botId)
+                if status != "error" { selectedBotId = parsed.botId }
                 botSnapshot = parsed
             }
             let rawAct = message["activated"] as? [String: Any]
             let act = parseHostBotActivated(rawAct)
-            if let actRid = act?.runtimeId, !actRid.isEmpty {
+            let effectiveRid = act?.runtimeId ?? (botSnapshot?.enabled == true ? ((botSnapshot?.runtimeId?.isEmpty == false) ? botSnapshot?.runtimeId : canonicalBotRuntimeId(botSnapshot?.botId)) : nil)
+            if let actRid = effectiveRid, !actRid.isEmpty {
                 if !runtimes.contains(where: { $0.runtimeId == actRid }) {
                     let snap = botSnapshot
                     let provisional = reprojectRuntime(RuntimeSummary(
@@ -4721,14 +4800,21 @@ final class HostConnection: ObservableObject {
                         name: snap?.name ?? "Bot",
                         cwd: (rawAct?["cwd"] as? String) ?? snap?.homeDir ?? "",
                         status: snap?.status ?? "idle",
-                        sessionId: act?.sessionId ?? snap?.sessionId,
-                        agentKind: act?.agentKind ?? snap?.agentKind
+                        sessionId: act?.sessionId ?? snap?.sessionId ?? actRid,
+                        agentKind: "pi",
+                        botRole: "foreman"
                     ))
                     runtimes.append(provisional)
                 }
-            } else if act == nil, botSnapshot?.runtimeId == nil, let selected = selectedRuntime,
-                      (selected.runtimeId == previousBot?.runtimeId || isBotMainRuntime(selected, snapshot: previousBot)) {
-                selectedRuntimeId = nil
+            }
+            if act?.runtimeId == nil {
+                let newActiveRt = botSnapshot.flatMap { s in runtimes.first(where: { isBotMainRuntime($0, snapshot: s) }) }
+                let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: botSnapshot) || isAnyBotMainRuntime($0, snapshot: previousBot) } ?? false
+                if let newActiveRt, wasViewingBot, selectedRuntimeId != newActiveRt.runtimeId {
+                    selectRuntime(newActiveRt.runtimeId)
+                } else if newActiveRt == nil, botSnapshot?.enabled != true, wasViewingBot {
+                    clearRuntimeSelection()
+                }
             }
             if let cb = botOpenCallbacks.removeValue(forKey: reqId) {
                 cb(act?.runtimeId)
@@ -4736,6 +4822,7 @@ final class HostConnection: ObservableObject {
             if let actRid = act?.runtimeId, !actRid.isEmpty, selectedRuntimeId != actRid {
                 selectRuntime(actRid)
             }
+            prefetchFleetBotsIfNeeded()
         case "host.resources.snapshot":
             guard channel != nil else { return }
             resourcesLoading = false
@@ -5592,24 +5679,52 @@ final class HostConnection: ObservableObject {
         reconcilePendingSends()
         guard let runtimeId = selectedRuntimeId else { messages = []; streamingMessageIds = []; updateSyncing(); return }
         let visibleTimings = selectedRuntime?.directorySessionId.flatMap { timingsBySession[$0] } ?? [:]
-        if visibleTimings != turnTimings { turnTimings = visibleTimings }
         // 清单尚未追上本次投影时沿用上一次已确认的工具，避免卡片闪烁或用旧清单造出重复卡片。
         if let reference = liveToolReferences[runtimeId], toolInventories.covers(reference, runtime: runtimeId) {
             liveTools[runtimeId] = toolInventories.visible[runtimeId] ?? []
         }
         let identity = currentTranscriptIdentity
+        let rtKey = transcriptRuntimeCacheKey(from: identity)
         let pending = pendingSends.chatRows(sessionId: selectedRuntime?.sessionId, runtimeId: selectedRuntime?.runtimeId)
         committingTranscript = true
+        if visibleTimings != turnTimings { turnTimings = visibleTimings }
         if renderedTranscriptIdentity != identity {
-            let cached = cachedPublications[identity]
-            // A canonical array is already immutable. Switching to a conversation without
-            // local overlays/tools can publish that array in O(1), including newer background
-            // messages; prepared row/layout data follows from the worker.
-            messages = (liveTools[runtimeId]?.isEmpty ?? true) && pending.isEmpty
-                ? (conversations[runtimeId] ?? []) : (cached?.messages ?? [])
-            chatTranscript = cached?.transcript ?? .empty
-            streamingMessageIds = cached?.streaming ?? []
-            visibleMessageIds = cached?.messageIds ?? []
+            let cached = cachedPublications[identity] ?? cachedPublicationsByRuntime[rtKey]
+            let rawConv = conversations[runtimeId] ?? []
+            let liveForRt = liveTools[runtimeId] ?? []
+            if let cached, liveForRt.isEmpty, pending.isEmpty, cached.messages == rawConv {
+                messages = rawConv
+                chatTranscript = cached.transcript
+                streamingMessageIds = cached.streaming
+                visibleMessageIds = cached.messageIds
+            } else {
+                let merged = PendingSendOutbox.merge(
+                    materializeLiveTools(rawConv, tools: liveForRt, liveOrders: liveOrders[runtimeId] ?? [:]),
+                    pending: pending
+                )
+                if merged.isEmpty {
+                    messages = []
+                    chatTranscript = .empty
+                    streamingMessageIds = []
+                    visibleMessageIds = []
+                } else {
+                    let immediate = ChatTranscript(
+                        messages: merged,
+                        turnTimings: visibleTimings,
+                        previousRows: cached?.transcript.rows ?? [],
+                        displayIds: displayMessageIds[runtimeId] ?? [:],
+                        aliases: messageAliases[runtimeId] ?? [:],
+                        previous: cached?.transcript,
+                        excludedQuestions: Set(pending.map(\.messageId))
+                    )
+                    let streaming = (unfinishedLiveMessageIds[runtimeId] ?? []).intersection(merged.lazy.filter { $0.role == "assistant" }.map(\.messageId))
+                    let ids = Set(merged.map(\.messageId))
+                    messages = merged
+                    chatTranscript = immediate
+                    streamingMessageIds = streaming
+                    visibleMessageIds = ids
+                }
+            }
             renderedTranscriptIdentity = identity
             renderedMessageToken = nil
         }
@@ -6106,9 +6221,114 @@ final class HostConnection: ObservableObject {
         resourceError = nil
     }
 
-    func refreshHostBot() {
+    func refreshHostBot(botId: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
-        _ = transport.send(buildHostBotReadMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot:" + UUID().uuidString))
+        let target = botId ?? selectedBotId
+        _ = transport.send(buildHostBotReadMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot:" + UUID().uuidString, botId: target))
+    }
+
+    private func prefetchBackgroundBotPreview(_ runtime: RuntimeSummary) {
+        guard connection == .secured,
+              runtime.runtimeId != selectedRuntimeId,
+              let sessionId = runtime.sessionId, !sessionId.isEmpty,
+              appliedBaselines[runtime.runtimeId] == nil,
+              !pendingSyncs.values.contains(where: { $0.runtimeId == runtime.runtimeId && !$0.exhausted }),
+              let owner = readOwner(runtime),
+              let operation = sessionReads.begin(kind: .prefetch, owner: owner, targetLeafId: nil).operationId else { return }
+        seedCachedHistory(runtime)
+        let syncId = UUID().uuidString
+        let commandId = "session-sync:" + UUID().uuidString
+        let command: [String: Any] = [
+            "type": "session.sync",
+            "sessionId": sessionId,
+            "syncId": syncId,
+            "range": "preview",
+            "maxEntries": 30,
+        ]
+        startSync(syncId, runtime: runtime, commandId: commandId, range: "preview", boundary: nil, leaf: nil, command: command, known: nil, readId: operation)
+    }
+
+    private func prefetchFleetBotsIfNeeded() {
+        guard connection == .secured, supportsHostBot, let snap = botSnapshot else { return }
+        prefetchedBotSnapshotIds.insert(snap.botId)
+        for bot in snap.bots where !bot.id.isEmpty && !prefetchedBotSnapshotIds.contains(bot.id) {
+            prefetchedBotSnapshotIds.insert(bot.id)
+            refreshHostBot(botId: bot.id)
+        }
+        for rt in runtimes where isAnyBotMainRuntime(rt, snapshot: snap) {
+            prefetchBackgroundBotPreview(rt)
+        }
+    }
+
+    func selectHostBot(_ botId: String) {
+        let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = trimmed.isEmpty ? "default" : trimmed
+        let prevSnap = botSnapshot
+        let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: prevSnap) } ?? false
+        selectedBotId = target
+
+        if let optimistic = projectOptimisticBotSnapshot(current: prevSnap, cachedById: botSnapshotsById, targetBotId: target) {
+            botSnapshotsById[target] = optimistic
+            let fallbackRid = (optimistic.runtimeId?.isEmpty == false) ? optimistic.runtimeId! : canonicalBotRuntimeId(optimistic.botId)
+            if optimistic.enabled, !fallbackRid.isEmpty,
+               !runtimes.contains(where: { isBotMainRuntime($0, snapshot: optimistic) }) {
+                runtimes.append(reprojectRuntime(RuntimeSummary(
+                    runtimeId: fallbackRid,
+                    name: optimistic.name,
+                    cwd: optimistic.homeDir,
+                    status: optimistic.status,
+                    sessionId: optimistic.sessionId ?? fallbackRid,
+                    agentKind: "pi",
+                    botRole: "foreman"
+                )))
+            }
+            botError = nil
+            botSnapshot = optimistic
+            let targetRt = runtimes.first(where: { isBotMainRuntime($0, snapshot: optimistic) })
+            if let targetRt, optimistic.enabled {
+                if (selectedRuntimeId == nil || wasViewingBot), selectedRuntimeId != targetRt.runtimeId {
+                    selectRuntime(targetRt.runtimeId)
+                }
+            } else if !optimistic.enabled, wasViewingBot {
+                clearRuntimeSelection()
+            }
+        } else {
+            let targetSummary = prevSnap?.bots.first(where: { $0.id == target })
+            let targetRt = targetSummary.flatMap { summary in runtimes.first(where: { isBotSummaryRuntime($0, bot: summary) }) }
+            if let targetRt {
+                if (selectedRuntimeId == nil || wasViewingBot), selectedRuntimeId != targetRt.runtimeId {
+                    selectRuntime(targetRt.runtimeId)
+                }
+            } else if targetSummary?.enabled == false, wasViewingBot {
+                clearRuntimeSelection()
+            }
+        }
+        refreshHostBot(botId: target)
+    }
+
+    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
+        guard connection == .secured, supportsHostBot else { return }
+        botBusy = true
+        botError = nil
+        let reqId = "host-bot-create:" + UUID().uuidString
+        if !transport.send(buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs)) {
+            botBusy = false
+            return
+        }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    func deleteHostBot(_ botId: String) {
+        guard connection == .secured, supportsHostBot, !botId.isEmpty else { return }
+        botBusy = true
+        botError = nil
+        let reqId = "host-bot-del:" + UUID().uuidString
+        if !transport.send(buildHostBotDeleteMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, botId: botId)) {
+            botBusy = false
+            return
+        }
+        if selectedBotId == botId { selectedBotId = "default" }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
     }
 
     private func scheduleBotRequestTimeout(_ reqId: String, nanoseconds: UInt64, timeoutMessage: String?) {
@@ -6140,7 +6360,7 @@ final class HostConnection: ObservableObject {
         botError = nil
         let reqId = "host-bot-open:" + UUID().uuidString
         if let completion { botOpenCallbacks[reqId] = completion }
-        if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt)) {
+        if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt, botId: selectedBotId)) {
             botBusy = false
             botError = L10n.tr("唤醒 Bot 请求未发送，请重试")
             let cb = botOpenCallbacks.removeValue(forKey: reqId)
@@ -6150,12 +6370,12 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
-    func configureHostBot(expectedRevision: Int, agentKind: String? = nil, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil) {
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
-        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, agentKind: agentKind, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes)) {
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId)) {
             botBusy = false
             return
         }
@@ -6167,7 +6387,7 @@ final class HostConnection: ObservableObject {
         botBusy = true
         botError = nil
         let reqId = "host-bot-rst:" + UUID().uuidString
-        if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: reqId)) {
+        if !transport.send(buildHostBotResetMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, botId: selectedBotId)) {
             botBusy = false
             return
         }
@@ -6176,6 +6396,42 @@ final class HostConnection: ObservableObject {
 
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) {
         guard connection == .secured, supportsHostBot else { return }
-        _ = transport.send(buildHostBotDismissMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-dis:" + UUID().uuidString, itemId: itemId, clearCompleted: clearCompleted))
+        _ = transport.send(buildHostBotDismissMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-dis:" + UUID().uuidString, itemId: itemId, clearCompleted: clearCompleted, botId: selectedBotId))
+    }
+
+    func watchHostBotSession(runtimeId: String, watch: Bool) {
+        guard connection == .secured, supportsHostBot, !runtimeId.isEmpty else { return }
+        _ = transport.send(buildHostBotWatchMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-wtc:" + UUID().uuidString, runtimeId: runtimeId, watch: watch, botId: selectedBotId))
+    }
+
+    func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {
+        guard connection == .secured, supportsHostBot, !itemId.isEmpty, !actionRequestId.isEmpty else { return }
+        _ = transport.send(buildHostBotRespondMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rsp:" + UUID().uuidString, itemId: itemId, actionRequestId: actionRequestId, decision: decision, optionId: optionId, note: note, botId: selectedBotId))
+    }
+
+    func controlHostBot(
+        action: String,
+        itemId: String? = nil,
+        groupId: String? = nil,
+        nodeId: String? = nil,
+        memoryEntry: String? = nil,
+        force: Bool? = nil,
+        agentKind: String? = nil
+    ) {
+        guard connection == .secured, supportsHostBot, !action.isEmpty else { return }
+        _ = transport.send(
+            buildHostBotControlMessage(
+                protocolVersion: orbisProtocolVersion,
+                requestId: "host-bot-ctl:" + UUID().uuidString,
+                action: action,
+                itemId: itemId,
+                groupId: groupId,
+                nodeId: nodeId,
+                memoryEntry: memoryEntry,
+                force: force,
+                botId: selectedBotId,
+                agentKind: agentKind
+            )
+        )
     }
 }

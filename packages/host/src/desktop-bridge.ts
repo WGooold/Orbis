@@ -171,10 +171,15 @@ input.on("line", line => {
         case "extensions.deployMode.set": result = await runtime.setExtensionDeployMode(p.mode, p.expectedRevision); break;
         case "extensions.import": result = await runtime.importExtensions(p); break;
         case "extensions.resync": result = await runtime.resyncExtensions(p); break;
-        case "bot.read": result = await runtime.readBot(); break;
+        case "bot.read": result = await runtime.readBot(p); break;
+        case "bot.create": result = await runtime.createBot(p); break;
+        case "bot.delete": result = await runtime.deleteBot(p); break;
         case "bot.save": result = await runtime.saveBot(p); break;
-        case "bot.reset": result = await runtime.resetBotSession(); break;
+        case "bot.reset": result = await runtime.resetBotSession(p); break;
         case "bot.item.dismiss": result = await runtime.dismissBotItem(p); break;
+        case "bot.watch": result = await runtime.watchBotSession(p); break;
+        case "bot.respond": result = await runtime.respondBotAction(p); break;
+        case "bot.control": result = await runtime.controlBot(p); break;
         case "github.star.check": result = await runtime.checkGitHubStar(); break;
         case "github.star.put": result = await runtime.starGitHubRepo(); break;
         case "shutdown": await runtime.close(); closing = true; break;
@@ -188,7 +193,7 @@ input.on("line", line => {
       const safeError = isAgySetup ? "Antigravity CLI 设置失败"
         : typeof method === "string" && method.startsWith("provider.") && !(error instanceof ProviderError) ? "供应商操作失败，请检查配置格式与文件权限"
         : typeof method === "string" && method.startsWith("extensions.") && !(error instanceof ExtensionError) ? "扩展操作失败，请检查配置格式与文件权限"
-        : typeof method === "string" && method.startsWith("bot.") && !(error instanceof BotError) ? "总管操作失败，请检查配置与文件权限"
+        : typeof method === "string" && method.startsWith("bot.") && !(error instanceof BotError) ? "Bot 操作失败，请检查配置与文件权限"
         : error instanceof Error ? error.message : String(error);
       output({ id: request?.id ?? 0, error: safeError, ...(isAgySetup ? { code: classifyAgySetupError(method, error) } : {}) });
     }

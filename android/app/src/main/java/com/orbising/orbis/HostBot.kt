@@ -1,7 +1,104 @@
 package com.orbising.orbis
 
+import android.content.Context
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.serialization.json.*
 import java.util.UUID
+
+enum class OrbisAppMode(val rawValue: String) {
+    Bot("bot"),
+    Classic("classic");
+
+    companion object {
+        const val PREFS_NAME = "orbis_app_prefs"
+        const val STORAGE_KEY = "orbis.appMode"
+        fun fromRaw(raw: String?): OrbisAppMode = if (raw == Bot.rawValue) Bot else Classic
+    }
+}
+
+object OrbisAppModeState {
+    var current by mutableStateOf(OrbisAppMode.Bot)
+        private set
+    private var initialized = false
+
+    fun ensureLoaded(context: Context) {
+        if (initialized) return
+        initialized = true
+        val raw = context.getSharedPreferences(OrbisAppMode.PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(OrbisAppMode.STORAGE_KEY, OrbisAppMode.Bot.rawValue)
+        current = OrbisAppMode.fromRaw(raw)
+    }
+
+    fun select(context: Context, mode: OrbisAppMode) {
+        current = mode
+        context.getSharedPreferences(OrbisAppMode.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(OrbisAppMode.STORAGE_KEY, mode.rawValue)
+            .apply()
+    }
+}
+
+internal fun resolveEffectiveBotMode(
+    appMode: OrbisAppMode,
+    supportsHostBot: Boolean,
+    botSnapshot: HostBotSnapshotUi?,
+): Boolean = supportsHostBot && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+
+data class BotPendingActionOptionUi(
+    val id: String,
+    val label: String,
+    val description: String? = null,
+    val tone: String? = null,
+)
+
+data class BotPendingActionUi(
+    val requestId: String,
+    val kind: String,
+    val title: String,
+    val prompt: String = "",
+    val commandPreview: String? = null,
+    val options: List<BotPendingActionOptionUi> = emptyList(),
+    val allowsFreeform: Boolean = false,
+    val createdAt: Long = 0L,
+)
+
+data class BotDeskSessionUi(
+    val runtimeId: String,
+    val sessionId: String? = null,
+    val agentKind: String,
+    val title: String,
+    val cwd: String,
+    val status: String,
+    val watched: Boolean = false,
+    val updatedAt: Long = 0L,
+)
+
+data class BotDeskWorkspaceUi(
+    val repoPath: String,
+    val name: String,
+    val branch: String? = null,
+    val dirtyCount: Int? = null,
+    val lastActiveAt: Long = 0L,
+    val agents: List<String> = emptyList(),
+)
+
+data class BotDeskDigestUi(
+    val generatedAt: Long = 0L,
+    val gitReady: Boolean = true,
+    val externalSessions: List<BotDeskSessionUi> = emptyList(),
+    val recentWorkspaces: List<BotDeskWorkspaceUi> = emptyList(),
+)
+
+data class BotSettledRecordUi(
+    val id: String,
+    val origin: String = "dispatched",
+    val title: String,
+    val summary: String = "",
+    val settledAt: Long = 0L,
+    val worktreeCleaned: Boolean = false,
+)
 
 data class BotDispatchItemUi(
     val id: String,
@@ -17,6 +114,122 @@ data class BotDispatchItemUi(
     val pendingPrompt: String? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    val origin: String = "dispatched",
+    val pipelineGroupId: String? = null,
+    val round: Int = 1,
+    val worktreeCleaned: Boolean = false,
+    val activitySummary: String? = null,
+    val changedFilesCount: Int? = null,
+    val diffAdditions: Int? = null,
+    val diffDeletions: Int? = null,
+    val pendingAction: BotPendingActionUi? = null,
+) {
+    val isWatched: Boolean get() = origin == "watched"
+}
+
+data class BotCollabArtifactUi(
+    val id: String,
+    val nodeId: String,
+    val kind: String,
+    val summary: String,
+    val files: List<String> = emptyList(),
+    val verdict: String? = null,
+    val createdAt: Long = 0L,
+)
+
+data class BotCollabNodeUi(
+    val nodeId: String,
+    val itemId: String? = null,
+    val title: String,
+    val role: String,
+    val agentKind: String,
+    val status: String,
+    val layer: Int = 0,
+    val dependsOn: List<String> = emptyList(),
+    val joinMode: String = "all",
+    val branch: String? = null,
+    val cwd: String? = null,
+    val round: Int = 1,
+    val activitySummary: String? = null,
+    val summary: String? = null,
+    val diffAdditions: Int? = null,
+    val diffDeletions: Int? = null,
+    val verdict: String? = null,
+    val workspaceFrom: String? = null,
+    val readOnly: Boolean = false,
+    val reworkTargetNodeId: String? = null,
+    val reworkMaxRounds: Int? = null,
+    val selectedUpstreamId: String? = null,
+    val updatedAt: Long = 0L,
+)
+
+internal enum class BotFormationPreset(
+    val id: String,
+    val label: String,
+    val tagPrefix: String?,
+    val subtitle: String,
+) {
+    Auto("auto", "自动", null, "总管按复杂度自行判断"),
+    Review("review", "写 + 审", "[协作：写+审]", "一人编码，另一模型只读把关"),
+    Compare("compare", "双模型比稿", "[协作：双模型比稿]", "两套模型隔离工作树平行求解择优"),
+    Decompose("decompose", "拆解并行", "[协作：拆解并行]", "先生成分模块草案确认后再开跑");
+}
+
+internal fun applyBotFormationPrefix(preset: BotFormationPreset, rawInput: String): String {
+    val prefix = preset.tagPrefix ?: return rawInput
+    val trimmed = rawInput.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith("/") || trimmed.startsWith("[协作：")) return rawInput
+    return "$prefix $trimmed"
+}
+
+data class BotCollabEdgeUi(
+    val fromNodeId: String,
+    val toNodeId: String,
+    val kind: String,
+    val label: String? = null,
+    val active: Boolean = false,
+)
+
+data class BotCollabGroupUi(
+    val groupId: String,
+    val title: String,
+    val mode: String,
+    val status: String,
+    val repoPath: String = "",
+    val maxRounds: Int = 3,
+    val currentRound: Int = 1,
+    val winnerNodeId: String? = null,
+    val nodes: List<BotCollabNodeUi> = emptyList(),
+    val edges: List<BotCollabEdgeUi> = emptyList(),
+    val sharedArtifacts: List<BotCollabArtifactUi> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+data class BotTemplateUi(
+    val id: String,
+    val name: String,
+    val description: String,
+    val avatarColor: String,
+    val avatarId: String? = null,
+    val defaultSoul: String,
+)
+
+data class BotSummaryUi(
+    val id: String,
+    val name: String,
+    val specialty: String? = null,
+    val avatarColor: String? = null,
+    val avatarId: String? = null,
+    val enabled: Boolean = true,
+    val status: String = "idle",
+    val runtimeId: String = "orbis-bot",
+    val sessionId: String? = null,
+    val homeDir: String? = null,
+    val runningCount: Int = 0,
+    val needsYouCount: Int = 0,
+    val isDefault: Boolean = false,
+    val projectDirs: List<String> = emptyList(),
 )
 
 data class HostBotSnapshotUi(
@@ -27,9 +240,7 @@ data class HostBotSnapshotUi(
     val lookAroundEnabled: Boolean = false,
     val lookAroundIntervalMinutes: Int = 120,
     val name: String = "Orbis Bot",
-    val agentKind: String? = null,
     val availableAgents: List<String> = emptyList(),
-    val spawnMode: String = "auto",
     val homeDir: String = "",
     val worktreeRoot: String? = null,
     val sessionId: String? = null,
@@ -42,13 +253,108 @@ data class HostBotSnapshotUi(
     val items: List<BotDispatchItemUi> = emptyList(),
     val managedRuntimeIds: Set<String> = emptySet(),
     val managedSessionIds: Set<String> = emptySet(),
+    val modelLabel: String? = null,
+    val modelReady: Boolean = true,
+    val thinkingLevel: String = "medium",
+    val deskDigest: BotDeskDigestUi? = null,
+    val settledRecords: List<BotSettledRecordUi> = emptyList(),
+    val collabGroups: List<BotCollabGroupUi> = emptyList(),
+    val botId: String = "default",
+    val specialty: String? = null,
+    val avatarColor: String? = null,
+    val avatarId: String? = null,
+    val isDefault: Boolean = true,
+    val bots: List<BotSummaryUi> = emptyList(),
+    val templates: List<BotTemplateUi> = emptyList(),
+    val projectDirs: List<String> = emptyList(),
+    val knownDirectories: List<String> = emptyList(),
+    val modelId: String? = null,
+    val availableModels: List<BotModelOptionUi> = emptyList(),
 )
+
+internal const val BOT_MODEL_AUTO_SENTINEL = "__auto__"
+
+data class BotModelOptionUi(
+    val id: String,
+    val provider: String,
+    val providerLabel: String,
+    val modelId: String,
+    val label: String,
+)
+
+private fun parseBotPendingAction(obj: JsonObject?): BotPendingActionUi? {
+    if (obj == null) return null
+    val requestId = obj["requestId"]?.jsonPrimitive?.contentOrNull ?: return null
+    val kind = obj["kind"]?.jsonPrimitive?.contentOrNull ?: return null
+    val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: return null
+    val options = (obj["options"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val opt = el as? JsonObject ?: return@mapNotNull null
+        val id = opt["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val label = opt["label"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        BotPendingActionOptionUi(
+            id = id,
+            label = label,
+            description = opt["description"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            tone = opt["tone"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        )
+    }
+    return BotPendingActionUi(
+        requestId = requestId,
+        kind = kind,
+        title = title,
+        prompt = obj["prompt"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        commandPreview = obj["commandPreview"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        options = options,
+        allowsFreeform = obj["allowsFreeform"]?.jsonPrimitive?.booleanOrNull ?: false,
+        createdAt = obj["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+    )
+}
+
+private fun parseBotDeskDigest(obj: JsonObject?): BotDeskDigestUi? {
+    if (obj == null) return null
+    val sessions = (obj["externalSessions"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val s = el as? JsonObject ?: return@mapNotNull null
+        val runtimeId = s["runtimeId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val agentKind = s["agentKind"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val title = s["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val cwd = s["cwd"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val status = s["status"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        BotDeskSessionUi(
+            runtimeId = runtimeId,
+            sessionId = s["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            agentKind = agentKind,
+            title = title,
+            cwd = cwd,
+            status = status,
+            watched = s["watched"]?.jsonPrimitive?.booleanOrNull ?: false,
+            updatedAt = s["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+        )
+    }
+    val workspaces = (obj["recentWorkspaces"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val w = el as? JsonObject ?: return@mapNotNull null
+        val repoPath = w["repoPath"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val name = w["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        BotDeskWorkspaceUi(
+            repoPath = repoPath,
+            name = name,
+            branch = w["branch"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            dirtyCount = w["dirtyCount"]?.jsonPrimitive?.intOrNull,
+            lastActiveAt = w["lastActiveAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            agents = (w["agents"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
+        )
+    }
+    return BotDeskDigestUi(
+        generatedAt = obj["generatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+        gitReady = obj["gitReady"]?.jsonPrimitive?.booleanOrNull ?: true,
+        externalSessions = sessions,
+        recentWorkspaces = workspaces,
+    )
+}
 
 internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
     val revision = obj["revision"]?.jsonPrimitive?.intOrNull ?: return null
     val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: return null
     val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return null
-    val spawnMode = obj["spawnMode"]?.jsonPrimitive?.contentOrNull ?: "auto"
     val homeDir = obj["homeDir"]?.jsonPrimitive?.contentOrNull ?: ""
     val status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "idle"
     val sessionId = obj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
@@ -61,6 +367,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         val cwd = row["cwd"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         val agentKind = row["agentKind"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         val st = row["status"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val origin = if (row["origin"]?.jsonPrimitive?.contentOrNull == "watched") "watched" else "dispatched"
         BotDispatchItemUi(
             id = id, title = title, repoPath = repoPath, cwd = cwd,
             branch = row["branch"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
@@ -72,6 +379,15 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
             pendingPrompt = row["pendingPrompt"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             createdAt = row["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
             updatedAt = row["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            origin = origin,
+            pipelineGroupId = row["pipelineGroupId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            round = row["round"]?.jsonPrimitive?.intOrNull ?: 1,
+            worktreeCleaned = row["worktreeCleaned"]?.jsonPrimitive?.booleanOrNull ?: false,
+            activitySummary = row["activitySummary"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            changedFilesCount = row["changedFilesCount"]?.jsonPrimitive?.intOrNull,
+            diffAdditions = row["diffAdditions"]?.jsonPrimitive?.intOrNull,
+            diffDeletions = row["diffDeletions"]?.jsonPrimitive?.intOrNull,
+            pendingAction = parseBotPendingAction(row["pendingAction"] as? JsonObject),
         )
     }
     val managedRuntimes = buildSet {
@@ -79,14 +395,27 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         (obj["managedRuntimeIds"] as? JsonArray).orEmpty().forEach { el ->
             el.jsonPrimitive.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)?.let(::add)
         }
-        items.forEach { it.runtimeId?.takeIf(String::isNotBlank)?.let(::add) }
+        items.filterNot { it.isWatched }.forEach { it.runtimeId?.takeIf(String::isNotBlank)?.let(::add) }
     }
     val managedSessions = buildSet {
         sessionId?.takeIf(String::isNotBlank)?.let(::add)
         (obj["managedSessionIds"] as? JsonArray).orEmpty().forEach { el ->
             el.jsonPrimitive.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)?.let(::add)
         }
-        items.forEach { it.sessionId?.takeIf(String::isNotBlank)?.let(::add) }
+        items.filterNot { it.isWatched }.forEach { it.sessionId?.takeIf(String::isNotBlank)?.let(::add) }
+    }
+    val settled = (obj["settledRecords"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val rec = el as? JsonObject ?: return@mapNotNull null
+        val id = rec["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val title = rec["title"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        BotSettledRecordUi(
+            id = id,
+            origin = if (rec["origin"]?.jsonPrimitive?.contentOrNull == "watched") "watched" else "dispatched",
+            title = title,
+            summary = rec["summary"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            settledAt = rec["settledAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            worktreeCleaned = rec["worktreeCleaned"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
     }
     return HostBotSnapshotUi(
         revision = revision, enabled = enabled,
@@ -95,9 +424,8 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         lookAroundEnabled = obj["lookAroundEnabled"]?.jsonPrimitive?.booleanOrNull ?: false,
         lookAroundIntervalMinutes = obj["lookAroundIntervalMinutes"]?.jsonPrimitive?.intOrNull ?: 120,
         name = name,
-        agentKind = obj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         availableAgents = (obj["availableAgents"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.contentOrNull },
-        spawnMode = spawnMode, homeDir = homeDir,
+        homeDir = homeDir,
         worktreeRoot = obj["worktreeRoot"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         sessionId = sessionId,
         runtimeId = runtimeId,
@@ -108,7 +436,85 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         items = items,
         managedRuntimeIds = managedRuntimes,
         managedSessionIds = managedSessions,
+        modelLabel = obj["modelLabel"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        modelReady = obj["modelReady"]?.jsonPrimitive?.booleanOrNull ?: true,
+        thinkingLevel = obj["thinkingLevel"]?.jsonPrimitive?.contentOrNull ?: "medium",
+        deskDigest = parseBotDeskDigest(obj["deskDigest"] as? JsonObject),
+        settledRecords = settled,
+        collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
+        botId = obj["botId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "default",
+        specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        avatarId = obj["avatarId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        isDefault = obj["isDefault"]?.jsonPrimitive?.booleanOrNull ?: ((obj["botId"]?.jsonPrimitive?.contentOrNull ?: "default") == "default"),
+        bots = parseBotSummaries(obj["bots"] as? JsonArray),
+        templates = parseBotTemplates(obj["templates"] as? JsonArray),
+        projectDirs = (obj["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+        knownDirectories = (obj["knownDirectories"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+        modelId = obj["modelId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
+        availableModels = parseBotModelOptions(obj["availableModels"] as? JsonArray),
     )
+}
+
+private fun parseBotModelOptions(arr: JsonArray?): List<BotModelOptionUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val provider = o["provider"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val modelId = o["modelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val label = o["label"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: modelId
+        val providerLabel = o["providerLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: provider
+        BotModelOptionUi(
+            id = id,
+            provider = provider,
+            providerLabel = providerLabel,
+            modelId = modelId,
+            label = label,
+        )
+    }
+}
+
+private fun parseBotTemplates(arr: JsonArray?): List<BotTemplateUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BotTemplateUi(
+            id = id,
+            name = name,
+            description = o["description"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            avatarColor = o["avatarColor"]?.jsonPrimitive?.contentOrNull ?: "#0F766E",
+            avatarId = o["avatarId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            defaultSoul = o["defaultSoul"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
+}
+
+private fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        BotSummaryUi(
+            id = id,
+            name = name,
+            specialty = o["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            avatarColor = o["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            avatarId = o["avatarId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            enabled = o["enabled"]?.jsonPrimitive?.booleanOrNull ?: true,
+            status = o["status"]?.jsonPrimitive?.contentOrNull ?: "idle",
+            runtimeId = o["runtimeId"]?.jsonPrimitive?.contentOrNull ?: (if (id == "default") "orbis-bot" else "orbis-bot:$id"),
+            sessionId = o["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            homeDir = o["homeDir"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            runningCount = o["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
+            needsYouCount = o["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
+            isDefault = o["isDefault"]?.jsonPrimitive?.booleanOrNull ?: (id == "default"),
+            projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+        )
+    }
 }
 
 internal fun isBotHomePath(path: String?, homeDir: String?): Boolean {
@@ -123,44 +529,99 @@ private fun hasAuthoritativeBotIdentity(snap: HostBotSnapshotUi): Boolean =
     !snap.runtimeId.isNullOrBlank() || !snap.sessionId.isNullOrBlank() ||
         snap.managedRuntimeIds.isNotEmpty() || snap.managedSessionIds.isNotEmpty()
 
+internal fun isBotSummaryRuntime(runtime: RuntimeSummary, bot: BotSummaryUi): Boolean {
+    if (runtime.runtimeId == "orbis-bot" || runtime.runtimeId.startsWith("orbis-bot:")) {
+        return runtime.runtimeId == bot.runtimeId
+    }
+    if (!bot.runtimeId.startsWith("orbis-bot") && bot.runtimeId.isNotBlank() && runtime.runtimeId == bot.runtimeId) return true
+    if (!bot.sessionId.isNullOrBlank() && runtime.sessionId == bot.sessionId) return true
+    return false
+}
+
+internal fun canonicalBotRuntimeId(botId: String?): String {
+    val normalized = botId?.trim().orEmpty()
+    return if (normalized.isEmpty() || normalized == "default") "orbis-bot" else "orbis-bot:$normalized"
+}
+
+internal fun resolveEffectiveBotRuntime(
+    runtimes: Map<String, RuntimeSummary>,
+    snap: HostBotSnapshotUi?,
+): RuntimeSummary? {
+    if (snap == null || !snap.enabled) return null
+    runtimes.values.firstOrNull { isBotMainRuntime(it, snap) }?.let { return it }
+    val resolvedRid = snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)
+    val resolvedSid = snap.sessionId?.takeIf(String::isNotBlank) ?: resolvedRid
+    return RuntimeSummary(
+        runtimeId = resolvedRid,
+        name = snap.name,
+        cwd = snap.homeDir,
+        status = snap.status,
+        botRole = "foreman",
+        sessionId = resolvedSid,
+        agentKind = "pi",
+        sessionGraphSync = true,
+    )
+}
+
 internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null || !snap.enabled) return false
-    if (!snap.runtimeId.isNullOrBlank() && runtime.runtimeId == snap.runtimeId) return true
+    val expectedRid = snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)
+    if (runtime.runtimeId == expectedRid) return true
     if (!snap.sessionId.isNullOrBlank() && runtime.sessionId == snap.sessionId) return true
-    if (!hasAuthoritativeBotIdentity(snap) &&
-        (snap.agentKind == null || runtime.agentKind == snap.agentKind) &&
-        isBotHomePath(runtime.cwd, snap.homeDir)
+    return false
+}
+
+internal fun isAnyBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
+    if (runtime.botRole == "foreman") return true
+    if (runtime.runtimeId == "orbis-bot" || runtime.runtimeId.startsWith("orbis-bot:")) return true
+    if (isBotMainRuntime(runtime, snap)) return true
+    if (snap != null && snap.bots.any { bot ->
+            (bot.runtimeId.isNotBlank() && runtime.runtimeId == bot.runtimeId) ||
+                (!bot.sessionId.isNullOrBlank() && runtime.sessionId == bot.sessionId)
+        }
     ) return true
     return false
 }
 
 internal fun isBotOwnedRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
+    if (runtime.botRole == "foreman" || runtime.botRole == "worker") return true
+    if (runtime.botRole == "user") return false
+    if (isAnyBotMainRuntime(runtime, snap)) return true
     if (snap == null) return false
     if (runtime.runtimeId == snap.runtimeId || runtime.runtimeId in snap.managedRuntimeIds) return true
     val sid = runtime.sessionId
     val dirSid = runtime.directorySessionId
     if (!sid.isNullOrBlank() && (sid == snap.sessionId || sid in snap.managedSessionIds)) return true
     if (!dirSid.isNullOrBlank() && (dirSid == snap.sessionId || dirSid in snap.managedSessionIds)) return true
-    if (snap.items.any { item ->
-            item.runtimeId == runtime.runtimeId ||
-                (!sid.isNullOrBlank() && item.sessionId == sid) ||
-                (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
+    if (snap.bots.any { bot ->
+            (bot.runtimeId.isNotBlank() && runtime.runtimeId == bot.runtimeId) ||
+                (!sid.isNullOrBlank() && sid == bot.sessionId) ||
+                (!dirSid.isNullOrBlank() && dirSid == bot.sessionId)
         }
     ) return true
-    return !hasAuthoritativeBotIdentity(snap) &&
-        (snap.agentKind == null || runtime.agentKind == snap.agentKind) &&
-        isBotHomePath(runtime.cwd, snap.homeDir)
+    if (snap.items.any { item ->
+            !item.isWatched && (
+                item.runtimeId == runtime.runtimeId ||
+                    (!sid.isNullOrBlank() && item.sessionId == sid) ||
+                    (!dirSid.isNullOrBlank() && item.sessionId == dirSid)
+            )
+        }
+    ) return true
+    return false
 }
 
 internal fun isBotOwnedSession(sessionId: String?, cwd: String?, snap: HostBotSnapshotUi?): Boolean {
+    @Suppress("UNUSED_PARAMETER") val ignoredCwd = cwd
+    if (!sessionId.isNullOrBlank() && (sessionId == "orbis-bot" || sessionId.startsWith("orbis-bot:"))) return true
     if (snap == null) return false
     if (!sessionId.isNullOrBlank()) {
         if (sessionId == snap.sessionId || sessionId in snap.managedSessionIds) return true
+        if (snap.bots.any { it.sessionId == sessionId || it.runtimeId == sessionId }) return true
         val rawTail = sessionId.substringAfter("codex-history:", sessionId)
-        if (rawTail != sessionId && (rawTail == snap.sessionId || rawTail in snap.managedSessionIds)) return true
-        if (snap.items.any { it.sessionId == sessionId || (rawTail != sessionId && it.sessionId == rawTail) }) return true
+        if (rawTail != sessionId && (rawTail == snap.sessionId || rawTail in snap.managedSessionIds || snap.bots.any { it.sessionId == rawTail })) return true
+        if (snap.items.any { !it.isWatched && (it.sessionId == sessionId || (rawTail != sessionId && it.sessionId == rawTail)) }) return true
     }
-    return !hasAuthoritativeBotIdentity(snap) && isBotHomePath(cwd, snap.homeDir)
+    return false
 }
 
 internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {
@@ -170,25 +631,110 @@ internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {
     return null
 }
 
-internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomUUID()}"): JsonObject =
-    buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId) }
-internal fun buildHostBotOpenPayload(v: Int, reqId: String = "bot-open-${UUID.randomUUID()}", prompt: String? = null): JsonObject =
-    buildJsonObject { put("type", "host.bot.open"); put("protocolVersion", v); put("requestId", reqId); if (!prompt.isNullOrBlank()) put("prompt", prompt) }
-internal fun buildHostBotConfigurePayload(v: Int, rev: Int, reqId: String, agentKind: String?, soul: String?, memory: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null): JsonObject =
-    buildJsonObject { put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev); if (agentKind != null) put("agentKind", agentKind); if (soul != null) put("soul", soul); if (memory != null) put("memory", memory); if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation); if (autoTidyUp != null) put("autoTidyUp", autoTidyUp); if (lookAroundEnabled != null) put("lookAroundEnabled", lookAroundEnabled); if (lookAroundIntervalMinutes != null) put("lookAroundIntervalMinutes", lookAroundIntervalMinutes) }
-internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}"): JsonObject =
-    buildJsonObject { put("type", "host.bot.reset"); put("protocolVersion", v); put("requestId", reqId) }
+internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomUUID()}", botId: String? = null): JsonObject =
+    buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId); if (!botId.isNullOrBlank()) put("botId", botId) }
+internal fun buildHostBotCreatePayload(v: Int, reqId: String = "bot-create-${UUID.randomUUID()}", name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null): JsonObject =
+    buildJsonObject {
+        put("type", "host.bot.create"); put("protocolVersion", v); put("requestId", reqId)
+        if (!name.isNullOrBlank()) put("name", name.trim())
+        if (!templateId.isNullOrBlank()) put("templateId", templateId.trim())
+        if (!soul.isNullOrBlank()) put("soul", soul)
+        if (!avatarColor.isNullOrBlank()) put("avatarColor", avatarColor.trim())
+        if (!avatarId.isNullOrBlank()) put("avatarId", avatarId.trim())
+        if (projectDirs != null) {
+            val cleaned = projectDirs.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleaned.isNotEmpty()) put("projectDirs", JsonArray(cleaned.map(::JsonPrimitive)))
+        }
+    }
+internal fun buildHostBotDeletePayload(v: Int, reqId: String = "bot-del-${UUID.randomUUID()}", botId: String): JsonObject =
+    buildJsonObject { put("type", "host.bot.delete"); put("protocolVersion", v); put("requestId", reqId); put("botId", botId) }
+internal fun buildHostBotOpenPayload(v: Int, reqId: String = "bot-open-${UUID.randomUUID()}", prompt: String? = null, botId: String? = null): JsonObject =
+    buildJsonObject { put("type", "host.bot.open"); put("protocolVersion", v); put("requestId", reqId); if (!botId.isNullOrBlank()) put("botId", botId); if (!prompt.isNullOrBlank()) put("prompt", prompt) }
+internal fun buildHostBotConfigurePayload(
+    v: Int, rev: Int, reqId: String,
+    soul: String? = null, memory: String? = null,
+    allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null,
+    lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null,
+    modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null,
+    projectDirs: List<String>? = null, botId: String? = null,
+): JsonObject = buildJsonObject {
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev)
+    if (soul != null) put("soul", soul)
+    if (memory != null) put("memory", memory)
+    if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation)
+    if (autoTidyUp != null) put("autoTidyUp", autoTidyUp)
+    if (lookAroundEnabled != null) put("lookAroundEnabled", lookAroundEnabled)
+    if (lookAroundIntervalMinutes != null) put("lookAroundIntervalMinutes", lookAroundIntervalMinutes)
+    if (modelId == BOT_MODEL_AUTO_SENTINEL) put("modelId", JsonNull)
+    else if (!modelId.isNullOrBlank()) put("modelId", modelId)
+    if (thinkingLevel != null) put("thinkingLevel", thinkingLevel)
+    if (!avatarId.isNullOrBlank()) put("avatarId", avatarId)
+    if (projectDirs != null) {
+        val cleaned = projectDirs.map { it.trim() }.filter { it.isNotEmpty() }
+        put("projectDirs", JsonArray(cleaned.map(::JsonPrimitive)))
+    }
+}
+internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}", botId: String? = null): JsonObject =
+    buildJsonObject { put("type", "host.bot.reset"); put("protocolVersion", v); put("requestId", reqId); if (!botId.isNullOrBlank()) put("botId", botId) }
 internal fun buildHostBotDismissPayload(
     v: Int,
     reqId: String = "bot-dis-${UUID.randomUUID()}",
     itemId: String? = null,
     clearCompleted: Boolean? = null,
+    botId: String? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.bot.item.dismiss")
+    if (!botId.isNullOrBlank()) put("botId", botId)
     put("protocolVersion", v)
     put("requestId", reqId)
     if (!itemId.isNullOrBlank()) put("itemId", itemId)
     if (clearCompleted != null) put("clearCompleted", clearCompleted)
+}
+
+internal fun buildHostBotWatchPayload(v: Int, reqId: String, runtimeId: String, watch: Boolean, botId: String? = null): JsonObject =
+    buildJsonObject {
+        put("type", "host.bot.watch")
+        if (!botId.isNullOrBlank()) put("botId", botId)
+        put("protocolVersion", v)
+        put("requestId", reqId)
+        put("runtimeId", runtimeId)
+        put("watch", watch)
+    }
+
+internal fun buildHostBotRespondPayload(
+    v: Int, reqId: String, itemId: String, actionRequestId: String,
+    decision: String, optionId: String? = null, note: String? = null,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.respond")
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    put("itemId", itemId)
+    put("actionRequestId", actionRequestId)
+    put("decision", decision)
+    if (!optionId.isNullOrBlank()) put("optionId", optionId)
+    if (!note.isNullOrBlank()) put("note", note)
+}
+
+internal fun buildHostBotControlPayload(
+    v: Int, reqId: String, action: String,
+    itemId: String? = null, groupId: String? = null, nodeId: String? = null,
+    memoryEntry: String? = null, force: Boolean? = null,
+    botId: String? = null, agentKind: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.control")
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    put("action", action)
+    if (!itemId.isNullOrBlank()) put("itemId", itemId)
+    if (!groupId.isNullOrBlank()) put("groupId", groupId)
+    if (!nodeId.isNullOrBlank()) put("nodeId", nodeId)
+    if (!agentKind.isNullOrBlank()) put("agentKind", agentKind)
+    if (!memoryEntry.isNullOrBlank()) put("memoryEntry", memoryEntry)
+    if (force != null) put("force", force)
 }
 
 internal data class BotTabSelectionAction(
@@ -209,6 +755,20 @@ internal fun isSelectedBotMainRuntime(
     return isBotMainRuntime(rt, botSnapshot)
 }
 
+internal fun isSelectedAnyBotMainRuntime(
+    selectedRuntimeId: String?,
+    activeBotRuntimeId: String?,
+    runtimes: Map<String, RuntimeSummary> = emptyMap(),
+    botSnapshot: HostBotSnapshotUi? = null,
+): Boolean {
+    if (selectedRuntimeId.isNullOrBlank()) return false
+    if (selectedRuntimeId == activeBotRuntimeId) return true
+    if (selectedRuntimeId == "orbis-bot" || selectedRuntimeId.startsWith("orbis-bot:")) return true
+    if (botSnapshot?.bots?.any { !it.runtimeId.startsWith("orbis-bot") && it.runtimeId == selectedRuntimeId } == true) return true
+    val rt = runtimes[selectedRuntimeId] ?: return false
+    return isAnyBotMainRuntime(rt, botSnapshot)
+}
+
 internal fun shouldPresentChatOverlay(
     selectedRuntimeId: String?,
     isEmbeddedBotChat: Boolean,
@@ -217,7 +777,7 @@ internal fun shouldPresentChatOverlay(
     botSnapshot: HostBotSnapshotUi?,
 ): Boolean {
     if (selectedRuntimeId == null || isEmbeddedBotChat) return false
-    if (isSelectedBotMainRuntime(selectedRuntimeId, activeBotRuntimeId, runtimes, botSnapshot)) return false
+    if (isSelectedAnyBotMainRuntime(selectedRuntimeId, activeBotRuntimeId, runtimes, botSnapshot)) return false
     return true
 }
 
@@ -230,9 +790,10 @@ internal fun resolveBotTabRuntimeSelection(
     viewingBotWorkerOverlay: Boolean,
     hasBlockingOverlay: Boolean,
     isSelectedBotMain: Boolean = selectedRuntimeId != null && selectedRuntimeId == activeBotRuntimeId,
+    isSelectedAnyBotMain: Boolean = isSelectedBotMain,
 ): BotTabSelectionAction {
     if (!isBotTab) {
-        if (isSelectedBotMain) {
+        if (isSelectedAnyBotMain) {
             return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = true, clearOfflineSession = false)
         }
         return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
@@ -257,6 +818,13 @@ internal fun resolveBotTabRuntimeSelection(
             clearOfflineSession = selectedOfflineSessionId != null,
         )
     }
+    if (activeBotRuntimeId == null && (isSelectedAnyBotMain || selectedOfflineSessionId != null)) {
+        return BotTabSelectionAction(
+            selectRuntimeId = null,
+            applyRuntimeSelection = isSelectedAnyBotMain,
+            clearOfflineSession = selectedOfflineSessionId != null,
+        )
+    }
     return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
 }
 
@@ -275,34 +843,172 @@ internal fun nextBotAutoWokenSessionKey(
     return currentKey to false
 }
 
+internal data class OptimisticBotSelection(
+    val nextState: RemoteState,
+    val targetRuntimeId: String?,
+)
+
+/**
+ * Projects an immediate 0ms optimistic HostBotSnapshotUi + provisional runtime when switching bots,
+ * preventing ChatScreen teardown -> coldShell flash -> bounce-back while host.bot.read is in flight.
+ */
+internal fun projectOptimisticBotSelection(
+    current: RemoteState,
+    targetBotId: String,
+): OptimisticBotSelection {
+    val target = targetBotId.trim().ifEmpty { "default" }
+    val curSnap = current.botSnapshot ?: return OptimisticBotSelection(current, null)
+    val targetSummary = curSnap.bots.firstOrNull { it.id == target }
+    val cached = current.botSnapshotsById[target]
+    if (targetSummary == null && cached == null) {
+        return OptimisticBotSelection(current, null)
+    }
+
+    val defaultRid = if (target == "default") "orbis-bot" else "orbis-bot:$target"
+    val resolvedRid = targetSummary?.runtimeId?.takeIf { it.isNotBlank() }
+        ?: cached?.runtimeId?.takeIf { it.isNotBlank() }
+        ?: defaultRid
+    val resolvedSid = targetSummary?.sessionId?.takeIf { it.isNotBlank() }
+        ?: cached?.sessionId?.takeIf { it.isNotBlank() }
+        ?: resolvedRid
+    val base = cached ?: curSnap.copy(
+        revision = 0,
+        items = emptyList(),
+        settledRecords = emptyList(),
+        collabGroups = emptyList(),
+        deskDigest = null,
+    )
+    val optimisticSnap = base.copy(
+        botId = target,
+        isDefault = targetSummary?.isDefault ?: (target == "default"),
+        name = targetSummary?.name?.takeIf { it.isNotBlank() } ?: cached?.name ?: curSnap.name,
+        specialty = targetSummary?.specialty ?: cached?.specialty,
+        avatarColor = targetSummary?.avatarColor ?: cached?.avatarColor,
+        avatarId = targetSummary?.avatarId ?: cached?.avatarId,
+        enabled = targetSummary?.enabled ?: cached?.enabled ?: true,
+        status = targetSummary?.status ?: cached?.status ?: "idle",
+        runtimeId = resolvedRid,
+        sessionId = resolvedSid,
+        homeDir = targetSummary?.homeDir?.takeIf { it.isNotBlank() } ?: cached?.homeDir ?: curSnap.homeDir,
+        runningCount = targetSummary?.runningCount ?: cached?.runningCount ?: 0,
+        needsYouCount = targetSummary?.needsYouCount ?: cached?.needsYouCount ?: 0,
+        bots = curSnap.bots,
+        templates = if (curSnap.templates.isNotEmpty()) curSnap.templates else base.templates,
+        projectDirs = targetSummary?.projectDirs?.takeIf { it.isNotEmpty() } ?: cached?.projectDirs.orEmpty(),
+        knownDirectories = if (curSnap.knownDirectories.isNotEmpty()) curSnap.knownDirectories else base.knownDirectories,
+        availableModels = if (curSnap.availableModels.isNotEmpty()) curSnap.availableModels else base.availableModels,
+        managedRuntimeIds = curSnap.managedRuntimeIds + resolvedRid,
+        managedSessionIds = curSnap.managedSessionIds + resolvedSid,
+    )
+
+    val existingRt = current.runtimes.values.firstOrNull { isBotMainRuntime(it, optimisticSnap) }
+    val nextRuntimes = if (existingRt == null && optimisticSnap.enabled && resolvedRid.isNotBlank()) {
+        current.runtimes + (resolvedRid to RuntimeSummary(
+            runtimeId = resolvedRid,
+            name = optimisticSnap.name,
+            cwd = optimisticSnap.homeDir,
+            status = optimisticSnap.status,
+            botRole = "foreman",
+            sessionId = resolvedSid,
+            agentKind = "pi",
+            sessionGraphSync = true,
+        ))
+    } else current.runtimes
+
+    val targetRtId = if (optimisticSnap.enabled) (existingRt?.runtimeId ?: resolvedRid) else null
+    val nextSnapshots = current.botSnapshotsById + (target to optimisticSnap)
+    return OptimisticBotSelection(
+        nextState = current.copy(
+            botSnapshot = optimisticSnap,
+            botSnapshotsById = nextSnapshots,
+            runtimes = nextRuntimes,
+            botError = null,
+        ),
+        targetRuntimeId = targetRtId,
+    )
+}
+
 internal data class HostBotWireReduction(
     val nextState: RemoteState,
     val nextPendingReqId: String?,
     val selectRuntimeId: String?,
     val deselectOldBot: Boolean,
+    val nextSelectedBotId: String? = null,
 )
 
-/**
- * `@orbis/protocol` defines `host.bot.snapshot` and `host.bot.result` (`HostBotUpdateSchema`)
- * as strict objects without a `protocolVersion` field (matching `agent.enablement.*` and
- * `agent.extensions.*`). Accept envelopes that omit `protocolVersion` while still rejecting
- * any explicit unsupported version literal.
- */
 internal fun reduceHostBotWireMessage(
     current: RemoteState,
     incomingMessage: JsonObject,
     pendingReqId: String?,
     defaultWakeError: String,
+    selectedBotId: String = current.botSnapshot?.botId ?: "default",
 ): HostBotWireReduction? {
     if (incomingMessage.hasUnsupportedProtocolVersion()) return null
     return when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
         "host.bot.snapshot" -> {
             val parsed = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+                ?: return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
+            val curSnap = current.botSnapshot
+            val prevCached = current.botSnapshotsById[parsed.botId]
+            val cachedEntry = if (prevCached != null && parsed.revision < prevCached.revision && prevCached.revision > 0) prevCached else parsed
+            val updatedCache = current.botSnapshotsById + (parsed.botId to cachedEntry)
+
+            // Push broadcast, background fleet prefetch, or out-of-order read response for a non-selected bot:
+            // cache its snapshot and merge fleet metadata without snapping UI back to the old bot.
+            val fleetKnowsSelection = parsed.bots.any { it.id == selectedBotId } || (curSnap?.bots?.any { it.id == selectedBotId } == true)
+            if (curSnap != null && parsed.botId != selectedBotId && fleetKnowsSelection) {
+                val mergedSnap = curSnap.copy(
+                    bots = if (parsed.bots.isNotEmpty()) parsed.bots else curSnap.bots,
+                    templates = if (parsed.templates.isNotEmpty()) parsed.templates else curSnap.templates,
+                    knownDirectories = if (parsed.knownDirectories.isNotEmpty()) parsed.knownDirectories else curSnap.knownDirectories,
+                    availableModels = if (parsed.availableModels.isNotEmpty()) parsed.availableModels else curSnap.availableModels,
+                    modelReady = if (curSnap.modelId == null) parsed.modelReady else curSnap.modelReady,
+                    modelLabel = if (curSnap.modelId == null && parsed.modelId == null) parsed.modelLabel else curSnap.modelLabel,
+                    managedRuntimeIds = curSnap.managedRuntimeIds + parsed.managedRuntimeIds,
+                    managedSessionIds = curSnap.managedSessionIds + parsed.managedSessionIds,
+                )
+                return HostBotWireReduction(
+                    nextState = current.copy(
+                        botSnapshot = mergedSnap,
+                        botSnapshotsById = updatedCache + (mergedSnap.botId to mergedSnap),
+                    ),
+                    nextPendingReqId = pendingReqId,
+                    selectRuntimeId = null,
+                    deselectOldBot = false,
+                    nextSelectedBotId = selectedBotId,
+                )
+            }
+            val matchedRt = current.runtimes.values.firstOrNull { isBotMainRuntime(it, parsed) }
+            val fallbackRid = parsed.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(parsed.botId)
+            val nextRuntimes = if (matchedRt == null && parsed.enabled && fallbackRid.isNotBlank()) {
+                current.runtimes + (fallbackRid to RuntimeSummary(
+                    runtimeId = fallbackRid,
+                    name = parsed.name,
+                    cwd = parsed.homeDir,
+                    status = parsed.status,
+                    botRole = "foreman",
+                    sessionId = parsed.sessionId ?: fallbackRid,
+                    agentKind = "pi",
+                    sessionGraphSync = true,
+                ))
+            } else current.runtimes
+            val newActiveRt = nextRuntimes.values.firstOrNull { isBotMainRuntime(it, parsed) }
+            val wasViewingAnyBot = isSelectedAnyBotMainRuntime(current.selectedRuntimeId, curSnap?.runtimeId, nextRuntimes, parsed) ||
+                isSelectedAnyBotMainRuntime(current.selectedRuntimeId, curSnap?.runtimeId, nextRuntimes, curSnap)
+            val nextSelectRt = if (newActiveRt != null && wasViewingAnyBot && current.selectedRuntimeId != newActiveRt.runtimeId) {
+                newActiveRt.runtimeId
+            } else null
+            val shouldDeselect = newActiveRt == null && !parsed.enabled && current.selectedRuntimeId != null && wasViewingAnyBot
             HostBotWireReduction(
-                nextState = if (parsed != null) current.copy(botSnapshot = parsed) else current,
+                nextState = current.copy(
+                    botSnapshot = parsed,
+                    botSnapshotsById = updatedCache,
+                    runtimes = nextRuntimes,
+                ),
                 nextPendingReqId = pendingReqId,
-                selectRuntimeId = null,
-                deselectOldBot = false,
+                selectRuntimeId = nextSelectRt,
+                deselectOldBot = shouldDeselect,
+                nextSelectedBotId = parsed.botId,
             )
         }
         "host.bot.result" -> {
@@ -315,33 +1021,98 @@ internal fun reduceHostBotWireMessage(
             val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
             val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError) else null
             val prevSnap = current.botSnapshot
-            val selectedRt = current.selectedRuntimeId?.let(current.runtimes::get)
-            val shouldDeselectOldBot = actObj == null && b != null && b.runtimeId == null &&
-                current.selectedRuntimeId != null &&
-                (current.selectedRuntimeId == prevSnap?.runtimeId || (selectedRt != null && isBotMainRuntime(selectedRt, prevSnap)))
-            val nextRuntimes = if (rt != null && rt !in current.runtimes) {
-                current.runtimes + (rt to RuntimeSummary(
-                    runtimeId = rt,
-                    name = b?.name ?: "Bot",
-                    cwd = actObj["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
+            val effectiveRtId = rt ?: b?.let { snap ->
+                if (snap.enabled) (snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)) else null
+            }
+            val nextRuntimes = if (effectiveRtId != null && effectiveRtId !in current.runtimes) {
+                current.runtimes + (effectiveRtId to RuntimeSummary(
+                    runtimeId = effectiveRtId,
+                    name = b?.name ?: "Orbis Bot",
+                    cwd = actObj?.get("cwd")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
                     status = b?.status ?: "idle",
-                    sessionId = actObj["sessionId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId,
-                    agentKind = actObj["agentKind"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.agentKind,
+                    botRole = "foreman",
+                    sessionId = actObj?.get("sessionId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId ?: effectiveRtId,
+                    agentKind = "pi",
+                    sessionGraphSync = true,
                 ))
             } else current.runtimes
+            val effectiveSnap = b ?: prevSnap
+            val updatedCache = if (b != null) current.botSnapshotsById + (b.botId to b) else current.botSnapshotsById
+            val newActiveRt = rt ?: effectiveSnap?.let { s -> nextRuntimes.values.firstOrNull { isBotMainRuntime(it, s) }?.runtimeId }
+            val wasViewingAnyBot = isSelectedAnyBotMainRuntime(current.selectedRuntimeId, prevSnap?.runtimeId, nextRuntimes, effectiveSnap) ||
+                isSelectedAnyBotMainRuntime(current.selectedRuntimeId, prevSnap?.runtimeId, nextRuntimes, prevSnap)
+            val resolvedSelectRt = rt ?: (if (newActiveRt != null && wasViewingAnyBot && current.selectedRuntimeId != newActiveRt) newActiveRt else null)
+            val shouldDeselectOldBot = resolvedSelectRt == null && newActiveRt == null && effectiveSnap?.enabled != true && current.selectedRuntimeId != null && wasViewingAnyBot
+            val resolvedBotId = if (status != "error" && b != null) b.botId else selectedBotId
             HostBotWireReduction(
                 nextState = current.copy(
                     botBusy = false,
                     botError = nextBotError,
-                    botSnapshot = b ?: current.botSnapshot,
+                    botSnapshot = effectiveSnap,
+                    botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
                 ),
                 nextPendingReqId = nextPending,
-                selectRuntimeId = rt,
+                selectRuntimeId = resolvedSelectRt,
                 deselectOldBot = shouldDeselectOldBot,
+                nextSelectedBotId = resolvedBotId,
             )
         }
         else -> null
     }
 }
 
+internal val ORBIS_BOT_AVATAR_CATALOG: List<Pair<String, String>> = listOf(
+    "mochi" to "柴柴",
+    "pixel" to "猫头鹰",
+    "rocket" to "小狐狸",
+    "loupe" to "小水獭",
+    "boba" to "小熊猫",
+    "cloud" to "小白猫",
+    "pebble" to "小企鹅",
+    "sprout" to "嫩芽熊",
+)
+
+internal fun resolvedBotAvatarId(raw: String?): String =
+    if (raw != null && ORBIS_BOT_AVATAR_CATALOG.any { it.first == raw }) raw else "mochi"
+
+internal data class BotChatIdentity(
+    val name: String,
+    val avatarId: String,
+)
+
+internal fun resolveBotChatIdentity(
+    runtimeId: String?,
+    runtime: RuntimeSummary?,
+    snap: HostBotSnapshotUi?,
+    forceBot: Boolean = false,
+): BotChatIdentity? {
+    val matchedBot = snap?.bots?.firstOrNull { bot ->
+        (runtime != null && isBotSummaryRuntime(runtime, bot)) ||
+            (!runtimeId.isNullOrBlank() && bot.runtimeId == runtimeId)
+    }
+    val isBot = forceBot ||
+        matchedBot != null ||
+        (runtime != null && isAnyBotMainRuntime(runtime, snap)) ||
+        (!runtimeId.isNullOrBlank() && (runtimeId == "orbis-bot" || runtimeId.startsWith("orbis-bot:")))
+    if (!isBot) return null
+    val resolvedName = matchedBot?.name?.takeIf { it.isNotBlank() }
+        ?: snap?.name?.takeIf { it.isNotBlank() }
+        ?: "Orbis Bot"
+    val resolvedAvatar = resolvedBotAvatarId(matchedBot?.avatarId ?: snap?.avatarId)
+    return BotChatIdentity(name = resolvedName, avatarId = resolvedAvatar)
+}
+
+internal fun botPathBasename(path: String): String {
+    val trimmed = path.trim().trim('/', '\\')
+    if (trimmed.isEmpty()) return "project"
+    return trimmed.split('/', '\\').lastOrNull { it.isNotEmpty() } ?: trimmed
+}
+
+internal fun formatBotProjectScope(dirs: List<String>): String? {
+    val cleaned = dirs.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleaned.isEmpty()) return null
+    if (cleaned.size == 1) return botPathBasename(cleaned[0])
+    if (cleaned.size == 2) return "${botPathBasename(cleaned[0])} · ${botPathBasename(cleaned[1])}"
+    return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), cleaned.size.toString())
+}

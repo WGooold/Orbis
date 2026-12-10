@@ -621,8 +621,8 @@ ColumnLayout {
                                             Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
                                         }
                                         AgentMark {
-                                            visible: !modelData.isTerminalGroup && Boolean(modelData.agentKind)
-                                            kind: String(modelData.agentKind || "pi")
+                                            visible: !modelData.isTerminalGroup && (Boolean(modelData.agentKind) || modelData.id === "agent:orbisBot")
+                                            kind: modelData.id === "agent:orbisBot" ? "orbisBot" : String(modelData.agentKind || "pi")
                                             Layout.preferredWidth: 18; Layout.preferredHeight: 18
                                         }
                                         SymbolIcon {

@@ -35,9 +35,26 @@ class OrbisBotAndResourcesInstrumentedTest {
             revision = revision,
             enabled = true,
             name = "电脑总管",
-            agentKind = "codex",
+            modelId = null,
+            modelLabel = "Claude Sonnet 4.5",
+            modelReady = true,
+            availableModels = listOf(
+                BotModelOptionUi(
+                    id = "orbis-claude/claude-sonnet-4-5",
+                    provider = "orbis-claude",
+                    providerLabel = "Claude · LinkBus",
+                    modelId = "claude-sonnet-4-5",
+                    label = "Claude Sonnet 4.5",
+                ),
+                BotModelOptionUi(
+                    id = "openai-codex/gpt-5.2-codex",
+                    provider = "openai-codex",
+                    providerLabel = "Codex · ChatGPT Pro",
+                    modelId = "gpt-5.2-codex",
+                    label = "GPT-5.2 Codex",
+                ),
+            ),
             availableAgents = listOf("claude", "codex", "pi"),
-            spawnMode = "auto",
             homeDir = "/Users/dev/.orbis-host/bot/home",
             worktreeRoot = "/Volumes/WD1TB/Orbis/worktrees",
             sessionId = "bot-session-1",
@@ -223,14 +240,45 @@ class OrbisBotAndResourcesInstrumentedTest {
         val suffix = if (dark) "dark" else "light"
         var settingsOpen by mutableStateOf(false)
         val openedRuntimes = mutableListOf<String>()
-        var openedBotCount = 0
 
         try {
             AppLocalization.configure(app)
             AppLocalization.select(AppLanguage.Chinese)
-            val snap = sampleBotSnapshot()
+            val snap = sampleBotSnapshot().copy(
+                items = listOf(
+                    BotDispatchItemUi(
+                        id = "item-approval",
+                        title = "修复 iOS 顶栏截断",
+                        repoPath = "/Projects/orbis",
+                        cwd = "/Projects/orbis-wt-1",
+                        branch = "fix/ios-header",
+                        agentKind = "claude",
+                        sessionId = "s-claude",
+                        runtimeId = "rt-claude",
+                        status = "needs_you",
+                        pendingAction = BotPendingActionUi(
+                            requestId = "act-1",
+                            kind = "approval",
+                            title = "允许执行 xcodebuild 校验",
+                            prompt = "需要运行编译校验",
+                        ),
+                    ),
+                    BotDispatchItemUi(
+                        id = "item-running",
+                        origin = "watched",
+                        title = "补充 Android 回归用例",
+                        repoPath = "/Projects/orbis",
+                        cwd = "/Projects/orbis-wt-2",
+                        branch = "test/android-ui",
+                        agentKind = "codex",
+                        sessionId = "s-codex",
+                        runtimeId = "rt-codex",
+                        status = "running",
+                    ),
+                ),
+            )
             val runtimes = mapOf(
-                "rt-bot" to RuntimeSummary(runtimeId = "rt-bot", name = "电脑总管", cwd = snap.homeDir, status = "idle", sessionId = "bot-session-1", agentKind = "codex"),
+                "rt-bot" to RuntimeSummary(runtimeId = "rt-bot", name = "Orbis Bot", cwd = snap.homeDir, status = "idle", sessionId = "bot-session-1", agentKind = "pi"),
                 "rt-claude" to RuntimeSummary(runtimeId = "rt-claude", name = "Claude Code", cwd = "/Projects/orbis-wt-1", status = "idle", sessionId = "s-claude", agentKind = "claude"),
                 "rt-codex" to RuntimeSummary(runtimeId = "rt-codex", name = "Codex", cwd = "/Projects/orbis-wt-2", status = "running", sessionId = "s-codex", agentKind = "codex"),
             )
@@ -246,17 +294,32 @@ class OrbisBotAndResourcesInstrumentedTest {
 
             compose.setContent {
                 OrbisTheme(darkTheme = dark) {
-                    Box(Modifier.fillMaxSize().padding(16.dp)) {
-                        OrbisBotHomeCard(
-                            state = state,
-                            onOpenBot = { openedBotCount++ },
-                            onOpenRuntime = { openedRuntimes += it },
-                            onOpenSettings = { settingsOpen = true },
-                        )
+                    Box(Modifier.fillMaxSize()) {
+                        androidx.compose.foundation.layout.Column {
+                            OrbisBotTopBar(
+                                state = state,
+                                runtime = runtimes["rt-bot"],
+                                onOpenBotSettings = { settingsOpen = true },
+                            )
+                            OrbisBotLiveWorkbench(
+                                state = state,
+                                onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
+                                onOpenExternalRuntime = { rid, _ -> openedRuntimes += rid },
+                                onWatchSession = { _, _ -> },
+                                onSettleItem = {},
+                                onCleanupWorktree = {},
+                            )
+                            OrbisBotDecisionDock(
+                                state = state,
+                                onRespond = { _, _, _ -> },
+                                onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
+                            )
+                        }
                         if (settingsOpen) {
                             OrbisBotSettingsSheet(
                                 state = state,
                                 model = model,
+                                onOpenDirectRuntime = { rt -> openedRuntimes += rt.runtimeId },
                                 onDismiss = { settingsOpen = false },
                             )
                         }
@@ -264,35 +327,41 @@ class OrbisBotAndResourcesInstrumentedTest {
                 }
             }
 
-            compose.onNodeWithTag("orbis-bot-card").assertIsDisplayed()
-            val openNode = compose.onNodeWithTag("orbis-bot-open").assertIsDisplayed()
-            assertTrue(openNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            compose.onNodeWithText("电脑总管").assertIsDisplayed()
-            compose.onNodeWithText("1 个等待审批").assertIsDisplayed()
-            compose.onNodeWithText("修复 iOS 顶栏截断").assertIsDisplayed()
-            compose.onNodeWithText("等待审批").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
+            val headerNode = compose.onNodeWithTag("orbis-bot-workbench-header").assertIsDisplayed()
+            assertTrue(headerNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
+            compose.onNodeWithTag("orbis-bot-decision-dock").assertIsDisplayed()
+            compose.onAllNodesWithText("修复 iOS 顶栏截断").assertCountEquals(2)
+            compose.onAllNodesWithText("修复 iOS 顶栏截断").onFirst().assertIsDisplayed()
             compose.onNodeWithText("补充 Android 回归用例").assertIsDisplayed()
-            compose.onNodeWithText("运行中").assertIsDisplayed()
-            capture("orbis-bot-card-$suffix", wholeWindow = true)
+            capture("orbis-bot-workbench-$suffix", wholeWindow = true)
 
-            compose.onNodeWithTag("orbis-bot-item-item-approval").performClick()
+            compose.onNodeWithTag("orbis-bot-open-origin-item-approval").performClick()
             compose.runOnIdle { assertEquals(listOf("rt-claude"), openedRuntimes) }
 
             compose.onNodeWithTag("orbis-bot-settings").performClick()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
-            compose.onNodeWithText("总管设置").assertIsDisplayed()
-            val codexChip = compose.onNodeWithTag("orbis-bot-agent-codex").assertIsDisplayed().assertIsSelected()
-            assertTrue(codexChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            val claudeChip = compose.onNodeWithTag("orbis-bot-agent-claude").assertIsDisplayed().assertIsNotSelected()
-            assertTrue(claudeChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            claudeChip.performClick()
-            compose.onNodeWithTag("orbis-bot-agent-claude").assertIsSelected()
-            compose.onNodeWithTag("orbis-bot-soul-input").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-memory-input").assertIsDisplayed()
+            compose.onNodeWithText("Bot 设置").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-app-mode-bot").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-app-mode-classic").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-open-direct-sessions").performScrollTo().assertIsDisplayed()
+            val modelSelector = compose.onNodeWithTag("orbis-bot-model-selector").performScrollTo().assertIsDisplayed()
+            assertTrue(modelSelector.fetchSemanticsNode().boundsInRoot.height >= 48f)
+            modelSelector.performClick()
+            val autoOpt = compose.onNodeWithTag("orbis-bot-model-opt-auto").performScrollTo().assertIsDisplayed()
+            assertTrue(autoOpt.fetchSemanticsNode().boundsInRoot.height >= 48f)
+            compose.onNodeWithTag("orbis-bot-model-opt-orbis-claude/claude-sonnet-4-5").performScrollTo().assertIsDisplayed()
+            capture("orbis-bot-model-picker-$suffix", wholeWindow = true)
+            autoOpt.performClick()
+            val highChip = compose.onNodeWithTag("orbis-bot-thinking-high").performScrollTo().assertIsDisplayed()
+            assertTrue(highChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
+            highChip.performClick()
+            compose.onNodeWithTag("orbis-bot-thinking-high").assertIsSelected()
+            compose.onNodeWithTag("orbis-bot-soul-input").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-memory-input").performScrollTo().assertIsDisplayed()
             capture("orbis-bot-settings-$suffix", wholeWindow = true)
 
-            compose.onNodeWithTag("orbis-bot-reset").performScrollTo().performClick()
-            compose.onNodeWithText("要开启新的总管对话吗？当前对话仍保留在会话目录中。").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-reset").performClick()
             compose.onNodeWithTag("orbis-bot-reset-confirm").assertIsDisplayed()
             capture("orbis-bot-reset-dialog-$suffix", wholeWindow = true)
             compose.onNodeWithText("取消").performClick()
@@ -380,7 +449,7 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithText("CPU 28.4%").assertIsDisplayed()
             compose.onNodeWithText("电脑服务核心").assertIsDisplayed()
             compose.onNodeWithText("Agent 会话与后台").assertIsDisplayed()
-            compose.onNodeWithText("终端与孤儿进程").assertIsDisplayed()
+            compose.onAllNodesWithText("终端与孤儿进程").onFirst().assertIsDisplayed()
             capture("resources-overview-$suffix", wholeWindow = true)
 
             // Expand Host Self section
@@ -415,6 +484,268 @@ class OrbisBotAndResourcesInstrumentedTest {
             }
             compose.onNodeWithText("清理孤儿 (1)").assertDoesNotExist()
         } finally {
+            app.dispose()
+        }
+    }
+
+
+    @Test
+    fun multiBotCreateSwitchNoChatOverlayAndSessionIsolationEndToEnd() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "multibot-e2e")
+        val owner = ViewModelStore()
+        val model = RemoteViewModel(app)
+        owner.put("multibot-e2e", model)
+
+        val createdCalls = mutableListOf<Triple<String?, String?, String?>>()
+        var deletedBotId: String? = null
+
+        val defaultSummary = BotSummaryUi(
+            id = "default",
+            name = "Orbis Bot",
+            specialty = "我是电脑上的常驻总管",
+            avatarId = "mochi",
+            enabled = true,
+            status = "idle",
+            runtimeId = "pi:default-bot",
+            sessionId = "pi-sess-default",
+            homeDir = "/Users/dev/.orbis-host/bot/home",
+            isDefault = true,
+        )
+        val reviewerSummary = BotSummaryUi(
+            id = "reviewer",
+            name = "审查助手",
+            specialty = "专注代码质量与架构边界审查",
+            avatarId = "loupe",
+            enabled = true,
+            status = "idle",
+            runtimeId = "orbis-bot:reviewer",
+            sessionId = null,
+            homeDir = "/Users/dev/.orbis-host/bots/reviewer/home",
+            isDefault = false,
+        )
+        val templates = listOf(
+            BotTemplateUi(id = "general", name = "全能总管", description = "统筹多仓库开发任务", avatarColor = "#4F7CAC", avatarId = "mochi", defaultSoul = "# 全能"),
+            BotTemplateUi(id = "reviewer", name = "代码审查", description = "专注代码质量与边界条件", avatarColor = "#5B8C6A", avatarId = "loupe", defaultSoul = "# 审查"),
+            BotTemplateUi(id = "tester", name = "测试保障", description = "编写并验证回归测试", avatarColor = "#D48C46", avatarId = "rocket", defaultSoul = "# 测试"),
+        )
+
+        val defaultBotRt = RuntimeSummary(
+            runtimeId = "pi:default-bot",
+            name = "我是电脑上的常驻总管 Orbis Bot",
+            cwd = "/Users/dev/.orbis-host/bot/home",
+            status = "idle",
+            sessionId = "pi-sess-default",
+            agentKind = "pi",
+        )
+        val userCodexRt = RuntimeSummary(
+            runtimeId = "codex:user-1",
+            name = "用户主仓库会话",
+            cwd = "/Projects/orbis",
+            status = "running",
+            sessionId = "codex-sess-user-1",
+            agentKind = "codex",
+        )
+
+        val snapDefault = HostBotSnapshotUi(
+            botId = "default",
+            isDefault = true,
+            revision = 1,
+            enabled = true,
+            name = "Orbis Bot",
+            specialty = "我是电脑上的常驻总管",
+            avatarId = "mochi",
+            homeDir = "/Users/dev/.orbis-host/bot/home",
+            runtimeId = "pi:default-bot",
+            sessionId = "pi-sess-default",
+            soul = "主 Bot 专属准则",
+            memory = "主 Bot 记忆",
+            managedRuntimeIds = setOf("pi:default-bot"),
+            managedSessionIds = setOf("pi-sess-default"),
+            bots = listOf(defaultSummary, reviewerSummary),
+            templates = templates,
+        )
+        val snapReviewer = HostBotSnapshotUi(
+            botId = "reviewer",
+            isDefault = false,
+            revision = 1,
+            enabled = true,
+            name = "审查助手",
+            specialty = "专注代码质量与架构边界审查",
+            avatarId = "loupe",
+            homeDir = "/Users/dev/.orbis-host/bots/reviewer/home",
+            runtimeId = null,
+            sessionId = null,
+            soul = "审查助手专属准则：严查回归与边界",
+            memory = "审查助手独立记忆",
+            managedRuntimeIds = setOf("pi:default-bot", "orbis-bot:reviewer"),
+            managedSessionIds = setOf("pi-sess-default"),
+            bots = listOf(defaultSummary, reviewerSummary),
+            templates = templates,
+        )
+
+        val pairing = HostPairing(
+            hostId = "host-e2e",
+            hostName = "工作电脑",
+            hostPub = "test-pub",
+            pskRoot = "test-root",
+            relayUrl = "wss://relay.example",
+            deviceId = "dev-e2e",
+            credential = "test-cred",
+        )
+
+        var liveState by mutableStateOf(
+            RemoteState(
+                hostId = "host-e2e",
+                hostName = "工作电脑",
+                e2eReady = true,
+                supportsHostBot = true,
+                selectedRuntimeId = "pi:default-bot",
+                botSnapshot = snapDefault,
+                runtimes = mapOf(defaultBotRt.runtimeId to defaultBotRt, userCodexRt.runtimeId to userCodexRt),
+                sessions = mapOf(
+                    "pi-sess-default" to SessionCatalogEntry("pi-sess-default", name = "我是电脑上的常驻总管 Orbis Bot", cwd = defaultBotRt.cwd, modifiedAt = 20_000L),
+                    "codex-sess-user-1" to SessionCatalogEntry("codex-sess-user-1", name = "用户主仓库会话", cwd = userCodexRt.cwd, modifiedAt = 19_000L),
+                ),
+            ).withReadyHomeFixture()
+        )
+
+        try {
+            AppLocalization.configure(app)
+            AppLocalization.select(AppLanguage.Chinese)
+            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+
+            compose.setContent {
+                OrbisTheme(darkTheme = false) {
+                    Box(Modifier.fillMaxSize()) {
+                        RemoteApp(
+                            state = liveState,
+                            hosts = listOf(HostSnapshot(pairing, liveState)),
+                            pairingError = null,
+                            pairingInProgress = false,
+                            model = model,
+                        )
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            // 1. Initially on Default Bot (embedded Bot chat), root Bot tab is visible and top bar stays clean single-row
+            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            compose.onNodeWithTag("orbis-bot-switcher-btn").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-switcher-sheet").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-chip-default").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-chip-reviewer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-create-btn").assertIsDisplayed()
+            capture("multibot-01-default-active", wholeWindow = true)
+
+            // 2. BUG 1 REGRESSION: Click "新建" ("orbis-bot-create-btn") on woken Bot — MUST NOT CRASH!
+            compose.onNodeWithTag("orbis-bot-create-btn").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-create-dialog").assertIsDisplayed()
+            compose.onNodeWithText("测试保障").performScrollTo().performClick()
+            compose.waitForIdle()
+            capture("multibot-02-create-dialog-open", wholeWindow = true)
+            compose.onNodeWithTag("orbis-bot-create-confirm").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-create-dialog").assertDoesNotExist()
+
+            // 3. BUG 2 REGRESSION: Switch from woken Default Bot ("pi:default-bot") to unwoken Secondary Bot ("reviewer")
+            //    Simulate the exact wire sequence where snapshot switches to reviewer (runtimeId = null) while selectedRuntimeId was "pi:default-bot"!
+            compose.runOnIdle {
+                // Even if snapshot arrives BEFORE selectedRuntimeId clears on the first frame:
+                liveState = liveState.copy(botSnapshot = snapReviewer)
+            }
+            compose.waitForIdle()
+            // Root Bot tab MUST remain visible — NO normal Chat overlay may pop open for "pi:default-bot"!
+            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            compose.runOnIdle {
+                // Complete runtime deselection as HostConnection / resolveBotTabRuntimeSelection does:
+                liveState = liveState.copy(selectedRuntimeId = null)
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-workspace").assertIsDisplayed()
+            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            capture("multibot-03-switched-to-secondary-bot", wholeWindow = true)
+
+            // Also verify clicking "新建" from the unwoken Bot workspace shell works without crashing!
+            compose.onNodeWithTag("orbis-bot-switcher-btn").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-create-btn").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-create-dialog").assertIsDisplayed()
+            compose.onNodeWithText("取消").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-create-dialog").assertDoesNotExist()
+
+            // 4. BUG 3 & BUG 8 REGRESSION: Open Settings on Secondary Bot (also revision = 1!):
+            //    - Verify Secondary Bot's own soul ("审查助手专属准则：严查回归与边界") is loaded, NOT Default Bot's!
+            //    - Verify "删除 Bot" confirmation dialog opens cleanly without crashing!
+            //    - Open Direct Sessions sheet: verify "用户主仓库会话" exists, while "我是电脑上的常驻总管 Orbis Bot" is EXCLUDED!
+            compose.onNodeWithTag("orbis-bot-settings").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
+            compose.onNodeWithText("审查助手专属准则：严查回归与边界").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("删除 Bot").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("确认删除").assertIsDisplayed()
+            compose.onNodeWithText("取消").performClick()
+            compose.waitForIdle()
+            capture("multibot-04-secondary-bot-settings", wholeWindow = true)
+
+            compose.onNodeWithTag("orbis-bot-open-direct-sessions").performScrollTo().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-direct-sessions-sheet").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-direct-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-direct-runtime-pi:default-bot").assertDoesNotExist()
+            capture("multibot-05-direct-sessions-isolated", wholeWindow = true)
+
+            // Close Direct Sessions sheet and Settings sheet, wake Secondary Bot ("pi:reviewer-bot"), and verify switching between TWO WOKEN BOTS never opens regular Chat overlay!
+            compose.onAllNodesWithContentDescription("关闭").onLast().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithContentDescription("关闭").performClick()
+            compose.waitForIdle()
+            val reviewerBotRt = RuntimeSummary(
+                runtimeId = "pi:reviewer-bot",
+                name = "审查助手",
+                cwd = "/Users/dev/.orbis-host/bots/reviewer/home",
+                status = "idle",
+                sessionId = "pi-sess-reviewer",
+                agentKind = "pi",
+            )
+            val snapReviewerWoken = snapReviewer.copy(
+                runtimeId = "pi:reviewer-bot",
+                sessionId = "pi-sess-reviewer",
+                bots = listOf(defaultSummary, reviewerSummary.copy(runtimeId = "pi:reviewer-bot", sessionId = "pi-sess-reviewer")),
+                managedRuntimeIds = setOf("pi:default-bot", "pi:reviewer-bot"),
+                managedSessionIds = setOf("pi-sess-default", "pi-sess-reviewer"),
+            )
+            compose.runOnIdle {
+                liveState = liveState.copy(
+                    runtimes = liveState.runtimes + (reviewerBotRt.runtimeId to reviewerBotRt),
+                    sessions = liveState.sessions + ("pi-sess-reviewer" to SessionCatalogEntry("pi-sess-reviewer", name = "审查助手", cwd = reviewerBotRt.cwd, modifiedAt = 21_000L)),
+                    botSnapshot = snapReviewerWoken,
+                    selectedRuntimeId = "pi:reviewer-bot",
+                ).withReadyHomeFixture()
+            }
+            compose.waitForIdle()
+            // Embedded Bot chat for woken Secondary Bot — root Bot tab MUST still be displayed (no pushed Chat overlay)!
+            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            compose.onNodeWithContentDescription("返回").assertDoesNotExist()
+
+            // Switch to Classic mode and verify NEITHER Default Bot NOR Secondary Bot leaks into Classic session list!
+            compose.runOnIdle {
+                OrbisAppModeState.select(app, OrbisAppMode.Classic)
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("home-tab-chat").assertIsDisplayed().assertIsSelected()
+            compose.onNodeWithTag("home-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("home-runtime-pi:default-bot").assertDoesNotExist()
+            compose.onNodeWithTag("home-runtime-pi:reviewer-bot").assertDoesNotExist()
+            capture("multibot-06-classic-mode-isolated", wholeWindow = true)
+        } finally {
+            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+            compose.runOnIdle { owner.clear() }
             app.dispose()
         }
     }

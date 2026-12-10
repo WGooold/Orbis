@@ -1,14 +1,55 @@
 import { z } from "zod";
 import { AgentKindSchema } from "./agent-kind.js";
 
-/** ADR-0102 / ADR-0064: negotiated Host <-> paired-device resident Orbis Bot management. */
-export const HOST_FEATURE_BOT = "host.bot.v1" as const;
+/** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
+export const HOST_FEATURE_BOT = "host.bot.v2" as const;
+/** Default primary bot identifier (seamless migration from single-bot installs). */
+export const ORBIS_DEFAULT_BOT_ID = "default" as const;
+export const ORBIS_BOT_AVATAR_IDS = ["mochi", "pixel", "rocket", "loupe", "boba", "cloud", "pebble", "sprout"] as const;
+export const BotAvatarIdSchema = z.string().min(1).max(32);
+/** Fixed internal runtime identifier for the default Orbis Bot stream (also prefix for secondary bots). */
+export const ORBIS_BOT_RUNTIME_ID = "orbis-bot" as const;
+
+/**
+ * Host-authoritative session ownership tag stamped at creation/discovery time (`host.bot.v2`).
+ * Eliminates all client-side path/ID heuristic guesswork:
+ * - `"user"` (or omitted): ordinary user coding session (visible in homepage cards & drawers; includes `"watched"` sessions).
+ * - `"foreman"`: in-process Orbis Bot stream (`orbis-bot` / `orbis-bot:<id>`).
+ * - `"worker"`: Bot-dispatched sub-agent worker session (`origin !== "watched"`).
+ */
+export const BotRuntimeRoleSchema = z.enum(["user", "foreman", "worker"]);
+export type BotRuntimeRole = z.infer<typeof BotRuntimeRoleSchema>;
+
+export const BotIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, "botId must be alphanumeric with _ or -");
+export type BotId = z.infer<typeof BotIdSchema>;
+
+export function botRuntimeId(botId?: string | null): string {
+  const normalized = typeof botId === "string" ? botId.trim() : "";
+  if (!normalized || normalized === ORBIS_DEFAULT_BOT_ID) return ORBIS_BOT_RUNTIME_ID;
+  return `${ORBIS_BOT_RUNTIME_ID}:${normalized}`;
+}
+
+export function parseBotIdFromRuntimeId(runtimeId?: string | null): string | null {
+  if (!runtimeId) return null;
+  if (runtimeId === ORBIS_BOT_RUNTIME_ID) return ORBIS_DEFAULT_BOT_ID;
+  const prefix = `${ORBIS_BOT_RUNTIME_ID}:`;
+  if (runtimeId.startsWith(prefix)) {
+    const id = runtimeId.slice(prefix.length).trim();
+    return id.length > 0 ? id : null;
+  }
+  return null;
+}
+
+export function isBotRuntimeId(runtimeId?: string | null): boolean {
+  return parseBotIdFromRuntimeId(runtimeId) !== null;
+}
 
 export const BotRevisionSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export type BotRevision = z.infer<typeof BotRevisionSchema>;
-
-export const BotSpawnModeSchema = z.enum(["auto", "tui", "headless"]);
-export type BotSpawnMode = z.infer<typeof BotSpawnModeSchema>;
 
 export const BotStatusSchema = z.enum(["idle", "running", "needs_you", "offline"]);
 export type BotStatus = z.infer<typeof BotStatusSchema>;
@@ -16,8 +57,77 @@ export type BotStatus = z.infer<typeof BotStatusSchema>;
 export const BotDispatchItemStatusSchema = z.enum(["running", "needs_you", "completed", "failed"]);
 export type BotDispatchItemStatus = z.infer<typeof BotDispatchItemStatusSchema>;
 
+export const BotItemOriginSchema = z.enum(["dispatched", "watched"]);
+export type BotItemOrigin = z.infer<typeof BotItemOriginSchema>;
+
+export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
+export type BotThinkingLevel = z.infer<typeof BotThinkingLevelSchema>;
+
 const RequestIdSchema = z.string().min(1).max(128);
 const NonEmptyIdSchema = z.string().min(1).max(128).refine((v) => v.trim().length > 0, "identifier must not be blank");
+
+export const BotPendingActionKindSchema = z.enum(["worker_ask", "approval", "confirm", "select", "freeform"]);
+export type BotPendingActionKind = z.infer<typeof BotPendingActionKindSchema>;
+
+export const BotPendingActionOptionSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  label: z.string().min(1).max(160),
+  description: z.string().max(256).optional(),
+  tone: z.enum(["primary", "default", "danger"]).optional(),
+});
+export type BotPendingActionOption = z.infer<typeof BotPendingActionOptionSchema>;
+
+export const BotPendingActionSchema = z.strictObject({
+  requestId: RequestIdSchema,
+  kind: BotPendingActionKindSchema,
+  title: z.string().min(1).max(256),
+  prompt: z.string().max(2048),
+  commandPreview: z.string().max(1024).nullable().optional(),
+  options: z.array(BotPendingActionOptionSchema).max(8),
+  allowsFreeform: z.boolean().optional(),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotPendingAction = z.infer<typeof BotPendingActionSchema>;
+
+export const BotDeskWorkspaceSchema = z.strictObject({
+  repoPath: z.string().min(1).max(4096),
+  name: z.string().min(1).max(128),
+  branch: z.string().max(256).nullable(),
+  dirtyCount: z.number().int().nonnegative().max(100_000).nullable(),
+  lastActiveAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  agents: z.array(AgentKindSchema).max(16),
+});
+export type BotDeskWorkspace = z.infer<typeof BotDeskWorkspaceSchema>;
+
+export const BotDeskSessionSchema = z.strictObject({
+  runtimeId: NonEmptyIdSchema,
+  sessionId: z.string().min(1).max(256).nullable(),
+  agentKind: AgentKindSchema,
+  title: z.string().min(1).max(256),
+  cwd: z.string().min(1).max(4096),
+  status: z.enum(["running", "idle", "needs_you"]),
+  watched: z.boolean(),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotDeskSession = z.infer<typeof BotDeskSessionSchema>;
+
+export const BotDeskDigestSchema = z.strictObject({
+  generatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  gitReady: z.boolean(),
+  externalSessions: z.array(BotDeskSessionSchema).max(64),
+  recentWorkspaces: z.array(BotDeskWorkspaceSchema).max(32),
+});
+export type BotDeskDigest = z.infer<typeof BotDeskDigestSchema>;
+
+export const BotSettledRecordSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  origin: BotItemOriginSchema,
+  title: z.string().min(1).max(256),
+  summary: z.string().max(512),
+  settledAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  worktreeCleaned: z.boolean().optional(),
+});
+export type BotSettledRecord = z.infer<typeof BotSettledRecordSchema>;
 
 export const BotDispatchItemSchema = z.strictObject({
   id: NonEmptyIdSchema,
@@ -33,10 +143,176 @@ export const BotDispatchItemSchema = z.strictObject({
   pendingPrompt: z.string().max(512).nullable(),
   createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  origin: BotItemOriginSchema.optional(),
+  pipelineGroupId: z.string().min(1).max(128).nullable().optional(),
+  pipelineStageIndex: z.number().int().min(0).max(32).optional(),
+  pipelineStageTotal: z.number().int().min(1).max(32).optional(),
+  round: z.number().int().min(1).max(99).optional(),
+  worktreeCleaned: z.boolean().optional(),
+  activitySummary: z.string().max(256).nullable().optional(),
+  changedFilesCount: z.number().int().nonnegative().max(100_000).optional(),
+  diffAdditions: z.number().int().nonnegative().max(10_000_000).optional(),
+  diffDeletions: z.number().int().nonnegative().max(10_000_000).optional(),
+  pendingAction: BotPendingActionSchema.nullable().optional(),
+  settledAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
 });
 export type BotDispatchItem = z.infer<typeof BotDispatchItemSchema>;
 
+export const BotCollabModeSchema = z.enum(["graph", "dag", "review_loop", "race"]);
+export type BotCollabMode = z.infer<typeof BotCollabModeSchema>;
+
+export const BotCollabRoleSchema = z.enum(["planner", "implementer", "reviewer", "integrator", "contestant"]);
+export type BotCollabRole = z.infer<typeof BotCollabRoleSchema>;
+
+export const BotCollabNodeStatusSchema = z.enum([
+  "queued",
+  "running",
+  "needs_you",
+  "completed",
+  "failed",
+  "skipped",
+  "rejected",
+]);
+export type BotCollabNodeStatus = z.infer<typeof BotCollabNodeStatusSchema>;
+
+export const BotCollabJoinModeSchema = z.enum(["all", "any", "pick_one"]);
+export type BotCollabJoinMode = z.infer<typeof BotCollabJoinModeSchema>;
+
+export const BotCollabVerdictSchema = z.enum(["approve", "request_changes"]);
+export type BotCollabVerdict = z.infer<typeof BotCollabVerdictSchema>;
+
+export const BotCollabEdgeKindSchema = z.enum(["depends_on", "review_feedback", "race_compete"]);
+export type BotCollabEdgeKind = z.infer<typeof BotCollabEdgeKindSchema>;
+
+export const BotCollabGroupStatusSchema = z.enum([
+  "draft",
+  "running",
+  "needs_you",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type BotCollabGroupStatus = z.infer<typeof BotCollabGroupStatusSchema>;
+
+export const BotCollabReworkTargetSchema = z.strictObject({
+  nodeId: NonEmptyIdSchema,
+  maxRounds: z.number().int().min(1).max(5),
+});
+export type BotCollabReworkTarget = z.infer<typeof BotCollabReworkTargetSchema>;
+
+export const BotCollabArtifactSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  nodeId: NonEmptyIdSchema,
+  kind: z.enum(["contract", "handoff", "review_feedback", "diff_summary", "test_result"]),
+  summary: z.string().min(1).max(1024),
+  files: z.array(z.string().min(1).max(512)).max(64).optional(),
+  verdict: BotCollabVerdictSchema.nullable().optional(),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotCollabArtifact = z.infer<typeof BotCollabArtifactSchema>;
+
+export const BotCollabNodeSchema = z.strictObject({
+  nodeId: NonEmptyIdSchema,
+  itemId: z.string().min(1).max(128).nullable(),
+  title: z.string().min(1).max(256),
+  role: BotCollabRoleSchema,
+  agentKind: AgentKindSchema,
+  status: BotCollabNodeStatusSchema,
+  layer: z.number().int().min(0).max(16),
+  dependsOn: z.array(NonEmptyIdSchema).max(16),
+  joinMode: BotCollabJoinModeSchema,
+  branch: z.string().min(1).max(256).nullable(),
+  cwd: z.string().min(1).max(4096).nullable(),
+  round: z.number().int().min(1).max(99),
+  activitySummary: z.string().max(256).nullable(),
+  summary: z.string().max(1024).nullable(),
+  diffAdditions: z.number().int().nonnegative().max(10_000_000).optional(),
+  diffDeletions: z.number().int().nonnegative().max(10_000_000).optional(),
+  verdict: BotCollabVerdictSchema.nullable().optional(),
+  workspaceFrom: NonEmptyIdSchema.nullable().optional(),
+  readOnly: z.boolean().optional(),
+  reworkTarget: BotCollabReworkTargetSchema.nullable().optional(),
+  selectedUpstreamId: NonEmptyIdSchema.nullable().optional(),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotCollabNode = z.infer<typeof BotCollabNodeSchema>;
+
+export const BotCollabEdgeSchema = z.strictObject({
+  fromNodeId: NonEmptyIdSchema,
+  toNodeId: NonEmptyIdSchema,
+  kind: BotCollabEdgeKindSchema,
+  label: z.string().max(128).nullable().optional(),
+  active: z.boolean().optional(),
+});
+export type BotCollabEdge = z.infer<typeof BotCollabEdgeSchema>;
+
+export const BotCollabGroupSchema = z.strictObject({
+  groupId: NonEmptyIdSchema,
+  title: z.string().min(1).max(256),
+  mode: BotCollabModeSchema,
+  status: BotCollabGroupStatusSchema,
+  repoPath: z.string().min(1).max(4096),
+  maxRounds: z.number().int().min(1).max(5),
+  currentRound: z.number().int().min(1).max(99),
+  winnerNodeId: z.string().min(1).max(128).nullable(),
+  nodes: z.array(BotCollabNodeSchema).max(16),
+  edges: z.array(BotCollabEdgeSchema).max(48),
+  sharedArtifacts: z.array(BotCollabArtifactSchema).max(64),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotCollabGroup = z.infer<typeof BotCollabGroupSchema>;
+
+export const BotModelOptionSchema = z.strictObject({
+  id: z.string().min(1).max(160),
+  provider: z.string().min(1).max(96),
+  providerLabel: z.string().min(1).max(128),
+  modelId: z.string().min(1).max(128),
+  label: z.string().min(1).max(160),
+});
+export type BotModelOption = z.infer<typeof BotModelOptionSchema>;
+
+export const BotTemplateSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  name: z.string().min(1).max(64),
+  description: z.string().min(1).max(200),
+  avatarColor: z.string().min(1).max(32),
+  avatarId: BotAvatarIdSchema.optional(),
+  defaultSoul: z.string().max(16_384),
+  defaultThinkingLevel: BotThinkingLevelSchema.optional(),
+  defaultAllowApprovalDelegation: z.boolean().optional(),
+});
+export type BotTemplate = z.infer<typeof BotTemplateSchema>;
+
+export const BotSummarySchema = z.strictObject({
+  id: BotIdSchema,
+  name: z.string().min(1).max(128),
+  specialty: z.string().max(200).nullable().optional(),
+  avatarColor: z.string().max(32).nullable().optional(),
+  avatarId: BotAvatarIdSchema.nullable().optional(),
+  enabled: z.boolean(),
+  status: BotStatusSchema,
+  runtimeId: z.string().min(1).max(128),
+  sessionId: z.string().min(1).max(256).nullable().optional(),
+  homeDir: z.string().min(1).max(4096).optional(),
+  modelLabel: z.string().max(160).nullable().optional(),
+  modelReady: z.boolean().optional(),
+  thinkingLevel: BotThinkingLevelSchema.optional(),
+  allowApprovalDelegation: z.boolean().optional(),
+  runningCount: z.number().int().nonnegative().max(1024),
+  needsYouCount: z.number().int().nonnegative().max(1024),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  isDefault: z.boolean().optional(),
+  projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
+});
+export type BotSummary = z.infer<typeof BotSummarySchema>;
+
 export const HostBotSnapshotSchema = z.strictObject({
+  botId: BotIdSchema.optional(),
+  specialty: z.string().max(200).nullable().optional(),
+  avatarColor: z.string().max(32).nullable().optional(),
+  avatarId: BotAvatarIdSchema.nullable().optional(),
+  isDefault: z.boolean().optional(),
   revision: BotRevisionSchema,
   enabled: z.boolean(),
   allowApprovalDelegation: z.boolean().optional(),
@@ -46,9 +322,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   lastTidyUpAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   lastLookAroundAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   name: z.string().min(1).max(128),
-  agentKind: AgentKindSchema.nullable(),
   availableAgents: z.array(AgentKindSchema).max(16),
-  spawnMode: BotSpawnModeSchema,
   homeDir: z.string().min(1).max(4096),
   worktreeRoot: z.string().max(4096).nullable(),
   sessionId: z.string().min(1).max(256).nullable(),
@@ -61,26 +335,62 @@ export const HostBotSnapshotSchema = z.strictObject({
   items: z.array(BotDispatchItemSchema).max(64),
   managedRuntimeIds: z.array(z.string().min(1).max(128)).max(256).optional(),
   managedSessionIds: z.array(z.string().min(1).max(256)).max(256).optional(),
+  modelId: z.string().min(1).max(160).nullable().optional(),
+  modelLabel: z.string().max(160).nullable().optional(),
+  modelReady: z.boolean().optional(),
+  availableModels: z.array(BotModelOptionSchema).max(128).optional(),
+  thinkingLevel: BotThinkingLevelSchema.optional(),
+  deskDigest: BotDeskDigestSchema.nullable().optional(),
+  settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
+  collabGroups: z.array(BotCollabGroupSchema).max(16).optional(),
+  bots: z.array(BotSummarySchema).max(32).optional(),
+  templates: z.array(BotTemplateSchema).max(16).optional(),
+  projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
+  knownDirectories: z.array(z.string().min(1).max(4096)).max(64).optional(),
 });
 export type HostBotSnapshot = z.infer<typeof HostBotSnapshotSchema>;
 
 export const HostBotReadSchema = z.strictObject({
   type: z.literal("host.bot.read"),
   requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
 });
 export type HostBotRead = z.infer<typeof HostBotReadSchema>;
+
+export const HostBotCreateSchema = z.strictObject({
+  type: z.literal("host.bot.create"),
+  requestId: RequestIdSchema,
+  name: z.string().max(128).optional(),
+  templateId: NonEmptyIdSchema.optional(),
+  soul: z.string().max(32_768).optional(),
+  avatarColor: z.string().max(32).nullable().optional(),
+  avatarId: BotAvatarIdSchema.nullable().optional(),
+  modelId: z.string().min(1).max(160).nullable().optional(),
+  thinkingLevel: BotThinkingLevelSchema.optional(),
+  allowApprovalDelegation: z.boolean().optional(),
+  projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
+});
+export type HostBotCreate = z.infer<typeof HostBotCreateSchema>;
+
+export const HostBotDeleteSchema = z.strictObject({
+  type: z.literal("host.bot.delete"),
+  requestId: RequestIdSchema,
+  botId: BotIdSchema,
+});
+export type HostBotDelete = z.infer<typeof HostBotDeleteSchema>;
 
 export const HostBotOpenSchema = z.strictObject({
   type: z.literal("host.bot.open"),
   requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
   prompt: z.string().max(16_384).optional(),
-  spawnMode: BotSpawnModeSchema.optional(),
 });
 export type HostBotOpen = z.infer<typeof HostBotOpenSchema>;
 
 export const HostBotConfigureSchema = z.strictObject({
   type: z.literal("host.bot.configure"),
   requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
   expectedRevision: BotRevisionSchema,
   enabled: z.boolean().optional(),
   allowApprovalDelegation: z.boolean().optional(),
@@ -88,17 +398,21 @@ export const HostBotConfigureSchema = z.strictObject({
   lookAroundEnabled: z.boolean().optional(),
   lookAroundIntervalMinutes: z.number().int().min(30).max(1440).optional(),
   name: z.string().min(1).max(128).optional(),
-  agentKind: AgentKindSchema.optional(),
-  spawnMode: BotSpawnModeSchema.optional(),
+  avatarColor: z.string().max(32).nullable().optional(),
+  avatarId: BotAvatarIdSchema.nullable().optional(),
   worktreeRoot: z.string().max(4096).nullable().optional(),
   soul: z.string().max(32_768).optional(),
   memory: z.string().max(65_536).optional(),
+  modelId: z.string().min(1).max(160).nullable().optional(),
+  thinkingLevel: BotThinkingLevelSchema.optional(),
+  projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
 });
 export type HostBotConfigure = z.infer<typeof HostBotConfigureSchema>;
 
 export const HostBotItemDismissSchema = z.strictObject({
   type: z.literal("host.bot.item.dismiss"),
   requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
   itemId: NonEmptyIdSchema.optional(),
   clearCompleted: z.boolean().optional(),
 });
@@ -107,11 +421,70 @@ export type HostBotItemDismiss = z.infer<typeof HostBotItemDismissSchema>;
 export const HostBotResetSchema = z.strictObject({
   type: z.literal("host.bot.reset"),
   requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
 });
 export type HostBotReset = z.infer<typeof HostBotResetSchema>;
 
+export const HostBotWatchSchema = z.strictObject({
+  type: z.literal("host.bot.watch"),
+  requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
+  runtimeId: NonEmptyIdSchema,
+  watch: z.boolean(),
+});
+export type HostBotWatch = z.infer<typeof HostBotWatchSchema>;
+
+export const HostBotRespondDecisionSchema = z.enum(["approve_once", "approve_session", "reject", "select"]);
+export type HostBotRespondDecision = z.infer<typeof HostBotRespondDecisionSchema>;
+
+export const HostBotRespondSchema = z.strictObject({
+  type: z.literal("host.bot.respond"),
+  requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
+  itemId: NonEmptyIdSchema,
+  actionRequestId: RequestIdSchema,
+  decision: HostBotRespondDecisionSchema,
+  optionId: NonEmptyIdSchema.optional(),
+  note: z.string().max(1024).optional(),
+});
+export type HostBotRespond = z.infer<typeof HostBotRespondSchema>;
+
+export const HostBotControlActionSchema = z.enum([
+  "stop_worker",
+  "cancel_queued",
+  "settle_item",
+  "cleanup_worktree",
+  "revoke_memory",
+  "refresh_desk",
+  "start_collab_group",
+  "stop_collab_group",
+  "retry_collab_node",
+  "skip_collab_node",
+  "approve_review_override",
+  "select_race_winner",
+  "cleanup_collab_group",
+  "set_collab_node_agent",
+  "attach_collab_reviewer",
+  "upgrade_item_review",
+  "upgrade_item_compare",
+]);
+export type HostBotControlAction = z.infer<typeof HostBotControlActionSchema>;
+
+export const HostBotControlSchema = z.strictObject({
+  type: z.literal("host.bot.control"),
+  requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
+  action: HostBotControlActionSchema,
+  itemId: NonEmptyIdSchema.optional(),
+  groupId: NonEmptyIdSchema.optional(),
+  nodeId: NonEmptyIdSchema.optional(),
+  agentKind: AgentKindSchema.optional(),
+  memoryEntry: z.string().min(1).max(1024).optional(),
+  force: z.boolean().optional(),
+});
+export type HostBotControl = z.infer<typeof HostBotControlSchema>;
+
 export const HostBotActivatedTargetSchema = z.strictObject({
-  agentKind: AgentKindSchema,
   sessionId: z.string().min(1).max(256).nullable(),
   runtimeId: z.string().min(1).max(128).nullable(),
 });
@@ -124,7 +497,7 @@ export const HostBotSnapshotMessageSchema = z.strictObject({
 });
 export type HostBotSnapshotMessage = z.infer<typeof HostBotSnapshotMessageSchema>;
 
-export const HostBotResultStatusSchema = z.enum(["applied", "unchanged", "conflict", "error"]);
+export const HostBotResultStatusSchema = z.enum(["applied", "unchanged", "conflict", "error", "already_resolved"]);
 export type HostBotResultStatus = z.infer<typeof HostBotResultStatusSchema>;
 
 export const HostBotResultMessageSchema = z.strictObject({

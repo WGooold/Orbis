@@ -36,9 +36,30 @@ class HomeTabsInstrumentedTest {
 
     private val destinations = listOf(
         Triple(HomeTab.Chat, "home-tab-chat", "聊天"),
-        Triple(HomeTab.Providers, "home-tab-providers", "供应商"),
+        Triple(HomeTab.Providers, "home-tab-providers", "Agent"),
         Triple(HomeTab.Settings, "home-tab-settings", "设置"),
     )
+
+    @Test fun botModeReplacesChatTabWithBotTab() {
+        val selected = mutableStateOf(HomeTab.Bot)
+        compose.setContent {
+            OrbisTheme {
+                HomeTabBar(
+                    selected = selected.value,
+                    onSelect = { selected.value = it },
+                    botMode = true,
+                    botBadgeTone = "warning",
+                )
+            }
+        }
+        compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            .assertContentDescriptionEquals("Bot")
+            .assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithTag("home-tab-bot-dot", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
+        compose.onNodeWithTag("home-tab-providers").assertIsDisplayed().assertIsNotSelected()
+        compose.onNodeWithTag("home-tab-settings").assertIsDisplayed().assertIsNotSelected()
+    }
 
     @Test fun tabsExposeOneSelectionAndDispatchEachRootChangeExactlyOnce() {
         val selected = mutableStateOf(HomeTab.Chat)

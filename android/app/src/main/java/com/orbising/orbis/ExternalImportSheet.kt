@@ -98,14 +98,29 @@ internal fun ExternalImportSheet(
     var launchHost by remember(batch?.id) { mutableStateOf<String?>(null) }
     var setupBack by remember(batch?.id) { mutableStateOf(ImportRoute.MAIN) }
     var note by remember(batch?.id) { mutableStateOf((batch?.attempt?.instruction ?: batch?.launch?.instruction).orEmpty()) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(context) { OrbisAppModeState.ensureLoaded(context) }
+    val activeState by remote.state.collectAsStateWithLifecycle()
+    val preferBot = resolveEffectiveBotMode(OrbisAppModeState.current, activeState.supportsHostBot, activeState.botSnapshot)
     var choice by remember(batch?.id) { mutableStateOf(batch?.destination?.target) }
+    var autoDefaultedBot by remember(batch?.id) { mutableStateOf(false) }
     var deleting by remember(batch?.id) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val hosts by remote.hosts.collectAsStateWithLifecycle()
     var choices by remember(batch?.id) { mutableStateOf<List<ExternalImportChoice>?>(null) }
     val composing = batch != null && route == ImportRoute.MAIN && batch.stage() == ImportStage.COMPOSE
-    LaunchedEffect(batch?.id, composing, hosts) {
-        if (composing) choices = destinations()
+    LaunchedEffect(batch?.id, composing, hosts, preferBot) {
+        if (composing) {
+            val loaded = destinations()
+            choices = loaded
+            if (preferBot && !autoDefaultedBot && batch?.destination == null && choice == null) {
+                val botTarget = loaded.firstOrNull { it.isBotMain }?.destination?.target
+                if (botTarget != null) {
+                    choice = botTarget
+                    autoDefaultedBot = true
+                }
+            }
+        }
     }
     val delivering = batch != null && ui.delivering == batch.id
     val processing = ui.busy || delivering
@@ -157,7 +172,7 @@ internal fun ExternalImportSheet(
                     verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     ui.problem?.let { ImportNotice(importProblemText(it)) }
                     when {
-                        completed != null -> ImportCompleted(completed, remote.externalImportAgent(completed.target))
+                        completed != null -> ImportCompleted(completed, remote.externalImportAgent(completed.target), remote.externalImportBotAvatar(completed.target))
                         batch == null -> ImportInbox(ui, model)
                         route == ImportRoute.COMPUTERS -> {
                             val computers = remote.externalImportHosts()
@@ -198,7 +213,8 @@ internal fun ExternalImportSheet(
                             when (batch.stage()) {
                                 ImportStage.AWAITING_RECEIPT -> batch.destination?.let { destination ->
                                     ImportTargetRow(destination.sessionName, listOf(destination.hostName, directoryDisplayName(destination.target.cwd)),
-                                        remote.externalImportAgent(destination.target), selected = true)
+                                        remote.externalImportAgent(destination.target), selected = true,
+                                        botAvatarId = remote.externalImportBotAvatar(destination.target))
                                     if (!delivering) ImportStatus(L10n.tr("未收到电脑确认"))
                                 }
                                 ImportStage.AWAITING_LAUNCH -> batch.launch?.let { launch ->
@@ -212,8 +228,10 @@ internal fun ExternalImportSheet(
                                     val locked = batch.destination?.takeIf { batch.launch != null }
                                     // A Session created for this content stays its only target.
                                     if (locked != null) ImportTargetRow(locked.sessionName, listOf(locked.hostName, directoryDisplayName(locked.target.cwd)),
-                                        remote.externalImportAgent(locked.target), selected = true)
+                                        remote.externalImportAgent(locked.target), selected = true,
+                                        botAvatarId = remote.externalImportBotAvatar(locked.target))
                                     else ImportTargets(choices, ui.recent, choice, actionable, remote.externalImportConnecting(),
+                                        preferBot = preferBot,
                                         onSelect = { focus.clearFocus(); choice = if (choice == it) null else it },
                                         onNewSession = ::newSession)
                                 }
@@ -258,13 +276,14 @@ internal fun ExternalImportSheet(
 
 @Composable
 private fun ImportTargets(choices: List<ExternalImportChoice>?, recent: ExternalImportTarget?, selected: ExternalImportTarget?,
-                          enabled: Boolean, connecting: Boolean, onSelect: (ExternalImportTarget) -> Unit, onNewSession: () -> Unit) {
+                          enabled: Boolean, connecting: Boolean, preferBot: Boolean = false,
+                          onSelect: (ExternalImportTarget) -> Unit, onNewSession: () -> Unit) {
     when {
         choices == null -> ImportStatus(L10n.tr("正在读取…"))
         // A cold start from the share sheet races the first catalog; empty is not final yet.
         choices.isEmpty() && connecting -> ImportStatus(L10n.tr("正在连接…"))
         choices.isEmpty() -> ImportEmpty(L10n.tr("暂无可加入的会话"), OrbisSymbols.ChatBubble)
-        else -> orderImportChoices(choices, recent).forEach { group ->
+        else -> orderImportChoices(choices, recent, preferBot = preferBot).forEach { group ->
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ImportHeading(group.first().destination.hostName)
                 group.forEach { option ->
@@ -273,6 +292,7 @@ private fun ImportTargets(choices: List<ExternalImportChoice>?, recent: External
                         listOf(directoryDisplayName(target.cwd), L10n.tr("运行中").takeIf { option.running },
                             L10n.tr("最近使用").takeIf { target == recent }),
                         option.agentKind, selected = target == selected, enabled = enabled,
+                        botAvatarId = option.botAvatarId,
                         modifier = Modifier.testTag("external-import-target"), onClick = { onSelect(target) })
                 }
             }
@@ -310,7 +330,7 @@ private fun ImportInbox(ui: ExternalImportUi, model: ExternalImportViewModel) {
 }
 
 @Composable
-private fun ImportCompleted(destination: ExternalImportDestination, agent: String?) {
+private fun ImportCompleted(destination: ExternalImportDestination, agent: String?, botAvatarId: String? = null) {
     val reveal = remember { Animatable(0f) }
     LaunchedEffect(Unit) { reveal.animateTo(1f, tween(InteractionMotion.duration(InteractionMotion.Panel))) }
     Column(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -319,7 +339,7 @@ private fun ImportCompleted(destination: ExternalImportDestination, agent: Strin
             alpha = reveal.value; scaleX = 0.8f + 0.2f * reveal.value; scaleY = scaleX
         }, tint = LocalOrbisPalette.current.success)
         ImportTargetRow(destination.sessionName, listOf(destination.hostName, directoryDisplayName(destination.target.cwd)),
-            agent, selected = false, showsIndicator = false, modifier = Modifier.testTag("external-import-completed"))
+            agent, selected = false, showsIndicator = false, botAvatarId = botAvatarId, modifier = Modifier.testTag("external-import-completed"))
     }
 }
 
@@ -376,7 +396,7 @@ private fun ImportContentIcon(batch: ExternalImportBatch, size: androidx.compose
 /** Shared selection language: a raised tile at rest, pressed in once chosen. */
 @Composable
 private fun ImportTargetRow(title: String, notes: List<String?>, agent: String?, selected: Boolean, enabled: Boolean = true,
-                            showsIndicator: Boolean = true, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+                            showsIndicator: Boolean = true, botAvatarId: String? = null, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
     val palette = LocalOrbisPalette.current
     val interaction = remember { MutableInteractionSource() }
     NeumorphSurface(
@@ -387,7 +407,8 @@ private fun ImportTargetRow(title: String, notes: List<String?>, agent: String?,
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (agent != null) AgentIcon(agentBrand(agent), Modifier.size(24.dp))
+            if (botAvatarId != null) OrbisBotCharacterAvatar(avatarId = botAvatarId, size = 24.dp)
+            else if (agent != null) AgentIcon(agentBrand(agent), Modifier.size(24.dp))
             else Icon(OrbisSymbols.ChatBubble, null, Modifier.size(22.dp), tint = palette.accent)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
