@@ -263,7 +263,8 @@ final class LiveActivityCoordinator: ObservableObject {
             guard pairings[hostId] == host.pairing, connection.connection == .secured else { continue }
             let revision = revisions[hostId, default: 0]
             let supported = connection.runtimes.filter { runtime in
-                connection.agentKind(runtime).map(LiveActivityProjection.supports) != false
+                !isBotOwnedRuntime(runtime, snapshot: connection.botSnapshot) &&
+                    connection.agentKind(runtime).map(LiveActivityProjection.supports) != false
             }
             let complete = connection.liveActivityInventoryComplete(supported) && !supported.contains { runtime in
                 runtime.status == "idle" && runtime.backgroundTasks.map { !$0.confirmed } == true

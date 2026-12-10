@@ -44,13 +44,18 @@ internal fun HomeTabBar(
     reportFeedbackAnchor: Boolean = true,
     settingsHasBadge: Boolean = false,
     showBotTab: Boolean = false,
+    botMode: Boolean = false,
     botBadgeTone: String? = null,
 ) {
     OrbisMaterialTheme {
         val haptic = rememberActionHaptic()
         val feedbackGeometry = LocalFeedbackGeometry.current
-        val visibleTabs = remember(showBotTab) {
-            if (showBotTab) HomeTab.entries else HomeTab.entries.filter { it != HomeTab.Bot }
+        val visibleTabs = remember(showBotTab, botMode) {
+            when {
+                botMode -> listOf(HomeTab.Bot, HomeTab.Providers, HomeTab.Settings)
+                showBotTab -> HomeTab.entries
+                else -> HomeTab.entries.filter { it != HomeTab.Bot }
+            }
         }
         DisposableEffect(feedbackGeometry, reportFeedbackAnchor) {
             if (!reportFeedbackAnchor) feedbackGeometry.tabsTop = null

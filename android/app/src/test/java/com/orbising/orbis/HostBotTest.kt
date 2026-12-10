@@ -6,18 +6,25 @@ import org.junit.Test
 
 class HostBotTest {
     @Test
-    fun negotiatesHostBotFeatureParsesManagedIdsAndIsolatesSessions() {
-        val unnegotiated = buildJsonObject {
+    fun negotiatesHostBotV2ParsesLiveWorkbenchAndKeepsWatchedSessionsNonInvasive() {
+        val legacyHost = buildJsonObject {
             put("type", "device.ready")
             put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v1") })
+        }
+        assertFalse(readyAdmitsHostBot(legacyHost))
+        assertFalse("host.bot.v1" in requestedAgentFeatures(legacyHost))
+
+        val unnegotiated = buildJsonObject {
+            put("type", "device.ready")
+            put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v2") })
         }
         assertFalse(readyAdmitsHostBot(unnegotiated))
         assertTrue(HOST_FEATURE_BOT in requestedAgentFeatures(unnegotiated))
 
         val negotiated = buildJsonObject {
             put("type", "device.ready")
-            put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v1") })
-            put("deviceFeatures", buildJsonArray { add("device.features"); add("host.bot.v1") })
+            put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v2") })
+            put("deviceFeatures", buildJsonArray { add("device.features"); add("host.bot.v2") })
         }
         assertTrue(readyAdmitsHostBot(negotiated))
 
@@ -25,22 +32,50 @@ class HostBotTest {
             put("revision", 4)
             put("enabled", true)
             put("name", "Orbis Bot")
-            put("agentKind", "codex")
-            put("availableAgents", buildJsonArray { add("codex"); add("claude") })
-            put("spawnMode", "auto")
             put("homeDir", "/tmp/bot/home")
             put("sessionId", "s-bot")
             put("runtimeId", "rt-bot")
             put("status", "needs_you")
             put("soul", "# Soul")
             put("memory", "# Memory")
-            put("runningCount", 1)
+            put("modelLabel", "Claude Sonnet 4")
+            put("modelReady", true)
+            put("thinkingLevel", "high")
+            put("runningCount", 2)
             put("needsYouCount", 1)
             put("managedRuntimeIds", buildJsonArray { add("rt-bot-old") })
             put("managedSessionIds", buildJsonArray { add("s-bot-old") })
+            put("deskDigest", buildJsonObject {
+                put("generatedAt", 2500L)
+                put("gitReady", true)
+                put("externalSessions", buildJsonArray {
+                    add(buildJsonObject {
+                        put("runtimeId", "rt-ext-1")
+                        put("sessionId", "s-ext-1")
+                        put("agentKind", "claude")
+                        put("title", "本地重构任务")
+                        put("cwd", "/repo/app")
+                        put("status", "running")
+                        put("watched", false)
+                        put("updatedAt", 2400L)
+                    })
+                })
+            })
+            put("settledRecords", buildJsonArray {
+                add(buildJsonObject {
+                    put("id", "settled-1")
+                    put("origin", "dispatched")
+                    put("title", "补齐协议测试")
+                    put("summary", "20 项单测通过")
+                    put("settledAt", 2200L)
+                    put("worktreeCleaned", true)
+                })
+            })
             put("items", buildJsonArray {
                 add(buildJsonObject {
                     put("id", "item-1")
+                    put("origin", "dispatched")
+                    put("round", 2)
                     put("title", "修复登录跳转")
                     put("repoPath", "/repo/app")
                     put("cwd", "/repo/wt/item-1")
@@ -49,57 +84,103 @@ class HostBotTest {
                     put("sessionId", "s-worker-1")
                     put("runtimeId", "rt-worker-1")
                     put("status", "needs_you")
+                    put("diffAdditions", 18)
+                    put("diffDeletions", 4)
+                    put("pendingAction", buildJsonObject {
+                        put("requestId", "act-1")
+                        put("kind", "approval")
+                        put("title", "允许执行数据库迁移")
+                        put("prompt", "需要运行 migration 脚本")
+                        put("commandPreview", "pnpm db:migrate")
+                        put("options", buildJsonArray {
+                            add(buildJsonObject { put("id", "approve"); put("label", "批准"); put("tone", "primary") })
+                            add(buildJsonObject { put("id", "reject"); put("label", "拒绝"); put("tone", "danger") })
+                        })
+                    })
                     put("createdAt", 1000L)
                     put("updatedAt", 2000L)
+                })
+                add(buildJsonObject {
+                    put("id", "item-watch-1")
+                    put("origin", "watched")
+                    put("title", "盯守终端构建")
+                    put("repoPath", "/repo/app")
+                    put("cwd", "/repo/app")
+                    put("agentKind", "claude")
+                    put("sessionId", "s-watched")
+                    put("runtimeId", "rt-watched")
+                    put("status", "running")
+                    put("createdAt", 1200L)
+                    put("updatedAt", 2100L)
                 })
             })
         }
         val parsed = parseHostBotSnapshot(snapJson)
         assertNotNull(parsed)
         assertEquals(4, parsed!!.revision)
+        assertEquals("high", parsed.thinkingLevel)
+        assertEquals("Claude Sonnet 4", parsed.modelLabel)
+        assertEquals(1, parsed.deskDigest?.externalSessions?.size)
+        assertEquals(1, parsed.settledRecords.size)
+        assertEquals("act-1", parsed.items.first().pendingAction?.requestId)
         assertEquals("warning", botTabBadgeTone(parsed))
         assertTrue("rt-bot-old" in parsed.managedRuntimeIds)
         assertTrue("rt-worker-1" in parsed.managedRuntimeIds)
-        assertTrue("s-bot-old" in parsed.managedSessionIds)
+        assertFalse("rt-watched" in parsed.managedRuntimeIds)
 
-        val rtBot = RuntimeSummary(runtimeId = "rt-bot", name = "Bot", cwd = "/tmp/bot/home", status = "idle", sessionId = "s-bot", agentKind = "codex")
+        assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = true, botSnapshot = parsed))
+        assertFalse(resolveEffectiveBotMode(OrbisAppMode.Classic, supportsHostBot = true, botSnapshot = parsed))
+        assertFalse(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = parsed))
+
+        val rtBot = RuntimeSummary(runtimeId = "rt-bot", name = "Bot", cwd = "/tmp/bot/home", status = "idle", sessionId = "s-bot", agentKind = "pi")
         val rtWorker = RuntimeSummary(runtimeId = "rt-worker-1", name = "Worker", cwd = "/repo/wt/item-1", status = "running", sessionId = "s-worker-1", agentKind = "codex")
+        val rtWatched = RuntimeSummary(runtimeId = "rt-watched", name = "Watched", cwd = "/repo/app", status = "running", sessionId = "s-watched", agentKind = "claude")
         val rtUser = RuntimeSummary(runtimeId = "rt-user", name = "User", cwd = "/repo/app", status = "idle", sessionId = "s-user", agentKind = "claude")
 
         assertTrue(isBotMainRuntime(rtBot, parsed))
         assertFalse(isBotMainRuntime(rtWorker, parsed))
         assertTrue(isBotOwnedRuntime(rtBot, parsed))
         assertTrue(isBotOwnedRuntime(rtWorker, parsed))
+        // Non-invasive watch contract: watched external sessions remain visible user-owned sessions in Classic mode!
+        assertFalse(isBotOwnedRuntime(rtWatched, parsed))
         assertFalse(isBotOwnedRuntime(rtUser, parsed))
 
         assertTrue(isBotOwnedSession("s-bot", "/tmp/bot/home", parsed))
         assertTrue(isBotOwnedSession("codex-history:s-worker-1", "/repo/wt/item-1", parsed))
-        assertTrue(isBotOwnedSession("s-bot-old", "/other", parsed))
+        assertFalse(isBotOwnedSession("s-watched", "/repo/app", parsed))
         assertFalse(isBotOwnedSession("s-user", "/repo/app", parsed))
 
         val state = RemoteState(
             deviceId = "dev-1",
             connection = RelayConnection.ONLINE,
             botSnapshot = parsed,
-            runtimes = mapOf("rt-bot" to rtBot, "rt-worker-1" to rtWorker, "rt-user" to rtUser),
+            runtimes = mapOf("rt-bot" to rtBot, "rt-worker-1" to rtWorker, "rt-watched" to rtWatched, "rt-user" to rtUser),
             homeSnapshot = listOf(
                 HomeRuntimeCard(rtBot, "Bot", false),
                 HomeRuntimeCard(rtWorker, "Worker", true),
+                HomeRuntimeCard(rtWatched, "Watched", true),
                 HomeRuntimeCard(rtUser, "User", false),
             ),
         )
-        assertEquals(listOf("rt-user"), state.homeCards.map { it.runtime.runtimeId })
+        assertEquals(listOf("rt-watched", "rt-user"), state.homeCards.map { it.runtime.runtimeId })
         val restorer = LastSessionRestorer()
         assertNull(restorer.next(state, LastSession("dev-1", "rt-bot", "s-bot")))
 
-        val dismissReq = buildHostBotDismissPayload(19, "req-d", itemId = "item-1", clearCompleted = null)
-        assertEquals("host.bot.item.dismiss", dismissReq["type"]?.jsonPrimitive?.content)
-        assertEquals("item-1", dismissReq["itemId"]?.jsonPrimitive?.content)
+        val watchReq = buildHostBotWatchPayload(19, "req-w", "rt-ext-1", true)
+        assertEquals("host.bot.watch", watchReq["type"]?.jsonPrimitive?.content)
+        assertEquals(true, watchReq["watch"]?.jsonPrimitive?.booleanOrNull)
+
+        val respondReq = buildHostBotRespondPayload(19, "req-r", "item-1", "act-1", "approve", "approve")
+        assertEquals("host.bot.respond", respondReq["type"]?.jsonPrimitive?.content)
+        assertEquals("approve", respondReq["decision"]?.jsonPrimitive?.content)
+
+        val controlReq = buildHostBotControlPayload(19, "req-c", "settle_item", itemId = "item-watch-1")
+        assertEquals("host.bot.control", controlReq["type"]?.jsonPrimitive?.content)
+        assertEquals("settle_item", controlReq["action"]?.jsonPrimitive?.content)
     }
 
     @Test
     fun botTabSelectionConvergesToBotMainRuntimeWithoutClobberingWorkerOverlays() {
-        // Explicit switch to Bot tab replaces previously selected user runtime and clears offline session
         val explicitToOnlineBot = resolveBotTabRuntimeSelection(
             isBotTab = true,
             explicitTabSwitch = true,
@@ -113,7 +194,6 @@ class HostBotTest {
         assertEquals("rt-bot", explicitToOnlineBot.selectRuntimeId)
         assertTrue(explicitToOnlineBot.clearOfflineSession)
 
-        // Explicit switch to Bot tab while Bot is sleeping clears stale user runtime so Chat overlay doesn't cover cold shell
         val explicitToColdBot = resolveBotTabRuntimeSelection(
             isBotTab = true,
             explicitTabSwitch = true,
@@ -126,20 +206,6 @@ class HostBotTest {
         assertTrue(explicitToColdBot.applyRuntimeSelection)
         assertNull(explicitToColdBot.selectRuntimeId)
 
-        // Reactive convergence on Bot tab overrides a restored non-Bot runtime once activeBotRuntime is online
-        val reactiveOverride = resolveBotTabRuntimeSelection(
-            isBotTab = true,
-            explicitTabSwitch = false,
-            activeBotRuntimeId = "rt-bot",
-            selectedRuntimeId = "rt-user",
-            selectedOfflineSessionId = null,
-            viewingBotWorkerOverlay = false,
-            hasBlockingOverlay = false,
-        )
-        assertTrue(reactiveOverride.applyRuntimeSelection)
-        assertEquals("rt-bot", reactiveOverride.selectRuntimeId)
-
-        // Opening a Bot worker item (either live runtime or launch:* placeholder) is never clobbered
         val workerLiveOverlay = resolveBotTabRuntimeSelection(
             isBotTab = true,
             explicitTabSwitch = false,
@@ -150,17 +216,6 @@ class HostBotTest {
             hasBlockingOverlay = false,
         )
         assertFalse(workerLiveOverlay.applyRuntimeSelection)
-
-        val workerLaunchOverlay = resolveBotTabRuntimeSelection(
-            isBotTab = true,
-            explicitTabSwitch = false,
-            activeBotRuntimeId = "rt-bot",
-            selectedRuntimeId = "launch:req-worker",
-            selectedOfflineSessionId = null,
-            viewingBotWorkerOverlay = true,
-            hasBlockingOverlay = false,
-        )
-        assertFalse(workerLaunchOverlay.applyRuntimeSelection)
     }
 
     @Test
@@ -176,19 +231,8 @@ class HostBotTest {
         assertEquals("s-bot", k1)
         assertTrue(wake1)
 
-        val (k2, wake2) = nextBotAutoWokenSessionKey(
-            currentKey = k1,
-            e2eReady = true,
-            enabled = true,
-            sessionId = "s-bot",
-            activeBotRuntimeId = null,
-            botBusy = false,
-        )
-        assertEquals("s-bot", k2)
-        assertFalse(wake2)
-
         val (kDisconnected, wakeDisconnected) = nextBotAutoWokenSessionKey(
-            currentKey = k2,
+            currentKey = k1,
             e2eReady = false,
             enabled = true,
             sessionId = "s-bot",
@@ -213,12 +257,12 @@ class HostBotTest {
     @Test
     fun acceptsAndReducesHostBotWireEnvelopesWithoutProtocolVersion() {
         val botRt = RuntimeSummary(
-            runtimeId = "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-            name = "Codex",
+            runtimeId = "bot-core:main",
+            name = "Orbis Bot",
             cwd = "/Users/test/.orbis/bot/home",
             status = "idle",
-            sessionId = "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-            agentKind = "codex",
+            sessionId = "bot-session-main",
+            agentKind = "pi",
         )
         val userRt = RuntimeSummary(
             runtimeId = "claude:user-1",
@@ -235,47 +279,8 @@ class HostBotTest {
             supportsHostBot = true,
             botBusy = true,
             runtimes = mapOf(botRt.runtimeId to botRt, userRt.runtimeId to userRt),
-            homeSnapshot = listOf(HomeRuntimeCard(botRt, "Codex", false), HomeRuntimeCard(userRt, "App", false)),
+            homeSnapshot = listOf(HomeRuntimeCard(botRt, "Orbis Bot", false), HomeRuntimeCard(userRt, "App", false)),
         )
-
-        val snapshotWire = Json.parseToJsonElement(
-            """
-            {
-              "type": "host.bot.snapshot",
-              "requestId": "host-bot:read-1",
-              "snapshot": {
-                "revision": 10,
-                "enabled": true,
-                "allowApprovalDelegation": true,
-                "autoTidyUp": true,
-                "lookAroundEnabled": false,
-                "lookAroundIntervalMinutes": 120,
-                "name": "Orbis Bot",
-                "agentKind": "codex",
-                "availableAgents": ["codex", "claude"],
-                "spawnMode": "tui",
-                "homeDir": "/Users/test/.orbis/bot/home",
-                "worktreeRoot": null,
-                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-                "status": "idle",
-                "soul": "# Soul",
-                "memory": "",
-                "runningCount": 0,
-                "needsYouCount": 0,
-                "items": [],
-                "managedRuntimeIds": ["codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"],
-                "managedSessionIds": ["01a23ab7-a0af-7e20-aaee-faa2c7f87145"]
-              }
-            }
-            """.trimIndent()
-        ).jsonObject
-
-        val snapReduced = reduceHostBotWireMessage(initial, snapshotWire, "host-bot:open-1", "唤醒失败")
-        assertNotNull(snapReduced)
-        assertNotNull(snapReduced!!.nextState.botSnapshot)
-        assertEquals(listOf("claude:user-1"), snapReduced.nextState.homeCards.map { it.runtime.runtimeId })
-        assertTrue(isBotMainRuntime(botRt, snapReduced.nextState.botSnapshot))
 
         val resultWire = Json.parseToJsonElement(
             """
@@ -284,33 +289,24 @@ class HostBotTest {
               "requestId": "host-bot:open-1",
               "status": "applied",
               "activated": {
-                "agentKind": "codex",
-                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"
+                "sessionId": "bot-session-main",
+                "runtimeId": "bot-core:main"
               },
               "snapshot": {
                 "revision": 10,
                 "enabled": true,
-                "allowApprovalDelegation": true,
-                "autoTidyUp": true,
-                "lookAroundEnabled": false,
-                "lookAroundIntervalMinutes": 120,
                 "name": "Orbis Bot",
-                "agentKind": "codex",
-                "availableAgents": ["codex", "claude"],
-                "spawnMode": "tui",
                 "homeDir": "/Users/test/.orbis/bot/home",
-                "worktreeRoot": null,
-                "sessionId": "01a23ab7-a0af-7e20-aaee-faa2c7f87145",
-                "runtimeId": "codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145",
+                "sessionId": "bot-session-main",
+                "runtimeId": "bot-core:main",
                 "status": "idle",
                 "soul": "# Soul",
                 "memory": "",
                 "runningCount": 0,
                 "needsYouCount": 0,
                 "items": [],
-                "managedRuntimeIds": ["codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145"],
-                "managedSessionIds": ["01a23ab7-a0af-7e20-aaee-faa2c7f87145"]
+                "managedRuntimeIds": ["bot-core:main"],
+                "managedSessionIds": ["bot-session-main"]
               }
             }
             """.trimIndent()
@@ -325,101 +321,626 @@ class HostBotTest {
         assertNotNull(resultReduced)
         assertFalse(resultReduced!!.nextState.botBusy)
         assertNull(resultReduced.nextPendingReqId)
-        assertEquals("codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145", resultReduced.selectRuntimeId)
-        assertTrue("codex:01a23ab7-a0af-7e20-aaee-faa2c7f87145" in resultReduced.nextState.runtimes)
-
-        val futureIncompatible = JsonObject(resultWire + ("protocolVersion" to JsonPrimitive(999)))
-        assertNull(reduceHostBotWireMessage(initial, futureIncompatible, "host-bot:open-1", "唤醒失败"))
+        assertEquals("bot-core:main", resultReduced.selectRuntimeId)
+        assertTrue("bot-core:main" in resultReduced.nextState.runtimes)
     }
 
     @Test
-    fun switchingFromBotTabToChatNeverPopsBotMainOverlayWhileKeepingWorkerAndUserOverlays() {
-        val snap = HostBotSnapshotUi(
-            revision = 10,
-            enabled = true,
+    fun switchingToUnwokenSecondaryBotDeselectsOldBotWithoutOpeningRegularChatOverlay() {
+        val defaultBotRt = RuntimeSummary(
+            runtimeId = "pi:default-bot-rt",
             name = "Orbis Bot",
-            agentKind = "codex",
-            homeDir = "/Users/test/.orbis/bot/home",
-            sessionId = "s-bot",
-            runtimeId = "codex:s-bot",
-            managedRuntimeIds = setOf("codex:s-bot", "codex:s-worker"),
-            managedSessionIds = setOf("s-bot", "s-worker"),
+            cwd = "/Users/test/.orbis/bot/home",
+            status = "idle",
+            sessionId = "pi-sess-default",
+            agentKind = "pi",
         )
-        val botMain = RuntimeSummary("codex:s-bot", "Orbis Bot", "/Users/test/.orbis/bot/home", "idle", sessionId = "s-bot", agentKind = "codex")
-        val worker = RuntimeSummary("codex:s-worker", "Worker", "/Users/test/wt", "running", sessionId = "s-worker", agentKind = "codex")
-        val user = RuntimeSummary("claude:s-user", "User", "/Users/test/app", "idle", sessionId = "s-user", agentKind = "claude")
-        val runtimes = mapOf(botMain.runtimeId to botMain, worker.runtimeId to worker, user.runtimeId to user)
+        val userRt = RuntimeSummary(
+            runtimeId = "codex:user-1",
+            name = "User Repo",
+            cwd = "/Users/test/repo",
+            status = "running",
+            sessionId = "codex-sess-1",
+            agentKind = "codex",
+        )
+        val defaultSnap = HostBotSnapshotUi(
+            botId = "default",
+            name = "Orbis Bot",
+            enabled = true,
+            homeDir = "/Users/test/.orbis/bot/home",
+            runtimeId = "pi:default-bot-rt",
+            sessionId = "pi-sess-default",
+            managedRuntimeIds = setOf("pi:default-bot-rt"),
+            managedSessionIds = setOf("pi-sess-default"),
+            bots = listOf(
+                BotSummaryUi(id = "default", name = "Orbis Bot", runtimeId = "pi:default-bot-rt", sessionId = "pi-sess-default", homeDir = "/Users/test/.orbis/bot/home", isDefault = true),
+                BotSummaryUi(id = "reviewer", name = "审查助手", runtimeId = "orbis-bot:reviewer", sessionId = null, homeDir = "/Users/test/.orbis/bots/reviewer/home", isDefault = false),
+            ),
+        )
+        val currentState = RemoteState(
+            selectedRuntimeId = "pi:default-bot-rt",
+            runtimes = mapOf(defaultBotRt.runtimeId to defaultBotRt, userRt.runtimeId to userRt),
+            botSnapshot = defaultSnap,
+        )
 
-        // Frame 0 right after tapping Chat tab: homeTab is already Chat (isEmbeddedBotChat = false),
-        // while StateFlow still holds selectedRuntimeId = "codex:s-bot" for one frame.
+        val reviewerSnapshotWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "req-read-reviewer",
+              "snapshot": {
+                "botId": "reviewer",
+                "isDefault": false,
+                "revision": 2,
+                "enabled": true,
+                "name": "审查助手",
+                "homeDir": "/Users/test/.orbis/bots/reviewer/home",
+                "sessionId": null,
+                "runtimeId": null,
+                "status": "idle",
+                "soul": "# Reviewer",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": [],
+                "managedRuntimeIds": ["pi:default-bot-rt"],
+                "managedSessionIds": ["pi-sess-default"],
+                "bots": [
+                  { "id": "default", "name": "Orbis Bot", "runtimeId": "pi:default-bot-rt", "sessionId": "pi-sess-default", "homeDir": "/Users/test/.orbis/bot/home", "isDefault": true },
+                  { "id": "reviewer", "name": "审查助手", "runtimeId": "orbis-bot:reviewer", "sessionId": null, "homeDir": "/Users/test/.orbis/bots/reviewer/home", "isDefault": false }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val reduced = reduceHostBotWireMessage(currentState, reviewerSnapshotWire, null, "唤醒失败", "reviewer")
+        assertNotNull(reduced)
+        assertFalse("Enabled warming bot must stay in ChatScreen without deselecting to cold shell", reduced!!.deselectOldBot)
+        assertEquals("orbis-bot:reviewer", reduced.selectRuntimeId)
+        assertTrue("orbis-bot:reviewer" in reduced.nextState.runtimes)
+        assertEquals("reviewer", reduced.nextSelectedBotId)
+        val nextSnap = reduced.nextState.botSnapshot!!
+        assertEquals("reviewer", nextSnap.botId)
+
+        // Disabled secondary bot still deselects old bot runtime cleanly without opening regular chat overlay
+        val disabledReviewerWire = Json.parseToJsonElement(
+            reviewerSnapshotWire.toString().replace("\"enabled\":true", "\"enabled\":false")
+        ).jsonObject
+        val disabledReduced = reduceHostBotWireMessage(currentState, disabledReviewerWire, null, "唤醒失败", "reviewer")!!
+        assertTrue("Disabled bot must deselect old bot runtime", disabledReduced.deselectOldBot)
+
+        // Even before selectedRuntimeId updates, defaultBotRt is STILL recognized as bot-owned and NEVER opens regular chat overlay!
+        assertTrue(isAnyBotMainRuntime(defaultBotRt, nextSnap))
+        assertTrue(isBotOwnedRuntime(defaultBotRt, nextSnap))
+        assertFalse(isBotOwnedRuntime(userRt, nextSnap))
         assertFalse(
             shouldPresentChatOverlay(
-                selectedRuntimeId = "codex:s-bot",
+                selectedRuntimeId = "pi:default-bot-rt",
                 isEmbeddedBotChat = false,
-                activeBotRuntimeId = "codex:s-bot",
-                runtimes = runtimes,
-                botSnapshot = snap,
+                activeBotRuntimeId = "orbis-bot:reviewer",
+                runtimes = reduced.nextState.runtimes,
+                botSnapshot = nextSnap,
             )
         )
 
-        // Non-Bot tab reactive cleanup also clears any lingering or late-arriving Bot main runtime selection
-        val cleanupOnChatTab = resolveBotTabRuntimeSelection(
-            isBotTab = false,
-            explicitTabSwitch = false,
-            activeBotRuntimeId = "codex:s-bot",
-            selectedRuntimeId = "codex:s-bot",
-            selectedOfflineSessionId = null,
-            viewingBotWorkerOverlay = false,
-            hasBlockingOverlay = false,
-            isSelectedBotMain = isSelectedBotMainRuntime("codex:s-bot", "codex:s-bot", runtimes, snap),
-        )
-        assertTrue(cleanupOnChatTab.applyRuntimeSelection)
-        assertNull(cleanupOnChatTab.selectRuntimeId)
-
-        // Worker runtime, launch:* placeholder, and normal user runtime still present HomeOverlay.Chat
-        assertTrue(shouldPresentChatOverlay("codex:s-worker", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
-        assertTrue(shouldPresentChatOverlay("launch:req-1", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
-        assertTrue(shouldPresentChatOverlay("claude:s-user", isEmbeddedBotChat = false, activeBotRuntimeId = "codex:s-bot", runtimes = runtimes, botSnapshot = snap))
+        // Unsolicited push broadcast from default bot MUST NOT hijack selected reviewer bot!
+        val unsolicitedDefaultPush = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "snapshot": {
+                "botId": "default",
+                "isDefault": true,
+                "revision": 99,
+                "enabled": true,
+                "name": "Orbis Bot",
+                "homeDir": "/Users/test/.orbis/bot/home",
+                "sessionId": "pi-sess-default",
+                "runtimeId": "pi:default-bot-rt",
+                "status": "running",
+                "soul": "# Main",
+                "memory": "",
+                "runningCount": 1,
+                "needsYouCount": 0,
+                "items": [],
+                "managedRuntimeIds": ["pi:default-bot-rt"],
+                "managedSessionIds": ["pi-sess-default"],
+                "bots": [
+                  { "id": "default", "name": "Orbis Bot", "status": "running", "runningCount": 1, "runtimeId": "pi:default-bot-rt", "sessionId": "pi-sess-default", "homeDir": "/Users/test/.orbis/bot/home", "isDefault": true },
+                  { "id": "reviewer", "name": "审查助手", "status": "idle", "runningCount": 0, "runtimeId": "orbis-bot:reviewer", "sessionId": null, "homeDir": "/Users/test/.orbis/bots/reviewer/home", "isDefault": false }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val afterPush = reduceHostBotWireMessage(reduced.nextState.copy(selectedRuntimeId = null), unsolicitedDefaultPush, null, "唤醒失败", "reviewer")
+        assertNotNull(afterPush)
+        assertEquals("reviewer", afterPush!!.nextState.botSnapshot?.botId)
+        assertEquals(1, afterPush.nextState.botSnapshot?.bots?.first { it.id == "default" }?.runningCount)
     }
 
     @Test
-    fun userOpenedSessionsInBotHomeDirAreNotHiddenWhenAuthoritativeBotIdentityExists() {
-        val snap = HostBotSnapshotUi(
-            revision = 10,
-            enabled = true,
-            name = "Orbis Bot",
-            agentKind = "codex",
-            homeDir = "/Users/test/.orbis/bot/home",
-            sessionId = "s-bot",
-            runtimeId = "codex:s-bot",
-            managedRuntimeIds = setOf("codex:s-bot"),
-            managedSessionIds = setOf("s-bot"),
-        )
-        val botMain = RuntimeSummary("codex:s-bot", "Orbis Bot", "/Users/test/.orbis/bot/home", "idle", sessionId = "s-bot", agentKind = "codex")
-        val desktopInBotHome = RuntimeSummary(
-            runtimeId = "codex-desktop:01a23fce-4cd9",
-            name = "Codex",
-            cwd = "/Users/test/.orbis/bot/home",
-            status = "idle",
-            sessionId = "codex-desktop:01a23fce-4cd9",
-            agentKind = "codexDesktop",
-        )
-        assertTrue(isBotMainRuntime(botMain, snap))
-        assertTrue(isBotOwnedRuntime(botMain, snap))
-        assertFalse(isBotMainRuntime(desktopInBotHome, snap))
-        assertFalse(isBotOwnedRuntime(desktopInBotHome, snap))
-        assertFalse(isBotOwnedSession(desktopInBotHome.sessionId, desktopInBotHome.cwd, snap))
+    fun sourceTaggedBotRoleIsolatesOnFrameZeroAndPassiveSnapshotNeverHijacksNullSelection() {
+        assertEquals(OrbisAppMode.Classic, OrbisAppMode.fromRaw(null))
+        assertEquals(OrbisAppMode.Classic, OrbisAppMode.fromRaw(""))
+        assertEquals(OrbisAppMode.Bot, OrbisAppMode.fromRaw("bot"))
 
-        val state = RemoteState(
-            deviceId = "dev-1",
-            connection = RelayConnection.ONLINE,
-            botSnapshot = snap,
-            runtimes = mapOf(botMain.runtimeId to botMain, desktopInBotHome.runtimeId to desktopInBotHome),
-            homeSnapshot = listOf(
-                HomeRuntimeCard(botMain, "Orbis Bot", false),
-                HomeRuntimeCard(desktopInBotHome, "Codex", false),
-            ),
+        // Frame-0 runtime.online before any host.bot.snapshot arrives: botRole isolates immediately
+        val foremanFrame0 = RuntimeSummary(
+            runtimeId = "orbis-bot",
+            botRole = "foreman",
+            name = "Orbis Bot",
+            cwd = "/Users/test/.orbis/bots/default",
+            status = "idle",
+            sessionId = "orbis-bot",
+            agentKind = "pi",
         )
-        assertEquals(listOf(desktopInBotHome.runtimeId), state.homeCards.map { it.runtime.runtimeId })
+        val workerFrame0 = RuntimeSummary(
+            runtimeId = "codex:worker-99",
+            botRole = "worker",
+            name = "Worker",
+            cwd = "/Users/test/repo-wt",
+            status = "running",
+            sessionId = "sess-worker-99",
+            agentKind = "codex",
+        )
+        val userSameDir = RuntimeSummary(
+            runtimeId = "claude:user-in-dir",
+            name = "User Session",
+            cwd = "/Users/test/.orbis/bots/default/sub",
+            status = "idle",
+            sessionId = "sess-user-1",
+            agentKind = "claude",
+        )
+        assertTrue(isBotOwnedRuntime(foremanFrame0, null))
+        assertTrue(isBotOwnedRuntime(workerFrame0, null))
+        assertFalse(isBotOwnedRuntime(userSameDir, null))
+
+        // Passive host.bot.snapshot when user is on HomeTab.Chat (selectedRuntimeId == null) must NOT hijack selectedRuntimeId
+        val homeState = RemoteState(
+            selectedRuntimeId = null,
+            runtimes = mapOf(foremanFrame0.runtimeId to foremanFrame0, userSameDir.runtimeId to userSameDir),
+        )
+        val passiveSnapshot = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "snapshot": {
+                "revision": 1,
+                "enabled": true,
+                "name": "Orbis Bot",
+                "homeDir": "/Users/test/.orbis/bots/default",
+                "sessionId": "orbis-bot",
+                "runtimeId": "orbis-bot",
+                "status": "idle",
+                "soul": "",
+                "memory": "",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "items": []
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val reduced = reduceHostBotWireMessage(homeState, passiveSnapshot, null, "唤醒失败")
+        assertNotNull(reduced)
+        assertNull("Passive snapshot must not hijack null selectedRuntimeId", reduced!!.selectRuntimeId)
+    }
+
+    @Test
+    fun parsesPiCoreAvailableModelsAndSerializesAutoFollowModelResetAsNull() {
+        val snapWire = Json.parseToJsonElement(
+            """
+            {
+              "revision": 7,
+              "enabled": true,
+              "name": "Orbis Bot",
+              "homeDir": "/Users/test/.orbis/bots/default",
+              "status": "idle",
+              "soul": "",
+              "memory": "",
+              "runningCount": 0,
+              "needsYouCount": 0,
+              "items": [],
+              "modelId": "linkbus/gpt-6-astra",
+              "modelLabel": "GPT-6 Astra",
+              "modelReady": true,
+              "availableModels": [
+                {
+                  "id": "linkbus/gpt-6-astra",
+                  "provider": "linkbus",
+                  "providerLabel": "Pi · LinkBus",
+                  "modelId": "gpt-6-astra",
+                  "label": "GPT-6 Astra"
+                },
+                {
+                  "id": "orbis-claude/claude-sonnet-4-6",
+                  "provider": "orbis-claude",
+                  "providerLabel": "Claude · LinkBus Relay",
+                  "modelId": "claude-sonnet-4-6",
+                  "label": "claude-sonnet-4-6"
+                }
+              ]
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val parsed = parseHostBotSnapshot(snapWire)
+        assertNotNull(parsed)
+        assertEquals("linkbus/gpt-6-astra", parsed!!.modelId)
+        assertEquals(2, parsed.availableModels.size)
+        assertEquals("Pi · LinkBus", parsed.availableModels[0].providerLabel)
+        assertEquals("GPT-6 Astra", parsed.availableModels[0].label)
+
+        val pinPayload = buildHostBotConfigurePayload(
+            v = 19,
+            rev = 7,
+            reqId = "cfg-pin",
+            modelId = "orbis-claude/claude-sonnet-4-6",
+            thinkingLevel = "high",
+        )
+        assertEquals("orbis-claude/claude-sonnet-4-6", pinPayload["modelId"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("high", pinPayload["thinkingLevel"]?.jsonPrimitive?.contentOrNull)
+
+        val autoResetPayload = buildHostBotConfigurePayload(
+            v = 19,
+            rev = 8,
+            reqId = "cfg-auto",
+            modelId = BOT_MODEL_AUTO_SENTINEL,
+        )
+        assertTrue("Auto sentinel must serialize as JSON null", autoResetPayload["modelId"] is JsonNull)
+    }
+
+    @Test
+    fun resolveBotChatIdentity_usesCeramicBotAvatarAndNameInsteadOfPi() {
+        val snap = parseHostBotSnapshot(
+            Json.parseToJsonElement(
+                """
+                {
+                  "enabled": true,
+                  "revision": 3,
+                  "name": "小柴总管",
+                  "avatarId": "rocket",
+                  "status": "idle",
+                  "runtimeId": "orbis-bot",
+                  "sessionId": "orbis-bot",
+                  "homeDir": "/tmp/bot",
+                  "bots": [
+                    {
+                      "id": "default",
+                      "name": "小柴总管",
+                      "avatarId": "rocket",
+                      "enabled": true,
+                      "status": "idle",
+                      "runtimeId": "orbis-bot",
+                      "sessionId": "orbis-bot",
+                      "homeDir": "/tmp/bot"
+                    },
+                    {
+                      "id": "reviewer",
+                      "name": "猫头鹰审校",
+                      "avatarId": "pixel",
+                      "enabled": true,
+                      "status": "idle",
+                      "runtimeId": "orbis-bot:reviewer",
+                      "sessionId": "orbis-bot:reviewer",
+                      "homeDir": "/tmp/bots/reviewer"
+                    }
+                  ]
+                }
+                """.trimIndent()
+            ).jsonObject
+        )
+        assertNotNull(snap)
+
+        val defaultRt = RuntimeSummary(
+            runtimeId = "orbis-bot",
+            name = "pi",
+            status = "idle",
+            cwd = "/tmp/bot",
+            sessionId = "orbis-bot",
+            agentKind = "pi",
+            botRole = "foreman",
+        )
+        val defaultIdentity = resolveBotChatIdentity(runtimeId = "orbis-bot", runtime = defaultRt, snap = snap)
+        assertEquals(BotChatIdentity(name = "小柴总管", avatarId = "rocket"), defaultIdentity)
+
+        val reviewerRt = defaultRt.copy(runtimeId = "orbis-bot:reviewer", sessionId = "orbis-bot:reviewer")
+        val reviewerIdentity = resolveBotChatIdentity(runtimeId = "orbis-bot:reviewer", runtime = reviewerRt, snap = snap)
+        assertEquals(BotChatIdentity(name = "猫头鹰审校", avatarId = "pixel"), reviewerIdentity)
+
+        val userPiRt = RuntimeSummary(
+            runtimeId = "pi-user-1",
+            name = "pi",
+            status = "idle",
+            cwd = "/Users/dev/project",
+            sessionId = "sess-user-pi",
+            agentKind = "pi",
+            botRole = "user",
+        )
+        assertEquals(null, resolveBotChatIdentity(runtimeId = "pi-user-1", runtime = userPiRt, snap = snap))
+    }
+
+    @Test
+    fun optimisticBotSelection_switchesSynchronouslyWithoutFlashAndIgnoresStaleSnapshots() {
+        val initialWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "read-default",
+              "snapshot": {
+                "enabled": true,
+                "revision": 4,
+                "botId": "default",
+                "name": "主总管",
+                "avatarId": "mochi",
+                "status": "idle",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "homeDir": "/tmp/bot",
+                "bots": [
+                  {
+                    "id": "default",
+                    "name": "主总管",
+                    "avatarId": "mochi",
+                    "enabled": true,
+                    "status": "idle",
+                    "runtimeId": "orbis-bot",
+                    "sessionId": "orbis-bot",
+                    "homeDir": "/tmp/bot"
+                  },
+                  {
+                    "id": "reviewer",
+                    "name": "审校专员",
+                    "avatarId": "pixel",
+                    "enabled": true,
+                    "status": "running",
+                    "runtimeId": "orbis-bot:reviewer",
+                    "sessionId": "orbis-bot:reviewer",
+                    "homeDir": "/tmp/bots/reviewer"
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val step1 = reduceHostBotWireMessage(RemoteState(selectedRuntimeId = "orbis-bot"), initialWire, null, "err", "default")!!
+        assertEquals("orbis-bot", step1.nextState.botSnapshot?.runtimeId)
+        assertTrue("Provisional default runtime should exist", "orbis-bot" in step1.nextState.runtimes)
+
+        // User taps reviewer chip -> 0ms optimistic projection updates botSnapshot + provisional runtime together!
+        val projected = projectOptimisticBotSelection(step1.nextState, "reviewer")
+        assertEquals("orbis-bot:reviewer", projected.targetRuntimeId)
+        assertEquals("reviewer", projected.nextState.botSnapshot?.botId)
+        assertEquals("审校专员", projected.nextState.botSnapshot?.name)
+        assertEquals("pixel", projected.nextState.botSnapshot?.avatarId)
+        assertTrue("Provisional reviewer runtime injected immediately", "orbis-bot:reviewer" in projected.nextState.runtimes)
+
+        val stateViewingReviewer = projected.nextState.copy(selectedRuntimeId = projected.targetRuntimeId)
+
+        // Out-of-order / background-prefetch snapshot for 'default' arrives with a non-null requestId:
+        // must cache 'default' WITHOUT snapping UI back to 'default'!
+        val staleDefaultWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "prefetch-default",
+              "snapshot": {
+                "enabled": true,
+                "revision": 5,
+                "botId": "default",
+                "name": "主总管",
+                "avatarId": "mochi",
+                "status": "idle",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "homeDir": "/tmp/bot",
+                "bots": [
+                  { "id": "default", "name": "主总管", "enabled": true, "status": "idle", "runtimeId": "orbis-bot" },
+                  { "id": "reviewer", "name": "审校专员", "enabled": true, "status": "running", "runtimeId": "orbis-bot:reviewer" }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+
+        val afterStale = reduceHostBotWireMessage(stateViewingReviewer, staleDefaultWire, null, "err", "reviewer")!!
+        assertEquals("reviewer", afterStale.nextState.botSnapshot?.botId)
+        assertEquals(null, afterStale.selectRuntimeId)
+        assertFalse(afterStale.deselectOldBot)
+        assertEquals(5, afterStale.nextState.botSnapshotsById["default"]?.revision)
+
+        // Secondary bot snapshot arrives with runtimeId = null while enabled = true (warming up):
+        // must synthesize & retain "orbis-bot:reviewer" instead of deselecting to null (which flashed initial screen).
+        val warmingReviewerWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "read-reviewer",
+              "snapshot": {
+                "enabled": true,
+                "revision": 2,
+                "botId": "reviewer",
+                "name": "审校专员",
+                "avatarId": "pixel",
+                "status": "idle",
+                "runtimeId": null,
+                "sessionId": null,
+                "homeDir": "/tmp/bots/reviewer",
+                "bots": [
+                  { "id": "default", "name": "主总管", "enabled": true, "status": "idle", "runtimeId": "orbis-bot" },
+                  { "id": "reviewer", "name": "审校专员", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:reviewer" }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val afterWarming = reduceHostBotWireMessage(stateViewingReviewer, warmingReviewerWire, null, "err", "reviewer")!!
+        assertFalse("Enabled warming bot must never deselect to cold shell", afterWarming.deselectOldBot)
+        val resolvedRt = resolveEffectiveBotRuntime(afterWarming.nextState.runtimes, afterWarming.nextState.botSnapshot)
+        assertEquals("orbis-bot:reviewer", resolvedRt?.runtimeId)
+    }
+
+    @Test
+    fun adr0110FormationPrefixesAndOrthogonalCollabParsingWork() {
+        assertEquals("优化重连", applyBotFormationPrefix(BotFormationPreset.Auto, "优化重连"))
+        assertEquals("[协作：写+审] 优化重连", applyBotFormationPrefix(BotFormationPreset.Review, "优化重连"))
+        assertEquals("/model", applyBotFormationPrefix(BotFormationPreset.Compare, "/model"))
+
+        val ctl = buildHostBotControlPayload(
+            v = 19,
+            reqId = "req-swap",
+            action = "set_collab_node_agent",
+            groupId = "cg-1",
+            nodeId = "n1",
+            agentKind = "claude",
+            botId = "default",
+        )
+        assertEquals("set_collab_node_agent", ctl["action"]?.jsonPrimitive?.content)
+        assertEquals("claude", ctl["agentKind"]?.jsonPrimitive?.content)
+
+        val rawGroups = Json.parseToJsonElement(
+            """
+            [
+              {
+                "groupId": "cg-free-1",
+                "title": "自由拓扑测试",
+                "mode": "graph",
+                "status": "needs_you",
+                "repoPath": "/tmp/orbis",
+                "maxRounds": 3,
+                "currentRound": 1,
+                "winnerNodeId": null,
+                "nodes": [
+                  { "nodeId": "c1", "title": "方案甲", "role": "contestant", "agentKind": "codex", "status": "completed", "layer": 0, "dependsOn": [], "joinMode": "all", "round": 1 },
+                  { "nodeId": "c2", "title": "方案乙", "role": "contestant", "agentKind": "claude", "status": "completed", "layer": 0, "dependsOn": [], "joinMode": "all", "round": 1 },
+                  {
+                    "nodeId": "integ",
+                    "title": "择优集成",
+                    "role": "integrator",
+                    "agentKind": "codex",
+                    "status": "queued",
+                    "layer": 1,
+                    "dependsOn": ["c1", "c2"],
+                    "joinMode": "pick_one",
+                    "round": 1
+                  },
+                  {
+                    "nodeId": "rev",
+                    "title": "只读审查",
+                    "role": "reviewer",
+                    "agentKind": "claude",
+                    "status": "queued",
+                    "layer": 2,
+                    "dependsOn": ["integ"],
+                    "joinMode": "all",
+                    "workspaceFrom": "integ",
+                    "readOnly": true,
+                    "reworkTarget": { "nodeId": "integ", "maxRounds": 3 },
+                    "round": 1
+                  }
+                ],
+                "edges": [],
+                "sharedArtifacts": []
+              }
+            ]
+            """.trimIndent()
+        ).jsonArray
+
+        val groups = parseBotCollabGroups(rawGroups)
+        assertEquals(1, groups.size)
+        val group = groups.first()
+        assertEquals("graph", group.mode)
+        val rev = group.nodes.first { it.nodeId == "rev" }
+        assertEquals("integ", rev.workspaceFrom)
+        assertTrue(rev.readOnly)
+        assertEquals("integ", rev.reworkTargetNodeId)
+        assertEquals(3, rev.reworkMaxRounds)
+        val candidates = pendingWinnerCandidates(group)
+        assertEquals(listOf("c1", "c2"), candidates.map { it.nodeId })
+    }
+
+    @Test
+    fun `ADR-0111 projectDirs knownDirectories scope summary and optimistic project switch`() {
+        assertNull(formatBotProjectScope(emptyList()))
+        assertEquals("orbis", formatBotProjectScope(listOf("/Users/dev/orbis")))
+        assertEquals("api-server · web-app", formatBotProjectScope(listOf("/Users/dev/api-server/", "/Users/dev/web-app")))
+        assertTrue(formatBotProjectScope(listOf("/a/one", "/a/two", "/a/three"))?.contains("3") == true)
+
+        val createPayload = buildHostBotCreatePayload(
+            v = PROTOCOL_VERSION,
+            reqId = "cr-1",
+            name = "电商后台",
+            avatarId = "rocket",
+            projectDirs = listOf(" /Users/dev/api-server ", "/Users/dev/web-app", " "),
+        )
+        assertEquals("host.bot.create", createPayload["type"]?.jsonPrimitive?.content)
+        assertEquals("电商后台", createPayload["name"]?.jsonPrimitive?.content)
+        assertNull(createPayload["templateId"])
+        assertEquals(
+            listOf("/Users/dev/api-server", "/Users/dev/web-app"),
+            createPayload["projectDirs"]?.jsonArray?.map { it.jsonPrimitive.content },
+        )
+
+        val clearCfgPayload = buildHostBotConfigurePayload(
+            v = PROTOCOL_VERSION,
+            rev = 4,
+            reqId = "cfg-clear",
+            projectDirs = emptyList(),
+        )
+        assertEquals(emptyList<String>(), clearCfgPayload["projectDirs"]?.jsonArray?.map { it.jsonPrimitive.content })
+
+        val parsed = parseHostBotSnapshot(
+            Json.parseToJsonElement(
+                """
+                {
+                  "revision": 5,
+                  "enabled": true,
+                  "botId": "default",
+                  "name": "Orbis Bot",
+                  "homeDir": "/tmp/bot",
+                  "status": "idle",
+                  "items": [],
+                  "projectDirs": [],
+                  "knownDirectories": ["/Users/dev/api-server", "/Users/dev/web-app", "/Users/dev/other-repo"],
+                  "bots": [
+                    {
+                      "id": "default",
+                      "name": "Orbis Bot",
+                      "specialty": "全部工作区",
+                      "enabled": true,
+                      "status": "idle",
+                      "runtimeId": "orbis-bot",
+                      "isDefault": true,
+                      "projectDirs": []
+                    },
+                    {
+                      "id": "proj-shop",
+                      "name": "电商后台",
+                      "specialty": "api-server · web-app",
+                      "enabled": true,
+                      "status": "idle",
+                      "runtimeId": "orbis-bot:proj-shop",
+                      "isDefault": false,
+                      "projectDirs": ["/Users/dev/api-server", "/Users/dev/web-app"]
+                    }
+                  ]
+                }
+                """.trimIndent()
+            ).jsonObject
+        )!!
+        assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app", "/Users/dev/other-repo"), parsed.knownDirectories)
+        assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app"), parsed.bots.last().projectDirs)
+
+        val state0 = RemoteState(
+            botSnapshot = parsed,
+            botSnapshotsById = mapOf("default" to parsed),
+        )
+        val optimistic = projectOptimisticBotSelection(state0, "proj-shop")
+        assertEquals("proj-shop", optimistic.nextState.botSnapshot?.botId)
+        assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app"), optimistic.nextState.botSnapshot?.projectDirs)
+        assertEquals(3, optimistic.nextState.botSnapshot?.knownDirectories?.size)
     }
 }

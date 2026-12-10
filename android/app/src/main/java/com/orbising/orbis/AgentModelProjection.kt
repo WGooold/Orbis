@@ -58,7 +58,8 @@ internal fun RemoteState.applyAgentDomainProjection(
                         },
                         agentKind = incoming.agentKind,
                         codexCatalogId = incoming.codexCatalogId,
-                        steerSupported = incoming.steerSupported ?: runtime.steerSupported)
+                        steerSupported = incoming.steerSupported ?: runtime.steerSupported,
+                        botRole = incoming.botRole ?: runtime.botRole)
                 }
                 "execution" -> {
                     val phase = (value as? JsonObject)?.text("phase") ?: error(L10n.tr("execution 缺少 phase"))

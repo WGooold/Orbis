@@ -102,6 +102,7 @@
 		A00100010000000000000902 /* ResourceManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000902 /* ResourceManagerView.swift */; };
 		A00100010000000000000903 /* HostBot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000903 /* HostBot.swift */; };
 		A00100010000000000000904 /* OrbisBotViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000904 /* OrbisBotViews.swift */; };
+		A00100010000000000000995 /* OrbisBotCollabCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000995 /* OrbisBotCollabCanvas.swift */; };
 		E11000010000000000000001 /* RelayTelemetryConsent.swift in Sources */ = {isa = PBXBuildFile; fileRef = E11000010000000000000002 /* RelayTelemetryConsent.swift */; };
 		E12000010000000000000001 /* AppUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E12000010000000000000002 /* AppUpdateManager.swift */; };
 		A00100010000000000000025 /* HistoryBranchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000025 /* HistoryBranchView.swift */; };
@@ -225,6 +226,7 @@
 		A00110010000000000000902 /* ResourceManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceManagerView.swift; sourceTree = "<group>"; };
 		A00110010000000000000903 /* HostBot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostBot.swift; sourceTree = "<group>"; };
 		A00110010000000000000904 /* OrbisBotViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbisBotViews.swift; sourceTree = "<group>"; };
+		A00110010000000000000995 /* OrbisBotCollabCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbisBotCollabCanvas.swift; sourceTree = "<group>"; };
 		E11000010000000000000002 /* RelayTelemetryConsent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RelayTelemetryConsent.swift; sourceTree = "<group>"; };
 		E12000010000000000000002 /* AppUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateManager.swift; sourceTree = "<group>"; };
 		A00110010000000000000025 /* HistoryBranchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HistoryBranchView.swift; sourceTree = "<group>"; };
@@ -364,6 +366,7 @@
 				A00110010000000000000902 /* ResourceManagerView.swift */,
 				A00110010000000000000903 /* HostBot.swift */,
 				A00110010000000000000904 /* OrbisBotViews.swift */,
+				A00110010000000000000995 /* OrbisBotCollabCanvas.swift */,
 				E11000010000000000000002 /* RelayTelemetryConsent.swift */,
 				E12000010000000000000002 /* AppUpdateManager.swift */,
 				A00110010000000000000023 /* ChatView.swift */,
@@ -622,6 +625,7 @@
 				A00100010000000000000902 /* ResourceManagerView.swift in Sources */,
 				A00100010000000000000903 /* HostBot.swift in Sources */,
 				A00100010000000000000904 /* OrbisBotViews.swift in Sources */,
+				A00100010000000000000995 /* OrbisBotCollabCanvas.swift in Sources */,
 				E11000010000000000000001 /* RelayTelemetryConsent.swift in Sources */,
 				E12000010000000000000001 /* AppUpdateManager.swift in Sources */,
 				A00100010000000000000023 /* ChatView.swift in Sources */,

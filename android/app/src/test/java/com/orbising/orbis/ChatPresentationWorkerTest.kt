@@ -39,4 +39,23 @@ class ChatPresentationWorkerTest {
         assertEquals(2, other.identity.branch)
         assertEquals(second.arrivalRows, other.arrivalRows)
     }
+
+    @Test fun `switching between loaded conversations resolves non-empty items synchronously on frame zero`() = runBlocking {
+        val worker = ChatPresentationWorker()
+        val botA = ChatPresentationIdentity("h", "orbis-bot", "sess-a", 0)
+        val botB = ChatPresentationIdentity("h", "orbis-bot:reviewer", "sess-b", 0)
+        val msgsA = listOf(ChatMessage("m-a1", "assistant", listOf(RemoteContent("text", "你好，我是主总管")), 10))
+        val msgsB = listOf(ChatMessage("m-b1", "assistant", listOf(RemoteContent("text", "你好，我是审校专员")), 20))
+        val reqA = ChatPresentationRequest(botA, msgsA, emptyMap(), emptyMap(), emptyMap())
+        val reqB = ChatPresentationRequest(botB, msgsB, emptyMap(), emptyMap(), emptyMap())
+
+        val frame0A = worker.peekOrResolveImmediate(reqA)
+        assertEquals(1, frame0A.items.size)
+        val frame0B = worker.peekOrResolveImmediate(reqB)
+        assertEquals(1, frame0B.items.size)
+
+        val switchBackA = worker.peekOrResolveImmediate(reqA)
+        assertSame(frame0A, switchBackA)
+        assertEquals(1, switchBackA.items.size)
+    }
 }

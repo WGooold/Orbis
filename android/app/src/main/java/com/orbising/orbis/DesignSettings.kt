@@ -89,6 +89,11 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            if (state.supportsHostBot && state.botSnapshot?.enabled != false) {
+                SettingsGroup(L10n.tr("工作模式"), padding = 16.dp, tag = "settings-app-mode-group") {
+                    OrbisAppModeSwitcher()
+                }
+            }
             SettingsListGroup(L10n.tr("连接"), tag = "settings-connection-group") {
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 4.dp),

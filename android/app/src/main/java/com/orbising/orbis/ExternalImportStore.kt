@@ -225,7 +225,7 @@ internal fun RemoteState.externalImportRuntimes(): List<RuntimeSummary> {
     return runtimes.values.filter { runtime ->
         val session = runtime.sessionId ?: return@filter false
         val agent = runtime.agentKind ?: sessions[session]?.agentKind ?: "pi"
-        allowsAgentSource(agent) && session.isNotBlank() && counts[session] == 1 && runtime.cwd.isNotBlank() &&
+        (isAnyBotMainRuntime(runtime, botSnapshot) || allowsAgentSource(agent)) && session.isNotBlank() && counts[session] == 1 && runtime.cwd.isNotBlank() &&
             runtime.status in setOf("idle", "running") && runtime.runtimeId !in closing && session !in archiving &&
             sessions[session]?.archived != true && codexProviderMismatch(session) == null
     }
@@ -237,11 +237,18 @@ internal data class ExternalImportChoice(
     val agentKind: String?,
     val running: Boolean,
     val current: Boolean = false,
+    val isBotMain: Boolean = false,
+    val botAvatarId: String? = null,
 )
 
-/** OI-08: last confirmed target, then the open chat, lead the picker. Ordering never selects for the user. */
-internal fun orderImportChoices(choices: List<ExternalImportChoice>, recent: ExternalImportTarget?): List<List<ExternalImportChoice>> {
+/** OI-08 / ADR-0107: in Bot mode Orbis Bot leads the picker; otherwise last confirmed target, then open chat. */
+internal fun orderImportChoices(
+    choices: List<ExternalImportChoice>,
+    recent: ExternalImportTarget?,
+    preferBot: Boolean = false,
+): List<List<ExternalImportChoice>> {
     fun rank(choice: ExternalImportChoice) = when {
+        preferBot && choice.isBotMain -> -1
         choice.destination.target == recent -> 0
         choice.current -> 1
         else -> 2

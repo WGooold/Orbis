@@ -77,6 +77,7 @@ struct ChatMessageRow: View, Equatable {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.chatTranscriptInteractionState) private var interactions
+    @Environment(\.orbisBotChatIdentity) private var botChatIdentity
     @State private var localFileChanges = TurnChangeSummaryState()
     // This row also renders in an independent UIHostingConfiguration. New
     // environment dependencies must be forwarded by ChatNativeTranscriptEnvironment.
@@ -120,8 +121,14 @@ struct ChatMessageRow: View, Equatable {
                 VStack(alignment: .leading, spacing: 12) {
                     if !row.isUser {
                         HStack(spacing: 6) {
-                            AgentEmblem(kind: kind, size: 17, recessed: false)
-                            Text(agentTitle(kind)).font(.orbisCaption(.semibold)).foregroundStyle(OrbisPalette(scheme).agent(kind))
+                            if let bot = botChatIdentity {
+                                OrbisBotCharacterAvatar(avatarId: bot.avatarId, size: 20)
+                                    .accessibilityIdentifier("bot-chat-identity-avatar")
+                                Text(bot.name).font(.orbisCaption(.semibold)).foregroundStyle(OrbisPalette(scheme).accent)
+                            } else {
+                                AgentEmblem(kind: kind, size: 17, recessed: false)
+                                Text(agentTitle(kind)).font(.orbisCaption(.semibold)).foregroundStyle(OrbisPalette(scheme).agent(kind))
+                            }
                             Spacer(minLength: 8)
                             // 复制整轮回复。不用长按手势：它挂在每条消息上会和滚动、文本选择抢触摸。
                             OrbisCopyButton(label: L10n.tr("复制回复"), size: 28) { copyText }

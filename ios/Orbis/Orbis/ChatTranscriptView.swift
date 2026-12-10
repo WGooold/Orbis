@@ -88,7 +88,7 @@ private struct ChatNativeSnapshotInputs: Equatable {
 private enum ChatNativeItemInputs: Equatable {
     case top
     case message(ChatNativeMessageInputs)
-    case empty(syncing: Bool, height: CGFloat)
+    case empty(syncing: Bool, confirmed: Bool, height: CGFloat)
     case tools(ChatReadContext)
     case tail
 }
@@ -133,6 +133,8 @@ struct ChatTranscriptView: View, Equatable {
     private var target: ChatActionContext { actions.target }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduceMotion
+    @Environment(\.orbisBotChatIdentity) private var botChatIdentity
+    @Environment(\.orbisBotFormationCoordinator) private var botFormationCoordinator
     // Focus is an action here, not transcript state. A FocusState.Binding would
     // invalidate the ForEach owner when a covered page changes its focus scope.
     private var setComposerFocused: (Bool) -> Void { mount.setComposerFocused }
@@ -200,7 +202,7 @@ struct ChatTranscriptView: View, Equatable {
                     viewport: viewport,
                     hasRows: !state.transcript.rows.isEmpty,
                     showWorkspace: !state.cached,
-                    accent: OrbisPalette(scheme).agent(state.kind),
+                    accent: botChatIdentity != nil ? OrbisPalette(scheme).accent : OrbisPalette(scheme).agent(state.kind),
                     jump: jumpToLatest
                 ).equatable()
             }
@@ -222,7 +224,7 @@ struct ChatTranscriptView: View, Equatable {
             LazyVStack(alignment: .leading, spacing: 16) {
                 Color.clear.frame(height: ChatFollow.topClearance).accessibilityHidden(true).id(ChatFollow.topID)
                 if transcript.rows.isEmpty {
-                    OrbisEmptyState(symbol: "bubble.left.and.bubble.right", title: state.syncing ? L10n.tr("正在加载会话") : L10n.tr("继续这段会话"))
+                    botAwareEmptyState(state: state)
                         .frame(minHeight: max(180, height - 100))
                 }
                 ForEach(transcript.rows) { row in
@@ -256,6 +258,22 @@ struct ChatTranscriptView: View, Equatable {
                 guard !Task.isCancelled, ownsViewport else { return }
                 self.viewport.readingRowChanged(metrics.reports.snapshot().readingRow?.id)
             }
+    }
+
+    @ViewBuilder
+    private func botAwareEmptyState(state: ChatTranscriptState) -> some View {
+        if let bot = botChatIdentity {
+            BotInitialSyncAwareEmptyView(
+                bot: bot,
+                status: state.status ?? "idle",
+                syncingUnconfirmed: state.syncing && !state.hasConfirmedBaseline,
+                formationCoordinator: botFormationCoordinator,
+                onFocusComposer: { setComposerFocused(true) }
+            )
+        } else {
+            OrbisEmptyState(symbol: "bubble.left.and.bubble.right",
+                title: (state.syncing && !state.hasConfirmedBaseline) ? L10n.tr("正在加载会话") : L10n.tr("继续这段会话"))
+        }
     }
 
     private func activeStreaming(_ state: ChatTranscriptState) -> Set<String> {
@@ -325,9 +343,8 @@ struct ChatTranscriptView: View, Equatable {
                         }
                     }
                     let empty: [ChatNativeTranscriptView.Item] = transcript.rows.isEmpty ? [
-                        nativeItem(id: "chat-empty", inputs: .empty(syncing: state.syncing, height: height), environment: environment) {
-                            OrbisEmptyState(symbol: "bubble.left.and.bubble.right",
-                                title: state.syncing ? L10n.tr("正在加载会话") : L10n.tr("继续这段会话"))
+                        nativeItem(id: "chat-empty", inputs: .empty(syncing: state.syncing, confirmed: state.hasConfirmedBaseline, height: height), environment: environment) {
+                            botAwareEmptyState(state: state)
                                 .frame(minHeight: max(180, height - 100))
                         }
                     ] : []
@@ -695,6 +712,54 @@ private struct ChatHistoryAccessibility: ViewModifier {
     func body(content: Content) -> some View {
         content.accessibilityActions {
             if enabled { Button(L10n.tr("更早的消息"), action: load) }
+        }
+    }
+}
+
+private struct BotInitialSyncAwareEmptyView: View {
+    let bot: OrbisBotChatIdentity
+    let status: String
+    let syncingUnconfirmed: Bool
+    var formationCoordinator: OrbisBotFormationCoordinator? = nil
+    var onFocusComposer: () -> Void = {}
+    @Environment(\.colorScheme) private var scheme
+    @State private var graceElapsed = false
+
+    var body: some View {
+        let p = OrbisPalette(scheme)
+        Group {
+            if !syncingUnconfirmed || graceElapsed {
+                VStack(spacing: 14) {
+                    VStack(spacing: 10) {
+                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, status: status, size: 54)
+                        Text(bot.name).font(.orbisBody(.semibold)).foregroundStyle(p.text)
+                        Text(syncingUnconfirmed ? L10n.tr("正在同步对话…") : L10n.tr("随时待命，直接交代任务或挑选协作阵型"))
+                            .font(.orbisCaption())
+                            .foregroundStyle(p.secondary)
+                    }
+                    if !syncingUnconfirmed, let coord = formationCoordinator {
+                        OrbisBotCoordinatorEmptyCards(coordinator: coord) {
+                            onFocusComposer()
+                        }
+                        .frame(maxWidth: 440)
+                    }
+                }
+                .padding(24)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: syncingUnconfirmed) {
+            if !syncingUnconfirmed {
+                graceElapsed = false
+                return
+            }
+            graceElapsed = false
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            if !Task.isCancelled {
+                graceElapsed = true
+            }
         }
     }
 }

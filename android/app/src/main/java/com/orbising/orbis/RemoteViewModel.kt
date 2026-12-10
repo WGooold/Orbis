@@ -357,10 +357,24 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
     fun refreshHostResources() = active()?.refreshHostResources()
     fun refreshHostBot() = active()?.refreshHostBot()
+    fun selectHostBot(botId: String) = active()?.selectHostBot(botId)
+    fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) = active()?.createHostBot(name, templateId, soul, avatarColor, avatarId, projectDirs)
+    fun deleteHostBot(botId: String) = active()?.deleteHostBot(botId)
     fun openHostBot(prompt: String? = null) = active()?.openHostBot(prompt)
-    fun configureHostBot(rev: Int, agent: String?, soul: String?, mem: String?, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null) = active()?.configureHostBot(rev, agent, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes)
+    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) = active()?.configureHostBot(rev, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs)
     fun resetHostBotSession() = active()?.resetHostBotSession()
     fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) = active()?.dismissHostBotItem(itemId, clearCompleted)
+    fun watchHostBotSession(runtimeId: String, watch: Boolean) = active()?.watchHostBotSession(runtimeId, watch)
+    fun respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = null, note: String? = null) = active()?.respondHostBotAction(itemId, actionRequestId, decision, optionId, note)
+    fun controlHostBot(
+        action: String,
+        itemId: String? = null,
+        groupId: String? = null,
+        nodeId: String? = null,
+        memoryEntry: String? = null,
+        force: Boolean? = null,
+        agentKind: String? = null,
+    ) = active()?.controlHostBot(action, itemId, groupId, nodeId, memoryEntry, force, agentKind)
     fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
     fun clearHostResourceError() = active()?.clearHostResourceError()
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null
@@ -444,14 +458,20 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             val state = connection.state.value
             val pairingKey = externalImportPairingKey(pairing)
             val hostName = HostSnapshot(pairing, state, hasPendingInteraction = false).name
+            val snap = state.botSnapshot
             state.externalImportRuntimes().mapNotNull { runtime ->
                 val session = runtime.sessionId ?: return@mapNotNull null
+                val isBotMain = isBotMainRuntime(runtime, snap)
+                if (isBotOwnedRuntime(runtime, snap) && !isBotMain) return@mapNotNull null
+                val displayName = if (isBotMain) (snap?.name ?: "Orbis Bot") else state.sessionDisplayName(session, runtime)
                 ExternalImportChoice(
                     ExternalImportDestination(ExternalImportTarget(pairing.hostId, pairingKey, session, runtime.cwd),
-                        hostName, state.sessionDisplayName(session, runtime)),
+                        hostName, displayName),
                     agentKind = runtime.agentKind ?: state.sessions[session]?.agentKind,
                     running = runtime.status == "running",
                     current = pairing.hostId == activeHost && state.selectedRuntimeId == runtime.runtimeId,
+                    isBotMain = isBotMain,
+                    botAvatarId = if (isBotMain) resolvedBotAvatarId(snap?.avatarId) else null,
                 )
             }
         }
@@ -467,6 +487,14 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     internal fun externalImportAgent(target: ExternalImportTarget): String? {
         val connection = connectionFor(target.hostId) ?: return null
         return externalImportRuntime(target)?.agentKind ?: connection.state.value.sessions[target.sessionId]?.agentKind
+    }
+
+    internal fun externalImportBotAvatar(target: ExternalImportTarget): String? {
+        val connection = connectionFor(target.hostId) ?: return null
+        val state = connection.state.value
+        val rt = externalImportRuntime(target)
+        val identity = resolveBotChatIdentity(runtimeId = rt?.runtimeId ?: target.sessionId, runtime = rt, snap = state.botSnapshot)
+        return identity?.avatarId
     }
 
     internal suspend fun deliverExternalImport(batch: ExternalImportBatch, inbox: ExternalImportStore, instruction: String?,

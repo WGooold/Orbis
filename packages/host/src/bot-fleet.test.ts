@@ -1,0 +1,318 @@
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createModels } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai/providers/faux";
+import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
+import { BotFleetManager } from "./bot-fleet.js";
+import { BotModelResolver } from "./bot-model-resolver.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "orbis-bot-fleet-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
+  it("preserves default bot paths and creates isolated secondary bots on Pi Core from templates", async () => {
+    const stateDir = await makeTempDir();
+    const fleet = new BotFleetManager(stateDir);
+    await fleet.warmup();
+
+    const defaultSnap = await fleet.read();
+    expect(defaultSnap.botId).toBe(ORBIS_DEFAULT_BOT_ID);
+    expect(defaultSnap.isDefault).toBe(true);
+    expect(defaultSnap.runtimeId).toBe("orbis-bot");
+    expect(defaultSnap.sessionId).toBe("orbis-bot");
+    expect(defaultSnap.bots?.[0]?.runtimeId).toBe("orbis-bot");
+    expect(defaultSnap.bots?.length).toBe(1);
+    expect(defaultSnap.templates?.length).toBeGreaterThanOrEqual(4);
+
+    const created = await fleet.create({
+      name: "Reviewer",
+      templateId: "reviewer",
+      allowApprovalDelegation: false,
+    });
+    expect(created.status).toBe("applied");
+    expect(created.snapshot.botId).toBe("reviewer");
+    expect(created.snapshot.name).toBe("Reviewer");
+    expect(created.snapshot.isDefault).toBe(false);
+    expect(created.snapshot.runtimeId).toBe("orbis-bot:reviewer");
+    expect(created.snapshot.sessionId).toBe("orbis-bot:reviewer");
+    expect(created.snapshot.bots?.find((b) => b.id === "reviewer")?.runtimeId).toBe("orbis-bot:reviewer");
+    expect(created.snapshot.bots?.length).toBe(2);
+    expect(created.snapshot.soul).toContain("代码审查");
+    expect(created.snapshot.specialty).toBeTruthy();
+
+    // Verify independent filesystem isolation
+    const secondarySoul = join(stateDir, "bots", "reviewer", "home", "SOUL.md");
+    expect((await stat(secondarySoul)).isFile()).toBe(true);
+    expect(created.snapshot.homeDir).toBe(join(stateDir, "bots", "reviewer", "home"));
+
+    // Configure secondary bot independently without affecting default bot
+    const configured = await fleet.configure({
+      botId: "reviewer",
+      expectedRevision: created.snapshot.revision,
+      allowApprovalDelegation: true,
+      memory: "- 2026-12-06: 仅审查协议与并发边界\n",
+    });
+    expect(configured.status).toBe("applied");
+    expect(configured.snapshot.allowApprovalDelegation).toBe(true);
+
+    const reloadedDefault = await fleet.read(ORBIS_DEFAULT_BOT_ID);
+    expect(reloadedDefault.allowApprovalDelegation).toBe(false);
+    expect(reloadedDefault.memory).not.toContain("仅审查协议");
+
+    // Persistence across fresh BotFleetManager instance
+    const fleet2 = new BotFleetManager(stateDir);
+    await fleet2.warmup();
+    const restoredList = await fleet2.listSummaries();
+    expect(restoredList.map((b) => b.id)).toEqual(["default", "reviewer"]);
+    const restoredReviewer = await fleet2.read("reviewer");
+    expect(restoredReviewer.allowApprovalDelegation).toBe(true);
+    expect(restoredReviewer.memory).toContain("仅审查协议");
+
+    // Default bot cannot be deleted; secondary bot can be deleted cleanly
+    const delDefault = await fleet2.delete(ORBIS_DEFAULT_BOT_ID);
+    expect(delDefault.status).toBe("error");
+    const delReviewer = await fleet2.delete("reviewer");
+    expect(delReviewer.status).toBe("applied");
+    expect(delReviewer.snapshot.bots?.map((b) => b.id)).toEqual(["default"]);
+    fleet.dispose();
+    fleet2.dispose();
+  });
+
+  it("executes in-process Pi Core peer askBot delegation by default and blocks self-calls or disabled targets", async () => {
+    const stateDir = await makeTempDir();
+    const faux = fauxProvider({
+      provider: "faux-orbis",
+      models: [{ id: "pi-peer-1", name: "Pi Peer 1" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const resolver = new BotModelResolver({
+      modelsFactory: () => models,
+      preferredModelId: "faux-orbis/pi-peer-1",
+    });
+
+    const fleet = new BotFleetManager(stateDir, { modelResolver: resolver });
+    await fleet.warmup();
+    await fleet.create({ name: "发布助手", templateId: "release" });
+
+    faux.setResponses([
+      fauxAssistantMessage([fauxText("发布前检查清单已核对完毕：版本号与签名证书一致。")]),
+    ]);
+
+    const byName = await fleet.askPeerBot("default", "发布助手", "检查本次发布清单");
+    expect(byName.ok).toBe(true);
+    expect(byName.reply).toContain("版本号与签名证书一致");
+
+    const selfCall = await fleet.askPeerBot("default", "default", "ping");
+    expect(selfCall.ok).toBe(false);
+    expect(selfCall.error).toContain("自身");
+
+    const unknown = await fleet.askPeerBot("default", "不存在的Bot", "ping");
+    expect(unknown.ok).toBe(false);
+
+    expect(botRuntimeId("default")).toBe("orbis-bot");
+    expect(botRuntimeId("reviewer")).toBe("orbis-bot:reviewer");
+    expect(parseBotIdFromRuntimeId("orbis-bot")).toBe("default");
+    expect(parseBotIdFromRuntimeId("orbis-bot:reviewer")).toBe("reviewer");
+    expect(parseBotIdFromRuntimeId("codex:abc")).toBeNull();
+    fleet.dispose();
+  });
+
+  it("persists avatarId on create and excludes peer bots and their home directories from externalSessions", async () => {
+    const stateDir = await makeTempDir();
+    const fleet = new BotFleetManager(stateDir);
+    await fleet.warmup();
+
+    const defaultBot = await fleet.getManager("default");
+    await defaultBot.ensureHome();
+
+    fleet.attachHost({
+      availableAgents: () => ["pi", "codex"],
+      dispatchableAgents: () => ["pi", "codex"],
+      listSessions: async () => [
+        {
+          agentKind: "pi",
+          sessionId: "orbis-bot",
+          runtimeId: "orbis-bot",
+          title: "Orbis Bot",
+          cwd: defaultBot.homeDir,
+          status: "idle",
+        },
+        {
+          agentKind: "pi",
+          sessionId: "stray-home-session",
+          runtimeId: "pi:stray-home-rt",
+          title: "Stray CLI inside bot home",
+          cwd: defaultBot.homeDir,
+          status: "idle",
+        },
+        {
+          agentKind: "codex",
+          sessionId: "codex-user-sess-1",
+          runtimeId: "codex:user-rt-1",
+          title: "真实用户项目会话",
+          cwd: "/Volumes/WD1TB/Projects/user-repo",
+          status: "running",
+        },
+      ],
+      listKnownDirectories: async () => [defaultBot.homeDir, "/Volumes/WD1TB/Projects/user-repo"],
+      runtimeStatus: () => "idle",
+      sendPrompt: async () => true,
+      stopRuntime: async () => true,
+      closeRuntime: async () => true,
+      readSessionOutput: async () => null,
+      activateSession: async () => ({
+        agentKind: "codex",
+        sessionId: "codex-w-1",
+        runtimeId: "codex:w-1",
+      }),
+    });
+
+    await fleet.open({ botId: "default" });
+    const created = await fleet.create({ name: "代码审查", templateId: "reviewer", avatarId: "loupe" });
+    expect(created.status).toBe("applied");
+    expect(created.snapshot.avatarId).toBe("loupe");
+    expect(created.snapshot.runtimeId).toBe("orbis-bot:bot");
+
+    const reviewerSnap = await fleet.read(created.snapshot.botId);
+    expect(reviewerSnap.avatarId).toBe("loupe");
+    const extIds = reviewerSnap.deskDigest?.externalSessions.map((s) => s.runtimeId) ?? [];
+    expect(extIds).toEqual(["codex:user-rt-1"]);
+    expect(reviewerSnap.managedRuntimeIds).toContain("orbis-bot");
+    expect(reviewerSnap.managedRuntimeIds).toContain("orbis-bot:bot");
+    expect(reviewerSnap.managedSessionIds).toContain("orbis-bot");
+    expect(reviewerSnap.managedSessionIds).toContain("orbis-bot:bot");
+    fleet.dispose();
+  });
+
+  it("enforces ADR-0111 projectDirs multi-folder project boundaries, scope summary, and zero-path orchestration", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "orbis-bot-project-scope-"));
+    tempDirs.push(rootDir);
+    const stateDir = join(rootDir, "state");
+    const apiDir = join(rootDir, "api-server");
+    const webDir = join(rootDir, "web-app");
+    const otherSecretDir = join(rootDir, "other-secret-repo");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(apiDir, { recursive: true });
+    await mkdir(webDir, { recursive: true });
+    await mkdir(otherSecretDir, { recursive: true });
+
+    const fleet = new BotFleetManager(stateDir);
+    fleet.attachHost({
+      availableAgents: () => ["codex", "claude"],
+      listSessions: async () => [
+        {
+          agentKind: "codex",
+          sessionId: "sess-api",
+          runtimeId: "codex:api",
+          title: "API 限流改造",
+          cwd: apiDir,
+          status: "running",
+        },
+        {
+          agentKind: "claude",
+          sessionId: "sess-other",
+          runtimeId: "claude:other",
+          title: "其他机密项目",
+          cwd: otherSecretDir,
+          status: "running",
+        },
+      ],
+      listKnownDirectories: async () => [apiDir, webDir, otherSecretDir],
+      runtimeStatus: () => "idle",
+      sendPrompt: async () => true,
+      activateSession: async ({ target }) => ({
+        agentKind: target.agentKind,
+        sessionId: "sess-new",
+        runtimeId: "codex:new",
+      }),
+    });
+
+    // 1. Default Orbis Bot starts unscoped ("全部工作区") and exposes all clean knownDirectories
+    const defaultSnap = await fleet.read("default");
+    expect(defaultSnap.projectDirs).toEqual([]);
+    expect(defaultSnap.specialty).toBe("全部工作区");
+    expect(defaultSnap.knownDirectories).toEqual(expect.arrayContaining([apiDir, webDir, otherSecretDir]));
+
+    // 2. Create a multi-folder Project Bot without explicit name -> auto-names from first folder & computes scope summary
+    const created = await fleet.create({
+      avatarId: "rocket",
+      projectDirs: [apiDir, webDir],
+    });
+    expect(created.status).toBe("applied");
+    expect(created.snapshot.name).toBe("api-server");
+    expect(created.snapshot.projectDirs).toEqual([apiDir, webDir]);
+    expect(created.snapshot.specialty).toBe("api-server · web-app");
+
+    // 3. External sessions & recent workspaces are strictly filtered to apiDir + webDir (otherSecretDir excluded)
+    const extIds = created.snapshot.deskDigest?.externalSessions.map((s) => s.runtimeId) ?? [];
+    expect(extIds).toEqual(["codex:api"]);
+    const wsPaths = created.snapshot.deskDigest?.recentWorkspaces.map((w) => w.repoPath) ?? [];
+    expect(wsPaths).toContain(apiDir);
+    expect(wsPaths).toContain(webDir);
+    expect(wsPaths).not.toContain(otherSecretDir);
+
+    // 4. Watching an out-of-scope external session is blocked
+    const projectBotId = created.snapshot.botId!;
+    expect(projectBotId).toBeTruthy();
+    const blockedWatch = await fleet.watchExternalSession({
+      botId: projectBotId,
+      runtimeId: "claude:other",
+      watch: true,
+    });
+    expect(blockedWatch.status).toBe("error");
+    expect(blockedWatch.message).toContain("不在当前项目 Bot 的管辖范围内");
+
+    // 5. Orchestrating inside out-of-scope repo throws BotError, while omitting repoPath or passing basename "web-app" resolves automatically
+    const projMgr = await fleet.getManager(created.snapshot.botId);
+    await expect(
+      projMgr.orchestrateCollaboration({
+        title: "越界派工测试",
+        draft: true,
+        repoPath: otherSecretDir,
+        nodes: [{ nodeId: "n1", title: "非法", role: "implementer", agentKind: "codex", prompt: "noop" }],
+      }),
+    ).rejects.toThrow(/不在当前项目 Bot 的管辖范围内/);
+
+    const byBasename = await projMgr.orchestrateCollaboration({
+      title: "按末级目录名自动定位",
+      draft: true,
+      repoPath: "web-app",
+      nodes: [{ nodeId: "n1", title: "前端组件", role: "implementer", agentKind: "codex", prompt: "noop" }],
+    });
+    expect(byBasename.group.repoPath).toBe(webDir);
+
+    const byDefault = await projMgr.orchestrateCollaboration({
+      title: "免路径自动取首目录",
+      draft: true,
+      nodes: [{ nodeId: "n2", title: "后端接口", role: "implementer", agentKind: "codex", prompt: "noop" }],
+    });
+    expect(byDefault.group.repoPath).toBe(apiDir);
+
+    // 6. Dynamically reconfiguring projectDirs updates scope & summary
+    const reconfigured = await fleet.configure({
+      botId: projectBotId,
+      expectedRevision: (await fleet.read(projectBotId)).revision,
+      projectDirs: [webDir],
+    });
+    expect(reconfigured.status).toBe("applied");
+    expect(reconfigured.snapshot.projectDirs).toEqual([webDir]);
+    expect(reconfigured.snapshot.specialty).toBe("web-app");
+
+    fleet.dispose();
+  });
+});

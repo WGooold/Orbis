@@ -46,6 +46,7 @@ QtObject {
     readonly property color agentAgy: AgentCatalog.brandColor("agy", dark, ink)
     readonly property color agentOpencode: AgentCatalog.brandColor("opencode", dark, ink)
     function agent(kind) {
+        if (kind === "orbisBot") return accent
         return AgentCatalog.brandColor(kind, dark, ink)
     }
     readonly property real highlightOpacity: dark ? (sage ? 0.7 : 0.8) : (sage ? 0.8 : 0.9)
@@ -79,4 +80,30 @@ QtObject {
     readonly property int durLoop: 1100
     readonly property int durFadeOut: 90
     readonly property int durFadeIn: 210
+    // CAPSULE-OPTICAL-01: concentric nested corner radius & Dynamic Island capsule optical compensation
+    function concentricRadius(outerRadius, inset, minRadius) {
+        var floor = (minRadius !== undefined && minRadius !== null) ? Number(minRadius) : 4
+        return Math.max(floor, Math.round(Number(outerRadius) - Number(inset)))
+    }
+    function capsuleIconPadding(height, glyphSize) {
+        var h = Math.max(16, Number(height || 32))
+        var d = Number(glyphSize || 16)
+        if (d < 12) return Math.max(8, Math.round(h * 0.34))
+        return Math.max(6, Math.round((h - d) / 2))
+    }
+    function capsuleTextPadding(height) {
+        var h = Math.max(16, Number(height || 32))
+        return Math.max(10, Math.round(h * 0.44))
+    }
+    function capsuleOpticalShift(height, hasLeadingGlyph, hasTrailingGlyph) {
+        if (hasLeadingGlyph === hasTrailingGlyph) return 0
+        var shift = Math.max(1, Math.round(Math.max(16, Number(height || 32)) * 0.05))
+        return hasLeadingGlyph ? -shift : shift
+    }
+    function capsuleWidth(height, contentWidth, hasLeadingGlyph, hasTrailingGlyph, leadingGlyphSize, trailingGlyphSize) {
+        var h = Math.max(16, Number(height || 32))
+        var leftPad = hasLeadingGlyph ? capsuleIconPadding(h, leadingGlyphSize || 16) : capsuleTextPadding(h)
+        var rightPad = hasTrailingGlyph ? capsuleIconPadding(h, trailingGlyphSize || 16) : capsuleTextPadding(h)
+        return Math.ceil(Number(contentWidth || 0) + leftPad + rightPad)
+    }
 }

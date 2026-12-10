@@ -149,6 +149,7 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
     var compactionPhase: String? = nil
     var backgroundTasks: BackgroundTaskInventory? = nil
     var codexCatalogId: String? = nil
+    var botRole: String? = nil
     var directorySessionId: String? { codexCatalogId ?? sessionId }
     var id: String { runtimeId }
     var presentationStatus: String {

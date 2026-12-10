@@ -1,0 +1,1044 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { extname, isAbsolute } from "node:path";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import {
+  ORBIS_DEFAULT_BOT_ID,
+  RecoverableSessionSource,
+  SessionSyncPreparer,
+  botRuntimeId,
+  createToolSummary,
+  isBotRuntimeId,
+  parseBotIdFromRuntimeId,
+  type BotStatus,
+  type BotThinkingLevel,
+  type ChatMessage,
+  type RemoteSessionEntry,
+  type RuntimeCommand,
+  type RuntimeEvent,
+  type RuntimeMetadata,
+  type RuntimeSlashCommand,
+  type ToolSummary,
+} from "@orbis/protocol";
+import type { CommandDispatch } from "./agent-backend.js";
+import type { BotCoreStreamEvent } from "./bot-core-engine.js";
+import type { BotManager } from "./bot-manager.js";
+import { localHostname } from "./sessions.js";
+
+type PromptCommand = Extract<RuntimeCommand, { type: "user_message" }>;
+type DeliveryMode = NonNullable<PromptCommand["delivery"]>;
+
+type QueuedMessage = {
+  id: string;
+  command: PromptCommand;
+  delivery: DeliveryMode;
+  internalPrompt?: string;
+};
+
+type QueueEvent = Extract<RuntimeEvent, { type: "message.queued" }>;
+
+type Receipt = {
+  fingerprint: string;
+  status: "pending" | "success" | "failure" | "cancelled";
+};
+
+type ActiveTurn = {
+  id: string;
+  startedAt: number;
+  user: ChatMessage;
+  assistant: ChatMessage;
+  commands: Set<string>;
+  stops: Set<string>;
+  stopping: boolean;
+  queued?: QueuedMessage;
+  tools: Map<string, ToolSummary>;
+};
+
+type ActiveBotSession = {
+  botId: string;
+  runtimeId: string;
+  manager: BotManager;
+  botName: string;
+  homeDir: string;
+  projectDirs: readonly string[];
+  hostname: string;
+  thinkingLevel: BotThinkingLevel;
+  modelInfo: { provider: string; id: string; name?: string } | null;
+  entries: RemoteSessionEntry[];
+  source: RecoverableSessionSource;
+  preparer: SessionSyncPreparer;
+  receipts: Map<string, Receipt>;
+  queue: QueuedMessage[];
+  deliveries: Map<string, QueueEvent>;
+  turn: ActiveTurn | undefined;
+  unsubscribeEngine: () => void;
+};
+
+export interface BotForemanBackendOptions {
+  hostId: string;
+  resolveBotManager: (botId: string) => Promise<BotManager | null>;
+  listBotManagers: () => Promise<readonly BotManager[]>;
+  onBotStateChanged?: (botId: string) => void;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+const NO_MODEL_REPLY =
+  "电脑端当前尚未配置可用的模型供应商凭据。请在电脑端 Orbis Host 的「供应商」页面启用任意模型供应商（如 Pi、Claude、Codex、DeepSeek、OpenCode 或 Kimi），即可直接对话调度；顶部工作台的零 Token 旁路跟踪与审批功能当前仍可正常使用。";
+
+function appendEntry(entries: RemoteSessionEntry[], message: ChatMessage): string {
+  const entryId = `bot-entry:${entries.length + 1}:${message.messageId.slice(0, 12)}`;
+  entries.push({
+    entryId,
+    parentId: entries.at(-1)?.entryId ?? null,
+    type: "message",
+    timestamp: new Date(message.timestamp).toISOString(),
+    data: { message },
+  });
+  return entryId;
+}
+
+function addAssistantDelta(message: ChatMessage, type: "text" | "thinking", delta: string): number {
+  const last = message.content.at(-1);
+  if (last?.type === type) {
+    last.text += delta;
+    return message.content.length - 1;
+  }
+  message.content.push({ type, text: delta });
+  return message.content.length - 1;
+}
+
+async function loadImageAttachments(paths: readonly string[] | undefined): Promise<{
+  images: ImageContent[];
+  nonImagePaths: string[];
+}> {
+  const images: ImageContent[] = [];
+  const nonImagePaths: string[] = [];
+  if (!paths || paths.length === 0) return { images, nonImagePaths };
+  for (const rawPath of paths) {
+    const ext = extname(rawPath).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (!mimeType || !isAbsolute(rawPath)) {
+      nonImagePaths.push(rawPath);
+      continue;
+    }
+    try {
+      const buf = await readFile(rawPath);
+      if (buf.byteLength > 0 && buf.byteLength <= 15 * 1024 * 1024) {
+        images.push({
+          type: "image",
+          data: buf.toString("base64"),
+          mimeType,
+        });
+      } else {
+        nonImagePaths.push(rawPath);
+      }
+    } catch {
+      nonImagePaths.push(rawPath);
+    }
+  }
+  return { images, nonImagePaths };
+}
+
+/**
+ * ADR-0107: Dedicated in-process AgentBackend hosting Orbis Bot sessions (`orbis-bot` and `orbis-bot:<botId>`)
+ * directly on Pi Core (`BotCoreEngine`) without spawning external CLI processes.
+ */
+export class BotForemanBackend {
+  readonly kind = "pi" as const;
+  readonly #options: BotForemanBackendOptions;
+  readonly #active = new Map<string, ActiveBotSession>();
+  readonly #ensuring = new Map<string, Promise<{ runtimeId: string; sessionId: string } | null>>();
+  #sink: (event: RuntimeEvent, runtimeId: string) => void = () => {};
+  #stopped = false;
+
+  onMetadataChange?: (metadata: RuntimeMetadata) => void;
+  onOffline?: (metadata: RuntimeMetadata, reason: string) => void;
+
+  constructor(options: BotForemanBackendOptions) {
+    this.#options = options;
+  }
+
+  isReady(): boolean {
+    return !this.#stopped;
+  }
+
+  ownsRuntime(runtimeId: string): boolean {
+    return isBotRuntimeId(runtimeId);
+  }
+
+  setEventSink(sink: (event: RuntimeEvent, runtimeId: string) => void): void {
+    this.#sink = sink;
+  }
+
+  directoryEntries(): RuntimeMetadata[] {
+    if (this.#stopped) return [];
+    return [...this.#active.values()].map((s) => this.#metadata(s));
+  }
+
+  runtimeStatus(runtimeId: string | null): BotStatus {
+    if (!runtimeId) return "offline";
+    const session = this.#active.get(runtimeId);
+    if (!session) return "offline";
+    return session.turn ? "running" : "idle";
+  }
+
+  async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
+    if (runtimeId !== sessionId) return undefined;
+    return this.#active.get(runtimeId)?.source.entry(entryId);
+  }
+
+  syncNotifications(runtimeId: string): void {
+    const session = this.#active.get(runtimeId);
+    if (session) {
+      this.#send(session, { type: "interaction.snapshot", requests: [] });
+    }
+  }
+
+  announce(runtimeId?: string): void {
+    if (this.#stopped) return;
+    const targets =
+      runtimeId === undefined
+        ? [...this.#active.values()]
+        : this.#active.has(runtimeId)
+          ? [this.#active.get(runtimeId)!]
+          : [];
+    for (const session of targets) {
+      void this.#emitCapabilities(session);
+      this.#send(session, {
+        type: "delivery.snapshot",
+        items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({
+          queueId,
+          text,
+          delivery,
+          state,
+          ...(error ? { error } : {}),
+        })),
+        complete: true,
+      });
+      this.#send(session, { type: "interaction.snapshot", requests: [] });
+    }
+  }
+
+  async warmupAllEnabled(): Promise<void> {
+    if (this.#stopped) return;
+    const managers = await this.#options.listBotManagers();
+    await Promise.all(
+      managers.map(async (manager) => {
+        const enabled = await manager.isEnabled();
+        if (enabled) {
+          await this.ensureBotOnline(manager.botId).catch(() => null);
+        }
+      }),
+    );
+  }
+
+  async ensureBotOnline(botId?: string | null): Promise<{ runtimeId: string; sessionId: string } | null> {
+    if (this.#stopped) return null;
+    const normalizedId = botId?.trim() || ORBIS_DEFAULT_BOT_ID;
+    const runtimeId = botRuntimeId(normalizedId);
+    const existing = this.#active.get(runtimeId);
+    if (existing) {
+      return { runtimeId, sessionId: runtimeId };
+    }
+    const pending = this.#ensuring.get(runtimeId);
+    if (pending) return pending;
+
+    const work = (async (): Promise<{ runtimeId: string; sessionId: string } | null> => {
+      const manager = await this.#options.resolveBotManager(normalizedId);
+      if (!manager) return null;
+      const config = await manager.readIdentityConfig();
+      if (!config.enabled) return null;
+      await manager.ensureHome();
+
+      const engine = manager.coreEngine;
+      await engine.probeModel(config.modelId).catch(() => null);
+      const restored = await engine.readPersistedTranscript();
+
+      const entries: RemoteSessionEntry[] = [];
+      let index = 0;
+      for (const msg of restored) {
+        index += 1;
+        const content: ChatMessage["content"] = [];
+        if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
+        if (msg.text) content.push({ type: "text", text: msg.text });
+        if (content.length === 0) continue;
+        appendEntry(entries, {
+          messageId: `bot-restored:${normalizedId}:${index}`,
+          role: msg.role,
+          content,
+          timestamp: msg.timestamp,
+        });
+      }
+
+      const source = new RecoverableSessionSource(runtimeId, (event) => this.#sink(event, runtimeId), {
+        coalesceMs: 40,
+      });
+      const session: ActiveBotSession = {
+        botId: normalizedId,
+        runtimeId,
+        manager,
+        botName: config.name,
+        homeDir: manager.homeDir,
+        projectDirs: config.projectDirs,
+        hostname: localHostname(),
+        thinkingLevel: config.thinkingLevel,
+        modelInfo: engine.getActiveModelInfo(),
+        entries,
+        source,
+        preparer: new SessionSyncPreparer(),
+        receipts: new Map(),
+        queue: [],
+        deliveries: new Map(),
+        turn: undefined,
+        unsubscribeEngine: () => {},
+      };
+
+      session.unsubscribeEngine = engine.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      this.#active.set(runtimeId, session);
+      source.transaction(() => {
+        source.reconcile(entries, entries.at(-1)?.entryId ?? null);
+        source.setAvailability(true, true);
+      });
+      this.#publishMetadata(session);
+      this.announce(runtimeId);
+      return { runtimeId, sessionId: runtimeId };
+    })().finally(() => {
+      this.#ensuring.delete(runtimeId);
+    });
+
+    this.#ensuring.set(runtimeId, work);
+    return work;
+  }
+
+  projectDirsOf(runtimeId: string): readonly string[] {
+    return this.#active.get(runtimeId)?.projectDirs ?? [];
+  }
+
+  async refreshAllBots(): Promise<void> {
+    if (this.#stopped) return;
+    const managers = await this.#options.listBotManagers().catch(() => []);
+    const botIds = new Set<string>(managers.map((m) => m.botId));
+    for (const session of this.#active.values()) botIds.add(session.botId);
+    for (const botId of botIds) {
+      await this.refreshBotMetadata(botId).catch(() => undefined);
+      this.#options.onBotStateChanged?.(botId);
+    }
+  }
+
+  async refreshBotMetadata(botId: string): Promise<void> {
+    const runtimeId = botRuntimeId(botId);
+    const session = this.#active.get(runtimeId);
+    const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
+    if (!manager) return;
+    const config = await manager.readIdentityConfig();
+    if (!config.enabled) {
+      await this.takeBotOffline(botId, "bot_disabled");
+      return;
+    }
+    if (!session) {
+      await this.ensureBotOnline(botId);
+      return;
+    }
+    await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
+    await manager.coreEngine.probeModel(config.modelId).catch(() => null);
+    session.botName = config.name;
+    session.projectDirs = config.projectDirs;
+    session.thinkingLevel = config.thinkingLevel;
+    session.modelInfo = manager.coreEngine.getActiveModelInfo();
+    this.#publishMetadata(session);
+    void this.#emitCapabilities(session);
+  }
+
+  async resetBotSession(botId: string): Promise<void> {
+    const runtimeId = botRuntimeId(botId);
+    const session = this.#active.get(runtimeId);
+    const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
+    if (session?.turn) {
+      session.turn.stopping = true;
+      await session.manager.coreEngine.abort();
+      this.#finishTurn(session, "cancelled");
+    }
+    if (session) {
+      this.#declineQueue(session);
+    }
+    await manager?.coreEngine.resetSession();
+    if (session) {
+      session.entries = [];
+      session.receipts.clear();
+      session.deliveries.clear();
+      session.source.transaction(() => {
+        session.source.reconcile([], null);
+        session.source.setAvailability(true, true);
+      });
+      session.source.flushPending();
+      this.#publishMetadata(session);
+    }
+  }
+
+  async takeBotOffline(botId: string, reason = "bot_offline"): Promise<void> {
+    const runtimeId = botRuntimeId(botId);
+    const session = this.#active.get(runtimeId);
+    if (!session) return;
+    session.unsubscribeEngine();
+    if (session.turn) {
+      session.turn.stopping = true;
+      await session.manager.coreEngine.abort();
+      this.#finishTurn(session, "cancelled");
+    }
+    this.#declineQueue(session);
+    session.source.flushPending();
+    this.#active.delete(runtimeId);
+    this.onOffline?.(this.#metadata(session), reason);
+  }
+
+  async submitPrompt(
+    botId: string,
+    promptText: string,
+    options?: { displayText?: string; delivery?: DeliveryMode },
+  ): Promise<boolean> {
+    const online = await this.ensureBotOnline(botId);
+    if (!online) return false;
+    const session = this.#active.get(online.runtimeId);
+    if (!session) return false;
+    const visibleText = (options?.displayText ?? promptText).trim();
+    if (!visibleText) return false;
+
+    const syntheticCommand: PromptCommand = {
+      type: "user_message",
+      text: visibleText,
+      messageId: `bot-prompt:${randomUUID()}`,
+      ...(options?.delivery ? { delivery: options.delivery } : {}),
+    };
+
+    if (session.turn || session.queue.length > 0) {
+      const item: QueuedMessage = {
+        id: syntheticCommand.messageId!,
+        command: syntheticCommand,
+        delivery: options?.delivery ?? "followUp",
+        ...(options?.displayText ? { internalPrompt: promptText } : {}),
+      };
+      if (item.delivery === "steer") {
+        if (session.turn) session.turn.stopping = true;
+        void session.manager.coreEngine.abort();
+        session.queue.unshift(item);
+      } else {
+        session.queue.push(item);
+      }
+      this.#recordDelivery(session, item, "accepted");
+      return true;
+    }
+
+    void this.#runTurn(
+      session,
+      syntheticCommand.messageId!,
+      syntheticCommand,
+      undefined,
+      undefined,
+      options?.displayText ? promptText : undefined,
+    );
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    const ids = [...this.#active.values()].map((s) => s.botId);
+    for (const botId of ids) {
+      await this.takeBotOffline(botId, "host_stopping");
+    }
+  }
+
+  dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
+    if (this.#stopped || !isBotRuntimeId(runtimeId)) return "offline";
+    const session = this.#active.get(runtimeId);
+    if (!session) {
+      const botId = parseBotIdFromRuntimeId(runtimeId) ?? ORBIS_DEFAULT_BOT_ID;
+      void this.ensureBotOnline(botId).then((online) => {
+        const readySession = online ? this.#active.get(online.runtimeId) : undefined;
+        if (!readySession) {
+          this.#sink({ type: "command.result", commandId, ok: false, status: "failure", error: "bot_offline" }, runtimeId);
+          return;
+        }
+        this.dispatchCommand(runtimeId, commandId, command);
+      });
+      return "handled";
+    }
+
+    switch (command.type) {
+      case "session.sync": {
+        if (command.sessionId !== runtimeId) {
+          this.#result(session, commandId, "failure", "session_mismatch");
+          break;
+        }
+        session.source.flushPending();
+        this.#send(
+          session,
+          session.preparer.select({
+            entries: session.entries,
+            sessionId: runtimeId,
+            leafId: session.entries.at(-1)?.entryId ?? null,
+            request: command,
+            source: session.source.published(),
+          }),
+        );
+        void this.#emitCapabilities(session);
+        this.#send(session, {
+          type: "delivery.snapshot",
+          items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({
+            queueId,
+            text,
+            delivery,
+            state,
+            ...(error ? { error } : {}),
+          })),
+          complete: true,
+        });
+        this.syncNotifications(runtimeId);
+        this.#result(session, commandId, "success");
+        break;
+      }
+
+      case "user_message": {
+        this.#handleUserMessage(session, commandId, command);
+        break;
+      }
+
+      case "user_message.cancel": {
+        const idx = session.queue.findIndex((item) => item.id === command.messageId);
+        const removed = idx < 0 ? undefined : session.queue.splice(idx, 1)[0];
+        if (!removed) {
+          this.#result(session, commandId, "not_cancelable");
+          break;
+        }
+        const receipt = session.receipts.get(removed.id);
+        if (receipt) receipt.status = "cancelled";
+        this.#recordDelivery(session, removed, "cancelled");
+        this.#result(session, commandId, "cancelled");
+        break;
+      }
+
+      case "stop": {
+        if (!session.turn) {
+          this.#result(session, commandId, "not_cancelable");
+        } else {
+          session.turn.stopping = true;
+          session.turn.stops.add(commandId);
+          this.#result(session, commandId, "pending");
+          void session.manager.coreEngine.abort();
+        }
+        break;
+      }
+
+      case "slash.execute": {
+        if (command.name === "thinking") {
+          const level = command.args.trim() as BotThinkingLevel;
+          if (!["off", "minimal", "low", "medium", "high", "xhigh"].includes(level)) {
+            this.#result(session, commandId, "failure", "invalid_thinking_level");
+            break;
+          }
+          void session.manager
+            .configure({ thinkingLevel: level })
+            .then(async () => {
+              await this.refreshBotMetadata(session.botId);
+              this.#result(session, commandId, "success");
+            })
+            .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+          break;
+        }
+        if (command.name === "model") {
+          const rawArg = command.args.trim();
+          if (!rawArg) {
+            this.#result(session, commandId, "failure", "missing_model_id");
+            break;
+          }
+          const modelId = rawArg === "auto" || rawArg === "__auto__" ? null : rawArg;
+          void session.manager
+            .configure({ modelId })
+            .then(async () => {
+              await this.refreshBotMetadata(session.botId);
+              this.#result(session, commandId, "success");
+            })
+            .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+          break;
+        }
+        return "unsupported";
+      }
+
+      default:
+        return "unsupported";
+    }
+    return "handled";
+  }
+
+  #handleUserMessage(session: ActiveBotSession, commandId: string, command: PromptCommand): void {
+    if (!command.text.trim()) {
+      this.#result(session, commandId, "failure", "empty_message");
+      return;
+    }
+    const userId = command.messageId ?? randomUUID();
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify([command.text, command.attachments ?? [], command.delivery ?? null]))
+      .digest("base64url");
+    const previous = session.receipts.get(userId);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) {
+        this.#result(session, commandId, "message_id_conflict");
+        return;
+      }
+      const delivery = session.deliveries.get(userId);
+      if (delivery?.state === "accepted") {
+        this.#send(session, delivery);
+        this.#result(session, commandId, "success");
+        return;
+      }
+      if (previous.status === "pending" && session.turn?.user.messageId === userId) {
+        session.turn.commands.add(commandId);
+      }
+      this.#result(session, commandId, previous.status === "success" ? "already_delivered" : previous.status);
+      return;
+    }
+
+    if (!command.delivery && (session.turn || session.queue.length > 0)) {
+      this.#result(session, commandId, "failure", "runtime_busy");
+      return;
+    }
+
+    session.receipts.set(userId, { fingerprint, status: "pending" });
+    if (session.receipts.size > 1024) {
+      const oldest = session.receipts.keys().next().value;
+      if (oldest) session.receipts.delete(oldest);
+    }
+
+    if (command.delivery && (session.turn || session.queue.length > 0)) {
+      const item: QueuedMessage = { id: userId, command, delivery: command.delivery };
+      if (command.delivery === "steer") {
+        if (session.turn) session.turn.stopping = true;
+        void session.manager.coreEngine.abort();
+        session.queue.unshift(item);
+      } else {
+        session.queue.push(item);
+      }
+      this.#recordDelivery(session, item, "accepted");
+      this.#result(session, commandId, "success");
+      return;
+    }
+
+    void this.#runTurn(session, userId, command, commandId);
+  }
+
+  async #runTurn(
+    session: ActiveBotSession,
+    userId: string,
+    command: PromptCommand,
+    commandId?: string,
+    queued?: QueuedMessage,
+    internalPromptOverride?: string,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const isInternalSystemWake = /^\[Orbis Bot\b/.test((internalPromptOverride ?? command.text).trim()) && !commandId;
+    const userMessage: ChatMessage = {
+      messageId: userId,
+      ...(command.messageId ? { clientMessageId: command.messageId } : {}),
+      role: "user",
+      content: isInternalSystemWake ? [] : [{ type: "text", text: command.text }],
+      timestamp: startedAt,
+    };
+    const assistantMessage: ChatMessage = {
+      messageId: randomUUID(),
+      role: "assistant",
+      content: [],
+      timestamp: startedAt,
+    };
+    const turn: ActiveTurn = {
+      id: randomUUID(),
+      startedAt,
+      user: userMessage,
+      assistant: assistantMessage,
+      commands: new Set(commandId ? [commandId] : []),
+      stops: new Set(),
+      stopping: false,
+      ...(queued ? { queued } : {}),
+      tools: new Map(),
+    };
+    session.turn = turn;
+
+    if (commandId) this.#result(session, commandId, "pending");
+    if (!isInternalSystemWake) this.#upsertLiveMessage(session, turn.user);
+    const startedEvent: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt };
+    session.source.observe(startedEvent);
+    this.#send(session, startedEvent);
+    this.#publishMetadata(session);
+    this.#options.onBotStateChanged?.(session.botId);
+
+    if (!isInternalSystemWake) session.manager.recordOwnerPrompt(command.text);
+
+    let receiptStatus: Receipt["status"] = "success";
+    try {
+      const { images, nonImagePaths } = await loadImageAttachments(command.attachments);
+      const allPaths = command.attachments ?? [];
+      const basePrompt = internalPromptOverride ?? command.text;
+      const promptWithAttachments =
+        allPaths.length > 0
+          ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
+          : basePrompt;
+
+      const config = await session.manager.readIdentityConfig();
+      await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
+      const res = await session.manager.coreEngine.prompt(
+        promptWithAttachments,
+        images.length > 0 ? images : undefined,
+      );
+
+      session.modelInfo = session.manager.coreEngine.getActiveModelInfo();
+      session.thinkingLevel = config.thinkingLevel;
+
+      if (res.outcome === "aborted" || turn.stopping) {
+        receiptStatus = "cancelled";
+      } else if (!res.ok) {
+        const fallbackReply =
+          res.errorMessage === "no_configured_model_credentials"
+            ? NO_MODEL_REPLY
+            : `模型调用未能完成：${res.errorMessage ?? "未知错误"}`;
+        if (turn.assistant.content.length === 0) {
+          this.#appendAssistantChunk(session, turn, "text", fallbackReply);
+        }
+        receiptStatus = res.errorMessage === "no_configured_model_credentials" ? "success" : "failure";
+      } else {
+        if (turn.assistant.content.length === 0 && res.text.trim()) {
+          this.#appendAssistantChunk(session, turn, "text", res.text);
+        }
+        receiptStatus = "success";
+      }
+    } catch (error) {
+      if (turn.assistant.content.length === 0 && !turn.stopping) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.#appendAssistantChunk(session, turn, "text", `模型执行异常：${detail}`);
+      }
+      receiptStatus = turn.stopping ? "cancelled" : "failure";
+    }
+
+    if (session.turn === turn) {
+      this.#finishTurn(session, receiptStatus);
+    }
+  }
+
+  #handleEngineEvent(session: ActiveBotSession, event: BotCoreStreamEvent): void {
+    const turn = session.turn;
+    if (!turn) return;
+    if (event.type === "text_delta" && event.delta) {
+      this.#appendAssistantChunk(session, turn, "text", event.delta);
+    } else if (event.type === "thinking_delta" && event.delta) {
+      this.#appendAssistantChunk(session, turn, "thinking", event.delta);
+    } else if (event.type === "tool_start") {
+      const wireId = `bot-tool:${createHash("sha256")
+        .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
+        .digest("hex")
+        .slice(0, 32)}`;
+      const summary = createToolSummary({
+        tool: {
+          agent: { hostId: this.#options.hostId, agentKind: "pi", sessionId: session.runtimeId },
+          toolCallId: wireId,
+        },
+        toolName: event.toolName,
+        phase: "running",
+        turnId: turn.id,
+        order: turn.tools.size,
+        contents: [],
+      });
+      turn.tools.set(event.toolCallId, summary);
+      const toolMsg: ChatMessage = {
+        messageId: wireId,
+        role: "tool",
+        timestamp: Date.now(),
+        content: [],
+        toolSummary: summary,
+      };
+      session.source.upsertMessage({ message: toolMsg, finished: false, contentComplete: false });
+    } else if (event.type === "tool_end") {
+      const prev = turn.tools.get(event.toolCallId);
+      const wireId =
+        prev?.tool.toolCallId ??
+        `bot-tool:${createHash("sha256")
+          .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
+          .digest("hex")
+          .slice(0, 32)}`;
+      const summary = createToolSummary({
+        tool: {
+          agent: { hostId: this.#options.hostId, agentKind: "pi", sessionId: session.runtimeId },
+          toolCallId: wireId,
+        },
+        toolName: event.toolName || prev?.toolName || "bot_tool",
+        phase: "finished",
+        turnId: turn.id,
+        order: prev?.order ?? turn.tools.size,
+        contents: [],
+        isError: event.isError,
+      });
+      turn.tools.set(event.toolCallId, summary);
+      const toolMsg: ChatMessage = {
+        messageId: wireId,
+        role: "tool",
+        timestamp: Date.now(),
+        content: [],
+        toolSummary: summary,
+      };
+      session.source.upsertMessage({ message: toolMsg, finished: true, contentComplete: true });
+    }
+  }
+
+  #appendAssistantChunk(
+    session: ActiveBotSession,
+    turn: ActiveTurn,
+    type: "text" | "thinking",
+    delta: string,
+  ): void {
+    if (!delta) return;
+    if (turn.assistant.content.length === 0) {
+      this.#send(session, {
+        type: "message.started",
+        message: { ...turn.assistant, content: [] },
+      });
+    }
+    const index = addAssistantDelta(turn.assistant, type, delta);
+    this.#send(session, {
+      type: "message.delta",
+      messageId: turn.assistant.messageId,
+      contentType: type,
+      contentIndex: index,
+      delta,
+    });
+    this.#upsertLiveMessage(session, turn.assistant);
+  }
+
+  #upsertLiveMessage(session: ActiveBotSession, message: ChatMessage): void {
+    session.source.upsertMessage({
+      message: { ...message, content: message.content.map((b) => ({ ...b })) },
+      finished: false,
+      contentComplete: false,
+    });
+  }
+
+  #finishTurn(session: ActiveBotSession, status: Receipt["status"]): void {
+    const turn = session.turn;
+    if (!turn) return;
+    const receipt = session.receipts.get(turn.user.messageId);
+    if (receipt) receipt.status = status;
+
+    for (const cmdId of turn.commands) {
+      this.#result(session, cmdId, status, status === "failure" ? "Bot 回合未能完成" : undefined);
+    }
+
+    const persistedMessages: { messageId: string; entryId: string }[] = [];
+    const keepMessages =
+      status === "success" ||
+      (status === "cancelled" && turn.assistant.content.length > 0) ||
+      turn.assistant.content.length > 0;
+
+    if (turn.queued) {
+      this.#recordDelivery(
+        session,
+        turn.queued,
+        keepMessages ? "delivered" : status === "cancelled" ? "cancelled" : "rejected",
+      );
+    }
+
+    if (keepMessages) {
+      if (turn.user.content.length > 0) {
+        persistedMessages.push({
+          messageId: turn.user.messageId,
+          entryId: appendEntry(session.entries, turn.user),
+        });
+        this.#send(session, { type: "message.finished", message: turn.user });
+      }
+      for (const toolSummary of turn.tools.values()) {
+        session.source.discardLiveMessage(toolSummary.tool.toolCallId);
+        if (toolSummary.phase === "finished") {
+          const toolMessage: ChatMessage = {
+            messageId: toolSummary.tool.toolCallId,
+            role: "tool",
+            timestamp: Date.now(),
+            content: [],
+            toolSummary,
+          };
+          persistedMessages.push({
+            messageId: toolMessage.messageId,
+            entryId: appendEntry(session.entries, toolMessage),
+          });
+        }
+      }
+      if (turn.assistant.content.length > 0) {
+        persistedMessages.push({
+          messageId: turn.assistant.messageId,
+          entryId: appendEntry(session.entries, turn.assistant),
+        });
+        this.#send(session, { type: "message.finished", message: turn.assistant });
+      }
+    } else {
+      for (const toolSummary of turn.tools.values()) {
+        session.source.discardLiveMessage(toolSummary.tool.toolCallId);
+      }
+    }
+
+    session.turn = undefined;
+    const finishedEvent: RuntimeEvent = {
+      type: "turn.finished",
+      turnId: turn.id,
+      startedAt: turn.startedAt,
+      durationMs: Math.max(0, Date.now() - turn.startedAt),
+      outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+      persistedMessages,
+    };
+    this.#send(session, finishedEvent);
+    session.source.transaction(() => {
+      session.source.observe(finishedEvent);
+      session.source.discardLiveMessage(turn.user.messageId);
+      session.source.discardLiveMessage(turn.assistant.messageId);
+      session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null, persistedMessages);
+    });
+
+    for (const stopId of turn.stops) {
+      this.#result(session, stopId, status === "cancelled" ? "success" : "not_cancelable");
+    }
+
+    if (!this.#stopped && this.#active.get(session.runtimeId) === session) {
+      this.#publishMetadata(session);
+    }
+    this.#options.onBotStateChanged?.(session.botId);
+
+    queueMicrotask(() => {
+      if (this.#stopped || session.turn || this.#active.get(session.runtimeId) !== session) return;
+      const nextItem = session.queue.shift();
+      if (nextItem) {
+        void this.#runTurn(
+          session,
+          nextItem.id,
+          nextItem.command,
+          undefined,
+          nextItem,
+          nextItem.internalPrompt,
+        );
+      } else {
+        void session.manager.drainPendingNotices();
+      }
+    });
+  }
+
+  #recordDelivery(
+    session: ActiveBotSession,
+    item: QueuedMessage,
+    state: QueueEvent["state"],
+    error?: string,
+  ): void {
+    const ev: QueueEvent = {
+      type: "message.queued",
+      queueId: item.id,
+      text: item.command.text.slice(0, 4096),
+      delivery: item.delivery,
+      state,
+      ...(error ? { error } : {}),
+    };
+    session.deliveries.set(item.id, ev);
+    if (session.deliveries.size > 96) {
+      const oldest = session.deliveries.keys().next().value;
+      if (oldest) session.deliveries.delete(oldest);
+    }
+    this.#send(session, ev);
+  }
+
+  #declineQueue(session: ActiveBotSession): void {
+    for (const item of session.queue.splice(0)) {
+      const receipt = session.receipts.get(item.id);
+      if (receipt) receipt.status = "failure";
+      this.#recordDelivery(session, item, "rejected", "Bot 会话已重置或离线");
+    }
+  }
+
+  async #emitCapabilities(session: ActiveBotSession): Promise<void> {
+    const candidates = await session.manager.modelResolver.listCandidates();
+    const commands: RuntimeSlashCommand[] = [
+      {
+        name: "thinking",
+        description: "切换 Bot 推理深度",
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: true,
+          options: [
+            { value: "off", label: "关闭思考 (off)" },
+            { value: "low", label: "轻量思考 (low)" },
+            { value: "medium", label: "均衡思考 (medium)" },
+            { value: "high", label: "深度思考 (high)" },
+          ],
+        },
+      },
+    ];
+    if (candidates.length > 0) {
+      commands.unshift({
+        name: "model",
+        description: "切换 Bot 所用模型",
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: true,
+          options: [
+            { value: "auto", label: "自动跟随默认供应商", description: "按已启用的默认供应商自动选择" },
+            ...candidates.slice(0, 63).map((c) => ({
+              value: `${c.provider}/${c.id}`,
+              label: c.label,
+              description: c.providerLabel,
+            })),
+          ],
+        },
+      });
+    }
+    this.#send(session, { type: "runtime.capabilities", capabilities: { commands } });
+  }
+
+  #metadata(session: ActiveBotSession): RuntimeMetadata {
+    return {
+      runtimeId: session.runtimeId,
+      sessionId: session.runtimeId,
+      name: session.botName,
+      sessionName: session.botName,
+      cwd: session.homeDir,
+      hostname: session.hostname,
+      status: session.turn ? "running" : "idle",
+      sessionGraphSync: true,
+      sessionLeafId: session.entries.at(-1)?.entryId ?? null,
+      thinkingLevel: session.thinkingLevel,
+      ...(session.modelInfo ? { model: session.modelInfo } : {}),
+      currentTurnConfigurationSupported: false,
+      steerSupported: true,
+      botRole: "foreman",
+    };
+  }
+
+  #publishMetadata(session: ActiveBotSession): void {
+    this.onMetadataChange?.(this.#metadata(session));
+  }
+
+  #send(session: ActiveBotSession, event: RuntimeEvent): void {
+    this.#sink(event, session.runtimeId);
+  }
+
+  #result(
+    session: ActiveBotSession,
+    commandId: string,
+    status: Receipt["status"] | "not_cancelable" | "message_id_conflict" | "already_delivered",
+    error?: string,
+  ): void {
+    this.#send(session, {
+      type: "command.result",
+      commandId,
+      status,
+      ok: ["pending", "success", "cancelled", "already_delivered"].includes(status),
+      ...(error ? { error } : {}),
+    });
+  }
+}

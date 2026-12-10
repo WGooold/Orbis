@@ -122,6 +122,7 @@ data class RuntimeSummary(
     val compactionPhase: String? = null,
     val backgroundTasks: BackgroundTaskInventory? = null,
     val codexCatalogId: String? = null,
+    val botRole: String? = null,
 ) {
     val directorySessionId: String? get() = codexCatalogId ?: sessionId
     val presentationStatus: String
@@ -729,6 +730,7 @@ data class RemoteState(
     val e2eReady: Boolean = false,
     val supportsHostBot: Boolean = false,
     val botSnapshot: HostBotSnapshotUi? = null,
+    val botSnapshotsById: Map<String, HostBotSnapshotUi> = emptyMap(),
     val botBusy: Boolean = false,
     val botError: String? = null,
     val supportsHostResources: Boolean = false,

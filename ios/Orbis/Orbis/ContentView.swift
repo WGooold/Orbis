@@ -171,8 +171,8 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty,
-                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == .chat && !facts.pairings.isEmpty && !facts.pairing,
+                                        hasHost: !facts.pairings.isEmpty && !effectiveBotMode,
+                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == .chat && !effectiveBotMode && !facts.pairings.isEmpty && !facts.pairing,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
@@ -277,8 +277,12 @@ private struct NavigationRoot: View, Equatable {
                 }
             }
         }
-        .onChange(of: showBotTab) { _, shown in
-            if !shown && rootTab == .bot {
+        .onChange(of: effectiveBotMode, initial: true) { wasBotMode, botMode in
+            if botMode {
+                if rootTab == .chat && navigation.pages.isEmpty {
+                    selectRoot(.bot)
+                }
+            } else if (wasBotMode || !showBotTab) && rootTab == .bot {
                 selectRoot(.chat)
             }
         }
@@ -315,8 +319,14 @@ private struct NavigationRoot: View, Equatable {
             guard let target else { return }
             LiveActivityCoordinator.shared.navigation.send(nil)
             guard store.pairings.contains(where: { $0.hostId == target.hostId }) else { return }
-            rootTab = .chat; displayedRoot = .chat
-            navigation.replace(with: target.runtimeId == nil ? [] : [.chat])
+            if effectiveBotMode {
+                store.connect(hostId: target.hostId)
+                selectRoot(.bot)
+                navigation.replace(with: [])
+            } else {
+                rootTab = .chat; displayedRoot = .chat
+                navigation.replace(with: target.runtimeId == nil ? [] : [.chat])
+            }
         }
         .onReceive(ReplyCompletionNotifications.remoteOpens.publisher) { target in
             guard let target else { return }
@@ -328,12 +338,17 @@ private struct NavigationRoot: View, Equatable {
                 confirmed: connection?.connection == .secured && connection?.homeRuntimesUpdating == false) else { return }
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             store.connect(hostId: target.hostId)
-            rootTab = .chat; displayedRoot = .chat
-            switch destination {
-            case .home: navigation.replace(with: [])
-            case .runtime(let runtimeId):
-                store.selectRuntime(hostId: target.hostId, runtimeId: runtimeId)
-                navigation.replace(with: [.chat])
+            if effectiveBotMode {
+                selectRoot(.bot)
+                navigation.replace(with: [])
+            } else {
+                rootTab = .chat; displayedRoot = .chat
+                switch destination {
+                case .home: navigation.replace(with: [])
+                case .runtime(let runtimeId):
+                    store.selectRuntime(hostId: target.hostId, runtimeId: runtimeId)
+                    navigation.replace(with: [.chat])
+                }
             }
         }
         .task(id: scenePhase) {
@@ -398,21 +413,47 @@ private struct NavigationRoot: View, Equatable {
         return foldClosed || hasVerticalEdge
     }
 
+    private var hasPreviewOverride: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--preview-") }
+        #else
+        return false
+        #endif
+    }
+
     private var showBotTab: Bool {
         facts.supportsHostBot && facts.botSnapshot?.enabled != false
     }
 
+    private var effectiveBotMode: Bool {
+        let allowPreviewBot = ProcessInfo.processInfo.arguments.contains("--preview-host-bot")
+        guard allowPreviewBot || !hasPreviewOverride else { return false }
+        return resolveEffectiveBotMode(storedMode: OrbisAppModePreference.shared.mode.rawValue, supportsHostBot: facts.supportsHostBot, botSnapshot: facts.botSnapshot)
+    }
+
+    private var primaryHomeTab: RootTab {
+        effectiveBotMode ? .bot : .chat
+    }
+
     private var visibleRootTabs: [RootTab] {
-        showBotTab ? RootTab.allCases : [.chat, .providers, .settings]
+        effectiveBotMode ? [.bot, .providers, .settings] : (showBotTab ? [.chat, .bot, .providers, .settings] : [.chat, .providers, .settings])
     }
 
     private var activeBotMainRuntime: RuntimeSummary? {
-        store.runtimes.first { isBotMainRuntime($0, snapshot: facts.botSnapshot) }
+        resolveEffectiveBotRuntime(runtimes: store.runtimes, snapshot: facts.botSnapshot)
     }
 
     private var isEmbeddedBotSelection: Bool {
-        guard let botRt = activeBotMainRuntime else { return false }
-        return facts.selectedRuntimeId == botRt.runtimeId
+        if let botRt = activeBotMainRuntime, facts.selectedRuntimeId == botRt.runtimeId {
+            return true
+        }
+        if let rid = facts.selectedRuntimeId, (rid == "orbis-bot" || rid.hasPrefix("orbis-bot:")) {
+            return true
+        }
+        if let rt = store.selectedRuntime, isAnyBotMainRuntime(rt, snapshot: facts.botSnapshot) {
+            return true
+        }
+        return false
     }
 
     private var rootPages: some View {
@@ -426,7 +467,9 @@ private struct NavigationRoot: View, Equatable {
                 guard tab != rootTab else { return }
                 OrbisHaptics.selectionChanged(); selectRoot(tab)
             })) {
-                rootContent(.chat) { home }
+                if !effectiveBotMode {
+                    rootContent(.chat) { home }
+                }
                 if showBotTab {
                     rootContent(.bot) {
                         OrbisBotWorkspaceView(
@@ -434,12 +477,13 @@ private struct NavigationRoot: View, Equatable {
                             onHistory: { push(.history) },
                             onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
                             onOpenFilePreview: { id in push(.filePreview(id)) },
-                            onOpenWorkerItem: { item in openBotWorkerItem(item) }
+                            onOpenWorkerItem: { item in openBotWorkerItem(item) },
+                            onOpenDirectRuntime: { rt in openRuntime(rt) }
                         )
                     }
                 }
-                rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(.chat) }) }
-                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(.chat) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
+                rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(primaryHomeTab) }) }
+                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
             }
             .orbisConfigureVerticalTabBar()
             .frame(maxWidth: .infinity, maxHeight: .infinity)

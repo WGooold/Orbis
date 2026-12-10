@@ -7,31 +7,43 @@ Button {
     property bool primary: false
     property bool danger: false
     property bool loading: false
+    property bool compact: false
+    property bool pill: false
     property string symbol: ""
     property string mark: ""
     readonly property bool showsGlyph: mark.length > 0 || symbol.length > 0 || loading
+    readonly property int glyphSize: implicitHeight <= 34 ? 15 : 18
+    readonly property int glyphGap: showsGlyph ? (implicitHeight <= 34 ? 6 : 8) : 0
+    readonly property real leadingPad: showsGlyph
+        ? Theme.capsuleIconPadding(implicitHeight, glyphSize)
+        : Theme.capsuleTextPadding(implicitHeight)
+    readonly property real trailingPad: Theme.capsuleTextPadding(implicitHeight)
+    readonly property real naturalContentWidth: (showsGlyph ? glyphSize + glyphGap : 0) + caption.implicitWidth
     implicitHeight: Theme.controlHeight
-    implicitWidth: Math.max(100, contentItem.implicitWidth + 32)
+    implicitWidth: Math.max(compact ? 0 : 100, Math.ceil(naturalContentWidth + leadingPad + trailingPad))
     font.pixelSize: Theme.body
     font.weight: Font.DemiBold
     hoverEnabled: true
     Accessible.description: loading ? "处理中" : ""
     contentItem: Item {
-        // The glyph and the caption share one centered row: a button without an icon keeps
-        // no leading slot, and a button with one keeps both on the same optical center.
-        implicitWidth: row.implicitWidth
-        implicitHeight: Math.max(24, caption.implicitHeight)
+        // CAPSULE-OPTICAL-01: Dynamic Island optical alignment keeps icon concentric with the
+        // leading arc while giving the trailing text edge extra breathing room.
+        implicitWidth: button.naturalContentWidth
+        implicitHeight: Math.max(20, caption.implicitHeight)
+        clip: true
         scale: button.down ? 0.94 : 1
         opacity: button.down ? 0.82 : 1
         Behavior on scale { enabled: Theme.motionEnabled; NumberAnimation { duration: button.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
         Row {
             id: row
             anchors.centerIn: parent
-            spacing: button.showsGlyph ? 8 : 0
+            anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(button.height, button.showsGlyph, false)
+            spacing: button.glyphGap
             Item {
                 id: glyph
                 objectName: "actionButtonGlyph"
-                width: button.showsGlyph ? 18 : 0; height: 18
+                width: button.showsGlyph ? button.glyphSize : 0
+                height: button.glyphSize
                 anchors.verticalCenter: parent.verticalCenter
                 visible: button.showsGlyph
                 AgentMark {
@@ -43,7 +55,7 @@ Button {
                     name: button.symbol; color: caption.color
                 }
                 Loader {
-                    anchors.centerIn: parent; width: 18; height: 18
+                    anchors.centerIn: parent; width: button.glyphSize; height: button.glyphSize
                     active: button.loading
                     sourceComponent: Canvas {
                         id: loadingArc
@@ -75,7 +87,9 @@ Button {
                 id: caption
                 objectName: "actionButtonCaption"
                 anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, Math.max(0, button.width - button.leadingPad - button.trailingPad - (button.showsGlyph ? glyph.width + row.spacing : 0)))
                 text: button.text; font: button.font
+                elide: Text.ElideRight
                 horizontalAlignment: Text.AlignHCenter
                 color: !button.enabled && !button.loading ? Theme.inkFaint : button.danger ? Theme.danger : button.primary ? Theme.accent : Theme.ink
                 Accessible.ignored: true
@@ -84,6 +98,7 @@ Button {
     }
     background: Surface {
         anchors.fill: parent; anchors.margins: -12; margin: 12
+        cornerRadius: button.pill ? Math.round(button.height / 2) : Theme.radiusMd
         inset: button.down
         focused: button.activeFocus
         disabled: !button.enabled && !button.loading

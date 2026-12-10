@@ -62,8 +62,10 @@ ColumnLayout {
     }
 
     function resolvedAgentGroups() {
-        if (Array.isArray(snapshot.agents)) {
-            return snapshot.agents.slice()
+        if (snapshot.agents !== undefined && snapshot.agents !== null && typeof snapshot.agents.length === "number") {
+            var direct = []
+            for (var ai = 0; ai < snapshot.agents.length; ++ai) direct.push(snapshot.agents[ai])
+            return direct
         }
         // Fallback synthesis when connected to an older Host snapshot without `agents`.
         var byKind = ({})
@@ -96,12 +98,15 @@ ColumnLayout {
             var sessions = ws.sessions || []
             for (var s = 0; s < sessions.length; ++s) {
                 var sess = sessions[s]
-                var sk = String(sess.agentKind || "pi")
+                var rtId = String(sess.runtimeId || "")
+                var isBotRt = rtId === "orbis-bot" || rtId.indexOf("orbis-bot:") === 0
+                var sk = isBotRt ? "orbisBot" : String(sess.agentKind || "pi")
                 if (!byKind[sk]) {
                     byKind[sk] = {
                         id: "agent:" + sk,
-                        agentKind: sk,
-                        label: AgentCatalog.hostAgentName(sk),
+                        agentKind: isBotRt ? null : sk,
+                        label: isBotRt ? "Orbis Bot" : AgentCatalog.hostAgentName(sk),
+                        locality: isBotRt ? "local" : undefined,
                         isTerminalGroup: false,
                         cpuPercent: 0,
                         memoryBytes: 0,
@@ -621,8 +626,8 @@ ColumnLayout {
                                             Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
                                         }
                                         AgentMark {
-                                            visible: !modelData.isTerminalGroup && Boolean(modelData.agentKind)
-                                            kind: String(modelData.agentKind || "pi")
+                                            visible: !modelData.isTerminalGroup && (Boolean(modelData.agentKind) || modelData.id === "agent:orbisBot")
+                                            kind: modelData.id === "agent:orbisBot" ? "orbisBot" : String(modelData.agentKind || "pi")
                                             Layout.preferredWidth: 18; Layout.preferredHeight: 18
                                         }
                                         SymbolIcon {
@@ -634,6 +639,7 @@ ColumnLayout {
                                         ColumnLayout {
                                             Layout.fillWidth: true; spacing: 2
                                             Label {
+                                                objectName: "resource-group-label-" + String(modelData.id || "")
                                                 text: String(modelData.label || "")
                                                 font.pixelSize: Theme.body
                                                 font.weight: Font.DemiBold

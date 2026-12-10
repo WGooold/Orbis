@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
@@ -54,6 +55,7 @@ internal fun knownAgentBrand(kind: String?): AgentBrand? =
 /** Desktop entries are the app window on the computer; "headless" describes only terminal Agents (ADR-0022, ADR-0076). */
 internal fun ownsComputerWindow(kind: String?) = AgentCatalog.ownsComputerWindow(kind)
 internal val LocalAgentBrand = staticCompositionLocalOf { AgentBrand.Pi }
+internal val LocalBotChatIdentity = staticCompositionLocalOf<BotChatIdentity?> { null }
 
 @Composable
 internal fun AgentBrand.accent(): Color =
@@ -103,6 +105,25 @@ internal fun AgentEmblem(brand: AgentBrand, size: Dp = 40.dp) {
 
 @Composable
 internal fun AgentLabel(brand: AgentBrand, modifier: Modifier = Modifier, suffix: String? = null) {
+    val botIdentity = LocalBotChatIdentity.current
+    if (botIdentity != null) {
+        val accent = LocalOrbisPalette.current.accent
+        Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OrbisBotCharacterAvatar(
+                avatarId = botIdentity.avatarId,
+                size = 20.dp,
+                modifier = Modifier
+                    .orbisIconBaseline(MaterialTheme.typography.labelMedium.fontSize)
+                    .testTag("bot-chat-identity-avatar"),
+            )
+            Text(
+                if (suffix == null) botIdentity.name else L10n.tr("{0}，{1}", botIdentity.name, suffix),
+                color = accent,
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+        return
+    }
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         AgentIcon(brand, Modifier.size(16.dp).orbisIconBaseline(MaterialTheme.typography.labelMedium.fontSize))
         Text(

@@ -7,6 +7,7 @@ import * as zlib from "node:zlib";
 import { estimateTokenCost, lookupModelPricing } from "./token-usage-pricing.js";
 
 export const SUPPORTED_USAGE_AGENTS = [
+  "orbisBot",
   "claude",
   "codex",
   "pi",
@@ -22,6 +23,8 @@ export type SupportedUsageAgent = (typeof SUPPORTED_USAGE_AGENTS)[number];
 export type TokenUsageRange = "today" | "24h" | "7d" | "14d" | "30d" | "all";
 
 export interface TokenUsageSourceRoots {
+  botStateDir?: string;
+  botDirs?: string[];
   claudeDir?: string;
   codexDir?: string;
   piDir?: string;
@@ -852,7 +855,13 @@ function parseCodexFile(text: string, filePath: string, fallbackMs: number): Par
   return records;
 }
 
-function parsePiLines(text: string, filePath: string, fallbackMs: number, startOffset: number): ParsedUsageRecord[] {
+function parsePiLines(
+  text: string,
+  filePath: string,
+  fallbackMs: number,
+  startOffset: number,
+  agentKind: "pi" | "orbisBot" = "pi",
+): ParsedUsageRecord[] {
   const records: ParsedUsageRecord[] = [];
   const fileKey = sha1Hex(filePath);
   const sessionId = basename(filePath, ".jsonl");
@@ -890,8 +899,8 @@ function parsePiLines(text: string, filePath: string, fallbackMs: number, startO
     const timestampMs = parseTimestampMs(obj.timestamp ?? msg.timestamp, fallbackMs);
 
     const rec = makeRecord(
-      `pi:${fileKey}:${entryId}`,
-      "pi",
+      `${agentKind}:${fileKey}:${entryId}`,
+      agentKind,
       model,
       sessionId,
       timestampMs,
@@ -1531,6 +1540,8 @@ function parseOpenCodeDb(dbPath: string): { records: ParsedUsageRecord[]; hasInc
 // ---------------------------------------------------------------------------
 
 interface ResolvedRoots {
+  botStateDir: string;
+  botDirs: string[] | undefined;
   claudeDir: string;
   codexDir: string;
   piDir: string;
@@ -1538,6 +1549,27 @@ interface ResolvedRoots {
   opencodeDbPath: string;
   kimiDir: string;
   agyDirs: string[];
+}
+
+function resolveDynamicBotSessionDirs(botStateDir: string, explicitBotDirs?: string[]): string[] {
+  if (explicitBotDirs && explicitBotDirs.length > 0) {
+    return [...new Set(explicitBotDirs)];
+  }
+  const dirs = new Set<string>([
+    join(botStateDir, "bot", "home", "sessions"),
+    join(botStateDir, "bot-home", "sessions"),
+  ]);
+  const fleetDir = join(botStateDir, "bots");
+  try {
+    for (const entry of readdirSync(fleetDir, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        dirs.add(join(fleetDir, entry.name, "home", "sessions"));
+      }
+    }
+  } catch {
+    // Fleet directory not yet created
+  }
+  return [...dirs];
 }
 
 export class TokenUsageStore {
@@ -1564,6 +1596,8 @@ export class TokenUsageStore {
           : resolveDefaultAgyDirs(stateDir, home);
 
     this.#roots = {
+      botStateDir: roots?.botStateDir ?? stateDir,
+      botDirs: roots?.botDirs && roots.botDirs.length > 0 ? roots.botDirs : undefined,
       claudeDir: roots?.claudeDir ?? join(home, ".claude", "projects"),
       codexDir: roots?.codexDir ?? (process.env.CODEX_HOME?.trim() || join(home, ".codex")),
       piDir:
@@ -1931,6 +1965,18 @@ export class TokenUsageStore {
     // 3. Pi (~/.pi/agent/sessions/**/*.jsonl)
     const piFiles = collectFilesRecursive(this.#roots.piDir, (_p, name) => name.endsWith(".jsonl"), 4);
     scanAppendOnlyJsonl("pi", piFiles, parsePiLines);
+
+    // 3b. Orbis Bot in-process Foreman sessions (<botStateDir>/bot/home/sessions & <botStateDir>/bots/*/home/sessions)
+    const botSessionDirs = resolveDynamicBotSessionDirs(this.#roots.botStateDir, this.#roots.botDirs);
+    const botFilesSet = new Set<string>();
+    for (const botSessDir of botSessionDirs) {
+      for (const f of collectFilesRecursive(botSessDir, (_p, name) => name.endsWith(".jsonl"), 4)) {
+        botFilesSet.add(f);
+      }
+    }
+    scanAppendOnlyJsonl("orbisBot", [...botFilesSet], (text, filePath, fallbackMs, startOffset) =>
+      parsePiLines(text, filePath, fallbackMs, startOffset, "orbisBot"),
+    );
 
     // 4. DeepSeek Harness ($DSH_HOME/sessions/*/*/session.<ver>.jsonl[.zstd])
     const dshFiles = collectFilesRecursive(

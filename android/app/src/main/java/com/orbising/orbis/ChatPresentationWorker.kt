@@ -85,21 +85,59 @@ internal class ChatPresentationProjection(
 
 /** One serial collector owns reuse. Only derived views are conflated; business events are not. */
 internal class ChatPresentationWorker {
-    private var previous: ChatPresentationProjection? = null
-    private var grouped: List<ChatListItem> = emptyList()
-    suspend fun resolve(request: ChatPresentationRequest): ChatPresentationProjection = withContext(Dispatchers.Default) {
+    private class CachedEntry(
+        val request: ChatPresentationRequest,
+        val projection: ChatPresentationProjection,
+        val grouped: List<ChatListItem>,
+    )
+
+    private val lock = Any()
+    private val cacheByIdentity = object : LinkedHashMap<ChatPresentationIdentity, CachedEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ChatPresentationIdentity, CachedEntry>?): Boolean = size > 16
+    }
+    private val cacheByRuntime = object : LinkedHashMap<String, CachedEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEntry>?): Boolean = size > 16
+    }
+
+    private fun runtimeCacheKey(identity: ChatPresentationIdentity): String =
+        "${identity.host.orEmpty()}\u0000${identity.runtime}\u0000${identity.branch}"
+
+    fun peekOrResolveImmediate(request: ChatPresentationRequest): ChatPresentationProjection {
+        synchronized(lock) {
+            val exact = cacheByIdentity[request.identity]
+            if (exact != null && exact.request == request) return exact.projection
+        }
+        return computeAndCache(request)
+    }
+
+    private fun computeAndCache(request: ChatPresentationRequest): ChatPresentationProjection {
+        val rtKey = runtimeCacheKey(request.identity)
+        val old = synchronized(lock) {
+            cacheByIdentity[request.identity] ?: cacheByRuntime[rtKey]
+        }
         val source = request.graph?.let(::projectSessionGraph)
         val base = source?.messages ?: request.messages
         val timings = if (source == null) request.timings else source.turnTimings.associateBy(TurnTiming::turnId)
         val byMessage = timings.values.mapNotNull { timing -> timing.messageId?.let { it to timing } }.toMap()
         val turns = byMessage.mapValues { it.value.turnId }
         val presentation = buildConversationPresentation(mergePendingSends(base, request.pending.chatRows(request.identity.session, request.identity.runtime.takeUnless { it.startsWith("offline:") })))
-        val old = previous?.takeIf { it.identity == request.identity }
-        grouped = buildChatListItems(presentation.messages, turns, if (old == null) emptyList() else grouped)
-        val items = chatViewportItems(grouped, old?.items.orEmpty())
+        val grouped = buildChatListItems(presentation.messages, turns, old?.grouped.orEmpty())
+        val items = chatViewportItems(grouped, old?.projection?.items.orEmpty())
         val represented = presentation.messages.flatMap { it.content }.mapNotNull(RemoteContent::toolCallId).toSet()
-        ChatPresentationProjection(request.identity, presentation, items, byMessage, turns, request.tools,
-            orphanToolActivities(request.tools.values, represented), request.messages, base, request.pending.keys, source?.error).also { previous = it }
+        val next = ChatPresentationProjection(
+            request.identity, presentation, items, byMessage, turns, request.tools,
+            orphanToolActivities(request.tools.values, represented), request.messages, base, request.pending.keys, source?.error,
+        )
+        synchronized(lock) {
+            val entry = CachedEntry(request, next, grouped)
+            cacheByIdentity[request.identity] = entry
+            cacheByRuntime[rtKey] = entry
+        }
+        return next
+    }
+
+    suspend fun resolve(request: ChatPresentationRequest): ChatPresentationProjection = withContext(Dispatchers.Default) {
+        peekOrResolveImmediate(request)
     }
 }
 
@@ -108,11 +146,12 @@ internal fun rememberChatPresentation(request: ChatPresentationRequest): ChatPre
     val current by rememberUpdatedState(request)
     val worker = remember { ChatPresentationWorker() }
     var result by remember { mutableStateOf<ChatPresentationProjection?>(null, referentialEqualityPolicy()) }
+    val active = result?.takeIf { it.identity == request.identity } ?: worker.peekOrResolveImmediate(request)
     LaunchedEffect(worker) {
         snapshotFlow { current }.conflate().collect { input ->
             val next = worker.resolve(input)
             if (next.identity == current.identity) result = next
         }
     }
-    return result?.takeIf { it.identity == request.identity }
+    return active
 }

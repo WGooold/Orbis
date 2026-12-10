@@ -71,11 +71,16 @@ struct ExternalImportChoice: Identifiable, Equatable {
     let agentKind: String?
     let running: Bool
     var current = false
+    var isBotMain = false
+    var botAvatarId: String? = nil
     var id: ExternalImportTarget { destination.target }
 
-    /// OI-08: last confirmed target, then the open chat, lead the picker. Ordering never selects for the user.
-    static func ordered(_ choices: [Self], recent: ExternalImportTarget?) -> [[Self]] {
-        func rank(_ choice: Self) -> Int { choice.destination.target == recent ? 0 : choice.current ? 1 : 2 }
+    /// OI-08 / ADR-0107: in Bot mode, Orbis Bot leads the picker; otherwise last confirmed target, then open chat.
+    static func ordered(_ choices: [Self], recent: ExternalImportTarget?, preferBot: Bool = false) -> [[Self]] {
+        func rank(_ choice: Self) -> Int {
+            if preferBot && choice.isBotMain { return -1 }
+            return choice.destination.target == recent ? 0 : choice.current ? 1 : 2
+        }
         var groups: [[Self]] = []
         for choice in choices {
             if let index = groups.firstIndex(where: { $0[0].destination.target.hostId == choice.destination.target.hostId }) {

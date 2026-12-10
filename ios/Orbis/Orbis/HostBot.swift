@@ -1,10 +1,103 @@
 import Foundation
+import Observation
 
-let hostBotFeature = "host.bot.v1"
+let hostBotFeature = "host.bot.v2"
+
+enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
+    case bot
+    case classic
+
+    static let storageKey = "orbis.appMode"
+}
+
+/// PERF-12: avoids `@AppStorage` on mounted SwiftUI views so unrelated `UserDefaults` writes never trigger view rebuilds.
+@Observable final class OrbisAppModePreference {
+    static let shared = OrbisAppModePreference()
+    @ObservationIgnored private var defaults: UserDefaults = .standard
+    private(set) var mode: OrbisAppMode
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.mode = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? .classic
+    }
+
+    func select(_ next: OrbisAppMode) {
+        guard mode != next else { return }
+        mode = next
+        defaults.set(next.rawValue, forKey: OrbisAppMode.storageKey)
+    }
+
+    func reload() {
+        let loaded = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? .classic
+        if mode != loaded { mode = loaded }
+    }
+}
+
+func resolveEffectiveBotMode(storedMode: String?, supportsHostBot: Bool, botSnapshot: HostBotSnapshotUi?) -> Bool {
+    guard supportsHostBot, botSnapshot?.enabled != false else { return false }
+    let mode = OrbisAppMode(rawValue: storedMode ?? "") ?? .classic
+    return mode == .bot
+}
 
 func readyAdmitsHostBot(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostBotFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotFeature)
+}
+
+struct BotPendingActionOptionUi: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let description: String?
+    let tone: String?
+}
+
+struct BotPendingActionUi: Equatable {
+    let requestId: String
+    let kind: String
+    let title: String
+    let prompt: String
+    let commandPreview: String?
+    let options: [BotPendingActionOptionUi]
+    let allowsFreeform: Bool
+    let createdAt: Int64
+}
+
+struct BotDeskSessionUi: Equatable, Identifiable {
+    var id: String { runtimeId }
+    let runtimeId: String
+    let sessionId: String?
+    let agentKind: String
+    let title: String
+    let cwd: String
+    let status: String
+    let watched: Bool
+    let updatedAt: Int64
+}
+
+struct BotDeskWorkspaceUi: Equatable, Identifiable {
+    var id: String { repoPath }
+    let repoPath: String
+    let name: String
+    let branch: String?
+    let dirtyCount: Int?
+    let lastActiveAt: Int64
+    let agents: [String]
+}
+
+struct BotDeskDigestUi: Equatable {
+    let generatedAt: Int64
+    let gitReady: Bool
+    let externalSessions: [BotDeskSessionUi]
+    let recentWorkspaces: [BotDeskWorkspaceUi]
+}
+
+struct BotSettledRecordUi: Equatable, Identifiable {
+    let id: String
+    let origin: String
+    let title: String
+    let summary: String
+    let settledAt: Int64
+    let worktreeCleaned: Bool
 }
 
 struct BotDispatchItemUi: Equatable, Identifiable {
@@ -21,6 +114,157 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     let pendingPrompt: String?
     let createdAt: Int64
     let updatedAt: Int64
+    var origin: String = "dispatched"
+    var pipelineGroupId: String? = nil
+    var round: Int = 1
+    var worktreeCleaned: Bool = false
+    var activitySummary: String? = nil
+    var changedFilesCount: Int? = nil
+    var diffAdditions: Int? = nil
+    var diffDeletions: Int? = nil
+    var pendingAction: BotPendingActionUi? = nil
+
+    var isWatched: Bool { origin == "watched" }
+}
+
+struct BotCollabArtifactUi: Equatable, Identifiable {
+    let id: String
+    let nodeId: String
+    let kind: String
+    let summary: String
+    let files: [String]
+    let verdict: String?
+    let createdAt: Int64
+}
+
+struct BotCollabNodeUi: Equatable, Identifiable {
+    var id: String { nodeId }
+    let nodeId: String
+    let itemId: String?
+    let title: String
+    let role: String
+    let agentKind: String
+    let status: String
+    let layer: Int
+    let dependsOn: [String]
+    let joinMode: String
+    let branch: String?
+    let cwd: String?
+    let round: Int
+    let activitySummary: String?
+    let summary: String?
+    let diffAdditions: Int?
+    let diffDeletions: Int?
+    let verdict: String?
+    var workspaceFrom: String? = nil
+    var readOnly: Bool = false
+    var reworkTargetNodeId: String? = nil
+    var reworkMaxRounds: Int? = nil
+    var selectedUpstreamId: String? = nil
+    let updatedAt: Int64
+}
+
+enum BotFormationPreset: String, CaseIterable, Equatable, Identifiable, Sendable {
+    case auto = "auto"
+    case review = "review"
+    case compare = "compare"
+    case decompose = "decompose"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "自动"
+        case .review: return "写 + 审"
+        case .compare: return "双模型比稿"
+        case .decompose: return "拆解并行"
+        }
+    }
+
+    var tagPrefix: String? {
+        switch self {
+        case .auto: return nil
+        case .review: return "[协作：写+审]"
+        case .compare: return "[协作：双模型比稿]"
+        case .decompose: return "[协作：拆解并行]"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .auto: return "总管按复杂度自行判断"
+        case .review: return "一人编码，另一模型只读把关"
+        case .compare: return "两套模型隔离工作树平行求解择优"
+        case .decompose: return "先生成分模块草案确认后再开跑"
+        }
+    }
+}
+
+func applyBotFormationPrefix(_ preset: BotFormationPreset, rawInput: String) -> String {
+    guard let prefix = preset.tagPrefix else { return rawInput }
+    let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty || trimmed.hasPrefix("/") || trimmed.hasPrefix("[协作：") {
+        return rawInput
+    }
+    return "\(prefix) \(trimmed)"
+}
+
+@MainActor @Observable
+final class OrbisBotFormationCoordinator {
+    var selected: BotFormationPreset = .auto
+    @ObservationIgnored var focusComposer: (() -> Void)?
+}
+
+struct BotCollabEdgeUi: Equatable, Identifiable {
+    var id: String { "\(fromNodeId)->\(toNodeId):\(kind)" }
+    let fromNodeId: String
+    let toNodeId: String
+    let kind: String
+    let label: String?
+    let active: Bool
+}
+
+struct BotCollabGroupUi: Equatable, Identifiable {
+    var id: String { groupId }
+    let groupId: String
+    let title: String
+    let mode: String
+    let status: String
+    let repoPath: String
+    let maxRounds: Int
+    let currentRound: Int
+    let winnerNodeId: String?
+    let nodes: [BotCollabNodeUi]
+    let edges: [BotCollabEdgeUi]
+    let sharedArtifacts: [BotCollabArtifactUi]
+    let createdAt: Int64
+    let updatedAt: Int64
+}
+
+struct BotTemplateUi: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let description: String
+    let avatarColor: String
+    let avatarId: String?
+    let defaultSoul: String
+}
+
+struct BotSummaryUi: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let specialty: String?
+    let avatarColor: String?
+    let avatarId: String?
+    let enabled: Bool
+    let status: String
+    let runtimeId: String
+    let sessionId: String?
+    var homeDir: String? = nil
+    let runningCount: Int
+    let needsYouCount: Int
+    let isDefault: Bool
+    var projectDirs: [String] = []
 }
 
 struct HostBotSnapshotUi: Equatable {
@@ -31,9 +275,7 @@ struct HostBotSnapshotUi: Equatable {
     var lookAroundEnabled: Bool = false
     var lookAroundIntervalMinutes: Int = 120
     let name: String
-    let agentKind: String?
     let availableAgents: [String]
-    let spawnMode: String
     let homeDir: String
     let worktreeRoot: String?
     let sessionId: String?
@@ -46,10 +288,36 @@ struct HostBotSnapshotUi: Equatable {
     let items: [BotDispatchItemUi]
     var managedRuntimeIds: Set<String> = []
     var managedSessionIds: Set<String> = []
+    var modelLabel: String? = nil
+    var modelReady: Bool = true
+    var thinkingLevel: String = "medium"
+    var deskDigest: BotDeskDigestUi? = nil
+    var settledRecords: [BotSettledRecordUi] = []
+    var collabGroups: [BotCollabGroupUi] = []
+    var botId: String = "default"
+    var specialty: String? = nil
+    var avatarColor: String? = nil
+    var avatarId: String? = nil
+    var isDefault: Bool = true
+    var bots: [BotSummaryUi] = []
+    var templates: [BotTemplateUi] = []
+    var projectDirs: [String] = []
+    var knownDirectories: [String] = []
+    var modelId: String? = nil
+    var availableModels: [BotModelOptionUi] = []
+}
+
+let botModelAutoSentinel = "__auto__"
+
+struct BotModelOptionUi: Equatable, Identifiable {
+    let id: String
+    let provider: String
+    let providerLabel: String
+    let modelId: String
+    let label: String
 }
 
 struct HostBotActivatedUi: Equatable {
-    let agentKind: String
     let sessionId: String?
     let runtimeId: String?
 }
@@ -61,11 +329,69 @@ private func asInt64Bot(_ v: Any?) -> Int64? {
     return nil
 }
 
+private func parseBotPendingAction(_ raw: [String: Any]?) -> BotPendingActionUi? {
+    guard let raw,
+          let requestId = raw["requestId"] as? String,
+          let kind = raw["kind"] as? String,
+          let title = raw["title"] as? String else { return nil }
+    let options: [BotPendingActionOptionUi] = (raw["options"] as? [[String: Any]] ?? []).compactMap { opt in
+        guard let id = opt["id"] as? String, let label = opt["label"] as? String else { return nil }
+        return BotPendingActionOptionUi(id: id, label: label, description: opt["description"] as? String, tone: opt["tone"] as? String)
+    }
+    return BotPendingActionUi(
+        requestId: requestId,
+        kind: kind,
+        title: title,
+        prompt: raw["prompt"] as? String ?? "",
+        commandPreview: raw["commandPreview"] as? String,
+        options: options,
+        allowsFreeform: raw["allowsFreeform"] as? Bool ?? false,
+        createdAt: asInt64Bot(raw["createdAt"]) ?? 0
+    )
+}
+
+private func parseBotDeskDigest(_ raw: [String: Any]?) -> BotDeskDigestUi? {
+    guard let raw else { return nil }
+    let sessions: [BotDeskSessionUi] = (raw["externalSessions"] as? [[String: Any]] ?? []).compactMap { s in
+        guard let runtimeId = s["runtimeId"] as? String,
+              let agentKind = s["agentKind"] as? String,
+              let title = s["title"] as? String,
+              let cwd = s["cwd"] as? String,
+              let status = s["status"] as? String else { return nil }
+        return BotDeskSessionUi(
+            runtimeId: runtimeId,
+            sessionId: s["sessionId"] as? String,
+            agentKind: agentKind,
+            title: title,
+            cwd: cwd,
+            status: status,
+            watched: s["watched"] as? Bool ?? false,
+            updatedAt: asInt64Bot(s["updatedAt"]) ?? 0
+        )
+    }
+    let workspaces: [BotDeskWorkspaceUi] = (raw["recentWorkspaces"] as? [[String: Any]] ?? []).compactMap { w in
+        guard let repoPath = w["repoPath"] as? String, let name = w["name"] as? String else { return nil }
+        return BotDeskWorkspaceUi(
+            repoPath: repoPath,
+            name: name,
+            branch: w["branch"] as? String,
+            dirtyCount: asInt64Bot(w["dirtyCount"]).map(Int.init),
+            lastActiveAt: asInt64Bot(w["lastActiveAt"]) ?? 0,
+            agents: w["agents"] as? [String] ?? []
+        )
+    }
+    return BotDeskDigestUi(
+        generatedAt: asInt64Bot(raw["generatedAt"]) ?? 0,
+        gitReady: raw["gitReady"] as? Bool ?? true,
+        externalSessions: sessions,
+        recentWorkspaces: workspaces
+    )
+}
+
 func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
     guard let revision = asInt64Bot(raw["revision"]).map(Int.init),
           let enabled = raw["enabled"] as? Bool,
           let name = raw["name"] as? String,
-          let spawnMode = raw["spawnMode"] as? String,
           let homeDir = raw["homeDir"] as? String,
           let status = raw["status"] as? String else { return nil }
     let sessionId = raw["sessionId"] as? String
@@ -74,33 +400,135 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         guard let id = row["id"] as? String, let title = row["title"] as? String,
               let repoPath = row["repoPath"] as? String, let cwd = row["cwd"] as? String,
               let agentKind = row["agentKind"] as? String, let st = row["status"] as? String else { return nil }
+        let origin = (row["origin"] as? String) == "watched" ? "watched" : "dispatched"
         return BotDispatchItemUi(
             id: id, title: title, repoPath: repoPath, cwd: cwd, branch: row["branch"] as? String,
             agentKind: agentKind, sessionId: row["sessionId"] as? String, runtimeId: row["runtimeId"] as? String,
             status: st, summary: row["summary"] as? String, pendingPrompt: row["pendingPrompt"] as? String,
-            createdAt: asInt64Bot(row["createdAt"]) ?? 0, updatedAt: asInt64Bot(row["updatedAt"]) ?? 0
+            createdAt: asInt64Bot(row["createdAt"]) ?? 0, updatedAt: asInt64Bot(row["updatedAt"]) ?? 0,
+            origin: origin,
+            pipelineGroupId: row["pipelineGroupId"] as? String,
+            round: asInt64Bot(row["round"]).map(Int.init) ?? 1,
+            worktreeCleaned: row["worktreeCleaned"] as? Bool ?? false,
+            activitySummary: row["activitySummary"] as? String,
+            changedFilesCount: asInt64Bot(row["changedFilesCount"]).map(Int.init),
+            diffAdditions: asInt64Bot(row["diffAdditions"]).map(Int.init),
+            diffDeletions: asInt64Bot(row["diffDeletions"]).map(Int.init),
+            pendingAction: parseBotPendingAction(row["pendingAction"] as? [String: Any])
         )
     }
     var managedRuntimes = Set((raw["managedRuntimeIds"] as? [String] ?? []).filter { !$0.isEmpty })
     if let runtimeId, !runtimeId.isEmpty { managedRuntimes.insert(runtimeId) }
-    for item in items {
+    for item in items where !item.isWatched {
         if let rid = item.runtimeId, !rid.isEmpty { managedRuntimes.insert(rid) }
     }
     var managedSessions = Set((raw["managedSessionIds"] as? [String] ?? []).filter { !$0.isEmpty })
     if let sessionId, !sessionId.isEmpty { managedSessions.insert(sessionId) }
-    for item in items {
+    for item in items where !item.isWatched {
         if let sid = item.sessionId, !sid.isEmpty { managedSessions.insert(sid) }
     }
+    let settled: [BotSettledRecordUi] = (raw["settledRecords"] as? [[String: Any]] ?? []).compactMap { rec in
+        guard let id = rec["id"] as? String, let title = rec["title"] as? String else { return nil }
+        return BotSettledRecordUi(
+            id: id,
+            origin: (rec["origin"] as? String) == "watched" ? "watched" : "dispatched",
+            title: title,
+            summary: rec["summary"] as? String ?? "",
+            settledAt: asInt64Bot(rec["settledAt"]) ?? 0,
+            worktreeCleaned: rec["worktreeCleaned"] as? Bool ?? false
+        )
+    }
     return HostBotSnapshotUi(
-        revision: revision, enabled: enabled, allowApprovalDelegation: raw["allowApprovalDelegation"] as? Bool ?? false, autoTidyUp: raw["autoTidyUp"] as? Bool ?? true, lookAroundEnabled: raw["lookAroundEnabled"] as? Bool ?? false, lookAroundIntervalMinutes: asInt64Bot(raw["lookAroundIntervalMinutes"]).map(Int.init) ?? 120, name: name, agentKind: raw["agentKind"] as? String,
-        availableAgents: raw["availableAgents"] as? [String] ?? [], spawnMode: spawnMode, homeDir: homeDir,
-        worktreeRoot: raw["worktreeRoot"] as? String, sessionId: sessionId,
-        runtimeId: runtimeId, status: status, soul: raw["soul"] as? String ?? "",
+        revision: revision,
+        enabled: enabled,
+        allowApprovalDelegation: raw["allowApprovalDelegation"] as? Bool ?? false,
+        autoTidyUp: raw["autoTidyUp"] as? Bool ?? true,
+        lookAroundEnabled: raw["lookAroundEnabled"] as? Bool ?? false,
+        lookAroundIntervalMinutes: asInt64Bot(raw["lookAroundIntervalMinutes"]).map(Int.init) ?? 120,
+        name: name,
+        availableAgents: raw["availableAgents"] as? [String] ?? [],
+        homeDir: homeDir,
+        worktreeRoot: raw["worktreeRoot"] as? String,
+        sessionId: sessionId,
+        runtimeId: runtimeId,
+        status: status,
+        soul: raw["soul"] as? String ?? "",
         memory: raw["memory"] as? String ?? "",
         runningCount: asInt64Bot(raw["runningCount"]).map(Int.init) ?? 0,
-        needsYouCount: asInt64Bot(raw["needsYouCount"]).map(Int.init) ?? 0, items: items,
-        managedRuntimeIds: managedRuntimes, managedSessionIds: managedSessions
+        needsYouCount: asInt64Bot(raw["needsYouCount"]).map(Int.init) ?? 0,
+        items: items,
+        managedRuntimeIds: managedRuntimes,
+        managedSessionIds: managedSessions,
+        modelLabel: raw["modelLabel"] as? String,
+        modelReady: raw["modelReady"] as? Bool ?? true,
+        thinkingLevel: raw["thinkingLevel"] as? String ?? "medium",
+        deskDigest: parseBotDeskDigest(raw["deskDigest"] as? [String: Any]),
+        settledRecords: settled,
+        collabGroups: parseBotCollabGroups(raw["collabGroups"] as? [[String: Any]]),
+        botId: (raw["botId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (raw["botId"] as! String) : "default",
+        specialty: raw["specialty"] as? String,
+        avatarColor: raw["avatarColor"] as? String,
+        avatarId: raw["avatarId"] as? String,
+        isDefault: raw["isDefault"] as? Bool ?? ((raw["botId"] as? String ?? "default") == "default"),
+        bots: parseBotSummaries(raw["bots"] as? [[String: Any]]),
+        templates: parseBotTemplates(raw["templates"] as? [[String: Any]]),
+        projectDirs: (raw["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
+        knownDirectories: (raw["knownDirectories"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
+        modelId: (raw["modelId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+        availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]])
     )
+}
+
+private func parseBotModelOptions(_ raw: [[String: Any]]?) -> [BotModelOptionUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let id = row["id"] as? String, !id.isEmpty,
+              let provider = row["provider"] as? String, !provider.isEmpty,
+              let modelId = row["modelId"] as? String, !modelId.isEmpty else { return nil }
+        let label = (row["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? modelId
+        let providerLabel = (row["providerLabel"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? provider
+        return BotModelOptionUi(id: id, provider: provider, providerLabel: providerLabel, modelId: modelId, label: label)
+    }
+}
+
+private func parseBotTemplates(_ raw: [[String: Any]]?) -> [BotTemplateUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let id = row["id"] as? String, !id.isEmpty,
+              let name = row["name"] as? String, !name.isEmpty else { return nil }
+        return BotTemplateUi(
+            id: id,
+            name: name,
+            description: row["description"] as? String ?? "",
+            avatarColor: row["avatarColor"] as? String ?? "#0F766E",
+            avatarId: row["avatarId"] as? String,
+            defaultSoul: row["defaultSoul"] as? String ?? ""
+        )
+    }
+}
+
+private func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let id = row["id"] as? String, !id.isEmpty,
+              let name = row["name"] as? String, !name.isEmpty else { return nil }
+        return BotSummaryUi(
+            id: id,
+            name: name,
+            specialty: row["specialty"] as? String,
+            avatarColor: row["avatarColor"] as? String,
+            avatarId: row["avatarId"] as? String,
+            enabled: row["enabled"] as? Bool ?? true,
+            status: row["status"] as? String ?? "idle",
+            runtimeId: row["runtimeId"] as? String ?? (id == "default" ? "orbis-bot" : "orbis-bot:\(id)"),
+            sessionId: row["sessionId"] as? String,
+            homeDir: row["homeDir"] as? String,
+            runningCount: (row["runningCount"] as? NSNumber)?.intValue ?? 0,
+            needsYouCount: (row["needsYouCount"] as? NSNumber)?.intValue ?? 0,
+            isDefault: row["isDefault"] as? Bool ?? (id == "default"),
+            projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
+        )
+    }
 }
 
 func isBotHomePath(_ path: String?, homeDir: String?) -> Bool {
@@ -117,44 +545,99 @@ private func hasAuthoritativeBotIdentity(_ snapshot: HostBotSnapshotUi) -> Bool 
         !snapshot.managedRuntimeIds.isEmpty || !snapshot.managedSessionIds.isEmpty
 }
 
+func isBotSummaryRuntime(_ runtime: RuntimeSummary, bot: BotSummaryUi) -> Bool {
+    if runtime.runtimeId == "orbis-bot" || runtime.runtimeId.hasPrefix("orbis-bot:") {
+        return runtime.runtimeId == bot.runtimeId
+    }
+    if !bot.runtimeId.hasPrefix("orbis-bot"), !bot.runtimeId.isEmpty, runtime.runtimeId == bot.runtimeId { return true }
+    if let sid = bot.sessionId, !sid.isEmpty, runtime.sessionId == sid { return true }
+    if isBotHomePath(runtime.cwd, homeDir: bot.homeDir) { return true }
+    return false
+}
+
+func canonicalBotRuntimeId(_ botId: String?) -> String {
+    let normalized = (botId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    return (normalized.isEmpty || normalized == "default") ? "orbis-bot" : "orbis-bot:\(normalized)"
+}
+
+func resolveEffectiveBotRuntime(runtimes: [RuntimeSummary], snapshot: HostBotSnapshotUi?) -> RuntimeSummary? {
+    guard let snapshot, snapshot.enabled else { return nil }
+    if let existing = runtimes.first(where: { isBotMainRuntime($0, snapshot: snapshot) }) {
+        return existing
+    }
+    let resolvedRid = (snapshot.runtimeId?.isEmpty == false) ? snapshot.runtimeId! : canonicalBotRuntimeId(snapshot.botId)
+    let resolvedSid = (snapshot.sessionId?.isEmpty == false) ? snapshot.sessionId! : resolvedRid
+    return RuntimeSummary(
+        runtimeId: resolvedRid,
+        name: snapshot.name,
+        cwd: snapshot.homeDir,
+        status: snapshot.status,
+        sessionId: resolvedSid,
+        agentKind: "pi",
+        botRole: "foreman"
+    )
+}
+
 func isBotMainRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
     guard let snapshot, snapshot.enabled else { return false }
-    if let rid = snapshot.runtimeId, !rid.isEmpty, runtime.runtimeId == rid { return true }
+    let expectedRid = (snapshot.runtimeId?.isEmpty == false) ? snapshot.runtimeId! : canonicalBotRuntimeId(snapshot.botId)
+    if runtime.runtimeId == expectedRid { return true }
     if let sid = snapshot.sessionId, !sid.isEmpty, runtime.sessionId == sid { return true }
-    if !hasAuthoritativeBotIdentity(snapshot),
-       (snapshot.agentKind == nil || runtime.agentKind == snapshot.agentKind),
-       isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir) { return true }
+    return false
+}
+
+func isAnyBotMainRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
+    if runtime.botRole == "foreman" { return true }
+    if runtime.runtimeId == "orbis-bot" || runtime.runtimeId.hasPrefix("orbis-bot:") { return true }
+    if isBotMainRuntime(runtime, snapshot: snapshot) { return true }
+    if let snapshot, snapshot.bots.contains(where: { bot in
+        (!bot.runtimeId.isEmpty && runtime.runtimeId == bot.runtimeId) ||
+            (bot.sessionId != nil && !bot.sessionId!.isEmpty && runtime.sessionId == bot.sessionId)
+    }) { return true }
     return false
 }
 
 func isBotOwnedRuntime(_ runtime: RuntimeSummary, snapshot: HostBotSnapshotUi?) -> Bool {
+    if runtime.botRole == "foreman" || runtime.botRole == "worker" { return true }
+    if runtime.botRole == "user" { return false }
+    if isAnyBotMainRuntime(runtime, snapshot: snapshot) { return true }
     guard let snapshot else { return false }
     if runtime.runtimeId == snapshot.runtimeId || snapshot.managedRuntimeIds.contains(runtime.runtimeId) { return true }
-    if let sid = runtime.sessionId, !sid.isEmpty, (sid == snapshot.sessionId || snapshot.managedSessionIds.contains(sid)) { return true }
-    if let dirSid = runtime.directorySessionId, !dirSid.isEmpty, (dirSid == snapshot.sessionId || snapshot.managedSessionIds.contains(dirSid)) { return true }
+    let sid = runtime.sessionId
+    let dirSid = runtime.directorySessionId
+    if let sid, !sid.isEmpty, (sid == snapshot.sessionId || snapshot.managedSessionIds.contains(sid)) { return true }
+    if let dirSid, !dirSid.isEmpty, (dirSid == snapshot.sessionId || snapshot.managedSessionIds.contains(dirSid)) { return true }
+    if snapshot.bots.contains(where: { bot in
+        (!bot.runtimeId.isEmpty && runtime.runtimeId == bot.runtimeId) ||
+            (sid != nil && !sid!.isEmpty && sid == bot.sessionId) ||
+            (dirSid != nil && !dirSid!.isEmpty && dirSid == bot.sessionId)
+    }) { return true }
     if snapshot.items.contains(where: { item in
-        item.runtimeId == runtime.runtimeId ||
+        !item.isWatched && (
+            item.runtimeId == runtime.runtimeId ||
             (runtime.sessionId != nil && item.sessionId == runtime.sessionId) ||
             (runtime.directorySessionId != nil && item.sessionId == runtime.directorySessionId)
+        )
     }) { return true }
-    return !hasAuthoritativeBotIdentity(snapshot) &&
-        (snapshot.agentKind == nil || runtime.agentKind == snapshot.agentKind) &&
-        isBotHomePath(runtime.cwd, homeDir: snapshot.homeDir)
+    return false
 }
 
 func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapshotUi?) -> Bool {
+    _ = cwd
+    if let sessionId, !sessionId.isEmpty, (sessionId == "orbis-bot" || sessionId.hasPrefix("orbis-bot:")) { return true }
     guard let snapshot else { return false }
     if let sessionId, !sessionId.isEmpty {
         if sessionId == snapshot.sessionId || snapshot.managedSessionIds.contains(sessionId) { return true }
+        if snapshot.bots.contains(where: { $0.sessionId == sessionId || $0.runtimeId == sessionId }) { return true }
         let prefix = "codex-history:"
         if sessionId.hasPrefix(prefix) {
             let tail = String(sessionId.dropFirst(prefix.count))
-            if tail == snapshot.sessionId || snapshot.managedSessionIds.contains(tail) { return true }
-            if snapshot.items.contains(where: { $0.sessionId == tail }) { return true }
+            if tail == snapshot.sessionId || snapshot.managedSessionIds.contains(tail) || snapshot.bots.contains(where: { $0.sessionId == tail }) { return true }
+            if snapshot.items.contains(where: { !$0.isWatched && $0.sessionId == tail }) { return true }
         }
-        if snapshot.items.contains(where: { $0.sessionId == sessionId }) { return true }
+        if snapshot.items.contains(where: { !$0.isWatched && $0.sessionId == sessionId }) { return true }
     }
-    return !hasAuthoritativeBotIdentity(snapshot) && isBotHomePath(cwd, homeDir: snapshot.homeDir)
+    return false
 }
 
 func botTabBadgeTone(_ snapshot: HostBotSnapshotUi?) -> String? {
@@ -165,41 +648,375 @@ func botTabBadgeTone(_ snapshot: HostBotSnapshotUi?) -> String? {
 }
 
 func parseHostBotActivated(_ raw: [String: Any]?) -> HostBotActivatedUi? {
-    guard let raw, let agentKind = raw["agentKind"] as? String else { return nil }
-    return HostBotActivatedUi(agentKind: agentKind, sessionId: raw["sessionId"] as? String, runtimeId: raw["runtimeId"] as? String)
+    guard let raw else { return nil }
+    return HostBotActivatedUi(sessionId: raw["sessionId"] as? String, runtimeId: raw["runtimeId"] as? String)
 }
-func buildHostBotReadMessage(protocolVersion: Int, requestId: String) -> [String: Any] {
-    ["type": "host.bot.read", "protocolVersion": protocolVersion, "requestId": requestId]
+
+func buildHostBotReadMessage(protocolVersion: Int, requestId: String, botId: String? = nil) -> [String: Any] {
+    var m: [String: Any] = ["type": "host.bot.read", "protocolVersion": protocolVersion, "requestId": requestId]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    return m
 }
-func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: String? = nil) -> [String: Any] {
+
+func buildHostBotCreateMessage(protocolVersion: Int, requestId: String, name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) -> [String: Any] {
+    var m: [String: Any] = ["type": "host.bot.create", "protocolVersion": protocolVersion, "requestId": requestId]
+    if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { m["name"] = name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    if let templateId, !templateId.isEmpty { m["templateId"] = templateId }
+    if let soul, !soul.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { m["soul"] = soul }
+    if let avatarColor, !avatarColor.isEmpty { m["avatarColor"] = avatarColor }
+    if let avatarId, !avatarId.isEmpty { m["avatarId"] = avatarId }
+    if let projectDirs {
+        let cleaned = projectDirs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if !cleaned.isEmpty { m["projectDirs"] = cleaned }
+    }
+    return m
+}
+
+func buildHostBotDeleteMessage(protocolVersion: Int, requestId: String, botId: String) -> [String: Any] {
+    ["type": "host.bot.delete", "protocolVersion": protocolVersion, "requestId": requestId, "botId": botId]
+}
+
+func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: String? = nil, botId: String? = nil) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.open", "protocolVersion": protocolVersion, "requestId": requestId]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
     if let prompt, !prompt.isEmpty { m["prompt"] = prompt }
     return m
 }
+
 func buildHostBotConfigureMessage(
     protocolVersion: Int, requestId: String, expectedRevision: Int,
-    agentKind: String? = nil, soul: String? = nil, memory: String? = nil,
+    soul: String? = nil, memory: String? = nil,
     allowApprovalDelegation: Bool? = nil,
     autoTidyUp: Bool? = nil,
     lookAroundEnabled: Bool? = nil,
-    lookAroundIntervalMinutes: Int? = nil
+    lookAroundIntervalMinutes: Int? = nil,
+    modelId: String? = nil,
+    thinkingLevel: String? = nil,
+    avatarId: String? = nil,
+    projectDirs: [String]? = nil,
+    botId: String? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
-    if let agentKind { m["agentKind"] = agentKind }
+    if let botId, !botId.isEmpty { m["botId"] = botId }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
     if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }
     if let autoTidyUp { m["autoTidyUp"] = autoTidyUp }
     if let lookAroundEnabled { m["lookAroundEnabled"] = lookAroundEnabled }
     if let lookAroundIntervalMinutes { m["lookAroundIntervalMinutes"] = lookAroundIntervalMinutes }
+    if let modelId {
+        if modelId == botModelAutoSentinel {
+            m["modelId"] = NSNull()
+        } else if !modelId.isEmpty {
+            m["modelId"] = modelId
+        }
+    }
+    if let thinkingLevel { m["thinkingLevel"] = thinkingLevel }
+    if let avatarId, !avatarId.isEmpty { m["avatarId"] = avatarId }
+    if let projectDirs {
+        m["projectDirs"] = projectDirs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
     return m
 }
-func buildHostBotResetMessage(protocolVersion: Int, requestId: String) -> [String: Any] {
-    ["type": "host.bot.reset", "protocolVersion": protocolVersion, "requestId": requestId]
+
+func buildHostBotResetMessage(protocolVersion: Int, requestId: String, botId: String? = nil) -> [String: Any] {
+    var m: [String: Any] = ["type": "host.bot.reset", "protocolVersion": protocolVersion, "requestId": requestId]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    return m
 }
-func buildHostBotDismissMessage(protocolVersion: Int, requestId: String, itemId: String? = nil, clearCompleted: Bool? = nil) -> [String: Any] {
+
+func buildHostBotDismissMessage(protocolVersion: Int, requestId: String, itemId: String? = nil, clearCompleted: Bool? = nil, botId: String? = nil) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.item.dismiss", "protocolVersion": protocolVersion, "requestId": requestId]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
     if let itemId, !itemId.isEmpty { m["itemId"] = itemId }
     if let clearCompleted { m["clearCompleted"] = clearCompleted }
     return m
+}
+
+func buildHostBotWatchMessage(protocolVersion: Int, requestId: String, runtimeId: String, watch: Bool, botId: String? = nil) -> [String: Any] {
+    var m: [String: Any] = ["type": "host.bot.watch", "protocolVersion": protocolVersion, "requestId": requestId, "runtimeId": runtimeId, "watch": watch]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    return m
+}
+
+func buildHostBotRespondMessage(
+    protocolVersion: Int,
+    requestId: String,
+    itemId: String,
+    actionRequestId: String,
+    decision: String,
+    optionId: String? = nil,
+    note: String? = nil,
+    botId: String? = nil
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.respond",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "itemId": itemId,
+        "actionRequestId": actionRequestId,
+        "decision": decision,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    if let optionId, !optionId.isEmpty { m["optionId"] = optionId }
+    if let note, !note.isEmpty { m["note"] = note }
+    return m
+}
+
+func buildHostBotControlMessage(
+    protocolVersion: Int,
+    requestId: String,
+    action: String,
+    itemId: String? = nil,
+    groupId: String? = nil,
+    nodeId: String? = nil,
+    memoryEntry: String? = nil,
+    force: Bool? = nil,
+    botId: String? = nil,
+    agentKind: String? = nil
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.control",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "action": action,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    if let itemId, !itemId.isEmpty { m["itemId"] = itemId }
+    if let groupId, !groupId.isEmpty { m["groupId"] = groupId }
+    if let nodeId, !nodeId.isEmpty { m["nodeId"] = nodeId }
+    if let agentKind, !agentKind.isEmpty { m["agentKind"] = agentKind }
+    if let memoryEntry, !memoryEntry.isEmpty { m["memoryEntry"] = memoryEntry }
+    if let force { m["force"] = force }
+    return m
+}
+
+func pendingWinnerCandidates(_ group: BotCollabGroupUi) -> [BotCollabNodeUi] {
+    let byId = Dictionary(uniqueKeysWithValues: group.nodes.map { ($0.nodeId, $0) })
+    for gate in group.nodes where gate.joinMode == "pick_one" && gate.status == "queued" && (gate.selectedUpstreamId ?? "").isEmpty {
+        let deps = gate.dependsOn.compactMap { byId[$0] }
+        if !deps.isEmpty && deps.allSatisfy({ ["completed", "failed", "skipped"].contains($0.status) }) {
+            let completed = deps.filter { $0.status == "completed" }
+            if !completed.isEmpty { return completed }
+        }
+    }
+    let pickOneTargets = Set(group.nodes.filter { $0.joinMode == "pick_one" }.flatMap(\.dependsOn))
+    let freeContestants = group.nodes.filter { $0.role == "contestant" && !pickOneTargets.contains($0.nodeId) }
+    if (group.mode == "race" || freeContestants.count >= 2) && freeContestants.count >= 2 && (group.winnerNodeId ?? "").isEmpty {
+        if freeContestants.allSatisfy({ ["completed", "failed", "skipped"].contains($0.status) }) {
+            return freeContestants.filter { $0.status == "completed" }
+        }
+    }
+    return []
+}
+
+func pendingEscalatedReviewer(_ group: BotCollabGroupUi) -> BotCollabNodeUi? {
+    group.nodes.first {
+        $0.status == "needs_you" && ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false))
+    }
+}
+
+func parseBotCollabGroups(_ rawList: [[String: Any]]?) -> [BotCollabGroupUi] {
+    (rawList ?? []).compactMap { g in
+        guard let groupId = g["groupId"] as? String,
+              let title = g["title"] as? String,
+              let mode = g["mode"] as? String,
+              let status = g["status"] as? String else { return nil }
+        let nodes: [BotCollabNodeUi] = (g["nodes"] as? [[String: Any]] ?? []).compactMap { n in
+            guard let nodeId = n["nodeId"] as? String,
+                  let nTitle = n["title"] as? String,
+                  let role = n["role"] as? String,
+                  let agentKind = n["agentKind"] as? String,
+                  let nStatus = n["status"] as? String else { return nil }
+            let reworkObj = n["reworkTarget"] as? [String: Any]
+            return BotCollabNodeUi(
+                nodeId: nodeId,
+                itemId: n["itemId"] as? String,
+                title: nTitle,
+                role: role,
+                agentKind: agentKind,
+                status: nStatus,
+                layer: asInt64Bot(n["layer"]).map(Int.init) ?? 0,
+                dependsOn: n["dependsOn"] as? [String] ?? [],
+                joinMode: n["joinMode"] as? String ?? "all",
+                branch: n["branch"] as? String,
+                cwd: n["cwd"] as? String,
+                round: asInt64Bot(n["round"]).map(Int.init) ?? 1,
+                activitySummary: n["activitySummary"] as? String,
+                summary: n["summary"] as? String,
+                diffAdditions: asInt64Bot(n["diffAdditions"]).map(Int.init),
+                diffDeletions: asInt64Bot(n["diffDeletions"]).map(Int.init),
+                verdict: n["verdict"] as? String,
+                workspaceFrom: n["workspaceFrom"] as? String,
+                readOnly: (n["readOnly"] as? Bool) ?? (role == "reviewer"),
+                reworkTargetNodeId: reworkObj?["nodeId"] as? String,
+                reworkMaxRounds: asInt64Bot(reworkObj?["maxRounds"]).map(Int.init),
+                selectedUpstreamId: n["selectedUpstreamId"] as? String,
+                updatedAt: asInt64Bot(n["updatedAt"]) ?? 0
+            )
+        }
+        let edges: [BotCollabEdgeUi] = (g["edges"] as? [[String: Any]] ?? []).compactMap { e in
+            guard let fromId = e["fromNodeId"] as? String,
+                  let toId = e["toNodeId"] as? String,
+                  let kind = e["kind"] as? String else { return nil }
+            return BotCollabEdgeUi(
+                fromNodeId: fromId,
+                toNodeId: toId,
+                kind: kind,
+                label: e["label"] as? String,
+                active: e["active"] as? Bool ?? false
+            )
+        }
+        let artifacts: [BotCollabArtifactUi] = (g["sharedArtifacts"] as? [[String: Any]] ?? []).compactMap { a in
+            guard let id = a["id"] as? String,
+                  let nodeId = a["nodeId"] as? String,
+                  let kind = a["kind"] as? String,
+                  let summary = a["summary"] as? String else { return nil }
+            return BotCollabArtifactUi(
+                id: id,
+                nodeId: nodeId,
+                kind: kind,
+                summary: summary,
+                files: a["files"] as? [String] ?? [],
+                verdict: a["verdict"] as? String,
+                createdAt: asInt64Bot(a["createdAt"]) ?? 0
+            )
+        }
+        return BotCollabGroupUi(
+            groupId: groupId,
+            title: title,
+            mode: mode,
+            status: status,
+            repoPath: g["repoPath"] as? String ?? "",
+            maxRounds: asInt64Bot(g["maxRounds"]).map(Int.init) ?? 3,
+            currentRound: asInt64Bot(g["currentRound"]).map(Int.init) ?? 1,
+            winnerNodeId: g["winnerNodeId"] as? String,
+            nodes: nodes,
+            edges: edges,
+            sharedArtifacts: artifacts,
+            createdAt: asInt64Bot(g["createdAt"]) ?? 0,
+            updatedAt: asInt64Bot(g["updatedAt"]) ?? 0
+        )
+    }
+}
+
+let orbisBotAvatarCatalog: [(id: String, label: String)] = [
+    ("mochi", "柴柴"),
+    ("pixel", "猫头鹰"),
+    ("rocket", "小狐狸"),
+    ("loupe", "小水獭"),
+    ("boba", "小熊猫"),
+    ("cloud", "小白猫"),
+    ("pebble", "小企鹅"),
+    ("sprout", "嫩芽熊"),
+]
+
+func resolvedBotAvatarId(_ raw: String?) -> String {
+    guard let raw, orbisBotAvatarCatalog.contains(where: { $0.id == raw }) else { return "mochi" }
+    return raw
+}
+
+struct OrbisBotChatIdentity: Equatable {
+    let name: String
+    let avatarId: String
+}
+
+func resolveBotChatIdentity(
+    runtimeId: String?,
+    runtime: RuntimeSummary?,
+    snapshot snap: HostBotSnapshotUi?,
+    forceBot: Bool = false
+) -> OrbisBotChatIdentity? {
+    let matchedBot = snap?.bots.first(where: { bot in
+        (runtime.map { isBotSummaryRuntime($0, bot: bot) } ?? false) ||
+            (!(runtimeId ?? "").isEmpty && bot.runtimeId == runtimeId)
+    })
+    let isBot = forceBot ||
+        matchedBot != nil ||
+        (runtime.map { isAnyBotMainRuntime($0, snapshot: snap) } ?? false) ||
+        (runtimeId == "orbis-bot" || (runtimeId?.hasPrefix("orbis-bot:") == true))
+    guard isBot else { return nil }
+    let trimmedBotName = matchedBot?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedSnapName = snap?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedName = (trimmedBotName?.isEmpty == false ? trimmedBotName : nil)
+        ?? (trimmedSnapName?.isEmpty == false ? trimmedSnapName : nil)
+        ?? "Orbis Bot"
+    let resolvedAvatar = resolvedBotAvatarId(matchedBot?.avatarId ?? snap?.avatarId)
+    return OrbisBotChatIdentity(name: resolvedName, avatarId: resolvedAvatar)
+}
+
+func projectOptimisticBotSnapshot(
+    current: HostBotSnapshotUi?,
+    cachedById: [String: HostBotSnapshotUi],
+    targetBotId: String
+) -> HostBotSnapshotUi? {
+    guard let curSnap = current else { return nil }
+    let trimmed = targetBotId.trimmingCharacters(in: .whitespacesAndNewlines)
+    let target = trimmed.isEmpty ? "default" : trimmed
+    let summary = curSnap.bots.first(where: { $0.id == target })
+    let cached = cachedById[target]
+    if summary == nil && cached == nil { return nil }
+
+    let defaultRid = target == "default" ? "orbis-bot" : "orbis-bot:\(target)"
+    let resolvedRid = (summary?.runtimeId.isEmpty == false ? summary?.runtimeId : nil)
+        ?? (cached?.runtimeId?.isEmpty == false ? cached?.runtimeId : nil)
+        ?? defaultRid
+    let resolvedSid = (summary?.sessionId?.isEmpty == false ? summary?.sessionId : nil)
+        ?? (cached?.sessionId?.isEmpty == false ? cached?.sessionId : nil)
+        ?? resolvedRid
+
+    return HostBotSnapshotUi(
+        revision: cached?.revision ?? 0,
+        enabled: summary?.enabled ?? cached?.enabled ?? true,
+        allowApprovalDelegation: cached?.allowApprovalDelegation ?? curSnap.allowApprovalDelegation,
+        autoTidyUp: cached?.autoTidyUp ?? curSnap.autoTidyUp,
+        lookAroundEnabled: cached?.lookAroundEnabled ?? curSnap.lookAroundEnabled,
+        lookAroundIntervalMinutes: cached?.lookAroundIntervalMinutes ?? curSnap.lookAroundIntervalMinutes,
+        name: (summary?.name.isEmpty == false ? summary?.name : nil) ?? cached?.name ?? curSnap.name,
+        availableAgents: cached?.availableAgents.isEmpty == false ? cached!.availableAgents : curSnap.availableAgents,
+        homeDir: (summary?.homeDir?.isEmpty == false ? summary?.homeDir : nil) ?? cached?.homeDir ?? curSnap.homeDir,
+        worktreeRoot: cached?.worktreeRoot ?? curSnap.worktreeRoot,
+        sessionId: resolvedSid,
+        runtimeId: resolvedRid,
+        status: summary?.status ?? cached?.status ?? "idle",
+        soul: cached?.soul ?? "",
+        memory: cached?.memory ?? "",
+        runningCount: summary?.runningCount ?? cached?.runningCount ?? 0,
+        needsYouCount: summary?.needsYouCount ?? cached?.needsYouCount ?? 0,
+        items: cached?.items ?? [],
+        managedRuntimeIds: curSnap.managedRuntimeIds.union([resolvedRid]),
+        managedSessionIds: curSnap.managedSessionIds.union([resolvedSid]),
+        modelLabel: cached?.modelLabel ?? (cached?.modelId == nil ? curSnap.modelLabel : nil),
+        modelReady: cached?.modelReady ?? curSnap.modelReady,
+        thinkingLevel: cached?.thinkingLevel ?? curSnap.thinkingLevel,
+        deskDigest: cached?.deskDigest,
+        settledRecords: cached?.settledRecords ?? [],
+        collabGroups: cached?.collabGroups ?? [],
+        botId: target,
+        specialty: summary?.specialty ?? cached?.specialty,
+        avatarColor: summary?.avatarColor ?? cached?.avatarColor,
+        avatarId: summary?.avatarId ?? cached?.avatarId,
+        isDefault: summary?.isDefault ?? (target == "default"),
+        bots: curSnap.bots,
+        templates: curSnap.templates.isEmpty ? (cached?.templates ?? []) : curSnap.templates,
+        projectDirs: summary?.projectDirs.isEmpty == false ? summary!.projectDirs : (cached?.projectDirs ?? []),
+        knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
+        modelId: cached?.modelId,
+        availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels
+    )
+}
+
+func botPathBasename(_ path: String) -> String {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/\\"))
+    guard !trimmed.isEmpty else { return "project" }
+    let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+    return parts.last.map(String.init) ?? trimmed
+}
+
+func formatBotProjectScope(_ dirs: [String]) -> String? {
+    let cleaned = dirs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !cleaned.isEmpty else { return nil }
+    if cleaned.count == 1 { return botPathBasename(cleaned[0]) }
+    if cleaned.count == 2 { return "\(botPathBasename(cleaned[0])) · \(botPathBasename(cleaned[1]))" }
+    return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), "\(cleaned.count)")
 }

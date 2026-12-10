@@ -270,44 +270,74 @@ final class OrbisUITests: XCTestCase {
             let app = launch("home", dark: dark, arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])
             defer { app.terminate() }
 
-            let card = app.descendants(matching: .any)["orbis-bot-card"].firstMatch
-            XCTAssertTrue(card.waitForExistence(timeout: 8), "电脑总管卡片应出现在首页")
-            let openBtn = app.buttons["orbis-bot-open"]
-            XCTAssertTrue(openBtn.waitForExistence(timeout: 5))
-            XCTAssertGreaterThanOrEqual(openBtn.frame.height, 47.5)
-            XCTAssertTrue(app.staticTexts["电脑总管"].exists)
-            XCTAssertTrue(app.staticTexts["1 个等待审批"].exists)
+            let botTab = app.buttons["root-tab-bot"]
+            XCTAssertTrue(botTab.waitForExistence(timeout: 8), "Bot 模式下主导航应展示 Bot 标签")
+            XCTAssertTrue(botTab.isSelected)
+            XCTAssertFalse(app.buttons["root-tab-chat"].exists, "Bot 模式下主导航应隐藏普通聊天入口")
 
-            let item1 = app.buttons["orbis-bot-item-dispatch-1"]
-            let item2 = app.buttons["orbis-bot-item-dispatch-2"]
-            XCTAssertTrue(item1.waitForExistence(timeout: 4))
-            XCTAssertTrue(item2.exists)
-            XCTAssertGreaterThanOrEqual(item1.frame.height, 47.5)
+            let workbench = app.descendants(matching: .any)["orbis-bot-task-strip"].firstMatch
+            XCTAssertTrue(workbench.waitForExistence(timeout: 6), "顶部活态工作台应挂载在总管页上方")
+            let wbHeader = app.buttons["orbis-bot-workbench-header"]
+            XCTAssertTrue(wbHeader.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(wbHeader.frame.height, 47.5)
+
+            let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
+            XCTAssertTrue(dock.waitForExistence(timeout: 5), "吸底拍板坞应在待拍板时浮现于输入框上方")
+            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch.exists)
             settle()
-            capture("orbis-bot-home-\(suffix)", app: app)
+            capture("orbis-bot-workbench-\(suffix)", app: app)
+
+            let collabMini = app.descendants(matching: .any)["orbis-bot-collab-mini-cg-preview-dag"].firstMatch
+            XCTAssertTrue(collabMini.waitForExistence(timeout: 5), "协作组卡片应展示可点击的微缩拓扑带")
+            collabMini.tap()
+            let canvasSheet = app.descendants(matching: .any)["orbis-bot-collab-canvas-sheet"].firstMatch
+            XCTAssertTrue(canvasSheet.waitForExistence(timeout: 5), "点击协作组微缩拓扑带应展开交互式拓扑画布")
+            let iosNode = app.descendants(matching: .any)["orbis-bot-collab-node-ios"].firstMatch
+            if iosNode.waitForExistence(timeout: 3) && iosNode.isHittable {
+                iosNode.tap()
+            }
+            settle()
+            capture("orbis-bot-collab-canvas-\(suffix)", app: app)
+            let closeCanvas = app.buttons["orbis-bot-collab-canvas-close"].firstMatch
+            if closeCanvas.waitForExistence(timeout: 3) && closeCanvas.isHittable {
+                closeCanvas.tap()
+            }
+            XCTAssertTrue(canvasSheet.waitForNonExistence(timeout: 4))
 
             let settingsBtn = app.buttons["orbis-bot-settings"]
-            XCTAssertTrue(settingsBtn.exists)
+            XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4))
             settingsBtn.tap()
 
             let sheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
             XCTAssertTrue(sheet.waitForExistence(timeout: 5))
-            let codexChip = app.buttons["orbis-bot-agent-codex"]
-            XCTAssertTrue(codexChip.waitForExistence(timeout: 4))
-            XCTAssertGreaterThanOrEqual(codexChip.frame.height, 47.5)
+            let botModeBtn = app.buttons["orbis-app-mode-bot"]
+            let classicModeBtn = app.buttons["orbis-app-mode-classic"]
+            XCTAssertTrue(botModeBtn.waitForExistence(timeout: 4))
+            XCTAssertTrue(classicModeBtn.exists)
+            XCTAssertGreaterThanOrEqual(botModeBtn.frame.height, 47.5)
+            let directBtn = app.buttons["orbis-bot-open-direct-sessions"]
+            XCTAssertTrue(directBtn.exists)
+            XCTAssertGreaterThanOrEqual(directBtn.frame.height, 47.5)
+            let modelSelector = app.buttons["orbis-bot-model-selector"]
+            XCTAssertTrue(modelSelector.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(modelSelector.frame.height, 47.5)
+            modelSelector.tap()
+            let autoOpt = app.buttons["orbis-bot-model-opt-auto"]
+            XCTAssertTrue(autoOpt.waitForExistence(timeout: 3))
+            XCTAssertGreaterThanOrEqual(autoOpt.frame.height, 47.5)
+            settle()
+            capture("orbis-bot-model-picker-\(suffix)", app: app)
+            autoOpt.tap()
             XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-soul-editor"].firstMatch.exists)
-            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-memory-editor"].firstMatch.exists)
             settle()
             capture("orbis-bot-settings-\(suffix)", app: app)
 
-            codexChip.tap()
             let resetBtn = app.buttons["orbis-bot-reset"]
             XCTAssertTrue(resetBtn.waitForExistence(timeout: 3))
             XCTAssertGreaterThanOrEqual(resetBtn.frame.height, 47.5)
             resetBtn.tap()
-            XCTAssertTrue(app.staticTexts["要开启新的总管对话吗？当前对话仍保留在会话目录中。"].waitForExistence(timeout: 4))
             let cancelReset = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
-            if cancelReset.waitForExistence(timeout: 2) && cancelReset.isHittable {
+            if cancelReset.waitForExistence(timeout: 3) && cancelReset.isHittable {
                 cancelReset.tap()
             } else {
                 app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
@@ -319,8 +349,14 @@ final class OrbisUITests: XCTestCase {
             saveBtn.tap()
             XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), "保存设置后表单应自动关闭")
 
-            openBtn.tap()
-            XCTAssertTrue(app.descendants(matching: .any)["chat-composer"].firstMatch.waitForExistence(timeout: 6), "点击总管卡片应进入对话页")
+            settingsBtn.tap()
+            XCTAssertTrue(classicModeBtn.waitForExistence(timeout: 4))
+            classicModeBtn.tap()
+            if !app.buttons["root-tab-chat"].waitForExistence(timeout: 2) {
+                let closeBtn = app.buttons["orbis-bot-settings-close"]
+                if closeBtn.exists && closeBtn.isHittable { closeBtn.tap() }
+            }
+            XCTAssertTrue(app.buttons["root-tab-chat"].waitForExistence(timeout: 5), "切换到普通模式后应恢复多会话聊天主标签")
         }
     }
 
@@ -342,11 +378,11 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(app.staticTexts["电脑服务核心"].exists)
             let scroll = app.scrollViews.firstMatch
             XCTAssertTrue(scroll.waitForExistence(timeout: 4))
-            let orbisRow = app.staticTexts["orbis"].firstMatch
-            let websiteRow = app.staticTexts["website"].firstMatch
-            XCTAssertTrue(orbisRow.waitForExistence(timeout: 5))
-            XCTAssertTrue(websiteRow.exists)
-            XCTAssertLessThan(orbisRow.frame.minY, websiteRow.frame.minY, "按内存排序时 orbis 应在 website 之上")
+            let codexRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Codex CLI")).firstMatch
+            let piRow = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Pi", "1 个会话")).firstMatch
+            XCTAssertTrue(codexRow.waitForExistence(timeout: 5))
+            XCTAssertTrue(piRow.exists)
+            XCTAssertLessThan(codexRow.frame.minY, piRow.frame.minY, "按内存排序时 Codex CLI 应在 Pi 之上")
             settle()
             capture("resources-overview-\(suffix)", app: app)
 
@@ -355,11 +391,11 @@ final class OrbisUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(cpuSort.frame.height, 47.5)
             cpuSort.tap()
             settle()
-            XCTAssertLessThan(websiteRow.frame.minY, orbisRow.frame.minY, "按 CPU 排序时 website 应在 orbis 之上")
+            XCTAssertLessThan(piRow.frame.minY, codexRow.frame.minY, "按 CPU 排序时 Pi 应在 Codex CLI 之上")
 
             app.buttons["名称"].firstMatch.tap()
             settle()
-            XCTAssertLessThan(orbisRow.frame.minY, websiteRow.frame.minY, "按名称排序时 orbis 应在 website 之上")
+            XCTAssertLessThan(codexRow.frame.minY, piRow.frame.minY, "按名称排序时 Codex CLI 应在 Pi 之上")
 
             let hostSelfBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "电脑端服务")).firstMatch
             for _ in 0..<6 where !hostSelfBtn.isHittable { scroll.swipeUp() }
@@ -387,7 +423,11 @@ final class OrbisUITests: XCTestCase {
             batchBtn.tap()
             let batchAlert = app.alerts["结束已选的 2 个进程？"]
             XCTAssertTrue(batchAlert.waitForExistence(timeout: 4))
-            batchAlert.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch.tap()
+            settle()
+            let cancelBatch = batchAlert.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+            if cancelBatch.exists {
+                cancelBatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
             XCTAssertTrue(batchAlert.waitForNonExistence(timeout: 4))
 
             let orphanBtn = app.buttons["清理孤儿 (1)"].firstMatch
@@ -395,7 +435,10 @@ final class OrbisUITests: XCTestCase {
             orphanBtn.tap()
             let orphanAlert = app.alerts["清理 1 个孤儿进程？"]
             XCTAssertTrue(orphanAlert.waitForExistence(timeout: 4))
-            orphanAlert.buttons["确认结束"].firstMatch.tap()
+            settle()
+            let confirmOrphan = orphanAlert.buttons["确认结束"].firstMatch
+            XCTAssertTrue(confirmOrphan.waitForExistence(timeout: 3))
+            confirmOrphan.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             XCTAssertTrue(orphanAlert.waitForNonExistence(timeout: 4))
             XCTAssertTrue(orphanBtn.waitForNonExistence(timeout: 5), "确认清理孤儿后按钮应消失")
             XCTAssertTrue(app.buttons["进程 1"].waitForExistence(timeout: 5))
@@ -5772,6 +5815,265 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(quotaError.waitForNonExistence(timeout: 5))
         XCTAssertTrue(quotaApp.staticTexts["80"].waitForExistence(timeout: 8))
         quotaApp.terminate()
+    }
+
+    func testAdr0111LiveProjectBotMultiDirRegression() throws {
+        let qrB64: String
+        if let b64 = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR_B64"], !b64.isEmpty {
+            qrB64 = b64
+        } else if let qr = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR"], !qr.isEmpty {
+            qrB64 = Data(qr.utf8).base64EncodedString()
+        } else {
+            throw XCTSkip("Requires ORBIS_LIVE_PAIRING_QR_B64 live Relay + HostService")
+        }
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_ADR0111_SHOTS_DIR"] ?? "/Users/wgooold/.orbis/tmp/adr0111-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.45)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launch()
+        defer { app.terminate() }
+
+        // Wait for real E2EE WebSocket Relay pairing -> Bot Mode workspace + default Bot auto-wake
+        let switcherBtn = app.buttons["orbis-bot-switcher-btn"]
+        if !switcherBtn.waitForExistence(timeout: 30) {
+            let texts = app.staticTexts.allElementsBoundByIndex.map(\.label).joined(separator: " | ")
+            XCTFail("配对成功后应进入 Bot 工作区; labels=[\(texts)]")
+            return
+        }
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 45), "默认 Orbis Bot 应完成自动唤醒")
+
+        // Screenshot 01: Switcher showing default Orbis Bot -> 全部工作区
+        switcherBtn.tap()
+        let switcherSheet = app.descendants(matching: .any)["orbis-bot-switcher-sheet"].firstMatch
+        XCTAssertTrue(switcherSheet.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["全部工作区"].waitForExistence(timeout: 8), "默认 Bot 应显示全部工作区")
+        saveShot("01-default-bot-all-workspaces-switcher", app: app)
+
+        // Screenshot 02: New Project Bot sheet — zero role templates + 1-tap folder pick
+        let createTrigger = app.buttons["orbis-bot-create-trigger"]
+        XCTAssertTrue(createTrigger.waitForExistence(timeout: 5))
+        createTrigger.tap()
+
+        let createSheet = app.descendants(matching: .any)["orbis-bot-create-sheet"].firstMatch
+        XCTAssertTrue(createSheet.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["角色模板"].exists, "新建项目 Bot 不应再出现角色身份模板")
+        XCTAssertFalse(app.staticTexts["代码审查"].exists, "不应出现行为身份卡片")
+
+        let createConfirm = app.buttons["orbis-bot-create-confirm"]
+        XCTAssertTrue(createConfirm.exists)
+        XCTAssertFalse(createConfirm.isEnabled, "未选项目目录前创建按钮应禁用")
+
+        let knownApi = app.buttons["orbis-bot-known-dir-api-server"]
+        XCTAssertTrue(knownApi.waitForExistence(timeout: 10), "电脑常用目录应展示 api-server")
+        XCTAssertTrue(app.buttons["orbis-bot-known-dir-other-secret-repo"].exists, "电脑常用目录应展示 other-secret-repo")
+        knownApi.tap()
+        XCTAssertTrue(app.staticTexts["已选 1 个"].waitForExistence(timeout: 5))
+        XCTAssertTrue(createConfirm.isEnabled)
+        saveShot("02-create-project-bot-one-tap-folder", app: app)
+
+        // Screenshot 03: Browse remote computer folder tree (directoriesOnly: true) to add 2nd folder web-app
+        let browseBtn = app.buttons["orbis-bot-browse-computer-dir"]
+        XCTAssertTrue(browseBtn.waitForExistence(timeout: 5))
+        browseBtn.tap()
+
+        let upBtn = app.buttons["上一级"]
+        XCTAssertTrue(upBtn.waitForExistence(timeout: 12), "远程目录浏览器应加载 api-server 目录并展示上一级按钮")
+        upBtn.tap()
+
+        let refWebApp = app.buttons["reference-directory-web-app"]
+        XCTAssertTrue(refWebApp.waitForExistence(timeout: 12), "进入父目录 mall-suite 后应展示兄弟文件夹 web-app")
+        XCTAssertFalse(app.staticTexts["README.md"].exists, "纯目录选择模式应过滤普通文件 README.md")
+        refWebApp.tap()
+
+        let browserConfirm = app.buttons["download-browser-confirm"]
+        XCTAssertTrue(waitUntilEnabled(browserConfirm, timeout: 6))
+        saveShot("03-remote-computer-dir-browser-directories-only", app: app)
+        browserConfirm.tap()
+
+        // Screenshot 04: Create Sheet with 2 folders bound (api-server + web-app) and custom project name
+        XCTAssertTrue(app.staticTexts["已选 2 个"].waitForExistence(timeout: 8), "应成功绑定两个项目文件夹")
+        let nameField = app.descendants(matching: .any)["orbis-bot-create-name"].firstMatch
+        XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+        nameField.tap()
+        nameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 14))
+        nameField.typeText("商城项目")
+        app.staticTexts["管辖项目目录"].firstMatch.tap()
+        saveShot("04-create-sheet-two-folders-bound", app: app)
+
+        // Screenshot 05: Create & wake "商城项目" Project Bot -> TopBar shows api-server · web-app
+        XCTAssertTrue(waitUntilEnabled(createConfirm, timeout: 5))
+        createConfirm.tap()
+
+        let scopeTopBar = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "api-server · web-app")).firstMatch
+        XCTAssertTrue(scopeTopBar.waitForExistence(timeout: 20), "项目 Bot 顶栏副标题应展示管辖目录摘要 api-server · web-app")
+        XCTAssertTrue(composer.waitForExistence(timeout: 45), "新创建的项目 Bot 应自动唤醒独立会话")
+        saveShot("05-project-bot-workspace-scope-topbar", app: app)
+
+        // Screenshot 06: Bot Settings showing editable bound projectDirs (已选 2 个)
+        let settingsBtn = app.buttons["orbis-bot-settings"]
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5))
+        settingsBtn.tap()
+        let settingsSheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
+        XCTAssertTrue(settingsSheet.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["已选 2 个"].waitForExistence(timeout: 6))
+        saveShot("06-bot-settings-project-dirs-editor", app: app)
+        app.buttons["orbis-bot-settings-close"].tap()
+        XCTAssertTrue(settingsSheet.waitForNonExistence(timeout: 6))
+
+        // Screenshot 07: Switcher comparing Orbis Bot (全部工作区) vs 商城项目 (api-server · web-app)
+        switcherBtn.tap()
+        XCTAssertTrue(switcherSheet.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["全部工作区"].exists)
+        XCTAssertTrue(app.staticTexts["api-server · web-app"].exists)
+        saveShot("07-switcher-multi-bot-project-scopes", app: app)
+        let activeChip = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "orbis-bot-chip-", "商城项目")).firstMatch
+        if activeChip.exists {
+            activeChip.tap()
+        } else {
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "orbis-bot-chip-")).element(boundBy: 1).tap()
+        }
+        XCTAssertTrue(switcherSheet.waitForNonExistence(timeout: 6))
+
+        // Screenshot 08: Real live GPT-6.2-sol zero-path session message verifying sandbox isolation & basename worker dispatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        composer.tap()
+        let prompt = "请先调用 list_workspaces 检查当前可见目录（确认看不到 other-secret-repo），然后直接用短目录名 web-app 调用 dispatch_worker 派发一个单节点快速只读任务：读取 App.tsx 的 APP_BANNER 常量值并在总结里返回，完成后在回复中告诉我可见目录清单和 APP_BANNER 的值。"
+        composer.typeText(prompt)
+        let sendBtn = app.buttons["发送消息"]
+        XCTAssertTrue(waitUntilEnabled(sendBtn, timeout: 8))
+        sendBtn.tap()
+
+        let canaryReply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "MALL_WEB_V2")).firstMatch
+        let workbenchHeader = app.buttons["orbis-bot-workbench-header"]
+        let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
+        let settleBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "orbis-bot-settle-")).firstMatch
+        let leakedWakePrompt = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "[Orbis Bot")).firstMatch
+
+        let liveDeadline = Date().addingTimeInterval(240)
+        var scrolledForCanary = false
+        while Date() < liveDeadline {
+            XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
+            if dock.exists {
+                let approveOnce = dock.buttons.matching(NSPredicate(format: "label IN %@", ["批准一次", "允许一次", "允许", "Allow once"])).firstMatch
+                if approveOnce.exists && approveOnce.isHittable {
+                    approveOnce.tap()
+                    Thread.sleep(forTimeInterval: 1.0)
+                    continue
+                }
+            }
+            let generating = app.buttons["停止生成"].exists
+            if workbenchHeader.exists && !settleBtn.exists && !dock.exists && workbenchHeader.label.contains("展开") {
+                workbenchHeader.tap()
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+            let hasCanary = canaryReply.exists
+            let hasSettle = settleBtn.exists
+            if hasCanary && hasSettle && !generating && !dock.exists {
+                break
+            }
+            if hasSettle && !hasCanary && !generating && !dock.exists && !scrolledForCanary {
+                let toBottom = app.buttons["回到底部"].firstMatch
+                if toBottom.exists && toBottom.isHittable {
+                    toBottom.tap()
+                } else {
+                    let transcript = app.collectionViews["chat-transcript-native"].firstMatch
+                    if transcript.exists {
+                        transcript.swipeUp()
+                    }
+                }
+                scrolledForCanary = true
+            }
+            Thread.sleep(forTimeInterval: 1.5)
+        }
+
+        XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
+        XCTAssertTrue(workbenchHeader.exists, "真实 GPT Worker 应在 web-app 工作树完成执行并出现在顶部工作台")
+        if !settleBtn.exists && workbenchHeader.label.contains("展开") {
+            workbenchHeader.tap()
+            settle()
+        }
+        XCTAssertTrue(settleBtn.waitForExistence(timeout: 30), "展开顶部工作台后应展示已完成任务的结项按钮")
+        if !canaryReply.exists {
+            let transcript = app.collectionViews["chat-transcript-native"].firstMatch
+            if transcript.exists { transcript.swipeUp() }
+        }
+        XCTAssertTrue(canaryReply.waitForExistence(timeout: 15), "真实 GPT 总管应在对话流汇报 web-app/App.tsx 中的 MALL_WEB_V2 常量")
+        saveShot("08-live-gpt-zero-path-boundary-session", app: app)
+
+        // Screenshot 09: Settle completed item cleanly into single-line archive bar
+        settleBtn.tap()
+        let settledLine = app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch
+        XCTAssertTrue(settledLine.waitForExistence(timeout: 25), "结项后顶部工作台应收拢为单行归档记录")
+        saveShot("09-live-gpt-settled-clean", app: app)
+
+        // Screenshot 10: Zero-config full-disk workspace (host.workspace.v1) opens directly on Project Bot's primary projectDir (api-server)
+        let attachBtn = app.buttons["添加附件"].firstMatch
+        XCTAssertTrue(attachBtn.waitForExistence(timeout: 8), "Bot 主对话输入栏应提供添加附件按钮")
+        attachBtn.tap()
+        let workspaceMenuBtn = app.buttons["工作区"].firstMatch
+        XCTAssertTrue(workspaceMenuBtn.waitForExistence(timeout: 8), "添加附件菜单应展示工作区入口 (host.workspace.v1)")
+        workspaceMenuBtn.tap()
+        XCTAssertTrue(app.staticTexts["server.ts"].waitForExistence(timeout: 15), "项目 Bot 工作区应直接定位到主项目目录 api-server 并展示 server.ts，而非内部 home 目录")
+        XCTAssertFalse(app.staticTexts["SOUL.md"].exists, "项目 Bot 工作区绝不能暴露内部 ~/.orbis/bots/<id>/home 目录")
+        saveShot("10-zero-config-workspace-api-server", app: app)
+        let closeWsBtn = app.buttons["关闭"].firstMatch
+        if closeWsBtn.waitForExistence(timeout: 5) {
+            closeWsBtn.tap()
+            _ = app.staticTexts["server.ts"].waitForNonExistence(timeout: 6)
+        }
+
+        // Screenshot 11: Refactored App Settings (UI specs & Dual-Mode switcher without retired Voice Cleanup)
+        let settingsTab = app.buttons["root-tab-settings"].firstMatch
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), "底部导航栏应展示设置页入口")
+        settingsTab.tap()
+        let resourcesEntry = app.buttons["settings-resources"].firstMatch
+        XCTAssertTrue(resourcesEntry.waitForExistence(timeout: 8), "设置页应展示资源管理入口")
+        XCTAssertTrue(app.descendants(matching: .any)["orbis-app-mode-bot"].firstMatch.exists, "设置页应展示工作模式切换器")
+        XCTAssertFalse(app.staticTexts["语音润色"].exists, "已废弃的 AI 语音润色设置项不应再出现")
+        saveShot("11-app-settings-refactored-mode-switcher", app: app)
+
+        // Screenshot 12 & 13: Resource Manager (host.resources.v1) shows dedicated "Orbis Bot" 本机 group + clean Bot session sleep
+        resourcesEntry.tap()
+        let rmView = app.descendants(matching: .any)["resource-manager-view"].firstMatch
+        XCTAssertTrue(rmView.waitForExistence(timeout: 10), "应进入资源管理页面")
+        let orbisBotGroupText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Orbis Bot")).firstMatch
+        XCTAssertTrue(orbisBotGroupText.waitForExistence(timeout: 15), "资源管理器应将进程内 Bot 聚合在独立的 Orbis Bot 分组")
+        let mallRowText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "商城项目")).firstMatch
+        if !mallRowText.waitForExistence(timeout: 6) || !mallRowText.isHittable {
+            rmView.swipeUp()
+            settle()
+        }
+        XCTAssertTrue(mallRowText.waitForExistence(timeout: 10), "资源管理器应列出活跃项目 Bot 商城项目")
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "本机")).firstMatch.exists, "Orbis Bot 分组应展示本机徽章")
+        XCTAssertFalse(app.staticTexts["空闲 · home"].exists, "资源管理器不应暴露内部 home 状态目录名")
+        saveShot("12-resource-manager-orbis-bot-local", app: app)
+
+        let endButtons = app.buttons.matching(NSPredicate(format: "label == %@ OR (label CONTAINS %@ AND NOT (label CONTAINS %@))", "结束", "结束", "全部结束"))
+        XCTAssertGreaterThanOrEqual(endButtons.count, 1, "活跃 Bot 会话应提供结束按钮")
+        var targetEndBtn = endButtons.element(boundBy: endButtons.count - 1)
+        if !targetEndBtn.isHittable {
+            rmView.swipeUp()
+            settle()
+            targetEndBtn = endButtons.element(boundBy: endButtons.count - 1)
+        }
+        targetEndBtn.tap()
+        let confirmEnd = app.buttons["确认结束"].firstMatch
+        XCTAssertTrue(confirmEnd.waitForExistence(timeout: 8), "点击结束应弹出确认对话框")
+        confirmEnd.tap()
+        let remainingOneSession = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "1 个会话")).firstMatch
+        XCTAssertTrue(remainingOneSession.waitForExistence(timeout: 15), "关闭一个 Bot 会话后应平稳休眠并剩余 1 个在线会话，Host 核心保持在线")
+        saveShot("13-resource-manager-after-bot-sleep", app: app)
     }
 
 }

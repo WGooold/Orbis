@@ -2146,24 +2146,170 @@ void HostController::resyncExtensions(const QString &target) {
         else setMessage(msg.isEmpty() ? "已重新同步扩展配置" : msg);
     });
 }
-void HostController::applyHostBot(const QJsonObject &snapshot) {
+void HostController::applyHostBot(const QJsonObject &snapshot, bool forceSwitch) {
     if (snapshot.isEmpty() || !snapshot.contains("revision")) return;
-    if (snapshot.isEmpty()) return;
-    const double currentRevision = m_hostBot.contains("revision") ? m_hostBot.value("revision").toDouble() : -1.0;
-    if (!m_hostBot.isEmpty() && snapshot.value("revision").toDouble(-1) < currentRevision) return;
-    m_hostBot = snapshot.toVariantMap();
+    const QString incomingRaw = snapshot.value("botId").toString(QStringLiteral("default")).trimmed();
+    const QString incomingId = incomingRaw.isEmpty() ? QStringLiteral("default") : incomingRaw;
+    const QVariantMap incomingMap = snapshot.toVariantMap();
+    const double prevCachedRev = (m_botSnapshots.contains(incomingId) && m_botSnapshots.value(incomingId).contains("revision"))
+        ? m_botSnapshots.value(incomingId).value("revision").toDouble()
+        : -1.0;
+    if (snapshot.value("revision").toDouble(-1.0) >= prevCachedRev) {
+        m_botSnapshots.insert(incomingId, incomingMap);
+    }
+    m_prefetchedBotIds.insert(incomingId);
+
+    const auto maybePrefetchFleet = [this](const QVariantList &bots) {
+        if (!m_bridgeReady) return;
+        for (const QVariant &entry : bots) {
+            const QVariantMap m = entry.toMap();
+            const QString id = m.value("id").toString().trimmed();
+            if (id.isEmpty() || m_prefetchedBotIds.contains(id)) continue;
+            m_prefetchedBotIds.insert(id);
+            loadBot(id);
+        }
+    };
+
+    if (!forceSwitch && !m_hostBot.isEmpty() && incomingId != m_selectedBotId) {
+        bool touched = false;
+        if (snapshot.contains("bots")) {
+            const QVariant botsVar = snapshot.value("bots").toVariant();
+            m_hostBot.insert(QStringLiteral("bots"), botsVar);
+            maybePrefetchFleet(botsVar.toList());
+            touched = true;
+        }
+        if (snapshot.contains("availableModels")) {
+            m_hostBot.insert(QStringLiteral("availableModels"), snapshot.value("availableModels").toVariant());
+            touched = true;
+        }
+        if (m_hostBot.value("modelId").toString().trimmed().isEmpty()) {
+            if (snapshot.contains("modelReady")) {
+                m_hostBot.insert(QStringLiteral("modelReady"), snapshot.value("modelReady").toVariant());
+                touched = true;
+            }
+            if (snapshot.value("modelId").toString().trimmed().isEmpty() && snapshot.contains("modelLabel")) {
+                m_hostBot.insert(QStringLiteral("modelLabel"), snapshot.value("modelLabel").toVariant());
+                touched = true;
+            }
+        }
+        if (touched) emit hostBotChanged();
+        return;
+    }
+    const QString currentRaw = m_hostBot.value("botId").toString().trimmed();
+    const QString currentId = currentRaw.isEmpty() ? QStringLiteral("default") : currentRaw;
+    const double currentRevision = (currentId == incomingId && m_hostBot.contains("revision"))
+        ? m_hostBot.value("revision").toDouble()
+        : -1.0;
+    if (!forceSwitch && currentId == incomingId && !m_hostBot.isEmpty() && snapshot.value("revision").toDouble(-1) < currentRevision) return;
+    if (m_selectedBotId != incomingId) {
+        m_selectedBotId = incomingId;
+        emit selectedBotIdChanged();
+    }
+    m_hostBot = incomingMap;
     emit hostBotChanged();
+    if (snapshot.contains("bots")) {
+        maybePrefetchFleet(snapshot.value("bots").toVariant().toList());
+    }
 }
-void HostController::loadBot() {
+void HostController::loadBot(const QString &botId) {
     if (!m_bridgeReady) return;
-    command("bot.read", {}, [this](const QJsonValue &value) {
+    const QString target = botId.trimmed().isEmpty() ? m_selectedBotId : botId.trimmed();
+    QJsonObject params{{"botId", target}};
+    command("bot.read", params, [this](const QJsonValue &value) {
         const auto obj = value.toObject();
-        applyHostBot(obj.contains("snapshot") ? obj.value("snapshot").toObject() : obj);
+        applyHostBot(obj.contains("snapshot") ? obj.value("snapshot").toObject() : obj, false);
+    });
+}
+void HostController::selectBot(const QString &botId) {
+    const QString target = botId.trimmed().isEmpty() ? QStringLiteral("default") : botId.trimmed();
+    if (m_selectedBotId != target) {
+        m_selectedBotId = target;
+        emit selectedBotIdChanged();
+    }
+    if (!m_hostBot.isEmpty()) {
+        const QVariantList bots = m_hostBot.value(QStringLiteral("bots")).toList();
+        QVariantMap matchedSummary;
+        for (const QVariant &entry : bots) {
+            const QVariantMap item = entry.toMap();
+            if (item.value(QStringLiteral("id")).toString().trimmed() == target) {
+                matchedSummary = item;
+                break;
+            }
+        }
+        QVariantMap optimistic = m_botSnapshots.contains(target) ? m_botSnapshots.value(target) : QVariantMap{};
+        if (optimistic.isEmpty() && !matchedSummary.isEmpty()) {
+            optimistic = m_hostBot;
+            optimistic.insert(QStringLiteral("revision"), 0);
+            optimistic.insert(QStringLiteral("items"), QVariantList{});
+            optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
+            optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
+            optimistic.remove(QStringLiteral("deskDigest"));
+        }
+        if (!optimistic.isEmpty()) {
+            optimistic.insert(QStringLiteral("botId"), target);
+            optimistic.insert(QStringLiteral("bots"), bots);
+            if (m_hostBot.contains(QStringLiteral("templates")))
+                optimistic.insert(QStringLiteral("templates"), m_hostBot.value(QStringLiteral("templates")));
+            if (m_hostBot.contains(QStringLiteral("availableModels")))
+                optimistic.insert(QStringLiteral("availableModels"), m_hostBot.value(QStringLiteral("availableModels")));
+            if (!matchedSummary.isEmpty()) {
+                if (matchedSummary.contains(QStringLiteral("name"))) optimistic.insert(QStringLiteral("name"), matchedSummary.value(QStringLiteral("name")));
+                if (matchedSummary.contains(QStringLiteral("avatarId"))) optimistic.insert(QStringLiteral("avatarId"), matchedSummary.value(QStringLiteral("avatarId")));
+                if (matchedSummary.contains(QStringLiteral("avatarColor"))) optimistic.insert(QStringLiteral("avatarColor"), matchedSummary.value(QStringLiteral("avatarColor")));
+                if (matchedSummary.contains(QStringLiteral("enabled"))) optimistic.insert(QStringLiteral("enabled"), matchedSummary.value(QStringLiteral("enabled")));
+                if (matchedSummary.contains(QStringLiteral("status"))) optimistic.insert(QStringLiteral("status"), matchedSummary.value(QStringLiteral("status")));
+                if (matchedSummary.contains(QStringLiteral("runtimeId"))) optimistic.insert(QStringLiteral("runtimeId"), matchedSummary.value(QStringLiteral("runtimeId")));
+                if (matchedSummary.contains(QStringLiteral("sessionId"))) optimistic.insert(QStringLiteral("sessionId"), matchedSummary.value(QStringLiteral("sessionId")));
+                if (matchedSummary.contains(QStringLiteral("homeDir"))) optimistic.insert(QStringLiteral("homeDir"), matchedSummary.value(QStringLiteral("homeDir")));
+                if (matchedSummary.contains(QStringLiteral("runningCount"))) optimistic.insert(QStringLiteral("runningCount"), matchedSummary.value(QStringLiteral("runningCount")));
+                if (matchedSummary.contains(QStringLiteral("needsYouCount"))) optimistic.insert(QStringLiteral("needsYouCount"), matchedSummary.value(QStringLiteral("needsYouCount")));
+                if (matchedSummary.contains(QStringLiteral("isDefault"))) optimistic.insert(QStringLiteral("isDefault"), matchedSummary.value(QStringLiteral("isDefault")));
+            }
+            if (m_hostBot != optimistic) {
+                m_hostBot = optimistic;
+                emit hostBotChanged();
+            }
+        }
+    }
+    loadBot(target);
+}
+void HostController::createBot(const QString &name, const QString &templateId, const QString &soul, const QString &avatarColor, const QString &avatarId, const QVariantList &projectDirs) {
+    if (!m_bridgeReady) return;
+    QJsonObject params;
+    if (!name.trimmed().isEmpty()) params.insert("name", name.trimmed());
+    if (!templateId.trimmed().isEmpty()) params.insert("templateId", templateId.trimmed());
+    if (!soul.trimmed().isEmpty()) params.insert("soul", soul);
+    if (!avatarId.trimmed().isEmpty()) params.insert("avatarId", avatarId.trimmed());
+    if (!avatarColor.trimmed().isEmpty()) params.insert("avatarColor", avatarColor.trimmed());
+    if (!projectDirs.isEmpty()) {
+        QJsonArray dirsArr;
+        for (const auto &v : projectDirs) {
+            const auto d = v.toString().trimmed();
+            if (!d.isEmpty()) dirsArr.append(d);
+        }
+        if (!dirsArr.isEmpty()) params.insert("projectDirs", dirsArr);
+    }
+    command("bot.create", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res, true);
+        const auto msg = res.value("message").toString();
+        setMessage(msg.isEmpty() ? "已创建新的项目 Bot" : msg);
+    });
+}
+void HostController::deleteBot(const QString &botId) {
+    if (!m_bridgeReady || botId.trimmed().isEmpty()) return;
+    QJsonObject params{{"botId", botId.trimmed()}};
+    command("bot.delete", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res, true);
+        const auto msg = res.value("message").toString();
+        setMessage(msg.isEmpty() ? "已删除 Bot" : msg);
     });
 }
 void HostController::saveBot(const QVariantMap &draft) {
     if (!m_bridgeReady) return;
     QJsonObject params = QJsonObject::fromVariantMap(draft);
+    if (!params.contains("botId")) params.insert("botId", m_selectedBotId);
     if (!params.contains("expectedRevision") && m_hostBot.contains("revision"))
         params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
     command("bot.save", params, [this](const QJsonValue &value) {
@@ -2177,7 +2323,8 @@ void HostController::saveBot(const QVariantMap &draft) {
 }
 void HostController::resetBotSession() {
     if (!m_bridgeReady) return;
-    command("bot.reset", {}, [this](const QJsonValue &value) {
+    QJsonObject params{{"botId", m_selectedBotId}};
+    command("bot.reset", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
         setMessage("已开启新的 Bot 对话");
@@ -2185,7 +2332,7 @@ void HostController::resetBotSession() {
 }
 void HostController::dismissBotItem(const QString &itemId) {
     if (!m_bridgeReady || itemId.trimmed().isEmpty()) return;
-    QJsonObject params{{"itemId", itemId.trimmed()}};
+    QJsonObject params{{"botId", m_selectedBotId}, {"itemId", itemId.trimmed()}};
     if (m_hostBot.contains("revision")) params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
     command("bot.item.dismiss", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
@@ -2194,11 +2341,53 @@ void HostController::dismissBotItem(const QString &itemId) {
 }
 void HostController::clearCompletedBotItems() {
     if (!m_bridgeReady) return;
-    QJsonObject params{{"clearCompleted", true}};
+    QJsonObject params{{"botId", m_selectedBotId}, {"clearCompleted", true}};
     if (m_hostBot.contains("revision")) params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
     command("bot.item.dismiss", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+    });
+}
+void HostController::watchBotSession(const QString &runtimeId, bool watch) {
+    if (!m_bridgeReady || runtimeId.trimmed().isEmpty()) return;
+    QJsonObject params{{"botId", m_selectedBotId}, {"runtimeId", runtimeId.trimmed()}, {"watch", watch}};
+    command("bot.watch", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        const auto msg = res.value("message").toString();
+        if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::respondBotAction(const QString &itemId, const QString &actionRequestId, const QString &decision, const QString &optionId, const QString &note) {
+    if (!m_bridgeReady || itemId.trimmed().isEmpty() || actionRequestId.trimmed().isEmpty()) return;
+    QJsonObject params{
+        {"botId", m_selectedBotId},
+        {"itemId", itemId.trimmed()},
+        {"actionRequestId", actionRequestId.trimmed()},
+        {"decision", decision.trimmed().isEmpty() ? "approve_once" : decision.trimmed()}
+    };
+    if (!optionId.trimmed().isEmpty()) params.insert("optionId", optionId.trimmed());
+    if (!note.trimmed().isEmpty()) params.insert("note", note.trimmed());
+    command("bot.respond", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        const auto msg = res.value("message").toString();
+        if (!msg.isEmpty()) setMessage(msg);
+    });
+}
+void HostController::controlBot(const QString &action, const QString &itemId, const QString &memoryEntry, bool force, const QString &groupId, const QString &nodeId) {
+    if (!m_bridgeReady || action.trimmed().isEmpty()) return;
+    QJsonObject params{{"botId", m_selectedBotId}, {"action", action.trimmed()}};
+    if (!itemId.trimmed().isEmpty()) params.insert("itemId", itemId.trimmed());
+    if (!memoryEntry.trimmed().isEmpty()) params.insert("memoryEntry", memoryEntry.trimmed());
+    if (force) params.insert("force", true);
+    if (!groupId.trimmed().isEmpty()) params.insert("groupId", groupId.trimmed());
+    if (!nodeId.trimmed().isEmpty()) params.insert("nodeId", nodeId.trimmed());
+    command("bot.control", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        const auto msg = res.value("message").toString();
+        if (!msg.isEmpty()) setMessage(msg);
     });
 }
 void HostController::openBotPath(const QString &path) {

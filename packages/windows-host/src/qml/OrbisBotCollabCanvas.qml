@@ -1,0 +1,324 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import Orbis.Host
+import "AgentCatalog.js" as AgentCatalog
+
+Popup {
+    id: root
+    objectName: "orbisBotCollabCanvasModal"
+    parent: Overlay.overlay
+    anchors.centerIn: parent
+    width: Math.min((Overlay.overlay ? Overlay.overlay.width : 800) - 40, 700)
+    height: Math.min((Overlay.overlay ? Overlay.overlay.height : 640) - 40, 560)
+    padding: 18
+    modal: true
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+    property var group: null
+    property bool connected: true
+    signal closeRequested()
+    signal controlRequested(string action, string groupId, string nodeId)
+
+    property string selectedNodeId: ""
+
+    readonly property var nodes: group && group.nodes ? group.nodes : []
+    readonly property var edges: group && group.edges ? group.edges : []
+    readonly property var artifacts: group && group.sharedArtifacts ? group.sharedArtifacts : []
+    readonly property var selectedNode: {
+        for (let i = 0; i < nodes.length; ++i) {
+            if (nodes[i].nodeId === selectedNodeId) return nodes[i]
+        }
+        return nodes.length > 0 ? nodes[0] : null
+    }
+
+    onClosed: root.closeRequested()
+
+    onGroupChanged: {
+        if (group !== null) {
+            if (nodes.length > 0 && (!selectedNodeId || !nodes.some(n => n.nodeId === selectedNodeId))) {
+                selectedNodeId = nodes[0].nodeId
+            }
+            if (!opened) open()
+            graphCanvas.requestPaint()
+        } else if (opened) {
+            close()
+        }
+    }
+
+    function modeLabel(mode) {
+        if (mode === "dag") return "并行分治"
+        if (mode === "review_loop") return "审查闭环"
+        if (mode === "race") return "多方案并行"
+        return "协作编排"
+    }
+
+    function statusLabel(st) {
+        if (st === "completed") return "已完成"
+        if (st === "running") return "执行中"
+        if (st === "needs_you") return "待确认"
+        if (st === "failed") return "失败"
+        if (st === "skipped") return "已跳过"
+        return "排队中"
+    }
+
+    function statusColor(st) {
+        if (st === "completed") return Theme.success
+        if (st === "running") return Theme.accent
+        if (st === "needs_you") return Theme.warning
+        if (st === "failed" || st === "rejected") return Theme.danger
+        return Theme.inkFaint
+    }
+
+    function computePositions(width, height) {
+        const byLayer = {}
+        const layers = []
+        for (let i = 0; i < nodes.length; ++i) {
+            const l = Number(nodes[i].layer || 0)
+            if (!byLayer[l]) { byLayer[l] = []; layers.push(l) }
+            byLayer[l].push(nodes[i])
+        }
+        layers.sort((a, b) => a - b)
+        const pos = {}
+        const padX = 76
+        const usableW = Math.max(120, width - padX * 2)
+        const stepX = layers.length > 1 ? usableW / (layers.length - 1) : 0
+        const loopSpace = (group && group.mode === "review_loop") ? 36 : 8
+        const usableH = Math.max(96, height - loopSpace)
+        for (let li = 0; li < layers.length; ++li) {
+            const list = byLayer[layers[li]]
+            const x = layers.length === 1 ? width / 2 : padX + li * stepX
+            const stepY = usableH / (list.length + 1)
+            for (let ni = 0; ni < list.length; ++ni) {
+                pos[list[ni].nodeId] = { x: x, y: stepY * (ni + 1) }
+            }
+        }
+        return pos
+    }
+
+    background: Rectangle {
+        radius: 18
+        color: Theme.surfaceTop
+        border.color: Theme.hairline
+        border.width: 1
+    }
+
+    contentItem: ColumnLayout {
+        spacing: 12
+
+        RowLayout {
+            Layout.fillWidth: true
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+                Label {
+                    text: "协作拓扑画布"
+                    font.pixelSize: 18
+                    font.weight: Font.DemiBold
+                    color: Theme.ink
+                }
+                Label {
+                    text: group ? (modeLabel(group.mode) + "  " + (group.title || "")) : ""
+                    font.pixelSize: 12
+                    color: Theme.inkMuted
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+            }
+            ActionButton {
+                text: "关闭"
+                implicitHeight: 40
+                onClicked: root.close()
+            }
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 220
+            radius: 14
+            color: Theme.surfaceBase
+            border.color: Theme.hairline
+            border.width: 1
+
+            Canvas {
+                id: graphCanvas
+                anchors.fill: parent
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    const pos = root.computePositions(width, height)
+
+                    for (let i = 0; i < root.edges.length; ++i) {
+                        const e = root.edges[i]
+                        const a = pos[e.fromNodeId]
+                        const b = pos[e.toNodeId]
+                        if (!a || !b) continue
+                        ctx.save()
+                        ctx.beginPath()
+                        if (e.kind === "review_feedback") {
+                            ctx.strokeStyle = e.active ? String(Theme.warning) : String(Theme.hairline)
+                            ctx.lineWidth = 2
+                            ctx.setLineDash([5, 4])
+                            ctx.moveTo(a.x, a.y + 22)
+                            ctx.quadraticCurveTo((a.x + b.x) / 2, height - 10, b.x, b.y + 22)
+                        } else {
+                            ctx.strokeStyle = e.active ? String(Theme.accent) : String(Theme.hairline)
+                            ctx.lineWidth = e.active ? 2 : 1.4
+                            const midX = (a.x + b.x) / 2
+                            ctx.moveTo(a.x + 56, a.y)
+                            ctx.bezierCurveTo(midX, a.y, midX, b.y, b.x - 56, b.y)
+                        }
+                        ctx.stroke()
+                        ctx.restore()
+                    }
+                }
+            }
+
+            Repeater {
+                model: root.nodes
+                delegate: Rectangle {
+                    readonly property var nodeObj: modelData
+                    readonly property var pt: root.computePositions(graphCanvas.width, graphCanvas.height)[nodeObj.nodeId] || { x: 80, y: 80 }
+                    readonly property bool isSel: nodeObj.nodeId === root.selectedNodeId
+                    x: pt.x - width / 2
+                    y: pt.y - height / 2
+                    width: 118
+                    height: 48
+                    radius: 12
+                    color: Theme.surfaceLift
+                    opacity: nodeObj.status === "skipped" ? 0.5 : 1.0
+                    border.width: isSel ? 2 : 1.2
+                    border.color: isSel ? Theme.accent : root.statusColor(nodeObj.status)
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        spacing: 2
+                        RowLayout {
+                            spacing: 5
+                            Rectangle {
+                                width: 7; height: 7; radius: 4
+                                color: root.statusColor(nodeObj.status)
+                            }
+                            Label {
+                                text: nodeObj.title || nodeObj.nodeId
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                color: Theme.ink
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                        }
+                        Label {
+                            text: AgentCatalog.botDisplayName(nodeObj.agentKind || "codex") + "  " + root.statusLabel(nodeObj.status)
+                            font.pixelSize: 12
+                            color: Theme.inkMuted
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.selectedNodeId = nodeObj.nodeId
+                            graphCanvas.requestPaint()
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            visible: root.selectedNode !== null
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            radius: 14
+            color: Theme.surfaceLift
+            border.color: Theme.hairline
+            border.width: 1
+
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 8
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Label {
+                        text: root.selectedNode ? ((root.selectedNode.title || "") + "  " + AgentCatalog.botDisplayName(root.selectedNode.agentKind || "codex")) : ""
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold
+                        color: Theme.ink
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        text: root.selectedNode ? root.statusLabel(root.selectedNode.status) : ""
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        color: root.selectedNode ? root.statusColor(root.selectedNode.status) : Theme.inkMuted
+                    }
+                }
+
+                Label {
+                    text: root.selectedNode ? ("分支 " + (root.selectedNode.branch || "主目录") + (root.selectedNode.diffAdditions !== undefined ? ("  +" + root.selectedNode.diffAdditions + " / -" + root.selectedNode.diffDeletions) : "")) : ""
+                    font.pixelSize: 12
+                    color: Theme.inkMuted
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                }
+
+                Label {
+                    text: root.selectedNode ? (root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
+                    font.pixelSize: 12
+                    color: Theme.inkMuted
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+
+                Item { Layout.fillHeight: true }
+
+                RowLayout {
+                    spacing: 8
+                    ActionButton {
+                        visible: root.group && root.group.mode === "race" && root.selectedNode && root.selectedNode.role === "contestant" && !root.group.winnerNodeId
+                        text: "采用此方案"
+                        primary: true
+                        implicitHeight: 40
+                        enabled: root.connected
+                        onClicked: root.controlRequested("select_race_winner", root.group.groupId, root.selectedNode.nodeId)
+                    }
+                    ActionButton {
+                        visible: root.group && root.group.mode === "review_loop" && root.group.status === "needs_you"
+                        text: "强制通过审查"
+                        primary: true
+                        implicitHeight: 40
+                        enabled: root.connected
+                        onClicked: root.controlRequested("approve_review_override", root.group.groupId, "")
+                    }
+                    ActionButton {
+                        visible: root.group && (root.group.status === "running" || root.group.status === "needs_you")
+                        text: "停止协作组"
+                        implicitHeight: 40
+                        enabled: root.connected
+                        onClicked: root.controlRequested("stop_collab_group", root.group.groupId, "")
+                    }
+                    ActionButton {
+                        visible: root.group && (root.group.status === "completed" || root.group.status === "failed" || root.group.status === "cancelled")
+                        text: "合并并清理"
+                        primary: true
+                        implicitHeight: 40
+                        enabled: root.connected
+                        onClicked: {
+                            root.controlRequested("cleanup_collab_group", root.group.groupId, "")
+                            root.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

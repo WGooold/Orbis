@@ -31,6 +31,11 @@ struct ConnectionStatusView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if store.supportsHostBot && store.botSnapshot?.enabled != false {
+                        StatusSection(title: L10n.tr("工作模式"), verticalPadding: 8) {
+                            OrbisAppModeSwitcherView().padding(.vertical, 4)
+                        }
+                    }
                     StatusSection(title: L10n.tr("连接"), verticalPadding: 8) {
                         OrbisMotionButton { connectionOpen = true } label: {
                             HStack(spacing: 12) {

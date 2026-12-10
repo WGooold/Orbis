@@ -93,9 +93,9 @@ private slots:
 
         // Verify sharedWorkspacePane / page-button-workspace no longer exists in Desktop UI
         QVERIFY2(findVisualItem(window->contentItem(), "sharedWorkspacePane") == nullptr, "sharedWorkspacePane must be removed");
+        QTest::qWait(250);
         if (!shotDir.isEmpty()) {
             QDir().mkpath(shotDir);
-            QTest::qWait(150);
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-01-overview-no-workspace-tab.png"));
         }
 
@@ -122,39 +122,21 @@ private slots:
         QVERIFY2(headerCard->height() >= 60 && dispatchCard->height() >= 140,
                  qPrintable(QString("Cards collapsed! header=%1 dispatch=%2").arg(headerCard->height()).arg(dispatchCard->height())));
 
-        // 1. Verify Bot pane is a clean single-screen view (no secondary tabs, no KPI cards, no config/spawn/autoTidy)
+        // 1. Verify Bot pane is a clean single-screen v2 workbench (no legacy CLI selector, no secondary tabs, no KPI cards)
         QVERIFY2(findVisualItem(botPane, "botTabBar") == nullptr, "botTabBar must be removed");
         QVERIFY2(findVisualItem(botPane, "botTab_config") == nullptr, "botTab_config must be removed");
         QVERIFY2(findVisualItem(botPane, "botTab_docs") == nullptr, "botTab_docs must be removed");
         QVERIFY2(findVisualItem(botPane, "botConfigCard") == nullptr, "botConfigCard must be removed");
         QVERIFY2(findVisualItem(botPane, "botMetric_running") == nullptr, "redundant KPI cards must be removed");
+        QVERIFY2(findVisualItem(botPane, "botAgentDropdownBtn") == nullptr, "legacy CLI carrier dropdown must be removed in v2");
         QVERIFY2(findVisualItem(window->contentItem(), "botSpawn_headless") == nullptr, "spawnMode UI must be removed");
         QVERIFY2(findVisualItem(window->contentItem(), "toggleBotAutoTidyBtn") == nullptr, "autoTidyUp UI must be removed");
 
-        QCOMPARE(controller.hostBot().value("spawnMode").toString(), QString("headless"));
+        QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"), "v1 spawnMode and agentKind must be absent from hostBot snapshot");
         QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
 
-        auto *agentDropdownBtn = findVisualItem(botPane, "botAgentDropdownBtn");
-        QVERIFY(agentDropdownBtn && agentDropdownBtn->isVisible());
-        QVERIFY(QMetaObject::invokeMethod(agentDropdownBtn, "clicked"));
-
-        auto *agentMenu = agentDropdownBtn->findChild<QObject *>("botAgentMenu");
-        QVERIFY(agentMenu);
-        QTRY_VERIFY(agentMenu->property("visible").toBool());
-
-        auto *agentMenuContent = agentMenu->property("contentItem").value<QQuickItem *>();
-        QVERIFY(agentMenuContent);
-        auto *claudeBtn = findVisualItem(agentMenuContent, "botAgent_claude");
-        QVERIFY(claudeBtn);
-        if (controller.hostBot().value("agentKind").toString() != "claude") {
-            const int r0 = botPane->property("loadedRevision").toInt();
-            QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(botPane->property("loadedRevision").toInt() > r0 && !controller.busy(), 10000);
-        } else {
-            QVERIFY(QMetaObject::invokeMethod(claudeBtn, "clicked"));
-        }
-        QTRY_VERIFY(!agentMenu->property("visible").toBool());
-        QCOMPARE(controller.hostBot().value("agentKind").toString(), QString("claude"));
+        auto *delegationPill = findVisualItem(botPane, "botDelegationPill");
+        QVERIFY2(delegationPill && delegationPill->isVisible(), "Transparent delegation pill must be visible on header");
 
         // 2. Switch to Settings page (page 3): verify delegation, look-around, and deeper 准则与记忆 modal editor
         auto *settingsNavBtn = findVisualItem(window->contentItem(), "page-button-3");
@@ -264,6 +246,10 @@ private slots:
         memoryEditor->setProperty("text", customMem);
         QTRY_VERIFY(docsPopup->property("docsDirty").toBool());
         QVERIFY(saveBtn->isEnabled());
+        if (!shotDir.isEmpty()) {
+            QTest::qWait(250);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-04-settings-bot-docs.png"));
+        }
 
         const int revBeforeSave = controller.hostBot().value("revision", -1).toInt();
         QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));
@@ -356,17 +342,78 @@ private slots:
                 {"updatedAt", 1764547250000LL}
             }
         });
+        liveSnap.insert("deskDigest", QJsonObject{
+            {"generatedAt", 1764547280000LL},
+            {"gitReady", true},
+            {"externalSessions", QJsonArray{
+                QJsonObject{
+                    {"runtimeId", "codex:ext-99"},
+                    {"sessionId", "codex:s-99"},
+                    {"agentKind", "codex"},
+                    {"title", "重构本地重连队列"},
+                    {"cwd", "/Volumes/WD1TB/Orbis/orbis"},
+                    {"status", "running"},
+                    {"watched", false},
+                    {"updatedAt", 1764547280000LL}
+                }
+            }},
+            {"recentWorkspaces", QJsonArray{}}
+        });
+        liveSnap.insert("settledRecords", QJsonArray{
+            QJsonObject{
+                {"id", "settled-0"},
+                {"origin", "dispatched"},
+                {"title", "修复底部安全区"},
+                {"summary", "已合回并清理临时工作树"},
+                {"settledAt", 1764547000000LL},
+                {"worktreeCleaned", true}
+            }
+        });
+        liveSnap.insert("modelReady", true);
+        liveSnap.insert("modelLabel", "Claude Sonnet 4.5");
+        liveSnap.insert("availableModels", QJsonArray{
+            QJsonObject{
+                {"id", "orbis-claude/claude-sonnet-4-5"},
+                {"provider", "orbis-claude"},
+                {"providerLabel", "Claude · LinkBus"},
+                {"modelId", "claude-sonnet-4-5"},
+                {"label", "Claude Sonnet 4.5"}
+            },
+            QJsonObject{
+                {"id", "openai-codex/gpt-5.2-codex"},
+                {"provider", "openai-codex"},
+                {"providerLabel", "Codex · ChatGPT Pro"},
+                {"modelId", "gpt-5.2-codex"},
+                {"label", "GPT-5.2 Codex"}
+            }
+        });
         controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
 
         auto *statusLabel = findVisualItem(botPane, "botStatusLabel");
+        auto *modelSelectBtn = findVisualItem(botPane, "botModelSelectBtn");
         auto *clearBtn = findVisualItem(botPane, "clearCompletedBotBtn");
-        QTRY_VERIFY(statusLabel && clearBtn && clearBtn->isVisible());
+        auto *decisionDock = findVisualItem(botPane, "botDecisionDockCard");
+        auto *watchBtn = findVisualItem(botPane, "watchSessionBtn_codex:ext-99");
+        auto *settledRow = findVisualItem(botPane, "settledRow_settled-0");
+        QTRY_VERIFY(statusLabel && modelSelectBtn && modelSelectBtn->isVisible() && clearBtn && clearBtn->isVisible() && decisionDock && decisionDock->isVisible() && watchBtn && watchBtn->isVisible() && settledRow && settledRow->isVisible());
         QCOMPARE(statusLabel->property("text").toString(), QString("1 个等待审批"));
 
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-02-bot-pane-light.png"));
         }
+
+        // Verify Bot 模型与供应商 picker popup opens cleanly & renders model candidates
+        QVERIFY(QMetaObject::invokeMethod(modelSelectBtn, "clicked"));
+        auto *modelPopup = window->findChild<QObject *>("botModelPickerPopup");
+        QVERIFY(modelPopup);
+        QTRY_VERIFY(modelPopup->property("visible").toBool());
+        QTest::qWait(120);
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/02-qt-bot-model-picker-light.png"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(modelPopup, "close"));
+        QTRY_VERIFY(!modelPopup->property("visible").toBool());
 
         // 5. Capture Dark mode screenshot of Tab 0
         auto *theme = engine.singletonInstance<QObject *>("Orbis.Host", "Theme");

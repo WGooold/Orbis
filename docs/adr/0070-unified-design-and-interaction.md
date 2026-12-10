@@ -113,3 +113,33 @@ Android 的[逐屏对照与设备证据](../../.artifacts/design-alignment-20261
 2026-11-17 FOLD-06（S13、S17、S32）：iPhone Duo 完全合拢时，聊天／供应商／设置由系统 `TabView` 提供三个根标签，交给系统布局到共享竖向栏区域；接入依据见 [Apple 官方介绍](https://developer.apple.com/videos/play/tech-talks/111462/)。闭合状态读取系统铰链的 `.closed`，原生标签栏按页面与目录覆盖状态显示；标签容器覆盖可用区域，720pt 限宽应用于内部页面。原有页面标题与操作保留。实现见 [ContentView.swift](../../ios/Orbis/Orbis/ContentView.swift)；回归见 `OrbisUITests.testClosedFoldUsesSystemTabBarAndKeepsPageActions`，覆盖闭合预览的系统标签栏、横竖屏与三页切换。iOS Debug 应用与 UI 测试目标编译通过；设备用例未执行，QA MCP 连接被拒绝，未登记看板。闭合预览仅切换应用状态，系统竖栏位置须由实际 Duo 闭合姿态验证。证据见 [.artifacts/iphone-duo-system-navigation-20261117/verification.json](../../.artifacts/iphone-duo-system-navigation-20261117/verification.json)。未安装，待用户验证。
 
 2026-11-17 FOLD-05（S13、S17）：竖屏半展开阅读时，导航和输入之间的全部空白作为上下滑动区，替代 FOLD-04 的三个可见翻页按钮；静止握持与轻点不触发翻页。空白区使用原生拖动与惯性，正文沿用唯一偏移写入和阅读锚点；直接拖动正文、输入法、姿态、会话归属或可见性变化会中止旧操作。VoiceOver 保留翻页与回到最新动作。实现见 [ChatView.swift](../../ios/Orbis/Orbis/ChatView.swift)、[ChatNativeTranscriptView.swift](../../ios/Orbis/Orbis/ChatNativeTranscriptView.swift)、[ChatPageScheduling.swift](../../ios/Orbis/Orbis/ChatPageScheduling.swift) 与 [MotionGeometry.swift](../../ios/Orbis/Orbis/MotionGeometry.swift)；回归见 [FoldReadingTests.swift](../../ios/Orbis/Tests/FoldReadingTests.swift)、`OrbisUITests.testFoldReadingSurfaceAndKeyboardKeepDraftAndViewport` 与 `testFoldReadingBlankSurfaceReplacesPagingButtons`。35 项核心测试及 iOS Debug 应用、UI 测试目标编译通过；首次并行横屏测试失败与最终通过分别保留在[本轮证据](../../.artifacts/iphone-duo-reading-surface-20261117/verification.json)。UI 用例未执行；QA MCP 连接被拒绝，未登记看板。未安装，滑动手感、中文候选栏与姿态切换待用户验证；用 Xcode 打开 `ios/Orbis/Orbis.xcodeproj`，选择 Orbis 与 iPhone Duo 后运行。
+
+## 胶囊视觉对齐与同心圆几何规范（CAPSULE-OPTICAL-01）
+
+为消除嵌套圆角边缘割裂、胶囊按钮/标签内图标与文字视觉偏心，以及窄视口下的文本溢出，桌面端与移动端统一采用以下几何与光学补偿规范（参考 Apple iOS 26 `ConcentricRectangle` 同心圆模型与 iPhone 灵动岛胶囊视觉对齐原理）：
+
+1. **嵌套圆角同心圆公式（Concentric Corner Geometry）**
+   - 任意贴边嵌套在圆角容器（外半径 $R_{\text{outer}}$、内边距 $p$）内部的卡片、列表项、按钮或徽章，其内圆角必须满足：
+     $$R_{\text{inner}} = \max(R_{\min},\ R_{\text{outer}} - p)$$
+   - 禁止内外容器使用相同圆角半径（否则 45° 对角线间距会膨胀 $\sqrt{2}$ 倍，产生明显的视觉脱节）。
+   - 桌面端 `Card`（`Theme.radiusLg = 24px`）：`padding = 12` 时内层列表项、底部按钮、角落图标按钮统一使用 `12px`；`padding = 14` 时内层卡片使用 `10px`。
+   - 图标按钮居中实现约束：在 Qt Quick Controls `AbstractButton` 中，禁止直接对 `contentItem` 根节点写 `anchors.centerIn: parent`（会被控件内部几何布局覆写导致图标紧贴左侧边缘），必须在外层包裹 `Item` 再将内部 `SymbolIcon` 或 `Row` 居中。
+
+2. **灵动岛式胶囊图标与文字动态对齐与边距补偿（Dynamic Island Capsule Optical Compensation）**
+   - 对于高度为 $H$、两端为半圆（半径 $R = H / 2$）的胶囊按钮、状态标签、筛选芯片与计数徽章：
+     - **图标侧同心内边距（Icon-Side Concentric Padding）**：圆形或图标轮廓天然向内退让，应与半圆端盖同心：
+       - 常规图标/头像（$d \ge 12\text{px}$）：$p_{\text{icon}} = \max(6,\ \text{round}((H - d) / 2))$
+       - 微型状态点（$d < 12\text{px}$）：$p_{\text{dot}} = \max(8,\ \text{round}(H \times 0.34))$
+     - **文字侧光学边距补偿（Text-Side Optical Compensation）**：文字/数字左右边界为垂直硬边，靠近半圆弧会产生挤压感，因此纯文字端必须比图标端更宽：
+       $$p_{\text{text}} = \max(10,\ \text{round}(H \times 0.44))$$
+     - **居中图文胶囊的动态视觉重心偏移（Optical Center Shift）**：当左侧有图标、右侧为文字且整体居中时，施加动态光学偏移以抵消文字视觉重量导致的右偏感：
+       $$\Delta x_{\text{optical}} = -\max(1,\ \text{round}(H \times 0.05))$$
+       右侧有图标、左侧为文字时取正值 $+\max(1,\ \text{round}(H \times 0.05))$；纯文字或双侧对称时为 `0`。
+
+3. **防溢出与响应式预算（Zero-Overflow Budget）**
+   - 胶囊控件总宽必须由内容宽与两侧动态补偿边距共同计算：$W \ge W_{\text{content}} + p_{\text{leading}} + p_{\text{trailing}}$，禁止硬编码小于内容宽度的固定 `implicitWidth`。
+   - 受限行内单行文字必须配置 `Layout.fillWidth: true`（配合 `Layout.minimumWidth: 0`）与 `elide: Text.ElideRight`；多操作按钮行与多标签条统一使用可换行 `Flow` 容器，确保在桌面最小窗口宽度（1020px）下无任何文本或控件超出卡片边框。
+
+4. **统一实现入口**
+   - 桌面端：`packages/windows-host/src/qml/Theme.qml`（`concentricRadius`、`capsuleIconPadding`、`capsuleTextPadding`、`capsuleOpticalShift`、`capsuleWidth`）、`ActionButton.qml`、`OrbisBotPane.qml`、`Main.qml`。
+   - 移动端：`ios/Orbis/Orbis/OrbisBotViews.swift`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`。

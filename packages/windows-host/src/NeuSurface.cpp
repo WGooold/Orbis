@@ -167,7 +167,7 @@ void drawNinePatchImage(QPainter *painter, const QRectF &target, const QImage &i
     }
 }
 
-class NeuSurfaceNode final : public QSGNode {
+class NeuSurfaceNode final : public QSGTransformNode {
 public:
     ~NeuSurfaceNode() override {
         clearSlices();

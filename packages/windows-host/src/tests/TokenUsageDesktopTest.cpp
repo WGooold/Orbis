@@ -4,6 +4,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QQmlApplicationEngine>
@@ -351,6 +352,385 @@ private slots:
         for (const auto &err : qmlWarnings) warningTexts.append(err.toString());
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(QString("Unexpected QML warnings:\n%1").arg(warningTexts.join("\n"))));
     }
+
+    void tokenUsagePaneScansOrbisBotAndResourceManagerRendersOrbisBotGroup() {
+        const QString nodeBin = QStandardPaths::findExecutable("node");
+        QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
+
+        const QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+        QVERIFY2(!runtimeRoot.isEmpty() && QFile::exists(runtimeRoot + "/packages/host/dist/desktop-bridge.js"),
+                 "ORBIS_WORKTREE_ROOT must point to built worktree");
+        const QString shotDir = qEnvironmentVariable("ORBIS_BOT_SCREENSHOT_DIR");
+        const QString liveBotJsonl = qEnvironmentVariable("ORBIS_LIVE_BOT_JSONL");
+        const QString peerScript = qEnvironmentVariable("ORBIS_DESKTOP_PEER_SCRIPT");
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString fakeHome = temp.filePath("home");
+        const QString dataDir = temp.filePath("desktop");
+        const QString stateDir = temp.filePath("host-state");
+        const QString claudeProj = fakeHome + "/.claude/projects/mall-suite";
+        const QString defaultBotSessDir = stateDir + "/bot/home/sessions/default-ws";
+        const QString projectBotSessDir = stateDir + "/bots/mall-bot/home/sessions/mall-ws";
+        QDir().mkpath(claudeProj);
+        QDir().mkpath(defaultBotSessDir);
+        QDir().mkpath(projectBotSessDir);
+        QDir().mkpath(dataDir);
+        QDir().mkpath(stateDir);
+
+        // 1. Seed a priced Claude Code worker turn for comparison
+        {
+            QFile logFile(claudeProj + "/worker-session.jsonl");
+            QVERIFY(logFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            const QString ts = QDateTime::currentDateTimeUtc().addSecs(-300).toString(Qt::ISODateWithMs);
+            const QJsonObject line{
+                {"type", "assistant"},
+                {"sessionId", "sess-claude-worker"},
+                {"timestamp", ts},
+                {"message", QJsonObject{
+                    {"id", "msg_claude_worker_1"},
+                    {"model", "claude-sonnet-4-6"},
+                    {"stop_reason", "end_turn"},
+                    {"usage", QJsonObject{
+                        {"input_tokens", 2000},
+                        {"output_tokens", 500},
+                        {"cache_read_input_tokens", 3500},
+                        {"cache_creation_input_tokens", 0},
+                    }},
+                }},
+            };
+            logFile.write(QJsonDocument(line).toJson(QJsonDocument::Compact) + "\n");
+            logFile.close();
+        }
+
+        // 2. Populate Project Bot & Default Orbis Bot JsonlSessionRepo v4 logs (including turn_end to verify zero double-counting)
+        int expectedBotRequests = 0;
+        int expectedBotTokens = 0;
+        if (!liveBotJsonl.isEmpty() && QFile::exists(liveBotJsonl)) {
+            QFile src(liveBotJsonl);
+            QVERIFY(src.open(QIODevice::ReadOnly));
+            QByteArray rawLines = src.readAll();
+            src.close();
+
+            QByteArray lastAssistantMsgJson;
+            for (const QByteArray &lineBytes : rawLines.split('\n')) {
+                if (lineBytes.trimmed().isEmpty()) continue;
+                const QJsonObject obj = QJsonDocument::fromJson(lineBytes).object();
+                if (obj.value("type").toString() == "message") {
+                    const QJsonObject msg = obj.value("message").toObject();
+                    if (msg.value("role").toString() == "assistant") {
+                        const QJsonObject u = msg.value("usage").toObject();
+                        const int tok = u.value("input").toInt() + u.value("output").toInt()
+                                      + u.value("cacheRead").toInt() + u.value("cacheWrite").toInt();
+                        if (tok > 0) {
+                            expectedBotRequests += 1;
+                            expectedBotTokens += tok;
+                            lastAssistantMsgJson = QJsonDocument(msg).toJson(QJsonDocument::Compact);
+                        }
+                    }
+                }
+            }
+            QVERIFY2(expectedBotRequests > 0, "Live Orbis Bot JSONL must contain real assistant usage records");
+
+            QFile dst(projectBotSessDir + "/live-project-bot.jsonl");
+            QVERIFY(dst.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            dst.write(rawLines);
+            if (!rawLines.endsWith('\n')) dst.write("\n");
+            const QJsonObject turnEndLine{
+                {"type", "turn_end"},
+                {"id", "turn_end_dup_guard_live"},
+                {"timestamp", QDateTime::currentDateTimeUtc().toMSecsSinceEpoch()},
+                {"message", QJsonDocument::fromJson(lastAssistantMsgJson).object()},
+            };
+            dst.write(QJsonDocument(turnEndLine).toJson(QJsonDocument::Compact) + "\n");
+            dst.close();
+        } else {
+            const qint64 nowMs = QDateTime::currentDateTimeUtc().addSecs(-90).toMSecsSinceEpoch();
+            const QJsonObject assistantMsg1{
+                {"role", "assistant"},
+                {"model", "gpt-6.2-sol"},
+                {"usage", QJsonObject{{"input", 4200}, {"output", 180}, {"cacheRead", 2600}, {"cacheWrite", 0}}},
+            };
+            {
+                QFile f1(defaultBotSessDir + "/default-bot.jsonl");
+                QVERIFY(f1.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                f1.write(QJsonDocument(QJsonObject{{"type", "message"}, {"id", "bot_msg_1"}, {"timestamp", nowMs}, {"message", assistantMsg1}}).toJson(QJsonDocument::Compact) + "\n");
+                f1.write(QJsonDocument(QJsonObject{{"type", "turn_end"}, {"id", "bot_turn_end_1"}, {"timestamp", nowMs + 5}, {"message", assistantMsg1}}).toJson(QJsonDocument::Compact) + "\n");
+                f1.close();
+            }
+            const QJsonObject assistantMsg2{
+                {"role", "assistant"},
+                {"model", "claude-sonnet-4-6"},
+                {"usage", QJsonObject{{"input", 3000}, {"output", 420}, {"cacheRead", 1600}, {"cacheWrite", 0}}},
+            };
+            {
+                QFile f2(projectBotSessDir + "/mall-bot.jsonl");
+                QVERIFY(f2.open(QIODevice::WriteOnly | QIODevice::Truncate));
+                f2.write(QJsonDocument(QJsonObject{{"type", "message"}, {"id", "bot_msg_2"}, {"timestamp", nowMs + 1000}, {"message", assistantMsg2}}).toJson(QJsonDocument::Compact) + "\n");
+                f2.write(QJsonDocument(QJsonObject{{"type", "turn_end"}, {"id", "bot_turn_end_2"}, {"timestamp", nowMs + 1005}, {"message", assistantMsg2}}).toJson(QJsonDocument::Compact) + "\n");
+                f2.close();
+            }
+            expectedBotRequests = 2;
+            expectedBotTokens = 12000;
+        }
+
+        // Optional real local Relay + E2EE phone peer pre-seeding host identity & device store
+        QProcess peerProc;
+        const QString readyFile = temp.filePath("peer-ready.json");
+        const QString connectedFile = temp.filePath("peer-connected.json");
+        const QString stopFile = temp.filePath("peer-stop.flag");
+        QString relayUrl = QStringLiteral("ws://127.0.0.1:1");
+        QString hostCred = QStringLiteral("orbis_host_qa_usage_bot");
+        QString hostId = QStringLiteral("host-qa-usage");
+        const bool runLivePeer = !peerScript.isEmpty() && QFile::exists(peerScript);
+        auto stopPeer = qScopeGuard([&]() {
+            HostController::s_credentialLoader = nullptr;
+            if (peerProc.state() != QProcess::NotRunning) {
+                QFile sf(stopFile);
+                if (sf.open(QIODevice::WriteOnly)) sf.write("1");
+                if (!peerProc.waitForFinished(3000)) peerProc.kill();
+            }
+        });
+        if (runLivePeer) {
+            peerProc.setProcessChannelMode(QProcess::ForwardedChannels);
+            peerProc.start(nodeBin, {peerScript, stateDir, readyFile, connectedFile, stopFile});
+            QVERIFY(peerProc.waitForStarted(5000));
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(readyFile), 10000);
+            QFile rf(readyFile);
+            QVERIFY(rf.open(QIODevice::ReadOnly));
+            const QJsonObject readyObj = QJsonDocument::fromJson(rf.readAll()).object();
+            relayUrl = readyObj.value("relayUrl").toString();
+            hostCred = readyObj.value("hostHandle").toString();
+            hostId = readyObj.value("hostId").toString();
+            QVERIFY(!relayUrl.isEmpty() && !hostCred.isEmpty() && !hostId.isEmpty());
+        }
+
+        HostController::s_credentialLoader = [hostId, relayUrl, hostCred](const QString &, QString *) {
+            return QJsonObject{
+                {"hostId", hostId},
+                {"email", QStringLiteral("qa@orbis.local")},
+                {"relayUrl", relayUrl},
+                {"credential", hostCred},
+            };
+        };
+
+        const QByteArray oldHome = qgetenv("HOME");
+        const QByteArray oldLanPort = qgetenv("ORBIS_LAN_PORT");
+        qputenv("HOME", fakeHome.toUtf8());
+        qputenv("ORBIS_LAN_PORT", "0");
+        auto restoreHome = qScopeGuard([oldHome, oldLanPort]() {
+            if (oldHome.isEmpty()) qunsetenv("HOME");
+            else qputenv("HOME", oldHome);
+            if (oldLanPort.isNull()) qunsetenv("ORBIS_LAN_PORT");
+            else qputenv("ORBIS_LAN_PORT", oldLanPort);
+        });
+
+        {
+            QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);
+            appearance.beginGroup("Appearance");
+            appearance.setValue("material", "mist");
+            appearance.setValue("mode", "light");
+            appearance.endGroup();
+        }
+
+        HostController controller(runtimeRoot, dataDir, stateDir, dataDir, false);
+        controller.m_settings.setValue("relayUrl", relayUrl);
+        controller.m_settings.setValue("runHost", runLivePeer);
+        controller.m_settings.setValue("piIntegrationEnabled", false);
+        controller.m_settings.setValue("claudeIntegrationEnabled", false);
+        controller.m_settings.setValue("codexEnabled", false);
+        controller.m_settings.setValue("dshEnabled", false);
+        controller.m_tick.stop();
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 920);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.credentialsLoading() && !controller.busy(), 15000);
+
+        if (runLivePeer) {
+            controller.m_settings.setValue("relayUrl", relayUrl);
+            controller.m_credential = hostCred;
+            controller.m_hostId = hostId;
+            if (!controller.desiredRunning()) controller.startHost();
+            QTRY_VERIFY2_WITH_TIMEOUT(controller.state() == "connected" && QFile::exists(connectedFile),
+                                      qPrintable(QString("state=%1 msg=%2 block=%3").arg(controller.state(), controller.message(), controller.connectionBlockReason())),
+                                      20000);
+            QTest::qWait(450);
+            if (!shotDir.isEmpty()) {
+                QDir().mkpath(shotDir);
+                QVERIFY(window->grabWindow().save(shotDir + "/desktop-01b-overview-connected-live.png"));
+            }
+        }
+
+        // Navigate to Agent page (page 2) and capture Agent shortcut screenshot
+        auto *agentNavBtn = findVisualItem(window->contentItem(), "page-button-2");
+        QVERIFY(agentNavBtn && agentNavBtn->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          agentNavBtn->mapToScene(agentNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 2);
+        QTest::qWait(350);
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-05-agent-usage-shortcut.png"));
+        }
+
+        // Open Token Usage subpage (page 8)
+        auto *usageShortcutBtn = findVisualItem(window->contentItem(), "openTokenUsageShortcut");
+        QVERIFY(usageShortcutBtn && usageShortcutBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(usageShortcutBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 8);
+
+        auto *pane = findVisualItem(window->contentItem(), "tokenUsagePane");
+        QTRY_VERIFY_WITH_TIMEOUT(pane && pane->isVisible(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().contains("summary"), 15000);
+
+        // Verify Orbis Bot row exists and turn_end lines were NOT double-counted
+        const auto summary = controller.tokenUsage().value("summary").toMap();
+        QCOMPARE(summary.value("requestCount").toInt(), expectedBotRequests + 1);
+        QCOMPARE(summary.value("totalTokens").toInt(), expectedBotTokens + 6000);
+
+        auto *botRow = findVisualItem(pane, "usage-row-agent-orbisBot");
+        QVERIFY2(botRow && botRow->isVisible(), "Orbis Bot row must appear in By-Agent usage table");
+
+        auto scrollTo = [&](qreal y) {
+            if (auto *pageScroll = findVisualItem(window->contentItem(), "pageScroll")) {
+                for (auto *child : pageScroll->childItems()) {
+                    if (child->inherits("QQuickFlickable")) {
+                        child->setProperty("contentY", y);
+                        break;
+                    }
+                }
+            }
+        };
+
+        scrollTo(220);
+        QTest::qWait(350);
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-06-token-usage-by-agent.png"));
+        }
+
+        scrollTo(0);
+        QTest::qWait(100);
+        auto *agentSelector = findVisualItem(pane, "usageAgentSelector");
+        QVERIFY(agentSelector && agentSelector->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(agentSelector, "clicked"));
+        QQuickItem *botOption = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT((botOption = findVisualItem(window->contentItem(), "usage-agent-orbisBot")) != nullptr && botOption->isVisible(), 5000);
+        QVERIFY(QMetaObject::invokeMethod(botOption, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.tokenUsageLoading() && controller.tokenUsage().value("agent").toString() == "orbisBot", 10000);
+
+        const auto botOnlySummary = controller.tokenUsage().value("summary").toMap();
+        QCOMPARE(botOnlySummary.value("requestCount").toInt(), expectedBotRequests);
+        QCOMPARE(botOnlySummary.value("totalTokens").toInt(), expectedBotTokens);
+
+        auto *requestsTab = findVisualItem(pane, "usage-tab-requests");
+        QVERIFY(requestsTab);
+        QVERIFY(QMetaObject::invokeMethod(requestsTab, "clicked"));
+        auto *infoBtn = findVisualItem(pane, "usageInfoButton");
+        QVERIFY(infoBtn);
+        QVERIFY(QMetaObject::invokeMethod(infoBtn, "clicked"));
+        QTest::qWait(350);
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-07-token-usage-filtered-orbisbot.png"));
+            scrollTo(520);
+            QTest::qWait(250);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-07b-token-usage-recent-requests.png"));
+            scrollTo(0);
+        }
+
+        if (runLivePeer) {
+            // 3. Navigate to Resource Manager (page 5) against REAL live HostService + ResourceManager!
+            QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 5)));
+            QTRY_COMPARE(window->property("page").toInt(), 5);
+            auto *rmView = findVisualItem(window->contentItem(), "resourceManagerView");
+            QTRY_VERIFY_WITH_TIMEOUT(rmView && rmView->isVisible(), 5000);
+            controller.refreshResources(true);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.resourcesLoading() && controller.resourceSnapshot().contains("agents"), 10000);
+
+            bool foundOrbisBotGroup = false;
+            QString mallSessionItemId;
+            QString mallRuntimeId;
+            for (const QVariant &agVar : controller.resourceSnapshot().value("agents").toList()) {
+                const QVariantMap ag = agVar.toMap();
+                if (ag.value("id").toString() == "agent:orbisBot") {
+                    foundOrbisBotGroup = true;
+                    QCOMPARE(ag.value("label").toString(), QStringLiteral("Orbis Bot"));
+                    QCOMPARE(ag.value("locality").toString(), QStringLiteral("local"));
+                    const QVariantList sessions = ag.value("sessions").toList();
+                    QCOMPARE(sessions.size(), 2);
+                    for (const QVariant &sVar : sessions) {
+                        const QVariantMap s = sVar.toMap();
+                        if (s.value("title").toString() == QStringLiteral("商城项目")) {
+                            QVERIFY2(s.value("cwd").toString().endsWith("/api-server"),
+                                     qPrintable(QString("Expected projectDirs[0] api-server cwd, got %1").arg(s.value("cwd").toString())));
+                            QVERIFY(s.value("pid").isNull() || s.value("pid").toInt() == 0);
+                            mallSessionItemId = s.value("id").toString();
+                            mallRuntimeId = s.value("runtimeId").toString();
+                        }
+                    }
+                }
+            }
+            QVERIFY2(foundOrbisBotGroup && !mallSessionItemId.isEmpty(), "Real ResourceManager must expose agent:orbisBot with 商城项目 session");
+            QQuickItem *renderedBotGroupLabel = nullptr;
+            QTRY_VERIFY_WITH_TIMEOUT((renderedBotGroupLabel = findVisualItem(rmView, "resource-group-label-agent:orbisBot")) != nullptr && renderedBotGroupLabel->isVisible(), 5000);
+            QCOMPARE(renderedBotGroupLabel->property("text").toString(), QStringLiteral("Orbis Bot"));
+            QVERIFY2(findVisualItem(rmView, "resource-group-label-agent:pi") == nullptr, "In-process Orbis Bot must never render under Pi group in QML");
+
+            rmView->setProperty("hostExpanded", true);
+            QTest::qWait(400);
+            if (!shotDir.isEmpty()) {
+                QVERIFY(window->grabWindow().save(shotDir + "/desktop-08-resource-manager-orbisbot.png"));
+            }
+
+            // Terminate Project Bot session via real resources.action -> verify it transitions to 1 session while Host stays connected!
+            controller.runResourceAction(QVariantMap{
+                {"kind", "terminate_session"},
+                {"sessionItemId", mallSessionItemId},
+                {"runtimeId", mallRuntimeId},
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.resourceActionBusy(), 10000);
+            QCOMPARE(controller.state(), QStringLiteral("connected"));
+            int remainingBotSessions = -1;
+            for (const QVariant &agVar : controller.resourceSnapshot().value("agents").toList()) {
+                const QVariantMap ag = agVar.toMap();
+                if (ag.value("id").toString() == "agent:orbisBot") {
+                    remainingBotSessions = ag.value("sessions").toList().size();
+                }
+            }
+            QCOMPARE(remainingBotSessions, 1);
+            QTest::qWait(350);
+            if (!shotDir.isEmpty()) {
+                QVERIFY(window->grabWindow().save(shotDir + "/desktop-08b-resource-manager-after-bot-sleep.png"));
+            }
+
+            // 4. Navigate to Page 7 (OrbisBotPane) and inspect real multi-project Bot Team ("Orbis Bot" + "商城项目" with api-server & web-app)
+            QFile cf(connectedFile);
+            QVERIFY(cf.open(QIODevice::ReadOnly));
+            const QString mallBotId = QJsonDocument::fromJson(cf.readAll()).object().value("mallBotId").toString();
+            QVERIFY(!mallBotId.isEmpty());
+
+            QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 7)));
+            QTRY_COMPARE(window->property("page").toInt(), 7);
+            controller.selectBot(mallBotId);
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("name").toString() == QStringLiteral("商城项目") && !controller.busy(), 10000);
+            const QVariantList pDirs = controller.hostBot().value("projectDirs").toList();
+            QCOMPARE(pDirs.size(), 2);
+            QTest::qWait(400);
+            if (!shotDir.isEmpty()) {
+                QVERIFY(window->grabWindow().save(shotDir + "/desktop-09-bot-team-multi-project.png"));
+            }
+        }
+    }
+
 };
 
 QTEST_MAIN(TokenUsageDesktopTest)
