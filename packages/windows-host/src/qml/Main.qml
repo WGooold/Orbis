@@ -4456,7 +4456,7 @@ ApplicationWindow {
                                     RowLayout {
                                         Layout.fillWidth: true; spacing: 8
                                         Label {
-                                            text: "连接与使用步骤"
+                                            text: "Gemini 网页端 MCP 配置与使用教程"
                                             color: Theme.ink
                                             font.pixelSize: Theme.label
                                             font.weight: Font.DemiBold
@@ -4470,27 +4470,51 @@ ApplicationWindow {
                                             onClicked: Qt.openUrlExternally("https://gemini.google.com")
                                         }
                                     }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 4
+                                        Label {
+                                            text: "配置前确认（如果 Gemini 里看不到 Custom apps 入口）"
+                                            color: Theme.ink
+                                            font.pixelSize: 12
+                                            font.weight: Font.DemiBold
+                                            Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: "• 需使用个人 Google 账号（暂不支持工作或学校账号），且满足 Google 地区与年龄要求，并开启 History（活动记录）。"
+                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            text: "• Gemini 网页端语言需设为 English；必须在电脑浏览器（gemini.google.com）添加，添加后网页端和手机端均可使用。"
+                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        }
+                                    }
+                                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
                                     Repeater {
                                         model: [
                                             {
                                                 step: "1",
-                                                title: "开启服务并等待证书就绪",
-                                                body: "打开上方开关，首次开启会在本机自动申请专属 HTTPS 证书并连接隧道（约 10 至 30 秒）。状态变为「已就绪」后，下方会生成你的专属 MCP 地址和 8 位一次性授权码。"
+                                                title: "在 Orbis 开启服务并复制 MCP 地址",
+                                                body: "打开上方开关，首次开启会自动在本机签发 HTTPS 证书并建立隧道（约 10 至 30 秒）。状态变为「已就绪」后，点击「复制地址」复制你的专属 https://.../mcp 地址。"
                                             },
                                             {
                                                 step: "2",
-                                                title: "在 Gemini 网页端添加自定义 MCP",
-                                                body: "点击「复制地址」，打开 Gemini 网页端（gemini.google.com），在设置中找到扩展或连接器（MCP）入口，选择添加自定义 MCP 服务器，粘贴 https://.../mcp 地址并保存。"
+                                                title: "进入 Gemini 的 Connected Apps 页面",
+                                                body: "在电脑浏览器打开 gemini.google.com，点击左下角 Settings → Connected Apps。若未直接看到 Connected Apps，先点 Settings → Personal Intelligence → Connected Apps。"
                                             },
                                             {
                                                 step: "3",
-                                                title: "输入一次性授权码完成配对",
-                                                body: "保存后 Gemini 会弹出本机授权确认页。先核对页面显示的回调域名为 Google 官方域名，再点击上方「复制授权码」，填入 8 位一次性授权码并点击「允许此客户端连接本机」。"
+                                                title: "粘贴 MCP 地址并点击 Next（无需填密钥）",
+                                                body: "滚动到 Custom apps 区域，在「Add a custom app link to get started」输入框中粘贴刚复制的 MCP 地址（若已添加过其他应用，先点 Add a custom app）。Orbis 支持自动注册客户端，无需展开 Advanced features 填写 OAuth 凭据，直接点 Next。"
                                             },
                                             {
                                                 step: "4",
-                                                title: "开始在对话中操作本机",
-                                                body: "配对成功后即可直接让 Gemini 读写本机文件、搜索目录、查看系统信息或执行终端命令。每个授权码仅限使用一次，配对后自动作废；需要接入新设备或浏览器时，点击「生成新授权码」即可。"
+                                                title: "输入一次性授权码完成本机配对",
+                                                body: "点击 Next 后浏览器会跳转到本机授权确认页。先核对页面显示的回调域名为 Google 官方域名，再点击上方「复制授权码」，填入 8 位一次性授权码（例如 ABCD-EFGH）并点击「允许此客户端连接本机」。"
+                                            },
+                                            {
+                                                step: "5",
+                                                title: "在对话中用 @ 调用本机工具",
+                                                body: "配对成功后，在 Gemini 网页端或手机端输入框中输入 @ 并选择刚添加的应用，即可让 Gemini 读写本机文件、浏览或搜索目录、查看系统信息以及执行终端命令。"
                                             }
                                         ]
                                         delegate: RowLayout {
@@ -4534,22 +4558,22 @@ ApplicationWindow {
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 4
                                         Label {
-                                            text: "安全与排查说明"
+                                            text: "安全、管理与常见排查"
                                             color: Theme.ink
                                             font.pixelSize: Theme.label
                                             font.weight: Font.DemiBold
                                             Layout.fillWidth: true
                                         }
                                         Label {
-                                            text: "• 端到端加密：证书私钥仅保留在本机，中继服务器仅按 SNI 转发密文，无法解密任何对话或文件数据。"
+                                            text: "• 端到端加密：TLS 1.3 证书私钥仅保存在本机，中继服务器只按 SNI 转发密文，无法查看或解密任何内容。"
                                             color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
                                         }
                                         Label {
-                                            text: "• 随时断连：关闭上方开关或退出 Orbis Host 会立即切断外部访问；点击「撤销授权」可立即吊销所有已授权客户端。"
+                                            text: "• 多设备与断连：授权码仅限使用一次，接入新客户端点「生成新授权码」；关闭开关或退出 Host 会立即断连，点「撤销授权」可吊销所有客户端（也可在 Gemini 的 Connected Apps → More details 中移除）。"
                                             color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
                                         }
                                         Label {
-                                            text: "• 会话失效或连不上：授权页有效时间为 15 分钟，若超时或重复提交请关闭旧标签页，回到 Gemini 重新发起连接，并确认本机 Orbis Host 正在运行。"
+                                            text: "• 授权页提示会话失效：单次授权页有效时间为 15 分钟，若超时或重复提交请关闭旧标签页，回到 Gemini 重新点击连接，并确认本机 Orbis Host 正在运行。"
                                             color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
                                         }
                                     }
