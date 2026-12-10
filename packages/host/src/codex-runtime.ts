@@ -17,10 +17,10 @@
  * - 命令/文件/权限批准、用户输入和 MCP elicitation → `interaction.requested`；
  *   `interaction.respond` 按各 RPC 的响应类型回传，`serverRequest/resolved` 确认结束。
  *   expiresAt 内没有响应时按各接口的拒绝格式回复，避免挂住 turn。
- * - thread 历史（resume 返回的 turns）→ 条目图回放
+ * - `thread/turns/list` 的完整历史 → 条目图回放
  *
- * 唯一性约定：codex 的 itemId 全局唯一（UUID），直接当 entryId / messageId 用，
- * 和 Pi 的会话 id 空间天然不撞（§7.5）。
+ * Codex reasoning 的原生 itemId 可能跨回合复用；Orbis 用 turnId 和 itemId
+ * 生成条目与消息 ID。其余项目仍直接使用原生 ID。
  */
 import { agentPowerShellScript } from "./agent-command.js";
 import { spawn } from "node:child_process";
@@ -2080,18 +2080,21 @@ export class CodexRuntime implements AgentBackend {
     if (typeof threadJson?.path === "string" && isAbsolute(threadJson.path)) thread.rolloutPath = threadJson.path;
     const turns = threadJson?.turns;
     if (!Array.isArray(turns)) return false;
-    const nativeIds = new Set<string>();
+    const canonicalIds = new Set<string>();
     for (const value of turns) {
-      const items = object(value).items;
-      if (!Array.isArray(items)) continue;
-      for (const item of items) {
-        const id = object(item).id;
-        if (typeof id !== "string") continue;
-        if (nativeIds.has(id)) {
+      const turn = object(value);
+      if (!Array.isArray(turn.items)) continue;
+      const idsInTurn = new Set<string>();
+      for (const value of turn.items) {
+        const item = object(value);
+        if (typeof item.id !== "string") continue;
+        const id = codexEntryItemId(item.id, item.type, turn.id);
+        if (idsInTurn.has(item.id) || canonicalIds.has(id)) {
           thread.historyError = "codex_native_history_invalid";
           return false;
         }
-        nativeIds.add(id);
+        idsInTurn.add(item.id);
+        canonicalIds.add(id);
       }
     }
     // The previous graph is only an invalidation baseline. It must never contribute parent
@@ -2162,7 +2165,7 @@ export class CodexRuntime implements AgentBackend {
       const reviewReplies = new Set(items.map(object).filter(item => item.type === "agentMessage").map(extractContentText));
       for (const item of items) {
         if (item !== null && typeof item === "object") {
-          let record = item as Record<string, unknown>;
+          let record = withCodexEntryItemId(item as Record<string, unknown>, owner);
           this.#noteItem(thread, record);
           // FT-G12-LIVE-01: reasoning, messages and activity rows carry no status. Without a
           // completion signal an active read leaves them neither running nor complete, and every
@@ -2395,7 +2398,7 @@ export class CodexRuntime implements AgentBackend {
       // Even a legacy fallback must stay inside the authoritative retained prefix.
       // Disk writes may lag a revert and still contain removed turns.
       if (currentTurnId === undefined || !retainedTurns.has(currentTurnId)) continue;
-      const normalized = normalizeItemTypes(item as Record<string, unknown>);
+      const normalized = withCodexEntryItemId(normalizeItemTypes(item as Record<string, unknown>), currentTurnId);
       this.#noteItem(thread, normalized);
       if (eventType === "item_completed") this.#completeItem(thread, normalized, currentTurnId);
     }
@@ -3096,10 +3099,14 @@ export class CodexRuntime implements AgentBackend {
     const turnId = typeof record.turnId === "string" ? record.turnId
       : typeof object(record.turn).id === "string" ? object(record.turn).id as string : undefined;
     if (turnId !== undefined && thread.retiredTurnIds.has(turnId)) return true;
-    const itemId = typeof record.itemId === "string" ? record.itemId : object(record.item).id;
-    if (typeof itemId === "string" && thread.retiredItemIds.has(itemId)) return true;
-    if ((method === "item/started" || method.endsWith("/delta") || method.endsWith("/outputDelta"))
-      && typeof itemId === "string" && thread.entries.some(entry => entry.entryId === itemId)) return true;
+    const item = object(record.item);
+    const nativeId = typeof record.itemId === "string" ? record.itemId : item.id;
+    if (typeof nativeId === "string") {
+      const itemId = codexEntryItemId(nativeId, method.startsWith("item/reasoning/") ? "reasoning" : item.type, turnId);
+      if (thread.retiredItemIds.has(itemId)) return true;
+      if ((method === "item/started" || method.endsWith("/delta") || method.endsWith("/outputDelta"))
+        && thread.entries.some(entry => entry.entryId === itemId)) return true;
+    }
     if (method === "turn/started" && turnId !== undefined && thread.turnOrder.includes(turnId) && thread.turnId !== turnId) return true;
     // An older completed turn may remain in the retained prefix, but it cannot finish a
     // different currently running turn. When reconciliation has already cleared turnId,
@@ -3219,7 +3226,10 @@ export class CodexRuntime implements AgentBackend {
     if (!thread.sourceReady || thread.turnId === undefined) return false;
     const activeTurn = turns.map(object).find(turn => turn.id === thread.turnId);
     if ((activeTurn?.status !== "inProgress" && activeTurn?.status !== "in_progress") || !Array.isArray(activeTurn.items)) return false;
-    const itemIds = new Set(activeTurn.items.map(item => object(item).id));
+    const itemIds = new Set(activeTurn.items.flatMap(value => {
+      const item = object(value);
+      return typeof item.id === "string" ? [codexEntryItemId(item.id, item.type, activeTurn.id)] : [];
+    }));
     if (thread.itemOrder.some(id => !itemIds.has(id) && (thread.entryTurns.get(id) === thread.turnId ||
       thread.completedItems.get(id)?.turnId === thread.turnId))) return true;
     const streamingId = thread.streamingMessageId;
@@ -4051,7 +4061,7 @@ export class CodexRuntime implements AgentBackend {
       case "item/started": {
         const item = record.item;
         if (item === null || typeof item !== "object") return;
-        let data = item as Record<string, unknown>;
+        let data = withCodexEntryItemId(item as Record<string, unknown>, record.turnId);
         const tasks = thread.tasks.observeItem(data);
         if (tasks) this.#emit(thread.id, { type: "execution.tasks", tasks });
         if (data.type === "contextCompaction") {
@@ -4165,7 +4175,7 @@ export class CodexRuntime implements AgentBackend {
       case "item/completed": {
         const item = record.item;
         if (item === null || typeof item !== "object") return;
-        let data = item as Record<string, unknown>;
+        let data = withCodexEntryItemId(item as Record<string, unknown>, record.turnId);
         if (data.type === "exitedReviewMode" && typeof record.turnId === "string" && record.turnId === thread.turnId) {
           this.#noteItem(thread, data);
           thread.pendingReview = { item: data, turnId: record.turnId };
@@ -5231,6 +5241,19 @@ function messageText(message: ChatMessage | undefined): string {
 
 function isProseStream(item: Record<string, unknown>): boolean {
   return item.type === "agentMessage" || item.type === "plan";
+}
+
+// Use the full native identity for reasoning, not its position or content. This keeps
+// IDs stable across live notifications, history reads, and truncation after a revert.
+function codexEntryItemId(itemId: string, type: unknown, turnId: unknown): string {
+  if (type !== "reasoning" || typeof turnId !== "string" || turnId.length === 0) return itemId;
+  return `codex-reasoning:${createHash("sha256").update(JSON.stringify([turnId, itemId])).digest("base64url")}`;
+}
+
+function withCodexEntryItemId(item: Record<string, unknown>, turnId: unknown): Record<string, unknown> {
+  if (item.type !== "reasoning" || typeof item.id !== "string") return item;
+  const id = codexEntryItemId(item.id, item.type, turnId);
+  return id === item.id ? item : { ...item, id };
 }
 
 function itemToMessage(item: Record<string, unknown>): ChatMessage | undefined {

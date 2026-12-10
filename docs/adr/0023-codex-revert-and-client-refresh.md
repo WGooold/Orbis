@@ -68,6 +68,8 @@ ADR-0024 的 checkpoint、patch 和 running sync 只能复制 Codex adapter 已�
 
 2026-10-09 实机确认：thread/resume 可生成 item-1/2/3 等合成 ID，而 thread/turns/list(itemsView=full) 返回原生 UUID。canonical 统一从 full turns 确定性重建，订阅与缓冲通知按协调代次交接；旧 rollout 仅用于原生保留 turn 骨架的兼容范围。
 
+2026-12-11 实机修正：Codex CLI 0.172.0 的 `thread/turns/list(itemsView=full)` 在不同 turn 返回了同一个原生 `reasoning` ID。Orbis 用 `(turn.id, item.id)` 为推理条目生成稳定的 Entry ID，实时通知和历史重放共用此规则。单个 turn 内的重复原生 ID 和其他类型的投影身份冲突仍拒绝；不修改 Codex 的原生历史。
+
 #### 8.2 每 thread 的协调代次和串行提交
 
 每个 thread 使用独立协调代次和串行提交边界；异步结果提交前核对归属，回退与恢复共用这一边界。
