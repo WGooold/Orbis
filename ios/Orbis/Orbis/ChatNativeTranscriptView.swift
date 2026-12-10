@@ -78,7 +78,7 @@ final class ChatNativeCellGeometry {
         }
     }
 
-    fileprivate func invalidateHostedContentSize() {
+    func invalidateHostedContentSize() {
         onContentSizeChange?()
     }
 

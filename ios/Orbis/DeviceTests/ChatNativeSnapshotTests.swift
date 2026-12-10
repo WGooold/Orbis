@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 import XCTest
 @testable import Orbis
 
@@ -572,6 +573,370 @@ import XCTest
         XCTAssertEqual(finalCell.frame.minY, initialFrame.minY, accuracy: 1)
         XCTAssertGreaterThan(finalCell.frame.height, 250)
         XCTAssertGreaterThan(observedHeights.filter { $0.height > initialFrame.height + 5 && $0.height < finalCell.frame.height - 5 }.count, 1)
+    }
+
+    private func showInScene(_ collection: UICollectionView, size: CGSize) -> UIWindow {
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+        } else {
+            window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        }
+        window.frame = CGRect(origin: .zero, size: size)
+        window.bounds = CGRect(origin: .zero, size: size)
+        let root = UIViewController()
+        window.rootViewController = root
+        root.view.frame = CGRect(origin: .zero, size: size)
+        root.view.addSubview(collection)
+        collection.frame = CGRect(origin: .zero, size: size)
+        collection.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        window.isHidden = false
+        root.view.layoutIfNeeded()
+        collection.layoutIfNeeded()
+        return window
+    }
+
+    private func findWebView(in root: UIView) -> WKWebView? {
+        if let web = root as? WKWebView { return web }
+        for child in root.subviews {
+            if let found = findWebView(in: child) { return found }
+        }
+        return nil
+    }
+
+    private func inspectMathWebMetrics(_ web: WKWebView) async -> [String: Any]? {
+        let script = """
+            JSON.stringify({
+                contentW: document.getElementById('content') ? document.getElementById('content').getBoundingClientRect().width : -1,
+                contentH: document.getElementById('content') ? document.getElementById('content').getBoundingClientRect().height : -1,
+                innerW: window.innerWidth,
+                innerH: window.innerHeight,
+                dpr: window.devicePixelRatio,
+                katexCount: document.querySelectorAll('.katex').length,
+                fontSize: document.body ? getComputedStyle(document.body).fontSize : ''
+            })
+            """
+        guard let raw = (try? await web.evaluateJavaScript(script)) as? String,
+              let data = raw.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        return dict
+    }
+
+    // Regression for multiline Chinese + inline KaTeX paragraph followed by a tool
+    // disclosure card in the same OrbisReplyCard: native layout, subpixel widths,
+    // streaming-to-settled handoff, and WebKit's viewport must all expand to the
+    // full rendered KaTeX height without slicing the final lines.
+    func testHostedMathParagraphWithToolCardExpandsToFullWebHeight() async throws {
+        let overlay = OrbisOverlay()
+        let prefix = #"下一步我按开发集协议提交 validation-1k，而不是直接上 test-dev 全量：固定 D1=5%、V-only、\(\lambda=0.5\)"#
+        let text = #"下一步我按开发集协议提交 validation-1k，而不是直接上 test-dev 全量：固定 D1=5%、V-only、\(\lambda=0.5\)、256/128/64 三个预算，不根据这10条结果调参。它将比较完整 VisionZip 与三种结构 \(S\)，用1000题判断是否存在稳定增益；预计约1.5小时，申请150分钟。"#
+        let toolSummary = ToolSummary(toolName: "commandExecution", phase: "finished", isError: true,
+                                      inputSummary: nil, resultSummary: nil, errorSummary: nil)
+        let proseMessage = ChatMessage(
+            messageId: "math-prose-1",
+            role: "assistant",
+            content: [ChatContent(type: "text", text: text, toolName: nil, artifact: nil)],
+            timestamp: 1_796_900_000_000,
+            isError: nil
+        )
+        let toolMessage = ChatMessage(
+            messageId: "math-tool-1",
+            role: "assistant",
+            content: [ChatContent(type: "tool_call", text: "Using tool: commandExecution", toolName: "commandExecution",
+                                  artifact: nil, summary: toolSummary, toolCallId: "cmd-1")],
+            timestamp: 1_796_900_000_500,
+            isError: nil
+        )
+        let finalRow = ChatRow(messages: [proseMessage, toolMessage])
+
+        func assertSettledMathLayout(mode: String, collection: UICollectionView,
+                                     cell: NativeTranscriptCell, web: WKWebView,
+                                     checkBottomPixels: Bool = false) async throws {
+            let rawMetrics = await inspectMathWebMetrics(web)
+            let metrics = try XCTUnwrap(rawMetrics, "Missing WebKit metrics in \(mode)")
+            let katexCount = metrics["katexCount"] as? Int ?? 0
+            let contentH = CGFloat(metrics["contentH"] as? Double ?? -1)
+            let contentW = CGFloat(metrics["contentW"] as? Double ?? -1)
+            let innerH = metrics["innerH"] as? Int ?? -1
+            let webRectInCell = web.convert(web.bounds, to: cell)
+            var topInk = -1
+            var bottomInk = -1
+            if checkBottomPixels {
+                let snap: UIImage? = await withCheckedContinuation { cont in
+                    web.takeSnapshot(with: nil) { img, _ in cont.resume(returning: img) }
+                }
+                if let snap, let cg = snap.cgImage {
+                    let scale = CGFloat(cg.height) / max(1, snap.size.height)
+                    func alphaCount(_ yRange: Range<Int>) -> Int {
+                        let minY = max(0, min(cg.height - 1, yRange.lowerBound))
+                        let maxY = max(minY + 1, min(cg.height, yRange.upperBound))
+                        guard let cropped = cg.cropping(to: CGRect(x: 0, y: minY, width: cg.width, height: maxY - minY)) else { return -1 }
+                        let w = cropped.width, h = cropped.height
+                        var buf = [UInt8](repeating: 0, count: w * h * 4)
+                        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8,
+                                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return -1 }
+                        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+                        var count = 0
+                        for idx in stride(from: 0, to: buf.count, by: 4) where buf[idx + 3] > 20 { count += 1 }
+                        return count
+                    }
+                    topInk = alphaCount(0..<Int(floor(90 * scale)))
+                    bottomInk = alphaCount(Int(floor(112 * scale))..<cg.height)
+                }
+            }
+            let report = "MATH_VERIFY mode=\(mode) cellFrame=\(cell.frame) webBounds=\(web.bounds) scrollBounds=\(web.scrollView.bounds) webAlpha=\(web.alpha) webInCell=\(webRectInCell) topInk=\(topInk) bottomInk=\(bottomInk) js=\(metrics)"
+            print(report)
+            XCTAssertEqual(katexCount, 2, "Expected 2 rendered KaTeX formulas: \(report)")
+            XCTAssertEqual(web.alpha, 1.0, accuracy: 0.01, "Rendered math web view must be visible: \(report)")
+            XCTAssertGreaterThan(contentH, 115, "Unexpectedly short KaTeX content height: \(report)")
+            XCTAssertLessThanOrEqual(abs(contentW - web.bounds.width), 1.5, "WebKit CSS width diverged from native bounds: \(report)")
+            XCTAssertGreaterThanOrEqual(web.bounds.height + 0.5, ceil(contentH),
+                "WKWebView bounds height (\(web.bounds.height)) clipped rendered math content (\(contentH)): \(report)")
+            XCTAssertGreaterThanOrEqual(web.scrollView.bounds.height + 0.5, ceil(contentH),
+                "WKWebView scrollView height (\(web.scrollView.bounds.height)) clipped rendered math content (\(contentH)): \(report)")
+            XCTAssertGreaterThanOrEqual(innerH + 1, Int(ceil(contentH)),
+                "WebKit window.innerHeight (\(innerH)) remained shorter than content (\(contentH)): \(report)")
+            XCTAssertGreaterThanOrEqual(cell.frame.height, webRectInCell.maxY + 50,
+                "Reply cell height (\(cell.frame.height)) did not reserve room for tool card below math (\(webRectInCell)): \(report)")
+            if checkBottomPixels && topInk > 0 {
+                XCTAssertGreaterThan(bottomInk, 20,
+                    "Bottom line of math paragraph (y >= 112pt) painted no glyph pixels: \(report)")
+            }
+        }
+
+        // Case 1: Live streaming prose -> settled prose + failed commandExecution tool card.
+        do {
+            let width: CGFloat = 393
+            let owner = UUID()
+            let viewport = ChatViewportController()
+            let arrivals = ReplyCardArrivals()
+            func buildPublication(_ row: ChatRow, streaming: Set<String>, revision: UInt64) -> ChatNativeTranscriptView {
+                let rowView = ChatMessageRow(row: row, kind: "codex",
+                                             streamingMessageIds: streaming,
+                                             replyArrivals: arrivals).equatable()
+                    .environmentObject(overlay)
+                let snap = ChatNativeTranscriptView.Snapshot(items: [
+                    .init(id: row.id, revision: UUID(), content: AnyView(rowView), kind: .message),
+                    .init(id: "tail", revision: UUID(), content: AnyView(Color.clear.frame(height: 4)))
+                ], revision: revision)
+                return ChatNativeTranscriptView(snapshot: { snap }, viewport: viewport,
+                    tailID: "tail", mountToken: owner, requestIsCurrent: { viewport.owns($0) },
+                    onDistance: { _ in }, onInteraction: { _ in }, onReadingRow: { _ in })
+            }
+
+            let streamRow1 = ChatRow(messages: [
+                ChatMessage(messageId: "math-prose-1", role: "assistant",
+                            content: [ChatContent(type: "text", text: prefix, toolName: nil, artifact: nil)],
+                            timestamp: 1_796_900_000_000, isError: nil)
+            ])
+            let initial = buildPublication(streamRow1, streaming: ["math-prose-1"], revision: 1)
+            let coordinator = ChatNativeTranscriptView.Coordinator(initial)
+            defer { coordinator.stop() }
+            let collection = coordinator.makeCollection()
+            let window = showInScene(collection, size: CGSize(width: width, height: 844))
+            defer { window.isHidden = true }
+
+            func targetCell() -> NativeTranscriptCell? {
+                collection.visibleCells.compactMap { $0 as? NativeTranscriptCell }.first { $0.representedID == finalRow.id }
+            }
+            try await until("streaming cell mounted") { targetCell() != nil }
+            try await Task.sleep(nanoseconds: 120_000_000)
+
+            let pub2 = buildPublication(ChatRow(messages: [proseMessage]), streaming: ["math-prose-1"], revision: 2)
+            coordinator.update(pub2, snapshot: pub2.snapshot())
+            try await Task.sleep(nanoseconds: 40_000_000)
+
+            let pub3 = buildPublication(finalRow, streaming: [], revision: 3)
+            coordinator.update(pub3, snapshot: pub3.snapshot())
+
+            for _ in 0..<200 {
+                if let cell = targetCell(), let web = findWebView(in: cell), web.window != nil,
+                   web.alpha > 0.9,
+                   let dict = await inspectMathWebMetrics(web),
+                   (dict["katexCount"] as? Int ?? 0) == 2,
+                   (dict["contentH"] as? Double ?? 0) > 100 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            try await Task.sleep(nanoseconds: 350_000_000)
+            collection.layoutIfNeeded()
+            await drainResolutionQueue()
+            collection.layoutIfNeeded()
+
+            let cell = try XCTUnwrap(targetCell())
+            let web = try XCTUnwrap(findWebView(in: cell))
+            try await assertSettledMathLayout(mode: "stream-393", collection: collection, cell: cell, web: web)
+        }
+
+        // Case 2: Cold static mount across multiple iPhone screen widths (including 402pt @3x screenshot geometry).
+        for width: CGFloat in [390, 393, 402, 430, 393.3333333] {
+            let viewport = ChatViewportController()
+            let rowView = ChatMessageRow(row: finalRow, kind: "codex").equatable()
+                .environmentObject(overlay)
+                .environment(\.displayScale, UIScreen.main.scale)
+            let snapshot = ChatNativeTranscriptView.Snapshot(items: [
+                .init(id: finalRow.id, revision: finalRow.contentRevision, content: AnyView(rowView), kind: .message),
+                .init(id: "tail", revision: UUID(), content: AnyView(Color.clear.frame(height: 4)))
+            ], revision: 1)
+            let transcript = ChatNativeTranscriptView(snapshot: { snapshot }, viewport: viewport,
+                tailID: "tail", mountToken: UUID(), requestIsCurrent: { viewport.owns($0) },
+                onDistance: { _ in }, onInteraction: { _ in }, onReadingRow: { _ in })
+            let coordinator = ChatNativeTranscriptView.Coordinator(transcript)
+            defer { coordinator.stop() }
+            let collection = coordinator.makeCollection()
+            let window = showInScene(collection, size: CGSize(width: width, height: 844))
+            defer { window.isHidden = true }
+
+            func targetCell() -> NativeTranscriptCell? {
+                collection.visibleCells.compactMap { $0 as? NativeTranscriptCell }.first { $0.representedID == finalRow.id }
+            }
+            for _ in 0..<200 {
+                if let cell = targetCell(), let web = findWebView(in: cell), web.window != nil,
+                   web.alpha > 0.9,
+                   let dict = await inspectMathWebMetrics(web),
+                   (dict["katexCount"] as? Int ?? 0) == 2,
+                   (dict["contentH"] as? Double ?? 0) > 100 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+            collection.layoutIfNeeded()
+            await drainResolutionQueue()
+            collection.layoutIfNeeded()
+
+            let cell = try XCTUnwrap(targetCell())
+            let web = try XCTUnwrap(findWebView(in: cell))
+            try await assertSettledMathLayout(mode: "static-\(width)", collection: collection,
+                                              cell: cell, web: web, checkBottomPixels: width == 402)
+        }
+
+        // Case 3: Bullet, quote, and fractional device-pixel proposal widths (subpixel SwiftUI vs integer CSS viewport).
+        for (label, extraPad, sourceText) in [
+            ("bullet", CGFloat(0), "- " + text),
+            ("quote", CGFloat(0), "> " + text),
+            ("subpixel-1px", CGFloat(1.0 / 3.0), text + " "),
+            ("subpixel-2px", CGFloat(2.0 / 3.0), text + "  "),
+            ("subpixel-half", CGFloat(0.5), text + "   ")
+        ] {
+            let row = ChatRow(messages: [
+                ChatMessage(messageId: "math-\(label)", role: "assistant",
+                            content: [ChatContent(type: "text", text: sourceText, toolName: nil, artifact: nil)],
+                            timestamp: 1_796_900_001_000, isError: nil),
+                toolMessage
+            ])
+            let viewport = ChatViewportController()
+            let rowView = ChatMessageRow(row: row, kind: "codex").equatable()
+                .padding(.trailing, extraPad)
+                .environmentObject(overlay)
+                .environment(\.displayScale, UIScreen.main.scale)
+            let snapshot = ChatNativeTranscriptView.Snapshot(items: [
+                .init(id: row.id, revision: row.contentRevision, content: AnyView(rowView), kind: .message),
+                .init(id: "tail", revision: UUID(), content: AnyView(Color.clear.frame(height: 4)))
+            ], revision: 1)
+            let transcript = ChatNativeTranscriptView(snapshot: { snapshot }, viewport: viewport,
+                tailID: "tail", mountToken: UUID(), requestIsCurrent: { viewport.owns($0) },
+                onDistance: { _ in }, onInteraction: { _ in }, onReadingRow: { _ in })
+            let coordinator = ChatNativeTranscriptView.Coordinator(transcript)
+            defer { coordinator.stop() }
+            let collection = coordinator.makeCollection()
+            let window = showInScene(collection, size: CGSize(width: 402, height: 844))
+            defer { window.isHidden = true }
+
+            func targetCell() -> NativeTranscriptCell? {
+                collection.visibleCells.compactMap { $0 as? NativeTranscriptCell }.first { $0.representedID == row.id }
+            }
+            for _ in 0..<200 {
+                if let cell = targetCell(), let web = findWebView(in: cell), web.window != nil,
+                   web.alpha > 0.9,
+                   let dict = await inspectMathWebMetrics(web),
+                   (dict["katexCount"] as? Int ?? 0) == 2,
+                   (dict["contentH"] as? Double ?? 0) > 100 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+            collection.layoutIfNeeded()
+            await drainResolutionQueue()
+            collection.layoutIfNeeded()
+
+            let cell = try XCTUnwrap(targetCell())
+            let web = try XCTUnwrap(findWebView(in: cell))
+            try await assertSettledMathLayout(mode: label, collection: collection, cell: cell, web: web)
+        }
+
+        // Case 4: Single atomic patch from streaming prefix -> final prose + tool (no follow-up reconfigure after fonts.ready).
+        do {
+            let uncachedText = #"下一步我按开发集协议提交 validation-1k，而不是直接上 test-dev 全量：固定 D1=5%、V-only、\(\lambda=0.5\)、256/128/64 三个预算，不根据这10条结果调参。它将比较完整 VisionZip 与三种结构 \(S\)，用1000题判断是否存在稳定增益；预计约1.5小时，申请155分钟。"#
+            let owner = UUID()
+            let viewport = ChatViewportController()
+            let arrivals = ReplyCardArrivals()
+            func buildPub(_ row: ChatRow, streaming: Set<String>, rev: UInt64) -> ChatNativeTranscriptView {
+                let rowView = ChatMessageRow(row: row, kind: "codex",
+                                             streamingMessageIds: streaming,
+                                             replyArrivals: arrivals).equatable()
+                    .environmentObject(overlay)
+                    .environment(\.displayScale, UIScreen.main.scale)
+                let snap = ChatNativeTranscriptView.Snapshot(items: [
+                    .init(id: row.id, revision: UUID(), content: AnyView(rowView), kind: .message),
+                    .init(id: "tail", revision: UUID(), content: AnyView(Color.clear.frame(height: 4)))
+                ], revision: rev)
+                return ChatNativeTranscriptView(snapshot: { snap }, viewport: viewport,
+                    tailID: "tail", mountToken: owner, requestIsCurrent: { viewport.owns($0) },
+                    onDistance: { _ in }, onInteraction: { _ in }, onReadingRow: { _ in })
+            }
+            let r1 = ChatRow(messages: [
+                ChatMessage(messageId: "math-atomic-1", role: "assistant",
+                            content: [ChatContent(type: "text", text: prefix, toolName: nil, artifact: nil)],
+                            timestamp: 1_796_900_002_000, isError: nil)
+            ])
+            let p1 = buildPub(r1, streaming: ["math-atomic-1"], rev: 1)
+            let coordinator = ChatNativeTranscriptView.Coordinator(p1)
+            defer { coordinator.stop() }
+            let collection = coordinator.makeCollection()
+            let window = showInScene(collection, size: CGSize(width: 402, height: 844))
+            defer { window.isHidden = true }
+            func targetCell() -> NativeTranscriptCell? {
+                collection.visibleCells.compactMap { $0 as? NativeTranscriptCell }.first { $0.representedID == r1.id }
+            }
+            try await until("atomic stream mounted") {
+                guard let c = targetCell(), let w = self.findWebView(in: c) else { return false }
+                return w.bounds.width > 50
+            }
+            try await Task.sleep(nanoseconds: 150_000_000)
+
+            let r2 = ChatRow(messages: [
+                ChatMessage(messageId: "math-atomic-1", role: "assistant",
+                            content: [ChatContent(type: "text", text: uncachedText, toolName: nil, artifact: nil)],
+                            timestamp: 1_796_900_002_000, isError: nil),
+                toolMessage
+            ])
+            let p2 = buildPub(r2, streaming: [], rev: 2)
+            coordinator.update(p2, snapshot: p2.snapshot())
+
+            for _ in 0..<200 {
+                if let cell = targetCell(), let web = findWebView(in: cell), web.window != nil,
+                   web.alpha > 0.9,
+                   let dict = await inspectMathWebMetrics(web),
+                   (dict["katexCount"] as? Int ?? 0) == 2,
+                   (dict["contentH"] as? Double ?? 0) > 130 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            try await Task.sleep(nanoseconds: 350_000_000)
+            collection.layoutIfNeeded()
+            await drainResolutionQueue()
+            collection.layoutIfNeeded()
+            let cell = try XCTUnwrap(targetCell())
+            let web = try XCTUnwrap(findWebView(in: cell))
+            try await assertSettledMathLayout(mode: "atomic-402", collection: collection, cell: cell, web: web)
+        }
     }
 }
 

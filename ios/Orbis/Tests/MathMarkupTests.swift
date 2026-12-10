@@ -27,6 +27,15 @@ struct MathMarkupTests {
         #expect(cache.height(for: key(width: 0)) == nil)
         cache.insert(40, for: key(width: 0))
         #expect(cache.height(for: key(width: 0)) == nil)
+
+        // iOS WKWebView with width=device-width reports integer CSS point widths
+        // while SwiftUI proposes subpixel device-pixel widths (.333 / .667 at @3x).
+        cache.insert(144, for: key(width: 330, scale: 3))
+        #expect(cache.height(for: key(width: 329.6666667, scale: 3)) == 144)
+        #expect(cache.height(for: key(width: 330.3333333, scale: 3)) == 144)
+        #expect(cache.height(for: key(width: 328.6666667, scale: 3)) == nil)
+        cache.insert(143, for: key(width: 329, scale: 3))
+        #expect(cache.height(for: key(width: 329.3333333, scale: 3)) == 143)
     }
     @Test func sharedCorpusAndResourceLimit() throws {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

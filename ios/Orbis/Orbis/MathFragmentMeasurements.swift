@@ -17,8 +17,8 @@ struct MathFragmentMeasurementKey: Hashable, Sendable {
     let displayScale: CGFloat
     init(settings: MathRenderSettings, width: CGFloat, displayScale: CGFloat) {
         self.settings = settings
-        // WebKit reports fractional CSS pixels; native layout uses CGFloat.
-        // Compare their viewport widths at the device's actual pixel precision.
+        // Native layout proposes CGFloat device-pixel widths; iOS WKWebView with
+        // width=device-width rounds its CSS layout viewport to whole points.
         self.width = displayScale.isFinite && displayScale > 0 ? (width * displayScale).rounded() / displayScale : width
         self.displayScale = displayScale
     }
@@ -36,7 +36,12 @@ final class MathFragmentMeasurements: @unchecked Sendable {
 
     init() { cache.countLimit = 256; cache.totalCostLimit = 4 * 1024 * 1024 }
     func height(for key: MathFragmentMeasurementKey) -> CGFloat? {
-        cache.object(forKey: Key(key)).map { CGFloat($0.doubleValue) }
+        guard key.width.isFinite, key.width > 0, key.displayScale.isFinite, key.displayScale > 0 else { return nil }
+        if let exact = cache.object(forKey: Key(key)) { return CGFloat(exact.doubleValue) }
+        let cssWidth = key.width.rounded()
+        guard cssWidth > 0, cssWidth != key.width else { return nil }
+        let cssKey = MathFragmentMeasurementKey(settings: key.settings, width: cssWidth, displayScale: key.displayScale)
+        return cache.object(forKey: Key(cssKey)).map { CGFloat($0.doubleValue) }
     }
     func insert(_ height: CGFloat, for key: MathFragmentMeasurementKey) {
         guard height.isFinite, (1...32768).contains(height), key.width.isFinite, key.width > 0,

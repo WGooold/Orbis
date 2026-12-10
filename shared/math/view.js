@@ -8,9 +8,12 @@
   }
   function measure() {
     if (!fontsReady) return;
-    var height = Math.ceil(document.getElementById('content').getBoundingClientRect().height);
+    var content = document.getElementById('content');
+    if (!content) return;
+    var rect = content.getBoundingClientRect();
+    var height = Math.ceil(rect.height);
     post(height > 32768 ? {type: 'failure'} : {type: 'size', revision: revision,
-      width: document.getElementById('content').getBoundingClientRect().width, height: height});
+      width: rect.width, height: height});
   }
   function prepareReveal(content) {
     var leaves = [], length = 0;
@@ -55,6 +58,14 @@
         {duration:120,delay:delay,fill:'both',easing:'linear'});
     });
   }
+  function awaitFontsAndMeasure(expected) {
+    document.fonts.ready.then(function () {
+      if (expected !== revision) return;
+      if (document.fonts.status === 'loading') { awaitFontsAndMeasure(expected); return; }
+      fontsReady = true;
+      measure();
+    });
+  }
   window.OrbisMathView = {update: function (p) {
     revision = p.revision;
     fontsReady = false;
@@ -88,10 +99,10 @@
         element.className = 'math-fallback';
       }
     });
-    var current = revision;
+    content.getBoundingClientRect();
     // Hidden first-layout hosts can suspend RAF. Font completion must report a size directly.
-    document.fonts.ready.then(function () { if (current === revision) { fontsReady = true; measure(); } });
-  }, reveal: reveal};
+    awaitFontsAndMeasure(revision);
+  }, reveal: reveal, remeasure: measure};
   document.addEventListener('click', function (e) {
     var link = e.target.closest('a');
     if (link) { e.preventDefault(); post({type: 'link', value: link.getAttribute('href')}); }
@@ -110,6 +121,7 @@
     fragment.querySelectorAll('br').forEach(function (el) { el.replaceWith(document.createTextNode('\n')); });
     e.clipboardData.setData('text/plain', fragment.textContent); e.preventDefault();
   });
+  if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener('loadingdone', measure);
   if (window.ResizeObserver) new ResizeObserver(measure).observe(document.getElementById('content'));
   window.addEventListener('resize', measure);
   post({type: 'ready'});
