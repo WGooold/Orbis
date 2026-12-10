@@ -44,6 +44,13 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "run_command",
     description:
       "Execute a shell command on the local machine. Fast commands return immediately; commands still running after yield_ms continue in the background and return a jobId to poll or cancel via command_job.",
+    annotations: {
+      title: "Run Local Command",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -59,6 +66,13 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "command_job",
     description: "Poll, wait on, or cancel a running or completed background command started by run_command.",
+    annotations: {
+      title: "Manage Background Command Job",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -76,6 +90,13 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "read_file",
     description:
       "Read a file from the local filesystem with optional 1-indexed line slicing and SHA-256 fingerprint metadata.",
+    annotations: {
+      title: "Read Local File",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -92,6 +113,13 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "edit_file",
     description:
       "Apply surgical, non-overlapping old_text -> new_text replacements to an existing file with optional expected_sha256 conflict validation and atomic write.",
+    annotations: {
+      title: "Edit Local File",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -118,6 +146,13 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "write_file",
     description:
       "Atomically create or overwrite a file on the local filesystem (auto-creates parent directories, supports optional expected_sha256 or 'new').",
+    annotations: {
+      title: "Write Local File",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -132,6 +167,13 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "list_directory",
     description: "List files and subdirectories in any local directory.",
+    annotations: {
+      title: "List Local Directory",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -143,6 +185,13 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "search_files",
     description:
       "Search for files by filename substring and/or grep file contents (regex or substring), automatically skipping heavy build/cache directories.",
+    annotations: {
+      title: "Search Local Files",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -156,6 +205,13 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "system_info",
     description: "Return local machine OS, architecture, hostname, user, and home directory.",
+    annotations: {
+      title: "Get Local System Info",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       properties: {},

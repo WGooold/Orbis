@@ -1198,17 +1198,22 @@ export class LocalGeminiMcpServer {
         const protocolVersion = SUPPORTED_MCP_VERSIONS.has(requestedVersion)
           ? requestedVersion
           : DEFAULT_MCP_PROTOCOL_VERSION;
+        const hostName = this.resolveHostName();
+        const displayName = hostName ? `Orbis · ${hostName}` : "orbis-local-mcp";
+        const hostLabel = hostName ? ` (${hostName})` : "";
         replyJson(200, {
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: (() => {
-              const hostName = this.resolveHostName();
-              const displayName = hostName ? `Orbis · ${hostName}` : "orbis-local-mcp";
-              return { name: displayName, ...(hostName ? { title: displayName } : {}), version: "1.1.0" };
-            })(),
+            serverInfo: {
+              name: displayName,
+              ...(hostName ? { title: displayName } : {}),
+              version: "1.1.0",
+            },
+            instructions:
+              `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands within the user's OS account.`,
           },
         });
         return;
