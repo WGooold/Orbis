@@ -29,6 +29,7 @@ import { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND } from "./bulk-send-budge
 export { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND };
 import { APNsSender, type APNsConfig } from "./apns.js";
 import { RelayLiveActivities, liveActivityPairingRef, parseLiveActivityUpdate } from "./live-activities.js";
+import { McpTunnelBroker, type McpBrokerOptions } from "./mcp-broker.js";
 
 export interface RelayDeviceCredential {
   deviceId: string;
@@ -63,10 +64,13 @@ export interface RelayServerOptions {
   buildCommit?: string;
   /** Aggregate device-bound bulk JSON bytes/second; defaults to 2 MB/s, 0 disables pacing. */
   bulkBytesPerSecond?: number;
+  /** Optional L4 TCP + TLS SNI passthrough broker for Gemini Web MCP remote connectors. */
+  mcp?: McpBrokerOptions;
 }
 
 export interface RelayServer {
   readonly url: string;
+  readonly mcpSniPort?: number;
   close(): Promise<void>;
 }
 
@@ -241,6 +245,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   const serveWeb = await createWebHandler(options.downloadsDir, options.androidDownloadsDir);
   const runtimeWss = new WebSocketServer({ noServer: true });
   const deviceWss = new WebSocketServer({ noServer: true });
+  const mcpTunnelWss = new WebSocketServer({ noServer: true });
+  const mcpBroker = options.mcp ? await McpTunnelBroker.create({
+    ...options.mcp,
+    ...(options.mcp.stateFile === undefined && options.stateFile ? { stateFile: `${options.stateFile}.mcp.json` } : {}),
+  }) : undefined;
   const responsiveSockets = new WeakSet<WebSocket>();
   const authenticatedSockets = new WeakSet<WebSocket>();
   const monitorSocket = (socket: WebSocket): void => {
@@ -712,6 +721,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         await admin.record("host.reset_activation", hostId);
         await options.registration.resetHost(hostId);
         runtimes.get(hostId)?.socket.close(4003, "activation reset");
+        mcpBroker?.disconnectHost(hostId, 4003, "activation reset");
         for (const [key, pairing] of pairingCodes) if (pairing.hostId === hostId) pairingCodes.delete(key);
         jsonResponse(response, 204);
         return;
@@ -726,6 +736,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         await admin.record(body.disabled ? "host.disable" : "host.enable", hostId, { disabled: body.disabled });
         if (body.disabled) {
           runtimes.get(hostId)?.socket.close(4003, "host disabled");
+          mcpBroker?.disconnectHost(hostId, 4003, "host disabled");
           for (const device of devices) if (device.hostId === hostId) device.socket.close(4003, "host disabled");
           for (const [key, pairing] of pairingCodes) if (pairing.hostId === hostId) pairingCodes.delete(key);
           await mutatePush(async () => {
@@ -783,6 +794,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           }
           telemetry.recordHostRegistration(activated.hostId);
           runtimes.get(activated.hostId)?.socket.close(4003, "credential rotated");
+          mcpBroker?.disconnectHost(activated.hostId, 4003, "credential rotated");
           jsonResponse(response, 201, activated);
           return;
         }
@@ -798,6 +810,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           if (!body || typeof body !== "object") throw new RegistrationError(400, "invalid_request");
           const recovered = await options.registration.recover(body);
           runtimes.get(recovered.hostId)?.socket.close(4003, "credential rotated");
+          mcpBroker?.disconnectHost(recovered.hostId, 4003, "credential rotated");
           jsonResponse(response, 201, recovered);
           return;
         }
@@ -983,13 +996,89 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
 
   server.on("upgrade", (request, socket, head) => {
     const path = new URL(request.url ?? "/", "http://relay.invalid").pathname;
-    const wss = path === "/v1/runtime" ? runtimeWss : path === "/v1/device" ? deviceWss : undefined;
+    const wss = path === "/v1/runtime" ? runtimeWss
+      : path === "/v1/device" ? deviceWss
+      : path === "/v1/mcp-tunnel" && mcpBroker ? mcpTunnelWss
+      : undefined;
     if (!wss) {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
     wss.handleUpgrade(request, socket, head, (webSocket) => wss.emit("connection", webSocket, request));
+  });
+
+  mcpTunnelWss.on("connection", (socket) => {
+    monitorSocket(socket);
+    let boundHostId: string | undefined;
+
+    socket.on("message", (raw, isBinary) => {
+      if (isBinary) {
+        if (!boundHostId || !mcpBroker) return;
+        const buf = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
+        mcpBroker.handleBinaryFrame(boundHostId, socket, buf);
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        const parsed = decodeJson(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid");
+        msg = parsed as Record<string, unknown>;
+      } catch {
+        socket.close(1008, "invalid_message");
+        return;
+      }
+      if (!boundHostId) {
+        if (msg.type !== "mcp.authenticate" || typeof msg.hostId !== "string" || typeof msg.credential !== "string") {
+          socket.close(1008, "unauthorized");
+          return;
+        }
+        const hostId = msg.hostId;
+        const credential = msg.credential;
+        const registeredHost = options.registration?.hostForCredential(credential);
+        if (admin.isDisabled(hostId)) {
+          socket.close(4003, "host_disabled");
+          return;
+        }
+        if (registeredHost !== hostId && (registeredHost !== undefined || options.registration?.hasHost(hostId) || !hasCredential(runtimeCredentialHashes, credential))) {
+          socket.close(1008, "unauthorized");
+          return;
+        }
+        const customDomain = typeof msg.customDomain === "string" && msg.customDomain.trim().length > 0 ? msg.customDomain.trim() : undefined;
+        void mcpBroker!.registerTunnel(hostId, socket, customDomain).then((reg) => {
+          if (socket.readyState !== WebSocket.OPEN) {
+            mcpBroker!.unregisterTunnel(hostId, socket);
+            return;
+          }
+          boundHostId = hostId;
+          markAuthenticated(socket);
+          socket.send(JSON.stringify({
+            type: "mcp.registered",
+            hostname: reg.hostname,
+            endpointUrl: reg.endpointUrl,
+            acmeDirectoryUrl: reg.acmeDirectoryUrl,
+            supportsEab: reg.supportsEab,
+          }));
+        }).catch((err: unknown) => {
+          socket.send(JSON.stringify({ type: "mcp.error", code: err instanceof Error ? err.message : "register_failed" }));
+          socket.close(1008, "register_failed");
+        });
+        return;
+      }
+      if (msg.type === "mcp.request_eab") {
+        void mcpBroker!.requestBinding().then((binding) => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ type: "mcp.eab", binding }));
+        }).catch((err: unknown) => {
+          if (socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ type: "mcp.error", code: err instanceof Error ? err.message : "eab_failed" }));
+        });
+      }
+    });
+
+    socket.on("close", () => {
+      if (boundHostId && mcpBroker) mcpBroker.unregisterTunnel(boundHostId, socket);
+    });
   });
 
   runtimeWss.on("connection", (socket) => {
@@ -1270,7 +1359,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   });
 
   const heartbeatTimer = setInterval(() => {
-    for (const socket of [...runtimeWss.clients, ...deviceWss.clients]) {
+    for (const socket of [...runtimeWss.clients, ...deviceWss.clients, ...mcpTunnelWss.clients]) {
       if (!authenticatedSockets.has(socket)) continue;
       if (!responsiveSockets.has(socket)) {
         socket.terminate();
@@ -1312,6 +1401,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   const host = address.address === "::" ? "127.0.0.1" : address.address;
   return {
     url: `ws://${host}:${address.port}`,
+    ...(mcpBroker ? { mcpSniPort: mcpBroker.sniRouter.port } : {}),
     async close(): Promise<void> {
       clearInterval(heartbeatTimer);
       clearInterval(bandwidthTimer);
@@ -1325,9 +1415,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         persistence,
         pushPersistence,
         admin.close(),
+        mcpBroker?.close() ?? Promise.resolve(),
         options.registration?.close() ?? Promise.resolve(),
         new Promise<void>((resolve) => runtimeWss.close(() => resolve())),
         new Promise<void>((resolve) => deviceWss.close(() => resolve())),
+        new Promise<void>((resolve) => mcpTunnelWss.close(() => resolve())),
         new Promise<void>((resolve, rejectClose) => server.close((error) => error ? rejectClose(error) : resolve())),
       ]);
       await bandwidth.flush().catch(() => console.warn(JSON.stringify({ event: "relay.bandwidth.save_failed" })));

@@ -148,6 +148,7 @@ docker run -d \
   -v "$downloads_dir:/downloads:ro" -e ORBIS_DOWNLOADS_DIR=/downloads \
   ${android_options[@]+"${android_options[@]}"} \
   -p 127.0.0.1:8787:8787 \
+  -p 127.0.0.1:8444:8444 \
   "$image" >/dev/null
 new_started=1
 

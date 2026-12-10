@@ -37,6 +37,11 @@ const registration = await RegistrationAuthority.create({
   ...(sendMail === undefined ? {} : { sendMail }),
 });
 
+const mcpDomainsRaw = (process.env.ORBIS_MCP_DOMAINS ?? "").split(",").map((d) => d.trim()).filter(Boolean);
+const mcpSniPort = process.env.ORBIS_MCP_SNI_PORT ? Number(process.env.ORBIS_MCP_SNI_PORT) : 8444;
+const mcpPublicPort = process.env.ORBIS_MCP_PUBLIC_PORT ? Number(process.env.ORBIS_MCP_PUBLIC_PORT) : 443;
+const mcpAcmeDirectory = process.env.ORBIS_MCP_ACME_DIRECTORY || undefined;
+
 return createRelayServer({
   ...(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND === undefined ? {} : { bulkBytesPerSecond: Number(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND) }),
   // 隔离 QA 环境希望配对码长期有效；默认仍是 5 分钟。
@@ -56,6 +61,15 @@ return createRelayServer({
   // 与 CI 归档的 Windows 下载不是同一个目录。
   ...(process.env.ORBIS_ANDROID_DOWNLOADS_DIR ? { androidDownloadsDir: process.env.ORBIS_ANDROID_DOWNLOADS_DIR } : {}),
   ...(process.env.ORBIS_RELEASE_COMMIT ? { buildCommit: process.env.ORBIS_RELEASE_COMMIT } : {}),
+  ...(mcpDomainsRaw.length > 0 ? {
+    mcp: {
+      domains: mcpDomainsRaw,
+      sniPort: mcpSniPort,
+      sniHost: process.env.ORBIS_MCP_SNI_HOST ?? "0.0.0.0",
+      publicPort: mcpPublicPort,
+      ...(mcpAcmeDirectory ? { acmeDirectoryUrl: mcpAcmeDirectory } : {}),
+    },
+  } : {}),
   stateFile,
 });
 }

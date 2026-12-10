@@ -369,6 +369,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             applyAgentEnablement(obj.value("agentEnablement").toObject());
             if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
             if (obj.value("hostBot").isObject()) applyHostBot(obj.value("hostBot").toObject());
+            if (obj.value("geminiMcp").isObject()) applyGeminiMcpStatus(obj.value("geminiMcp").toObject());
             m_openClaw = obj.value("openClaw").toObject().toVariantMap();
             m_hermesRemote = obj.value("hermesRemote").toObject().toVariantMap();
             m_kimiCodeSupported = obj.value("kimiCodeSupported").toBool();
@@ -866,6 +867,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         }
         // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
+        else if (event == "geminiMcp") { applyGeminiMcpStatus(line.value("status").toObject()); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
         // DeepSeek 要起本地服务）。它们只影响对应 Agent 何时可用，中继连接与手机早已就绪，
         // 所以这里既不进 busy 也不碰 m_state。结束（ready / idle）即移除，失败保留到下次准备。
@@ -1251,6 +1253,7 @@ void HostController::startHost() {
     auto params = agentSettings(); params.insert("relayUrl", relayUrl()); params.insert("credential", m_credential); params.insert("codexEnabled", codexEnabled());
     params.insert("dshEnabled", dshEnabled()); params.insert("piIntegrationEnabled", piIntegrationEnabled());
     params.insert("claudeIntegrationEnabled", claudeIntegrationEnabled());
+    params.insert("geminiMcpEnabled", geminiMcpEnabled());
     if (kimiCodeAvailable() && m_settings.contains("kimiCodeSource")) params.insert("kimiCodeSource", kimiCodeSource());
     command("start", params);
 }
@@ -2381,6 +2384,48 @@ QString HostController::diagnostics() const {
     return QString::fromUtf8(QJsonDocument(result).toJson());
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }
+void HostController::applyGeminiMcpStatus(const QJsonObject &status) {
+    m_geminiMcpState = status.value("state").toString(QStringLiteral("off"));
+    m_geminiMcpUrl = status.value("endpointUrl").toString();
+    m_geminiMcpError = status.value("error").toString();
+    m_geminiMcpPairingCode = status.value("pairingCode").toString();
+    m_geminiMcpAuthorizedClients = status.value("authorizedClients").toInt(0);
+    emit changed();
+}
+void HostController::setGeminiMcpEnabled(bool enabled) {
+    if (m_qaMode) return;
+    m_settings.setValue("geminiMcpEnabled", enabled);
+    m_settings.sync();
+    emit changed();
+    if (!m_bridgeReady) return;
+    command("geminiMcp.setEnabled", {{"enabled", enabled}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+    });
+}
+void HostController::copyGeminiMcpUrl() {
+    if (m_geminiMcpUrl.isEmpty()) return;
+    QApplication::clipboard()->setText(m_geminiMcpUrl);
+    setMessage("Gemini MCP 地址已复制");
+}
+void HostController::copyGeminiMcpPairingCode() {
+    if (m_geminiMcpPairingCode.isEmpty()) return;
+    QApplication::clipboard()->setText(m_geminiMcpPairingCode);
+    setMessage("一次性授权码已复制");
+}
+void HostController::regenerateGeminiMcpPairingCode() {
+    if (m_qaMode || !m_bridgeReady) return;
+    command("geminiMcp.regeneratePairingCode", {}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+        setMessage("已生成新的一次性授权码");
+    });
+}
+void HostController::revokeGeminiMcpGrants() {
+    if (m_qaMode || !m_bridgeReady) return;
+    command("geminiMcp.revokeGrants", {}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+        setMessage("已撤销全部 Gemini 客户端授权");
+    });
+}
 void HostController::exportDiagnostics() {
     const auto path = QFileDialog::getSaveFileName(nullptr, "导出诊断信息", QStandardPaths::writableLocation(QStandardPaths::DesktopLocation) + "/orbis-diagnostics.json", "JSON (*.json)");
     if (path.isEmpty()) return;

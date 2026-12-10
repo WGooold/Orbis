@@ -85,6 +85,12 @@ class HostController : public QObject {
     Q_PROPERTY(bool openCodeTuiTabsSupported READ openCodeTuiTabsSupported NOTIFY changed)
     Q_PROPERTY(bool openCodeTuiTabsEnabled READ openCodeTuiTabsEnabled NOTIFY changed)
     Q_PROPERTY(bool claudeIntegrationEnabled READ claudeIntegrationEnabled NOTIFY changed)
+    Q_PROPERTY(bool geminiMcpEnabled READ geminiMcpEnabled NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpState READ geminiMcpState NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpUrl READ geminiMcpUrl NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpError READ geminiMcpError NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpPairingCode READ geminiMcpPairingCode NOTIFY changed)
+    Q_PROPERTY(int geminiMcpAuthorizedClients READ geminiMcpAuthorizedClients NOTIFY changed)
     Q_PROPERTY(bool claudeInstalled READ claudeInstalled NOTIFY changed)
     Q_PROPERTY(bool claudeCompatible READ claudeCompatible NOTIFY changed)
     Q_PROPERTY(QString claudeVersion READ claudeVersion NOTIFY changed)
@@ -209,6 +215,12 @@ public:
     bool openCodeTuiTabsSupported() const { return !m_qaMode && m_openCodeTuiTabsSupported; }
     bool openCodeTuiTabsEnabled() const { return m_openCodeTuiTabsEnabled; }
     bool claudeIntegrationEnabled() const { return m_settings.value("claudeIntegrationEnabled", true).toBool(); }
+    bool geminiMcpEnabled() const { return m_settings.value("geminiMcpEnabled", false).toBool(); }
+    QString geminiMcpState() const { return m_geminiMcpState; }
+    QString geminiMcpUrl() const { return m_geminiMcpUrl; }
+    QString geminiMcpError() const { return m_geminiMcpError; }
+    QString geminiMcpPairingCode() const { return m_geminiMcpPairingCode; }
+    int geminiMcpAuthorizedClients() const { return m_geminiMcpAuthorizedClients; }
     bool claudeInstalled() const { return m_claudeInstalled; }
     bool claudeCompatible() const { return m_claudeCompatible; }
     QString claudeVersion() const { return m_claudeVersion; }
@@ -351,6 +363,11 @@ public:
     Q_INVOKABLE void diagnose();
     Q_INVOKABLE void exportDiagnostics();
     Q_INVOKABLE void copyDiagnostics();
+    Q_INVOKABLE void setGeminiMcpEnabled(bool enabled);
+    Q_INVOKABLE void copyGeminiMcpUrl();
+    Q_INVOKABLE void copyGeminiMcpPairingCode();
+    Q_INVOKABLE void regenerateGeminiMcpPairingCode();
+    Q_INVOKABLE void revokeGeminiMcpGrants();
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
     Q_INVOKABLE void checkAgentUpdatesIfStale();
@@ -609,6 +626,9 @@ private:
     int m_policyTicks = 0;
     qint64 m_pairExpires = 0;
     bool m_bridgeReady = false, m_shutdown = false, m_desiredRunning = false, m_resumePending = false;
+    void applyGeminiMcpStatus(const QJsonObject &status);
+    QString m_geminiMcpState = QStringLiteral("off"), m_geminiMcpUrl, m_geminiMcpError, m_geminiMcpPairingCode;
+    int m_geminiMcpAuthorizedClients = 0;
     bool m_claudeInstalled = false;
     bool m_claudeCompatible = false;
     QString m_claudeVersion, m_claudeMinimumVersion, m_claudeVersionError;

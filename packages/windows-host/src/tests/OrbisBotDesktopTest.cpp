@@ -161,6 +161,42 @@ private slots:
         QTRY_COMPARE(window->property("page").toInt(), 3);
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
 
+        // Verify single Gemini MCP toggle switch, live bridge round-trip, URL display & copy feedback
+        auto *geminiToggleBtn = findVisualItem(window->contentItem(), "toggleGeminiMcpBtn");
+        auto *geminiUrlField = findVisualItem(window->contentItem(), "geminiMcpUrlField");
+        auto *geminiCopyBtn = findVisualItem(window->contentItem(), "copyGeminiMcpUrlBtn");
+        QVERIFY2(geminiToggleBtn && geminiToggleBtn->isVisible(), "Gemini MCP toggle switch must be visible");
+        QVERIFY(geminiUrlField && !geminiUrlField->isVisible());
+        QCOMPARE(controller.geminiMcpEnabled(), false);
+        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpEnabled(), true);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("error"), 10000);
+        QVERIFY(controller.geminiMcpError().contains("Relay"));
+        const QString sampleEndpoint = QStringLiteral("https://u-8f3k2a9b10.mcp.orbis.test/mcp");
+        controller.receiveLine(QJsonObject{
+            {"event", "geminiMcp"},
+            {"status", QJsonObject{
+                {"enabled", true},
+                {"state", "ready"},
+                {"hostname", "u-8f3k2a9b10.mcp.orbis.test"},
+                {"endpointUrl", sampleEndpoint},
+                {"error", ""}
+            }}
+        });
+        QTRY_VERIFY(geminiUrlField->isVisible() && geminiCopyBtn && geminiCopyBtn->isVisible());
+        QCOMPARE(geminiUrlField->property("text").toString(), sampleEndpoint);
+        QVERIFY(QMetaObject::invokeMethod(geminiCopyBtn, "clicked"));
+        QCOMPARE(controller.message(), QString("Gemini MCP 地址已复制"));
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-settings-gemini-mcp.png"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpEnabled(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
+        QTRY_VERIFY(!geminiUrlField->isVisible());
+
         auto *delegationBtn = findVisualItem(window->contentItem(), "toggleBotDelegationBtn");
         auto *lookAroundBtn = findVisualItem(window->contentItem(), "toggleBotLookAroundBtn");
         auto *openDocsBtn = findVisualItem(window->contentItem(), "openBotDocsBtn");

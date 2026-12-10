@@ -4328,6 +4328,102 @@ ApplicationWindow {
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "Gemini 网页端 MCP"; Layout.topMargin: 8 }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 14
+                                ColumnLayout {
+                                    Layout.fillWidth: true; spacing: 4
+                                    Label { text: "允许 Gemini 网页端通过端到端加密隧道控制本机"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                    RowLayout {
+                                        visible: host.geminiMcpEnabled || host.geminiMcpState !== "off"
+                                        spacing: 8
+                                        StatusDot {
+                                            color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
+                                            syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
+                                        }
+                                        Label {
+                                            color: host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.inkMuted
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                            text: host.geminiMcpState === "ready" ? "已就绪，端到端 TLS 1.3 加密连接中"
+                                                : host.geminiMcpState === "issuing_cert" ? "正在本机签发 HTTPS 证书"
+                                                : host.geminiMcpState === "connecting" ? "正在连接中继隧道"
+                                                : host.geminiMcpState === "ct_alert" ? (host.geminiMcpError || "检测到异常证书，已断开隧道")
+                                                : host.geminiMcpState === "error" ? (host.geminiMcpError || "连接失败")
+                                                : "未启用"
+                                        }
+                                    }
+                                }
+                                AgentLatch {
+                                    objectName: "toggleGeminiMcpBtn"
+                                    powered: host.geminiMcpEnabled
+                                    enabled: host.bridgeReady && !host.busy
+                                    onClicked: host.setGeminiMcpEnabled(!host.geminiMcpEnabled)
+                                }
+                            }
+                            RowLayout {
+                                visible: host.geminiMcpEnabled && host.geminiMcpUrl.length > 0
+                                Layout.fillWidth: true; spacing: 10
+                                Field {
+                                    objectName: "geminiMcpUrlField"
+                                    Layout.fillWidth: true
+                                    readOnly: true
+                                    text: host.geminiMcpUrl
+                                }
+                                ActionButton {
+                                    objectName: "copyGeminiMcpUrlBtn"
+                                    text: "复制地址"
+                                    onClicked: host.copyGeminiMcpUrl()
+                                }
+                            }
+                            RowLayout {
+                                visible: host.geminiMcpEnabled && host.geminiMcpPairingCode.length > 0
+                                Layout.fillWidth: true; spacing: 10
+                                Field {
+                                    objectName: "geminiMcpPairingCodeField"
+                                    Layout.fillWidth: true
+                                    readOnly: true
+                                    text: "一次性授权码：" + host.geminiMcpPairingCode
+                                }
+                                ActionButton {
+                                    objectName: "copyGeminiMcpPairingCodeBtn"
+                                    text: "复制授权码"
+                                    onClicked: host.copyGeminiMcpPairingCode()
+                                }
+                                ActionButton {
+                                    objectName: "regenerateGeminiMcpPairingCodeBtn"
+                                    text: "换一个"
+                                    onClicked: host.regenerateGeminiMcpPairingCode()
+                                }
+                            }
+                            RowLayout {
+                                visible: host.geminiMcpEnabled
+                                Layout.fillWidth: true; spacing: 10
+                                Label {
+                                    objectName: "geminiMcpAuthSummary"
+                                    Layout.fillWidth: true
+                                    color: Theme.inkMuted
+                                    font.pixelSize: 12
+                                    wrapMode: Text.WordWrap
+                                    text: host.geminiMcpAuthorizedClients > 0
+                                        ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
+                                        : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
+                                }
+                                ActionButton {
+                                    objectName: "newGeminiMcpPairingCodeBtn"
+                                    visible: host.geminiMcpPairingCode.length === 0
+                                    text: "生成新授权码"
+                                    onClicked: host.regenerateGeminiMcpPairingCode()
+                                }
+                                ActionButton {
+                                    objectName: "revokeGeminiMcpGrantsBtn"
+                                    visible: host.geminiMcpAuthorizedClients > 0
+                                    text: "撤销授权"
+                                    onClicked: host.revokeGeminiMcpGrants()
+                                }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
                             Heading { text: "Orbis Bot"; Layout.topMargin: 8 }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 14
