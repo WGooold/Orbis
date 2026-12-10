@@ -103,6 +103,7 @@ jobs:
       ANDROID_RELEASE_TAG: ${{ inputs.android_release_tag }}
       ANDROID_APK_SHA256: ${{ inputs.android_apk_sha256 }}
       ANDROID_UNIVERSAL_APK_SHA256: ${{ inputs.android_universal_apk_sha256 }}
+      MCP_DOMAINS: ${{ vars.ORBIS_MCP_DOMAINS || 'mcp.orbising.com' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -366,7 +367,7 @@ jobs:
           ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             "$TARGET" "bash /tmp/orbis-remote-deploy-$RELEASE.sh '$RELEASE' \
-              '/tmp/orbis-relay-$RELEASE.tar.gz' '$APP_DIR' '$HEALTH_URL' '$downloads'"
+              '/tmp/orbis-relay-$RELEASE.tar.gz' '$APP_DIR' '$HEALTH_URL' '$downloads' '$MCP_DOMAINS'"
           ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             "$TARGET" "rm -f /tmp/orbis-remote-deploy-$RELEASE.sh" || true

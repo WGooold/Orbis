@@ -10,6 +10,7 @@ archive="${2:?source archive path is required}"
 app="${3:-/opt/orbis}"
 public_health_url="${4:-https://relay.example.com/healthz}"
 downloads_archive="${5:-}"
+mcp_domains="${6:-}"
 
 if [[ ! "$release" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   echo "Invalid release id: $release" >&2
@@ -40,6 +41,14 @@ candidate_data=""
 if [[ ! -f "$env_file" ]]; then
   echo "Missing $env_file. Run the one-time server setup before deploying." >&2
   exit 2
+fi
+
+# Idempotently enable Gemini MCP L4 SNI domain pool when configured by CI.
+if [[ -n "$mcp_domains" ]]; then
+  if ! grep -q '^ORBIS_MCP_DOMAINS=' "$env_file"; then
+    printf '\nORBIS_MCP_DOMAINS=%s\n' "$mcp_domains" >> "$env_file"
+    chmod 600 "$env_file"
+  fi
 fi
 
 rollback() {
@@ -165,6 +174,54 @@ if [[ "$local_healthy" -ne 1 ]]; then
   docker logs --tail 80 orbis-relay >&2 || true
   false
 fi
+
+# Idempotently sync 1Panel OpenResty L4 SNI passthrough when present on the host.
+configure_openresty_mcp_sni() {
+  [[ -n "$mcp_domains" ]] || return 0
+  local src="$release_dir/deploy/nginx-stream-mcp.conf"
+  local stream_dir="/opt/1panel/www/stream.d"
+  local conf_dir="/opt/1panel/www/conf.d"
+  [[ -f "$src" && -d "$stream_dir" && -d "$conf_dir" ]] || return 0
+  local container
+  container="$(docker ps --format '{{.Names}}' | grep -E '^1Panel-openresty' | head -n 1 || true)"
+  [[ -n "$container" ]] || return 0
+
+  local target="$stream_dir/orbis-mcp-sni.conf"
+  local needs_conf_update=0
+  if grep -Eq 'listen[[:space:]]+(\[::\]:)?443[[:space:]]+ssl' "$conf_dir"/*.conf 2>/dev/null; then
+    needs_conf_update=1
+  fi
+  if [[ "$needs_conf_update" -eq 0 && -f "$target" ]] && cmp -s "$src" "$target"; then
+    return 0
+  fi
+
+  local backup_dir
+  backup_dir="$(mktemp -d "$shared/.nginx-sni-backup.XXXXXXXX")"
+  mkdir -p "$backup_dir/conf.d"
+  cp -a "$conf_dir/." "$backup_dir/conf.d/"
+  if [[ -f "$target" ]]; then cp -a "$target" "$backup_dir/orbis-mcp-sni.conf"; fi
+
+  for f in "$conf_dir"/*.conf; do
+    [[ -f "$f" ]] || continue
+    sed -i -E 's/listen[[:space:]]+443[[:space:]]+ssl;/listen 127.0.0.1:8443 ssl;/g; s/listen[[:space:]]+\[::\]:443[[:space:]]+ssl;/listen [::1]:8443 ssl;/g' "$f"
+  done
+  cp "$src" "$target"
+
+  if ! docker exec "$container" openresty -t; then
+    cp -a "$backup_dir/conf.d/." "$conf_dir/"
+    if [[ -f "$backup_dir/orbis-mcp-sni.conf" ]]; then
+      cp -a "$backup_dir/orbis-mcp-sni.conf" "$target"
+    else
+      rm -f "$target"
+    fi
+    rm -rf -- "$backup_dir"
+    echo "OpenResty SNI configuration test failed; restored previous config." >&2
+    return 1
+  fi
+  docker exec "$container" openresty -s reload
+  rm -rf -- "$backup_dir"
+}
+configure_openresty_mcp_sni
 
 if ! public_health_body="$(curl -fsS --max-time 15 "$public_health_url")"; then
   echo "Public health check failed: $public_health_url" >&2
