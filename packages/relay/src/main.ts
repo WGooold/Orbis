@@ -105,6 +105,7 @@ return createRelayServer({
       sniPort: mcpSniPort,
       sniHost: process.env.ORBIS_MCP_SNI_HOST ?? "0.0.0.0",
       publicPort: mcpPublicPort,
+      ...(process.env.ORBIS_MCP_PROXY_PROTOCOL === "1" ? { trustProxyProtocol: true } : {}),
       ...(mcpAcmeDirectory ? { acmeDirectoryUrl: mcpAcmeDirectory } : {}),
       ...(requestMcpEabBinding ? { requestBinding: requestMcpEabBinding } : {}),
     },

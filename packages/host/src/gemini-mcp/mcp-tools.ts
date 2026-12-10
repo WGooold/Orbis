@@ -4,6 +4,7 @@ import { createReadStream } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { arch, homedir, hostname as osHostname, platform, release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "../login-shell-env.js";
 
@@ -64,7 +65,9 @@ export const MCP_TOOL_DEFINITIONS = [
         job_id: { type: "string", description: "Job ID returned by run_command" },
         action: { type: "string", enum: ["poll", "wait", "cancel"], description: "Operation to perform (default wait)" },
         wait_ms: { type: "number", description: "Milliseconds to wait when action=wait (default 10000, max 30000)" },
-        output_offset: { type: "number", description: "Optional character offset for incremental stdout/stderr reading" },
+        stdout_offset: { type: "number", description: "Optional character offset for incremental stdout reading" },
+        stderr_offset: { type: "number", description: "Optional character offset for incremental stderr reading" },
+        output_offset: { type: "number", description: "Legacy alias for stdout_offset" },
       },
       required: ["job_id"],
     },
@@ -283,10 +286,14 @@ export async function terminateAllMcpCommands(): Promise<void> {
   }));
 }
 
-function formatJobSnapshot(job: CommandJobRecord, outputOffset = 0) {
-  const safeOffset = Math.max(0, Math.floor(outputOffset));
-  const stdoutSlice = safeOffset > 0 ? job.stdout.slice(safeOffset) : job.stdout;
-  const stderrSlice = safeOffset > 0 ? job.stderr.slice(safeOffset) : job.stderr;
+function formatJobSnapshot(
+  job: CommandJobRecord,
+  offsets?: { stdoutOffset?: number; stderrOffset?: number },
+) {
+  const safeStdoutOffset = Math.max(0, Math.floor(offsets?.stdoutOffset ?? 0));
+  const safeStderrOffset = Math.max(0, Math.floor(offsets?.stderrOffset ?? 0));
+  const stdoutSlice = safeStdoutOffset > 0 ? job.stdout.slice(safeStdoutOffset) : job.stdout;
+  const stderrSlice = safeStderrOffset > 0 ? job.stderr.slice(safeStderrOffset) : job.stderr;
   return {
     jobId: job.jobId,
     status: job.running ? "running" : job.cancelled ? "cancelled" : job.timedOut ? "timed_out" : "completed",
@@ -295,7 +302,9 @@ function formatJobSnapshot(job: CommandJobRecord, outputOffset = 0) {
     signal: job.signal,
     stdout: stdoutSlice,
     stderr: stderrSlice,
-    nextOffset: Math.max(job.stdout.length, job.stderr.length),
+    nextStdoutOffset: job.stdout.length,
+    nextStderrOffset: job.stderr.length,
+    nextOffset: job.stdout.length,
     timedOut: job.timedOut,
     cancelled: job.cancelled,
   };
@@ -383,17 +392,20 @@ async function startOrReuseCommandJob(opts: {
   }, clampedTimeout);
   job.timer.unref?.();
 
+  const outDecoder = new StringDecoder("utf8");
+  const errDecoder = new StringDecoder("utf8");
+
   child.stdout?.on("data", (chunk: Buffer) => {
     if (job.outBytes < MAX_OUTPUT_BYTES) {
       const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - job.outBytes);
-      job.stdout += slice.toString("utf8");
+      job.stdout += outDecoder.write(slice);
       job.outBytes += slice.length;
     }
   });
   child.stderr?.on("data", (chunk: Buffer) => {
     if (job.errBytes < MAX_OUTPUT_BYTES) {
       const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - job.errBytes);
-      job.stderr += slice.toString("utf8");
+      job.stderr += errDecoder.write(slice);
       job.errBytes += slice.length;
     }
   });
@@ -404,6 +416,8 @@ async function startOrReuseCommandJob(opts: {
       clearTimeout(job.timer);
       job.timer = undefined;
     }
+    job.stdout += outDecoder.end();
+    job.stderr += errDecoder.end();
     job.running = false;
     job.finishedAt = Date.now();
     job.exitCode = exitCode;
@@ -438,11 +452,12 @@ async function readLinesStreamed(
   let remainder = "";
 
   await new Promise<void>((resolveStream, rejectStream) => {
+    const decoder = new StringDecoder("utf8");
     const stream = createReadStream(target, { highWaterMark: 64 * 1024 });
     stream.on("data", (rawChunk: Buffer | string) => {
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       hash?.update(buf);
-      remainder += buf.toString("utf8");
+      remainder += decoder.write(buf);
       let nlIndex = remainder.indexOf("\n");
       while (nlIndex !== -1) {
         lineNo += 1;
@@ -466,6 +481,7 @@ async function readLinesStreamed(
     });
     stream.once("error", rejectStream);
     stream.once("end", () => {
+      remainder += decoder.end();
       if (remainder.length > 0 || lineNo === 0) {
         lineNo += 1;
         if (lineNo >= startLine && lineNo <= endLine) {
@@ -613,7 +629,10 @@ export async function executeLocalMcpTool(
       const job = commandJobs.get(jobId);
       if (!job) throw new Error(`Unknown or expired job_id: ${jobId}`);
       const action = args.action === "poll" || args.action === "cancel" ? args.action : "wait";
-      const outputOffset = typeof args.output_offset === "number" ? args.output_offset : 0;
+      const stdoutOffset = typeof args.stdout_offset === "number"
+        ? args.stdout_offset
+        : (typeof args.output_offset === "number" ? args.output_offset : 0);
+      const stderrOffset = typeof args.stderr_offset === "number" ? args.stderr_offset : 0;
 
       if (action === "cancel") {
         if (job.running) {
@@ -625,7 +644,12 @@ export async function executeLocalMcpTool(
           await killProcessTree(job.child);
           await waitForJob(job, 1_500);
         }
-        return { content: [{ type: "text", text: JSON.stringify(formatJobSnapshot(job, outputOffset), null, 2) }] };
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(formatJobSnapshot(job, { stdoutOffset, stderrOffset }), null, 2),
+          }],
+        };
       }
 
       if (action === "wait" && job.running) {
@@ -633,7 +657,7 @@ export async function executeLocalMcpTool(
         await waitForJob(job, waitMs);
       }
 
-      const snapshot = formatJobSnapshot(job, outputOffset);
+      const snapshot = formatJobSnapshot(job, { stdoutOffset, stderrOffset });
       const failed = !snapshot.running && (snapshot.exitCode !== 0 || snapshot.timedOut || snapshot.cancelled);
       return {
         content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }],

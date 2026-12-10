@@ -277,6 +277,8 @@ export interface McpSniRouterOptions {
   maxConnectionsPerIp?: number;
   /** Sliding window in ms for per-IP connection rate limit (default: 10_000). */
   rateWindowMs?: number;
+  /** Trust HAProxy PROXY protocol v1/v2 headers arriving from loopback reverse proxies (default: false). */
+  trustProxyProtocol?: boolean;
 }
 
 export interface McpSniRouter {
@@ -312,6 +314,7 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
   const maxBufferedBytes = options.maxBufferedBytes ?? DEFAULT_MAX_BUFFERED_BYTES;
   const maxConnectionsPerIp = options.maxConnectionsPerIp ?? DEFAULT_MAX_CONNECTIONS_PER_IP;
   const rateWindowMs = options.rateWindowMs ?? DEFAULT_RATE_WINDOW_MS;
+  const trustProxyProtocol = options.trustProxyProtocol === true;
   const ipHits = new Map<string, { count: number; resetAt: number }>();
 
   const allowIpConnection = (remoteAddress: string | undefined): boolean => {
@@ -386,7 +389,8 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
 
     let routedTunnel: ActiveMcpTunnel | undefined;
     let streamId = 0;
-    let proxyRateChecked = !fromTrustedLoopback;
+    const expectProxyProtocol = trustProxyProtocol && fromTrustedLoopback;
+    let proxyRateChecked = !expectProxyProtocol;
     const chunks: Buffer[] = [];
     let bufferedBytes = 0;
     let backpressureTimer: ReturnType<typeof setInterval> | undefined;
@@ -471,7 +475,7 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
       const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
 
       let tlsBytes = combined;
-      if (fromTrustedLoopback) {
+      if (expectProxyProtocol) {
         const proxyParsed = stripProxyProtocol(combined);
         if (proxyParsed.status === "incomplete") return;
         if (proxyParsed.status === "invalid") {

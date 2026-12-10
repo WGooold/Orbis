@@ -211,10 +211,8 @@ limit_conn_zone \$binary_remote_addr zone=orbis_mcp_sni_conn:10m;
 
 map \$ssl_preread_server_name \$orbis_mcp_sni_backend {
     "" 127.0.0.1:8443;
-    orbising.com 127.0.0.1:8443;
-    www.orbising.com 127.0.0.1:8443;
-    downloads.orbising.com 127.0.0.1:8443;
-${map_rules}    default 127.0.0.1:8444;
+${map_rules}    ~^(.+\.)?orbising\.com\$ 127.0.0.1:8443;
+    default 127.0.0.1:8444;
 }
 
 server {

@@ -23,6 +23,7 @@ export interface McpBrokerOptions {
   maxStreamsPerTunnel?: number;
   maxBufferedBytes?: number;
   maxConnectionsPerIp?: number;
+  trustProxyProtocol?: boolean;
 }
 
 interface PersistedHostAssignment {
@@ -83,6 +84,7 @@ export class McpTunnelBroker {
       ...(options.maxStreamsPerTunnel === undefined ? {} : { maxStreamsPerTunnel: options.maxStreamsPerTunnel }),
       ...(options.maxBufferedBytes === undefined ? {} : { maxBufferedBytes: options.maxBufferedBytes }),
       ...(options.maxConnectionsPerIp === undefined ? {} : { maxConnectionsPerIp: options.maxConnectionsPerIp }),
+      ...(options.trustProxyProtocol === undefined ? {} : { trustProxyProtocol: options.trustProxyProtocol }),
       lookupTunnel: (hostname) => broker?.lookupTunnel(hostname),
     });
 

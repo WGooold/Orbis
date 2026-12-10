@@ -914,10 +914,27 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       nextStreamId: 1,
     };
 
+    // Default router (trustProxyProtocol=false) must reject spoofed PROXY headers over loopback
+    const strictRouter = await createMcpSniRouter({
+      host: "127.0.0.1",
+      port: 0,
+      lookupTunnel: (hostname) => (hostname === targetHost ? activeTunnel : undefined),
+    });
+    cleanups.push(() => strictRouter.close());
+    await new Promise<void>((resolve) => {
+      const spoofed = netConnect(strictRouter.port, "127.0.0.1", () => {
+        spoofed.write(Buffer.from("PROXY TCP4 203.0.113.77 127.0.0.1 51234 443\r\n", "ascii"));
+        spoofed.write(buildSyntheticClientHelloHandshake(targetHost, 16));
+      });
+      spoofed.once("close", () => resolve());
+    });
+    expect(frames).toHaveLength(0);
+
     const router = await createMcpSniRouter({
       host: "127.0.0.1",
       port: 0,
       maxConnectionsPerIp: 2,
+      trustProxyProtocol: true,
       lookupTunnel: (hostname) => (hostname === targetHost ? activeTunnel : undefined),
     });
     cleanups.push(() => router.close());
@@ -956,6 +973,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     let origin = "";
     const mcpServer = new LocalGeminiMcpServer({
       getOrigin: () => origin,
+      getHostName: () => "Studio Mac",
       stateFile: join(tempDir, "grants.json"),
     });
     const httpServer = createHttpServer((req, res) => {
@@ -1067,7 +1085,29 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(tokens1.access_token).toBeTruthy();
     expect(tokens1.refresh_token).toBeTruthy();
 
-    // 5. Rotate refresh_token and verify old refresh_token cannot be replayed
+    expect(mcpServer.getAuthState().authorizedClients).toBe(1);
+
+    // Reject authMethod downgrade (client registered client_secret_basic, must not accept body client_secret_post)
+    const downgradedRefresh = await fetch(`${origin}/auth/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens1.refresh_token,
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
+      }).toString(),
+    });
+    expect(downgradedRefresh.status).toBe(401);
+
+    // Untrusted browser Origin must not receive reflected Access-Control-Allow-Origin
+    const evilPreflight = await fetch(`${origin}/auth/register`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example.org" },
+    });
+    expect(evilPreflight.headers.get("access-control-allow-origin")).toBeNull();
+
+    // 5. Rotate refresh_token, verify authorizedClients stays 1 and old access_token + refresh_token are invalidated
     const refreshResp = await fetch(`${origin}/auth/exchange`, {
       method: "POST",
       headers: {
@@ -1082,6 +1122,35 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(refreshResp.status).toBe(200);
     const tokens2 = (await refreshResp.json()) as { access_token: string; refresh_token: string };
     expect(tokens2.refresh_token).not.toBe(tokens1.refresh_token);
+    expect(mcpServer.getAuthState().authorizedClients).toBe(1);
+
+    const oldAccessPing = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokens1.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    expect(oldAccessPing.status).toBe(401);
+
+    const newAccessInit = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokens2.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+    });
+    expect(newAccessInit.status).toBe(200);
+    const newInitJson = (await newAccessInit.json()) as {
+      result: { serverInfo: { name: string; title?: string; version: string } };
+    };
+    expect(newInitJson.result.serverInfo).toEqual({
+      name: "Orbis · Studio Mac",
+      title: "Orbis · Studio Mac",
+      version: "1.1.0",
+    });
 
     const replayRefresh = await fetch(`${origin}/auth/exchange`, {
       method: "POST",
@@ -1095,6 +1164,54 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       }).toString(),
     });
     expect(replayRefresh.status).toBe(400);
+  });
+
+  it("preserves multi-byte UTF-8 across 64 KiB read_file chunks and keeps independent stdout/stderr offsets in command_job", async () => {
+    const { executeLocalMcpTool } = await import("./mcp-tools.js");
+    const tempDir = await mkdtemp(join(tmpdir(), "orbis-mcp-utf8-"));
+    cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
+
+    // Build a >70 KiB file of multi-byte Chinese lines so 3-byte UTF-8 sequences straddle the 65536-byte chunk boundary
+    const lineUnit = "第0001行：端到端加密本地文件流式分块读取边界测试——汉字不会出现乱码替换符。";
+    const lines = Array.from({ length: 800 }, (_, idx) => `${idx + 1}:${lineUnit}`);
+    const utf8Path = join(tempDir, "multibyte.txt");
+    const fullContent = lines.join("\n");
+    expect(Buffer.byteLength(fullContent, "utf8")).toBeGreaterThan(70_000);
+    await writeFile(utf8Path, fullContent, "utf8");
+
+    const sliced = await executeLocalMcpTool("read_file", {
+      path: utf8Path,
+      start_line: 1,
+      end_line: 800,
+    });
+    expect(sliced.isError).toBeUndefined();
+    expect(sliced.content[0]!.text).not.toContain("\ufffd");
+    expect(sliced.content[0]!.text).toBe(fullContent);
+
+    // Verify command_job incremental polling never drops short stderr output after long stdout output
+    const started = await executeLocalMcpTool("run_command", {
+      command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('A'.repeat(4000)); setTimeout(() => { process.stderr.write('ERR_TAIL_99'); }, 120);"`,
+      cwd: tempDir,
+      yield_ms: 50,
+    });
+    const firstSnap = JSON.parse(started.content[0]!.text) as {
+      jobId: string;
+      nextStdoutOffset: number;
+      nextStderrOffset: number;
+    };
+    const finished = await executeLocalMcpTool("command_job", {
+      job_id: firstSnap.jobId,
+      action: "wait",
+      wait_ms: 5_000,
+      stdout_offset: firstSnap.nextStdoutOffset,
+      stderr_offset: firstSnap.nextStderrOffset,
+    });
+    const finalSnap = JSON.parse(finished.content[0]!.text) as {
+      running: boolean;
+      stderr: string;
+    };
+    expect(finalSnap.running).toBe(false);
+    expect(finalSnap.stderr).toBe("ERR_TAIL_99");
   });
 
   it("enforces 0o600 acme-state.json permissions, preserves knownSpkiHashes across CA switch, and supports post-2050 GeneralizedTime", async () => {
