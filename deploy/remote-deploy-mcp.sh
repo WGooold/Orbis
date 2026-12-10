@@ -211,9 +211,10 @@ EOF
   fi
 
   if ! nginx -t; then rollback_nginx; exit 1; fi
-  if ! systemctl reload nginx; then
-    systemctl restart nginx || { rollback_nginx; exit 1; }
+  if ! systemctl restart nginx; then
+    rollback_nginx; exit 1
   fi
+  sleep 1
 
   curl -fsS --max-time 10 --resolve mcp.orbising.com:443:127.0.0.1 https://mcp.orbising.com/healthz | grep -q "\"commit\":\"${RELEASE}\"" || { rollback_nginx; exit 1; }
   local dl_code
