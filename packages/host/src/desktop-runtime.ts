@@ -15,6 +15,7 @@ import {
   SkillDeployModeSchema,
   type HostBotSnapshot,
   hostRecoveryProof,
+  orbisEnvironment,
   type AgentDisableReview,
   type AgentExtensionsSnapshot,
   type AgentKind,
@@ -1199,7 +1200,12 @@ export class DesktopRuntime {
         terminateResourceService: serviceId => this.#terminateResourceService(serviceId),
         afterTerminateResourceService: serviceId => this.#afterTerminateResourceService(serviceId),
         ...(this.#qa ? { sessionsRoot: join(this.#qa.home, ".pi", "agent", "sessions") } : {}),
-        ...(settings.lanPort === undefined ? {} : { lanPort: settings.lanPort }),
+        ...((() => {
+          const envLan = orbisEnvironment(process.env, "LAN_PORT");
+          const parsedEnvLan = envLan !== undefined && /^\d+$/u.test(envLan) ? Number.parseInt(envLan, 10) : undefined;
+          const resolvedLanPort = settings.lanPort ?? (parsedEnvLan !== undefined && parsedEnvLan <= 65_535 ? parsedEnvLan : undefined);
+          return resolvedLanPort === undefined ? {} : { lanPort: resolvedLanPort };
+        })()),
         // 终端 Codex 后端在后台接入（见 #prepareCodex）。启动时它可能还没就绪：
         // 这里只给接入点，不等待它，否则一次下载就能把手机挡在中继外面。
         codexLaunch: async (request: { cwd: string }) => {

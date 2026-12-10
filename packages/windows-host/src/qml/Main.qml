@@ -71,7 +71,11 @@ ApplicationWindow {
     }
     function overviewResourceGroups() {
         var snap = host.resourceSnapshot || ({})
-        if (Array.isArray(snap.agents)) return snap.agents
+        if (snap.agents !== undefined && snap.agents !== null && typeof snap.agents.length === "number") {
+            var direct = []
+            for (var ai = 0; ai < snap.agents.length; ++ai) direct.push(snap.agents[ai])
+            return direct
+        }
         var byKind = ({})
         var svcs = snap.sharedServices || []
         for (var i = 0; i < svcs.length; ++i) {
@@ -1390,8 +1394,13 @@ ApplicationWindow {
             Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: softTool.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
         }
         background: Surface {
-            x: 4 - 8; y: 4 - 8; width: 40 + 16; height: 40 + 16; margin: 8
-            cornerRadius: 20; inset: softTool.down || softTool.checked
+            readonly property real pad: Math.min(4, Math.max(0, (Math.min(softTool.width, softTool.height) - 24) / 2))
+            x: pad - 8; y: pad - 8
+            width: Math.max(0, softTool.width - pad * 2) + 16
+            height: Math.max(0, softTool.height - pad * 2) + 16
+            margin: 8
+            cornerRadius: Math.max(0, Math.min(softTool.width, softTool.height) - pad * 2) / 2
+            inset: softTool.down || softTool.checked
             focused: softTool.activeFocus; disabled: !softTool.enabled; hovered: softTool.hovered
         }
     }

@@ -93,9 +93,9 @@ private slots:
 
         // Verify sharedWorkspacePane / page-button-workspace no longer exists in Desktop UI
         QVERIFY2(findVisualItem(window->contentItem(), "sharedWorkspacePane") == nullptr, "sharedWorkspacePane must be removed");
+        QTest::qWait(250);
         if (!shotDir.isEmpty()) {
             QDir().mkpath(shotDir);
-            QTest::qWait(150);
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-01-overview-no-workspace-tab.png"));
         }
 
@@ -210,6 +210,10 @@ private slots:
         memoryEditor->setProperty("text", customMem);
         QTRY_VERIFY(docsPopup->property("docsDirty").toBool());
         QVERIFY(saveBtn->isEnabled());
+        if (!shotDir.isEmpty()) {
+            QTest::qWait(250);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-04-settings-bot-docs.png"));
+        }
 
         const int revBeforeSave = controller.hostBot().value("revision", -1).toInt();
         QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));

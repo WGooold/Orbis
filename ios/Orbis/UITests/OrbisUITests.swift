@@ -5954,33 +5954,61 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(waitUntilEnabled(sendBtn, timeout: 8))
         sendBtn.tap()
 
-        let canaryReply = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "MALL_WEB_V2")).firstMatch
-        XCTAssertTrue(canaryReply.waitForExistence(timeout: 120), "真实 GPT 总管应在对话流汇报 web-app/App.tsx 中的 MALL_WEB_V2 常量")
-
+        let canaryReply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "MALL_WEB_V2")).firstMatch
         let workbenchHeader = app.buttons["orbis-bot-workbench-header"]
-        XCTAssertTrue(workbenchHeader.waitForExistence(timeout: 30), "真实 GPT Worker 应在 web-app 工作树完成执行并出现在顶部工作台")
-        // If macOS Seatbelt sandbox prompts 0-Token Decision Dock approval for loopback report-result, approve it live via UI
         let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
-        if dock.waitForExistence(timeout: 3) {
-            let approveOnce = dock.buttons.matching(NSPredicate(format: "label IN %@", ["允许一次", "批准一次", "允许", "Allow once"])).firstMatch
-            if approveOnce.waitForExistence(timeout: 3) {
-                approveOnce.tap()
-                settle()
-            }
-        }
         let settleBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "orbis-bot-settle-")).firstMatch
-        if !settleBtn.waitForExistence(timeout: 25) {
-            // Re-check Decision Dock in case another approval arrived, or expand Top Workbench header
+        let leakedWakePrompt = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "[Orbis Bot")).firstMatch
+
+        let liveDeadline = Date().addingTimeInterval(240)
+        var scrolledForCanary = false
+        while Date() < liveDeadline {
+            XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
             if dock.exists {
-                let approveAgain = dock.buttons.matching(NSPredicate(format: "label IN %@", ["允许一次", "批准一次", "允许", "Allow once"])).firstMatch
-                if approveAgain.exists { approveAgain.tap(); settle() }
+                let approveOnce = dock.buttons.matching(NSPredicate(format: "label IN %@", ["批准一次", "允许一次", "允许", "Allow once"])).firstMatch
+                if approveOnce.exists && approveOnce.isHittable {
+                    approveOnce.tap()
+                    Thread.sleep(forTimeInterval: 1.0)
+                    continue
+                }
             }
-            if !settleBtn.exists {
+            let generating = app.buttons["停止生成"].exists
+            if workbenchHeader.exists && !settleBtn.exists && !dock.exists && workbenchHeader.label.contains("展开") {
                 workbenchHeader.tap()
-                settle()
+                Thread.sleep(forTimeInterval: 0.6)
             }
+            let hasCanary = canaryReply.exists
+            let hasSettle = settleBtn.exists
+            if hasCanary && hasSettle && !generating && !dock.exists {
+                break
+            }
+            if hasSettle && !hasCanary && !generating && !dock.exists && !scrolledForCanary {
+                let toBottom = app.buttons["回到底部"].firstMatch
+                if toBottom.exists && toBottom.isHittable {
+                    toBottom.tap()
+                } else {
+                    let transcript = app.collectionViews["chat-transcript-native"].firstMatch
+                    if transcript.exists {
+                        transcript.swipeUp()
+                    }
+                }
+                scrolledForCanary = true
+            }
+            Thread.sleep(forTimeInterval: 1.5)
+        }
+
+        XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
+        XCTAssertTrue(workbenchHeader.exists, "真实 GPT Worker 应在 web-app 工作树完成执行并出现在顶部工作台")
+        if !settleBtn.exists && workbenchHeader.label.contains("展开") {
+            workbenchHeader.tap()
+            settle()
         }
         XCTAssertTrue(settleBtn.waitForExistence(timeout: 30), "展开顶部工作台后应展示已完成任务的结项按钮")
+        if !canaryReply.exists {
+            let transcript = app.collectionViews["chat-transcript-native"].firstMatch
+            if transcript.exists { transcript.swipeUp() }
+        }
+        XCTAssertTrue(canaryReply.waitForExistence(timeout: 15), "真实 GPT 总管应在对话流汇报 web-app/App.tsx 中的 MALL_WEB_V2 常量")
         saveShot("08-live-gpt-zero-path-boundary-session", app: app)
 
         // Screenshot 09: Settle completed item cleanly into single-line archive bar
@@ -5990,25 +6018,26 @@ final class OrbisUITests: XCTestCase {
         saveShot("09-live-gpt-settled-clean", app: app)
 
         // Screenshot 10: Zero-config full-disk workspace (host.workspace.v1) opens directly on Project Bot's primary projectDir (api-server)
-        let attachBtn = app.buttons["添加附件"]
+        let attachBtn = app.buttons["添加附件"].firstMatch
         XCTAssertTrue(attachBtn.waitForExistence(timeout: 8), "Bot 主对话输入栏应提供添加附件按钮")
         attachBtn.tap()
-        let workspaceMenuBtn = app.buttons["工作区"]
+        let workspaceMenuBtn = app.buttons["工作区"].firstMatch
         XCTAssertTrue(workspaceMenuBtn.waitForExistence(timeout: 8), "添加附件菜单应展示工作区入口 (host.workspace.v1)")
         workspaceMenuBtn.tap()
         XCTAssertTrue(app.staticTexts["server.ts"].waitForExistence(timeout: 15), "项目 Bot 工作区应直接定位到主项目目录 api-server 并展示 server.ts，而非内部 home 目录")
         XCTAssertFalse(app.staticTexts["SOUL.md"].exists, "项目 Bot 工作区绝不能暴露内部 ~/.orbis/bots/<id>/home 目录")
         saveShot("10-zero-config-workspace-api-server", app: app)
-        let closeWsBtn = app.buttons["关闭"]
+        let closeWsBtn = app.buttons["关闭"].firstMatch
         if closeWsBtn.waitForExistence(timeout: 5) {
             closeWsBtn.tap()
+            _ = app.staticTexts["server.ts"].waitForNonExistence(timeout: 6)
         }
 
         // Screenshot 11: Refactored App Settings (UI specs & Dual-Mode switcher without retired Voice Cleanup)
-        let settingsTab = app.buttons["root-tab-settings"]
+        let settingsTab = app.buttons["root-tab-settings"].firstMatch
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 8), "底部导航栏应展示设置页入口")
         settingsTab.tap()
-        let resourcesEntry = app.buttons["settings-resources"]
+        let resourcesEntry = app.buttons["settings-resources"].firstMatch
         XCTAssertTrue(resourcesEntry.waitForExistence(timeout: 8), "设置页应展示资源管理入口")
         XCTAssertTrue(app.descendants(matching: .any)["orbis-app-mode-bot"].firstMatch.exists, "设置页应展示工作模式切换器")
         XCTAssertFalse(app.staticTexts["语音润色"].exists, "已废弃的 AI 语音润色设置项不应再出现")
@@ -6018,19 +6047,32 @@ final class OrbisUITests: XCTestCase {
         resourcesEntry.tap()
         let rmView = app.descendants(matching: .any)["resource-manager-view"].firstMatch
         XCTAssertTrue(rmView.waitForExistence(timeout: 10), "应进入资源管理页面")
-        XCTAssertTrue(app.staticTexts["Orbis Bot"].waitForExistence(timeout: 15), "资源管理器应将进程内 Bot 聚合在独立的 Orbis Bot 分组")
-        XCTAssertTrue(app.staticTexts["本机"].waitForExistence(timeout: 10), "Orbis Bot 分组应展示本机徽章")
-        XCTAssertTrue(app.staticTexts["商城项目"].waitForExistence(timeout: 10), "资源管理器应列出活跃项目 Bot 商城项目")
+        let orbisBotGroupText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Orbis Bot")).firstMatch
+        XCTAssertTrue(orbisBotGroupText.waitForExistence(timeout: 15), "资源管理器应将进程内 Bot 聚合在独立的 Orbis Bot 分组")
+        let mallRowText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "商城项目")).firstMatch
+        if !mallRowText.waitForExistence(timeout: 6) || !mallRowText.isHittable {
+            rmView.swipeUp()
+            settle()
+        }
+        XCTAssertTrue(mallRowText.waitForExistence(timeout: 10), "资源管理器应列出活跃项目 Bot 商城项目")
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "本机")).firstMatch.exists, "Orbis Bot 分组应展示本机徽章")
         XCTAssertFalse(app.staticTexts["空闲 · home"].exists, "资源管理器不应暴露内部 home 状态目录名")
         saveShot("12-resource-manager-orbis-bot-local", app: app)
 
-        let endButtons = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND NOT (label CONTAINS %@)", "结束", "全部结束"))
+        let endButtons = app.buttons.matching(NSPredicate(format: "label == %@ OR (label CONTAINS %@ AND NOT (label CONTAINS %@))", "结束", "结束", "全部结束"))
         XCTAssertGreaterThanOrEqual(endButtons.count, 1, "活跃 Bot 会话应提供结束按钮")
-        endButtons.element(boundBy: endButtons.count - 1).tap()
-        let confirmEnd = app.buttons["确认结束"]
+        var targetEndBtn = endButtons.element(boundBy: endButtons.count - 1)
+        if !targetEndBtn.isHittable {
+            rmView.swipeUp()
+            settle()
+            targetEndBtn = endButtons.element(boundBy: endButtons.count - 1)
+        }
+        targetEndBtn.tap()
+        let confirmEnd = app.buttons["确认结束"].firstMatch
         XCTAssertTrue(confirmEnd.waitForExistence(timeout: 8), "点击结束应弹出确认对话框")
         confirmEnd.tap()
-        XCTAssertTrue(app.staticTexts["1 个会话"].waitForExistence(timeout: 15), "关闭一个 Bot 会话后应平稳休眠并剩余 1 个在线会话，Host 核心保持在线")
+        let remainingOneSession = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "1 个会话")).firstMatch
+        XCTAssertTrue(remainingOneSession.waitForExistence(timeout: 15), "关闭一个 Bot 会话后应平稳休眠并剩余 1 个在线会话，Host 核心保持在线")
         saveShot("13-resource-manager-after-bot-sleep", app: app)
     }
 
