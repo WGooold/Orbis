@@ -587,15 +587,33 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     // MCP lifecycle + all 8 full-privilege local File + Shell tools
     const initResp = await callMcp("initialize", { protocolVersion: "2025-11-25" });
     expect(initResp.status).toBe(200);
-    const initResult = JSON.parse(initResp.body).result as { protocolVersion: string; serverInfo: { name: string } };
+    const initResult = JSON.parse(initResp.body).result as {
+      protocolVersion: string;
+      serverInfo: { name: string };
+      instructions?: string;
+    };
     expect(initResult.serverInfo.name).toBe("orbis-local-mcp");
     expect(initResult.protocolVersion).toBe("2025-11-25");
+    expect(initResult.instructions).toContain("local computer");
     expect((await callMcp("notifications/initialized")).status).toBe(202);
     expect((await callMcp("ping")).status).toBe(200);
 
     const toolsList = await callMcp("tools/list");
     expect(toolsList.status).toBe(200);
-    const listed = JSON.parse(toolsList.body) as { result: { tools: Array<{ name: string }> } };
+    const listed = JSON.parse(toolsList.body) as {
+      result: {
+        tools: Array<{
+          name: string;
+          annotations?: {
+            title?: string;
+            readOnlyHint?: boolean;
+            destructiveHint?: boolean;
+            idempotentHint?: boolean;
+            openWorldHint?: boolean;
+          };
+        }>;
+      };
+    };
     expect(listed.result.tools.map((t) => t.name).sort()).toEqual([
       "command_job",
       "edit_file",
@@ -606,6 +624,18 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       "system_info",
       "write_file",
     ]);
+    const readOnlyNames = listed.result.tools
+      .filter((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false)
+      .map((t) => t.name)
+      .sort();
+    expect(readOnlyNames).toEqual(["list_directory", "read_file", "search_files", "system_info"]);
+    for (const tool of listed.result.tools) {
+      expect(typeof tool.annotations?.title).toBe("string");
+      expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
+      expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
+      expect(typeof tool.annotations?.idempotentHint).toBe("boolean");
+      expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
+    }
 
     const sysResp = await callMcp("tools/call", { name: "system_info", arguments: {} });
     expect(JSON.parse(JSON.parse(sysResp.body).result.content[0].text).platform).toBe(process.platform);
@@ -1144,13 +1174,14 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     });
     expect(newAccessInit.status).toBe(200);
     const newInitJson = (await newAccessInit.json()) as {
-      result: { serverInfo: { name: string; title?: string; version: string } };
+      result: { serverInfo: { name: string; title?: string; version: string }; instructions?: string };
     };
     expect(newInitJson.result.serverInfo).toEqual({
       name: "Orbis · Studio Mac",
       title: "Orbis · Studio Mac",
       version: "1.1.0",
     });
+    expect(newInitJson.result.instructions).toContain("(Studio Mac)");
 
     const replayRefresh = await fetch(`${origin}/auth/exchange`, {
       method: "POST",
