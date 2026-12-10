@@ -4444,137 +4444,200 @@ ApplicationWindow {
                                 objectName: "geminiMcpGuidePanel"
                                 visible: geminiMcpHeaderRow.guideExpanded
                                 Layout.fillWidth: true
-                                Layout.topMargin: 6
-                                implicitHeight: geminiMcpGuideCol.implicitHeight + 32
+                                Layout.topMargin: 8
+                                implicitHeight: geminiMcpGuideCol.implicitHeight + 40
                                 Surface {
                                     anchors.fill: parent; anchors.margins: -8; margin: 8
                                     cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
                                 }
                                 ColumnLayout {
                                     id: geminiMcpGuideCol
-                                    x: 16; y: 16; width: parent.width - 32; spacing: 12
+                                    x: 20; y: 20; width: parent.width - 40; spacing: 16
                                     RowLayout {
-                                        Layout.fillWidth: true; spacing: 8
-                                        Label {
-                                            text: "Gemini 网页端 MCP 配置与使用教程"
-                                            color: Theme.ink
-                                            font.pixelSize: Theme.label
-                                            font.weight: Font.DemiBold
-                                            Layout.fillWidth: true
+                                        Layout.fillWidth: true; spacing: 10
+                                        ColumnLayout {
+                                            Layout.fillWidth: true; spacing: 2
+                                            Label {
+                                                text: "Gemini 网页端接入指南"
+                                                color: Theme.ink
+                                                font.pixelSize: Theme.body
+                                                font.weight: Font.DemiBold
+                                                Layout.fillWidth: true
+                                            }
+                                            Label {
+                                                text: "5 步完成配对，无需手动配置 OAuth 密钥"
+                                                color: Theme.inkMuted
+                                                font.pixelSize: 12
+                                                Layout.fillWidth: true
+                                            }
                                         }
                                         ActionButton {
                                             objectName: "openGeminiWebFromGuideBtn"
-                                            text: "打开 Gemini 网页端"
+                                            text: "打开 Gemini"
                                             implicitHeight: 34
                                             font.pixelSize: Theme.caption
                                             onClicked: Qt.openUrlExternally("https://gemini.google.com")
                                         }
                                     }
                                     ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 4
+                                        Layout.fillWidth: true; spacing: 8
                                         Label {
-                                            text: "配置前确认（如果 Gemini 里看不到 Custom apps 入口）"
-                                            color: Theme.ink
+                                            text: "前置条件（看不到 Custom apps 时检查）"
+                                            color: Theme.inkMuted
                                             font.pixelSize: 12
                                             font.weight: Font.DemiBold
                                             Layout.fillWidth: true
                                         }
-                                        Label {
-                                            text: "• 需使用个人 Google 账号（暂不支持工作或学校账号），且满足 Google 地区与年龄要求，并开启 History（活动记录）。"
-                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            text: "• Gemini 网页端语言需设为 English；必须在电脑浏览器（gemini.google.com）添加，添加后网页端和手机端均可使用。"
-                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        Flow {
+                                            Layout.fillWidth: true; spacing: 8
+                                            Repeater {
+                                                model: ["个人 Google 账号", "界面语言 English", "开启 History", "电脑浏览器添加"]
+                                                delegate: Rectangle {
+                                                    required property string modelData
+                                                    implicitHeight: 26
+                                                    implicitWidth: prereqLbl.implicitWidth + 18
+                                                    radius: 13
+                                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
+                                                    border.width: 1
+                                                    border.color: Qt.alpha(Theme.hairline, 0.9)
+                                                    Label {
+                                                        id: prereqLbl
+                                                        anchors.centerIn: parent
+                                                        text: modelData
+                                                        color: Theme.ink
+                                                        font.pixelSize: 12
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                                    Repeater {
-                                        model: [
-                                            {
-                                                step: "1",
-                                                title: "在 Orbis 开启服务并复制 MCP 地址",
-                                                body: "打开上方开关，首次开启会自动在本机签发 HTTPS 证书并建立隧道（约 10 至 30 秒）。状态变为「已就绪」后，点击「复制地址」复制你的专属 https://.../mcp 地址。"
-                                            },
-                                            {
-                                                step: "2",
-                                                title: "进入 Gemini 的 Connected Apps 页面",
-                                                body: "在电脑浏览器打开 gemini.google.com，点击左下角 Settings → Connected Apps。若未直接看到 Connected Apps，先点 Settings → Personal Intelligence → Connected Apps。"
-                                            },
-                                            {
-                                                step: "3",
-                                                title: "粘贴 MCP 地址并点击 Next（无需填密钥）",
-                                                body: "滚动到 Custom apps 区域，在「Add a custom app link to get started」输入框中粘贴刚复制的 MCP 地址（若已添加过其他应用，先点 Add a custom app）。Orbis 支持自动注册客户端，无需展开 Advanced features 填写 OAuth 凭据，直接点 Next。"
-                                            },
-                                            {
-                                                step: "4",
-                                                title: "输入一次性授权码完成本机配对",
-                                                body: "点击 Next 后浏览器会跳转到本机授权确认页。先核对页面显示的回调域名为 Google 官方域名，再点击上方「复制授权码」，填入 8 位一次性授权码（例如 ABCD-EFGH）并点击「允许此客户端连接本机」。"
-                                            },
-                                            {
-                                                step: "5",
-                                                title: "在对话中用 @ 调用本机工具",
-                                                body: "配对成功后，在 Gemini 网页端或手机端输入框中输入 @ 并选择刚添加的应用，即可让 Gemini 读写本机文件、浏览或搜索目录、查看系统信息以及执行终端命令。"
-                                            }
-                                        ]
-                                        delegate: RowLayout {
-                                            required property var modelData
-                                            Layout.fillWidth: true; spacing: 10
-                                            Rectangle {
-                                                Layout.preferredWidth: 22; Layout.preferredHeight: 22
-                                                Layout.alignment: Qt.AlignTop; Layout.topMargin: 1
-                                                radius: 11
-                                                color: Qt.alpha(Theme.accent, Theme.dark ? 0.22 : 0.14)
-                                                Label {
-                                                    anchors.centerIn: parent
-                                                    text: modelData.step
-                                                    color: Theme.accent
-                                                    font.pixelSize: 12
-                                                    font.weight: Font.DemiBold
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 14
+                                        Repeater {
+                                            model: [
+                                                {
+                                                    step: "1",
+                                                    title: "开启服务并复制地址",
+                                                    path: "打开上方开关 → 等待「已就绪」→ 复制地址",
+                                                    note: "首次会在本机自动签发 HTTPS 证书，约 10 至 30 秒。"
+                                                },
+                                                {
+                                                    step: "2",
+                                                    title: "进入 Gemini 连接器设置",
+                                                    path: "Settings → Connected Apps → Custom apps",
+                                                    note: "未直接看到入口时，先点 Personal Intelligence。"
+                                                },
+                                                {
+                                                    step: "3",
+                                                    title: "粘贴地址并点击 Next",
+                                                    path: "Add a custom app → 粘贴 https://.../mcp → Next",
+                                                    note: "支持自动注册，无需展开 Advanced features 填密钥。"
+                                                },
+                                                {
+                                                    step: "4",
+                                                    title: "输入一次性授权码完成配对",
+                                                    path: "核对 Google 回调域名 → 粘贴 8 位授权码 → 允许连接",
+                                                    note: "授权码仅用一次，配对后自动作废；接新设备点「生成新授权码」。"
+                                                },
+                                                {
+                                                    step: "5",
+                                                    title: "在对话中用 @ 调用本机",
+                                                    path: "对话框输入 @ → 选择本机应用",
+                                                    note: "可读写文件、搜索目录、查系统信息与跑命令，手机端同步可用。"
                                                 }
-                                            }
-                                            ColumnLayout {
-                                                Layout.fillWidth: true; spacing: 3
-                                                Label {
-                                                    text: modelData.title
-                                                    color: Theme.ink
-                                                    font.pixelSize: Theme.label
-                                                    font.weight: Font.DemiBold
-                                                    wrapMode: Text.WordWrap
-                                                    Layout.fillWidth: true
+                                            ]
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                Layout.fillWidth: true; spacing: 12
+                                                Rectangle {
+                                                    Layout.preferredWidth: 24; Layout.preferredHeight: 24
+                                                    Layout.alignment: Qt.AlignTop; Layout.topMargin: 1
+                                                    radius: 12
+                                                    color: Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                                    Label {
+                                                        anchors.centerIn: parent
+                                                        text: modelData.step
+                                                        color: Theme.accent
+                                                        font.pixelSize: 12
+                                                        font.weight: Font.DemiBold
+                                                    }
                                                 }
-                                                Label {
-                                                    text: modelData.body
-                                                    color: Theme.inkMuted
-                                                    font.pixelSize: 12
-                                                    lineHeight: 1.45
-                                                    wrapMode: Text.WordWrap
-                                                    Layout.fillWidth: true
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true; spacing: 5
+                                                    Label {
+                                                        text: modelData.title
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.label
+                                                        font.weight: Font.DemiBold
+                                                        wrapMode: Text.WordWrap
+                                                        Layout.fillWidth: true
+                                                    }
+                                                    Rectangle {
+                                                        Layout.fillWidth: true
+                                                        implicitHeight: pathLbl.implicitHeight + 10
+                                                        radius: Theme.radiusXs
+                                                        color: Qt.alpha(Theme.accent, Theme.dark ? 0.12 : 0.07)
+                                                        Label {
+                                                            id: pathLbl
+                                                            anchors.fill: parent
+                                                            anchors.leftMargin: 10; anchors.rightMargin: 10
+                                                            anchors.topMargin: 5; anchors.bottomMargin: 5
+                                                            text: modelData.path
+                                                            color: Theme.accent
+                                                            font.pixelSize: 12
+                                                            font.weight: Font.Medium
+                                                            wrapMode: Text.WordWrap
+                                                        }
+                                                    }
+                                                    Label {
+                                                        text: modelData.note
+                                                        color: Theme.inkMuted
+                                                        font.pixelSize: 12
+                                                        lineHeight: 1.4
+                                                        wrapMode: Text.WordWrap
+                                                        Layout.fillWidth: true
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 2 }
+                                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
                                     ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 4
-                                        Label {
-                                            text: "安全、管理与常见排查"
-                                            color: Theme.ink
-                                            font.pixelSize: Theme.label
-                                            font.weight: Font.DemiBold
-                                            Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            text: "• 端到端加密：TLS 1.3 证书私钥仅保存在本机，中继服务器只按 SNI 转发密文，无法查看或解密任何内容。"
-                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            text: "• 多设备与断连：授权码仅限使用一次，接入新客户端点「生成新授权码」；关闭开关或退出 Host 会立即断连，点「撤销授权」可吊销所有客户端（也可在 Gemini 的 Connected Apps → More details 中移除）。"
-                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
-                                        }
-                                        Label {
-                                            text: "• 授权页提示会话失效：单次授权页有效时间为 15 分钟，若超时或重复提交请关闭旧标签页，回到 Gemini 重新点击连接，并确认本机 Orbis Host 正在运行。"
-                                            color: Theme.inkMuted; font.pixelSize: 12; lineHeight: 1.45; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                        Layout.fillWidth: true; spacing: 8
+                                        Repeater {
+                                            model: [
+                                                { tag: "端到端加密", text: "私钥仅留本机，中继只转发密文，无法查看内容。" },
+                                                { tag: "随时断连", text: "关开关或退出即断开；点「撤销授权」吊销全部客户端。" },
+                                                { tag: "会话失效", text: "授权页 15 分钟有效，超时请关旧标签页并从 Gemini 重试。" }
+                                            ]
+                                            delegate: RowLayout {
+                                                required property var modelData
+                                                Layout.fillWidth: true; spacing: 10
+                                                Rectangle {
+                                                    Layout.alignment: Qt.AlignTop
+                                                    implicitHeight: 22
+                                                    implicitWidth: 76
+                                                    radius: 6
+                                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
+                                                    Label {
+                                                        anchors.centerIn: parent
+                                                        text: modelData.tag
+                                                        color: Theme.ink
+                                                        font.pixelSize: 12
+                                                        font.weight: Font.Medium
+                                                    }
+                                                }
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    text: modelData.text
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: 12
+                                                    lineHeight: 1.4
+                                                    wrapMode: Text.WordWrap
+                                                }
+                                            }
                                         }
                                     }
                                 }
