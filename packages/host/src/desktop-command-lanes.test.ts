@@ -18,7 +18,8 @@ const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0
 // detection held Connect, Pause and Add phone. These cases pin which commands may now pass which.
 describe("desktop command lanes", () => {
   it("classifies only read-only probes as background, Agent installs on their own lane, and connection commands as lifecycle", () => {
-    expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get"].map(desktopCommandLane)).toEqual(Array(7).fill("background"));
+    expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get", "geminiMcp.status"].map(desktopCommandLane)).toEqual(Array(8).fill("background"));
+    expect(["geminiMcp.setEnabled", "geminiMcp.regeneratePairingCode", "geminiMcp.revokeGrants"].map(desktopCommandLane)).toEqual(Array(3).fill("geminiMcp"));
     expect(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"].map(desktopCommandLane)).toEqual(Array(5).fill("install"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);
@@ -138,6 +139,20 @@ describe("desktop command lanes", () => {
     verify.release(); await settle();
     expect(apply.started()).toBe(true);
     apply.release(); stop.release(); detect.release(); await lanes.drain();
+  });
+
+  it("serializes Gemini MCP toggle and pairing mutations without waiting behind 25s detect", async () => {
+    const lanes = new DesktopCommandLanes(); const log: string[] = [];
+    const detect = gate(log, "detect"); const enable = gate(log, "mcpEnable"); const rotate = gate(log, "mcpRotate");
+    void lanes.enqueue("detect", detect.task);
+    void lanes.enqueue("geminiMcp.setEnabled", enable.task);
+    void lanes.enqueue("geminiMcp.regeneratePairingCode", rotate.task);
+    await settle();
+    expect(enable.started()).toBe(true);
+    expect(rotate.started()).toBe(false);
+    enable.release(); await settle();
+    expect(rotate.started()).toBe(true);
+    rotate.release(); detect.release(); await lanes.drain();
   });
 
   it("runs GitHub Star commands immediately without waiting behind detect or blocking start", async () => {

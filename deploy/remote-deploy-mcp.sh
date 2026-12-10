@@ -48,6 +48,10 @@ deploy_release() {
 install_systemd_service() {
   local node_bin
   node_bin="$(command -v node)"
+  local env_extra=""
+  if [[ -f "${APP_ROOT}/shared/mcp-relay.env" ]]; then
+    env_extra="EnvironmentFile=-${APP_ROOT}/shared/mcp-relay.env"
+  fi
   cat > /etc/systemd/system/orbis-mcp-relay.service <<EOF
 [Unit]
 Description=Orbis Dedicated Gemini MCP L4 TLS SNI Relay
@@ -68,6 +72,7 @@ Environment=ORBIS_MCP_SNI_PORT=8444
 Environment=ORBIS_MCP_PUBLIC_PORT=443
 Environment=ORBIS_MCP_AUTH_VERIFY_URL=${AUTH_VERIFY_URL}
 Environment=ORBIS_RELEASE_COMMIT=${RELEASE}
+${env_extra}
 ExecStart=${node_bin} --enable-source-maps ${APP_ROOT}/current/packages/relay/dist/main.js
 Restart=always
 RestartSec=3
@@ -190,24 +195,45 @@ EOF
   ln -sfn /etc/nginx/sites-available/orbis-mcp-tunnel /etc/nginx/sites-enabled/orbis-mcp-tunnel
 
   mkdir -p /etc/nginx/stream.d
-  cat > /etc/nginx/stream.d/orbis-mcp-sni.conf <<'EOF'
-map $ssl_preread_server_name $orbis_mcp_sni_backend {
-    ~^[^.]+\.mcp\.orbising\.com$ 127.0.0.1:8444;
-    default 127.0.0.1:8443;
+  local map_rules=""
+  IFS=',' read -r -a domain_list <<< "${MCP_DOMAINS}"
+  for raw_domain in "${domain_list[@]}"; do
+    local d
+    d="$(printf '%s' "${raw_domain}" | tr '[:upper:]' '[:lower:]' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/^\*\.//; s/\.$//')"
+    [[ -n "${d}" ]] || continue
+    local escaped_d="${d//./\\.}"
+    map_rules+="    ${d} 127.0.0.1:8443;"$'\n'
+    map_rules+="    ~^[^.]+\\.${escaped_d}\$ 127.0.0.1:8444;"$'\n'
+  done
+
+  cat > /etc/nginx/stream.d/orbis-mcp-sni.conf <<EOF
+limit_conn_zone \$binary_remote_addr zone=orbis_mcp_sni_conn:10m;
+
+map \$ssl_preread_server_name \$orbis_mcp_sni_backend {
+    "" 127.0.0.1:8443;
+    orbising.com 127.0.0.1:8443;
+    www.orbising.com 127.0.0.1:8443;
+    downloads.orbising.com 127.0.0.1:8443;
+${map_rules}    default 127.0.0.1:8444;
 }
 
 server {
     listen 443;
     listen [::]:443;
     ssl_preread on;
-    proxy_pass $orbis_mcp_sni_backend;
+    limit_conn orbis_mcp_sni_conn 64;
+    proxy_pass \$orbis_mcp_sni_backend;
     proxy_connect_timeout 10s;
     proxy_timeout 3600s;
 }
 EOF
 
   if ! grep -q '/etc/nginx/stream.d/\*\.conf' /etc/nginx/nginx.conf; then
-    printf '\nstream {\n    include /etc/nginx/stream.d/*.conf;\n}\n' >> /etc/nginx/nginx.conf
+    if grep -Eq '^[[:space:]]*stream[[:space:]]*\{' /etc/nginx/nginx.conf; then
+      sed -i -E '0,/^[[:space:]]*stream[[:space:]]*\{/s//&\n    include \/etc\/nginx\/stream.d\/*.conf;/' /etc/nginx/nginx.conf
+    else
+      printf '\nstream {\n    include /etc/nginx/stream.d/*.conf;\n}\n' >> /etc/nginx/nginx.conf
+    fi
   fi
 
   if ! nginx -t; then rollback_nginx; exit 1; fi

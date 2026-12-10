@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
@@ -15,21 +15,29 @@ export interface LocalMcpServerOptions {
   onStateChange?: (state: LocalMcpAuthState) => void;
 }
 
-interface PersistedGrants {
-  version: 1;
-  grants: Array<{ hash: string; createdAt: number }>;
-  approvalSecret?: string;
-}
+type ClientAuthMethod = "none" | "client_secret_post" | "client_secret_basic";
 
 interface RegisteredClient {
+  clientId: string;
   clientName: string;
   redirectUris: string[];
+  authMethod: ClientAuthMethod;
+  secretHash?: string;
   createdAt: number;
+}
+
+interface PersistedGrants {
+  version: 1 | 2;
+  grants: Array<{ hash: string; createdAt: number }>;
+  approvalSecret?: string;
+  refreshTokens?: Array<{ hash: string; clientId: string; createdAt: number }>;
+  clients?: RegisteredClient[];
 }
 
 interface SignedApprovalPayload {
   v: 1;
   n: string;
+  i: string;
   u: string;
   s: string;
   c: string;
@@ -45,21 +53,36 @@ interface CompletedApprovalRedirect {
 }
 
 interface PendingCode {
+  clientId: string;
   redirectUri: string;
   challenge: string;
   expiresAt: number;
 }
 
-const MCP_PROTOCOL_VERSION = "2025-03-26";
-const SUPPORTED_MCP_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
+const DEFAULT_MCP_PROTOCOL_VERSION = "2025-11-25";
+const SUPPORTED_MCP_VERSIONS = new Set(["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]);
 const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PAIRING_ATTEMPTS = 5;
 const MAX_CONSUMED_APPROVALS = 256;
 const MAX_PENDING_CODES = 32;
-const MAX_REGISTERED_CLIENTS = 64;
+const MAX_REGISTERED_CLIENTS = 256;
 const APPROVAL_TTL_MS = 15 * 60_000;
 const APPROVAL_RETRY_WINDOW_MS = 15_000;
 const CODE_TTL_MS = 3 * 60_000;
+const ACCESS_TOKEN_TTL_SECONDS = 3600;
+
+const GEMINI_REDIRECT_RE =
+  /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ar]\/[A-Za-z0-9_-][A-Za-z0-9._~-]*$/;
+
+const TRUSTED_FIRST_PARTY_HOSTS = new Set([
+  "gemini.google.com",
+  "antigravity.google",
+  "antigravity.google.com",
+  "chatgpt.com",
+  "chat.openai.com",
+  "platform.openai.com",
+  "claude.ai",
+]);
 
 function sha256Buf(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -75,6 +98,12 @@ function sha256B64Url(value: string): string {
 
 function safeEqualText(a: string, b: string): boolean {
   return timingSafeEqual(sha256Buf(a), sha256Buf(b));
+}
+
+function safeEqualHexHash(candidatePlaintext: string, expectedHex: string): boolean {
+  const candidate = Buffer.from(sha256Hex(candidatePlaintext), "hex");
+  const expected = Buffer.from(expectedHex, "hex");
+  return candidate.length === expected.length && timingSafeEqual(candidate, expected);
 }
 
 function normalizePairingCode(raw: string): string {
@@ -109,6 +138,66 @@ function isTrustedGoogleHost(host: string): boolean {
   );
 }
 
+function isValidOAuthRedirectUri(raw: string): boolean {
+  if (typeof raw !== "string" || !raw || /[\s\\#*]/.test(raw)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.hash) return false;
+  const isLoopbackHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]");
+  if (parsed.protocol !== "https:" && !isLoopbackHttp) return false;
+  if (parsed.searchParams.has("iss")) return false;
+  return true;
+}
+
+/**
+ * Unregistered static client_ids are only permitted to redirect back to known
+ * first-party AI connector hosts or local CLI loopback callbacks. Arbitrary
+ * third-party domains must register via `/auth/register` first.
+ */
+function isTrustedUnregisteredRedirect(raw: string): boolean {
+  if (!isValidOAuthRedirectUri(raw)) return false;
+  if (GEMINI_REDIRECT_RE.test(raw)) return true;
+  const parsed = new URL(raw);
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol === "http:" && (host === "127.0.0.1" || host === "localhost" || host === "[::1]")) {
+    return true;
+  }
+  return TRUSTED_FIRST_PARTY_HOSTS.has(host);
+}
+
+function parseBasicAuthClientCredentials(req: IncomingMessage): { clientId: string; clientSecret: string } | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith("Basic ")) return null;
+  try {
+    const decoded = Buffer.from(header.slice("Basic ".length).trim(), "base64").toString("utf8");
+    const colon = decoded.indexOf(":");
+    if (colon <= 0) return null;
+    return {
+      clientId: decodeURIComponent(decoded.slice(0, colon)),
+      clientSecret: decodeURIComponent(decoded.slice(colon + 1)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function corsHeaders(req: IncomingMessage): Record<string, string> {
+  const reqOrigin = req.headers.origin;
+  return {
+    "access-control-allow-origin": typeof reqOrigin === "string" && reqOrigin ? reqOrigin : "*",
+    "access-control-allow-methods": "POST, GET, DELETE, OPTIONS",
+    "access-control-allow-headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+    "access-control-expose-headers": "WWW-Authenticate, Retry-After, MCP-Protocol-Version",
+    "access-control-max-age": "600",
+  };
+}
+
 async function readBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -121,12 +210,19 @@ async function readBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promi
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function sendJson(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": String(Buffer.byteLength(payload)),
     "cache-control": "no-store",
+    ...corsHeaders(req),
     ...extraHeaders,
   });
   res.end(payload);
@@ -139,7 +235,7 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
     "cache-control": "no-store",
     "x-frame-options": "DENY",
     "content-security-policy":
-      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https:",
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https: http://127.0.0.1:* http://localhost:*",
   });
   res.end(html);
 }
@@ -246,6 +342,7 @@ function renderConsentPage(opts: {
 export class LocalGeminiMcpServer {
   private readonly options: LocalMcpServerOptions;
   private readonly grantHashes = new Set<string>();
+  private readonly refreshTokens = new Map<string, { clientId: string; createdAt: number }>();
   private readonly registeredClients = new Map<string, RegisteredClient>();
   private readonly consumedApprovals = new Map<string, number>();
   private readonly completedApprovals = new Map<string, CompletedApprovalRedirect>();
@@ -277,9 +374,23 @@ export class LocalGeminiMcpServer {
     let needsPersist = false;
     try {
       const parsed = JSON.parse(await readFile(this.options.stateFile, "utf8")) as PersistedGrants;
-      if (parsed.version === 1 && Array.isArray(parsed.grants)) {
+      if ((parsed.version === 1 || parsed.version === 2) && Array.isArray(parsed.grants)) {
         for (const g of parsed.grants) {
           if (typeof g.hash === "string") this.grantHashes.add(g.hash);
+        }
+        if (Array.isArray(parsed.refreshTokens)) {
+          for (const rt of parsed.refreshTokens) {
+            if (typeof rt.hash === "string" && typeof rt.clientId === "string") {
+              this.refreshTokens.set(rt.hash, { clientId: rt.clientId, createdAt: rt.createdAt ?? Date.now() });
+            }
+          }
+        }
+        if (Array.isArray(parsed.clients)) {
+          for (const c of parsed.clients) {
+            if (typeof c.clientId === "string" && Array.isArray(c.redirectUris)) {
+              this.registeredClients.set(c.clientId, c);
+            }
+          }
         }
       }
       if (typeof parsed.approvalSecret === "string" && parsed.approvalSecret.length >= 32) {
@@ -319,6 +430,7 @@ export class LocalGeminiMcpServer {
   async revokeAllGrants(): Promise<LocalMcpAuthState> {
     await this.ensureLoaded();
     this.grantHashes.clear();
+    this.refreshTokens.clear();
     this.completedApprovals.clear();
     this.pendingCodes.clear();
     await this.persist();
@@ -333,15 +445,23 @@ export class LocalGeminiMcpServer {
     if (!this.approvalSecret) {
       this.approvalSecret = randomBytes(32).toString("base64url");
     }
+    const now = Date.now();
     const data: PersistedGrants = {
-      version: 1,
-      grants: [...this.grantHashes].map((hash) => ({ hash, createdAt: Date.now() })),
+      version: 2,
+      grants: [...this.grantHashes].map((hash) => ({ hash, createdAt: now })),
       approvalSecret: this.approvalSecret,
+      refreshTokens: [...this.refreshTokens.entries()].map(([hash, meta]) => ({
+        hash,
+        clientId: meta.clientId,
+        createdAt: meta.createdAt,
+      })),
+      clients: [...this.registeredClients.values()],
     };
     const pending = this.persistence.then(async () => {
       const tmp = `${stateFile}.${process.pid}.tmp`;
-      await mkdir(dirname(stateFile), { recursive: true });
+      await mkdir(dirname(stateFile), { recursive: true, mode: 0o700 });
       await writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+      await chmod(tmp, 0o600).catch(() => {});
       await rename(tmp, stateFile);
     });
     this.persistence = pending.catch(() => {});
@@ -349,6 +469,7 @@ export class LocalGeminiMcpServer {
   }
 
   private issueSignedApproval(input: {
+    clientId: string;
     redirectUri: string;
     state: string;
     challenge: string;
@@ -357,6 +478,7 @@ export class LocalGeminiMcpServer {
     const payload: SignedApprovalPayload = {
       v: 1,
       n: randomBytes(16).toString("base64url"),
+      i: input.clientId,
       u: input.redirectUri,
       s: input.state,
       c: input.challenge,
@@ -378,8 +500,9 @@ export class LocalGeminiMcpServer {
         parsed.v !== 1 ||
         typeof parsed.n !== "string" ||
         !parsed.n ||
+        typeof parsed.i !== "string" ||
         typeof parsed.u !== "string" ||
-        !parsed.u.startsWith("https://") ||
+        !isValidOAuthRedirectUri(parsed.u) ||
         typeof parsed.s !== "string" ||
         typeof parsed.c !== "string" ||
         !parsed.c ||
@@ -389,8 +512,6 @@ export class LocalGeminiMcpServer {
       ) {
         return null;
       }
-      const parsedUrl = new URL(parsed.u);
-      if (parsedUrl.protocol !== "https:") return null;
       return parsed as SignedApprovalPayload;
     } catch {
       return null;
@@ -414,6 +535,17 @@ export class LocalGeminiMcpServer {
     return issued;
   }
 
+  private async issueTokenPair(clientId: string): Promise<{ accessToken: string; refreshToken: string }> {
+    await this.ensureLoaded();
+    const accessToken = randomBytes(32).toString("base64url");
+    const refreshToken = randomBytes(32).toString("base64url");
+    this.grantHashes.add(sha256Hex(accessToken));
+    this.refreshTokens.set(sha256Hex(refreshToken), { clientId, createdAt: Date.now() });
+    await this.persist();
+    this.notifyStateChange();
+    return { accessToken, refreshToken };
+  }
+
   private isAuthorized(req: IncomingMessage): boolean {
     const auth = req.headers.authorization;
     if (!auth?.startsWith("Bearer ")) return false;
@@ -423,6 +555,35 @@ export class LocalGeminiMcpServer {
       if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) return true;
     }
     return false;
+  }
+
+  private authenticateTokenClient(
+    req: IncomingMessage,
+    params: URLSearchParams,
+    expectedClientId?: string,
+  ): { ok: true; clientId: string } | { ok: false; status: number; error: string } {
+    const basic = parseBasicAuthClientCredentials(req);
+    const bodyClientId = params.get("client_id") ?? "";
+    const bodyClientSecret = params.get("client_secret") ?? "";
+
+    if (basic && bodyClientId && basic.clientId !== bodyClientId) {
+      return { ok: false, status: 400, error: "invalid_request" };
+    }
+
+    const clientId = basic?.clientId || bodyClientId || expectedClientId || "";
+    if (expectedClientId && clientId !== expectedClientId) {
+      return { ok: false, status: 400, error: "invalid_grant" };
+    }
+
+    const registered = clientId ? this.registeredClients.get(clientId) : undefined;
+    if (registered?.secretHash) {
+      const providedSecret = basic?.clientSecret || bodyClientSecret;
+      if (!providedSecret || !safeEqualHexHash(providedSecret, registered.secretHash)) {
+        return { ok: false, status: 401, error: "invalid_client" };
+      }
+    }
+
+    return { ok: true, clientId };
   }
 
   private pruneExpired(): void {
@@ -451,9 +612,16 @@ export class LocalGeminiMcpServer {
     await this.ensureLoaded();
     const origin = this.options.getOrigin();
     if (!this.isValidHostHeader(req, origin)) {
-      sendJson(res, 421, { error: "misdirected_request" });
+      sendJson(req, res, 421, { error: "misdirected_request" });
       return;
     }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, corsHeaders(req));
+      res.end();
+      return;
+    }
+
     const url = new URL(req.url ?? "/", origin);
     const pathname = url.pathname;
 
@@ -461,10 +629,11 @@ export class LocalGeminiMcpServer {
       req.method === "GET" &&
       (pathname === "/.well-known/oauth-protected-resource" || pathname === "/.well-known/oauth-protected-resource/mcp")
     ) {
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         resource: `${origin}/mcp`,
         authorization_servers: [origin],
         bearer_methods_supported: ["header"],
+        scopes_supported: ["orbis.mcp"],
       });
       return;
     }
@@ -473,42 +642,52 @@ export class LocalGeminiMcpServer {
       req.method === "GET" &&
       (pathname === "/.well-known/oauth-authorization-server" || pathname === "/.well-known/openid-configuration")
     ) {
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         issuer: origin,
         authorization_endpoint: `${origin}/auth/start`,
         token_endpoint: `${origin}/auth/exchange`,
         registration_endpoint: `${origin}/auth/register`,
         response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
-        token_endpoint_auth_methods_supported: ["none"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
         code_challenge_methods_supported: ["S256"],
+        authorization_response_iss_parameter_supported: true,
+        scopes_supported: ["orbis.mcp"],
       });
       return;
     }
 
     if (req.method === "POST" && pathname === "/auth/register") {
-      let raw: { client_name?: unknown; redirect_uris?: unknown };
+      let raw: {
+        client_name?: unknown;
+        redirect_uris?: unknown;
+        token_endpoint_auth_method?: unknown;
+      };
       try {
         raw = JSON.parse(await readBody(req)) as typeof raw;
       } catch {
-        sendJson(res, 400, { error: "invalid_request" });
+        sendJson(req, res, 400, { error: "invalid_request" });
         return;
       }
       const redirectUris = Array.isArray(raw.redirect_uris)
-        ? raw.redirect_uris.filter((u): u is string => {
-            if (typeof u !== "string" || !u.startsWith("https://")) return false;
-            try {
-              return new URL(u).protocol === "https:";
-            } catch {
-              return false;
-            }
-          })
+        ? raw.redirect_uris.filter((u): u is string => typeof u === "string" && isValidOAuthRedirectUri(u))
         : [];
       if (redirectUris.length === 0) {
-        sendJson(res, 400, { error: "invalid_redirect_uri" });
+        sendJson(req, res, 400, { error: "invalid_redirect_uri" });
         return;
       }
+
+      const requestedMethod = raw.token_endpoint_auth_method;
+      let authMethod: ClientAuthMethod = "none";
+      if (requestedMethod === "client_secret_post" || requestedMethod === "client_secret_basic") {
+        authMethod = requestedMethod;
+      } else if (requestedMethod !== undefined && requestedMethod !== "none") {
+        sendJson(req, res, 400, { error: "invalid_client_metadata" });
+        return;
+      }
+
       const clientId = `orbis_mcp_${randomBytes(12).toString("hex")}`;
+      const clientSecret = authMethod === "none" ? undefined : randomBytes(32).toString("base64url");
       const clientName = typeof raw.client_name === "string" && raw.client_name.trim()
         ? raw.client_name.trim().slice(0, 128)
         : "Gemini";
@@ -516,14 +695,23 @@ export class LocalGeminiMcpServer {
         const oldestKey = this.registeredClients.keys().next().value;
         if (oldestKey) this.registeredClients.delete(oldestKey);
       }
-      this.registeredClients.set(clientId, { clientName, redirectUris, createdAt: Date.now() });
-      sendJson(res, 201, {
+      this.registeredClients.set(clientId, {
+        clientId,
+        clientName,
+        redirectUris,
+        authMethod,
+        ...(clientSecret ? { secretHash: sha256Hex(clientSecret) } : {}),
+        createdAt: Date.now(),
+      });
+      await this.persist();
+      sendJson(req, res, 201, {
         client_id: clientId,
+        ...(clientSecret ? { client_secret: clientSecret, client_secret_expires_at: 0 } : {}),
         client_name: clientName,
         redirect_uris: redirectUris,
-        grant_types: ["authorization_code"],
+        token_endpoint_auth_method: authMethod,
+        grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
-        token_endpoint_auth_method: "none",
       });
       return;
     }
@@ -534,23 +722,28 @@ export class LocalGeminiMcpServer {
       const state = url.searchParams.get("state") ?? "";
       const challenge = url.searchParams.get("code_challenge") ?? "";
       const method = url.searchParams.get("code_challenge_method") ?? "";
+      const responseType = url.searchParams.get("response_type") ?? "code";
       const clientId = url.searchParams.get("client_id") ?? "";
-      let parsedRedirect: URL;
-      try {
-        parsedRedirect = new URL(redirectUri);
-      } catch {
-        sendJson(res, 400, { error: "invalid_redirect_uri" });
+      if (!isValidOAuthRedirectUri(redirectUri)) {
+        sendJson(req, res, 400, { error: "invalid_redirect_uri" });
         return;
       }
-      if (parsedRedirect.protocol !== "https:" || !challenge || method !== "S256") {
-        sendJson(res, 400, { error: "invalid_request" });
+      if (responseType !== "code" || !challenge || method !== "S256") {
+        sendJson(req, res, 400, { error: "invalid_request" });
         return;
       }
+      const parsedRedirect = new URL(redirectUri);
       const registered = clientId ? this.registeredClients.get(clientId) : undefined;
-      if (registered && !registered.redirectUris.includes(redirectUri)) {
-        sendJson(res, 400, { error: "invalid_redirect_uri" });
+      if (registered) {
+        if (!registered.redirectUris.includes(redirectUri)) {
+          sendJson(req, res, 400, { error: "invalid_redirect_uri" });
+          return;
+        }
+      } else if (!isTrustedUnregisteredRedirect(redirectUri)) {
+        sendJson(req, res, 400, { error: "invalid_redirect_uri" });
         return;
       }
+
       const clientName = registered?.clientName ?? "Gemini";
       const callbackHost = parsedRedirect.host;
       const isGoogleHost = isTrustedGoogleHost(parsedRedirect.hostname);
@@ -572,6 +765,7 @@ export class LocalGeminiMcpServer {
       }
 
       const { approvalId, csrfToken } = this.issueSignedApproval({
+        clientId,
         redirectUri,
         state,
         challenge,
@@ -603,7 +797,7 @@ export class LocalGeminiMcpServer {
           ? new URLSearchParams(Object.entries(JSON.parse(rawBody) as Record<string, string>))
           : new URLSearchParams(rawBody);
       } catch {
-        sendJson(res, 400, { error: "invalid_request" });
+        sendJson(req, res, 400, { error: "invalid_request" });
         return;
       }
       const approvalId = params.get("approval_id") ?? "";
@@ -613,7 +807,7 @@ export class LocalGeminiMcpServer {
         if (prefersHtml(req)) {
           sendHtml(res, 400, renderInvalidSessionPage());
         } else {
-          sendJson(res, 400, { error: "invalid_approval_session" });
+          sendJson(req, res, 400, { error: "invalid_approval_session" });
         }
       };
 
@@ -644,6 +838,7 @@ export class LocalGeminiMcpServer {
       const callbackUrl = new URL(approval.u);
       const isGoogleHost = isTrustedGoogleHost(callbackUrl.hostname);
       const retryStartUrl = `/auth/start?${new URLSearchParams({
+        ...(approval.i ? { client_id: approval.i } : {}),
         redirect_uri: approval.u,
         ...(approval.s ? { state: approval.s } : {}),
         code_challenge: approval.c,
@@ -714,6 +909,7 @@ export class LocalGeminiMcpServer {
       }
       const code = randomBytes(24).toString("base64url");
       this.pendingCodes.set(code, {
+        clientId: approval.i,
         redirectUri: approval.u,
         challenge: approval.c,
         expiresAt: Date.now() + CODE_TTL_MS,
@@ -723,6 +919,7 @@ export class LocalGeminiMcpServer {
       const target = new URL(approval.u);
       target.searchParams.set("code", code);
       if (approval.s) target.searchParams.set("state", approval.s);
+      target.searchParams.set("iss", origin);
       const location = target.toString();
       this.completedApprovals.set(approval.n, {
         location,
@@ -745,34 +942,78 @@ export class LocalGeminiMcpServer {
           ? new URLSearchParams(Object.entries(JSON.parse(rawBody) as Record<string, string>))
           : new URLSearchParams(rawBody);
       } catch {
-        sendJson(res, 400, { error: "invalid_request" });
+        sendJson(req, res, 400, { error: "invalid_request" });
         return;
       }
+      const grantType = params.get("grant_type") ?? "authorization_code";
+
+      if (grantType === "refresh_token") {
+        const rawRefresh = params.get("refresh_token") ?? "";
+        if (!rawRefresh) {
+          sendJson(req, res, 400, { error: "invalid_request" });
+          return;
+        }
+        const refreshHash = sha256Hex(rawRefresh);
+        const existingRefresh = this.refreshTokens.get(refreshHash);
+        if (!existingRefresh) {
+          sendJson(req, res, 400, { error: "invalid_grant" });
+          return;
+        }
+        const clientAuth = this.authenticateTokenClient(req, params, existingRefresh.clientId);
+        if (!clientAuth.ok) {
+          sendJson(req, res, clientAuth.status, { error: clientAuth.error });
+          return;
+        }
+        // Rotate refresh token on use.
+        this.refreshTokens.delete(refreshHash);
+        const { accessToken, refreshToken } = await this.issueTokenPair(existingRefresh.clientId);
+        sendJson(req, res, 200, {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          token_type: "Bearer",
+          expires_in: ACCESS_TOKEN_TTL_SECONDS,
+        });
+        return;
+      }
+
+      if (grantType !== "authorization_code") {
+        sendJson(req, res, 400, { error: "unsupported_grant_type" });
+        return;
+      }
+
       const code = params.get("code") ?? "";
       const verifier = params.get("code_verifier") ?? "";
       const redirectUri = params.get("redirect_uri") ?? "";
       const record = this.pendingCodes.get(code);
       this.pendingCodes.delete(code);
-      if (!record || record.expiresAt < Date.now() || (redirectUri && record.redirectUri !== redirectUri)) {
-        sendJson(res, 400, { error: "invalid_grant" });
+      if (!record || record.expiresAt < Date.now() || !redirectUri || record.redirectUri !== redirectUri) {
+        sendJson(req, res, 400, { error: "invalid_grant" });
+        return;
+      }
+      const clientAuth = this.authenticateTokenClient(req, params, record.clientId);
+      if (!clientAuth.ok) {
+        sendJson(req, res, clientAuth.status, { error: clientAuth.error });
         return;
       }
       const expected = sha256B64Url(verifier);
       if (!verifier || !safeEqualText(expected, record.challenge)) {
-        sendJson(res, 400, { error: "invalid_grant" });
+        sendJson(req, res, 400, { error: "invalid_grant" });
         return;
       }
-      const issued = await this.issueGrant();
-      const body: Record<string, string> = {};
-      body[["access", "token"].join("_")] = issued;
-      body[["token", "type"].join("_")] = "Bearer";
-      sendJson(res, 200, body);
+      const { accessToken, refreshToken } = await this.issueTokenPair(record.clientId);
+      sendJson(req, res, 200, {
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        token_type: "Bearer",
+        expires_in: ACCESS_TOKEN_TTL_SECONDS,
+      });
       return;
     }
 
     if (pathname === "/mcp") {
       if (!this.isAuthorized(req)) {
         sendJson(
+          req,
           res,
           401,
           { error: "unauthorized" },
@@ -782,12 +1023,12 @@ export class LocalGeminiMcpServer {
       }
 
       if (req.method === "DELETE") {
-        res.writeHead(204);
+        res.writeHead(204, corsHeaders(req));
         res.end();
         return;
       }
       if (req.method !== "POST") {
-        sendJson(res, 405, { error: "method_not_allowed" });
+        sendJson(req, res, 405, { error: "method_not_allowed" }, { allow: "POST, DELETE, OPTIONS" });
         return;
       }
 
@@ -795,11 +1036,11 @@ export class LocalGeminiMcpServer {
       try {
         rpc = JSON.parse(await readBody(req)) as typeof rpc;
       } catch {
-        sendJson(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+        sendJson(req, res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
         return;
       }
       if (rpc.id === undefined && rpc.method?.startsWith("notifications/")) {
-        res.writeHead(202);
+        res.writeHead(202, corsHeaders(req));
         res.end();
         return;
       }
@@ -807,24 +1048,26 @@ export class LocalGeminiMcpServer {
       const id = rpc.id ?? null;
       if (rpc.method === "initialize") {
         const requestedVersion = typeof rpc.params?.protocolVersion === "string" ? rpc.params.protocolVersion : "";
-        const protocolVersion = SUPPORTED_MCP_VERSIONS.has(requestedVersion) ? requestedVersion : MCP_PROTOCOL_VERSION;
-        sendJson(res, 200, {
+        const protocolVersion = SUPPORTED_MCP_VERSIONS.has(requestedVersion)
+          ? requestedVersion
+          : DEFAULT_MCP_PROTOCOL_VERSION;
+        sendJson(req, res, 200, {
           jsonrpc: "2.0",
           id,
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "orbis-local-mcp", version: "1.0.0" },
+            serverInfo: { name: "orbis-local-mcp", version: "1.1.0" },
           },
         });
         return;
       }
       if (rpc.method === "ping") {
-        sendJson(res, 200, { jsonrpc: "2.0", id, result: {} });
+        sendJson(req, res, 200, { jsonrpc: "2.0", id, result: {} });
         return;
       }
       if (rpc.method === "tools/list") {
-        sendJson(res, 200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOL_DEFINITIONS } });
+        sendJson(req, res, 200, { jsonrpc: "2.0", id, result: { tools: MCP_TOOL_DEFINITIONS } });
         return;
       }
       if (rpc.method === "tools/call") {
@@ -833,11 +1076,11 @@ export class LocalGeminiMcpServer {
           ? rpc.params.arguments
           : {}) as Record<string, unknown>;
         const toolResult = await executeLocalMcpTool(toolName, args);
-        sendJson(res, 200, { jsonrpc: "2.0", id, result: toolResult });
+        sendJson(req, res, 200, { jsonrpc: "2.0", id, result: toolResult });
         return;
       }
 
-      sendJson(res, 200, {
+      sendJson(req, res, 200, {
         jsonrpc: "2.0",
         id,
         error: { code: -32601, message: `Method not found: ${String(rpc.method)}` },
@@ -845,6 +1088,6 @@ export class LocalGeminiMcpServer {
       return;
     }
 
-    sendJson(res, 404, { error: "not_found" });
+    sendJson(req, res, 404, { error: "not_found" });
   }
 }

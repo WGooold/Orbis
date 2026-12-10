@@ -8,6 +8,7 @@ import {
   randomBytes,
   type KeyObject,
 } from "node:crypto";
+import { domainToASCII } from "node:url";
 
 // Minimal ASN.1 DER primitives for X.509 v3 (RFC 8737 tls-alpn-01) and PKCS#10 CSR.
 
@@ -87,9 +88,18 @@ function derUtf8(str: string): Buffer {
   return derTag(0x0c, Buffer.from(str, "utf8"));
 }
 
-function derUtcTime(date: Date): Buffer {
+/**
+ * RFC 5280 §4.1.2.5: UTCTime (0x17) for years < 2050, GeneralizedTime (0x18) for years >= 2050.
+ */
+function derTime(date: Date): Buffer {
   const pad = (n: number) => String(n).padStart(2, "0");
-  const s = `${pad(date.getUTCFullYear() % 100)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
+  const year = date.getUTCFullYear();
+  if (year >= 2050) {
+    const s = `${year}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
+      `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
+    return derTag(0x18, Buffer.from(s, "ascii"));
+  }
+  const s = `${pad(year % 100)}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}` +
     `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`;
   return derTag(0x17, Buffer.from(s, "ascii"));
 }
@@ -115,13 +125,20 @@ const OID_SAN = "2.5.29.17";
 const OID_ACME_IDENTIFIER = "1.3.6.1.5.5.7.1.31";
 const OID_EXTENSION_REQUEST = "1.2.840.113549.1.9.14";
 
+function normalizeAsciiHostname(hostname: string): string {
+  const ascii = domainToASCII(hostname.trim());
+  if (!ascii) throw new Error(`Invalid hostname for X.509 SAN: ${hostname}`);
+  return ascii.toLowerCase();
+}
+
 function buildName(cn: string): Buffer {
   return derSeq(derSet(derSeq(derOid(OID_CN), derUtf8(cn))));
 }
 
 function buildSanExtension(hostname: string): Buffer {
   // GeneralNames ::= SEQUENCE OF GeneralName; dNSName = [2] IMPLICIT IA5String (0x82)
-  const generalNames = derSeq(derTag(0x82, Buffer.from(hostname, "ascii")));
+  const asciiHost = normalizeAsciiHostname(hostname);
+  const generalNames = derSeq(derTag(0x82, Buffer.from(asciiHost, "ascii")));
   return derSeq(derOid(OID_SAN), derOctetString(generalNames));
 }
 
@@ -147,6 +164,7 @@ export function buildTlsAlpn01Certificate(
   hostname: string,
   keyAuthorization: string,
 ): { certPem: string; keyPem: string } {
+  const asciiHost = normalizeAsciiHostname(hostname);
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
   const keyAuthDigest = createHash("sha256").update(keyAuthorization, "utf8").digest();
@@ -160,9 +178,9 @@ export function buildTlsAlpn01Certificate(
   const notAfter = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
   const sigAlg = derSeq(derOid(OID_ECDSA_WITH_SHA256));
-  const name = buildName(hostname);
+  const name = buildName(asciiHost);
   const extensions = derSeq(
-    buildSanExtension(hostname),
+    buildSanExtension(asciiHost),
     buildAcmeIdentifierExtension(keyAuthDigest),
   );
 
@@ -171,7 +189,7 @@ export function buildTlsAlpn01Certificate(
     derInt(serial),
     sigAlg,
     name,
-    derSeq(derUtcTime(notBefore), derUtcTime(notAfter)),
+    derSeq(derTime(notBefore), derTime(notAfter)),
     name,
     spkiDer,
     derContext(3, extensions),
@@ -193,17 +211,18 @@ export function buildTlsAlpn01Certificate(
  * local ECDSA P-256 private key.
  */
 export function buildCsrDer(hostname: string, privateKeyPem: string): Buffer {
+  const asciiHost = normalizeAsciiHostname(hostname);
   const privateKey = createPrivateKey(privateKeyPem);
   const publicKey = createPublicKey(privateKey);
   const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
 
-  const extensions = derSeq(buildSanExtension(hostname));
+  const extensions = derSeq(buildSanExtension(asciiHost));
   const extReqAttr = derSeq(derOid(OID_EXTENSION_REQUEST), derSet(extensions));
   const attributes = derContext(0, extReqAttr);
 
   const certificationRequestInfo = derSeq(
     derInt(0), // version v1 (0)
-    buildName(hostname),
+    buildName(asciiHost),
     spkiDer,
     attributes,
   );

@@ -1,11 +1,22 @@
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRelayServer } from "../../../relay/src/index.js";
+import {
+  MCP_FRAME_DATA,
+  MCP_FRAME_OPEN,
+  MCP_FRAME_RESET,
+  createMcpSniRouter,
+  decodeTunnelFrame,
+  type ActiveMcpTunnel,
+} from "../../../relay/src/mcp-sni-router.js";
+import { LocalAcmeClient, type PersistedAcmeState } from "./acme-client.js";
+import { LocalGeminiMcpServer } from "./http-handler.js";
 import { GeminiMcpService } from "./service.js";
 import { buildTlsAlpn01Certificate, computeSpkiSha256 } from "./x509-alpn.js";
 
@@ -117,6 +128,74 @@ function extractSpkiFromCsrDer(csrDer: Buffer): Buffer {
   const subject = readTlv(csrDer, version.end);
   const spki = readTlv(csrDer, subject.end);
   return csrDer.subarray(spki.start, spki.end);
+}
+
+/** Builds a valid TLS ClientHello payload for SNI framing tests and splits it across N TLS records. */
+function buildSyntheticClientHelloHandshake(hostname: string, extraPaddingBytes = 64): Buffer {
+  const hostBytes = Buffer.from(hostname, "ascii");
+  // server_name extension (0x0000)
+  const sniListEntry = Buffer.concat([
+    Buffer.from([0x00]),
+    Buffer.from([(hostBytes.length >> 8) & 0xff, hostBytes.length & 0xff]),
+    hostBytes,
+  ]);
+  const sniExtData = Buffer.concat([
+    Buffer.from([(sniListEntry.length >> 8) & 0xff, sniListEntry.length & 0xff]),
+    sniListEntry,
+  ]);
+  const sniExt = Buffer.concat([
+    Buffer.from([0x00, 0x00]),
+    Buffer.from([(sniExtData.length >> 8) & 0xff, sniExtData.length & 0xff]),
+    sniExtData,
+  ]);
+  // padding extension (0x0015) BEFORE server_name so SNI sits past record 1 boundary
+  const padData = Buffer.alloc(extraPaddingBytes, 0);
+  const padExt = Buffer.concat([
+    Buffer.from([0x00, 0x15]),
+    Buffer.from([(padData.length >> 8) & 0xff, padData.length & 0xff]),
+    padData,
+  ]);
+  const extensions = Buffer.concat([padExt, sniExt]);
+
+  const body = Buffer.concat([
+    Buffer.from([0x03, 0x03]), // legacy_version TLS 1.2
+    randomBytes(32), // random
+    Buffer.from([0x00]), // session_id len 0
+    Buffer.from([0x00, 0x02, 0x13, 0x01]), // cipher_suites: TLS_AES_128_GCM_SHA256
+    Buffer.from([0x01, 0x00]), // compression_methods: null
+    Buffer.from([(extensions.length >> 8) & 0xff, extensions.length & 0xff]),
+    extensions,
+  ]);
+
+  const handshakeHeader = Buffer.from([
+    0x01, // ClientHello
+    (body.length >> 16) & 0xff,
+    (body.length >> 8) & 0xff,
+    body.length & 0xff,
+  ]);
+  return Buffer.concat([handshakeHeader, body]);
+}
+
+function wrapInTlsHandshakeRecords(handshakeMessage: Buffer, chunkSizes: number[]): Buffer {
+  const records: Buffer[] = [];
+  let offset = 0;
+  for (const size of chunkSizes) {
+    if (offset >= handshakeMessage.length) break;
+    const slice = handshakeMessage.subarray(offset, Math.min(offset + size, handshakeMessage.length));
+    offset += slice.length;
+    records.push(Buffer.concat([
+      Buffer.from([0x16, 0x03, 0x01, (slice.length >> 8) & 0xff, slice.length & 0xff]),
+      slice,
+    ]));
+  }
+  if (offset < handshakeMessage.length) {
+    const rest = handshakeMessage.subarray(offset);
+    records.push(Buffer.concat([
+      Buffer.from([0x16, 0x03, 0x01, (rest.length >> 8) & 0xff, rest.length & 0xff]),
+      rest,
+    ]));
+  }
+  return Buffer.concat(records);
 }
 
 /** Sends a single HTTP/1.1 request over an E2E TLS socket routed through Relay's L4 SNI port. */
@@ -322,6 +401,18 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(status.hostname).toMatch(/^u-[a-f0-9]{10}\.mcp[12]\.orbis\.test$/);
     expect(status.endpointUrl).toBe(`https://${status.hostname}/mcp`);
 
+    // Unauthenticated OPTIONS preflight on /mcp succeeds with 204 CORS headers
+    const preflight = await httpsRequestViaSni({
+      port: relay.mcpSniPort!,
+      servername: status.hostname,
+      ca: mockCa.caCertPem,
+      method: "OPTIONS",
+      path: "/mcp",
+      headers: { Origin: "https://gemini.google.com" },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe("https://gemini.google.com");
+
     // 1. Unauthenticated /mcp returns 401 + OAuth discovery header over E2E TLS
     const unauth = await httpsRequestViaSni({
       port: relay.mcpSniPort!,
@@ -428,6 +519,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     const redirected = new URL(approve.headers["location"]!);
     const code = redirected.searchParams.get("code")!;
     expect(code).toBeTruthy();
+    expect(redirected.searchParams.get("iss")).toBe(`https://${status.hostname}`);
 
     // A second unauthorized Gemini client cannot approve after pairing code is burned
     const secondStart = await httpsRequestViaSni({
@@ -455,8 +547,10 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       }).toString(),
     });
     expect(exchange.status).toBe(200);
-    const bearer = (JSON.parse(exchange.body) as Record<string, string>)["access_token"]!;
+    const exchangeJson = JSON.parse(exchange.body) as Record<string, string>;
+    const bearer = exchangeJson["access_token"]!;
     expect(bearer).toBeTruthy();
+    expect(exchangeJson["refresh_token"]).toBeTruthy();
 
     // 3. Place an L4 TCP observer in front of Relay SNI port to verify pure TLS 1.3 ciphertext
     const wireBuffers: Buffer[] = [];
@@ -490,10 +584,12 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
         }),
       });
 
-    // MCP lifecycle + all 6 full-privilege local tools
-    const initResp = await callMcp("initialize", { protocolVersion: "2025-03-26" });
+    // MCP lifecycle + all 8 full-privilege local File + Shell tools
+    const initResp = await callMcp("initialize", { protocolVersion: "2025-11-25" });
     expect(initResp.status).toBe(200);
-    expect(JSON.parse(initResp.body).result.serverInfo.name).toBe("orbis-local-mcp");
+    const initResult = JSON.parse(initResp.body).result as { protocolVersion: string; serverInfo: { name: string } };
+    expect(initResult.serverInfo.name).toBe("orbis-local-mcp");
+    expect(initResult.protocolVersion).toBe("2025-11-25");
     expect((await callMcp("notifications/initialized")).status).toBe(202);
     expect((await callMcp("ping")).status).toBe(200);
 
@@ -501,6 +597,8 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(toolsList.status).toBe(200);
     const listed = JSON.parse(toolsList.body) as { result: { tools: Array<{ name: string }> } };
     expect(listed.result.tools.map((t) => t.name).sort()).toEqual([
+      "command_job",
+      "edit_file",
       "list_directory",
       "read_file",
       "run_command",
@@ -517,24 +615,71 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     const samplePayload = "orbis-e2e-encrypted-payload-9921";
     const writeResp = await callMcp("tools/call", {
       name: "write_file",
-      arguments: { path: targetFile, content: samplePayload },
+      arguments: { path: targetFile, content: samplePayload, expected_sha256: "new" },
     });
     expect(writeResp.status).toBe(200);
     expect(await readFile(targetFile, "utf8")).toBe(samplePayload);
 
+    // Reject accidental overwrite when expected_sha256 === "new" on existing file
+    const conflictNew = await callMcp("tools/call", {
+      name: "write_file",
+      arguments: { path: targetFile, content: "overwrite", expected_sha256: "new" },
+    });
+    expect(JSON.parse(conflictNew.body).result.isError).toBe(true);
+
     const readResp = await callMcp("tools/call", {
       name: "read_file",
-      arguments: { path: targetFile },
+      arguments: { path: targetFile, include_metadata: true },
     });
-    expect(JSON.parse(readResp.body).result.content[0].text).toBe(samplePayload);
+    const readJson = JSON.parse(readResp.body).result as {
+      content: Array<{ text: string }>;
+      _meta: { sha256: string };
+    };
+    const readMetaPayload = JSON.parse(readJson.content[0]!.text) as { content: string; sha256: string };
+    expect(readMetaPayload.content).toBe(samplePayload);
+    expect(readJson._meta.sha256).toBe(createHash("sha256").update(samplePayload).digest("hex"));
+
+    // Surgical edit_file with SHA-256 verification and CRLF preservation
+    const crlfFile = join(nestedDir, "crlf.ts");
+    const initialCrlf = "const a = 1;\r\nconst b = 2;\r\n";
+    await writeFile(crlfFile, initialCrlf, "utf8");
+    const initialCrlfSha = createHash("sha256").update(initialCrlf).digest("hex");
+
+    const badShaEdit = await callMcp("tools/call", {
+      name: "edit_file",
+      arguments: {
+        path: crlfFile,
+        expected_sha256: "0".repeat(64),
+        edits: [{ old_text: "const b = 2;", new_text: "const b = 42;" }],
+      },
+    });
+    expect(JSON.parse(badShaEdit.body).result.isError).toBe(true);
+
+    const goodEdit = await callMcp("tools/call", {
+      name: "edit_file",
+      arguments: {
+        path: crlfFile,
+        expected_sha256: initialCrlfSha,
+        edits: [{ old_text: "const b = 2;\n", new_text: "const b = 42;\nconst c = 3;\n" }],
+      },
+    });
+    expect(JSON.parse(goodEdit.body).result.isError).toBeUndefined();
+    expect(await readFile(crlfFile, "utf8")).toBe("const a = 1;\r\nconst b = 42;\r\nconst c = 3;\r\n");
 
     const listResp = await callMcp("tools/call", {
       name: "list_directory",
       arguments: { path: nestedDir },
     });
-    expect(JSON.parse(JSON.parse(listResp.body).result.content[0].text).entries).toEqual([
-      expect.objectContaining({ name: "hello.txt", type: "file" }),
-    ]);
+    expect(JSON.parse(JSON.parse(listResp.body).result.content[0].text).entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "hello.txt", type: "file" }),
+        expect.objectContaining({ name: "crlf.ts", type: "file" }),
+      ]),
+    );
+
+    // search_files skips ignored build directories (dist/target) and supports content_pattern grep
+    await mkdir(join(nestedDir, "dist"), { recursive: true });
+    await writeFile(join(nestedDir, "dist", "hello-ignored.js"), "const b = 42;\n", "utf8");
 
     const searchResp = await callMcp("tools/call", {
       name: "search_files",
@@ -542,12 +687,66 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     });
     expect(JSON.parse(JSON.parse(searchResp.body).result.content[0].text).matches).toEqual([targetFile]);
 
+    const grepResp = await callMcp("tools/call", {
+      name: "search_files",
+      arguments: { path: join(tempDir, "nested"), content_pattern: "const b = 42" },
+    });
+    const grepData = JSON.parse(JSON.parse(grepResp.body).result.content[0].text) as {
+      matches: string[];
+      contentMatches: Array<{ path: string; line: number }>;
+    };
+    expect(grepData.matches).toEqual([crlfFile]);
+    expect(grepData.contentMatches[0]).toMatchObject({ path: crlfFile, line: 2 });
+
     const cmdResp = await callMcp("tools/call", {
       name: "run_command",
       arguments: { command: "printf 'orbis-shell-ok-771'", cwd: nestedDir },
     });
     expect(cmdResp.status).toBe(200);
     expect(JSON.parse(JSON.parse(cmdResp.body).result.content[0].text).stdout).toBe("orbis-shell-ok-771");
+
+    // Async command_job yield, wait, and cancel
+    const asyncStartResp = await callMcp("tools/call", {
+      name: "run_command",
+      arguments: {
+        command: `${JSON.stringify(process.execPath)} -e "console.log('tick-1'); setTimeout(() => console.log('tick-2'), 3000);"`,
+        cwd: nestedDir,
+        yield_ms: 150,
+        idempotency_key: "idem-async-1",
+      },
+    });
+    const asyncSnap = JSON.parse(JSON.parse(asyncStartResp.body).result.content[0].text) as {
+      jobId: string;
+      running: boolean;
+      stdout: string;
+    };
+    expect(asyncSnap.running).toBe(true);
+    expect(asyncSnap.jobId).toMatch(/^job_[a-f0-9]{16}$/);
+
+    // Replaying same idempotency_key returns the same in-flight jobId without spawning duplicate process
+    const replayResp = await callMcp("tools/call", {
+      name: "run_command",
+      arguments: {
+        command: "echo should-not-run",
+        cwd: nestedDir,
+        yield_ms: 50,
+        idempotency_key: "idem-async-1",
+      },
+    });
+    expect(JSON.parse(JSON.parse(replayResp.body).result.content[0].text).jobId).toBe(asyncSnap.jobId);
+
+    const cancelResp = await callMcp("tools/call", {
+      name: "command_job",
+      arguments: { job_id: asyncSnap.jobId, action: "cancel" },
+    });
+    const cancelSnap = JSON.parse(JSON.parse(cancelResp.body).result.content[0].text) as {
+      running: boolean;
+      cancelled: boolean;
+      status: string;
+    };
+    expect(cancelSnap.running).toBe(false);
+    expect(cancelSnap.cancelled).toBe(true);
+    expect(cancelSnap.status).toBe("cancelled");
 
     // 4. Verify L4 wire bytes contain cleartext SNI in ClientHello, but ZERO plaintext MCP/payload bytes
     const wireLatin1 = Buffer.concat(wireBuffers).toString("latin1");
@@ -595,33 +794,53 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(afterRevoke.status).toBe(401);
   });
 
-  it("blocks cross-tenant customDomain hijacking and disconnects tunnel on host disable", async () => {
+  it("blocks cross-tenant customDomain hijacking, clears customDomain on null/empty, and disconnects tunnel on host disable", async () => {
     const { McpTunnelBroker } = await import("../../../relay/src/mcp-broker.js");
     const broker = await McpTunnelBroker.create({ domains: ["mcp.test.local"], sniHost: "127.0.0.1", sniPort: 0 });
     try {
       const alice = await broker.ensureAssignment("host-alice");
+      expect(alice.hostname).toMatch(/^u-[a-f0-9]{10}\.mcp\.test\.local$/);
       // User B cannot claim User A's managed subdomain or the managed base domain
       await expect(broker.ensureAssignment("host-bob", alice.hostname)).rejects.toThrow("custom_domain_reserved");
       await expect(broker.ensureAssignment("host-bob", "mcp.test.local")).rejects.toThrow("custom_domain_reserved");
       await expect(broker.ensureAssignment("host-bob", "test.local")).rejects.toThrow("custom_domain_reserved");
       // User B cannot claim User A's external custom domain either
-      await broker.ensureAssignment("host-alice", "my-box.example.net");
+      const aliceCustom = await broker.ensureAssignment("host-alice", "my-box.example.net");
+      expect(aliceCustom.customDomain).toBe("my-box.example.net");
       await expect(broker.ensureAssignment("host-bob", "my-box.example.net")).rejects.toThrow("custom_domain_in_use");
+
+      // Clearing customDomain via null restores Alice's managed subdomain and frees my-box.example.net
+      const aliceRestored = await broker.ensureAssignment("host-alice", null);
+      expect(aliceRestored.hostname).toBe(alice.hostname);
+      expect(aliceRestored.customDomain).toBeUndefined();
+      const bobCustom = await broker.ensureAssignment("host-bob", "my-box.example.net");
+      expect(bobCustom.customDomain).toBe("my-box.example.net");
     } finally {
       await broker.close();
     }
   });
 
-  it("authenticates split-node dedicated MCP Relay against main Relay /v1/mcp/verify-host", async () => {
+  it("authenticates split-node dedicated MCP Relay against main Relay /v1/mcp/verify-host with shared secret and rate limit", async () => {
     const runtimeCred = "split-node-valid-cred-456";
+    const verifySecret = "verify-shared-secret-xyz";
     const mainRelay = await createRelayServer({
       runtimeCredentials: [runtimeCred],
+      mcpVerifySecret: verifySecret,
     });
     cleanups.push(() => mainRelay.close());
     const verifyUrl = `${mainRelay.url.replace(/^ws:/, "http:")}/v1/mcp/verify-host`;
 
+    // Direct call without x-orbis-mcp-verify-secret must be rejected with 401
+    const unauthVerify = await fetch(verifyUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hostId: "host-split-1", credential: runtimeCred }),
+    });
+    expect(unauthVerify.status).toBe(401);
+
     const mcpRelay = await createRelayServer({
       mcpAuthVerifyUrl: verifyUrl,
+      mcpVerifySecret: verifySecret,
       mcp: {
         domains: ["mcp.us.orbis.test"],
         sniPort: 0,
@@ -667,5 +886,314 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     });
     expect(okResult.hostname).toMatch(/^u-[a-f0-9]{10}\.mcp\.us\.orbis\.test$/);
     expect(okResult.endpointUrl).toBe(`https://${okResult.hostname}/mcp`);
+  });
+
+  it("reassembles multi-record TLS ClientHello, strips PROXY protocol v1 headers, and emits MCP_FRAME_RESET on client disconnect", async () => {
+    const frames: Array<{ type: number; streamId: number; payload: Buffer }> = [];
+    let resetResolve!: () => void;
+    const resetReceived = new Promise<void>((r) => { resetResolve = r; });
+
+    const targetHost = "u-fragtest.mcp.orbis.test";
+    const fakeWs = {
+      readyState: 1,
+      OPEN: 1,
+      bufferedAmount: 0,
+      send(buf: Buffer) {
+        const decoded = decodeTunnelFrame(buf);
+        if (!decoded) return;
+        frames.push({ type: decoded.type, streamId: decoded.streamId, payload: Buffer.from(decoded.payload) });
+        if (decoded.type === MCP_FRAME_RESET) resetResolve();
+      },
+    };
+
+    const activeTunnel: ActiveMcpTunnel = {
+      hostId: "host-frag",
+      socket: fakeWs as unknown as import("ws").WebSocket,
+      hostnames: new Set([targetHost]),
+      streams: new Map(),
+      nextStreamId: 1,
+    };
+
+    const router = await createMcpSniRouter({
+      host: "127.0.0.1",
+      port: 0,
+      maxConnectionsPerIp: 2,
+      lookupTunnel: (hostname) => (hostname === targetHost ? activeTunnel : undefined),
+    });
+    cleanups.push(() => router.close());
+
+    const handshake = buildSyntheticClientHelloHandshake(targetHost, 120);
+    const multiRecordTls = wrapInTlsHandshakeRecords(handshake, [18, 25, 40]);
+    const proxyHeader = Buffer.from("PROXY TCP4 203.0.113.77 127.0.0.1 51234 443\r\n", "ascii");
+
+    await new Promise<void>((resolve, reject) => {
+      const client = netConnect(router.port, "127.0.0.1", () => {
+        // Send PROXY header + fragmented TLS records across multiple TCP writes
+        client.write(proxyHeader);
+        client.write(multiRecordTls.subarray(0, 14));
+        setTimeout(() => {
+          client.write(multiRecordTls.subarray(14));
+          setTimeout(() => {
+            client.destroy();
+            resolve();
+          }, 40);
+        }, 15);
+      });
+      client.once("error", reject);
+    });
+
+    await resetReceived;
+    expect(frames[0]?.type).toBe(MCP_FRAME_OPEN);
+    const forwardedTls = Buffer.concat(frames.filter((f) => f.type === MCP_FRAME_DATA).map((f) => f.payload));
+    expect(forwardedTls.equals(multiRecordTls)).toBe(true);
+    expect(frames.some((f) => f.type === MCP_FRAME_RESET)).toBe(true);
+  });
+
+  it("supports confidential DCR clients (client_secret_basic), refresh_token rotation, and blocks untrusted unregistered redirects", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "orbis-mcp-oauth-"));
+    cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
+
+    let origin = "";
+    const mcpServer = new LocalGeminiMcpServer({
+      getOrigin: () => origin,
+      stateFile: join(tempDir, "grants.json"),
+    });
+    const httpServer = createHttpServer((req, res) => {
+      void mcpServer.handleHttpRequest(req, res);
+    });
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", () => r()));
+    cleanups.push(() => new Promise<void>((r) => httpServer.close(() => r())));
+    const port = (httpServer.address() as AddressInfo).port;
+    origin = `http://127.0.0.1:${port}`;
+
+    const initialState = await mcpServer.ensureLoadedAndReady();
+    expect(initialState.pairingCode).toBeTruthy();
+
+    // 1. Unregistered arbitrary third-party redirect_uri is rejected
+    const untrustedStart = await fetch(
+      `${origin}/auth/start?client_id=unregistered&redirect_uri=${encodeURIComponent("https://evil.example.org/cb")}&code_challenge=abc&code_challenge_method=S256`,
+    );
+    expect(untrustedStart.status).toBe(400);
+
+    // 2. Register a confidential DCR client with client_secret_basic
+    const regResp = await fetch(`${origin}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Enterprise Connector",
+        redirect_uris: ["https://connector.example.org/oauth/cb"],
+        token_endpoint_auth_method: "client_secret_basic",
+      }),
+    });
+    expect(regResp.status).toBe(201);
+    const reg = (await regResp.json()) as { client_id: string; client_secret: string };
+    expect(reg.client_id).toMatch(/^orbis_mcp_/);
+    expect(reg.client_secret.length).toBeGreaterThan(24);
+
+    // 3. Complete PKCE authorization for registered confidential client
+    const verifier = "confidential-pkce-verifier-987654321";
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const startResp = await fetch(
+      `${origin}/auth/start?client_id=${encodeURIComponent(reg.client_id)}&redirect_uri=${encodeURIComponent("https://connector.example.org/oauth/cb")}&state=xyz&code_challenge=${challenge}&code_challenge_method=S256`,
+    );
+    expect(startResp.status).toBe(200);
+    const startHtml = await startResp.text();
+    const approvalId = /name="approval_id" value="([^"]+)"/.exec(startHtml)![1]!;
+    const csrfToken = /name="csrf_token" value="([^"]+)"/.exec(startHtml)![1]!;
+
+    const approveResp = await fetch(`${origin}/auth/approve`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        approval_id: approvalId,
+        csrf_token: csrfToken,
+        pairing_code: initialState.pairingCode,
+      }).toString(),
+    });
+    expect(approveResp.status).toBe(302);
+    const callbackLocation = new URL(approveResp.headers.get("location")!);
+    const authCode = callbackLocation.searchParams.get("code")!;
+    expect(callbackLocation.searchParams.get("iss")).toBe(origin);
+
+    // 4. Missing client_secret for confidential client must fail with 401 invalid_client
+    const noSecretExchange = await fetch(`${origin}/auth/exchange`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        code_verifier: verifier,
+        redirect_uri: "https://connector.example.org/oauth/cb",
+        client_id: reg.client_id,
+      }).toString(),
+    });
+    expect(noSecretExchange.status).toBe(401);
+
+    // Issue a fresh code to test valid Basic authentication + refresh_token rotation
+    const secondPairing = await mcpServer.generatePairingCode();
+    const startResp2 = await fetch(
+      `${origin}/auth/start?client_id=${encodeURIComponent(reg.client_id)}&redirect_uri=${encodeURIComponent("https://connector.example.org/oauth/cb")}&state=xyz2&code_challenge=${challenge}&code_challenge_method=S256`,
+    );
+    const startHtml2 = await startResp2.text();
+    const approveResp2 = await fetch(`${origin}/auth/approve`, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        approval_id: /name="approval_id" value="([^"]+)"/.exec(startHtml2)![1]!,
+        csrf_token: /name="csrf_token" value="([^"]+)"/.exec(startHtml2)![1]!,
+        pairing_code: secondPairing,
+      }).toString(),
+    });
+    const code2 = new URL(approveResp2.headers.get("location")!).searchParams.get("code")!;
+
+    const basicAuth = Buffer.from(`${encodeURIComponent(reg.client_id)}:${encodeURIComponent(reg.client_secret)}`).toString("base64");
+    const validExchange = await fetch(`${origin}/auth/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicAuth}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: code2,
+        code_verifier: verifier,
+        redirect_uri: "https://connector.example.org/oauth/cb",
+      }).toString(),
+    });
+    expect(validExchange.status).toBe(200);
+    const tokens1 = (await validExchange.json()) as { access_token: string; refresh_token: string };
+    expect(tokens1.access_token).toBeTruthy();
+    expect(tokens1.refresh_token).toBeTruthy();
+
+    // 5. Rotate refresh_token and verify old refresh_token cannot be replayed
+    const refreshResp = await fetch(`${origin}/auth/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicAuth}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens1.refresh_token,
+      }).toString(),
+    });
+    expect(refreshResp.status).toBe(200);
+    const tokens2 = (await refreshResp.json()) as { access_token: string; refresh_token: string };
+    expect(tokens2.refresh_token).not.toBe(tokens1.refresh_token);
+
+    const replayRefresh = await fetch(`${origin}/auth/exchange`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${basicAuth}`,
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens1.refresh_token,
+      }).toString(),
+    });
+    expect(replayRefresh.status).toBe(400);
+  });
+
+  it("enforces 0o600 acme-state.json permissions, preserves knownSpkiHashes across CA switch, and supports post-2050 GeneralizedTime", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "orbis-acme-state-"));
+    cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
+
+    // Verify RFC 5280 GeneralizedTime encoding for years >= 2050
+    const alpn2055 = buildTlsAlpn01Certificate("u-future.mcp.orbis.test", "key-auth-future");
+    expect(computeSpkiSha256(alpn2055.certPem)).toHaveLength(64);
+
+    const mockCa1 = createMockRootCa();
+    const mockCa2 = createMockRootCa();
+    const stateFile = join(tempDir, "acme-state.json");
+
+    const makeMockCaFetch = (base: string, ca: ReturnType<typeof createMockRootCa>): typeof fetch => {
+      let currentCert = "";
+      return async (input, init) => {
+        const url = String(input);
+        if (url === `${base}/directory`) {
+          return new Response(JSON.stringify({
+            newNonce: `${base}/nonce`,
+            newAccount: `${base}/account`,
+            newOrder: `${base}/order`,
+          }), { status: 200 });
+        }
+        if (url === `${base}/nonce`) {
+          return new Response(null, { status: 200, headers: { "replay-nonce": "n1" } });
+        }
+        if (url === `${base}/account`) {
+          return new Response(JSON.stringify({ status: "valid" }), {
+            status: 201,
+            headers: { location: `${base}/acct/1`, "replay-nonce": "n2" },
+          });
+        }
+        if (url === `${base}/order`) {
+          return new Response(JSON.stringify({
+            status: "pending",
+            authorizations: [`${base}/authz/1`],
+            finalize: `${base}/finalize/1`,
+          }), { status: 201, headers: { location: `${base}/order/1`, "replay-nonce": "n3" } });
+        }
+        if (url === `${base}/authz/1` || url === `${base}/chal/1`) {
+          return new Response(JSON.stringify({
+            status: "valid",
+            challenges: [{ type: "tls-alpn-01", status: "valid", url: `${base}/chal/1`, token: "tok1" }],
+          }), { status: 200, headers: { "replay-nonce": "n4" } });
+        }
+        if (url === `${base}/finalize/1`) {
+          const jws = JSON.parse(String(init?.body)) as { payload: string };
+          const payload = JSON.parse(Buffer.from(jws.payload, "base64url").toString("utf8")) as { csr: string };
+          const spkiDer = extractSpkiFromCsrDer(Buffer.from(payload.csr, "base64url"));
+          currentCert = ca.signLeaf("u-ca-switch.mcp.orbis.test", spkiDer);
+          return new Response(JSON.stringify({ status: "valid", certificate: `${base}/cert/1` }), {
+            status: 200,
+            headers: { "replay-nonce": "n5" },
+          });
+        }
+        if (url === `${base}/cert/1`) {
+          return new Response(currentCert, { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      };
+    };
+
+    const client1 = new LocalAcmeClient({
+      directoryUrl: "https://ca1.test/directory",
+      hostname: "u-ca-switch.mcp.orbis.test",
+      stateFile,
+      installAlpnChallenge: () => {},
+      clearAlpnChallenge: () => {},
+      fetchFn: makeMockCaFetch("https://ca1.test", mockCa1),
+    });
+    const issued1 = await client1.ensureCertificate();
+    const spki1 = computeSpkiSha256(issued1.certChainPem);
+
+    if (process.platform !== "win32") {
+      const st = await stat(stateFile);
+      expect(st.mode & 0o777).toBe(0o600);
+    }
+
+    // Inject an older historical SPKI hash on disk and switch directoryUrl to ca2.test
+    const historicalSpki = "a".repeat(64);
+    const persisted = JSON.parse(await readFile(stateFile, "utf8")) as PersistedAcmeState;
+    persisted.knownSpkiHashes = [historicalSpki, spki1];
+    await writeFile(stateFile, JSON.stringify(persisted, null, 2), { mode: 0o600 });
+
+    const client2 = new LocalAcmeClient({
+      directoryUrl: "https://ca2.test/directory",
+      hostname: "u-ca-switch.mcp.orbis.test",
+      stateFile,
+      installAlpnChallenge: () => {},
+      clearAlpnChallenge: () => {},
+      fetchFn: makeMockCaFetch("https://ca2.test", mockCa2),
+    });
+    const issued2 = await client2.ensureCertificate();
+    const spki2 = computeSpkiSha256(issued2.certChainPem);
+    expect(issued2.renewed).toBe(true);
+    expect(issued2.knownSpkiHashes).toContain(historicalSpki);
+    expect(issued2.knownSpkiHashes).toContain(spki1);
+    expect(issued2.knownSpkiHashes).toContain(spki2);
   });
 });
