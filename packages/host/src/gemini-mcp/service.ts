@@ -31,6 +31,8 @@ export interface GeminiMcpStatus {
 export interface GeminiMcpServiceOptions {
   /** Directory to persist ACME account/cert and OAuth grants (e.g. ~/.orbis/gemini-mcp). */
   dataDir: string;
+  /** Optional display name of this computer (shown in MCP serverInfo & OAuth consent page). */
+  getHostName?: () => string | undefined;
   /** Provides current Relay URL, optional dedicated MCP Relay URL, hostId, and Host credential. */
   getRelayAuth: () => { relayUrl: string; mcpRelayUrl?: string; hostId: string; credential: string } | null;
   /** Optional dedicated MCP Relay URL override (e.g. https://mcp.orbising.com for split-node deployment). */
@@ -100,6 +102,7 @@ export class GeminiMcpService {
     this.options = options;
     this.mcpServer = new LocalGeminiMcpServer({
       getOrigin: () => this.status.endpointUrl.replace(/\/mcp$/, "") || "https://localhost",
+      ...(options.getHostName ? { getHostName: options.getHostName } : {}),
       stateFile: join(options.dataDir, "grants.json"),
       onStateChange: (authState) => {
         this.updateStatus({

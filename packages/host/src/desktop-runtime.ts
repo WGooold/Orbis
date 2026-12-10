@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile, rename, rm, stat } from "node:fs/promises";
 import { Socket } from "node:net";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import path, { join, delimiter, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -255,6 +255,7 @@ export class DesktopRuntime {
   readonly #tokenUsage: TokenUsageStore;
   readonly #geminiMcp: GeminiMcpService;
   #hostId = "";
+  #hostName = "";
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -341,6 +342,7 @@ export class DesktopRuntime {
     }, undefined, undefined, profile => this.#providerCurrent(profile.kind));
     this.#geminiMcp = new GeminiMcpService({
       dataDir: join(this.#stateDir, "gemini-mcp"),
+      getHostName: () => this.#hostName || hostname(),
       getRelayAuth: () => {
         const settings = this.#desired;
         if (!settings?.relayUrl || !settings?.credential || !this.#hostId) return null;
@@ -404,6 +406,7 @@ export class DesktopRuntime {
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
     this.#hostId = identity.hostId;
+    this.#hostName = identity.hostName;
     this.#poll = setInterval(() => this.status(), 2_000);
     this.#poll.unref();
     this.#usage.start();
@@ -1080,8 +1083,10 @@ export class DesktopRuntime {
     await this.#environment(settings);
     this.#claudeIntegrationPreference = settings;
     if (generation !== this.#lifecycleGeneration) return;
-    if (!this.#hostId) {
-      this.#hostId = (await loadOrCreateHostIdentity({ dir: this.#stateDir })).hostId;
+    if (!this.#hostId || !this.#hostName) {
+      const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
+      this.#hostId = identity.hostId;
+      this.#hostName = identity.hostName;
     }
     this.#desired = settings;
     this.#attempt = 0;
@@ -1097,8 +1102,10 @@ export class DesktopRuntime {
 
   async setGeminiMcpEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
     if (this.#qa) return this.#geminiMcp.getStatus();
-    if (enabled && !this.#hostId) {
-      this.#hostId = (await loadOrCreateHostIdentity({ dir: this.#stateDir })).hostId;
+    if (enabled && (!this.#hostId || !this.#hostName)) {
+      const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
+      this.#hostId = identity.hostId;
+      this.#hostName = identity.hostName;
     }
     if (this.#desired) this.#desired.geminiMcpEnabled = enabled;
     return await this.#geminiMcp.setEnabled(enabled);
@@ -1847,6 +1854,7 @@ export class DesktopRuntime {
     stored.hostName = name.trim();
     await writeFile(`${path}.tmp`, JSON.stringify(stored, null, 2), { mode: 0o600 });
     await rename(`${path}.tmp`, path);
+    this.#hostName = name.trim();
   }
 
   /**

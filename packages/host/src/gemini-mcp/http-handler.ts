@@ -11,6 +11,7 @@ export interface LocalMcpAuthState {
 
 export interface LocalMcpServerOptions {
   getOrigin: () => string;
+  getHostName?: () => string | undefined;
   stateFile: string;
   onStateChange?: (state: LocalMcpAuthState) => void;
 }
@@ -174,6 +175,7 @@ function renderInvalidSessionPage(): string {
 }
 
 function renderConsentPage(opts: {
+  hostName?: string;
   clientName: string;
   callbackHost: string;
   isGoogleHost: boolean;
@@ -183,6 +185,7 @@ function renderConsentPage(opts: {
   retryUrl?: string;
   errorMessage?: string;
 }): string {
+  const safeHostName = opts.hostName ? escapeHtml(opts.hostName) : "";
   const safeClient = escapeHtml(opts.clientName);
   const safeHost = escapeHtml(opts.callbackHost);
   const hostNote = opts.isGoogleHost
@@ -209,7 +212,7 @@ function renderConsentPage(opts: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Orbis 本机 MCP 授权</title>
+<title>${safeHostName ? `Orbis MCP 授权 · ${safeHostName}` : "Orbis 本机 MCP 授权"}</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1115; color: #eceef2; margin: 0; padding: 32px 16px; display: flex; justify-content: center; }
   .card { width: 100%; max-width: 420px; background: #181b22; border: 1px solid #2b303b; border-radius: 14px; padding: 24px; box-sizing: border-box; }
@@ -229,9 +232,10 @@ function renderConsentPage(opts: {
 </head>
 <body>
   <div class="card">
-    <h1>授权连接到你的本机 Orbis</h1>
+    <h1>${safeHostName ? `授权连接到 ${safeHostName}` : "授权连接到你的本机 Orbis"}</h1>
     <p>授权后，该客户端可通过端到端加密通道操作本机文件并执行命令。</p>
     <div class="meta">
+      ${safeHostName ? `<div>目标电脑：<strong>${safeHostName}</strong></div>` : ""}
       <div>客户端：<strong>${safeClient}</strong></div>
       <div>回调地址：<strong>${safeHost}</strong></div>
     </div>
@@ -265,6 +269,10 @@ export class LocalGeminiMcpServer {
       pairingCode: this.pairingCode,
       authorizedClients: this.grantHashes.size,
     };
+  }
+
+  private resolveHostName(): string {
+    return (this.options.getHostName?.() ?? "").trim();
   }
 
   private notifyStateChange(): void {
@@ -561,6 +569,7 @@ export class LocalGeminiMcpServer {
           res,
           200,
           renderConsentPage({
+            hostName: this.resolveHostName(),
             clientName,
             callbackHost,
             isGoogleHost,
@@ -582,6 +591,7 @@ export class LocalGeminiMcpServer {
         res,
         200,
         renderConsentPage({
+            hostName: this.resolveHostName(),
           clientName,
           callbackHost,
           isGoogleHost,
@@ -655,6 +665,7 @@ export class LocalGeminiMcpServer {
           res,
           403,
           renderConsentPage({
+            hostName: this.resolveHostName(),
             clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
@@ -677,6 +688,7 @@ export class LocalGeminiMcpServer {
             res,
             429,
             renderConsentPage({
+            hostName: this.resolveHostName(),
               clientName: approval.m,
               callbackHost: callbackUrl.host,
               isGoogleHost,
@@ -691,6 +703,7 @@ export class LocalGeminiMcpServer {
           res,
           403,
           renderConsentPage({
+            hostName: this.resolveHostName(),
             clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
@@ -814,7 +827,11 @@ export class LocalGeminiMcpServer {
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "orbis-local-mcp", version: "1.0.0" },
+            serverInfo: (() => {
+              const hostName = this.resolveHostName();
+              const displayName = hostName ? `Orbis · ${hostName}` : "orbis-local-mcp";
+              return { name: displayName, ...(hostName ? { title: displayName } : {}), version: "1.0.0" };
+            })(),
           },
         });
         return;
