@@ -100,7 +100,7 @@ function createMockRootCa() {
 function extractSpkiFromCsrDer(csrDer: Buffer): Buffer {
   const readTlv = (buf: Buffer, pos: number) => {
     const tag = buf[pos]!;
-    let lenByte = buf[pos + 1]!;
+    const lenByte = buf[pos + 1]!;
     let headerLen = 2;
     let len = lenByte;
     if (lenByte & 0x80) {

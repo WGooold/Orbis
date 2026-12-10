@@ -87,7 +87,7 @@ function jwkThumbprint(jwk: { crv: string; kty: string; x: string; y: string }):
 function derSigToP1363(der: Buffer): Buffer {
   let offset = 0;
   if (der[offset++] !== 0x30) throw new Error("Invalid DER ECDSA signature");
-  let seqLen = der[offset++]!;
+  const seqLen = der[offset++]!;
   if (seqLen & 0x80) offset += seqLen & 0x7f;
 
   const readInt = (): Buffer => {

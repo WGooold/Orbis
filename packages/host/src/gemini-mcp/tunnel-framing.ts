@@ -60,7 +60,7 @@ export class VirtualTunnelSocket extends Duplex {
   // Compatibility stubs expected by Node's tls.TLSSocket / http.Server
   setNoDelay(): this { return this; }
   setKeepAlive(): this { return this; }
-  setTimeout(_ms: number, _cb?: () => void): this { return this; }
+  setTimeout(): this { return this; }
   ref(): this { return this; }
   unref(): this { return this; }
 
@@ -81,7 +81,7 @@ export class VirtualTunnelSocket extends Duplex {
     this.destroy();
   }
 
-  override _read(_size: number): void {
+  override _read(): void {
     // Push-driven from Relay WebSocket binary frames.
   }
 
