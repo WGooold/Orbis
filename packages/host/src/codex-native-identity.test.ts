@@ -47,6 +47,85 @@ function harness(desktop = false) {
 }
 
 describe("Codex canonical native item identity", () => {
+  const reasoning = (summary: string) => ({ id: "rs-native", type: "reasoning", summary: [summary] });
+
+  it("replays a reasoning ID reused in different turns as distinct entries", async () => {
+    const history = [
+      { id: "first-turn", status: "completed", items: [user("u1"), reasoning("first summary"), answer("a1")] },
+      { id: "second-turn", status: "interrupted", items: [user("u2"), reasoning("second summary")] },
+      { id: "third-turn", status: "completed", items: [user("u3"), reasoning("third summary"), answer("a3")] },
+    ];
+    const h = harness();
+    h.setNative(history);
+    await h.runtime.activate({ type: "resume", sessionId: "session" });
+    const snapshot = h.sync();
+    expect(snapshot).toMatchObject({ source: { ready: true }, complete: true });
+    const entries = snapshot!.entries;
+    const ids = entries.map(entry => entry.entryId);
+    expect(ids).toEqual(["u1", expect.any(String), "a1", "u2", expect.any(String), "u3", expect.any(String), "a3"]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(entries.map(entry => entry.parentId)).toEqual([null, ...ids.slice(0, -1)]);
+    for (const [index, text] of [[1, "first summary"], [4, "second summary"], [6, "third summary"]] as const) {
+      expect(entries[index]?.data.message).toMatchObject({ messageId: ids[index], content: [{ type: "thinking", text }] });
+    }
+
+    const restarted = harness();
+    restarted.setNative(history);
+    await restarted.runtime.activate({ type: "resume", sessionId: "session" });
+    expect(restarted.sync()?.entries.map(entry => entry.entryId)).toEqual(ids);
+  });
+
+  it("does not drop a live reasoning item that reuses an ID from a previous turn", async () => {
+    const first = { id: "first-turn", status: "completed", items: [reasoning("first summary")] };
+    const h = harness();
+    h.setNative([first]);
+    await h.runtime.activate({ type: "resume", sessionId: "session" });
+    const firstId = h.sync()!.entries[0]!.entryId;
+
+    const route = { threadId: "session", turnId: "second-turn" };
+    h.notify("turn/started", { threadId: route.threadId, turn: { id: route.turnId } });
+    h.notify("item/started", { ...route, item: reasoning("second draft") });
+    const live = h.sync()?.live?.messages[0];
+    expect(live).toMatchObject({ finished: false, message: { content: [{ type: "thinking", text: "second draft" }] } });
+    const secondId = live!.message.messageId;
+    expect(secondId).not.toBe(firstId);
+    const completed = reasoning("second summary");
+    h.notify("item/completed", { ...route, item: completed });
+    expect(h.sync()).toMatchObject({ entries: [{ entryId: firstId }, { entryId: secondId, parentId: firstId,
+      data: { message: { content: [{ type: "thinking", text: "second summary" }] } } }], live: { messages: [] } });
+
+    const canonical = reasoning("corrected summary from native history");
+    h.setNative([first, { id: route.turnId, status: "inProgress", items: [canonical] }]);
+    h.runtime.announce(route.threadId);
+    await vi.waitFor(() => expect(h.sync()?.entries[1]).toMatchObject({
+      entryId: secondId, data: { message: { content: [{ type: "thinking", text: "corrected summary from native history" }] } },
+    }));
+
+    const restarted = harness();
+    restarted.setNative([first, { id: route.turnId, status: "completed", items: [canonical] }]);
+    await restarted.runtime.activate({ type: "resume", sessionId: route.threadId });
+    expect(restarted.sync()?.entries.map(entry => entry.entryId)).toEqual([firstId, secondId]);
+  });
+
+  it.each([
+    { scenario: "two reasoning items in one turn", history: [
+      { id: "one-turn", status: "completed", items: [reasoning("one"), reasoning("two")] },
+    ] },
+    { scenario: "mixed item types in one turn", history: [
+      { id: "one-turn", status: "completed", items: [reasoning("one"), answer("rs-native")] },
+    ] },
+    { scenario: "non-reasoning items in different turns", history: [
+      { id: "one-turn", status: "completed", items: [answer("duplicate")] },
+      { id: "another-turn", status: "completed", items: [answer("duplicate")] },
+    ] },
+  ])("still rejects ambiguous native IDs ($scenario)", async ({ history }) => {
+    const h = harness();
+    h.setNative(history);
+    await h.runtime.activate({ type: "resume", sessionId: "session" });
+    expect(h.sync()).toBeUndefined();
+    expect(h.events.at(-1)).toMatchObject({ type: "command.result", ok: false, error: "codex_native_history_invalid" });
+  });
+
   it("coalesces a large stream during a slow native read and publishes the replay as one ready version", async () => {
     const h = harness();
     await h.runtime.activate({ type: "resume", sessionId: "session" });

@@ -736,7 +736,10 @@ describe("Codex recoverable source checkpoints", () => {
       for (const item of later) h.notify("item/completed", { threadId: "th-1", turnId: "t", item });
       const live = h.events.filter(event => event.type === "session.patch").at(-1)!.live;
       expect(live.messages).toEqual([]);
-      const ids = ["r1", "a1", ...later.map(item => item.id)];
+      const reasoningIds = h.events.flatMap(event => event.type === "message.finished" && event.message.content[0]?.type === "thinking"
+        ? [event.message.messageId] : []);
+      expect(reasoningIds).toHaveLength(21);
+      const ids = ["a1", ...later.filter(item => item.type === "agentMessage").map(item => item.id), ...reasoningIds];
       for (const id of ids) expect(await h.runtime.readSessionEntry("codex:th-1", "th-1", id)).toBeDefined();
       expect((await h.runtime.readSessionEntry("codex:th-1", "th-1", "a1"))?.data.message).toMatchObject({ content: [{ type: "text", text: short }] });
       if (variant === "unpersisted") return;
@@ -764,15 +767,20 @@ describe("Codex recoverable source checkpoints", () => {
     try {
       await activate(h);
       const live = () => h.events.filter(event => event.type === "session.patch").at(-1)!.live;
-      expect(syncHistory(h)!.live!.messages.map(item => [item.message.messageId, item.finished])).toEqual([["streaming", false]]);
-      for (const id of ["a1", "r1", "cmd", "a2"]) expect(await h.runtime.readSessionEntry("codex:th-1", "th-1", id)).toBeDefined();
+      const snapshot = syncHistory(h)!;
+      expect(snapshot.live!.messages.map(item => [item.message.messageId, item.finished])).toEqual([["streaming", false]]);
+      expect(snapshot.display?.entries.map(entry => entry.message?.content)).toContainEqual([{ type: "thinking", text: "**检查**" }]);
+      for (const id of ["a1", "cmd", "a2"]) expect(await h.runtime.readSessionEntry("codex:th-1", "th-1", id)).toBeDefined();
       h.notify("item/completed", { threadId: "th-1", turnId: "t", item: { id: "streaming", type: "agentMessage", text: short } });
       for (let index = 0; index < 20; index++) {
         h.notify("item/completed", { threadId: "th-1", turnId: "t", item: { id: `r${index + 2}`, type: "reasoning", summary: ["**检查布局**"] } });
         h.notify("item/completed", { threadId: "th-1", turnId: "t", item: { id: `a${index + 3}`, type: "agentMessage", text: short } });
       }
       expect(live().messages).toEqual([]);
-      for (const id of ["streaming", "r21", "a22"]) expect(await h.runtime.readSessionEntry("codex:th-1", "th-1", id)).toBeDefined();
+      const lastReasoningId = h.events.flatMap(event => event.type === "message.finished" && event.message.content[0]?.type === "thinking"
+        ? [event.message.messageId] : []).at(-1);
+      expect(lastReasoningId).toBeDefined();
+      for (const id of ["streaming", lastReasoningId!, "a22"]) expect(await h.runtime.readSessionEntry("codex:th-1", "th-1", id)).toBeDefined();
     } finally { h.server.onExit?.(0); }
   });
 
