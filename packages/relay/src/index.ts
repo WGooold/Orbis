@@ -68,6 +68,8 @@ export interface RelayServerOptions {
   mcp?: McpBrokerOptions;
   /** Optional remote Relay URL (POST /v1/mcp/verify-host) for split-node MCP Relay authentication. */
   mcpAuthVerifyUrl?: string;
+  /** Optional shared secret protecting POST /v1/mcp/verify-host between split Relay nodes. */
+  mcpVerifySecret?: string;
 }
 
 export interface RelayServer {
@@ -252,6 +254,27 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     ...options.mcp,
     ...(options.mcp.stateFile === undefined && options.stateFile ? { stateFile: `${options.stateFile}.mcp.json` } : {}),
   }) : undefined;
+  const mcpVerifySecretDigest = options.mcpVerifySecret
+    ? createHash("sha256").update(options.mcpVerifySecret, "utf8").digest()
+    : undefined;
+  const mcpVerifyFailures = new Map<string, { count: number; resetAt: number }>();
+  const checkMcpVerifyRateLimit = (sourceIp: string): boolean => {
+    const now = Date.now();
+    if (mcpVerifyFailures.size > 4096) {
+      for (const [k, v] of mcpVerifyFailures) if (v.resetAt <= now) mcpVerifyFailures.delete(k);
+    }
+    const existing = mcpVerifyFailures.get(sourceIp);
+    return !existing || existing.resetAt <= now || existing.count < 30;
+  };
+  const recordMcpVerifyFailure = (sourceIp: string): void => {
+    const now = Date.now();
+    const existing = mcpVerifyFailures.get(sourceIp);
+    if (!existing || existing.resetAt <= now) {
+      mcpVerifyFailures.set(sourceIp, { count: 1, resetAt: now + 60_000 });
+    } else {
+      existing.count += 1;
+    }
+  };
   const responsiveSockets = new WeakSet<WebSocket>();
   const authenticatedSockets = new WeakSet<WebSocket>();
   const monitorSocket = (socket: WebSocket): void => {
@@ -766,6 +789,21 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       }
       if (request.method === "POST" && path === "/v1/mcp/verify-host") {
         response.setHeader("cache-control", "no-store");
+        const sourceIp = requestSource(request, options.trustProxy === true);
+        if (!checkMcpVerifyRateLimit(sourceIp)) {
+          jsonResponse(response, 429, { error: "too_many_requests" });
+          return;
+        }
+        if (mcpVerifySecretDigest) {
+          const provided = request.headers["x-orbis-mcp-verify-secret"];
+          const providedStr = typeof provided === "string" ? provided : "";
+          const providedDigest = createHash("sha256").update(providedStr, "utf8").digest();
+          if (!providedStr || !timingSafeEqual(mcpVerifySecretDigest, providedDigest)) {
+            recordMcpVerifyFailure(sourceIp);
+            jsonResponse(response, 401, { error: "unauthorized" });
+            return;
+          }
+        }
         const body = await readJson(request) as { hostId?: unknown; credential?: unknown };
         if (!body || typeof body.hostId !== "string" || typeof body.credential !== "string" || !body.hostId || !body.credential) {
           jsonResponse(response, 400, { error: "invalid_request" });
@@ -773,10 +811,13 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         }
         const registeredHost = options.registration?.hostForCredential(body.credential);
         if (admin.isDisabled(body.hostId)) {
+          recordMcpVerifyFailure(sourceIp);
           jsonResponse(response, 401, { error: "unauthorized" });
           return;
         }
-        if (registeredHost !== body.hostId && (registeredHost !== undefined || options.registration?.hasHost(body.hostId) || !hasCredential(runtimeCredentialHashes, body.credential))) {
+        const allowStaticFallback = !options.registration?.enabled && hasCredential(runtimeCredentialHashes, body.credential);
+        if (registeredHost !== body.hostId && (registeredHost !== undefined || options.registration?.hasHost(body.hostId) || !allowStaticFallback)) {
+          recordMcpVerifyFailure(sourceIp);
           jsonResponse(response, 401, { error: "unauthorized" });
           return;
         }
@@ -1033,14 +1074,25 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     monitorSocket(socket);
     let boundHostId: string | undefined;
     let authenticating = false;
+    const authTimer = setTimeout(() => {
+      if (!boundHostId) {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.close(1008, "auth_timeout");
+        } else {
+          socket.terminate();
+        }
+      }
+    }, 10_000);
+    authTimer.unref?.();
 
-    const completeMcpRegistration = (hostId: string, customDomain?: string): void => {
+    const completeMcpRegistration = (hostId: string, customDomain?: string | null): void => {
       if (socket.readyState !== WebSocket.OPEN) return;
       void mcpBroker!.registerTunnel(hostId, socket, customDomain).then((reg) => {
         if (socket.readyState !== WebSocket.OPEN) {
           mcpBroker!.unregisterTunnel(hostId, socket);
           return;
         }
+        clearTimeout(authTimer);
         boundHostId = hostId;
         markAuthenticated(socket);
         socket.send(JSON.stringify({
@@ -1051,6 +1103,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           supportsEab: reg.supportsEab,
         }));
       }).catch((err: unknown) => {
+        clearTimeout(authTimer);
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: "mcp.error", code: err instanceof Error ? err.message : "register_failed" }));
           socket.close(1008, "register_failed");
@@ -1082,7 +1135,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         }
         const hostId = msg.hostId;
         const credential = msg.credential;
-        const customDomain = typeof msg.customDomain === "string" && msg.customDomain.trim().length > 0 ? msg.customDomain.trim() : undefined;
+        const customDomain = msg.customDomain === null
+          ? null
+          : typeof msg.customDomain === "string"
+            ? (msg.customDomain.trim().length > 0 ? msg.customDomain.trim() : null)
+            : undefined;
         if (admin.isDisabled(hostId)) {
           socket.close(4003, "host_disabled");
           return;
@@ -1091,7 +1148,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           authenticating = true;
           void fetch(options.mcpAuthVerifyUrl, {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: {
+              "content-type": "application/json",
+              ...(options.mcpVerifySecret ? { "x-orbis-mcp-verify-secret": options.mcpVerifySecret } : {}),
+            },
             body: JSON.stringify({ hostId, credential }),
             signal: AbortSignal.timeout(8_000),
           }).then((res) => {
@@ -1111,7 +1171,8 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           return;
         }
         const registeredHost = options.registration?.hostForCredential(credential);
-        if (registeredHost !== hostId && (registeredHost !== undefined || options.registration?.hasHost(hostId) || !hasCredential(runtimeCredentialHashes, credential))) {
+        const allowStaticFallback = !options.registration?.enabled && hasCredential(runtimeCredentialHashes, credential);
+        if (registeredHost !== hostId && (registeredHost !== undefined || options.registration?.hasHost(hostId) || !allowStaticFallback)) {
           socket.close(1008, "unauthorized");
           return;
         }
@@ -1131,6 +1192,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     });
 
     socket.on("close", () => {
+      clearTimeout(authTimer);
       if (boundHostId && mcpBroker) mcpBroker.unregisterTunnel(boundHostId, socket);
     });
   });

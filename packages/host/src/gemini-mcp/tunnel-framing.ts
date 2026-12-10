@@ -6,6 +6,9 @@ export const MCP_FRAME_END = 3;
 export const MCP_FRAME_RESET = 4;
 
 const FRAME_HEADER_BYTES = 9;
+const DEFAULT_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+const DRAIN_POLL_MS = 25;
+const MAX_DRAIN_WAIT_MS = 15_000;
 
 export function encodeTunnelFrame(type: number, streamId: number, payload?: Buffer): Buffer {
   const body = payload ?? Buffer.alloc(0);
@@ -36,6 +39,12 @@ export function decodeTunnelFrame(raw: Buffer): DecodedTunnelFrame | null {
   };
 }
 
+export interface VirtualTunnelSocketOptions {
+  getBufferedBytes?: () => number;
+  isTunnelOpen?: () => boolean;
+  highWaterBytes?: number;
+}
+
 /**
  * Virtual TCP-like Duplex stream backed by a multiplexed Relay binary tunnel.
  * Fed directly into `tls.Server.emit("connection", socket)` so TLS 1.3
@@ -49,12 +58,23 @@ export class VirtualTunnelSocket extends Duplex {
   readonly localPort = 443;
 
   private readonly onSend: (type: number, payload?: Buffer) => void;
+  private readonly getBufferedBytes: (() => number) | undefined;
+  private readonly isTunnelOpen: (() => boolean) | undefined;
+  private readonly highWaterBytes: number;
   private remoteEnded = false;
+  private drainTimer: ReturnType<typeof setInterval> | undefined;
 
-  constructor(streamId: number, onSend: (type: number, payload?: Buffer) => void) {
+  constructor(
+    streamId: number,
+    onSend: (type: number, payload?: Buffer) => void,
+    options?: VirtualTunnelSocketOptions,
+  ) {
     super();
     this.streamId = streamId;
     this.onSend = onSend;
+    this.getBufferedBytes = options?.getBufferedBytes;
+    this.isTunnelOpen = options?.isTunnelOpen;
+    this.highWaterBytes = options?.highWaterBytes ?? DEFAULT_HIGH_WATER_BYTES;
   }
 
   // Compatibility stubs expected by Node's tls.TLSSocket / http.Server
@@ -63,6 +83,13 @@ export class VirtualTunnelSocket extends Duplex {
   setTimeout(): this { return this; }
   ref(): this { return this; }
   unref(): this { return this; }
+
+  private clearDrainTimer(): void {
+    if (this.drainTimer) {
+      clearInterval(this.drainTimer);
+      this.drainTimer = undefined;
+    }
+  }
 
   pushRemoteData(chunk: Buffer): void {
     if (this.destroyed || this.remoteEnded) return;
@@ -89,6 +116,33 @@ export class VirtualTunnelSocket extends Duplex {
     try {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
       if (buf.length > 0) this.onSend(MCP_FRAME_DATA, buf);
+      if (
+        this.getBufferedBytes &&
+        this.highWaterBytes > 0 &&
+        this.getBufferedBytes() > this.highWaterBytes
+      ) {
+        const startedAt = Date.now();
+        const lowWater = Math.floor(this.highWaterBytes / 2);
+        this.clearDrainTimer();
+        this.drainTimer = setInterval(() => {
+          if (this.destroyed || (this.isTunnelOpen && !this.isTunnelOpen())) {
+            this.clearDrainTimer();
+            callback(new Error("tunnel_closed_during_backpressure"));
+            return;
+          }
+          if ((this.getBufferedBytes?.() ?? 0) <= lowWater) {
+            this.clearDrainTimer();
+            callback();
+            return;
+          }
+          if (Date.now() - startedAt > MAX_DRAIN_WAIT_MS) {
+            this.clearDrainTimer();
+            callback(new Error("tunnel_write_backpressure_timeout"));
+          }
+        }, DRAIN_POLL_MS);
+        this.drainTimer.unref?.();
+        return;
+      }
       callback();
     } catch (error) {
       callback(error instanceof Error ? error : new Error(String(error)));
@@ -97,6 +151,7 @@ export class VirtualTunnelSocket extends Duplex {
 
   override _final(callback: (error?: Error | null) => void): void {
     try {
+      this.clearDrainTimer();
       this.onSend(MCP_FRAME_END);
       callback();
     } catch (error) {
@@ -105,6 +160,7 @@ export class VirtualTunnelSocket extends Duplex {
   }
 
   override _destroy(error: Error | null, callback: (error?: Error | null) => void): void {
+    this.clearDrainTimer();
     try {
       if (!this.remoteEnded) this.onSend(MCP_FRAME_RESET);
     } catch {

@@ -6,7 +6,7 @@ import {
   createSign,
   type JsonWebKey,
 } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   buildCsrDer,
@@ -37,7 +37,7 @@ export interface PersistedAcmeState {
   accountUrl?: string;
   certKeyPem: string;
   certChainPem?: string;
-  /** Local SPKI SHA-256 fingerprints owned by this Host (used by CT monitor to allow renewal overlap). */
+  /** Local SPKI SHA-256 fingerprints owned by this Host (used by CT monitor to allow renewal/CA-migration overlap). */
   knownSpkiHashes: string[];
   updatedAt: number;
 }
@@ -50,7 +50,7 @@ export interface AcmeClientOptions {
   installAlpnChallenge: (hostname: string, certPem: string, keyPem: string) => void;
   /** Removes the temporary validation cert after CA verification finishes. */
   clearAlpnChallenge: (hostname: string) => void;
-  /** Optional EAB credential provider (e.g. Google Trust Services Public CA). */
+  /** Optional EAB credential provider (e.g. Google Trust Services Public CA / ZeroSSL). */
   requestExternalBinding?: () => Promise<AcmeExternalBinding | null>;
   /** Minimum remaining validity before triggering renewal (default 30 days). */
   renewBeforeMs?: number;
@@ -174,8 +174,9 @@ export class LocalAcmeClient {
   private async saveState(state: PersistedAcmeState): Promise<void> {
     this.state = state;
     const tmp = `${this.options.stateFile}.${process.pid}.tmp`;
-    await mkdir(dirname(this.options.stateFile), { recursive: true });
-    await writeFile(tmp, JSON.stringify(state, null, 2));
+    await mkdir(dirname(this.options.stateFile), { recursive: true, mode: 0o700 });
+    await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    await chmod(tmp, 0o600).catch(() => {});
     await rename(tmp, this.options.stateFile);
   }
 
@@ -254,26 +255,30 @@ export class LocalAcmeClient {
       certificateRemainingMs(state.certChainPem) > renewBeforeMs
     ) {
       const spkiSha256 = computeSpkiSha256(state.certKeyPem);
+      const mergedKnown = [...new Set([...(state.knownSpkiHashes ?? []), spkiSha256])];
       return {
         certChainPem: state.certChainPem,
         certKeyPem: state.certKeyPem,
         spkiSha256,
-        knownSpkiHashes: state.knownSpkiHashes,
+        knownSpkiHashes: mergedKnown,
         renewed: false,
       };
     }
 
     if (!state || state.directoryUrl !== this.options.directoryUrl) {
+      const previousKnownSpkis = state?.knownSpkiHashes ?? [];
       const accountKey = generateEcKeyPairPem();
-      const certKey = generateEcKeyPairPem();
-      const spki = computeSpkiSha256(certKey.privateKeyPem);
+      // Preserve existing certKeyPem across CA migrations so previously issued CT entries remain recognized,
+      // while also retaining all historical local SPKI hashes.
+      const certKeyPem = state?.certKeyPem ?? generateEcKeyPairPem().privateKeyPem;
+      const spki = computeSpkiSha256(certKeyPem);
       state = {
         version: 1,
         directoryUrl: this.options.directoryUrl,
         hostname: this.options.hostname,
         accountKeyPem: accountKey.privateKeyPem,
-        certKeyPem: certKey.privateKeyPem,
-        knownSpkiHashes: [spki],
+        certKeyPem,
+        knownSpkiHashes: [...new Set([...previousKnownSpkis, spki])],
         updatedAt: Date.now(),
       };
       await this.saveState(state);
@@ -349,14 +354,21 @@ export class LocalAcmeClient {
         }
 
         // Poll authorization status
+        let authzValid = false;
         for (let i = 0; i < 30; i++) {
           const pollResp = await this.postAsJws(authzUrl, "", state.accountKeyPem, state.accountUrl);
           const pollData = await pollResp.json() as { status: string; challenges?: Array<{ error?: unknown }> };
-          if (pollData.status === "valid") break;
+          if (pollData.status === "valid") {
+            authzValid = true;
+            break;
+          }
           if (pollData.status === "invalid") {
             throw new Error(`ACME TLS-ALPN-01 validation failed: ${JSON.stringify(pollData.challenges)}`);
           }
           await new Promise((r) => setTimeout(r, 1000));
+        }
+        if (!authzValid) {
+          throw new Error("ACME TLS-ALPN-01 authorization timed out waiting for CA validation");
         }
       } finally {
         this.options.clearAlpnChallenge(this.options.hostname);
@@ -378,11 +390,13 @@ export class LocalAcmeClient {
 
     for (let i = 0; i < 30 && order.status !== "valid"; i++) {
       if (order.status === "invalid") throw new Error("ACME order became invalid");
+      if (!orderUrl) break;
       await new Promise((r) => setTimeout(r, 1000));
-      if (orderUrl) {
-        const pollOrder = await this.postAsJws(orderUrl, "", state.accountKeyPem, state.accountUrl);
-        order = await pollOrder.json() as typeof order;
-      }
+      const pollOrder = await this.postAsJws(orderUrl, "", state.accountKeyPem, state.accountUrl);
+      order = await pollOrder.json() as typeof order;
+    }
+    if (order.status !== "valid") {
+      throw new Error(`ACME order did not reach valid state (status: ${order.status})`);
     }
     if (!order.certificate) throw new Error("ACME order valid but missing certificate URL");
 

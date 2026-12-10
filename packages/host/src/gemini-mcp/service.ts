@@ -5,6 +5,7 @@ import WebSocket from "ws";
 import { LocalAcmeClient, type AcmeExternalBinding } from "./acme-client.js";
 import { CertificateTransparencyMonitor, type CtAlertEvent } from "./ct-monitor.js";
 import { LocalGeminiMcpServer } from "./http-handler.js";
+import { terminateAllMcpCommands } from "./mcp-tools.js";
 import {
   decodeTunnelFrame,
   encodeTunnelFrame,
@@ -37,7 +38,7 @@ export interface GeminiMcpServiceOptions {
   getRelayAuth: () => { relayUrl: string; mcpRelayUrl?: string; hostId: string; credential: string } | null;
   /** Optional dedicated MCP Relay URL override (e.g. https://mcp.orbising.com for split-node deployment). */
   mcpRelayUrl?: string;
-  /** Optional custom domain (BYOD CNAME + CAA). */
+  /** Optional custom domain (BYOD CNAME + CAA). Pass empty string to clear a previously bound custom domain. */
   customDomain?: string;
   /** Optional override for ACME directory URL (e.g. staging or local mock CA in tests). */
   acmeDirectoryUrlOverride?: string;
@@ -174,6 +175,7 @@ export class GeminiMcpService {
     this.ctMonitor?.stop();
     this.ctMonitor = undefined;
     this.teardownStreams();
+    await terminateAllMcpCommands().catch(() => {});
     if (this.ws) {
       const sock = this.ws;
       this.ws = undefined;
@@ -291,7 +293,7 @@ export class GeminiMcpService {
         type: "mcp.authenticate",
         hostId: auth.hostId,
         credential: auth.credential,
-        ...(this.options.customDomain ? { customDomain: this.options.customDomain } : {}),
+        ...(this.options.customDomain !== undefined ? { customDomain: this.options.customDomain } : {}),
       }));
     });
 
@@ -366,11 +368,18 @@ export class GeminiMcpService {
       } catch {
         // ignore malformed metadata
       }
-      const virtualSocket = new VirtualTunnelSocket(frame.streamId, (type, payload) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(encodeTunnelFrame(type, frame.streamId, payload), { binary: true });
-        }
-      });
+      const virtualSocket = new VirtualTunnelSocket(
+        frame.streamId,
+        (type, payload) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(encodeTunnelFrame(type, frame.streamId, payload), { binary: true });
+          }
+        },
+        {
+          getBufferedBytes: () => ws.bufferedAmount,
+          isTunnelOpen: () => ws.readyState === WebSocket.OPEN,
+        },
+      );
       this.streams.set(frame.streamId, virtualSocket);
       virtualSocket.once("close", () => {
         this.streams.delete(frame.streamId);
@@ -471,6 +480,7 @@ export class GeminiMcpService {
       this.reconnectTimer = undefined;
     }
     this.teardownStreams();
+    await terminateAllMcpCommands().catch(() => {});
     if (this.ws) {
       const sock = this.ws;
       this.ws = undefined;

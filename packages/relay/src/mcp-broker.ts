@@ -137,8 +137,12 @@ export class McpTunnelBroker {
     return pending;
   }
 
-  async ensureAssignment(hostId: string, customDomain?: string): Promise<PersistedHostAssignment> {
-    const normalizedCustom = customDomain ? normalizeDomain(customDomain) : undefined;
+  async ensureAssignment(hostId: string, customDomain?: string | null): Promise<PersistedHostAssignment> {
+    const shouldClearCustom = customDomain === null || (typeof customDomain === "string" && customDomain.trim() === "");
+    const normalizedCustom = !shouldClearCustom && typeof customDomain === "string"
+      ? normalizeDomain(customDomain)
+      : undefined;
+
     if (normalizedCustom !== undefined && !isValidCustomDomain(normalizedCustom)) {
       throw new Error("invalid_custom_domain");
     }
@@ -177,7 +181,12 @@ export class McpTunnelBroker {
       this.assignments.set(hostId, existing);
     }
 
-    if (normalizedCustom !== undefined) {
+    if (shouldClearCustom && existing.customDomain !== undefined) {
+      const { customDomain: _cleared, ...withoutCustom } = existing;
+      void _cleared;
+      existing = withoutCustom;
+      this.assignments.set(hostId, existing);
+    } else if (normalizedCustom !== undefined) {
       for (const [otherHostId, a] of this.assignments) {
         if (otherHostId !== hostId && (a.customDomain === normalizedCustom || a.hostname === normalizedCustom)) {
           throw new Error("custom_domain_in_use");
@@ -191,7 +200,7 @@ export class McpTunnelBroker {
     return existing;
   }
 
-  async registerTunnel(hostId: string, socket: WebSocket, customDomain?: string): Promise<{
+  async registerTunnel(hostId: string, socket: WebSocket, customDomain?: string | null): Promise<{
     tunnel: ActiveMcpTunnel;
     hostname: string;
     endpointUrl: string;
