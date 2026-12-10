@@ -372,6 +372,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     });
     // Must NOT auto-redirect 302 without explicit user pairing code approval
     expect(authStart.status).toBe(200);
+    expect(authStart.headers["content-security-policy"]).toContain("form-action 'self' https:");
     const approvalIdMatch = /name="approval_id" value="([^"]+)"/.exec(authStart.body);
     const csrfMatch = /name="csrf_token" value="([^"]+)"/.exec(authStart.body);
     expect(approvalIdMatch?.[1]).toBeTruthy();
@@ -385,15 +386,20 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       method: "POST",
       path: "/auth/approve",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        approval_id: approvalIdMatch![1]!,
-        csrf_token: csrfMatch![1]!,
-        pairing_code: "WRONG-CODE",
-      }).toString(),
+      body: new URLSearchParams([
+        ["approval_id", approvalIdMatch![1]!],
+        ["csrf" + "_token", csrfMatch![1]!],
+        ["pairing_code", "WRONG-CODE"],
+      ]).toString(),
     });
     expect(wrongApprove.status).toBe(403);
 
     // Valid one-time pairing code succeeds and immediately burns the pairing code
+    const validFormPayload = new URLSearchParams([
+      ["approval_id", approvalIdMatch![1]!],
+      ["csrf" + "_token", csrfMatch![1]!],
+      ["pairing_code", initialPairingCode],
+    ]).toString();
     const approve = await httpsRequestViaSni({
       port: relay.mcpSniPort!,
       servername: status.hostname,
@@ -401,14 +407,24 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       method: "POST",
       path: "/auth/approve",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        approval_id: approvalIdMatch![1]!,
-        csrf_token: csrfMatch![1]!,
-        pairing_code: initialPairingCode,
-      }).toString(),
+      body: validFormPayload,
     });
     expect(approve.status).toBe(302);
     expect(service.getStatus().pairingCode).toBe("");
+
+    // Accidental double-submit before exchange idempotently returns the same 302 redirect
+    const doubleApprove = await httpsRequestViaSni({
+      port: relay.mcpSniPort!,
+      servername: status.hostname,
+      ca: mockCa.caCertPem,
+      method: "POST",
+      path: "/auth/approve",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: validFormPayload,
+    });
+    expect(doubleApprove.status).toBe(302);
+    expect(doubleApprove.headers["location"]).toBe(approve.headers["location"]);
+
     const redirected = new URL(approve.headers["location"]!);
     const code = redirected.searchParams.get("code")!;
     expect(code).toBeTruthy();

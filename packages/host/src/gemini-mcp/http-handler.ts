@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
@@ -18,6 +18,7 @@ export interface LocalMcpServerOptions {
 interface PersistedGrants {
   version: 1;
   grants: Array<{ hash: string; createdAt: number }>;
+  approvalSecret?: string;
 }
 
 interface RegisteredClient {
@@ -26,12 +27,20 @@ interface RegisteredClient {
   createdAt: number;
 }
 
-interface PendingApproval {
-  redirectUri: string;
-  state: string;
-  challenge: string;
-  clientName: string;
-  csrfToken: string;
+interface SignedApprovalPayload {
+  v: 1;
+  n: string;
+  u: string;
+  s: string;
+  c: string;
+  m: string;
+  e: number;
+}
+
+interface CompletedApprovalRedirect {
+  location: string;
+  code: string;
+  submittedCodeHash: string;
   expiresAt: number;
 }
 
@@ -42,12 +51,14 @@ interface PendingCode {
 }
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
+const SUPPORTED_MCP_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_PAIRING_ATTEMPTS = 5;
-const MAX_PENDING_APPROVALS = 32;
+const MAX_CONSUMED_APPROVALS = 256;
 const MAX_PENDING_CODES = 32;
 const MAX_REGISTERED_CLIENTS = 64;
-const APPROVAL_TTL_MS = 5 * 60_000;
+const APPROVAL_TTL_MS = 15 * 60_000;
+const APPROVAL_RETRY_WINDOW_MS = 15_000;
 const CODE_TTL_MS = 3 * 60_000;
 
 function sha256Buf(value: string): Buffer {
@@ -127,9 +138,39 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
     "content-length": String(Buffer.byteLength(html)),
     "cache-control": "no-store",
     "x-frame-options": "DENY",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    "content-security-policy":
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https:",
   });
   res.end(html);
+}
+
+function prefersHtml(req: IncomingMessage): boolean {
+  const accept = req.headers.accept ?? "";
+  return typeof accept === "string" && accept.includes("text/html");
+}
+
+function renderInvalidSessionPage(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Orbis 本机 MCP 授权</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1115; color: #eceef2; margin: 0; padding: 32px 16px; display: flex; justify-content: center; }
+  .card { width: 100%; max-width: 420px; background: #181b22; border: 1px solid #2b303b; border-radius: 14px; padding: 24px; box-sizing: border-box; }
+  h1 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+  p { margin: 8px 0; font-size: 14px; line-height: 1.5; color: #b7becb; }
+  .err { color: #ff7b7b; font-size: 13px; background: rgba(255, 123, 123, 0.1); padding: 12px; border-radius: 8px; margin-top: 14px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>授权会话已失效</h1>
+    <p class="err">当前授权页面已过期或已完成提交。请关闭此窗口，回到 Gemini 重新点击连接。</p>
+  </div>
+</body>
+</html>`;
 }
 
 function renderConsentPage(opts: {
@@ -139,6 +180,7 @@ function renderConsentPage(opts: {
   hasActivePairingCode: boolean;
   approvalId?: string;
   csrfToken?: string;
+  retryUrl?: string;
   errorMessage?: string;
 }): string {
   const safeClient = escapeHtml(opts.clientName);
@@ -149,6 +191,9 @@ function renderConsentPage(opts: {
   const errorBlock = opts.errorMessage
     ? `<p class="err">${escapeHtml(opts.errorMessage)}</p>`
     : "";
+  const retryLink = opts.retryUrl
+    ? `<a class="btn" href="${escapeHtml(opts.retryUrl)}">已生成新授权码，重新加载</a>`
+    : "";
   const actionBlock = opts.hasActivePairingCode && opts.approvalId && opts.csrfToken
     ? `<form method="POST" action="/auth/approve">
         <input type="hidden" name="approval_id" value="${escapeHtml(opts.approvalId)}" />
@@ -157,7 +202,7 @@ function renderConsentPage(opts: {
         <input id="pairing_code" name="pairing_code" type="text" autocomplete="off" spellcheck="false" placeholder="例如 ABCD-EFGH" required autofocus />
         <button type="submit">允许此客户端连接本机</button>
       </form>`
-    : `<div class="locked">当前未开放新客户端配对。请在 Orbis 桌面端「设置 → Gemini MCP」中点击「生成新授权码」后刷新本页。</div>`;
+    : `<div class="locked">当前未开放新客户端配对。请在 Orbis 桌面端「设置 → Gemini MCP」中点击「生成新授权码」后刷新本页。${retryLink}</div>`;
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -178,8 +223,8 @@ function renderConsentPage(opts: {
   .locked { background: #141820; border: 1px solid #2c3240; border-radius: 10px; padding: 14px; font-size: 13px; color: #cfd5e2; margin-top: 16px; }
   label { display: block; font-size: 13px; color: #d7dce6; margin: 16px 0 6px; }
   input[type=text] { width: 100%; box-sizing: border-box; padding: 11px 12px; border-radius: 8px; border: 1px solid #353c4b; background: #0f1218; color: #fff; font-size: 16px; letter-spacing: 1px; text-transform: uppercase; }
-  button { width: 100%; margin-top: 14px; padding: 11px 14px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font-size: 14px; font-weight: 600; cursor: pointer; }
-  button:hover { background: #2563eb; }
+  button, a.btn { display: block; width: 100%; box-sizing: border-box; margin-top: 14px; padding: 11px 14px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font-size: 14px; font-weight: 600; text-align: center; text-decoration: none; cursor: pointer; }
+  button:hover, a.btn:hover { background: #2563eb; }
 </style>
 </head>
 <body>
@@ -202,8 +247,10 @@ export class LocalGeminiMcpServer {
   private readonly options: LocalMcpServerOptions;
   private readonly grantHashes = new Set<string>();
   private readonly registeredClients = new Map<string, RegisteredClient>();
-  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly consumedApprovals = new Map<string, number>();
+  private readonly completedApprovals = new Map<string, CompletedApprovalRedirect>();
   private readonly pendingCodes = new Map<string, PendingCode>();
+  private approvalSecret = "";
   private pairingCode = "";
   private failedPairingAttempts = 0;
   private loaded = false;
@@ -227,6 +274,7 @@ export class LocalGeminiMcpServer {
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
+    let needsPersist = false;
     try {
       const parsed = JSON.parse(await readFile(this.options.stateFile, "utf8")) as PersistedGrants;
       if (parsed.version === 1 && Array.isArray(parsed.grants)) {
@@ -234,8 +282,19 @@ export class LocalGeminiMcpServer {
           if (typeof g.hash === "string") this.grantHashes.add(g.hash);
         }
       }
+      if (typeof parsed.approvalSecret === "string" && parsed.approvalSecret.length >= 32) {
+        this.approvalSecret = parsed.approvalSecret;
+      } else {
+        this.approvalSecret = randomBytes(32).toString("base64url");
+        needsPersist = true;
+      }
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      this.approvalSecret = randomBytes(32).toString("base64url");
+      needsPersist = true;
+    }
+    if (needsPersist) {
+      await this.persist();
     }
   }
 
@@ -260,7 +319,7 @@ export class LocalGeminiMcpServer {
   async revokeAllGrants(): Promise<LocalMcpAuthState> {
     await this.ensureLoaded();
     this.grantHashes.clear();
-    this.pendingApprovals.clear();
+    this.completedApprovals.clear();
     this.pendingCodes.clear();
     await this.persist();
     this.pairingCode = generateReadablePairingCode();
@@ -271,9 +330,13 @@ export class LocalGeminiMcpServer {
 
   private persist(): Promise<void> {
     const stateFile = this.options.stateFile;
+    if (!this.approvalSecret) {
+      this.approvalSecret = randomBytes(32).toString("base64url");
+    }
     const data: PersistedGrants = {
       version: 1,
       grants: [...this.grantHashes].map((hash) => ({ hash, createdAt: Date.now() })),
+      approvalSecret: this.approvalSecret,
     };
     const pending = this.persistence.then(async () => {
       const tmp = `${stateFile}.${process.pid}.tmp`;
@@ -283,6 +346,63 @@ export class LocalGeminiMcpServer {
     });
     this.persistence = pending.catch(() => {});
     return pending;
+  }
+
+  private issueSignedApproval(input: {
+    redirectUri: string;
+    state: string;
+    challenge: string;
+    clientName: string;
+  }): { approvalId: string; csrfToken: string } {
+    const payload: SignedApprovalPayload = {
+      v: 1,
+      n: randomBytes(16).toString("base64url"),
+      u: input.redirectUri,
+      s: input.state,
+      c: input.challenge,
+      m: input.clientName,
+      e: Date.now() + APPROVAL_TTL_MS,
+    };
+    const approvalId = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const csrfToken = createHmac("sha256", this.approvalSecret).update(approvalId, "utf8").digest("base64url");
+    return { approvalId, csrfToken };
+  }
+
+  private verifySignedApproval(approvalId: string, csrfToken: string): SignedApprovalPayload | null {
+    if (!approvalId || !csrfToken || !this.approvalSecret) return null;
+    const expectedCsrf = createHmac("sha256", this.approvalSecret).update(approvalId, "utf8").digest("base64url");
+    if (!safeEqualText(csrfToken, expectedCsrf)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(approvalId, "base64url").toString("utf8")) as Partial<SignedApprovalPayload>;
+      if (
+        parsed.v !== 1 ||
+        typeof parsed.n !== "string" ||
+        !parsed.n ||
+        typeof parsed.u !== "string" ||
+        !parsed.u.startsWith("https://") ||
+        typeof parsed.s !== "string" ||
+        typeof parsed.c !== "string" ||
+        !parsed.c ||
+        typeof parsed.m !== "string" ||
+        typeof parsed.e !== "number" ||
+        parsed.e < Date.now()
+      ) {
+        return null;
+      }
+      const parsedUrl = new URL(parsed.u);
+      if (parsedUrl.protocol !== "https:") return null;
+      return parsed as SignedApprovalPayload;
+    } catch {
+      return null;
+    }
+  }
+
+  private markApprovalConsumed(nonce: string, expiresAt: number): void {
+    if (this.consumedApprovals.size >= MAX_CONSUMED_APPROVALS) {
+      const oldestKey = this.consumedApprovals.keys().next().value;
+      if (oldestKey) this.consumedApprovals.delete(oldestKey);
+    }
+    this.consumedApprovals.set(nonce, expiresAt);
   }
 
   async issueGrant(): Promise<string> {
@@ -307,8 +427,11 @@ export class LocalGeminiMcpServer {
 
   private pruneExpired(): void {
     const now = Date.now();
-    for (const [k, v] of this.pendingApprovals) {
-      if (v.expiresAt <= now) this.pendingApprovals.delete(k);
+    for (const [k, expiresAt] of this.consumedApprovals) {
+      if (expiresAt <= now) this.consumedApprovals.delete(k);
+    }
+    for (const [k, v] of this.completedApprovals) {
+      if (v.expiresAt <= now) this.completedApprovals.delete(k);
     }
     for (const [k, v] of this.pendingCodes) {
       if (v.expiresAt <= now) this.pendingCodes.delete(k);
@@ -346,7 +469,10 @@ export class LocalGeminiMcpServer {
       return;
     }
 
-    if (req.method === "GET" && pathname === "/.well-known/oauth-authorization-server") {
+    if (
+      req.method === "GET" &&
+      (pathname === "/.well-known/oauth-authorization-server" || pathname === "/.well-known/openid-configuration")
+    ) {
       sendJson(res, 200, {
         issuer: origin,
         authorization_endpoint: `${origin}/auth/start`,
@@ -395,6 +521,8 @@ export class LocalGeminiMcpServer {
         client_id: clientId,
         client_name: clientName,
         redirect_uris: redirectUris,
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
         token_endpoint_auth_method: "none",
       });
       return;
@@ -426,6 +554,7 @@ export class LocalGeminiMcpServer {
       const clientName = registered?.clientName ?? "Gemini";
       const callbackHost = parsedRedirect.host;
       const isGoogleHost = isTrustedGoogleHost(parsedRedirect.hostname);
+      const retryUrl = `${url.pathname}${url.search}`;
 
       if (!this.pairingCode) {
         sendHtml(
@@ -436,24 +565,17 @@ export class LocalGeminiMcpServer {
             callbackHost,
             isGoogleHost,
             hasActivePairingCode: false,
+            retryUrl,
           }),
         );
         return;
       }
 
-      if (this.pendingApprovals.size >= MAX_PENDING_APPROVALS) {
-        const oldestKey = this.pendingApprovals.keys().next().value;
-        if (oldestKey) this.pendingApprovals.delete(oldestKey);
-      }
-      const approvalId = randomBytes(16).toString("base64url");
-      const csrfToken = randomBytes(24).toString("base64url");
-      this.pendingApprovals.set(approvalId, {
+      const { approvalId, csrfToken } = this.issueSignedApproval({
         redirectUri,
         state,
         challenge,
         clientName,
-        csrfToken,
-        expiresAt: Date.now() + APPROVAL_TTL_MS,
       });
 
       sendHtml(
@@ -487,22 +609,57 @@ export class LocalGeminiMcpServer {
       const approvalId = params.get("approval_id") ?? "";
       const csrfToken = params.get("csrf_token") ?? "";
       const submittedCode = params.get("pairing_code") ?? "";
-      const approval = this.pendingApprovals.get(approvalId);
-      if (!approval || approval.expiresAt < Date.now() || !csrfToken || !safeEqualText(csrfToken, approval.csrfToken)) {
-        sendJson(res, 400, { error: "invalid_approval_session" });
+      const sendInvalidSession = (): void => {
+        if (prefersHtml(req)) {
+          sendHtml(res, 400, renderInvalidSessionPage());
+        } else {
+          sendJson(res, 400, { error: "invalid_approval_session" });
+        }
+      };
+
+      const approval = this.verifySignedApproval(approvalId, csrfToken);
+      if (!approval) {
+        sendInvalidSession();
         return;
       }
-      const callbackUrl = new URL(approval.redirectUri);
+
+      if (this.consumedApprovals.has(approval.n)) {
+        const completed = this.completedApprovals.get(approval.n);
+        const normalizedRetry = normalizePairingCode(submittedCode);
+        if (
+          completed &&
+          completed.expiresAt >= Date.now() &&
+          this.pendingCodes.has(completed.code) &&
+          normalizedRetry &&
+          safeEqualText(sha256Hex(normalizedRetry), completed.submittedCodeHash)
+        ) {
+          res.writeHead(302, { location: completed.location, "cache-control": "no-store" });
+          res.end();
+          return;
+        }
+        sendInvalidSession();
+        return;
+      }
+
+      const callbackUrl = new URL(approval.u);
       const isGoogleHost = isTrustedGoogleHost(callbackUrl.hostname);
+      const retryStartUrl = `/auth/start?${new URLSearchParams({
+        redirect_uri: approval.u,
+        ...(approval.s ? { state: approval.s } : {}),
+        code_challenge: approval.c,
+        code_challenge_method: "S256",
+      }).toString()}`;
+
       if (!this.pairingCode) {
         sendHtml(
           res,
           403,
           renderConsentPage({
-            clientName: approval.clientName,
+            clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
             hasActivePairingCode: false,
+            retryUrl: retryStartUrl,
             errorMessage: "当前没有可用的授权码，请先在 Orbis 桌面端生成新授权码。",
           }),
         );
@@ -514,16 +671,17 @@ export class LocalGeminiMcpServer {
         this.failedPairingAttempts += 1;
         if (this.failedPairingAttempts >= MAX_PAIRING_ATTEMPTS) {
           this.pairingCode = "";
-          this.pendingApprovals.delete(approvalId);
+          this.markApprovalConsumed(approval.n, approval.e);
           this.notifyStateChange();
           sendHtml(
             res,
             429,
             renderConsentPage({
-              clientName: approval.clientName,
+              clientName: approval.m,
               callbackHost: callbackUrl.host,
               isGoogleHost,
               hasActivePairingCode: false,
+              retryUrl: retryStartUrl,
               errorMessage: "授权码错误次数过多，当前授权码已自动作废，请在 Orbis 桌面端重新生成。",
             }),
           );
@@ -533,12 +691,12 @@ export class LocalGeminiMcpServer {
           res,
           403,
           renderConsentPage({
-            clientName: approval.clientName,
+            clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
             hasActivePairingCode: true,
             approvalId,
-            csrfToken: approval.csrfToken,
+            csrfToken,
             errorMessage: `授权码不正确（剩余尝试次数：${MAX_PAIRING_ATTEMPTS - this.failedPairingAttempts}）`,
           }),
         );
@@ -548,7 +706,7 @@ export class LocalGeminiMcpServer {
       // Pairing code is single-use: burn immediately on successful authorization.
       this.pairingCode = "";
       this.failedPairingAttempts = 0;
-      this.pendingApprovals.delete(approvalId);
+      this.markApprovalConsumed(approval.n, approval.e);
 
       if (this.pendingCodes.size >= MAX_PENDING_CODES) {
         const oldestKey = this.pendingCodes.keys().next().value;
@@ -556,16 +714,23 @@ export class LocalGeminiMcpServer {
       }
       const code = randomBytes(24).toString("base64url");
       this.pendingCodes.set(code, {
-        redirectUri: approval.redirectUri,
-        challenge: approval.challenge,
+        redirectUri: approval.u,
+        challenge: approval.c,
         expiresAt: Date.now() + CODE_TTL_MS,
       });
       this.notifyStateChange();
 
-      const target = new URL(approval.redirectUri);
+      const target = new URL(approval.u);
       target.searchParams.set("code", code);
-      if (approval.state) target.searchParams.set("state", approval.state);
-      res.writeHead(302, { location: target.toString(), "cache-control": "no-store" });
+      if (approval.s) target.searchParams.set("state", approval.s);
+      const location = target.toString();
+      this.completedApprovals.set(approval.n, {
+        location,
+        code,
+        submittedCodeHash: sha256Hex(normalizedSubmitted),
+        expiresAt: Date.now() + APPROVAL_RETRY_WINDOW_MS,
+      });
+      res.writeHead(302, { location, "cache-control": "no-store" });
       res.end();
       return;
     }
@@ -641,11 +806,13 @@ export class LocalGeminiMcpServer {
 
       const id = rpc.id ?? null;
       if (rpc.method === "initialize") {
+        const requestedVersion = typeof rpc.params?.protocolVersion === "string" ? rpc.params.protocolVersion : "";
+        const protocolVersion = SUPPORTED_MCP_VERSIONS.has(requestedVersion) ? requestedVersion : MCP_PROTOCOL_VERSION;
         sendJson(res, 200, {
           jsonrpc: "2.0",
           id,
           result: {
-            protocolVersion: MCP_PROTOCOL_VERSION,
+            protocolVersion,
             capabilities: { tools: {} },
             serverInfo: { name: "orbis-local-mcp", version: "1.0.0" },
           },
