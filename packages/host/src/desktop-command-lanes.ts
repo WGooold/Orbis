@@ -8,16 +8,17 @@
  * - `lifecycle`（start / pair / cancelPair）：彼此有序，不等只读的后台命令。
  * - `background`（detect / state.* / provider.check / provider.models）：只读或自带互斥，彼此有序，不等连接。
  * - `agySetup`：Host 私有的凭据验证／应用串行，与普通 Agent 操作和连接独立。
+ * - `geminiMcp`：Gemini 网页端 MCP 开关、配对码重置与撤销独立串行，不等 25 s 的 Agent 检测，也不阻塞中继连接。
  * - `githubStar`：GitHub CLI 检测与一键点 Star 独立串行，既不等 25 s 的 Agent 检测，也不阻塞中继连接。
  * - `preempt`（stop / shutdown）：用户要立刻停下，不等在途的 start；在途 start 由运行时自己作废并收尾。
  *   shutdown 仍等后台命令写完它们的文件（例如终端 pi 命令、Codex shim）再退出进程。
  * - 其余全部是 `exclusive`：等连接和后台通道结束，之后的命令也都等它。暂停—改动—恢复
  *   （HOST-LIVE-01）因此仍按 stop → 改动 → start 的顺序执行。
  */
-export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "install" | "agySetup" | "resources" | "usage" | "githubStar" | "preempt";
+export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "install" | "agySetup" | "geminiMcp" | "resources" | "usage" | "githubStar" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
-const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "bot.read"]);
+const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "bot.read", "geminiMcp.status"]);
 const INSTALL = new Set(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"]);
 const RESOURCES = new Set(["resources.read", "resources.action"]);
 const USAGE = new Set(["usage.read", "usage.sync"]);
@@ -28,6 +29,7 @@ export function desktopCommandLane(method: string): DesktopCommandLane {
   if (method.startsWith("github.star.")) return "githubStar";
   if (LIFECYCLE.has(method)) return "lifecycle";
   if (BACKGROUND.has(method)) return "background";
+  if (method.startsWith("geminiMcp.")) return "geminiMcp";
   if (INSTALL.has(method)) return "install";
   if (RESOURCES.has(method)) return "resources";
   if (USAGE.has(method)) return "usage";
@@ -42,6 +44,7 @@ export class DesktopCommandLanes {
   #background: Promise<void> = Promise.resolve();
   #install: Promise<void> = Promise.resolve();
   #agySetup: Promise<void> = Promise.resolve();
+  #geminiMcp: Promise<void> = Promise.resolve();
   #resources: Promise<void> = Promise.resolve();
   #usage: Promise<void> = Promise.resolve();
   #githubStar: Promise<void> = Promise.resolve();
@@ -74,6 +77,11 @@ export class DesktopCommandLanes {
         this.#agySetup = done;
         return done;
       }
+      case "geminiMcp": {
+        const done = Promise.all([this.#exclusive, this.#geminiMcp]).then(run);
+        this.#geminiMcp = done;
+        return done;
+      }
       case "resources": {
         // 2s resource snapshots and process termination run on their own lane so
         // they neither wait behind a 25s Agent detect nor delay start/pair.
@@ -97,7 +105,7 @@ export class DesktopCommandLanes {
         // 只等独占命令落定，不等在途连接或后台 Agent 下载；退出还要等安装收尾与后台命令写完文件。
         // 之后的 start 要等这次暂停结束，后面的独占命令也一样。
         const before = method === "shutdown"
-          ? Promise.all([this.#exclusive, this.#install, this.#background, this.#agySetup, this.#resources, this.#usage, this.#githubStar])
+          ? Promise.all([this.#exclusive, this.#install, this.#background, this.#agySetup, this.#geminiMcp, this.#resources, this.#usage, this.#githubStar])
           : this.#exclusive;
         const done = before.then(run);
         this.#lifecycle = Promise.all([this.#lifecycle, done]).then(() => undefined);
@@ -113,6 +121,6 @@ export class DesktopCommandLanes {
 
   /** 等到此刻已排入的所有命令都结束（含后台、安装与连接通道）。 */
   async drain(): Promise<void> {
-    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#install, this.#agySetup, this.#resources, this.#usage, this.#githubStar]);
+    await Promise.all([this.#exclusive, this.#lifecycle, this.#background, this.#install, this.#agySetup, this.#geminiMcp, this.#resources, this.#usage, this.#githubStar]);
   }
 }

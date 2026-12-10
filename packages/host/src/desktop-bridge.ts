@@ -177,6 +177,10 @@ input.on("line", line => {
         case "bot.item.dismiss": result = await runtime.dismissBotItem(p); break;
         case "github.star.check": result = await runtime.checkGitHubStar(); break;
         case "github.star.put": result = await runtime.starGitHubRepo(); break;
+        case "geminiMcp.status": result = runtime.geminiMcpStatus(); break;
+        case "geminiMcp.setEnabled": result = await runtime.setGeminiMcpEnabled(p.enabled === true); break;
+        case "geminiMcp.regeneratePairingCode": result = await runtime.regenerateGeminiMcpPairingCode(); break;
+        case "geminiMcp.revokeGrants": result = await runtime.revokeGeminiMcpGrants(); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }

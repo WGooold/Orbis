@@ -5,6 +5,7 @@ import { orbisEnvironment } from "@orbis/protocol";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { qaRelayOptions } from "./qa-config.js";
+import type { AcmeExternalBinding } from "./mcp-broker.js";
 
 async function productionRelay() {
 const port = Number(process.env.PORT ?? 8787);
@@ -37,6 +38,48 @@ const registration = await RegistrationAuthority.create({
   ...(sendMail === undefined ? {} : { sendMail }),
 });
 
+const mcpDomainsRaw = (process.env.ORBIS_MCP_DOMAINS ?? "").split(",").map((d) => d.trim()).filter(Boolean);
+const mcpSniPort = process.env.ORBIS_MCP_SNI_PORT ? Number(process.env.ORBIS_MCP_SNI_PORT) : 8444;
+const mcpPublicPort = process.env.ORBIS_MCP_PUBLIC_PORT ? Number(process.env.ORBIS_MCP_PUBLIC_PORT) : 443;
+const mcpAcmeDirectory = process.env.ORBIS_MCP_ACME_DIRECTORY?.trim() || undefined;
+const mcpAuthVerifyUrl = process.env.ORBIS_MCP_AUTH_VERIFY_URL?.trim() || undefined;
+const mcpVerifySecret = process.env.ORBIS_MCP_VERIFY_SECRET?.trim() || undefined;
+const mcpEabKid = process.env.ORBIS_MCP_EAB_KID?.trim() || undefined;
+const mcpEabHmacKey = process.env.ORBIS_MCP_EAB_HMAC_KEY?.trim() || undefined;
+const mcpEabProviderUrl = process.env.ORBIS_MCP_EAB_PROVIDER_URL?.trim() || undefined;
+const mcpEabBearerToken = process.env.ORBIS_MCP_EAB_PROVIDER_TOKEN?.trim() || undefined;
+
+const requestMcpEabBinding: (() => Promise<AcmeExternalBinding>) | undefined = mcpEabProviderUrl
+  ? async (): Promise<AcmeExternalBinding> => {
+      const res = await fetch(mcpEabProviderUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(mcpEabBearerToken ? { authorization: `Bearer ${mcpEabBearerToken}` } : {}),
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) throw new Error(`eab_provider_http_${res.status}`);
+      const payload = await res.json() as { id?: unknown; secret?: unknown; directoryUrl?: unknown };
+      if (typeof payload.id !== "string" || typeof payload.secret !== "string" || !payload.id || !payload.secret) {
+        throw new Error("eab_provider_invalid_payload");
+      }
+      return {
+        id: payload.id,
+        secret: payload.secret,
+        directoryUrl: typeof payload.directoryUrl === "string" && payload.directoryUrl
+          ? payload.directoryUrl
+          : (mcpAcmeDirectory ?? "https://dv.acme-v02.api.pki.goog/directory"),
+      };
+    }
+  : (mcpEabKid && mcpEabHmacKey
+      ? async (): Promise<AcmeExternalBinding> => ({
+          id: mcpEabKid,
+          secret: mcpEabHmacKey,
+          directoryUrl: mcpAcmeDirectory ?? "https://acme.zerossl.com/v2/DV90",
+        })
+      : undefined);
+
 return createRelayServer({
   ...(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND === undefined ? {} : { bulkBytesPerSecond: Number(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND) }),
   // 隔离 QA 环境希望配对码长期有效；默认仍是 5 分钟。
@@ -56,6 +99,19 @@ return createRelayServer({
   // 与 CI 归档的 Windows 下载不是同一个目录。
   ...(process.env.ORBIS_ANDROID_DOWNLOADS_DIR ? { androidDownloadsDir: process.env.ORBIS_ANDROID_DOWNLOADS_DIR } : {}),
   ...(process.env.ORBIS_RELEASE_COMMIT ? { buildCommit: process.env.ORBIS_RELEASE_COMMIT } : {}),
+  ...(mcpDomainsRaw.length > 0 ? {
+    mcp: {
+      domains: mcpDomainsRaw,
+      sniPort: mcpSniPort,
+      sniHost: process.env.ORBIS_MCP_SNI_HOST ?? "0.0.0.0",
+      publicPort: mcpPublicPort,
+      ...(process.env.ORBIS_MCP_PROXY_PROTOCOL === "1" ? { trustProxyProtocol: true } : {}),
+      ...(mcpAcmeDirectory ? { acmeDirectoryUrl: mcpAcmeDirectory } : {}),
+      ...(requestMcpEabBinding ? { requestBinding: requestMcpEabBinding } : {}),
+    },
+  } : {}),
+  ...(mcpAuthVerifyUrl ? { mcpAuthVerifyUrl } : {}),
+  ...(mcpVerifySecret ? { mcpVerifySecret } : {}),
   stateFile,
 });
 }

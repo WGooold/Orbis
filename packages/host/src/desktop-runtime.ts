@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, writeFile, rename, rm, stat } from "node:fs/promises";
 import { Socket } from "node:net";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import path, { join, delimiter, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -96,6 +96,7 @@ import { ProviderUsageCache, type UsageSnapshot } from "./provider-usage-cache.j
 import { usageTemplate } from "./provider-usage-templates.js";
 import { agentCommandForEntry, agentInvocation, agentPowerShellScript, findExternalAgentEntries, isAgentForwarder, resolveAgentPackage } from "./agent-command.js";
 import type { DesktopQaConfiguration } from "./desktop-qa.js";
+import { GeminiMcpService, type GeminiMcpStatus } from "./gemini-mcp/service.js";
 
 const execute = promisify(execFile);
 
@@ -130,6 +131,7 @@ export type DesktopSettings = {
   /** 安装 / 首次打开 Host 时自动登记 Claude Code 插件；保留用户明确关闭的设置。 */
   claudeIntegrationEnabled?: boolean;
   lanPort?: number;
+  geminiMcpEnabled?: boolean;
 };
 export type DesktopEvent = { event: string; [key: string]: unknown };
 type DesktopCliKind = "pi" | "codex" | "dsh" | "claude" | "hermes";
@@ -251,6 +253,9 @@ export class DesktopRuntime {
   readonly #extensions: ExtensionManager;
   readonly #bot: BotManager;
   readonly #tokenUsage: TokenUsageStore;
+  readonly #geminiMcp: GeminiMcpService;
+  #hostId = "";
+  #hostName = "";
   #legacyDshEnabled = false;
   #legacyCodexEnabled = false;
   #legacyPiEnabled = false;
@@ -335,6 +340,44 @@ export class DesktopRuntime {
       this.#emit({ event: "providerUsageChanged", kind: profile.kind, providerId: profile.id, usage });
       void this.#service?.refreshProviderFacts();
     }, undefined, undefined, profile => this.#providerCurrent(profile.kind));
+    this.#geminiMcp = new GeminiMcpService({
+      dataDir: join(this.#stateDir, "gemini-mcp"),
+      getHostName: () => this.#hostName || hostname(),
+      getRelayAuth: () => {
+        const settings = this.#desired;
+        if (!settings?.relayUrl || !settings?.credential || !this.#hostId) return null;
+        let mcpRelayUrl = process.env.ORBIS_MCP_RELAY_URL?.trim() || undefined;
+        if (!mcpRelayUrl) {
+          try {
+            const host = new URL(settings.relayUrl).hostname.toLowerCase();
+            if (host === "orbising.com" || host === "www.orbising.com") {
+              mcpRelayUrl = "https://mcp.orbising.com";
+            }
+          } catch {
+            // ignore malformed relayUrl
+          }
+        }
+        return {
+          relayUrl: settings.relayUrl,
+          ...(mcpRelayUrl ? { mcpRelayUrl } : {}),
+          hostId: this.#hostId,
+          credential: settings.credential,
+        };
+      },
+      ...(process.env.ORBIS_MCP_CUSTOM_DOMAIN ? { customDomain: process.env.ORBIS_MCP_CUSTOM_DOMAIN } : {}),
+      ...(process.env.ORBIS_MCP_CRT_SH_URL || process.env.ORBIS_MCP_CT_DISABLED === "1"
+        ? {
+            ctMonitor: {
+              enabled: process.env.ORBIS_MCP_CT_DISABLED !== "1",
+              ...(process.env.ORBIS_MCP_CRT_SH_URL ? { crtShBaseUrl: process.env.ORBIS_MCP_CRT_SH_URL } : {}),
+              ...(process.env.ORBIS_MCP_CT_INTERVAL_MS ? { intervalMs: Number(process.env.ORBIS_MCP_CT_INTERVAL_MS) } : {}),
+            },
+          }
+        : {}),
+      onStatusChange: status => {
+        this.#emit({ event: "geminiMcp", status });
+      },
+    });
   }
 
   async initialize(settings: Pick<DesktopSettings, "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
@@ -362,6 +405,8 @@ export class DesktopRuntime {
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
+    this.#hostId = identity.hostId;
+    this.#hostName = identity.hostName;
     this.#poll = setInterval(() => this.status(), 2_000);
     this.#poll.unref();
     this.#usage.start();
@@ -376,6 +421,7 @@ export class DesktopRuntime {
       ...(this.#qa ? {} : { openClaw: await readOpenClawDesktopSettings(this.#stateDir) }),
       ...(this.#qa ? {} : { hermesRemote: await readHermesRemoteGatewaySettings(this.#stateDir) }),
       appDownloadQr: await QRCode.toDataURL(APP_DOWNLOAD_URL, { width: 320, margin: 2 }),
+      geminiMcp: this.#geminiMcp.getStatus(),
       iosAppDownloadQr: await QRCode.toDataURL(IOS_APP_DOWNLOAD_URL, { width: 320, margin: 2 }) };
   }
 
@@ -1037,9 +1083,42 @@ export class DesktopRuntime {
     await this.#environment(settings);
     this.#claudeIntegrationPreference = settings;
     if (generation !== this.#lifecycleGeneration) return;
+    if (!this.#hostId || !this.#hostName) {
+      const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
+      this.#hostId = identity.hostId;
+      this.#hostName = identity.hostName;
+    }
     this.#desired = settings;
     this.#attempt = 0;
     await this.#connect();
+    if (!this.#qa && settings.geminiMcpEnabled === true && this.#desired === settings) {
+      void this.#geminiMcp.setEnabled(true).catch(error => this.log(`Gemini MCP 启动失败：${error instanceof Error ? error.message : String(error)}`));
+    }
+  }
+
+  geminiMcpStatus(): GeminiMcpStatus {
+    return this.#geminiMcp.getStatus();
+  }
+
+  async setGeminiMcpEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
+    if (this.#qa) return this.#geminiMcp.getStatus();
+    if (enabled && (!this.#hostId || !this.#hostName)) {
+      const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
+      this.#hostId = identity.hostId;
+      this.#hostName = identity.hostName;
+    }
+    if (this.#desired) this.#desired.geminiMcpEnabled = enabled;
+    return await this.#geminiMcp.setEnabled(enabled);
+  }
+
+  async regenerateGeminiMcpPairingCode(): Promise<GeminiMcpStatus> {
+    if (this.#qa) return this.#geminiMcp.getStatus();
+    return await this.#geminiMcp.regeneratePairingCode();
+  }
+
+  async revokeGeminiMcpGrants(): Promise<GeminiMcpStatus> {
+    if (this.#qa) return this.#geminiMcp.getStatus();
+    return await this.#geminiMcp.revokeAllGrants();
   }
 
   async #checkExistingHost(): Promise<void> {
@@ -1775,6 +1854,7 @@ export class DesktopRuntime {
     stored.hostName = name.trim();
     await writeFile(`${path}.tmp`, JSON.stringify(stored, null, 2), { mode: 0o600 });
     await rename(`${path}.tmp`, path);
+    this.#hostName = name.trim();
   }
 
   /**
@@ -2519,6 +2599,7 @@ export class DesktopRuntime {
     this.#lifecycleGeneration += 1;
     this.#desired = undefined;
     if (this.#retry) clearTimeout(this.#retry);
+    await this.#geminiMcp.stop().catch(() => {});
     await this.#dispose();
     this.#emit({ event: "state", state: "stopped" });
   }

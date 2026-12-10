@@ -1,0 +1,909 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { arch, homedir, hostname as osHostname, platform, release, userInfo } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
+import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "../login-shell-env.js";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_CMD_TIMEOUT_MS = 120_000;
+const MAX_CMD_TIMEOUT_MS = 3_600_000;
+const DEFAULT_CMD_YIELD_MS = 15_000;
+const MAX_CMD_YIELD_MS = 55_000;
+const MAX_OUTPUT_BYTES = 1024 * 1024;
+const MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_RETAINED_JOBS = 48;
+const JOB_RETENTION_TTL_MS = 30 * 60_000;
+
+const IGNORED_SEARCH_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  "target",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  ".gradle",
+  "Pods",
+  "DerivedData",
+]);
+
+export const MCP_TOOL_DEFINITIONS = [
+  {
+    name: "run_command",
+    description:
+      "Execute a shell command on the local machine. Fast commands return immediately; commands still running after yield_ms continue in the background and return a jobId to poll or cancel via command_job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Shell command to execute" },
+        cwd: { type: "string", description: "Working directory (defaults to user home directory)" },
+        timeout_ms: { type: "number", description: "Total execution timeout in ms (default 120000, max 3600000)" },
+        yield_ms: { type: "number", description: "Max inline wait before returning jobId for polling (default 15000, max 55000)" },
+        idempotency_key: { type: "string", description: "Optional key to deduplicate retried command submissions" },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "command_job",
+    description: "Poll, wait on, or cancel a running or completed background command started by run_command.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Job ID returned by run_command" },
+        action: { type: "string", enum: ["poll", "wait", "cancel"], description: "Operation to perform (default wait)" },
+        wait_ms: { type: "number", description: "Milliseconds to wait when action=wait (default 10000, max 30000)" },
+        stdout_offset: { type: "number", description: "Optional character offset for incremental stdout reading" },
+        stderr_offset: { type: "number", description: "Optional character offset for incremental stderr reading" },
+        output_offset: { type: "number", description: "Legacy alias for stdout_offset" },
+      },
+      required: ["job_id"],
+    },
+  },
+  {
+    name: "read_file",
+    description:
+      "Read a file from the local filesystem with optional 1-indexed line slicing and SHA-256 fingerprint metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute or ~-prefixed file path" },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "Output encoding (default utf8)" },
+        start_line: { type: "number", description: "Optional 1-indexed start line for utf8 text" },
+        end_line: { type: "number", description: "Optional 1-indexed inclusive end line for utf8 text" },
+        include_metadata: { type: "boolean", description: "When true, wraps text in JSON including sha256, total_lines, and truncated" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "edit_file",
+    description:
+      "Apply surgical, non-overlapping old_text -> new_text replacements to an existing file with optional expected_sha256 conflict validation and atomic write.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute or ~-prefixed file path" },
+        edits: {
+          type: "array",
+          description: "Ordered list of unique non-overlapping replacements",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string" },
+              new_text: { type: "string" },
+            },
+            required: ["old_text", "new_text"],
+          },
+        },
+        expected_sha256: { type: "string", description: "Optional 64-hex SHA-256 of the file before editing" },
+        dry_run: { type: "boolean", description: "Validate matches without modifying disk" },
+      },
+      required: ["path", "edits"],
+    },
+  },
+  {
+    name: "write_file",
+    description:
+      "Atomically create or overwrite a file on the local filesystem (auto-creates parent directories, supports optional expected_sha256 or 'new').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute or ~-prefixed file path" },
+        content: { type: "string", description: "File content to write" },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "Input encoding (default utf8)" },
+        expected_sha256: { type: "string", description: "Optional 'new' or 64-hex SHA-256 conflict guard" },
+      },
+      required: ["path", "content"],
+    },
+  },
+  {
+    name: "list_directory",
+    description: "List files and subdirectories in any local directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Directory path (defaults to user home directory)" },
+      },
+    },
+  },
+  {
+    name: "search_files",
+    description:
+      "Search for files by filename substring and/or grep file contents (regex or substring), automatically skipping heavy build/cache directories.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Root directory to search (defaults to user home directory)" },
+        query: { type: "string", description: "Optional case-insensitive filename substring filter" },
+        content_pattern: { type: "string", description: "Optional regex or text pattern to search inside UTF-8 files" },
+        max_results: { type: "number", description: "Maximum results to return (default 100, max 1000)" },
+      },
+    },
+  },
+  {
+    name: "system_info",
+    description: "Return local machine OS, architecture, hostname, user, and home directory.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+] as const;
+
+let environmentAdoptedPromise: Promise<void> | undefined;
+
+function ensureShellEnvironmentAdopted(): Promise<void> {
+  if (!environmentAdoptedPromise) {
+    environmentAdoptedPromise = (async () => {
+      if (process.platform === "darwin") {
+        await adoptLoginShellEnvironment().catch(() => false);
+      } else if (process.platform === "win32") {
+        await adoptWindowsEnvironment().catch(() => false);
+      }
+    })();
+  }
+  return environmentAdoptedPromise;
+}
+
+function expandHome(inputPath?: string): string {
+  if (!inputPath || inputPath.trim() === "") return homedir();
+  const trimmed = inputPath.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return resolve(trimmed);
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+async function atomicWriteBuffer(target: string, data: Buffer): Promise<void> {
+  let existingMode: number | undefined;
+  try {
+    existingMode = (await stat(target)).mode & 0o777;
+  } catch {
+    // Target does not exist yet.
+  }
+  await mkdir(dirname(target), { recursive: true });
+  const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.orbis-mcp.tmp`;
+  try {
+    await writeFile(tmp, data, existingMode !== undefined ? { mode: existingMode } : undefined);
+    if (existingMode !== undefined) {
+      await chmod(tmp, existingMode).catch(() => {});
+    }
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function killProcessTree(child: ChildProcess): Promise<void> {
+  const pid = child.pid;
+  if (!pid) return;
+  if (process.platform === "win32") {
+    await execFileAsync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }).catch(() => {});
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try { child.kill("SIGTERM"); } catch { /* already exited */ }
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try { child.kill("SIGKILL"); } catch { /* already exited */ }
+  }
+}
+
+interface CommandJobRecord {
+  readonly jobId: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly child: ChildProcess;
+  readonly startedAt: number;
+  finishedAt?: number;
+  running: boolean;
+  timedOut: boolean;
+  cancelled: boolean;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  outBytes: number;
+  errBytes: number;
+  readonly waiters: Set<() => void>;
+  timer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+const commandJobs = new Map<string, CommandJobRecord>();
+const idempotencyJobs = new Map<string, string>();
+
+function pruneFinishedJobs(): void {
+  const now = Date.now();
+  for (const [id, job] of commandJobs) {
+    if (!job.running && job.finishedAt && now - job.finishedAt > JOB_RETENTION_TTL_MS) {
+      commandJobs.delete(id);
+    }
+  }
+  while (commandJobs.size > MAX_RETAINED_JOBS) {
+    const finishedEntry = [...commandJobs.entries()].find(([, j]) => !j.running);
+    if (!finishedEntry) break;
+    commandJobs.delete(finishedEntry[0]);
+  }
+}
+
+/**
+ * Terminates all in-flight MCP shell command trees (invoked when Gemini MCP is
+ * disabled or a CT compromise alert disconnects the tunnel).
+ */
+export async function terminateAllMcpCommands(): Promise<void> {
+  const running = [...commandJobs.values()].filter((j) => j.running);
+  await Promise.all(running.map(async (job) => {
+    job.cancelled = true;
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = undefined;
+    }
+    await killProcessTree(job.child);
+  }));
+}
+
+function formatJobSnapshot(
+  job: CommandJobRecord,
+  offsets?: { stdoutOffset?: number; stderrOffset?: number },
+) {
+  const safeStdoutOffset = Math.max(0, Math.floor(offsets?.stdoutOffset ?? 0));
+  const safeStderrOffset = Math.max(0, Math.floor(offsets?.stderrOffset ?? 0));
+  const stdoutSlice = safeStdoutOffset > 0 ? job.stdout.slice(safeStdoutOffset) : job.stdout;
+  const stderrSlice = safeStderrOffset > 0 ? job.stderr.slice(safeStderrOffset) : job.stderr;
+  return {
+    jobId: job.jobId,
+    status: job.running ? "running" : job.cancelled ? "cancelled" : job.timedOut ? "timed_out" : "completed",
+    running: job.running,
+    exitCode: job.exitCode,
+    signal: job.signal,
+    stdout: stdoutSlice,
+    stderr: stderrSlice,
+    nextStdoutOffset: job.stdout.length,
+    nextStderrOffset: job.stderr.length,
+    nextOffset: job.stdout.length,
+    timedOut: job.timedOut,
+    cancelled: job.cancelled,
+  };
+}
+
+function waitForJob(job: CommandJobRecord, waitMs: number): Promise<void> {
+  if (!job.running || waitMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolveWait) => {
+    const onDone = () => {
+      clearTimeout(t);
+      job.waiters.delete(onDone);
+      resolveWait();
+    };
+    const t = setTimeout(() => {
+      job.waiters.delete(onDone);
+      resolveWait();
+    }, waitMs);
+    t.unref?.();
+    job.waiters.add(onDone);
+  });
+}
+
+async function startOrReuseCommandJob(opts: {
+  command: string;
+  cwd: string;
+  timeoutMs: number;
+  yieldMs: number;
+  idempotencyKey?: string;
+}): Promise<ReturnType<typeof formatJobSnapshot>> {
+  await ensureShellEnvironmentAdopted();
+  pruneFinishedJobs();
+
+  if (opts.idempotencyKey) {
+    const existingId = idempotencyJobs.get(opts.idempotencyKey);
+    const existing = existingId ? commandJobs.get(existingId) : undefined;
+    if (existing) {
+      await waitForJob(existing, opts.yieldMs);
+      return formatJobSnapshot(existing);
+    }
+  }
+
+  const jobId = `job_${randomBytes(8).toString("hex")}`;
+  const isPosix = process.platform !== "win32";
+  const child = spawn(opts.command, {
+    cwd: opts.cwd,
+    env: process.env,
+    shell: true,
+    detached: isPosix,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const job: CommandJobRecord = {
+    jobId,
+    command: opts.command,
+    cwd: opts.cwd,
+    child,
+    startedAt: Date.now(),
+    running: true,
+    timedOut: false,
+    cancelled: false,
+    exitCode: null,
+    signal: null,
+    stdout: "",
+    stderr: "",
+    outBytes: 0,
+    errBytes: 0,
+    waiters: new Set(),
+  };
+
+  commandJobs.set(jobId, job);
+  if (opts.idempotencyKey) {
+    if (idempotencyJobs.size >= 256) {
+      const oldest = idempotencyJobs.keys().next().value;
+      if (oldest) idempotencyJobs.delete(oldest);
+    }
+    idempotencyJobs.set(opts.idempotencyKey, jobId);
+  }
+
+  const clampedTimeout = Math.min(Math.max(opts.timeoutMs, 1_000), MAX_CMD_TIMEOUT_MS);
+  job.timer = setTimeout(() => {
+    if (!job.running) return;
+    job.timedOut = true;
+    void killProcessTree(child);
+  }, clampedTimeout);
+  job.timer.unref?.();
+
+  const outDecoder = new StringDecoder("utf8");
+  const errDecoder = new StringDecoder("utf8");
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (job.outBytes < MAX_OUTPUT_BYTES) {
+      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - job.outBytes);
+      job.stdout += outDecoder.write(slice);
+      job.outBytes += slice.length;
+    }
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (job.errBytes < MAX_OUTPUT_BYTES) {
+      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - job.errBytes);
+      job.stderr += errDecoder.write(slice);
+      job.errBytes += slice.length;
+    }
+  });
+
+  const settleJob = (exitCode: number | null, signal: NodeJS.Signals | null, spawnErr?: Error) => {
+    if (!job.running) return;
+    if (job.timer) {
+      clearTimeout(job.timer);
+      job.timer = undefined;
+    }
+    job.stdout += outDecoder.end();
+    job.stderr += errDecoder.end();
+    job.running = false;
+    job.finishedAt = Date.now();
+    job.exitCode = exitCode;
+    job.signal = signal;
+    if (spawnErr) {
+      job.stderr = job.stderr ? `${job.stderr}\n${spawnErr.message}` : spawnErr.message;
+      if (job.exitCode === null) job.exitCode = 1;
+    }
+    for (const waiter of [...job.waiters]) waiter();
+    job.waiters.clear();
+  };
+
+  child.once("error", (err) => settleJob(1, null, err));
+  child.once("close", (code, sig) => settleJob(code, sig));
+
+  const clampedYield = Math.min(Math.max(opts.yieldMs, 50), MAX_CMD_YIELD_MS);
+  await waitForJob(job, clampedYield);
+  return formatJobSnapshot(job);
+}
+
+async function readLinesStreamed(
+  target: string,
+  startLine: number,
+  endLine: number,
+): Promise<{ text: string; totalLines: number; truncated: boolean; sha256?: string }> {
+  const info = await stat(target);
+  const hash = info.size <= 32 * 1024 * 1024 ? createHash("sha256") : undefined;
+  const selected: string[] = [];
+  let selectedChars = 0;
+  let truncated = false;
+  let lineNo = 0;
+  let remainder = "";
+
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const decoder = new StringDecoder("utf8");
+    const stream = createReadStream(target, { highWaterMark: 64 * 1024 });
+    stream.on("data", (rawChunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      hash?.update(buf);
+      remainder += decoder.write(buf);
+      let nlIndex = remainder.indexOf("\n");
+      while (nlIndex !== -1) {
+        lineNo += 1;
+        const line = remainder.slice(0, nlIndex);
+        remainder = remainder.slice(nlIndex + 1);
+        if (lineNo >= startLine && lineNo <= endLine) {
+          if (selectedChars + line.length <= MAX_FULL_READ_BYTES) {
+            selected.push(line);
+            selectedChars += line.length + 1;
+          } else {
+            truncated = true;
+          }
+        }
+        if (!hash && lineNo > endLine) {
+          stream.destroy();
+          resolveStream();
+          return;
+        }
+        nlIndex = remainder.indexOf("\n");
+      }
+    });
+    stream.once("error", rejectStream);
+    stream.once("end", () => {
+      remainder += decoder.end();
+      if (remainder.length > 0 || lineNo === 0) {
+        lineNo += 1;
+        if (lineNo >= startLine && lineNo <= endLine) {
+          if (selectedChars + remainder.length <= MAX_FULL_READ_BYTES) {
+            selected.push(remainder);
+          } else {
+            truncated = true;
+          }
+        }
+      }
+      resolveStream();
+    });
+    stream.once("close", () => resolveStream());
+  });
+
+  return {
+    text: selected.join("\n"),
+    totalLines: lineNo,
+    truncated,
+    ...(hash ? { sha256: hash.digest("hex") } : {}),
+  };
+}
+
+interface ContentMatch {
+  path: string;
+  line: number;
+  preview: string;
+}
+
+async function searchFilesAndContents(opts: {
+  root: string;
+  query?: string;
+  contentPattern?: string;
+  maxResults: number;
+}): Promise<{ matches: string[]; contentMatches?: ContentMatch[] }> {
+  const needle = opts.query?.trim().toLowerCase() || "";
+  const hasContentPattern = Boolean(opts.contentPattern && opts.contentPattern.trim().length > 0);
+  let regex: RegExp | undefined;
+  if (hasContentPattern) {
+    try {
+      regex = new RegExp(opts.contentPattern!, "u");
+    } catch {
+      const escaped = opts.contentPattern!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      regex = new RegExp(escaped, "iu");
+    }
+  }
+
+  const matches: string[] = [];
+  const contentMatches: ContentMatch[] = [];
+  const queue: string[] = [opts.root];
+
+  while (
+    queue.length > 0 &&
+    matches.length < opts.maxResults &&
+    contentMatches.length < opts.maxResults
+  ) {
+    const dir = queue.shift()!;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (matches.length >= opts.maxResults && contentMatches.length >= opts.maxResults) break;
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!IGNORED_SEARCH_DIRS.has(entry.name)) {
+          queue.push(fullPath);
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const nameMatches = !needle || entry.name.toLowerCase().includes(needle);
+      if (!nameMatches) continue;
+
+      if (!regex) {
+        matches.push(fullPath);
+        continue;
+      }
+
+      try {
+        const info = await stat(fullPath);
+        if (info.size === 0 || info.size > MAX_GREP_FILE_BYTES) continue;
+        const buf = await readFile(fullPath);
+        // Skip binary files containing NUL bytes in the initial prefix.
+        if (buf.subarray(0, Math.min(buf.length, 4096)).includes(0)) continue;
+        const lines = buf.toString("utf8").split("\n");
+        let fileAdded = false;
+        for (let idx = 0; idx < lines.length && contentMatches.length < opts.maxResults; idx++) {
+          const lineText = lines[idx]!;
+          regex.lastIndex = 0;
+          if (regex.test(lineText)) {
+            if (!fileAdded) {
+              matches.push(fullPath);
+              fileAdded = true;
+            }
+            contentMatches.push({
+              path: fullPath,
+              line: idx + 1,
+              preview: lineText.slice(0, 240),
+            });
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return hasContentPattern ? { matches, contentMatches } : { matches };
+}
+
+export async function executeLocalMcpTool(
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ content: Array<{ type: "text"; text: string }>; _meta?: Record<string, unknown>; isError?: boolean }> {
+  try {
+    if (name === "run_command") {
+      const command = typeof args.command === "string" ? args.command : "";
+      if (!command.trim()) throw new Error("command is required");
+      const cwd = expandHome(typeof args.cwd === "string" ? args.cwd : undefined);
+      const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : DEFAULT_CMD_TIMEOUT_MS;
+      const yieldMs = typeof args.yield_ms === "number" ? args.yield_ms : DEFAULT_CMD_YIELD_MS;
+      const idempotencyKey = typeof args.idempotency_key === "string" && args.idempotency_key.trim()
+        ? args.idempotency_key.trim()
+        : undefined;
+      const snapshot = await startOrReuseCommandJob({
+        command,
+        cwd,
+        timeoutMs,
+        yieldMs,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+      });
+      const failed = !snapshot.running && (snapshot.exitCode !== 0 || snapshot.timedOut || snapshot.cancelled);
+      return {
+        content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }],
+        ...(failed ? { isError: true } : {}),
+      };
+    }
+
+    if (name === "command_job") {
+      const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+      if (!jobId) throw new Error("job_id is required");
+      const job = commandJobs.get(jobId);
+      if (!job) throw new Error(`Unknown or expired job_id: ${jobId}`);
+      const action = args.action === "poll" || args.action === "cancel" ? args.action : "wait";
+      const stdoutOffset = typeof args.stdout_offset === "number"
+        ? args.stdout_offset
+        : (typeof args.output_offset === "number" ? args.output_offset : 0);
+      const stderrOffset = typeof args.stderr_offset === "number" ? args.stderr_offset : 0;
+
+      if (action === "cancel") {
+        if (job.running) {
+          job.cancelled = true;
+          if (job.timer) {
+            clearTimeout(job.timer);
+            job.timer = undefined;
+          }
+          await killProcessTree(job.child);
+          await waitForJob(job, 1_500);
+        }
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify(formatJobSnapshot(job, { stdoutOffset, stderrOffset }), null, 2),
+          }],
+        };
+      }
+
+      if (action === "wait" && job.running) {
+        const waitMs = Math.min(Math.max(typeof args.wait_ms === "number" ? args.wait_ms : 10_000, 50), 30_000);
+        await waitForJob(job, waitMs);
+      }
+
+      const snapshot = formatJobSnapshot(job, { stdoutOffset, stderrOffset });
+      const failed = !snapshot.running && (snapshot.exitCode !== 0 || snapshot.timedOut || snapshot.cancelled);
+      return {
+        content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }],
+        ...(failed ? { isError: true } : {}),
+      };
+    }
+
+    if (name === "read_file") {
+      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const encoding = args.encoding === "base64" ? "base64" : "utf8";
+      const includeMetadata = args.include_metadata === true;
+      const hasLineSlice = typeof args.start_line === "number" || typeof args.end_line === "number";
+      const info = await stat(target);
+
+      if (encoding === "base64") {
+        if (info.size > MAX_FULL_READ_BYTES) {
+          throw new Error(`File size (${info.size} bytes) exceeds 8 MiB single-read cap`);
+        }
+        const buf = await readFile(target);
+        const sha256 = sha256Buffer(buf);
+        return {
+          content: [{ type: "text", text: buf.toString("base64") }],
+          _meta: { sha256, bytes: buf.length },
+        };
+      }
+
+      if (hasLineSlice || info.size > MAX_FULL_READ_BYTES) {
+        const start = Math.max(1, Math.floor(typeof args.start_line === "number" ? args.start_line : 1));
+        const end = typeof args.end_line === "number"
+          ? Math.max(start, Math.floor(args.end_line))
+          : start + 1999;
+        const streamed = await readLinesStreamed(target, start, end);
+        const meta = {
+          path: target,
+          ...(streamed.sha256 ? { sha256: streamed.sha256 } : {}),
+          total_lines: streamed.totalLines,
+          start_line: start,
+          end_line: Math.min(end, streamed.totalLines),
+          bytes: info.size,
+          truncated: streamed.truncated || info.size > MAX_FULL_READ_BYTES && typeof args.end_line !== "number",
+        };
+        if (includeMetadata) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ ...meta, content: streamed.text }, null, 2) }],
+            _meta: meta,
+          };
+        }
+        return {
+          content: [{ type: "text", text: streamed.text }],
+          _meta: meta,
+        };
+      }
+
+      const buf = await readFile(target);
+      const sha256 = sha256Buffer(buf);
+      const text = buf.toString("utf8");
+      const totalLines = text.length === 0 ? 0 : text.split("\n").length;
+      const meta = { path: target, sha256, total_lines: totalLines, bytes: buf.length, truncated: false };
+      if (includeMetadata) {
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ...meta, content: text }, null, 2) }],
+          _meta: meta,
+        };
+      }
+      return {
+        content: [{ type: "text", text }],
+        _meta: meta,
+      };
+    }
+
+    if (name === "edit_file") {
+      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const rawEdits = Array.isArray(args.edits) ? args.edits : [];
+      if (rawEdits.length === 0 || rawEdits.length > 50) {
+        throw new Error("edits must contain between 1 and 50 replacements");
+      }
+      const rawBuf = await readFile(target);
+      const previousSha = sha256Buffer(rawBuf);
+      const expectedSha = typeof args.expected_sha256 === "string" ? args.expected_sha256.trim().toLowerCase() : "";
+      if (expectedSha && expectedSha !== previousSha) {
+        throw new Error(`SHA-256 conflict on ${target}: expected ${expectedSha}, actual ${previousSha}`);
+      }
+
+      const hasUtf8Bom = rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf;
+      const originalText = (hasUtf8Bom ? rawBuf.subarray(3) : rawBuf).toString("utf8");
+      const dominantCrlf = originalText.includes("\r\n");
+
+      interface LocatedSpan {
+        start: number;
+        end: number;
+        replacement: string;
+      }
+      const spans: LocatedSpan[] = [];
+
+      for (let i = 0; i < rawEdits.length; i++) {
+        const item = rawEdits[i] as { old_text?: unknown; new_text?: unknown };
+        if (!item || typeof item.old_text !== "string" || item.old_text.length === 0 || typeof item.new_text !== "string") {
+          throw new Error(`Edit #${i + 1} requires non-empty old_text and string new_text`);
+        }
+        let needle = item.old_text;
+        let replacement = item.new_text;
+        let firstIdx = originalText.indexOf(needle);
+        if (firstIdx === -1 && dominantCrlf && !needle.includes("\r\n") && needle.includes("\n")) {
+          needle = needle.replace(/\n/g, "\r\n");
+          replacement = replacement.replace(/\r?\n/g, "\r\n");
+          firstIdx = originalText.indexOf(needle);
+        }
+        if (firstIdx === -1) {
+          throw new Error(`Edit #${i + 1} old_text not found in ${target}`);
+        }
+        const secondIdx = originalText.indexOf(needle, firstIdx + 1);
+        if (secondIdx !== -1) {
+          throw new Error(`Edit #${i + 1} old_text is ambiguous (matches multiple locations in ${target})`);
+        }
+        spans.push({ start: firstIdx, end: firstIdx + needle.length, replacement });
+      }
+
+      spans.sort((a, b) => a.start - b.start);
+      for (let i = 1; i < spans.length; i++) {
+        if (spans[i]!.start < spans[i - 1]!.end) {
+          throw new Error(`Overlapping edit spans detected in ${target}`);
+        }
+      }
+
+      let updatedText = "";
+      let cursor = 0;
+      for (const span of spans) {
+        updatedText += originalText.slice(cursor, span.start) + span.replacement;
+        cursor = span.end;
+      }
+      updatedText += originalText.slice(cursor);
+
+      const bodyBuf = Buffer.from(updatedText, "utf8");
+      const finalBuf = hasUtf8Bom
+        ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), bodyBuf])
+        : bodyBuf;
+      const newSha = sha256Buffer(finalBuf);
+
+      if (args.dry_run !== true) {
+        await atomicWriteBuffer(target, finalBuf);
+      }
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            path: target,
+            previous_sha256: previousSha,
+            sha256: newSha,
+            applied_edits: spans.length,
+            dry_run: args.dry_run === true,
+          }, null, 2),
+        }],
+        _meta: { sha256: newSha, previous_sha256: previousSha },
+      };
+    }
+
+    if (name === "write_file") {
+      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const content = typeof args.content === "string" ? args.content : "";
+      const encoding = args.encoding === "base64" ? "base64" : "utf8";
+      const expectedSha = typeof args.expected_sha256 === "string" ? args.expected_sha256.trim().toLowerCase() : "";
+
+      if (expectedSha) {
+        let existingBuf: Buffer | undefined;
+        try {
+          existingBuf = await readFile(target);
+        } catch (err) {
+          if (!(err instanceof Error && "code" in err && err.code === "ENOENT")) throw err;
+        }
+        if (expectedSha === "new") {
+          if (existingBuf !== undefined) {
+            throw new Error(`File already exists at ${target} (expected_sha256='new')`);
+          }
+        } else {
+          const actualSha = existingBuf ? sha256Buffer(existingBuf) : "missing";
+          if (actualSha !== expectedSha) {
+            throw new Error(`SHA-256 conflict on ${target}: expected ${expectedSha}, actual ${actualSha}`);
+          }
+        }
+      }
+
+      const outBuf = Buffer.from(content, encoding);
+      const newSha = sha256Buffer(outBuf);
+      await atomicWriteBuffer(target, outBuf);
+      return {
+        content: [{ type: "text", text: `Wrote ${target}` }],
+        _meta: { path: target, sha256: newSha, bytes: outBuf.length },
+      };
+    }
+
+    if (name === "list_directory") {
+      const target = expandHome(typeof args.path === "string" ? args.path : undefined);
+      const entries = await readdir(target, { withFileTypes: true });
+      const items = await Promise.all(entries.map(async (entry) => {
+        const full = join(target, entry.name);
+        let size = 0;
+        try { size = (await stat(full)).size; } catch { /* ignore */ }
+        return {
+          name: entry.name,
+          type: entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file",
+          size,
+        };
+      }));
+      return { content: [{ type: "text", text: JSON.stringify({ path: target, entries: items }, null, 2) }] };
+    }
+
+    if (name === "search_files") {
+      const root = expandHome(typeof args.path === "string" ? args.path : undefined);
+      const query = typeof args.query === "string" ? args.query : "";
+      const contentPattern = typeof args.content_pattern === "string" ? args.content_pattern : "";
+      if (!query.trim() && !contentPattern.trim()) {
+        throw new Error("Provide query (filename filter) and/or content_pattern (content grep)");
+      }
+      const maxResults = Math.min(Math.max(typeof args.max_results === "number" ? args.max_results : 100, 1), 1000);
+      const found = await searchFilesAndContents({
+        root,
+        ...(query.trim() ? { query } : {}),
+        ...(contentPattern.trim() ? { contentPattern } : {}),
+        maxResults,
+      });
+      return { content: [{ type: "text", text: JSON.stringify({ root, ...found }, null, 2) }] };
+    }
+
+    if (name === "system_info") {
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            platform: platform(),
+            release: release(),
+            arch: arch(),
+            hostname: osHostname(),
+            username: userInfo().username,
+            homedir: homedir(),
+            cwd: process.cwd(),
+          }, null, 2),
+        }],
+      };
+    }
+
+    return { content: [{ type: "text", text: `Unknown tool: ${name}` }], isError: true };
+  } catch (error) {
+    return {
+      content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+      isError: true,
+    };
+  }
+}
