@@ -31,8 +31,10 @@ export interface GeminiMcpStatus {
 export interface GeminiMcpServiceOptions {
   /** Directory to persist ACME account/cert and OAuth grants (e.g. ~/.orbis/gemini-mcp). */
   dataDir: string;
-  /** Provides current Relay URL, hostId, and Host credential. */
-  getRelayAuth: () => { relayUrl: string; hostId: string; credential: string } | null;
+  /** Provides current Relay URL, optional dedicated MCP Relay URL, hostId, and Host credential. */
+  getRelayAuth: () => { relayUrl: string; mcpRelayUrl?: string; hostId: string; credential: string } | null;
+  /** Optional dedicated MCP Relay URL override (e.g. https://mcp.orbising.com for split-node deployment). */
+  mcpRelayUrl?: string;
   /** Optional custom domain (BYOD CNAME + CAA). */
   customDomain?: string;
   /** Optional override for ACME directory URL (e.g. staging or local mock CA in tests). */
@@ -276,7 +278,7 @@ export class GeminiMcpService {
     }
 
     this.ensureLocalTlsServers();
-    const wsUrl = toMcpTunnelWsUrl(auth.relayUrl);
+    const wsUrl = toMcpTunnelWsUrl(this.options.mcpRelayUrl || auth.mcpRelayUrl || auth.relayUrl);
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 

@@ -344,7 +344,23 @@ export class DesktopRuntime {
       getRelayAuth: () => {
         const settings = this.#desired;
         if (!settings?.relayUrl || !settings?.credential || !this.#hostId) return null;
-        return { relayUrl: settings.relayUrl, hostId: this.#hostId, credential: settings.credential };
+        let mcpRelayUrl = process.env.ORBIS_MCP_RELAY_URL?.trim() || undefined;
+        if (!mcpRelayUrl) {
+          try {
+            const host = new URL(settings.relayUrl).hostname.toLowerCase();
+            if (host === "orbising.com" || host === "www.orbising.com") {
+              mcpRelayUrl = "https://mcp.orbising.com";
+            }
+          } catch {
+            // ignore malformed relayUrl
+          }
+        }
+        return {
+          relayUrl: settings.relayUrl,
+          ...(mcpRelayUrl ? { mcpRelayUrl } : {}),
+          hostId: this.#hostId,
+          credential: settings.credential,
+        };
       },
       ...(process.env.ORBIS_MCP_CUSTOM_DOMAIN ? { customDomain: process.env.ORBIS_MCP_CUSTOM_DOMAIN } : {}),
       ...(process.env.ORBIS_MCP_CRT_SH_URL || process.env.ORBIS_MCP_CT_DISABLED === "1"

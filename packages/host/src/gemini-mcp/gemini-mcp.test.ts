@@ -595,4 +595,61 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       await broker.close();
     }
   });
+
+  it("authenticates split-node dedicated MCP Relay against main Relay /v1/mcp/verify-host", async () => {
+    const runtimeCred = "split-node-valid-cred-456";
+    const mainRelay = await createRelayServer({
+      runtimeCredentials: [runtimeCred],
+    });
+    cleanups.push(() => mainRelay.close());
+    const verifyUrl = `${mainRelay.url.replace(/^ws:/, "http:")}/v1/mcp/verify-host`;
+
+    const mcpRelay = await createRelayServer({
+      mcpAuthVerifyUrl: verifyUrl,
+      mcp: {
+        domains: ["mcp.us.orbis.test"],
+        sniPort: 0,
+        sniHost: "127.0.0.1",
+        publicPort: 443,
+      },
+    });
+    cleanups.push(() => mcpRelay.close());
+
+    const { default: WebSocket } = await import("ws");
+    const tunnelUrl = `${mcpRelay.url}/v1/mcp-tunnel`;
+
+    // 1. Invalid credential must be rejected via mainRelay /v1/mcp/verify-host
+    const badResult = await new Promise<{ code: number; error?: string }>((resolve) => {
+      const ws = new WebSocket(tunnelUrl);
+      let error: string | undefined;
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ type: "mcp.authenticate", hostId: "host-split-1", credential: "wrong-cred" }));
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type?: string; code?: string };
+        if (msg.type === "mcp.error") error = msg.code;
+      });
+      ws.on("close", (code) => resolve({ code, ...(error ? { error } : {}) }));
+    });
+    expect(badResult.code).toBe(1008);
+    expect(badResult.error).toBe("unauthorized");
+
+    // 2. Valid credential succeeds and receives a subdomain on the dedicated MCP Relay
+    const okResult = await new Promise<{ hostname: string; endpointUrl: string }>((resolve, reject) => {
+      const ws = new WebSocket(tunnelUrl);
+      ws.on("open", () => {
+        ws.send(JSON.stringify({ type: "mcp.authenticate", hostId: "host-split-1", credential: runtimeCred }));
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { type?: string; hostname?: string; endpointUrl?: string };
+        if (msg.type === "mcp.registered") {
+          ws.close();
+          resolve({ hostname: msg.hostname ?? "", endpointUrl: msg.endpointUrl ?? "" });
+        }
+      });
+      ws.on("error", reject);
+    });
+    expect(okResult.hostname).toMatch(/^u-[a-f0-9]{10}\.mcp\.us\.orbis\.test$/);
+    expect(okResult.endpointUrl).toBe(`https://${okResult.hostname}/mcp`);
+  });
 });

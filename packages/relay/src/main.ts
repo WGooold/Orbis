@@ -41,6 +41,7 @@ const mcpDomainsRaw = (process.env.ORBIS_MCP_DOMAINS ?? "").split(",").map((d) =
 const mcpSniPort = process.env.ORBIS_MCP_SNI_PORT ? Number(process.env.ORBIS_MCP_SNI_PORT) : 8444;
 const mcpPublicPort = process.env.ORBIS_MCP_PUBLIC_PORT ? Number(process.env.ORBIS_MCP_PUBLIC_PORT) : 443;
 const mcpAcmeDirectory = process.env.ORBIS_MCP_ACME_DIRECTORY || undefined;
+const mcpAuthVerifyUrl = process.env.ORBIS_MCP_AUTH_VERIFY_URL?.trim() || undefined;
 
 return createRelayServer({
   ...(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND === undefined ? {} : { bulkBytesPerSecond: Number(process.env.ORBIS_RELAY_BULK_BYTES_PER_SECOND) }),
@@ -70,6 +71,7 @@ return createRelayServer({
       ...(mcpAcmeDirectory ? { acmeDirectoryUrl: mcpAcmeDirectory } : {}),
     },
   } : {}),
+  ...(mcpAuthVerifyUrl ? { mcpAuthVerifyUrl } : {}),
   stateFile,
 });
 }

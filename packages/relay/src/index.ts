@@ -66,6 +66,8 @@ export interface RelayServerOptions {
   bulkBytesPerSecond?: number;
   /** Optional L4 TCP + TLS SNI passthrough broker for Gemini Web MCP remote connectors. */
   mcp?: McpBrokerOptions;
+  /** Optional remote Relay URL (POST /v1/mcp/verify-host) for split-node MCP Relay authentication. */
+  mcpAuthVerifyUrl?: string;
 }
 
 export interface RelayServer {
@@ -762,6 +764,25 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         jsonResponse(response, 200, { status: "ok", ...(options.buildCommit ? { commit: options.buildCommit } : {}) });
         return;
       }
+      if (request.method === "POST" && path === "/v1/mcp/verify-host") {
+        response.setHeader("cache-control", "no-store");
+        const body = await readJson(request) as { hostId?: unknown; credential?: unknown };
+        if (!body || typeof body.hostId !== "string" || typeof body.credential !== "string" || !body.hostId || !body.credential) {
+          jsonResponse(response, 400, { error: "invalid_request" });
+          return;
+        }
+        const registeredHost = options.registration?.hostForCredential(body.credential);
+        if (admin.isDisabled(body.hostId)) {
+          jsonResponse(response, 401, { error: "unauthorized" });
+          return;
+        }
+        if (registeredHost !== body.hostId && (registeredHost !== undefined || options.registration?.hasHost(body.hostId) || !hasCredential(runtimeCredentialHashes, body.credential))) {
+          jsonResponse(response, 401, { error: "unauthorized" });
+          return;
+        }
+        jsonResponse(response, 200, { ok: true });
+        return;
+      }
       if (path.startsWith("/v1/registration/")) {
         response.setHeader("cache-control", "no-store");
         if (request.method === "GET" && path === "/v1/registration/status") {
@@ -1011,6 +1032,31 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   mcpTunnelWss.on("connection", (socket) => {
     monitorSocket(socket);
     let boundHostId: string | undefined;
+    let authenticating = false;
+
+    const completeMcpRegistration = (hostId: string, customDomain?: string): void => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      void mcpBroker!.registerTunnel(hostId, socket, customDomain).then((reg) => {
+        if (socket.readyState !== WebSocket.OPEN) {
+          mcpBroker!.unregisterTunnel(hostId, socket);
+          return;
+        }
+        boundHostId = hostId;
+        markAuthenticated(socket);
+        socket.send(JSON.stringify({
+          type: "mcp.registered",
+          hostname: reg.hostname,
+          endpointUrl: reg.endpointUrl,
+          acmeDirectoryUrl: reg.acmeDirectoryUrl,
+          supportsEab: reg.supportsEab,
+        }));
+      }).catch((err: unknown) => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "mcp.error", code: err instanceof Error ? err.message : "register_failed" }));
+          socket.close(1008, "register_failed");
+        }
+      });
+    };
 
     socket.on("message", (raw, isBinary) => {
       if (isBinary) {
@@ -1029,40 +1075,48 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         return;
       }
       if (!boundHostId) {
+        if (authenticating) return;
         if (msg.type !== "mcp.authenticate" || typeof msg.hostId !== "string" || typeof msg.credential !== "string") {
           socket.close(1008, "unauthorized");
           return;
         }
         const hostId = msg.hostId;
         const credential = msg.credential;
-        const registeredHost = options.registration?.hostForCredential(credential);
+        const customDomain = typeof msg.customDomain === "string" && msg.customDomain.trim().length > 0 ? msg.customDomain.trim() : undefined;
         if (admin.isDisabled(hostId)) {
           socket.close(4003, "host_disabled");
           return;
         }
+        if (options.mcpAuthVerifyUrl) {
+          authenticating = true;
+          void fetch(options.mcpAuthVerifyUrl, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ hostId, credential }),
+            signal: AbortSignal.timeout(8_000),
+          }).then((res) => {
+            if (socket.readyState !== WebSocket.OPEN) return;
+            if (!res.ok) {
+              socket.send(JSON.stringify({ type: "mcp.error", code: "unauthorized" }));
+              socket.close(1008, "unauthorized");
+              return;
+            }
+            completeMcpRegistration(hostId, customDomain);
+          }).catch(() => {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: "mcp.error", code: "auth_verify_unavailable" }));
+              socket.close(1011, "auth_verify_unavailable");
+            }
+          });
+          return;
+        }
+        const registeredHost = options.registration?.hostForCredential(credential);
         if (registeredHost !== hostId && (registeredHost !== undefined || options.registration?.hasHost(hostId) || !hasCredential(runtimeCredentialHashes, credential))) {
           socket.close(1008, "unauthorized");
           return;
         }
-        const customDomain = typeof msg.customDomain === "string" && msg.customDomain.trim().length > 0 ? msg.customDomain.trim() : undefined;
-        void mcpBroker!.registerTunnel(hostId, socket, customDomain).then((reg) => {
-          if (socket.readyState !== WebSocket.OPEN) {
-            mcpBroker!.unregisterTunnel(hostId, socket);
-            return;
-          }
-          boundHostId = hostId;
-          markAuthenticated(socket);
-          socket.send(JSON.stringify({
-            type: "mcp.registered",
-            hostname: reg.hostname,
-            endpointUrl: reg.endpointUrl,
-            acmeDirectoryUrl: reg.acmeDirectoryUrl,
-            supportsEab: reg.supportsEab,
-          }));
-        }).catch((err: unknown) => {
-          socket.send(JSON.stringify({ type: "mcp.error", code: err instanceof Error ? err.message : "register_failed" }));
-          socket.close(1008, "register_failed");
-        });
+        authenticating = true;
+        completeMcpRegistration(hostId, customDomain);
         return;
       }
       if (msg.type === "mcp.request_eab") {
