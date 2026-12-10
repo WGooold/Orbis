@@ -66,9 +66,10 @@ describe("login shell environment", () => {
   });
 
   it("supplies GitHub CLI config and proxy context to gh calls without polluting Host process env", () => {
+    const expectedPath = ["/opt/homebrew/bin", "/usr/bin"].join(delimiter);
     const hostEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin" };
     const login = {
-      PATH: "/opt/homebrew/bin:/usr/bin",
+      PATH: expectedPath,
       GH_CONFIG_DIR: "/Users/a/.config/gh-custom",
       HTTPS_PROXY: "http://proxy.example.test:8080",
     };
@@ -79,7 +80,7 @@ describe("login shell environment", () => {
 
     const ghEnv = githubCliEnvironment(hostEnv);
     expect(ghEnv).toMatchObject({
-      PATH: "/opt/homebrew/bin:/usr/bin",
+      PATH: expectedPath,
       GH_CONFIG_DIR: "/Users/a/.config/gh-custom",
       HTTPS_PROXY: "http://proxy.example.test:8080",
       GH_PROMPT_DISABLED: "1",

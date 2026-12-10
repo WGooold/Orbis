@@ -82,7 +82,14 @@ private slots:
     // releases the real main event loop. No QML confirmation is answered by this test.
     void runningHostUsesInstallerConfirmation() {
         QTemporaryDir root; fixture(root.path(), false);
-        QProcess host; host.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()));
+        QProcess host;
+        auto reapHost = qScopeGuard([&host] {
+            if (host.state() != QProcess::NotRunning) {
+                host.kill();
+                host.waitForFinished(3000);
+            }
+        });
+        host.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--smoke-hold"});
         QVERIFY(host.waitForStarted());
         QTRY_VERIFY2_WITH_TIMEOUT(QFile::exists(root.path() + "/packages/host/dist/bridge-started"), qPrintable(QString::fromUtf8(host.readAllStandardError())), 20000);
         QProcess installer;

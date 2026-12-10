@@ -59,7 +59,10 @@ private slots:
         const QString nodeBin = QStandardPaths::findExecutable("node");
         QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
 
-        const QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+        QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+#ifdef ORBIS_DEFAULT_WORKTREE_ROOT
+        if (runtimeRoot.isEmpty()) runtimeRoot = QStringLiteral(ORBIS_DEFAULT_WORKTREE_ROOT);
+#endif
         QVERIFY2(!runtimeRoot.isEmpty() && QFile::exists(runtimeRoot + "/packages/host/dist/desktop-bridge.js"),
                  "ORBIS_WORKTREE_ROOT must point to built worktree");
 
@@ -128,11 +131,31 @@ private slots:
             piFile.close();
         }
 
-        const QByteArray oldHome = qgetenv("HOME");
-        qputenv("HOME", fakeHome.toUtf8());
-        auto restoreHome = qScopeGuard([oldHome]() {
-            if (oldHome.isEmpty()) qunsetenv("HOME");
-            else qputenv("HOME", oldHome);
+        struct EnvBackup {
+            const char *key;
+            bool wasSet;
+            QByteArray value;
+        };
+        QList<EnvBackup> backups;
+        const auto overrideEnv = [&backups](const char *key, const QByteArray &val, bool unset = false) {
+            backups.append({key, qEnvironmentVariableIsSet(key), qgetenv(key)});
+            if (unset) qunsetenv(key);
+            else qputenv(key, val);
+        };
+        const QByteArray fakeHomeUtf8 = QDir::toNativeSeparators(fakeHome).toUtf8();
+        overrideEnv("HOME", fakeHome.toUtf8());
+        overrideEnv("USERPROFILE", fakeHomeUtf8);
+        overrideEnv("XDG_DATA_HOME", QDir::toNativeSeparators(fakeHome + "/.local/share").toUtf8());
+        overrideEnv("APPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Roaming").toUtf8());
+        overrideEnv("LOCALAPPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Local").toUtf8());
+        for (const char *clearKey : {"CODEX_HOME", "PI_CODING_AGENT_DIR", "DSH_HOME", "ORBIS_DSH_SESSIONS_ROOT", "CLAUDE_CONFIG_DIR"}) {
+            overrideEnv(clearKey, {}, true);
+        }
+        auto restoreHome = qScopeGuard([backups]() {
+            for (auto it = backups.crbegin(); it != backups.crend(); ++it) {
+                if (!it->wasSet) qunsetenv(it->key);
+                else qputenv(it->key, it->value);
+            }
         });
 
         {

@@ -71,8 +71,10 @@ describe("Host Live Activity summary", () => {
 
   // The native seed and Host count the same sources, independently of the v1 wire subset.
   it("keeps iOS and Host activity sources aligned", () => {
-    const source = readFileSync(new URL("../../../ios/Orbis/Orbis/LiveActivityAttributes.swift", import.meta.url), "utf8");
-    const declaration = source.match(/static let agentKinds: Set<String> = (\[.+\])/u);
+    const attributesSource = readFileSync(new URL("../../../ios/Orbis/Orbis/LiveActivityAttributes.swift", import.meta.url), "utf8");
+    expect(attributesSource).toMatch(/static let agentKinds: Set<String> = AgentCatalog\.liveActivityAgentKinds\b/u);
+    const catalogSource = readFileSync(new URL("../../../ios/Orbis/Orbis/AgentCatalog.swift", import.meta.url), "utf8");
+    const declaration = catalogSource.match(/static let liveActivityAgentKinds: Set<String> = (\[.+\])/u);
     expect(declaration).not.toBeNull();
     expect(JSON.parse(declaration![1]!)).toEqual([...LIVE_ACTIVITY_AGENT_KINDS]);
   });

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { exec, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -38,6 +38,7 @@ import {
   renderWorkerDispatchPrompt,
 } from "./bot-preamble.js";
 
+const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const LEDGER_FILE = "orbis-bot.json";
 const INTERNAL_STATE_FILE = "internal-state.json";
@@ -2591,10 +2592,12 @@ function parseDurationMs(raw: string, defaultUnitMs: number): number {
 
 async function runShellPrecheck(command: string, cwd: string): Promise<{ ok: boolean; code: number; output: string }> {
   try {
-    const res = await execFileAsync("/bin/sh", ["-c", command], {
+    const res = await execAsync(command, {
       cwd,
       timeout: 15_000,
       maxBuffer: 64 * 1024,
+      windowsHide: true,
+      ...(process.platform === "win32" ? {} : { shell: "/bin/sh" }),
       env: { ...process.env, CI: "1", GIT_TERMINAL_PROMPT: "0" },
     });
     const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim().slice(-500);

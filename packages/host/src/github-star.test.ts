@@ -1,6 +1,6 @@
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ORBIS_GITHUB_REPO,
@@ -87,9 +87,10 @@ describe("github-star (Orca-aligned gh CLI integration)", () => {
   });
 
   it("isolates gh CLI shell config and proxy context from Host process env", () => {
+    const expectedPath = ["/opt/homebrew/bin", "/usr/bin"].join(delimiter);
     const hostEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin" };
     const login = {
-      PATH: "/opt/homebrew/bin:/usr/bin",
+      PATH: expectedPath,
       GH_CONFIG_DIR: "/Users/dev/.config/gh-work",
       GH_HOST: "github.com",
       HTTPS_PROXY: "http://proxy.example.test:8080",
@@ -101,7 +102,7 @@ describe("github-star (Orca-aligned gh CLI integration)", () => {
 
     const ghEnv = githubCliEnvironment(hostEnv);
     expect(ghEnv).toMatchObject({
-      PATH: "/opt/homebrew/bin:/usr/bin",
+      PATH: expectedPath,
       GH_CONFIG_DIR: "/Users/dev/.config/gh-work",
       GH_HOST: "github.com",
       HTTPS_PROXY: "http://proxy.example.test:8080",

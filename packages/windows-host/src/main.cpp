@@ -89,6 +89,7 @@ int main(int argc, char *argv[]) {
     parser.addOption({"prepare-update", "Confirm stopping managed backgrounds before an installer proceeds"});
     parser.addOption({"prepare-update-confirmed", "Stop managed backgrounds after confirmation in the installer"});
     parser.addOption({"smoke-test", "Render the window and exit after checking the Host bridge"});
+    parser.addOption({"smoke-hold", "Keep the isolated smoke instance running until external quit or installer IPC"});
     parser.addOption({"smoke-motion", "Check intermediate sidebar and metric motion in the isolated smoke window"});
     parser.addOption({"smoke-appearance", "Check all four appearance palettes in isolated settings"});
     parser.addOption({"smoke-compact", "Run the smoke test at the minimum window size"});
@@ -399,7 +400,7 @@ int main(int argc, char *argv[]) {
         if (parser.value("smoke-exit-entry") == "tray") exitAction->trigger();
         else QCoreApplication::quit();
     };
-    if (parser.isSet("smoke-test")) {
+    if (parser.isSet("smoke-test") && !parser.isSet("smoke-hold")) {
         if (parser.isSet("smoke-providers")) {
             auto *models = new QTcpServer(&app);
             if (!models->listen(QHostAddress::LocalHost, 0)) return 23;

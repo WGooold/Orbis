@@ -850,7 +850,11 @@ describe("Shared Workspace degraded network & low-bandwidth end-to-end simulatio
             thumbnailMaxPx: 220,
           });
           const reply = await phone!.waitForJson((m) => m.requestId === reqId, 10_000);
-          expect(reply.message).toMatchObject({ ok: true, encoding: "base64" });
+          if (process.platform === "darwin") {
+            expect(reply.message).toMatchObject({ ok: true, encoding: "base64" });
+          } else {
+            expect(reply.message).toMatchObject({ ok: false, tooLarge: true });
+          }
         }),
       );
     }

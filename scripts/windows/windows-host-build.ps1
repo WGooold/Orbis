@@ -58,8 +58,8 @@ try {
         if (Test-Path -LiteralPath $diagnosticLog) { Get-Content -LiteralPath $diagnosticLog }
         if ($nativeTestExit -ne 0) {
             $testLog = Join-Path $buildDir 'Testing\Temporary\LastTest.log'
-            $overviewLog = Join-Path $buildDir 'overview-row-hover.txt'
-            foreach ($log in @($testLog, $overviewLog, $diagnosticLog)) {
+            $txtLogs = @(Get-ChildItem -LiteralPath $buildDir -Filter '*.txt' -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'CMakeCache.txt' -and $_.Name -notlike 'install_manifest*' } | ForEach-Object { $_.FullName })
+            foreach ($log in (@($testLog) + $txtLogs | Select-Object -Unique)) {
                 if (!(Test-Path -LiteralPath $log)) { continue }
                 Select-String -LiteralPath $log -Pattern 'FAIL!|QFATAL|Actual |Expected |Loc:' | ForEach-Object { Write-Output $_.Line }
                 if ($env:GITHUB_ACTIONS -eq 'true') {

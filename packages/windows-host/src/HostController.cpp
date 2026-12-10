@@ -2935,7 +2935,9 @@ void HostController::shutdown() {
     m_githubStarPromptCompleteTimer.stop();
     if (m_bridgeExitCode) finishBridge(*m_bridgeExitCode);
     if (m_bridge.state() == QProcess::Running) {
-        command("shutdown"); m_bridge.closeWriteChannel();
+        command("shutdown");
+        m_bridge.waitForBytesWritten(2000);
+        m_bridge.closeWriteChannel();
         if (!m_bridge.waitForFinished(45000)) { m_bridge.terminate(); if (!m_bridge.waitForFinished(2000)) { m_bridge.kill(); m_bridge.waitForFinished(1000); } }
     }
 }

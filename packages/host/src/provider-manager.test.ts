@@ -309,7 +309,7 @@ describe("CC Switch provider configuration semantics", () => {
         { slug: "gpt-6.2-sol", display_name: "Sol", context_window: 572000, input_modalities: ["text", "image"] },
       ],
     }));
-    await writeFile(join(paths.codex, "config.toml"), `model_provider = "yuefeng"\nmodel = "gpt-6.2-sol"\nmodel_catalog_json = "${join(paths.codex, "cc-switch-model-catalog.json")}"\n\n[model_providers.yuefeng]\nname = "yuefeng"\nbase_url = "https://example.com/v1"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
+    await writeFile(join(paths.codex, "config.toml"), `model_provider = "yuefeng"\nmodel = "gpt-6.2-sol"\nmodel_catalog_json = ${JSON.stringify(join(paths.codex, "cc-switch-model-catalog.json"))}\n\n[model_providers.yuefeng]\nname = "yuefeng"\nbase_url = "https://example.com/v1"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
     const codexList = await manager.list("codex");
     const imported = await manager.get("codex", codexList[0]!.id);
     const fields = providerFields(imported);

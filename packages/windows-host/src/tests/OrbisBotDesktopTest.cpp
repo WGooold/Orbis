@@ -42,7 +42,10 @@ private slots:
         const QString nodeBin = QStandardPaths::findExecutable("node");
         QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
 
-        const QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+        QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+#ifdef ORBIS_DEFAULT_WORKTREE_ROOT
+        if (runtimeRoot.isEmpty()) runtimeRoot = QStringLiteral(ORBIS_DEFAULT_WORKTREE_ROOT);
+#endif
         QVERIFY2(!runtimeRoot.isEmpty() && QFile::exists(runtimeRoot + "/packages/host/dist/desktop-bridge.js"),
                  "ORBIS_WORKTREE_ROOT must point to built worktree");
 

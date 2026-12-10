@@ -521,16 +521,29 @@ private slots:
                 QVERIFY(action && action->isVisible() && action->isEnabled());
                 QCOMPARE(action->property("text").toString(), QString("打开终端"));
 
-                const int requestId = controller.m_nextId;
+                const int beforeCancelId = controller.m_nextId;
                 QString pickerTitle;
                 QVERIFY(clickWithWorkspacePicker(action, {}, pickerTitle));
                 QCOMPARE(pickerTitle, QString("选择 OpenCode 工作区"));
-                QCOMPARE(controller.m_nextId, requestId); // Cancel must not dispatch a bridge command.
+                // Closing the modal picker on Windows reactivates page 0 and may trigger background resources.read;
+                // verify that cancelling never dispatches openAgent.
+                for (int id = beforeCancelId; id < controller.m_nextId; ++id) {
+                    QVERIFY2(controller.m_methods.value(id) != QString("openAgent"),
+                             "Cancel must not dispatch an openAgent bridge command");
+                }
                 pickerTitle.clear();
+                const int beforeAcceptId = controller.m_nextId;
                 QVERIFY(clickWithWorkspacePicker(action, workspace, pickerTitle));
                 QCOMPARE(pickerTitle, QString("选择 OpenCode 工作区"));
-                QCOMPARE(controller.m_methods.value(requestId), QString("openAgent"));
-                QCOMPARE(controller.m_requestParams.value(requestId),
+                int openAgentId = -1;
+                for (int id = beforeAcceptId; id < controller.m_nextId; ++id) {
+                    if (controller.m_methods.value(id) == QString("openAgent")) {
+                        openAgentId = id;
+                        break;
+                    }
+                }
+                QVERIFY2(openAgentId >= 0, "Accepting workspace picker must dispatch openAgent");
+                QCOMPARE(controller.m_requestParams.value(openAgentId),
                          (QJsonObject{{"kind", "opencode"}, {"mode", "tui"}, {"cwd", workspace}}));
                 QVERIFY(!action->isEnabled());
                 QTRY_VERIFY(!controller.busy());

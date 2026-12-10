@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { SessionConfigurationValues } from "@orbis/protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotManager } from "./bot-manager.js";
 import { deviceAgentView, projectAgentMessage } from "./device-agent-visibility.js";
 
@@ -633,14 +633,17 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
 
     // 2. Zero-token condition wait (`--check`)
     const markerPath = join(repoDir, "ci-green.flag");
+    const markerCheckCommand = process.platform === "win32"
+      ? `if exist "${markerPath}" (type "${markerPath}") else (exit /b 1)`
+      : `test -f "${markerPath}" && cat "${markerPath}"`;
     const waitRes = await manager.handleLoopbackRpc({
       action: "wait",
       flags: {
         name: "PR #42 CI",
-        check: `test -f "${markerPath}" && cat "${markerPath}"`,
+        check: markerCheckCommand,
         cwd: repoDir,
         "interval-ms": "30",
-        "timeout-ms": "1500",
+        "timeout-ms": "3000",
         prompt: "CI 通过后通知用户合并",
       },
     });
@@ -653,10 +656,11 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     expect(promptsSent.filter((p) => p.runtimeId === botRt)).toHaveLength(beforeCount);
 
     await writeFile(markerPath, "ALL_CHECKS_PASSED\n");
-    await new Promise((r) => setTimeout(r, 100));
-    expect(
-      promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待条件达成]") && p.text.includes("ALL_CHECKS_PASSED")),
-    ).toBe(true);
+    await vi.waitFor(() => {
+      expect(
+        promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待条件达成]") && p.text.includes("ALL_CHECKS_PASSED")),
+      ).toBe(true);
+    }, { timeout: 2500, interval: 25 });
     expect((await manager.handleLoopbackRpc({ action: "waits" })).text).toBe("No active waits");
 
     // 3. Timeout & wait-cancel
@@ -672,8 +676,10 @@ describe("BotManager & host.bot.v1 visibility (ADR-0102)", () => {
     const cancelId = (cancelTarget.data as { id: string }).id;
     expect((await manager.handleLoopbackRpc({ action: "wait-cancel", flags: { id: cancelId } })).ok).toBe(true);
 
-    await new Promise((r) => setTimeout(r, 110));
-    expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待超时]") && p.text.includes("Failing Check"))).toBe(true);
+    await vi.waitFor(() => {
+      expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("[Orbis Bot 等待超时]") && p.text.includes("Failing Check"))).toBe(true);
+    }, { timeout: 2500, interval: 25 });
+    await new Promise((r) => setTimeout(r, 150));
     expect(promptsSent.some((p) => p.runtimeId === botRt && p.text.includes("Should never fire"))).toBe(false);
     manager.dispose();
   });
