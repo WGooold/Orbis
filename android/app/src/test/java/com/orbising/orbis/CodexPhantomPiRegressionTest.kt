@@ -161,9 +161,28 @@ class CodexPhantomPiRegressionTest {
                     createdAt = 0L,
                     modifiedAt = 0L,
                     messageCount = 0,
-                    hasHistoryCache = false,
+                    hasHistoryCache = true,
                     agentKind = null,
                     cachedDisplayName = "旧改名前标题",
+                ),
+                SessionCatalogEntry(
+                    sessionId = "untitled-pi-stub",
+                    name = null,
+                    cwd = "/repo/project-a",
+                    createdAt = 0L,
+                    modifiedAt = 0L,
+                    messageCount = 0,
+                    agentKind = null,
+                ),
+                SessionCatalogEntry(
+                    sessionId = "legacy-untyped-pi",
+                    name = "旧版无类型 Pi 会话",
+                    cwd = "/repo/project-a",
+                    createdAt = 60L,
+                    modifiedAt = 120L,
+                    messageCount = 2,
+                    agentKind = null,
+                    cachedDisplayName = "旧版无类型 Pi 会话",
                 ),
                 SessionCatalogEntry(
                     sessionId = "real-pi-session",
@@ -181,15 +200,22 @@ class CodexPhantomPiRegressionTest {
         val loaded = SessionCatalogStore(file).load(device, "host-1").associateBy(SessionCatalogEntry::sessionId)
         assertEquals("codexDesktop", loaded["codex-desktop:thread-a"]?.agentKind)
         assertFalse("019c-bare-thread-b" in loaded)
+        // Untitled Pi stub in a directory whose Codex sessions all have titles must not be misclassified as a Codex shadow.
+        assertTrue("untitled-pi-stub" in loaded)
+        assertTrue("legacy-untyped-pi" in loaded)
         assertTrue("real-pi-session" in loaded)
 
-        val state = RemoteState(
-            hostId = "host-1",
-            hostName = "Workstation",
-            deviceId = device.deviceId,
-            unifiedCodexHistory = true,
-            sessions = loaded,
-        )
+        // Startup cache hydration seeds unifiedCodexHistory=true before device.ready when codex-history:* entries exist.
+        val state = loadHostCache {
+            RemoteState(
+                hostId = "host-1",
+                hostName = "Workstation",
+                deviceId = device.deviceId,
+                unifiedCodexHistory = false,
+                sessions = loaded,
+            )
+        }
+        assertTrue(state.unifiedCodexHistory)
 
         // When Pi is disabled in Agent Enablement, unverified legacy null-agentKind rows cannot bypass enablement.
         val codexOnlyDrawer = DrawerCatalogWorker().resolve(
@@ -201,8 +227,21 @@ class CodexPhantomPiRegressionTest {
         )
         assertEquals(setOf(catalogA, catalogB), codexOnlyDrawer.content.ids)
 
-        // Complete HostState.catalog with only Codex enabled (Pi omitted from backends) evicts orphan runtime stubs,
-        // while keeping genuine Pi rows if Pi was not in completeKinds.
+        // Filtering explicitly by Pi includes legacy untyped Pi rows while still forbidding archive until agentKind is confirmed.
+        val piDrawer = DrawerCatalogWorker().resolve(
+            DrawerCatalogRequest(
+                state = state,
+                language = AppLanguage.Chinese,
+                filter = DrawerCatalogFilter("pi", false, CURRENT_CODEX_PROVIDER, null, null, "", enabledAgentKinds = setOf("pi", "codex")),
+            ),
+        )
+        assertEquals(setOf("untitled-pi-stub", "legacy-untyped-pi", "real-pi-session", "019c-orphan-stub"), piDrawer.content.ids)
+        val legacyRow = piDrawer.content.sessions.first { it.sessionId == "legacy-untyped-pi" }
+        assertNull(legacyRow.catalogEntry?.agentKind)
+        assertEquals(L10n.tr("尚未获取会话类型"), drawerArchiveUnavailableReason(legacyRow, state.copy(e2eReady = true, connection = RelayConnection.ONLINE)))
+
+        // Complete HostState.catalog with only Codex enabled (Pi omitted from backends) evicts orphan runtime stubs
+        // (even when hasHistoryCache=true) and 0-timestamp codexDesktop placeholders, while keeping genuine/legacy Pi rows.
         val synced = state.withModelFixture(
             "catalog",
             """{"sessions":[
@@ -212,8 +251,29 @@ class CodexPhantomPiRegressionTest {
             scope = "host",
         )
         assertFalse("019c-orphan-stub" in synced.sessions)
+        assertFalse("untitled-pi-stub" in synced.sessions)
+        assertFalse("codex-desktop:thread-a" in synced.sessions)
         assertFalse("019c-bare-thread-b" in synced.sessions)
-        assertEquals(setOf(catalogA, catalogB, "real-pi-session"), cachedHistoryTree(synced).single().directories.flatMap { it.sessions }.map { it.sessionId }.toSet())
+        assertEquals(
+            setOf(catalogA, catalogB, "legacy-untyped-pi", "real-pi-session"),
+            cachedHistoryTree(synced).single().directories.flatMap { it.sessions }.map { it.sessionId }.toSet(),
+        )
+        val syncedPiDrawer = DrawerCatalogWorker().resolve(
+            DrawerCatalogRequest(
+                state = synced,
+                language = AppLanguage.Chinese,
+                filter = DrawerCatalogFilter("pi", false, CURRENT_CODEX_PROVIDER, null, null, "", enabledAgentKinds = setOf("pi", "codex")),
+            ),
+        )
+        assertEquals(setOf("legacy-untyped-pi", "real-pi-session"), syncedPiDrawer.content.ids)
+
+        // An offline first-page read for an already-evicted session ID must never resurrect a phantom catalog entry.
+        val evictedOfflineRead = synced
+            .copy(selectedOfflineSessionId = "019c-bare-thread-b")
+            .beginSessionRead("offline:019c-bare-thread-b", SessionReadKind.FIRST_PAGE, "op-evicted")
+            .state
+            .applyFirstSessionPage("op-evicted", SessionGraph("019c-bare-thread-b", cursor = SessionBranchCursor("leaf")))
+        assertFalse("019c-bare-thread-b" in evictedOfflineRead.sessions)
 
         // Live runtime carrying codexCatalogId also migrates cached title/history from any residual untyped wire entry.
         val residualId = "019c-live-migrate"
@@ -237,5 +297,89 @@ class CodexPhantomPiRegressionTest {
         assertEquals("codex", migrated.sessions[catalogC]?.agentKind)
         assertEquals("迁移过来的本地标题", migrated.sessions[catalogC]?.cachedDisplayName)
         assertTrue(migrated.sessions[catalogC]?.hasHistoryCache == true)
+    }
+
+    @Test
+    fun `empty-cache cold-start handshake migrates typed runtime placeholders when unified codex settles`() {
+        val catalogCli = "codex-history:" + "d".repeat(64)
+        val catalogDesk = "codex-history:" + "e".repeat(64)
+        var state = RemoteState(
+            hostId = "host-1",
+            hostName = "Workstation",
+            deviceId = device.deviceId,
+            connection = RelayConnection.ONLINE,
+            e2eReady = true,
+            // Empty disk cache before 2nd device.ready settles unifiedCodexHistory.
+            unifiedCodexHistory = false,
+            agentModelEpoch = "epoch-1",
+        )
+
+        // Pre-unified runtime.online writes runtime-only placeholders with inferred agentKind.
+        state = reducer.reduce(
+            state,
+            """{"type":"runtime.online","runtime":{"runtimeId":"codex:019c-cold-cli","sessionId":"019c-cold-cli","name":"Codex","sessionName":"冷启动终端标题","cwd":"/repo/cli","status":"idle"}}""",
+        ).reconcileSessionTitleCache(state)
+        state = reducer.reduce(
+            state,
+            """{"type":"runtime.online","runtime":{"runtimeId":"codex-desktop:019c-cold-desk","sessionId":"codex-desktop:019c-cold-desk","name":"Codex Desktop","sessionName":"冷启动桌面标题","cwd":"/repo/desk","status":"idle"}}""",
+        ).reconcileSessionTitleCache(state)
+        state = state.copy(
+            sessions = state.sessions + (
+                "019c-cold-cli" to state.sessions.getValue("019c-cold-cli").copy(hasHistoryCache = true)
+            ) + (
+                // Genuine disk-scanned legacy rollback entry (modifiedAt > 0) must be preserved for rollback.
+                "019c-legacy-rollback" to SessionCatalogEntry(
+                    sessionId = "019c-legacy-rollback",
+                    name = "回滚保留会话",
+                    cwd = "/repo/legacy",
+                    createdAt = 100L,
+                    modifiedAt = 200L,
+                    messageCount = 4,
+                    agentKind = "codex",
+                    cachedDisplayName = "回滚保留会话",
+                )
+            ),
+        )
+
+        // Negotiated unifiedCodexHistory arrives, followed by identity with codexCatalogId.
+        val readCli = AgentStateRead("agent||019c-cold-cli", "agent", setOf("identity"), "codex:019c-cold-cli", "019c-cold-cli", null, stateFormat = "compact-v2")
+        val readDesk = AgentStateRead("agent||codex-desktop:019c-cold-desk", "agent", setOf("identity"), "codex-desktop:019c-cold-desk", "codex-desktop:019c-cold-desk", null, stateFormat = "compact-v2")
+        val readRollback = AgentStateRead("agent||019c-legacy-rollback", "agent", setOf("identity"), "codex:019c-legacy-rollback", "019c-legacy-rollback", null, stateFormat = "compact-v2")
+        val catalogRollback = "codex-history:" + "f".repeat(64)
+        state = state.copy(
+            unifiedCodexHistory = true,
+            runtimes = state.runtimes + (
+                "codex:019c-legacy-rollback" to RuntimeSummary("codex:019c-legacy-rollback", "Codex", "/repo/legacy", "idle", "019c-legacy-rollback")
+            ),
+            agentStateReads = mapOf("r1" to readCli, "r2" to readDesk, "r3" to readRollback),
+        )
+        state = reducer.reduce(
+            state,
+            """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r1","scope":"agent","runtimeId":"codex:019c-cold-cli","sessionId":"019c-cold-cli","modelEpoch":"epoch-1","stateFormat":"compact-v2","domains":[{"domain":"identity","modelEpoch":"epoch-1","revision":1,"checkedAt":1,"availability":"ready","completeness":"complete","projectionComplete":true,"value":{"runtimeId":"codex:019c-cold-cli","sessionId":"019c-cold-cli","codexCatalogId":"$catalogCli","agentKind":"codex","name":"Codex","cwd":"/repo/cli","hostId":"host-1"}}],"missing":[],"truncated":false}""",
+            channel = "ctl",
+        )
+        state = reducer.reduce(
+            state,
+            """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r2","scope":"agent","runtimeId":"codex-desktop:019c-cold-desk","sessionId":"codex-desktop:019c-cold-desk","modelEpoch":"epoch-1","stateFormat":"compact-v2","domains":[{"domain":"identity","modelEpoch":"epoch-1","revision":1,"checkedAt":1,"availability":"ready","completeness":"complete","projectionComplete":true,"value":{"runtimeId":"codex-desktop:019c-cold-desk","sessionId":"codex-desktop:019c-cold-desk","codexCatalogId":"$catalogDesk","agentKind":"codexDesktop","name":"Codex Desktop","cwd":"/repo/desk","hostId":"host-1"}}],"missing":[],"truncated":false}""",
+            channel = "ctl",
+        )
+        state = reducer.reduce(
+            state,
+            """{"type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"r3","scope":"agent","runtimeId":"codex:019c-legacy-rollback","sessionId":"019c-legacy-rollback","modelEpoch":"epoch-1","stateFormat":"compact-v2","domains":[{"domain":"identity","modelEpoch":"epoch-1","revision":1,"checkedAt":1,"availability":"ready","completeness":"complete","projectionComplete":true,"value":{"runtimeId":"codex:019c-legacy-rollback","sessionId":"019c-legacy-rollback","codexCatalogId":"$catalogRollback","agentKind":"codex","name":"Codex","cwd":"/repo/legacy","hostId":"host-1"}}],"missing":[],"truncated":false}""",
+            channel = "ctl",
+        )
+
+        // Runtime-only placeholders were removed and migrated; real rollback entry stayed intact (while hidden in unified UI).
+        assertFalse("019c-cold-cli" in state.sessions)
+        assertFalse("019c-cold-desk" in state.sessions)
+        assertTrue("019c-legacy-rollback" in state.sessions)
+        assertEquals("冷启动终端标题", state.sessions[catalogCli]?.cachedDisplayName)
+        assertTrue(state.sessions[catalogCli]?.hasHistoryCache == true)
+        assertEquals("冷启动桌面标题", state.sessions[catalogDesk]?.cachedDisplayName)
+        assertEquals("回滚保留会话", state.sessions[catalogRollback]?.cachedDisplayName)
+        assertEquals(
+            setOf(catalogCli, catalogDesk, catalogRollback),
+            cachedHistoryTree(state).single().directories.flatMap { it.sessions }.map { it.sessionId }.toSet(),
+        )
     }
 }

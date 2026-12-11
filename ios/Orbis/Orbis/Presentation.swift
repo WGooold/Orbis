@@ -177,8 +177,9 @@ func sessionDirectories(_ sessions: [SessionSummary], query: String, kind: Strin
                         title: (SessionSummary) -> String) -> [SessionDirectory] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let visible = sessions.filter { session in
-        (session.archived == true) == archived && (kind == nil || session.agentKind == kind) &&
-        (term.isEmpty || session.cwd.localizedCaseInsensitiveContains(term) || title(session).localizedCaseInsensitiveContains(term))
+        let effectiveKind = session.agentKind ?? inferredCatalogAgentKind(session.sessionId) ?? "pi"
+        return (session.archived == true) == archived && (kind == nil || effectiveKind == kind) &&
+            (term.isEmpty || session.cwd.localizedCaseInsensitiveContains(term) || title(session).localizedCaseInsensitiveContains(term))
     }
     return Dictionary(grouping: visible, by: \.cwd).map { path, sessions in
         SessionDirectory(path: path, sessions: sessions.sorted { lhs, rhs in

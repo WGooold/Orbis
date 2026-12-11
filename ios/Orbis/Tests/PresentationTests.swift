@@ -542,6 +542,10 @@ struct PresentationTests {
                                          createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: nil, cachedDisplayName: "项目B会话")
         let orphanStub = SessionSummary(sessionId: "019c-orphan-stub", name: "旧改名前标题", cwd: "/repo/project-b",
                                         createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: nil, cachedDisplayName: "旧改名前标题")
+        let untitledPiStub = SessionSummary(sessionId: "untitled-pi-stub", name: nil, cwd: "/repo/project-a",
+                                            createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: nil)
+        let activeOnlinePiStub = SessionSummary(sessionId: "online-pi-same-title", name: "项目A会话", cwd: "/repo/project-a",
+                                                createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: nil, cachedDisplayName: "项目A会话")
         let legacyUntypedPi = SessionSummary(sessionId: "legacy-pi-1", name: "旧版无类型会话", cwd: "/repo/project-a",
                                              createdAt: 50, modifiedAt: 80, messageCount: 2, agentKind: nil)
         let realPi = SessionSummary(sessionId: "real-pi-1", name: "真正的 Pi 会话", cwd: "/repo/project-a",
@@ -550,9 +554,10 @@ struct PresentationTests {
         let prepWorker = SessionCatalogPreparationWorker()
         let hydrated = await prepWorker.merge(
             current: [],
-            incoming: [canonicalA, phantomDesktop, canonicalB, phantomBare, orphanStub, legacyUntypedPi, realPi],
+            incoming: [canonicalA, phantomDesktop, canonicalB, phantomBare, orphanStub, untitledPiStub, activeOnlinePiStub, legacyUntypedPi, realPi],
             completeKinds: [],
-            retained: ["019c-bare-thread-b", "legacy-pi-1"],
+            retained: ["019c-bare-thread-b", "019c-orphan-stub", "legacy-pi-1"],
+            onlineDirectoryIds: ["online-pi-same-title"],
             cacheLoaded: true,
             replacing: true,
             unifiedCodex: true,
@@ -560,21 +565,28 @@ struct PresentationTests {
         )
         #expect(hydrated.index["codex-desktop:thread-a"]?.agentKind == "codexDesktop")
         #expect(hydrated.index["019c-bare-thread-b"] == nil)
+        // Untitled Pi stub in a directory whose Codex sessions all have titles is preserved until complete catalog arrives.
+        #expect(hydrated.index["untitled-pi-stub"] != nil)
+        // Active online Pi stub is protected by onlineDirectoryIds even when sharing cwd + title with a Codex session.
+        #expect(hydrated.index["online-pi-same-title"] != nil)
         #expect(hydrated.index["real-pi-1"]?.agentKind == "pi")
 
         // Pre-codexCatalogId online Codex runtime and untyped stubs never surface as duplicate Pi rows in unified mode.
         let preUnifiedRuntime = RuntimeSummary(runtimeId: "codex-desktop:live-1", name: "Codex Desktop", cwd: "/repo/project-a",
                                                status: "idle", sessionId: "codex-desktop:live-1", sessionName: "项目A会话")
+        let onlinePiRuntime = RuntimeSummary(runtimeId: "7d0c4f1e-pi", name: "Pi", cwd: "/repo/project-a",
+                                             status: "idle", sessionId: "online-pi-same-title", sessionName: "项目A会话")
         let catalogWorker = SessionDirectoryCatalogWorker()
         let directoryCatalog = await catalogWorker.resolve(
             sessions: hydrated.sessions,
-            runtimes: [preUnifiedRuntime],
+            runtimes: [preUnifiedRuntime, onlinePiRuntime],
             messages: [:],
             archived: [:],
             unifiedCodex: true
         )
         #expect(!directoryCatalog.sessions.contains { $0.sessionId == "codex-desktop:thread-a" || $0.sessionId == "019c-bare-thread-b" })
         #expect(directoryCatalog.runtimeBySession["codex-desktop:live-1"] == nil)
+        #expect(directoryCatalog.runtimeBySession["online-pi-same-title"]?.runtimeId == "7d0c4f1e-pi")
 
         // Disabling Pi in enabledAgentKinds hides untyped (nil -> Pi fallback) rows as well.
         let directoryWorker = SessionDirectoryWorker()
@@ -592,19 +604,63 @@ struct PresentationTests {
         let projected = await directoryWorker.resolve(catalog: directoryCatalog, filter: codexOnlyFilter)
         #expect(Set(projected.sessions.map(\.sessionId)) == Set([catalogA, catalogB]))
 
-        // Complete HostState.catalog with only Codex complete evicts remaining unverified runtime stubs.
+        // Filtering explicitly by kind == "pi" matches legacy untyped Pi rows alongside explicit Pi rows.
+        let piFilter = SessionDirectoryFilter(
+            hostId: "host-1",
+            catalogRevision: UUID(),
+            query: "",
+            kind: "pi",
+            archived: false,
+            provider: "all",
+            currentProvider: nil,
+            language: "zh",
+            enabledAgentKinds: ["pi", "codex"]
+        )
+        let piProjected = await directoryWorker.resolve(catalog: directoryCatalog, filter: piFilter)
+        #expect(piProjected.sessions.contains { $0.sessionId == "legacy-pi-1" })
+        #expect(piProjected.sessions.contains { $0.sessionId == "real-pi-1" })
+        #expect(piProjected.sessions.contains { $0.sessionId == "online-pi-same-title" })
+
+        // Complete HostState.catalog with only Codex complete evicts offline unverified runtime stubs (even if in retained)
+        // and 0-timestamp codexDesktop placeholders, while protecting onlineDirectoryIds and non-zero legacy/real Pi rows.
         let synced = await prepWorker.merge(
             current: hydrated.sessions,
             incoming: [canonicalA, canonicalB],
             completeKinds: ["codex"],
-            retained: ["legacy-pi-1"],
+            retained: ["019c-orphan-stub", "legacy-pi-1", "online-pi-same-title"],
+            onlineDirectoryIds: ["online-pi-same-title"],
             cacheLoaded: true,
             unifiedCodex: true,
             keepOtherCodexView: true
         )
         #expect(synced.index["019c-orphan-stub"] == nil)
+        #expect(synced.index["untitled-pi-stub"] == nil)
+        #expect(synced.index["codex-desktop:thread-a"] == nil)
+        #expect(synced.index["online-pi-same-title"] != nil)
         #expect(synced.index["legacy-pi-1"] != nil)
         #expect(synced.index["real-pi-1"] != nil)
+
+        // Identity arriving with codexCatalogId in unified mode migrates title from residual wire placeholder and removes the placeholder.
+        let catalogC = "codex-history:" + String(repeating: "c", count: 64)
+        let residualWire = SessionSummary(sessionId: "019c-cold-cli", name: nil, cwd: "/repo/project-c",
+                                          createdAt: 0, modifiedAt: 0, messageCount: 0, agentKind: "codex",
+                                          cachedDisplayName: "冷启动迁移标题")
+        let identityRuntime = RuntimeSummary(runtimeId: "codex:019c-cold-cli", name: "Codex", cwd: "/repo/project-c",
+                                             status: "idle", sessionId: "019c-cold-cli", agentKind: "codex",
+                                             codexCatalogId: catalogC)
+        let afterIdentity = await prepWorker.merge(
+            current: synced.sessions + [residualWire],
+            incoming: [],
+            completeKinds: [],
+            retained: [],
+            onlineDirectoryIds: [catalogC],
+            supersededWireIds: ["019c-cold-cli"],
+            cacheLoaded: true,
+            identity: identityRuntime,
+            unifiedCodex: true
+        )
+        #expect(afterIdentity.index["019c-cold-cli"] == nil)
+        #expect(afterIdentity.index[catalogC]?.cachedDisplayName == "冷启动迁移标题")
     }
 
 }

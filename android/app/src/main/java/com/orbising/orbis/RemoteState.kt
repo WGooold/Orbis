@@ -1413,10 +1413,12 @@ internal fun mergeLiveRuntimeCatalog(
     var migratedHistoryCache = false
     if (catalogId != null && wireId != null && wireId != catalogId) {
         val wireEntry = cleaned[wireId]
-        if (wireEntry != null && wireEntry.agentKind == null) {
-            cleaned = cleaned - wireId
+        if (wireEntry != null) {
             migratedTitle = wireEntry.cachedDisplayName?.takeIf(String::isNotBlank)
-            migratedHistoryCache = wireEntry.hasHistoryCache
+            if (wireEntry.agentKind == null || wireEntry.isRuntimeOnlyPlaceholder) {
+                cleaned = cleaned - wireId
+                migratedHistoryCache = wireEntry.hasHistoryCache
+            }
         }
     }
     val entry = runtime.catalogEntry() ?: return cleaned

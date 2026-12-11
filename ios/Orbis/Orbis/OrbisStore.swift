@@ -1943,6 +1943,7 @@ final class HostConnection: ObservableObject {
         // queued ahead of remote updates and never performs disk work on MainActor.
         if loadedSessionCacheKey != sessionCacheKey(pairing) {
             sessions = []; sessionIndex = [:]
+            if !hostState.connected { unifiedCodexHistory = false }
             _ = queueSessionCatalog([], loadKey: sessionCacheKey(pairing))
         }
         cachedSessionIds = []; cachedIndexLoaded = false; cachedHistoryOptions = []; turnTimings = [:]; timingsBySession = [:]
@@ -4140,15 +4141,28 @@ final class HostConnection: ObservableObject {
             var rows = incoming
             if let loadKey { rows = await self.localStores.loadCatalog(key: loadKey, preferences: self.preferences) }
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
-            let retained = Set(self.runtimes.flatMap { [$0.sessionId, $0.codexCatalogId].compactMap { $0 } })
-                .union(self.graphs.keys).union(self.cachedSessionIds)
+            let onlineDirectoryIds = Set(self.runtimes.compactMap(\.directorySessionId))
+            let supersededWireIds = Set(self.runtimes.compactMap { runtime -> String? in
+                guard let catalogId = runtime.codexCatalogId, let wireId = runtime.sessionId, wireId != catalogId else { return nil }
+                return wireId
+            })
+            let retained = onlineDirectoryIds
+                .union(self.graphs.keys.filter { !supersededWireIds.contains($0) })
+                .union(self.cachedSessionIds.filter { !supersededWireIds.contains($0) })
+            let unified = loadKey != nil && !self.hostState.connected
+                ? rows.contains { $0.sessionId.hasPrefix("codex-history:") }
+                : self.unifiedCodexHistory
             let prepared = await self.sessionCatalogWorker.merge(current: self.sessions, incoming: rows,
-                completeKinds: completeKinds, retained: retained, cacheLoaded: self.cachedIndexLoaded,
+                completeKinds: completeKinds, retained: retained, onlineDirectoryIds: onlineDirectoryIds,
+                supersededWireIds: supersededWireIds, cacheLoaded: self.cachedIndexLoaded,
                 identity: identity, replacing: replacing || loadKey != nil,
-                unifiedCodex: self.unifiedCodexHistory, keepOtherCodexView: loadKey == nil,
+                unifiedCodex: unified, keepOtherCodexView: loadKey == nil,
                 fromLocalCache: loadKey != nil, previewTitles: previewTitles)
             guard !Task.isCancelled, generation == self.connectionGeneration else { return }
-            if let loadKey { self.loadedSessionCacheKey = loadKey }
+            if let loadKey {
+                self.loadedSessionCacheKey = loadKey
+                if !self.hostState.connected { self.unifiedCodexHistory = unified }
+            }
             if prepared.changed {
                 self.sessionIndex = prepared.index
                 self.sessions = prepared.sessions

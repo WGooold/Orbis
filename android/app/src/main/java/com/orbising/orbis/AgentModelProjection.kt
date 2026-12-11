@@ -192,13 +192,22 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         )
         val merged = normalizedCurrent.filterValues { entry ->
             if (entry.sessionId in listed) return@filterValues true
-            if (entry.sessionId in supersededWireIds && entry.isUnverifiedRuntimeStub) return@filterValues false
+            if (entry.sessionId in supersededWireIds && (entry.isUnverifiedRuntimeStub || entry.isRuntimeOnlyPlaceholder)) {
+                return@filterValues false
+            }
+            if (entry.sessionId in onlineDirectoryIds) return@filterValues true
             if (isPhantomCodexStub(entry, shadowIndex, onlineDirectoryIds)) return@filterValues false
-            if (entry.hasHistoryCache || entry.sessionId in onlineDirectoryIds) return@filterValues true
             if (entry.isUnverifiedRuntimeStub && completeKinds.isNotEmpty()) return@filterValues false
             val effectiveKind = entry.agentKind ?: "pi"
+            if (state.unifiedCodexHistory && "codex" in completeKinds && entry.isRuntimeOnlyPlaceholder &&
+                effectiveKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(entry.sessionId)) {
+                return@filterValues false
+            }
+            if (entry.hasHistoryCache) return@filterValues true
             effectiveKind !in completeKinds ||
-                (effectiveKind in setOf("codex", "codexDesktop") && isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory)
+                (effectiveKind in setOf("codex", "codexDesktop") &&
+                    isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory &&
+                    !entry.isRuntimeOnlyPlaceholder)
         }.toMutableMap()
         for (entry in incomingNormalized) {
             val previous = merged[entry.sessionId]

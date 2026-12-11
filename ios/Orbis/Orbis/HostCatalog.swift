@@ -18,10 +18,13 @@ extension SessionSummary {
         return copy
     }
 
+    var isRuntimeOnlyPlaceholder: Bool {
+        createdAt == 0 && modifiedAt == 0 && messageCount == 0
+    }
+
     var isUnverifiedRuntimeStub: Bool {
         let hasKind = !(agentKind?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        return !hasKind && inferredCatalogAgentKind(sessionId) == nil &&
-            createdAt == 0 && modifiedAt == 0 && messageCount == 0
+        return !hasKind && inferredCatalogAgentKind(sessionId) == nil && isRuntimeOnlyPlaceholder
     }
 
     var resolvedCatalogTitle: String? {
@@ -48,8 +51,7 @@ func isPhantomCodexStub(_ entry: SessionSummary, shadowIndex: [String: Set<Strin
     guard !shadowIndex.isEmpty, entry.isUnverifiedRuntimeStub, !onlineDirectoryIds.contains(entry.sessionId) else { return false }
     let cwd = entry.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cwd.isEmpty, let titles = shadowIndex[entry.cwd] else { return false }
-    let title = entry.resolvedCatalogTitle
-    return title == nil || titles.contains(title)
+    return titles.contains(entry.resolvedCatalogTitle)
 }
 
 struct HostCatalogRequest {
@@ -212,7 +214,8 @@ actor SessionCatalogPreparationWorker {
     private let beforeWork: (@Sendable () -> Void)?
     init(beforeWork: (@Sendable () -> Void)? = nil) { self.beforeWork = beforeWork }
     func merge(current: [SessionSummary], incoming: [SessionSummary], completeKinds: Set<String>,
-               retained: Set<String>, cacheLoaded: Bool, identity: RuntimeSummary? = nil, replacing: Bool = false,
+               retained: Set<String>, onlineDirectoryIds: Set<String> = [], supersededWireIds: Set<String> = [],
+               cacheLoaded: Bool, identity: RuntimeSummary? = nil, replacing: Bool = false,
                unifiedCodex: Bool = false, keepOtherCodexView: Bool = false,
                fromLocalCache: Bool = false, previewTitles: [String: String] = [:]) -> PreparedSessionCatalog {
         beforeWork?()
@@ -259,7 +262,8 @@ actor SessionCatalogPreparationWorker {
         }
         func otherCodexView(_ row: SessionSummary) -> Bool {
             let canonical = row.sessionId.hasPrefix("codex-history:")
-            return keepOtherCodexView && (canonical || ["codex", "codexDesktop"].contains(row.agentKind ?? "")) && canonical != unifiedCodex
+            return keepOtherCodexView && !row.isRuntimeOnlyPlaceholder &&
+                (canonical || ["codex", "codexDesktop"].contains(row.agentKind ?? "")) && canonical != unifiedCodex
         }
         let normalizedCurrent = current.map { $0.withInferredAgentKind() }
         let normalizedIncoming = incoming.map { $0.withInferredAgentKind() }
@@ -284,7 +288,9 @@ actor SessionCatalogPreparationWorker {
             }
             let indexed = Dictionary(rows.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, new in new })
             let shadowIndex = buildUnifiedCodexShadowIndex(indexed.values)
-            let cleaned = indexed.values.filter { !isPhantomCodexStub($0, shadowIndex: shadowIndex) }
+            let cleaned = indexed.values.filter {
+                !isPhantomCodexStub($0, shadowIndex: shadowIndex, onlineDirectoryIds: onlineDirectoryIds)
+            }
             return prepare(cleaned.sorted { $0.modifiedAt > $1.modifiedAt })
         }
         if let runtime = identity, let id = runtime.sessionId {
@@ -303,7 +309,21 @@ actor SessionCatalogPreparationWorker {
                 entry.archived = old.archived; entry.modelProvider = old.modelProvider; entry.codexLaunchModes = old.codexLaunchModes
                 if trimmedNonEmpty(runtime.hostname) == nil { entry.hostname = old.hostname }
             }
-            if let index { sessions[index] = entry } else { sessions.append(entry) }
+            let hasDistinctCatalogId = runtime.codexCatalogId != nil && runtime.codexCatalogId != id
+            if hasDistinctCatalogId && unifiedCodex {
+                if let index, let old {
+                    if old.isUnverifiedRuntimeStub || old.isRuntimeOnlyPlaceholder {
+                        sessions.remove(at: index)
+                    } else {
+                        sessions[index] = entry
+                    }
+                }
+            } else if let index {
+                sessions[index] = entry
+            } else if entry.agentKind != nil &&
+                        !(unifiedCodex && ["codex", "codexDesktop"].contains(entry.agentKind ?? "") && !id.hasPrefix("codex-history:")) {
+                sessions.append(entry)
+            }
             if let catalogId = runtime.codexCatalogId {
                 if let catalogIndex = sessions.firstIndex(where: { $0.sessionId == catalogId }) {
                     var catalogIncoming = sessions[catalogIndex]
@@ -330,10 +350,18 @@ actor SessionCatalogPreparationWorker {
         let shadowIndex = buildUnifiedCodexShadowIndex(referenceById.values)
         var merged = Dictionary(normalizedCurrent.filter { row in
             if listed.contains(row.sessionId) { return true }
-            if isPhantomCodexStub(row, shadowIndex: shadowIndex) { return false }
-            if otherCodexView(row) || retained.contains(row.sessionId) || !cacheLoaded { return true }
-            if row.isUnverifiedRuntimeStub && !completeKinds.isEmpty { return false }
+            if supersededWireIds.contains(row.sessionId) && (row.isUnverifiedRuntimeStub || row.isRuntimeOnlyPlaceholder) {
+                return false
+            }
+            if onlineDirectoryIds.contains(row.sessionId) { return true }
+            if isPhantomCodexStub(row, shadowIndex: shadowIndex, onlineDirectoryIds: onlineDirectoryIds) { return false }
+            if row.isUnverifiedRuntimeStub && !completeKinds.isEmpty && cacheLoaded { return false }
             let effectiveKind = row.agentKind ?? "pi"
+            if unifiedCodex && completeKinds.contains("codex") && row.isRuntimeOnlyPlaceholder &&
+                ["codex", "codexDesktop"].contains(effectiveKind) && !row.sessionId.hasPrefix("codex-history:") {
+                return false
+            }
+            if otherCodexView(row) || retained.contains(row.sessionId) || !cacheLoaded { return true }
             return !completeKinds.contains(effectiveKind)
         }.map { ($0.sessionId, $0) }, uniquingKeysWith: { _, last in last })
         for item in normalizedIncoming { merged[item.sessionId] = retainingSparseTitle(item, from: previousById[item.sessionId]) }

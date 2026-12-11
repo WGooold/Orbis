@@ -778,9 +778,15 @@ internal class HostConnection(
             // SC106: every journal change reconciles warnings that wait on it. Started after
             // construction (the cache load above resumes on a later dispatch).
             launchJournalJob = scope.launch(Dispatchers.Default) { configuredLaunchJournal.changes.collect { updateState { it } } }
-            updateState { current -> current.copy(sessions = restored.sessions + current.sessions,
-                downloads = restored.downloads + current.downloads, uploads = restored.uploads + current.uploads,
-                lastDownloadBrowserPath = restored.lastDownloadBrowserPath) }
+            updateState { current -> current.copy(
+                sessions = restored.sessions + current.sessions,
+                unifiedCodexHistory = if (!current.homeDirectoryReceived && current.agentModelEpoch == null) {
+                    current.unifiedCodexHistory || restored.unifiedCodexHistory
+                } else current.unifiedCodexHistory,
+                downloads = restored.downloads + current.downloads,
+                uploads = restored.uploads + current.uploads,
+                lastDownloadBrowserPath = restored.lastDownloadBrowserPath,
+            ) }
             cacheReady = true
             scheduleSessionCatalogSave()
             connect(device)

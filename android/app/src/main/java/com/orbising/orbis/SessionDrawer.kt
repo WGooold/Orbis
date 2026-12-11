@@ -104,8 +104,11 @@ internal enum class DrawerAgentFilter(
     OpenCode("opencode", "opencode"),
     Agy(AGY_KIND, AGY_KIND);
 
-    fun matches(row: CachedSessionRow): Boolean = kind == null ||
-        if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) kimiKind(row.agentKind, row.sessionId) == kind else row.agentKind == kind
+    fun matches(row: CachedSessionRow): Boolean = kind == null || when (kind) {
+        KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND -> kimiKind(row.agentKind, row.sessionId) == kind
+        "pi" -> row.agentKind == "pi" || row.agentKind == "unknown"
+        else -> row.agentKind == kind
+    }
     val label: String get() = when (kind) {
         null -> L10n.tr("全部")
         KIMI_CODE_KIND -> L10n.tr("Kimi Code Web")

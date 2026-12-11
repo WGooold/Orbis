@@ -47,9 +47,11 @@ internal fun inferredCatalogAgentKind(sessionId: String?): String? {
 internal fun SessionCatalogEntry.withInferredAgentKind(): SessionCatalogEntry =
     if (!agentKind.isNullOrBlank()) this else inferredCatalogAgentKind(sessionId)?.let { copy(agentKind = it) } ?: this
 
+internal val SessionCatalogEntry.isRuntimeOnlyPlaceholder: Boolean
+    get() = createdAt == 0L && modifiedAt == 0L && messageCount == 0
+
 internal val SessionCatalogEntry.isUnverifiedRuntimeStub: Boolean
-    get() = agentKind.isNullOrBlank() && inferredCatalogAgentKind(sessionId) == null &&
-        createdAt == 0L && modifiedAt == 0L && messageCount == 0
+    get() = agentKind.isNullOrBlank() && inferredCatalogAgentKind(sessionId) == null && isRuntimeOnlyPlaceholder
 
 internal fun SessionCatalogEntry.resolvedCatalogTitle(): String? =
     cachedDisplayName?.trim()?.takeIf { it.isNotEmpty() && it != sessionId }
@@ -74,8 +76,7 @@ internal fun isPhantomCodexStub(
     if (codexTitlesByCwd.isEmpty() || !entry.isUnverifiedRuntimeStub || entry.sessionId in onlineDirectoryIds) return false
     if (entry.cwd.isBlank()) return false
     val titles = codexTitlesByCwd[entry.cwd] ?: return false
-    val title = entry.resolvedCatalogTitle()
-    return title == null || title in titles
+    return entry.resolvedCatalogTitle() in titles
 }
 
 internal fun codexModeKind(mode: String): String? = when (mode) { "desktop" -> "codexDesktop"; "terminal" -> "codex"; else -> null }
