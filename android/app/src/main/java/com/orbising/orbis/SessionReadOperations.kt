@@ -361,10 +361,17 @@ internal fun RemoteState.applyFirstSessionPage(operationId: String, loaded: Sess
         timingVersions = (loaded.timingVersions.keys + compatible?.timingVersions.orEmpty().keys).associateWith {
             maxOf(loaded.timingVersions[it] ?: -1, compatible?.timingVersions?.get(it) ?: -1)
         })
+    val owner = runtimes[operation.historyKey]
     val catalogId = sessionGraphKey(operation.historyKey, operation.sessionId)
+    val baseEntry = sessions[catalogId]
+        ?: owner?.catalogEntry()?.takeIf { it.sessionId == catalogId }
+        ?: SessionCatalogEntry(catalogId).withInferredAgentKind()
+    val updatedSessions = if (catalogId in sessions || !(unifiedCodexHistory &&
+            baseEntry.agentKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(catalogId))) {
+        sessions + (catalogId to baseEntry.withHistoryCache(owner?.hostname))
+    } else sessions
     var next = finishHistoryRead(operationId, SessionReadPhase.SUCCEEDED).copy(sessionGraphs = sessionGraphs + (graphKey to graph),
-        sessions = sessions + (catalogId to (sessions[catalogId] ?: SessionCatalogEntry(catalogId))
-            .withHistoryCache(runtimes[operation.historyKey]?.hostname)))
+        sessions = updatedSessions)
     next = if (operation.historyKey.startsWith("offline:")) {
         val branch = buildSessionPath(graph.entries, graph.cursor.leafId)
         next.copy(sessionHistory = next.sessionHistory + (operation.historyKey to SessionHistoryState(operation.sessionId,

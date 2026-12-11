@@ -959,29 +959,31 @@ internal fun mergeSessionCatalogEntry(
     existing: SessionCatalogEntry?,
     incoming: SessionCatalogEntry,
 ): SessionCatalogEntry {
+    val normalizedIncoming = incoming.withInferredAgentKind()
     // Client-local title cache never comes from remote payloads.
-    if (existing == null) return incoming.copy(cachedDisplayName = null)
+    if (existing == null) return normalizedIncoming.copy(cachedDisplayName = null)
+    val normalizedExisting = existing.withInferredAgentKind()
     val mergedName = when {
-        incoming.name == "" -> ""
-        incoming.name?.trim()?.isNotEmpty() == true -> incoming.name.trim()
-        else -> existing.name
+        normalizedIncoming.name == "" -> ""
+        normalizedIncoming.name?.trim()?.isNotEmpty() == true -> normalizedIncoming.name.trim()
+        else -> normalizedExisting.name
     }
-    val mergedFirstMessage = incoming.firstMessage?.takeIf(String::isNotBlank) ?: existing.firstMessage
-    val clearedNative = incoming.name == "" && existing.name != ""
-    return existing.copy(
+    val mergedFirstMessage = normalizedIncoming.firstMessage?.takeIf(String::isNotBlank) ?: normalizedExisting.firstMessage
+    val clearedNative = normalizedIncoming.name == "" && normalizedExisting.name != ""
+    return normalizedExisting.copy(
         name = mergedName,
-        cwd = incoming.cwd.ifBlank { existing.cwd },
+        cwd = normalizedIncoming.cwd.ifBlank { normalizedExisting.cwd },
         firstMessage = mergedFirstMessage,
-        createdAt = if (incoming.createdAt > 0) incoming.createdAt else existing.createdAt,
-        modifiedAt = maxOf(existing.modifiedAt, incoming.modifiedAt),
-        messageCount = maxOf(existing.messageCount, incoming.messageCount),
-        hasHistoryCache = existing.hasHistoryCache || incoming.hasHistoryCache,
-        hostname = incoming.hostname?.takeIf(String::isNotBlank) ?: existing.hostname,
-        agentKind = incoming.agentKind ?: existing.agentKind,
-        archived = incoming.archived ?: existing.archived,
-        modelProvider = incoming.modelProvider?.takeIf(String::isNotBlank) ?: existing.modelProvider,
-        cachedDisplayName = if (clearedNative) mergedFirstMessage?.let(::sessionMessagePreview) else existing.cachedDisplayName,
-        codexLaunchModes = incoming.codexLaunchModes ?: existing.codexLaunchModes,
+        createdAt = if (normalizedIncoming.createdAt > 0) normalizedIncoming.createdAt else normalizedExisting.createdAt,
+        modifiedAt = maxOf(normalizedExisting.modifiedAt, normalizedIncoming.modifiedAt),
+        messageCount = maxOf(normalizedExisting.messageCount, normalizedIncoming.messageCount),
+        hasHistoryCache = normalizedExisting.hasHistoryCache || normalizedIncoming.hasHistoryCache,
+        hostname = normalizedIncoming.hostname?.takeIf(String::isNotBlank) ?: normalizedExisting.hostname,
+        agentKind = normalizedIncoming.agentKind ?: normalizedExisting.agentKind,
+        archived = normalizedIncoming.archived ?: normalizedExisting.archived,
+        modelProvider = normalizedIncoming.modelProvider?.takeIf(String::isNotBlank) ?: normalizedExisting.modelProvider,
+        cachedDisplayName = if (clearedNative) mergedFirstMessage?.let(::sessionMessagePreview) else normalizedExisting.cachedDisplayName,
+        codexLaunchModes = normalizedIncoming.codexLaunchModes ?: normalizedExisting.codexLaunchModes,
     )
 }
 
@@ -1392,16 +1394,54 @@ internal fun RuntimeSummary.catalogEntry(): SessionCatalogEntry? = directorySess
         hostname = hostname,
         modifiedAt = 0,
         messageCount = 0,
-        // 在线进程合入目录时也要带 agentKind（codex 是固定虚拟 runtimeId，Pi 是 UUID），
-        // 否则侧栏在 session.list 刷新前无法给在线 codex 会话画角标。
-        agentKind = if (codexCatalogId != null) "codex" else agentKind,
+        // 在线进程合入目录时也要带 agentKind（codex/claude/dsh 等带确定性 runtimeId 前缀，Pi 是 UUID），
+        // 避免在 identity 到达前把带前缀的在线进程写入为 agentKind=null 的幽灵 Pi 条目。
+        agentKind = if (codexCatalogId != null) "codex"
+            else agentKind ?: AgentCatalog.runtimeAgentKind(runtimeId) ?: inferredCatalogAgentKind(id),
     )
+}
+
+internal fun mergeLiveRuntimeCatalog(
+    sessions: Map<String, SessionCatalogEntry>,
+    runtime: RuntimeSummary,
+    unifiedCodexHistory: Boolean,
+): Map<String, SessionCatalogEntry> {
+    var cleaned = sessions
+    val catalogId = runtime.codexCatalogId
+    val wireId = runtime.sessionId
+    var migratedTitle: String? = null
+    var migratedHistoryCache = false
+    if (catalogId != null && wireId != null && wireId != catalogId) {
+        val wireEntry = cleaned[wireId]
+        if (wireEntry != null && wireEntry.agentKind == null) {
+            cleaned = cleaned - wireId
+            migratedTitle = wireEntry.cachedDisplayName?.takeIf(String::isNotBlank)
+            migratedHistoryCache = wireEntry.hasHistoryCache
+        }
+    }
+    val entry = runtime.catalogEntry() ?: return cleaned
+    val existing = cleaned[entry.sessionId]
+    if (existing == null) {
+        if (entry.agentKind == null) return cleaned
+        if (unifiedCodexHistory && entry.agentKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(entry.sessionId)) {
+            return cleaned
+        }
+    }
+    var merged = mergeSessionCatalogEntry(existing, entry)
+    if (migratedTitle != null && merged.cachedDisplayName.isNullOrBlank()) {
+        merged = merged.copy(cachedDisplayName = migratedTitle)
+    }
+    if (migratedHistoryCache && !merged.hasHistoryCache) {
+        merged = merged.copy(hasHistoryCache = true)
+    }
+    return cleaned + (entry.sessionId to merged)
 }
 
 /** codex 的固定虚拟 runtimeId（host 侧同值）。Pi 的 runtimeId 是随机 UUID，不会撞。 */
 const val CODEX_RUNTIME_ID = "codex"
 
-internal val CachedSessionRow.agentKind: String get() = catalogEntry?.agentKind ?: "unknown"
+internal val CachedSessionRow.agentKind: String
+    get() = catalogEntry?.agentKind ?: inferredCatalogAgentKind(sessionId) ?: "unknown"
 
 /** 该侧栏行是不是 codex 会话：目录条目优先，在线 runtime 兜底（session.list 未刷新时条目可能为 null）。 */
 internal val CachedSessionRow.isCodex: Boolean
@@ -1499,18 +1539,37 @@ internal fun cachedHistoryRows(
 ): List<CachedSessionRow> {
     if (host == null) return emptyList()
     // ADR-0049 §6.4：未结算的归档叠加在目录上，卡片立即出现在目标列表。
-    val catalog = state.sessionsWithLedger().filterValues { row ->
+    val allRuntimes = state.runtimes.values
+    val onlineDirectoryIds = HashSet<String>(allRuntimes.size)
+    val supersededWireIds = HashSet<String>()
+    val eligibleRuntimes = ArrayList<RuntimeSummary>(allRuntimes.size)
+    for (runtime in allRuntimes) {
+        val dirId = runtime.directorySessionId
+        if (dirId != null) onlineDirectoryIds.add(dirId)
+        val wireId = runtime.sessionId
+        if (runtime.codexCatalogId != null && wireId != null && wireId != runtime.codexCatalogId) {
+            supersededWireIds.add(wireId)
+        }
+        val runtimeKind = runtime.agentKind ?: AgentCatalog.runtimeAgentKind(runtime.runtimeId)
+        if (dirId != null &&
+            !isBotOwnedRuntime(runtime, state.botSnapshot) &&
+            !isBotOwnedSession(dirId, runtime.cwd, state.botSnapshot) &&
+            (runtimeKind !in setOf("codex", "codexDesktop") && !isCodexCatalogId(dirId) ||
+                isCodexCatalogId(dirId) == state.unifiedCodexHistory)) {
+            eligibleRuntimes.add(runtime)
+        }
+    }
+    val normalizedSessions = state.sessionsWithLedger().mapValues { (_, row) -> row.withInferredAgentKind() }
+    val shadowIndex = buildUnifiedCodexShadowIndex(normalizedSessions.values)
+    val catalog = normalizedSessions.filterValues { row ->
         !isBotOwnedSession(row.sessionId, row.cwd, state.botSnapshot) &&
+            !(row.sessionId in supersededWireIds && row.isUnverifiedRuntimeStub) &&
+            !isPhantomCodexStub(row, shadowIndex, onlineDirectoryIds) &&
             (state.supportsKimiCode(row.agentKind, row.sessionId)) &&
             (row.agentKind !in setOf("codex", "codexDesktop") && !isCodexCatalogId(row.sessionId) ||
                 isCodexCatalogId(row.sessionId) == state.unifiedCodexHistory)
     }
-    val runtimesBySession = state.runtimes.values
-        .filter {
-            it.directorySessionId != null &&
-                !isBotOwnedRuntime(it, state.botSnapshot) &&
-                !isBotOwnedSession(it.directorySessionId ?: it.sessionId, it.cwd, state.botSnapshot)
-        }
+    val runtimesBySession = eligibleRuntimes
         .sortedBy { title(it.sessionId, it) }
         .groupBy { it.directorySessionId.orEmpty() }
     val rows = linkedMapOf<String, CachedSessionRow>()
@@ -2252,9 +2311,7 @@ class RelayReducer(
                 }
                 var sessions = state.sessions
                 for (runtime in runtimes.values) {
-                    runtime.catalogEntry()?.let { entry ->
-                        sessions = sessions + (entry.sessionId to mergeSessionCatalogEntry(sessions[entry.sessionId], entry))
-                    }
+                    sessions = mergeLiveRuntimeCatalog(sessions, runtime, unifiedCodexHistory)
                 }
                 val runtimeViews = state.runtimeSessionViews
                     .filterKeys(runtimes::containsKey)
@@ -2442,11 +2499,8 @@ class RelayReducer(
                             chatSyncError = state.sessionSyncFailures[runtime.runtimeId],
                         )
                 }
-                val runtimeCatalog = runtime.catalogEntry()
                 val runtimeView = runtime.sessionView(runtime.runtimeId).takeUnless { versioned }
-                val sessions = runtimeCatalog?.let { entry ->
-                    state.sessions + (entry.sessionId to mergeSessionCatalogEntry(state.sessions[entry.sessionId], entry))
-                } ?: state.sessions
+                val sessions = mergeLiveRuntimeCatalog(state.sessions, runtime, state.unifiedCodexHistory)
                 state.copy(
                     sessions = sessions,
                     sessionGraphs = state.sessionGraphs,
@@ -3000,11 +3054,7 @@ class RelayReducer(
                         nextSessionSyncRequests = nextSessionSyncRequests - runtimeId
                     }
                 }
-                metadata.catalogEntry()?.let { entry ->
-                    nextSessions = nextSessions + (
-                        entry.sessionId to mergeSessionCatalogEntry(nextSessions[entry.sessionId], entry)
-                    )
-                }
+                nextSessions = mergeLiveRuntimeCatalog(nextSessions, metadata, state.unifiedCodexHistory)
                 if (metadata.isSyncPending(state.selectedRuntimeId, state.sessionGraphs)) {
                     nextSessionSyncRequests = nextSessionSyncRequests + runtimeId
                 }
@@ -3264,8 +3314,13 @@ class RelayReducer(
                     val owner = state.runtimes[runtimeId]
                     val storage = owner?.directorySessionId ?: snapshot.sessionId
                     nextSessionGraphs = state.sessionGraphs + (storage to graphForProjection)
-                    nextSessions = nextSessions + (storage to (nextSessions[storage] ?: owner?.catalogEntry() ?: SessionCatalogEntry(storage))
-                        .withHistoryCache(owner?.hostname))
+                    val baseEntry = nextSessions[storage]
+                        ?: owner?.catalogEntry()?.takeIf { it.sessionId == storage }
+                        ?: SessionCatalogEntry(storage).withInferredAgentKind()
+                    if (storage in nextSessions || !(state.unifiedCodexHistory &&
+                            baseEntry.agentKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(storage))) {
+                        nextSessions = nextSessions + (storage to baseEntry.withHistoryCache(owner?.hostname))
+                    }
                 }
                 val hasRenderableCurrentView = currentViewLeaf != null && currentGraph.entries.containsKey(currentViewLeaf)
                 val hasRenderableTarget = targetLeafId != null && mergedGraph.entries.containsKey(targetLeafId)

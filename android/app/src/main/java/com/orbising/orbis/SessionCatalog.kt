@@ -37,6 +37,47 @@ data class SessionCatalogEntry(
 )
 
 internal fun isCodexCatalogId(id: String?): Boolean = id?.startsWith("codex-history:") == true
+
+internal fun inferredCatalogAgentKind(sessionId: String?): String? {
+    val id = sessionId?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    if (isCodexCatalogId(id)) return "codex"
+    return AgentCatalog.runtimeAgentKind(id)?.takeIf { ':' in id }
+}
+
+internal fun SessionCatalogEntry.withInferredAgentKind(): SessionCatalogEntry =
+    if (!agentKind.isNullOrBlank()) this else inferredCatalogAgentKind(sessionId)?.let { copy(agentKind = it) } ?: this
+
+internal val SessionCatalogEntry.isUnverifiedRuntimeStub: Boolean
+    get() = agentKind.isNullOrBlank() && inferredCatalogAgentKind(sessionId) == null &&
+        createdAt == 0L && modifiedAt == 0L && messageCount == 0
+
+internal fun SessionCatalogEntry.resolvedCatalogTitle(): String? =
+    cachedDisplayName?.trim()?.takeIf { it.isNotEmpty() && it != sessionId }
+        ?: name?.trim()?.takeIf { it.isNotEmpty() && it != sessionId }
+        ?: firstMessage?.let(::sessionMessagePreview)
+
+internal fun buildUnifiedCodexShadowIndex(sessions: Collection<SessionCatalogEntry>): Map<String, Set<String?>> {
+    var index: MutableMap<String, MutableSet<String?>>? = null
+    for (entry in sessions) {
+        if (!isCodexCatalogId(entry.sessionId) || entry.cwd.isBlank()) continue
+        if (index == null) index = HashMap()
+        index.getOrPut(entry.cwd, ::HashSet).add(entry.resolvedCatalogTitle())
+    }
+    return index ?: emptyMap()
+}
+
+internal fun isPhantomCodexStub(
+    entry: SessionCatalogEntry,
+    codexTitlesByCwd: Map<String, Set<String?>>,
+    onlineDirectoryIds: Set<String> = emptySet(),
+): Boolean {
+    if (codexTitlesByCwd.isEmpty() || !entry.isUnverifiedRuntimeStub || entry.sessionId in onlineDirectoryIds) return false
+    if (entry.cwd.isBlank()) return false
+    val titles = codexTitlesByCwd[entry.cwd] ?: return false
+    val title = entry.resolvedCatalogTitle()
+    return title == null || title in titles
+}
+
 internal fun codexModeKind(mode: String): String? = when (mode) { "desktop" -> "codexDesktop"; "terminal" -> "codex"; else -> null }
 internal fun codexModeTitle(mode: String): String = L10n.tr(if (mode == "desktop") "桌面启动" else "终端启动")
 internal fun RemoteState.codexResumeModes(id: String): List<String> {
@@ -93,9 +134,17 @@ class SessionCatalogStore internal constructor(
                 (it.hostId == null || it.hostId == hostId)
         } ?: return emptyList()
         // Old catalogs already belong to this exact pairing's device/Relay namespace.
-        // Bind that namespace once, preserving all sessions, including empty and offline ones.
-        if (stored.hostId == null || source !== file) runCatching { save(device, hostId, stored.sessions) }
-        return stored.sessions
+        // Bind that namespace once, preserving all sessions, including empty and offline ones,
+        // while normalizing namespaced session IDs and evicting unverified Codex duplicate stubs.
+        val normalized = stored.sessions
+            .map(SessionCatalogEntry::withInferredAgentKind)
+            .associateBy(SessionCatalogEntry::sessionId)
+        val shadowIndex = buildUnifiedCodexShadowIndex(normalized.values)
+        val cleaned = normalized.values.filterNot { entry -> isPhantomCodexStub(entry, shadowIndex) }
+        if (stored.hostId == null || source !== file || cleaned != stored.sessions) {
+            runCatching { save(device, hostId, cleaned) }
+        }
+        return cleaned
     }
 
     @Synchronized
