@@ -366,7 +366,7 @@ struct SessionDrawerView: View, Equatable {
         guard kind != "hermes", kind != "agy" else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
-        let runtimes = store.runtimes.filter { $0.sessionId == session.sessionId }
+        let runtimes = store.runtimes.filter { $0.directorySessionId == session.sessionId || $0.sessionId == session.sessionId }
         guard !runtimes.isEmpty else { return nil }
         if kind == "pi" { return L10n.tr("请先退出 Pi 会话") }
         if kind == "claude" { return L10n.tr("请先退出 Claude Code 会话") }
@@ -512,7 +512,8 @@ struct SessionDrawerView: View, Equatable {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     ZStack {
-                        AgentEmblem(kind: session.agentKind, size: 16, recessed: false).opacity(store.activatingSessionId == session.sessionId ? 0 : 1)
+                        AgentEmblem(kind: session.agentKind ?? inferredCatalogAgentKind(session.sessionId), size: 16, recessed: false)
+                            .opacity(store.activatingSessionId == session.sessionId ? 0 : 1)
                         if store.activatingSessionId == session.sessionId { ProgressView().controlSize(.mini) }
                     }.frame(width: 16, height: 16)
                     Text(catalog.titles[session.sessionId] ?? session.sessionId).font(.orbisLabel())

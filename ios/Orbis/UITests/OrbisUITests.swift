@@ -6076,4 +6076,116 @@ final class OrbisUITests: XCTestCase {
         saveShot("13-resource-manager-after-bot-sleep", app: app)
     }
 
+    func testUnifiedCodexDrawerEvictsPhantomPiRowsSupportsPiFilterAndGuardsUntypedArchive() {
+        let catalogA = "codex-history:" + String(repeating: "a", count: 64)
+        let catalogB = "codex-history:" + String(repeating: "b", count: 64)
+        let catalogC = "codex-history:" + String(repeating: "c", count: 64)
+
+        // 1. Offline cold-start cache hydration: seeds unifiedCodexHistory=true from persisted codex-history:*
+        // and hides/cleans polluted phantom codex-desktop:* & bare wire-ID duplicates immediately.
+        let offlineApp = launch("drawer", arguments: [
+            "--preview-reduce-motion",
+            "--preview-unified-codex-phantom-regression",
+            "--preview-unified-codex-phantom-offline",
+        ])
+        XCTAssertTrue(offlineApp.buttons["drawer-session-" + catalogA].waitForExistence(timeout: 8))
+        let offlineMore = offlineApp.buttons["drawer-session-preview-more"]
+        if offlineMore.waitForExistence(timeout: 2) && offlineMore.isHittable { offlineMore.tap() }
+        XCTAssertTrue(offlineApp.buttons["drawer-session-" + catalogB].exists)
+        XCTAssertTrue(offlineApp.buttons["drawer-session-" + catalogC].exists)
+        XCTAssertTrue(offlineApp.buttons["drawer-session-real-pi-1"].exists)
+        XCTAssertTrue(offlineApp.buttons["drawer-session-legacy-pi-1"].exists)
+        XCTAssertFalse(offlineApp.buttons["drawer-session-codex-desktop:thread-a"].exists)
+        XCTAssertFalse(offlineApp.buttons["drawer-session-019c-bare-thread-b"].exists)
+        capture("unified-codex-offline-self-healed", app: offlineApp)
+        offlineApp.terminate()
+
+        // 2. Online handshake + complete HostState.catalog + busy unified Codex archive guard + Pi filter + untyped archive guard + dual-mode resume.
+        let app = launch("drawer", arguments: [
+            "--preview-reduce-motion",
+            "--preview-unified-codex-phantom-regression",
+        ])
+        XCTAssertTrue(app.buttons["drawer-session-" + catalogA].waitForExistence(timeout: 8))
+        let more = app.buttons["drawer-session-preview-more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 4))
+        more.tap()
+        XCTAssertTrue(app.buttons["drawer-session-" + catalogB].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["drawer-session-" + catalogC].exists)
+        XCTAssertTrue(app.buttons["drawer-session-real-pi-1"].exists)
+        XCTAssertTrue(app.buttons["drawer-session-legacy-pi-1"].exists)
+        XCTAssertTrue(app.buttons["drawer-session-online-pi-untitled"].exists)
+        // Zero phantom / orphan / raw wire-ID rows in drawer UI.
+        for forbidden in ["codex-desktop:thread-a", "019c-bare-thread-b", "019c-orphan-stub", "019c-cli", "codex-desktop:019c-desk"] {
+            XCTAssertFalse(app.buttons["drawer-session-" + forbidden].exists, "不应渲染幽灵残影行 \(forbidden)")
+        }
+        capture("unified-codex-online-clean-drawer", app: app)
+
+        // Busy running unified Codex Desktop session (catalogB -> codex-desktop:019c-desk) blocks archive via directorySessionId.
+        let busyCodexRow = app.buttons["drawer-session-" + catalogB]
+        busyCodexRow.press(forDuration: 0.8)
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["等待任务完成后归档"].exists)
+        XCTAssertFalse(app.buttons["归档选中会话"].isEnabled)
+        capture("unified-codex-busy-archive-guard", app: app)
+        app.buttons["退出多选"].tap()
+
+        // Filter menu shows unified "Codex" (no separate "Codex Desktop"); selecting "Pi" shows legacy untyped Pi alongside real/online Pi.
+        let filter = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "筛选会话：")).firstMatch
+        filter.tap()
+        let menu = app.descendants(matching: .any)["orbis-menu-panel"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 3))
+        XCTAssertTrue(menu.buttons["Codex"].exists)
+        XCTAssertFalse(menu.buttons["Codex Desktop"].exists)
+        menu.buttons["Pi"].tap()
+        XCTAssertTrue(app.buttons["drawer-session-legacy-pi-1"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["drawer-session-real-pi-1"].exists)
+        XCTAssertTrue(app.buttons["drawer-session-online-pi-untitled"].exists)
+        XCTAssertFalse(app.buttons["drawer-session-" + catalogA].exists)
+        capture("unified-codex-pi-filter-includes-legacy", app: app)
+
+        // Untyped legacy Pi row remains protected from archiving ("尚未获取会话类型").
+        app.buttons["drawer-session-legacy-pi-1"].press(forDuration: 0.8)
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts["尚未获取会话类型"].exists)
+        XCTAssertFalse(app.buttons["归档选中会话"].isEnabled)
+        capture("unified-codex-untyped-pi-archive-guard", app: app)
+        app.buttons["退出多选"].tap()
+
+        // Switch back to All and tap offline unified Codex session with both launch modes -> verify launch mode dialog.
+        let piFilterButton = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "筛选会话：")).firstMatch
+        piFilterButton.tap()
+        XCTAssertTrue(app.buttons["全部"].waitForExistence(timeout: 3))
+        app.buttons["全部"].tap()
+        let moreAfterReset = app.buttons["drawer-session-preview-more"]
+        if moreAfterReset.waitForExistence(timeout: 2) && moreAfterReset.isHittable { moreAfterReset.tap() }
+        let dualModeRow = app.buttons["drawer-session-" + catalogC]
+        XCTAssertTrue(dualModeRow.waitForExistence(timeout: 4))
+        dualModeRow.tap()
+        XCTAssertTrue(app.staticTexts["启动方式"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["桌面启动"].exists)
+        XCTAssertTrue(app.buttons["终端启动"].exists)
+        capture("unified-codex-dual-mode-resume-dialog", app: app)
+        app.terminate()
+
+        // 3. Disabling Pi in Agent Enablement hides both explicit Pi and legacy untyped Pi fallback rows.
+        let piDisabledApp = launch("drawer", arguments: [
+            "--preview-reduce-motion",
+            "--preview-unified-codex-phantom-regression",
+            "--preview-agent-enablement",
+        ])
+        XCTAssertTrue(piDisabledApp.buttons["drawer-session-" + catalogA].waitForExistence(timeout: 8))
+        XCTAssertTrue(piDisabledApp.buttons["drawer-session-" + catalogB].exists)
+        XCTAssertTrue(piDisabledApp.buttons["drawer-session-" + catalogC].exists)
+        // Wait for agent.enablement.snapshot (pi: enabled=false) to settle and evict Pi/untyped rows from drawer projection.
+        let legacyGone = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: piDisabledApp.buttons["drawer-session-legacy-pi-1"]
+        )
+        XCTAssertEqual(XCTWaiter().wait(for: [legacyGone], timeout: 6), .completed)
+        XCTAssertFalse(piDisabledApp.buttons["drawer-session-real-pi-1"].exists)
+        XCTAssertFalse(piDisabledApp.buttons["drawer-session-online-pi-untitled"].exists)
+        capture("unified-codex-pi-disabled-gate", app: piDisabledApp)
+        piDisabledApp.terminate()
+    }
+
 }
