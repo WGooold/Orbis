@@ -1099,11 +1099,28 @@ private struct OrbisSheetThemedContainer<Content: View>: View {
     }
 }
 
+private struct OrbisSheetSelectedDetentKey: EnvironmentKey {
+    static let defaultValue: OrbisSheetDetent = .large
+}
+
+extension EnvironmentValues {
+    var orbisSheetSelectedDetent: OrbisSheetDetent {
+        get { self[OrbisSheetSelectedDetentKey.self] }
+        set { self[OrbisSheetSelectedDetentKey.self] = newValue }
+    }
+}
+
+@MainActor
+private final class OrbisSheetDetentObserver: ObservableObject {
+    @Published var selectedDetent: OrbisSheetDetent = .large
+}
+
 private struct OrbisSheetRootView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.orbisColorMode) private var colorMode
     @ObservedObject var overlay: OrbisOverlay
+    @ObservedObject var detentObserver: OrbisSheetDetentObserver
     let content: () -> AnyView
     let dismiss: () -> Void
     let retire: () -> Void
@@ -1130,6 +1147,7 @@ private struct OrbisSheetRootView: View {
                 .environment(\.orbisSurface, OrbisSurfaceContext(layer: 1, depth: 1, innerRadius: 16))
                 .environment(\.orbisDismiss, dismiss)
                 .environment(\.orbisRetire, retire)
+                .environment(\.orbisSheetSelectedDetent, detentObserver.selectedDetent)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: 720)
@@ -1166,6 +1184,7 @@ private struct OrbisSheetRootView: View {
 private final class OrbisSheetViewController: UIViewController, UISheetPresentationControllerDelegate {
     var ownerID: UUID
     let sheetOverlay = OrbisOverlay()
+    let detentObserver = OrbisSheetDetentObserver()
     var onDismissedBySystem: ((UUID) -> Void)?
     var onRequestDismiss: ((UUID) -> Void)?
     var onRequestRetire: ((UUID) -> Void)?
@@ -1255,6 +1274,7 @@ private final class OrbisSheetViewController: UIViewController, UISheetPresentat
 
     func sheetPresentationControllerDidChangeSelectedDetentIdentifier(_ sheetPresentationController: UISheetPresentationController) {
         userInteractedWithDetent = true
+        detentObserver.selectedDetent = sheetPresentationController.selectedDetentIdentifier == .medium ? .medium : .large
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -1272,6 +1292,7 @@ private final class OrbisSheetViewController: UIViewController, UISheetPresentat
         }
         let root = OrbisSheetThemedContainer(content: OrbisSheetRootView(
             overlay: sheetOverlay,
+            detentObserver: detentObserver,
             content: content,
             dismiss: { [weak self] in
                 guard let self else { return }
@@ -1338,6 +1359,7 @@ private final class OrbisSheetViewController: UIViewController, UISheetPresentat
         } else {
             apply()
         }
+        detentObserver.selectedDetent = sheet.selectedDetentIdentifier == .medium ? .medium : .large
     }
 
     private func currentColorScheme() -> ColorScheme {

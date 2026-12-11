@@ -15,9 +15,19 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,11 +48,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -53,8 +65,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
@@ -87,9 +97,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -669,6 +681,7 @@ private data class WorkspaceQuickPill(
     val title: String,
     val icon: ImageVector,
     val path: String,
+    val isFavorite: Boolean = false,
 )
 
 private fun quickRootIcon(kind: String): ImageVector = when (kind) {
@@ -724,6 +737,7 @@ fun SharedWorkspaceSheetContent(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
     val palette = LocalOrbisPalette.current
     val accent = MaterialTheme.colorScheme.primary
     val closeAction = sheetCloseAction(onClose)
@@ -737,11 +751,17 @@ fun SharedWorkspaceSheetContent(
     var imageOffset by remember { mutableStateOf(Offset.Zero) }
     var markdownRendered by remember { mutableStateOf(true) }
     var feedbackToast by remember { mutableStateOf<String?>(null) }
+    var lastToastText by remember { mutableStateOf("") }
     var toastNonce by remember { mutableIntStateOf(0) }
 
     var favoritePaths by remember(hostId) {
         mutableStateOf(SharedWorkspaceFavoritesStore.load(context, hostId))
     }
+    var recentlyFavoritedPath by remember { mutableStateOf<String?>(null) }
+    var favoritePulseNonce by remember { mutableIntStateOf(0) }
+    val starScale = remember { Animatable(1f) }
+    val starRotation = remember { Animatable(0f) }
+    val quickPillsListState = rememberLazyListState()
     var pathJumpEditing by remember { mutableStateOf(false) }
     var pathJumpDraft by remember { mutableStateOf("") }
     var uploadMenuOpen by remember { mutableStateOf(false) }
@@ -758,8 +778,44 @@ fun SharedWorkspaceSheetContent(
     val isCurrentPathFavorited = currentPath.isNotBlank() && currentPath in favoritePaths
 
     fun showToast(message: String) {
+        lastToastText = message
         feedbackToast = message
         toastNonce++
+    }
+
+    fun toggleFavorite(path: String, displayName: String = sharedWorkspaceFolderDisplayName(path)) {
+        val wasFavorited = path in favoritePaths
+        favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, path)
+        if (!wasFavorited) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            recentlyFavoritedPath = path
+            favoritePulseNonce++
+            showToast(L10n.tr("已收藏「{0}」到快捷栏", displayName))
+            scope.launch {
+                if (path == currentPath) {
+                    launch {
+                        starScale.snapTo(1.32f)
+                        starScale.animateTo(1f, OrbisMotion.pop())
+                    }
+                    launch {
+                        starRotation.snapTo(-22f)
+                        starRotation.animateTo(0f, OrbisMotion.pop())
+                    }
+                }
+                delay(60)
+                quickPillsListState.animateScrollToItem(0)
+            }
+        } else {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (recentlyFavoritedPath == path) recentlyFavoritedPath = null
+            showToast(L10n.tr("已取消收藏「{0}」", displayName))
+            if (path == currentPath) {
+                scope.launch {
+                    starScale.snapTo(0.84f)
+                    starScale.animateTo(1f, OrbisMotion.pop())
+                }
+            }
+        }
     }
 
     fun submitPathJump() {
@@ -810,6 +866,18 @@ fun SharedWorkspaceSheetContent(
                 )
             }
         }
+        for (fav in favoritePaths) {
+            if (!seen.add(fav)) continue
+            list.add(
+                WorkspaceQuickPill(
+                    id = "fav:$fav",
+                    title = sharedWorkspaceFolderDisplayName(fav),
+                    icon = Icons.Rounded.Star,
+                    path = fav,
+                    isFavorite = true,
+                ),
+            )
+        }
         for (root in roots) {
             if (!seen.add(root.path)) continue
             list.add(
@@ -821,17 +889,6 @@ fun SharedWorkspaceSheetContent(
                 ),
             )
         }
-        for (fav in favoritePaths) {
-            if (!seen.add(fav)) continue
-            list.add(
-                WorkspaceQuickPill(
-                    id = "fav:$fav",
-                    title = sharedWorkspaceFolderDisplayName(fav),
-                    icon = Icons.Rounded.Star,
-                    path = fav,
-                ),
-            )
-        }
         list
     }
 
@@ -839,6 +896,13 @@ fun SharedWorkspaceSheetContent(
         if (feedbackToast != null) {
             delay(2400)
             feedbackToast = null
+        }
+    }
+
+    LaunchedEffect(favoritePulseNonce) {
+        if (recentlyFavoritedPath != null) {
+            delay(1150)
+            recentlyFavoritedPath = null
         }
     }
 
@@ -984,7 +1048,7 @@ fun SharedWorkspaceSheetContent(
 
     @Composable
     fun LiveChatStatusBanner() {
-        if (!isDockedSplit && (isAgentWorking || hasUnreadReply)) {
+        OrbisCollapse(expanded = !isDockedSplit && (isAgentWorking || hasUnreadReply)) {
             NeumorphSurface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1680,6 +1744,7 @@ fun SharedWorkspaceSheetContent(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(if (!isDockedSplit) sheetDragHandleModifier() else Modifier)
                         .padding(horizontal = 16.dp, vertical = if (isDockedSplit) 6.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1703,15 +1768,26 @@ fun SharedWorkspaceSheetContent(
                     }
 
                     if (canWriteCurrentDirectory) {
-                        NeumorphIconButton(
-                            onClick = {
-                                favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, currentPath)
-                            },
-                            icon = if (isCurrentPathFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
-                            contentDescription = if (isCurrentPathFavorited) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录"),
-                            tint = if (isCurrentPathFavorited) accent else null,
-                            compact = true,
+                        val starTint by animateColorAsState(
+                            targetValue = if (isCurrentPathFavorited) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            animationSpec = tween(220),
+                            label = "sw-star-tint",
                         )
+                        Box(
+                            modifier = Modifier.graphicsLayer {
+                                scaleX = starScale.value
+                                scaleY = starScale.value
+                                rotationZ = starRotation.value
+                            },
+                        ) {
+                            NeumorphIconButton(
+                                onClick = { toggleFavorite(currentPath) },
+                                icon = if (isCurrentPathFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                contentDescription = if (isCurrentPathFavorited) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录"),
+                                tint = starTint,
+                                compact = true,
+                            )
+                        }
                     }
 
                     NeumorphIconButton(
@@ -1763,14 +1839,7 @@ fun SharedWorkspaceSheetContent(
                         }
                     }
 
-                    if (!isDockedSplit) {
-                        NeumorphIconButton(
-                            onClick = { onToggleFullScreen(!fullScreen) },
-                            icon = if (fullScreen) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
-                            contentDescription = if (fullScreen) L10n.tr("收起为半屏") else L10n.tr("展开全屏"),
-                            compact = true,
-                        )
-                    }
+
 
                     NeumorphIconButton(
                         onClick = closeAction,
@@ -1783,7 +1852,7 @@ fun SharedWorkspaceSheetContent(
                 LiveChatStatusBanner()
 
                 // Direct Path Jump Bar
-                if (pathJumpEditing) {
+                OrbisCollapse(expanded = pathJumpEditing) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1816,17 +1885,48 @@ fun SharedWorkspaceSheetContent(
 
                 // Quick-Access Shortcuts & Pinned Favorites
                 if (quickPills.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
+                    LazyRow(
+                        state = quickPillsListState,
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        quickPills.forEach { pill ->
+                        items(quickPills, key = { it.id }) { pill ->
                             val selected = currentPath.isNotEmpty() && currentPath == pill.path
+                            val isNewlyPinned = pill.isFavorite && recentlyFavoritedPath == pill.path
+                            val pillScale by animateFloatAsState(
+                                targetValue = if (isNewlyPinned) 1.05f else 1f,
+                                animationSpec = OrbisMotion.pop(),
+                                label = "sw-pill-scale",
+                            )
+                            val pulseBorder by animateColorAsState(
+                                targetValue = if (isNewlyPinned) accent.copy(alpha = 0.65f) else Color.Transparent,
+                                animationSpec = tween(if (isNewlyPinned) 180 else 420),
+                                label = "sw-pill-pulse",
+                            )
+                            val iconTint by animateColorAsState(
+                                targetValue = if (selected || pill.isFavorite) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                animationSpec = tween(200),
+                                label = "sw-pill-icon-tint",
+                            )
+                            val labelColor by animateColorAsState(
+                                targetValue = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                animationSpec = tween(200),
+                                label = "sw-pill-label-color",
+                            )
                             NeumorphSurface(
-                                modifier = Modifier.heightIn(min = 44.dp),
+                                modifier = Modifier
+                                    .animateItem(
+                                        fadeInSpec = tween(220),
+                                        placementSpec = spring(stiffness = 420f, dampingRatio = 0.78f),
+                                        fadeOutSpec = tween(180),
+                                    )
+                                    .heightIn(min = 44.dp)
+                                    .graphicsLayer {
+                                        scaleX = pillScale
+                                        scaleY = pillScale
+                                    }
+                                    .border(BorderStroke(1.5.dp, pulseBorder), RoundedCornerShape(12.dp)),
                                 shape = RoundedCornerShape(12.dp),
                                 style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                                 shadowScale = 0.45f,
@@ -1834,6 +1934,9 @@ fun SharedWorkspaceSheetContent(
                                     onClearHighlight()
                                     onListDirectory(pill.path)
                                 },
+                                onLongClick = if (pill.isFavorite) {
+                                    { toggleFavorite(pill.path, pill.title) }
+                                } else null,
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1843,7 +1946,7 @@ fun SharedWorkspaceSheetContent(
                                     Icon(
                                         pill.icon,
                                         contentDescription = null,
-                                        tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        tint = iconTint,
                                         modifier = Modifier.size(15.dp),
                                     )
                                     Text(
@@ -1851,7 +1954,7 @@ fun SharedWorkspaceSheetContent(
                                         style = MaterialTheme.typography.labelLarge.copy(
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                         ),
-                                        color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = labelColor,
                                         maxLines = 1,
                                     )
                                 }
@@ -1926,7 +2029,7 @@ fun SharedWorkspaceSheetContent(
                 }
 
                 // Search Bar (in full-screen, tablet split, or whenever directory is truncated)
-                if (fullScreen || isDockedSplit || truncated || searchQuery.isNotEmpty()) {
+                OrbisCollapse(expanded = fullScreen || isDockedSplit || truncated || searchQuery.isNotEmpty()) {
                     NeumorphTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
@@ -2079,109 +2182,114 @@ fun SharedWorkspaceSheetContent(
                             }
                         }
 
-                        isGridView -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Fixed(2),
-                                modifier = Modifier.fillMaxSize().testTag("sw-entries-grid"),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                items(filteredEntries, key = { it.path }) { entry ->
-                                    SharedWorkspaceGridCard(
-                                        entry = entry,
-                                        canRename = canWriteCurrentDirectory,
-                                        isPinned = entry.isDirectory && entry.path in favoritePaths,
-                                        thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
-                                        highlighted = highlightedPath == entry.path,
-                                        accent = accent,
-                                        onTap = {
-                                            onClearHighlight()
-                                            if (entry.isDirectory) {
-                                                onListDirectory(entry.path)
-                                            } else {
-                                                if (!isDockedSplit) onToggleFullScreen(true)
-                                                imageScale = 1f
-                                                imageOffset = Offset.Zero
-                                                markdownRendered = true
-                                                onOpenFile(entry.path)
-                                            }
-                                        },
-                                        onToggleFavorite = {
-                                            favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, entry.path)
-                                        },
-                                        onInsertReference = {
-                                            onInsertReference(entry.path)
-                                            showToast(L10n.tr("已引用 {0}", entry.name))
-                                        },
-                                        onStartRename = {
-                                            renamingPath = entry.path
-                                            renameDraft = entry.name
-                                        },
-                                        onRequestThumbnail = {
-                                            if (entry.previewKind == "image") {
-                                                onRequestThumbnail(entry)
-                                            }
-                                        },
-                                    )
-                                }
-
-                                if (truncated && !isRemoteSearchPending) {
-                                    item(span = { GridItemSpan(maxLineSpan) }, key = "__sw_truncated_footer__") {
-                                        TruncationFooter()
-                                    }
-                                }
-                            }
-                        }
-
                         else -> {
-                            LazyColumn(
-                                modifier = Modifier.fillMaxSize().testTag("sw-entries-list"),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                items(filteredEntries, key = { it.path }) { entry ->
-                                    SharedWorkspaceListRow(
-                                        entry = entry,
-                                        canRename = canWriteCurrentDirectory,
-                                        isPinned = entry.isDirectory && entry.path in favoritePaths,
-                                        thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
-                                        highlighted = highlightedPath == entry.path,
-                                        accent = accent,
-                                        onTap = {
-                                            onClearHighlight()
-                                            if (entry.isDirectory) {
-                                                onListDirectory(entry.path)
-                                            } else {
-                                                if (!isDockedSplit) onToggleFullScreen(true)
-                                                imageScale = 1f
-                                                imageOffset = Offset.Zero
-                                                markdownRendered = true
-                                                onOpenFile(entry.path)
-                                            }
-                                        },
-                                        onToggleFavorite = {
-                                            favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, entry.path)
-                                        },
-                                        onInsertReference = {
-                                            onInsertReference(entry.path)
-                                            showToast(L10n.tr("已引用 {0}", entry.name))
-                                        },
-                                        onStartRename = {
-                                            renamingPath = entry.path
-                                            renameDraft = entry.name
-                                        },
-                                        onRequestThumbnail = {
-                                            if (entry.previewKind == "image") {
-                                                onRequestThumbnail(entry)
-                                            }
-                                        },
-                                    )
-                                }
+                            AnimatedContent(
+                                targetState = isGridView,
+                                transitionSpec = {
+                                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.97f, animationSpec = tween(180))) togetherWith fadeOut(tween(140))
+                                },
+                                label = "sw-view-mode",
+                                modifier = Modifier.fillMaxSize(),
+                            ) { gridMode ->
+                                if (gridMode) {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Fixed(2),
+                                        modifier = Modifier.fillMaxSize().testTag("sw-entries-grid"),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        items(filteredEntries, key = { it.path }) { entry ->
+                                            SharedWorkspaceGridCard(
+                                                entry = entry,
+                                                canRename = canWriteCurrentDirectory,
+                                                isPinned = entry.isDirectory && entry.path in favoritePaths,
+                                                thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
+                                                highlighted = highlightedPath == entry.path,
+                                                accent = accent,
+                                                onTap = {
+                                                    onClearHighlight()
+                                                    if (entry.isDirectory) {
+                                                        onListDirectory(entry.path)
+                                                    } else {
+                                                        if (!isDockedSplit) onToggleFullScreen(true)
+                                                        imageScale = 1f
+                                                        imageOffset = Offset.Zero
+                                                        markdownRendered = true
+                                                        onOpenFile(entry.path)
+                                                    }
+                                                },
+                                                onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
+                                                onInsertReference = {
+                                                    onInsertReference(entry.path)
+                                                    showToast(L10n.tr("已引用 {0}", entry.name))
+                                                },
+                                                onStartRename = {
+                                                    renamingPath = entry.path
+                                                    renameDraft = entry.name
+                                                },
+                                                onRequestThumbnail = {
+                                                    if (entry.previewKind == "image") {
+                                                        onRequestThumbnail(entry)
+                                                    }
+                                                },
+                                            )
+                                        }
 
-                                if (truncated && !isRemoteSearchPending) {
-                                    item(key = "__sw_truncated_footer__") {
-                                        TruncationFooter()
+                                        if (truncated && !isRemoteSearchPending) {
+                                            item(span = { GridItemSpan(maxLineSpan) }, key = "__sw_truncated_footer__") {
+                                                TruncationFooter()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    LazyColumn(
+                                        modifier = Modifier.fillMaxSize().testTag("sw-entries-list"),
+                                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        items(filteredEntries, key = { it.path }) { entry ->
+                                            SharedWorkspaceListRow(
+                                                entry = entry,
+                                                canRename = canWriteCurrentDirectory,
+                                                isPinned = entry.isDirectory && entry.path in favoritePaths,
+                                                thumbnail = thumbnails[sharedWorkspaceThumbnailKey(entry.path, entry.modifiedAtMs)],
+                                                highlighted = highlightedPath == entry.path,
+                                                accent = accent,
+                                                onTap = {
+                                                    onClearHighlight()
+                                                    if (entry.isDirectory) {
+                                                        onListDirectory(entry.path)
+                                                    } else {
+                                                        if (!isDockedSplit) onToggleFullScreen(true)
+                                                        imageScale = 1f
+                                                        imageOffset = Offset.Zero
+                                                        markdownRendered = true
+                                                        onOpenFile(entry.path)
+                                                    }
+                                                },
+                                                onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
+                                                onInsertReference = {
+                                                    onInsertReference(entry.path)
+                                                    showToast(L10n.tr("已引用 {0}", entry.name))
+                                                },
+                                                onStartRename = {
+                                                    renamingPath = entry.path
+                                                    renameDraft = entry.name
+                                                },
+                                                onRequestThumbnail = {
+                                                    if (entry.previewKind == "image") {
+                                                        onRequestThumbnail(entry)
+                                                    }
+                                                },
+                                            )
+                                        }
+
+                                        if (truncated && !isRemoteSearchPending) {
+                                            item(key = "__sw_truncated_footer__") {
+                                                TruncationFooter()
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2194,13 +2302,13 @@ fun SharedWorkspaceSheetContent(
         // Transient Neumorphic Feedback Toast
         AnimatedVisibility(
             visible = feedbackToast != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 } + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 20.dp, end = 20.dp, bottom = if (previewFile != null) 82.dp else 20.dp),
         ) {
-            val msg = feedbackToast ?: ""
+            val msg = feedbackToast ?: lastToastText
             OrbisModalSurface(
                 shape = RemoteUi.ControlShape,
                 contentPadding = 0.dp,
