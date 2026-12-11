@@ -1,9 +1,11 @@
 import QtQuick
 import Orbis.Host
+import "BotAvatarCatalog.js" as BotAvatarCatalog
 
 Item {
     id: root
     property string avatarId: "mochi"
+    property bool useEntryIcon: false
     property string status: "idle" // "idle" | "running" | "needs_you" | "offline" | "failed"
     property bool showStatusDot: false
     property color ringColor: Theme.surfaceTop
@@ -11,8 +13,8 @@ Item {
     property bool selected: false
     signal clicked()
 
-    readonly property var validIds: ["mochi", "pixel", "rocket", "loupe", "boba", "cloud", "pebble", "sprout"]
-    readonly property string resolvedId: validIds.indexOf(avatarId) >= 0 ? avatarId : "mochi"
+    readonly property var validIds: BotAvatarCatalog.validIds
+    readonly property string resolvedId: BotAvatarCatalog.resolveId(avatarId)
     readonly property color dotColor: {
         if (status === "needs_you") return Theme.warning
         if (status === "running") return Theme.success
@@ -27,7 +29,7 @@ Item {
     Image {
         id: img
         anchors.fill: parent
-        source: "qrc:/bot-avatars/" + root.resolvedId + ".png"
+        source: root.useEntryIcon ? BotAvatarCatalog.entryIconUrl : BotAvatarCatalog.resourceUrl(root.resolvedId)
         fillMode: Image.PreserveAspectFit
         smooth: true
         mipmap: true

@@ -29,6 +29,8 @@ jobs:
         run: |
           python3 scripts/generate-agent-catalog.py --check
           python3 -m unittest discover -s scripts -p 'test_generate_agent_catalog.py'
+          python3 scripts/generate-bot-avatar-catalog.py --check
+          python3 -m unittest discover -s scripts -p 'test_generate_bot_avatar_catalog.py'
           python3 -m unittest discover -s scripts -p 'test_macos_sign.py'
           python3 -m unittest discover -s scripts -p 'test_upload_host_downloads.py'
       # Tests load compiled extension fixtures; share these bytes across runners.

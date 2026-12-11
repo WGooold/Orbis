@@ -5,7 +5,14 @@ import { AgentKindSchema } from "./agent-kind.js";
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
 /** Default primary bot identifier (seamless migration from single-bot installs). */
 export const ORBIS_DEFAULT_BOT_ID = "default" as const;
-export const ORBIS_BOT_AVATAR_IDS = ["mochi", "pixel", "rocket", "loupe", "boba", "cloud", "pebble", "sprout"] as const;
+export {
+  ORBIS_DEFAULT_BOT_AVATAR_ID,
+  ORBIS_BOT_AVATAR_IDS,
+  ORBIS_BOT_AVATAR_CATALOG,
+  resolveOrbisBotAvatarId,
+  type OrbisBotAvatarId,
+  type OrbisBotAvatarSpec,
+} from "./bot-avatar-catalog.js";
 export const BotAvatarIdSchema = z.string().min(1).max(32);
 /** Fixed internal runtime identifier for the default Orbis Bot stream (also prefix for secondary bots). */
 export const ORBIS_BOT_RUNTIME_ID = "orbis-bot" as const;

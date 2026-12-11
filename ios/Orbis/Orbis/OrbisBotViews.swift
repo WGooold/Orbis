@@ -58,7 +58,6 @@ struct OrbisBotCharacterAvatar: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let id = resolvedBotAvatarId(avatarId)
         let dotColor: Color = status == "needs_you"
             ? palette.warning
             : status == "running"
@@ -67,7 +66,7 @@ struct OrbisBotCharacterAvatar: View {
                     ? palette.error
                     : palette.faint
         ZStack(alignment: .bottomTrailing) {
-            Image("bot_avatar_\(id)")
+            Image(botAvatarAssetName(avatarId))
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)

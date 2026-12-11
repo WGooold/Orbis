@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
 import "AgentCatalog.js" as AgentCatalog
+import "BotAvatarCatalog.js" as BotAvatarCatalog
 
 Item {
     id: root
@@ -28,16 +29,7 @@ Item {
 
     property string taskFilter: "all"
 
-    readonly property var avatarCatalog: [
-        { id: "mochi",  label: "柴柴" },
-        { id: "pixel",  label: "猫头鹰" },
-        { id: "rocket", label: "小狐狸" },
-        { id: "loupe",  label: "小水獭" },
-        { id: "boba",   label: "小熊猫" },
-        { id: "cloud",  label: "小白猫" },
-        { id: "pebble", label: "小企鹅" },
-        { id: "sprout", label: "嫩芽熊" }
-    ]
+    readonly property var avatarCatalog: BotAvatarCatalog.catalog
 
     readonly property string liveBotId: snapshot.botId || (controller ? controller.selectedBotId : "default") || "default"
     readonly property bool liveIsDefault: snapshot.isDefault !== false && liveBotId === "default"

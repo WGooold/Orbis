@@ -1062,20 +1062,6 @@ internal fun reduceHostBotWireMessage(
     }
 }
 
-internal val ORBIS_BOT_AVATAR_CATALOG: List<Pair<String, String>> = listOf(
-    "mochi" to "柴柴",
-    "pixel" to "猫头鹰",
-    "rocket" to "小狐狸",
-    "loupe" to "小水獭",
-    "boba" to "小熊猫",
-    "cloud" to "小白猫",
-    "pebble" to "小企鹅",
-    "sprout" to "嫩芽熊",
-)
-
-internal fun resolvedBotAvatarId(raw: String?): String =
-    if (raw != null && ORBIS_BOT_AVATAR_CATALOG.any { it.first == raw }) raw else "mochi"
-
 internal data class BotChatIdentity(
     val name: String,
     val avatarId: String,
