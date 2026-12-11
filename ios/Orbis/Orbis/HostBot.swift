@@ -900,22 +900,6 @@ func parseBotCollabGroups(_ rawList: [[String: Any]]?) -> [BotCollabGroupUi] {
     }
 }
 
-let orbisBotAvatarCatalog: [(id: String, label: String)] = [
-    ("mochi", "柴柴"),
-    ("pixel", "猫头鹰"),
-    ("rocket", "小狐狸"),
-    ("loupe", "小水獭"),
-    ("boba", "小熊猫"),
-    ("cloud", "小白猫"),
-    ("pebble", "小企鹅"),
-    ("sprout", "嫩芽熊"),
-]
-
-func resolvedBotAvatarId(_ raw: String?) -> String {
-    guard let raw, orbisBotAvatarCatalog.contains(where: { $0.id == raw }) else { return "mochi" }
-    return raw
-}
-
 struct OrbisBotChatIdentity: Equatable {
     let name: String
     let avatarId: String

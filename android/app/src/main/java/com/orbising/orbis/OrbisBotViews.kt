@@ -97,17 +97,6 @@ private fun botShortRepoName(path: String): String =
     path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
 
 
-internal fun botAvatarDrawableRes(avatarId: String?): Int = when (resolvedBotAvatarId(avatarId)) {
-    "pixel" -> R.drawable.bot_avatar_pixel
-    "rocket" -> R.drawable.bot_avatar_rocket
-    "loupe" -> R.drawable.bot_avatar_loupe
-    "boba" -> R.drawable.bot_avatar_boba
-    "cloud" -> R.drawable.bot_avatar_cloud
-    "pebble" -> R.drawable.bot_avatar_pebble
-    "sprout" -> R.drawable.bot_avatar_sprout
-    else -> R.drawable.bot_avatar_mochi
-}
-
 @Composable
 internal fun OrbisBotCharacterAvatar(
     avatarId: String?,

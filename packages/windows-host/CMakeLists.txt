@@ -94,6 +94,7 @@ set_source_files_properties(src/qml/AgentLatch.qml PROPERTIES QT_RESOURCE_ALIAS 
 set_source_files_properties(src/qml/AgentMark.qml PROPERTIES QT_RESOURCE_ALIAS AgentMark.qml)
 set_source_files_properties(src/qml/AgentMarks.js PROPERTIES QT_RESOURCE_ALIAS AgentMarks.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 set_source_files_properties(src/qml/AgentCatalog.js PROPERTIES QT_RESOURCE_ALIAS AgentCatalog.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
+set_source_files_properties(src/qml/BotAvatarCatalog.js PROPERTIES QT_RESOURCE_ALIAS BotAvatarCatalog.js QT_QML_SKIP_QMLDIR_ENTRY TRUE)
 set_source_files_properties(src/qml/ExtensionsPane.qml PROPERTIES QT_RESOURCE_ALIAS ExtensionsPane.qml)
 set_source_files_properties(src/qml/OrbisBotPane.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotPane.qml)
 set_source_files_properties(src/qml/OrbisBotAvatar.qml PROPERTIES QT_RESOURCE_ALIAS OrbisBotAvatar.qml)
@@ -102,7 +103,7 @@ set_source_files_properties(src/qml/TokenUsagePane.qml PROPERTIES QT_RESOURCE_AL
 set(_orbis_host_qml_files
   src/qml/StatusDot.qml src/qml/StatusLabel.qml src/qml/ThemePreview.qml src/qml/Theme.qml src/qml/Surface.qml
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
-  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotAvatar.qml src/qml/OrbisBotCollabCanvas.qml src/qml/TokenUsagePane.qml
+  src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/BotAvatarCatalog.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotAvatar.qml src/qml/OrbisBotCollabCanvas.qml src/qml/TokenUsagePane.qml
   src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
@@ -112,6 +113,7 @@ set(agent_mark_files ${agent_mark_dir}/kimi-code.svg ${agent_mark_dir}/opencode-
 qt_add_resources(OrbisHost agent_marks PREFIX "/agent-marks" BASE ${agent_mark_dir} FILES ${agent_mark_files})
 set(bot_avatar_dir src/assets/bot-avatars)
 set(bot_avatar_files
+  ${bot_avatar_dir}/bot-icon.png
   ${bot_avatar_dir}/mochi.png ${bot_avatar_dir}/pixel.png ${bot_avatar_dir}/rocket.png ${bot_avatar_dir}/loupe.png
   ${bot_avatar_dir}/boba.png ${bot_avatar_dir}/cloud.png ${bot_avatar_dir}/pebble.png ${bot_avatar_dir}/sprout.png)
 qt_add_resources(OrbisHost bot_avatars PREFIX "/bot-avatars" BASE ${bot_avatar_dir} FILES ${bot_avatar_files})

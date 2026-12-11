@@ -1645,7 +1645,7 @@ ApplicationWindow {
                             objectName: "sidebarBotAvatar"
                             Layout.preferredWidth: 42
                             Layout.preferredHeight: 42
-                            avatarId: botSpotlightBtn.botSnap.avatarId || "mochi"
+                            useEntryIcon: true
                             status: botSpotlightBtn.botMascotState
                             showStatusDot: false
                         }

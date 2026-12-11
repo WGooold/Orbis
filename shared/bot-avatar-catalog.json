@@ -1,0 +1,57 @@
+{
+  "defaultAvatarId": "mochi",
+  "entryIcon": {
+    "id": "bot-icon",
+    "file": "bot-icon.png"
+  },
+  "avatars": [
+    {
+      "id": "mochi",
+      "label": "米洛",
+      "enLabel": "Milo",
+      "file": "mochi.png"
+    },
+    {
+      "id": "pixel",
+      "label": "诺克",
+      "enLabel": "Nox",
+      "file": "pixel.png"
+    },
+    {
+      "id": "rocket",
+      "label": "奥利",
+      "enLabel": "Ollie",
+      "file": "rocket.png"
+    },
+    {
+      "id": "loupe",
+      "label": "露娜",
+      "enLabel": "Luna",
+      "file": "loupe.png"
+    },
+    {
+      "id": "boba",
+      "label": "琪琪",
+      "enLabel": "Kiki",
+      "file": "boba.png"
+    },
+    {
+      "id": "cloud",
+      "label": "悠米",
+      "enLabel": "Yumi",
+      "file": "cloud.png"
+    },
+    {
+      "id": "pebble",
+      "label": "托比",
+      "enLabel": "Toby",
+      "file": "pebble.png"
+    },
+    {
+      "id": "sprout",
+      "label": "奥托",
+      "enLabel": "Otto",
+      "file": "sprout.png"
+    }
+  ]
+}
