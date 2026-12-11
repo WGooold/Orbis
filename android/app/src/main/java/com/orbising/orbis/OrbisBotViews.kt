@@ -478,6 +478,9 @@ internal fun OrbisBotTopBar(
     chipScrollState: androidx.compose.foundation.ScrollState? = null,
     onOpenModelConfig: (() -> Unit)? = null,
     onOpenBotSettings: () -> Unit,
+    onToggleSharedWorkspace: (() -> Unit)? = null,
+    sharedWorkspaceOpen: Boolean = false,
+    sharedWorkspaceUnread: Boolean = false,
     onSelectBot: ((String) -> Unit)? = null,
     onCreateBot: ((String?, String?, List<String>) -> Unit)? = null,
 ) {
@@ -617,6 +620,28 @@ internal fun OrbisBotTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(end = 6.dp),
                 ) {
+                    if (state.supportsSharedWorkspace && onToggleSharedWorkspace != null) {
+                        Box {
+                            NeumorphIconButton(
+                                onClick = onToggleSharedWorkspace,
+                                icon = if (sharedWorkspaceOpen) OrbisSymbols.FolderFill else OrbisSymbols.Folder,
+                                contentDescription = L10n.tr("工作区"),
+                                enabled = state.e2eReady,
+                                tint = if (sharedWorkspaceOpen) palette.accent else null,
+                                size = 40.dp,
+                                modifier = Modifier.testTag("orbis-bot-workspace-btn"),
+                            )
+                            if (sharedWorkspaceUnread && !sharedWorkspaceOpen) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 8.dp, end = 8.dp)
+                                        .size(8.dp)
+                                        .background(palette.accent, CircleShape),
+                                )
+                            }
+                        }
+                    }
                     NeumorphIconButton(
                         onClick = onOpenBotSettings,
                         icon = OrbisSymbols.Settings,
@@ -902,61 +927,150 @@ internal fun OrbisBotFormationIcon(
 }
 
 @Composable
-internal fun OrbisBotFormationBar(
+internal fun OrbisBotFormationSelector(
     selected: BotFormationPreset,
     onSelect: (BotFormationPreset) -> Unit,
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
+    var expanded by remember { mutableStateOf(false) }
+    val active = selected != BotFormationPreset.Auto
+    val contentColor = when {
+        !enabled -> palette.faint
+        active -> palette.accent
+        else -> palette.muted
+    }
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .testTag("orbis-bot-formation-bar"),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        BotFormationPreset.entries.forEach { preset ->
-            val active = preset == selected
-            val contentColor = if (active) palette.accent else palette.ink
+        Box {
             Box(
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .padding(vertical = 4.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(if (active) palette.accentSoft else palette.material.lift)
-                    .border(
-                        width = if (active) 1.5.dp else 1.dp,
-                        color = if (active) palette.accent else palette.hairline,
-                        shape = RoundedCornerShape(14.dp),
-                    )
+                    .defaultMinSize(minHeight = RemoteUi.TouchTarget)
                     .clickable(
-                        role = Role.RadioButton,
-                        onClickLabel = L10n.tr(preset.label),
-                    ) {
-                        onSelect(if (active && preset != BotFormationPreset.Auto) BotFormationPreset.Auto else preset)
-                    }
-                    .semantics { this.selected = active }
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .testTag("orbis-bot-formation-${preset.id}"),
-                contentAlignment = Alignment.Center,
+                        enabled = enabled,
+                        role = Role.DropdownList,
+                        onClickLabel = L10n.tr("选择协作阵型"),
+                    ) { expanded = true }
+                    .padding(vertical = 6.dp)
+                    .testTag("orbis-bot-formation-selector"),
+                contentAlignment = Alignment.CenterStart,
             ) {
                 Row(
+                    modifier = if (active) {
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.accentSoft)
+                            .border(1.dp, palette.accent.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .padding(horizontal = 4.dp, vertical = 5.dp)
+                    },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    OrbisBotFormationIcon(preset = preset, tint = contentColor)
+                    OrbisBotFormationIcon(preset = selected, tint = contentColor)
                     Text(
-                        text = L10n.tr(preset.label),
+                        text = L10n.tr(selected.label),
                         color = contentColor,
                         fontSize = 12.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1,
                     )
+                    Icon(
+                        OrbisSymbols.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = contentColor,
+                        modifier = Modifier.size(14.dp),
+                    )
                 }
             }
+            NeumorphMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                preferAbove = true,
+            ) {
+                OrbisBotFormationMenuItems(
+                    selected = selected,
+                    onSelect = {
+                        onSelect(it)
+                        expanded = false
+                    },
+                )
+            }
         }
+        if (active && enabled) {
+            Box(
+                modifier = Modifier
+                    .size(width = 36.dp, height = RemoteUi.TouchTarget)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = L10n.tr("取消协作阵型"),
+                    ) { onSelect(BotFormationPreset.Auto) }
+                    .testTag("orbis-bot-formation-clear"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    OrbisSymbols.Close,
+                    contentDescription = L10n.tr("取消协作阵型"),
+                    tint = palette.muted,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OrbisBotFormationMenuItems(
+    selected: BotFormationPreset,
+    onSelect: (BotFormationPreset) -> Unit,
+    includeHeader: Boolean = true,
+) {
+    val palette = LocalOrbisPalette.current
+    if (includeHeader) {
+        Text(
+            text = L10n.tr("协作阵型"),
+            style = MaterialTheme.typography.labelSmall,
+            color = palette.muted,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+        )
+    }
+    BotFormationPreset.entries.forEach { preset ->
+        val active = preset == selected
+        NeumorphMenuItem(
+            text = {
+                Text(
+                    text = L10n.tr(preset.label),
+                    color = if (active) palette.accent else palette.ink,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                )
+            },
+            onClick = { onSelect(preset) },
+            leadingIcon = {
+                OrbisBotFormationIcon(
+                    preset = preset,
+                    tint = if (active) palette.accent else palette.muted,
+                )
+            },
+            trailingIcon = if (active) {
+                {
+                    Icon(
+                        OrbisSymbols.Check,
+                        contentDescription = L10n.tr("当前选中"),
+                        tint = palette.accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            } else {
+                null
+            },
+        )
     }
 }
 
@@ -1985,38 +2099,76 @@ internal fun OrbisBotWorkspaceScreen(
                             },
                             onInspectCollabGroup = { requestedCanvasGroupId = it },
                         )
-                        OrbisBotFormationBar(
-                            selected = selectedFormation,
-                            onSelect = { selectedFormationId = it.id },
-                        )
-                        HorizontalDivider(thickness = 1.dp, color = palette.hairline)
-                        Row(
+                        val coldComposerEnabled = state.e2eReady && !state.botBusy && snap?.enabled != false
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
                         ) {
-                            NeumorphTextField(
-                                value = directiveInput,
-                                onValueChange = { directiveInput = it },
-                                modifier = Modifier.weight(1f).focusRequester(coldInputFocusRequester).testTag("orbis-bot-cold-input"),
-                                placeholder = { Text(L10n.tr("向 {0} 发送指令或提问…", snap?.name ?: "Orbis Bot")) },
-                                minLines = 1,
-                                maxLines = 4,
-                                enabled = state.e2eReady && !state.botBusy && snap?.enabled != false,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = KeyboardActions(onSend = { issueDirective() }),
-                            )
-                            NeumorphIconButton(
-                                onClick = { issueDirective() },
-                                icon = OrbisSymbols.ArrowUpward,
-                                contentDescription = L10n.tr("发送"),
-                                enabled = canSendDirective,
-                                tint = if (canSendDirective) palette.accent else palette.faint,
-                                modifier = Modifier.padding(bottom = 4.dp).testTag("orbis-bot-cold-send"),
-                            )
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, palette.hairline, RoundedCornerShape(24.dp)),
+                                shape = RoundedCornerShape(24.dp),
+                                style = NeumorphStyle.Raised,
+                                shadowScale = 0.45f,
+                            ) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    androidx.compose.foundation.text.BasicTextField(
+                                        value = directiveInput,
+                                        onValueChange = { directiveInput = it },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(coldInputFocusRequester)
+                                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp)
+                                            .testTag("orbis-bot-cold-input"),
+                                        enabled = coldComposerEnabled,
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.ink),
+                                        cursorBrush = androidx.compose.ui.graphics.SolidColor(palette.accent),
+                                        minLines = 1,
+                                        maxLines = 4,
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                        keyboardActions = KeyboardActions(onSend = { issueDirective() }),
+                                        decorationBox = { inner ->
+                                            Box(Modifier.fillMaxWidth()) {
+                                                if (directiveInput.isEmpty()) {
+                                                    Text(
+                                                        text = L10n.tr("向 {0} 发送指令或提问…", snap?.name ?: "Orbis Bot"),
+                                                        style = MaterialTheme.typography.bodyLarge,
+                                                        color = palette.muted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        },
+                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 10.dp, end = 8.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        OrbisBotFormationSelector(
+                                            selected = selectedFormation,
+                                            onSelect = { selectedFormationId = it.id },
+                                            enabled = coldComposerEnabled,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        NeumorphIconButton(
+                                            onClick = { issueDirective() },
+                                            icon = OrbisSymbols.ArrowUpward,
+                                            contentDescription = L10n.tr("发送"),
+                                            enabled = canSendDirective,
+                                            tint = if (canSendDirective) palette.accent else palette.faint,
+                                            size = 40.dp,
+                                            modifier = Modifier.testTag("orbis-bot-cold-send"),
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -417,7 +417,7 @@ struct ChatHeaderView: View, Equatable {
     }
 }
 
-private struct SharedWorkspaceHeaderButton: View {
+struct SharedWorkspaceHeaderButton: View {
     @ObservedObject var state: SharedWorkspacePresentationState
     let accent: Color
     let action: () -> Void

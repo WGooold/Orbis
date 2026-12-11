@@ -2447,5 +2447,8 @@
   "确认负责目录（{0}）": "Confirm folders ({0})",
   "确认清空目录": "Clear folders",
   "恢复全部工作区": "All workspaces",
-  "清空": "Clear"
+  "清空": "Clear",
+  "协作阵型": "Formation",
+  "取消协作阵型": "Clear formation",
+  "选择协作阵型": "Choose formation"
 }
