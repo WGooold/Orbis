@@ -1647,6 +1647,7 @@ ApplicationWindow {
                             Layout.preferredHeight: 42
                             useEntryIcon: true
                             status: botSpotlightBtn.botMascotState
+                            animated: botSpotlightBtn.hovered || botSpotlightBtn.botMascotState === "running"
                             showStatusDot: false
                         }
                         ColumnLayout {

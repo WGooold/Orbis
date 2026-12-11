@@ -3,6 +3,7 @@
 
 var defaultAvatarId = "mochi";
 var entryIconUrl = "qrc:/bot-avatars/bot-icon.png";
+var entryAnimatedUrl = "qrc:/bot-avatars/bot-icon.gif";
 var validIds = ["mochi", "pixel", "rocket", "loupe", "boba", "cloud", "pebble", "sprout"];
 var catalog = [
     { id: "mochi", label: "米洛" },
@@ -21,4 +22,8 @@ function resolveId(raw) {
 
 function resourceUrl(raw) {
     return "qrc:/bot-avatars/" + resolveId(raw) + ".png";
+}
+
+function animatedResourceUrl(raw) {
+    return "qrc:/bot-avatars/" + resolveId(raw) + ".gif";
 }

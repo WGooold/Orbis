@@ -481,6 +481,7 @@ Item {
                             showStatusDot: true
                             ringColor: Theme.surfaceLift
                             status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
+                            animated: status === "running"
                             onClicked: avatarPickerPopup.open()
                         }
 
@@ -998,6 +999,7 @@ Item {
                             Layout.preferredWidth: 52
                             Layout.preferredHeight: 52
                             avatarId: root.liveAvatarId
+                            animated: true
                             opacity: 0.85
                         }
 
@@ -1516,6 +1518,7 @@ Item {
                 Repeater {
                     model: root.avatarCatalog
                     delegate: AbstractButton {
+                        id: avatarOptionBtn
                         required property var modelData
                         readonly property bool chosen: root.liveAvatarId === modelData.id
                         Layout.fillWidth: true
@@ -1541,6 +1544,7 @@ Item {
                                 Layout.preferredWidth: 52
                                 Layout.preferredHeight: 52
                                 avatarId: modelData.id
+                                animated: avatarOptionBtn.chosen || avatarOptionBtn.hovered
                             }
                             Label {
                                 Layout.alignment: Qt.AlignHCenter
@@ -1678,6 +1682,7 @@ Item {
                     Layout.preferredWidth: 62
                     Layout.preferredHeight: 62
                     avatarId: createBotPopup.selectedAvatarId
+                    animated: true
                 }
 
                 ColumnLayout {
@@ -1865,6 +1870,7 @@ Item {
                                 height: 44
                                 avatarId: modelData.id
                                 selected: parent.chosen
+                                animated: parent.chosen || parent.hovered
                                 interactive: false
                             }
                         }

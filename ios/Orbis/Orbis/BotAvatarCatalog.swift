@@ -3,6 +3,7 @@ import Foundation
 
 let orbisDefaultBotAvatarId: String = "mochi"
 let orbisBotEntryIconAssetName: String = "bot_entry_icon"
+let orbisBotEntryIconAnimatedAssetName: String = "bot_entry_icon_animated"
 
 let orbisBotAvatarCatalog: [(id: String, label: String)] = [
     ("mochi", "米洛"),
@@ -22,4 +23,8 @@ func resolvedBotAvatarId(_ raw: String?) -> String {
 
 func botAvatarAssetName(_ raw: String?) -> String {
     "bot_avatar_\(resolvedBotAvatarId(raw))"
+}
+
+func botAvatarAnimatedAssetName(_ raw: String?) -> String {
+    "bot_avatar_\(resolvedBotAvatarId(raw))_animated"
 }

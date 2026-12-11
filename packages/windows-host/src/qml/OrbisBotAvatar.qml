@@ -11,10 +11,14 @@ Item {
     property color ringColor: Theme.surfaceTop
     property bool interactive: false
     property bool selected: false
+    property bool animated: false
     signal clicked()
 
     readonly property var validIds: BotAvatarCatalog.validIds
     readonly property string resolvedId: BotAvatarCatalog.resolveId(avatarId)
+    readonly property bool playAnimated: (root.animated || (root.interactive && hoverArea.containsMouse))
+                                         && Theme.motionEnabled
+                                         && root.status !== "offline"
     readonly property color dotColor: {
         if (status === "needs_you") return Theme.warning
         if (status === "running") return Theme.success
@@ -29,10 +33,35 @@ Item {
     Image {
         id: img
         anchors.fill: parent
+        visible: !root.playAnimated || animImg.status !== AnimatedImage.Ready
         source: root.useEntryIcon ? BotAvatarCatalog.entryIconUrl : BotAvatarCatalog.resourceUrl(root.resolvedId)
         fillMode: Image.PreserveAspectFit
         smooth: true
         mipmap: true
+        opacity: root.status === "offline" ? 0.52 : 1.0
+        scale: root.interactive && hoverArea.containsMouse ? 1.05 : 1.0
+        Behavior on scale {
+            enabled: Theme.motionEnabled
+            NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+        }
+        Behavior on opacity {
+            enabled: Theme.motionEnabled
+            NumberAnimation { duration: 160 }
+        }
+    }
+
+    AnimatedImage {
+        id: animImg
+        anchors.fill: parent
+        visible: root.playAnimated && status === AnimatedImage.Ready
+        source: root.playAnimated
+                ? (root.useEntryIcon ? BotAvatarCatalog.entryAnimatedUrl : BotAvatarCatalog.animatedResourceUrl(root.resolvedId))
+                : ""
+        playing: root.playAnimated
+        asynchronous: true
+        cache: true
+        fillMode: Image.PreserveAspectFit
+        smooth: true
         opacity: root.status === "offline" ? 0.52 : 1.0
         scale: root.interactive && hoverArea.containsMouse ? 1.05 : 1.0
         Behavior on scale {

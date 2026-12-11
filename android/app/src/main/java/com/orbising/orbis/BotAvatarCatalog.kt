@@ -3,6 +3,7 @@ package com.orbising.orbis
 
 internal const val ORBIS_DEFAULT_BOT_AVATAR_ID: String = "mochi"
 internal val ORBIS_BOT_ENTRY_ICON_RES: Int = R.drawable.bot_entry_icon
+internal val ORBIS_BOT_ENTRY_ANIMATED_RES: Int = R.raw.bot_entry_icon
 
 internal val ORBIS_BOT_AVATAR_CATALOG: List<Pair<String, String>> = listOf(
     "mochi" to "米洛",
@@ -27,4 +28,15 @@ internal fun botAvatarDrawableRes(avatarId: String?): Int = when (resolvedBotAva
     "pebble" -> R.drawable.bot_avatar_pebble
     "sprout" -> R.drawable.bot_avatar_sprout
     else -> R.drawable.bot_avatar_mochi
+}
+
+internal fun botAvatarAnimatedRawRes(avatarId: String?): Int = when (resolvedBotAvatarId(avatarId)) {
+    "pixel" -> R.raw.bot_avatar_pixel
+    "rocket" -> R.raw.bot_avatar_rocket
+    "loupe" -> R.raw.bot_avatar_loupe
+    "boba" -> R.raw.bot_avatar_boba
+    "cloud" -> R.raw.bot_avatar_cloud
+    "pebble" -> R.raw.bot_avatar_pebble
+    "sprout" -> R.raw.bot_avatar_sprout
+    else -> R.raw.bot_avatar_mochi
 }

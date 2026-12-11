@@ -2,6 +2,9 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+#if canImport(ImageIO)
+import ImageIO
+#endif
 
 func orbisBotAccent(_ palette: OrbisPalette) -> Color {
     palette.accent
@@ -46,6 +49,121 @@ struct OrbisBotGlyph: View {
 }
 
 
+#if canImport(UIKit) && canImport(ImageIO)
+private final class OrbisDecodedGifFrames: NSObject {
+    let frames: [UIImage]
+    let cumulativeTimes: [Double]
+    let totalDuration: Double
+
+    init(frames: [UIImage], durations: [Double]) {
+        self.frames = frames
+        var acc = 0.0
+        var times: [Double] = []
+        times.reserveCapacity(durations.count)
+        for d in durations {
+            acc += d
+            times.append(acc)
+        }
+        self.cumulativeTimes = times
+        self.totalDuration = max(acc, 0.1)
+    }
+
+    func frame(at time: TimeInterval) -> UIImage? {
+        guard !frames.isEmpty else { return nil }
+        let t = time.truncatingRemainder(dividingBy: totalDuration)
+        for (idx, end) in cumulativeTimes.enumerated() where t < end {
+            return frames[idx]
+        }
+        return frames.last
+    }
+}
+
+private enum OrbisGifFrameCache {
+    static let cache: NSCache<NSString, OrbisDecodedGifFrames> = {
+        let c = NSCache<NSString, OrbisDecodedGifFrames>()
+        c.countLimit = 12
+        return c
+    }()
+
+    static func load(assetName: String) -> OrbisDecodedGifFrames? {
+        let key = assetName as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let data = NSDataAsset(name: assetName)?.data,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return nil
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return nil }
+        var images: [UIImage] = []
+        var durations: [Double] = []
+        images.reserveCapacity(count)
+        durations.reserveCapacity(count)
+        for i in 0..<count {
+            guard let cg = CGImageSourceCreateImageAtIndex(source, i, nil) else { continue }
+            images.append(UIImage(cgImage: cg))
+            var delay = 0.1
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString: Any],
+               let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                if let unclamped = gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double, unclamped > 0.01 {
+                    delay = unclamped
+                } else if let clamped = gifProps[kCGImagePropertyGIFDelayTime] as? Double, clamped > 0.01 {
+                    delay = clamped
+                }
+            }
+            durations.append(delay)
+        }
+        guard !images.isEmpty else { return nil }
+        let decoded = OrbisDecodedGifFrames(frames: images, durations: durations)
+        cache.setObject(decoded, forKey: key)
+        return decoded
+    }
+}
+
+private struct OrbisAnimatedBotAvatarImage: View {
+    let animatedAssetName: String
+    let fallbackAssetName: String
+    @State private var decoded: OrbisDecodedGifFrames?
+
+    var body: some View {
+        Group {
+            if let decoded {
+                TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+                    if let uiImage = decoded.frame(at: timeline.date.timeIntervalSinceReferenceDate) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    } else {
+                        Image(fallbackAssetName)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    }
+                }
+            } else {
+                Image(fallbackAssetName)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            }
+        }
+        .task(id: animatedAssetName) {
+            if let cached = OrbisGifFrameCache.cache.object(forKey: animatedAssetName as NSString) {
+                decoded = cached
+                return
+            }
+            let name = animatedAssetName
+            let loaded = await Task.detached(priority: .utility) {
+                OrbisGifFrameCache.load(assetName: name)
+            }.value
+            if !Task.isCancelled {
+                decoded = loaded
+            }
+        }
+    }
+}
+#endif
+
 struct OrbisBotCharacterAvatar: View {
     let avatarId: String?
     var status: String = "idle"
@@ -53,8 +171,10 @@ struct OrbisBotCharacterAvatar: View {
     var showStatusDot: Bool = false
     var ringColor: Color = .clear
     var selected: Bool = false
+    var animated: Bool = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduceMotion
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -65,20 +185,37 @@ struct OrbisBotCharacterAvatar: View {
                 : status == "failed"
                     ? palette.error
                     : palette.faint
+        let shouldAnimate = animated && !reduceMotion && status != "offline"
         ZStack(alignment: .bottomTrailing) {
-            Image(botAvatarAssetName(avatarId))
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: size, height: size)
-                .opacity(status == "offline" ? 0.52 : 1.0)
-                .overlay {
-                    if selected {
-                        RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
-                            .stroke(palette.accent, lineWidth: 2.5)
-                            .padding(-3)
-                    }
+            Group {
+                #if canImport(UIKit) && canImport(ImageIO)
+                if shouldAnimate {
+                    OrbisAnimatedBotAvatarImage(
+                        animatedAssetName: botAvatarAnimatedAssetName(avatarId),
+                        fallbackAssetName: botAvatarAssetName(avatarId)
+                    )
+                } else {
+                    Image(botAvatarAssetName(avatarId))
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
                 }
+                #else
+                Image(botAvatarAssetName(avatarId))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                #endif
+            }
+            .frame(width: size, height: size)
+            .opacity(status == "offline" ? 0.52 : 1.0)
+            .overlay {
+                if selected {
+                    RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                        .stroke(palette.accent, lineWidth: 2.5)
+                        .padding(-3)
+                }
+            }
             if showStatusDot && status != "idle" {
                 let dotSize = max(9, size * 0.27)
                 Circle()
@@ -592,7 +729,7 @@ struct OrbisBotCreateSheet: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                OrbisBotCharacterAvatar(avatarId: selectedAvatarId, size: 54)
+                OrbisBotCharacterAvatar(avatarId: selectedAvatarId, size: 54, animated: true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(trimmedName.isEmpty ? L10n.tr("新建项目 Bot") : trimmedName)
                         .font(.orbisTitle())
@@ -646,7 +783,7 @@ struct OrbisBotCreateSheet: View {
                                     selectedAvatarId = item.id
                                 } label: {
                                     VStack(spacing: 4) {
-                                        OrbisBotCharacterAvatar(avatarId: item.id, size: 48, selected: chosen)
+                                        OrbisBotCharacterAvatar(avatarId: item.id, size: 48, selected: chosen, animated: chosen)
                                         Text(L10n.tr(item.label))
                                             .font(.orbisCaption(chosen ? .semibold : .regular))
                                             .foregroundStyle(chosen ? palette.accent : palette.secondary)
@@ -1691,7 +1828,7 @@ struct OrbisBotWorkspaceView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     if waking {
-                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "running", size: 72, showStatusDot: true, ringColor: palette.base)
+                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "running", size: 72, showStatusDot: true, ringColor: palette.base, animated: true)
                         ProgressView().tint(palette.accent)
                         Text(L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot"))
                             .font(.orbisBody(.semibold))
@@ -1719,7 +1856,7 @@ struct OrbisBotWorkspaceView: View {
                         .disabled(store.connection != .secured || store.botBusy)
                         .accessibilityIdentifier("orbis-bot-wake-retry")
                     } else {
-                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "idle", size: 68)
+                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "idle", size: 68, animated: true)
                         VStack(spacing: 4) {
                             Text(snap?.name ?? "Orbis Bot")
                                 .font(.orbisTitle())
@@ -1951,7 +2088,7 @@ struct OrbisBotSettingsSheet: View {
                                     Button {
                                         selectedAvatarId = item.id
                                     } label: {
-                                        OrbisBotCharacterAvatar(avatarId: item.id, size: 46, selected: chosen)
+                                        OrbisBotCharacterAvatar(avatarId: item.id, size: 46, selected: chosen, animated: chosen)
                                             .padding(4)
                                     }
                                     .buttonStyle(.plain)

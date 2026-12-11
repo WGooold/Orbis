@@ -1,5 +1,12 @@
 package com.orbising.orbis
 
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
+import android.widget.ImageView
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -105,6 +112,7 @@ internal fun OrbisBotCharacterAvatar(
     showStatusDot: Boolean = false,
     ringColor: Color = Color.Unspecified,
     selected: Boolean = false,
+    animated: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
@@ -115,22 +123,75 @@ internal fun OrbisBotCharacterAvatar(
         "failed" -> palette.danger
         else -> palette.faint
     }
+    val shouldAnimate = animated && status != "offline" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    val context = LocalContext.current
+    val rawRes = botAvatarAnimatedRawRes(avatarId)
+    var animatedDrawable by remember(rawRes, shouldAnimate) { mutableStateOf<AnimatedImageDrawable?>(null) }
+
+    LaunchedEffect(rawRes, shouldAnimate) {
+        if (!shouldAnimate || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            animatedDrawable = null
+            return@LaunchedEffect
+        }
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val source = ImageDecoder.createSource(context.resources, rawRes)
+                ImageDecoder.decodeDrawable(source) as? AnimatedImageDrawable
+            }.getOrNull()
+        }
+        decoded?.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+        animatedDrawable = decoded
+    }
+
+    DisposableEffect(animatedDrawable) {
+        val drawable = animatedDrawable
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            drawable?.start()
+        }
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                drawable?.stop()
+            }
+        }
+    }
+
+    val borderModifier = if (selected) {
+        Modifier.border(2.5.dp, palette.accent, RoundedCornerShape(size * 0.25f))
+    } else {
+        Modifier
+    }
+
     Box(
         modifier = modifier.size(size),
         contentAlignment = Alignment.Center,
     ) {
-        Image(
-            painter = painterResource(botAvatarDrawableRes(avatarId)),
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
-            alpha = if (status == "offline") 0.52f else 1f,
-            modifier = Modifier
-                .fillMaxSize()
-                .then(
-                    if (selected) Modifier.border(2.5.dp, palette.accent, RoundedCornerShape(size * 0.25f))
-                    else Modifier,
-                ),
-        )
+        val activeDrawable = animatedDrawable
+        if (shouldAnimate && activeDrawable != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            AndroidView(
+                factory = { ctx ->
+                    ImageView(ctx).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        adjustViewBounds = true
+                    }
+                },
+                update = { view ->
+                    if (view.drawable !== activeDrawable) {
+                        view.setImageDrawable(activeDrawable)
+                        activeDrawable.start()
+                    }
+                    view.alpha = if (status == "offline") 0.52f else 1f
+                },
+                modifier = Modifier.fillMaxSize().then(borderModifier),
+            )
+        } else {
+            Image(
+                painter = painterResource(botAvatarDrawableRes(avatarId)),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                alpha = if (status == "offline") 0.52f else 1f,
+                modifier = Modifier.fillMaxSize().then(borderModifier),
+            )
+        }
         if (showStatusDot && status != "idle") {
             val dotSize = maxOf(9.dp, size * 0.27f)
             Box(
@@ -713,7 +774,7 @@ internal fun OrbisBotTopBar(
                 onDismissRequest = { createDialogOpen = false },
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OrbisBotCharacterAvatar(avatarId = selectedAvatar, size = 48.dp)
+                        OrbisBotCharacterAvatar(avatarId = selectedAvatar, size = 48.dp, animated = true)
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(newName.trim().ifEmpty { L10n.tr("新建项目 Bot") }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
                             Text(L10n.tr("绑定项目关联文件夹，独立把控上下文与记忆"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
@@ -760,7 +821,7 @@ internal fun OrbisBotTopBar(
                                             horizontalAlignment = Alignment.CenterHorizontally,
                                             verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
-                                            OrbisBotCharacterAvatar(avatarId = id, size = 42.dp, selected = chosen)
+                                            OrbisBotCharacterAvatar(avatarId = id, size = 42.dp, selected = chosen, animated = chosen)
                                             Text(L10n.tr(label), style = MaterialTheme.typography.labelSmall, color = if (chosen) palette.accent else palette.muted, maxLines = 1)
                                         }
                                     }
@@ -1999,6 +2060,7 @@ internal fun OrbisBotWorkspaceScreen(
                             size = 56.dp,
                             showStatusDot = true,
                             ringColor = palette.material.lift,
+                            animated = state.botError.isNullOrBlank(),
                         )
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -2290,7 +2352,7 @@ internal fun OrbisBotSettingsSheet(
                                     .clickable { selectedAvatarId = id }
                                     .padding(4.dp),
                             ) {
-                                OrbisBotCharacterAvatar(avatarId = id, size = 46.dp, selected = chosen)
+                                OrbisBotCharacterAvatar(avatarId = id, size = 46.dp, selected = chosen, animated = chosen)
                             }
                         }
                     }

@@ -115,7 +115,10 @@ set(bot_avatar_dir src/assets/bot-avatars)
 set(bot_avatar_files
   ${bot_avatar_dir}/bot-icon.png
   ${bot_avatar_dir}/mochi.png ${bot_avatar_dir}/pixel.png ${bot_avatar_dir}/rocket.png ${bot_avatar_dir}/loupe.png
-  ${bot_avatar_dir}/boba.png ${bot_avatar_dir}/cloud.png ${bot_avatar_dir}/pebble.png ${bot_avatar_dir}/sprout.png)
+  ${bot_avatar_dir}/boba.png ${bot_avatar_dir}/cloud.png ${bot_avatar_dir}/pebble.png ${bot_avatar_dir}/sprout.png
+  ${bot_avatar_dir}/bot-icon.gif
+  ${bot_avatar_dir}/mochi.gif ${bot_avatar_dir}/pixel.gif ${bot_avatar_dir}/rocket.gif ${bot_avatar_dir}/loupe.gif
+  ${bot_avatar_dir}/boba.gif ${bot_avatar_dir}/cloud.gif ${bot_avatar_dir}/pebble.gif ${bot_avatar_dir}/sprout.gif)
 qt_add_resources(OrbisHost bot_avatars PREFIX "/bot-avatars" BASE ${bot_avatar_dir} FILES ${bot_avatar_files})
 target_compile_definitions(OrbisHost PRIVATE ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
 target_link_libraries(OrbisHost PRIVATE orbis-host-controller Qt6::Quick Qt6::QuickControls2)

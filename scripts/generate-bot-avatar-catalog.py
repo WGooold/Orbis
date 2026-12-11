@@ -11,6 +11,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "shared/bot-avatar-catalog.json"
 ASSETS_DIR = ROOT / "shared/bot-avatars"
+ANIMATED_ASSETS_DIR = ROOT / "shared/bot-avatars-animated"
 MOBILE_L10N = ROOT / "localization/mobile.json"
 
 TS_OUT = ROOT / "packages/protocol/src/bot-avatar-catalog.ts"
@@ -20,11 +21,13 @@ SWIFT_OUT = ROOT / "ios/Orbis/Orbis/BotAvatarCatalog.swift"
 
 DESKTOP_ASSETS_DIR = ROOT / "packages/windows-host/src/assets/bot-avatars"
 ANDROID_DRAWABLE_DIR = ROOT / "android/app/src/main/res/drawable"
+ANDROID_RAW_DIR = ROOT / "android/app/src/main/res/raw"
 IOS_XCASSETS_DIR = ROOT / "ios/Orbis/Orbis/Assets.xcassets"
 
 ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 ENTRY_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+GIF_MAGICS = (b"GIF87a", b"GIF89a")
 
 
 def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -45,6 +48,13 @@ def validate_png(path: Path) -> None:
         raise ValueError(f"Missing canonical avatar PNG: {path}")
     if path.read_bytes()[:8] != PNG_MAGIC:
         raise ValueError(f"Invalid PNG header in {path}")
+
+
+def validate_gif(path: Path) -> None:
+    if not path.is_file():
+        raise ValueError(f"Missing canonical animated avatar GIF: {path}")
+    if path.read_bytes()[:6] not in GIF_MAGICS:
+        raise ValueError(f"Invalid GIF header in {path}")
 
 
 def validate_catalog(
@@ -182,6 +192,7 @@ def render_qml(default_id: str, entry_icon: dict[str, str], entries: list[dict[s
         "",
         f"var defaultAvatarId = {js_str(default_id)};",
         f'var entryIconUrl = "qrc:/bot-avatars/{entry_icon["file"]}";',
+        f'var entryAnimatedUrl = "qrc:/bot-avatars/{Path(entry_icon["file"]).stem}.gif";',
         f"var validIds = [{ids}];",
         "var catalog = [",
     ]
@@ -200,6 +211,10 @@ def render_qml(default_id: str, entry_icon: dict[str, str], entries: list[dict[s
             '    return "qrc:/bot-avatars/" + resolveId(raw) + ".png";',
             "}",
             "",
+            "function animatedResourceUrl(raw) {",
+            '    return "qrc:/bot-avatars/" + resolveId(raw) + ".gif";',
+            "}",
+            "",
         ]
     )
     return "\n".join(lines)
@@ -212,6 +227,7 @@ def render_kotlin(default_id: str, entries: list[dict[str, str]]) -> str:
         "",
         f"internal const val ORBIS_DEFAULT_BOT_AVATAR_ID: String = {js_str(default_id)}",
         "internal val ORBIS_BOT_ENTRY_ICON_RES: Int = R.drawable.bot_entry_icon",
+        "internal val ORBIS_BOT_ENTRY_ANIMATED_RES: Int = R.raw.bot_entry_icon",
         "",
         "internal val ORBIS_BOT_AVATAR_CATALOG: List<Pair<String, String>> = listOf(",
     ]
@@ -236,6 +252,18 @@ def render_kotlin(default_id: str, entries: list[dict[str, str]]) -> str:
             f"    else -> R.drawable.bot_avatar_{default_id}",
             "}",
             "",
+            "internal fun botAvatarAnimatedRawRes(avatarId: String?): Int = when (resolvedBotAvatarId(avatarId)) {",
+        ]
+    )
+    for e in entries:
+        if e["id"] == default_id:
+            continue
+        lines.append(f"    {js_str(e['id'])} -> R.raw.bot_avatar_{e['id']}")
+    lines.extend(
+        [
+            f"    else -> R.raw.bot_avatar_{default_id}",
+            "}",
+            "",
         ]
     )
     return "\n".join(lines)
@@ -248,6 +276,7 @@ def render_swift(default_id: str, entries: list[dict[str, str]]) -> str:
         "",
         f"let orbisDefaultBotAvatarId: String = {js_str(default_id)}",
         'let orbisBotEntryIconAssetName: String = "bot_entry_icon"',
+        'let orbisBotEntryIconAnimatedAssetName: String = "bot_entry_icon_animated"',
         "",
         "let orbisBotAvatarCatalog: [(id: String, label: String)] = [",
     ]
@@ -264,6 +293,10 @@ def render_swift(default_id: str, entries: list[dict[str, str]]) -> str:
             "",
             "func botAvatarAssetName(_ raw: String?) -> String {",
             '    "bot_avatar_\\(resolvedBotAvatarId(raw))"',
+            "}",
+            "",
+            "func botAvatarAnimatedAssetName(_ raw: String?) -> String {",
+            '    "bot_avatar_\\(resolvedBotAvatarId(raw))_animated"',
             "}",
             "",
         ]
@@ -287,10 +320,28 @@ def render_ios_contents_json(filename: str) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
+def render_ios_dataset_contents_json(filename: str) -> str:
+    payload = {
+        "data": [
+            {
+                "filename": filename,
+                "idiom": "universal",
+                "universal-type-identifier": "com.compuserve.gif",
+            }
+        ],
+        "info": {
+            "author": "xcode",
+            "version": 1,
+        },
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
 def sync_or_check(
     *,
     source: Path = SOURCE,
     assets_dir: Path = ASSETS_DIR,
+    animated_assets_dir: Path | None = ANIMATED_ASSETS_DIR,
     mobile_l10n_path: Path | None = MOBILE_L10N,
     ts_out: Path = TS_OUT,
     qml_out: Path = QML_OUT,
@@ -298,6 +349,7 @@ def sync_or_check(
     swift_out: Path = SWIFT_OUT,
     desktop_assets_dir: Path = DESKTOP_ASSETS_DIR,
     android_drawable_dir: Path = ANDROID_DRAWABLE_DIR,
+    android_raw_dir: Path | None = ANDROID_RAW_DIR,
     ios_xcassets_dir: Path = IOS_XCASSETS_DIR,
     check: bool = False,
 ) -> None:
@@ -331,6 +383,30 @@ def sync_or_check(
         imageset_dir = ios_xcassets_dir / f"bot_avatar_{avatar_id}.imageset"
         binary_outputs[imageset_dir / f"bot_avatar_{avatar_id}.png"] = png_bytes
         text_outputs[imageset_dir / "Contents.json"] = render_ios_contents_json(f"bot_avatar_{avatar_id}.png")
+
+    if animated_assets_dir is not None and animated_assets_dir.is_dir():
+        entry_gif_name = f"{Path(entry_icon['file']).stem}.gif"
+        entry_gif_path = animated_assets_dir / entry_gif_name
+        validate_gif(entry_gif_path)
+        entry_gif_bytes = entry_gif_path.read_bytes()
+        binary_outputs[desktop_assets_dir / entry_gif_name] = entry_gif_bytes
+        if android_raw_dir is not None:
+            binary_outputs[android_raw_dir / "bot_entry_icon.gif"] = entry_gif_bytes
+        entry_dataset_dir = ios_xcassets_dir / "bot_entry_icon_animated.dataset"
+        binary_outputs[entry_dataset_dir / "bot_entry_icon.gif"] = entry_gif_bytes
+        text_outputs[entry_dataset_dir / "Contents.json"] = render_ios_dataset_contents_json("bot_entry_icon.gif")
+
+        for e in entries:
+            avatar_id = e["id"]
+            gif_path = animated_assets_dir / f"{avatar_id}.gif"
+            validate_gif(gif_path)
+            gif_bytes = gif_path.read_bytes()
+            binary_outputs[desktop_assets_dir / f"{avatar_id}.gif"] = gif_bytes
+            if android_raw_dir is not None:
+                binary_outputs[android_raw_dir / f"bot_avatar_{avatar_id}.gif"] = gif_bytes
+            dataset_dir = ios_xcassets_dir / f"bot_avatar_{avatar_id}_animated.dataset"
+            binary_outputs[dataset_dir / f"bot_avatar_{avatar_id}.gif"] = gif_bytes
+            text_outputs[dataset_dir / "Contents.json"] = render_ios_dataset_contents_json(f"bot_avatar_{avatar_id}.gif")
 
     for path, content in text_outputs.items():
         if check:
