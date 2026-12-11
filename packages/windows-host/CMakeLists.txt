@@ -24,7 +24,14 @@ if(APPLE)
   target_link_libraries(orbis-host-support PUBLIC "-framework Security" "-framework CoreFoundation")
 endif()
 
-qt_add_library(orbis-host-controller STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
+if(APPLE)
+  enable_language(OBJCXX)
+  set_source_files_properties(src/FolderPickerMac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
+qt_add_library(orbis-host-controller STATIC
+  src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h
+  $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
 target_include_directories(orbis-host-controller PUBLIC src)
 target_compile_definitions(orbis-host-controller PUBLIC
   ORBIS_VERSION="${PROJECT_VERSION}"
@@ -33,6 +40,9 @@ target_compile_definitions(orbis-host-controller PUBLIC
   $<$<BOOL:${ORBIS_QA_BUILD}>:ORBIS_QA_BUILD=1>)
 target_link_libraries(orbis-host-controller PUBLIC
   orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+if(APPLE)
+  target_link_libraries(orbis-host-controller PUBLIC "-framework AppKit")
+endif()
 
 qt_add_executable(OrbisHost WIN32 src/main.cpp src/MotionPreferences.cpp src/MotionPreferences.h)
 if(WIN32)
@@ -133,21 +143,31 @@ if(BUILD_TESTING)
   target_link_libraries(orbis-neu-surface PUBLIC Qt6::Quick PRIVATE Qt6::Concurrent)
 
   if(ORBIS_QA_BUILD)
-    qt_add_library(orbis-host-controller-standard STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
+    qt_add_library(orbis-host-controller-standard STATIC
+      src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h
+      $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
     target_include_directories(orbis-host-controller-standard PUBLIC src)
     target_compile_definitions(orbis-host-controller-standard PUBLIC
       ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}" ORBIS_SMOKE_INTERACTION)
     target_link_libraries(orbis-host-controller-standard PUBLIC
       orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+    if(APPLE)
+      target_link_libraries(orbis-host-controller-standard PUBLIC "-framework AppKit")
+    endif()
     set(_standard_controller orbis-host-controller-standard)
     set(_qa_controller orbis-host-controller)
   else()
-    qt_add_library(orbis-host-controller-qa STATIC src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h)
+    qt_add_library(orbis-host-controller-qa STATIC
+      src/HostController.cpp src/HostController.h src/TrayResourceMenu.cpp src/TrayResourceMenu.h
+      $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
     target_include_directories(orbis-host-controller-qa PUBLIC src)
     target_compile_definitions(orbis-host-controller-qa PUBLIC
       ORBIS_QA_BUILD=1 ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
     target_link_libraries(orbis-host-controller-qa PUBLIC
       orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
+    if(APPLE)
+      target_link_libraries(orbis-host-controller-qa PUBLIC "-framework AppKit")
+    endif()
     set(_standard_controller orbis-host-controller)
     set(_qa_controller orbis-host-controller-qa)
   endif()

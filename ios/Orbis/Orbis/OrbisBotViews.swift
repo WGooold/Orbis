@@ -554,13 +554,18 @@ struct OrbisBotProjectDirsSection: View {
         }
     }
 
-    private func addDir(_ dir: String) {
-        let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !selectedDirs.contains(trimmed) else { return }
+    private func applyDirs(_ dirs: [String]) {
         let wasEmpty = selectedDirs.isEmpty
-        selectedDirs.append(trimmed)
-        if wasEmpty {
-            onFirstDirPicked?(botPathBasename(trimmed))
+        var next: [String] = []
+        for raw in dirs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !next.contains(trimmed) else { continue }
+            next.append(trimmed)
+            if next.count >= 16 { break }
+        }
+        selectedDirs = next
+        if wasEmpty, let first = next.first {
+            onFirstDirPicked?(botPathBasename(first))
         }
     }
 
@@ -568,15 +573,33 @@ struct OrbisBotProjectDirsSection: View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let candidates = candidateDirs
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(L10n.tr("管辖项目目录"))
+            HStack(spacing: 8) {
+                Text(L10n.tr("负责目录"))
                     .font(.orbisCaption(.semibold))
                     .foregroundStyle(palette.secondary)
-                Spacer()
-                if !selectedDirs.isEmpty {
-                    Text(L10n.tr("已选 {0} 个", "\(selectedDirs.count)"))
+                if selectedDirs.isEmpty {
+                    Text(L10n.tr(isDefaultBot ? "全部工作区" : "可多选"))
                         .font(.orbisCaption(.medium))
+                        .foregroundStyle(palette.secondary)
+                } else {
+                    Text(L10n.tr("已选 {0} 个", "\(selectedDirs.count)"))
+                        .font(.orbisCaption(.semibold))
                         .foregroundStyle(palette.accent)
+                }
+                Spacer()
+                if !selectedDirs.isEmpty && (isDefaultBot || selectedDirs.count > 1) {
+                    Button {
+                        selectedDirs.removeAll()
+                    } label: {
+                        Text(L10n.tr(isDefaultBot ? "恢复全部工作区" : "清空"))
+                            .font(.orbisCaption(.medium))
+                            .foregroundStyle(palette.secondary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("orbis-bot-clear-dirs")
                 }
             }
 
@@ -635,7 +658,7 @@ struct OrbisBotProjectDirsSection: View {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.badge.plus")
                         .font(.system(size: 15, weight: .semibold))
-                    Text(L10n.tr("浏览电脑目录…"))
+                    Text(L10n.tr("选择电脑目录（可多选）…"))
                         .font(.orbisLabel(.semibold))
                     Spacer()
                     Image(systemName: "chevron.right")
@@ -665,7 +688,7 @@ struct OrbisBotProjectDirsSection: View {
                             toggleDir(dir)
                         } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                                Image(systemName: chosen ? "checkmark.circle.fill" : "plus.circle")
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(chosen ? palette.accent : palette.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
@@ -706,8 +729,9 @@ struct OrbisBotProjectDirsSection: View {
                     store.activeConnection.dismissDownloadBrowser()
                     browserOpen = false
                 },
-                onSelectPath: { picked in
-                    addDir(picked)
+                initialSelectedPaths: selectedDirs,
+                onSelectPaths: { nextDirs in
+                    applyDirs(nextDirs)
                 },
                 directoriesOnly: true
             )

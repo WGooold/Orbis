@@ -787,5 +787,15 @@ struct HostBotTests {
         #expect(projected?.botId == "proj-shop")
         #expect(projected?.projectDirs == ["/Users/dev/api-server", "/Users/dev/web-app"])
         #expect(projected?.knownDirectories.count == 3)
+
+        var staleDefault = snap!
+        staleDefault.projectDirs = ["/Users/dev/stale-dir"]
+        let switchedBackToUnrestricted = projectOptimisticBotSnapshot(
+            current: projected,
+            cachedById: ["default": staleDefault],
+            targetBotId: "default"
+        )
+        #expect(switchedBackToUnrestricted?.botId == "default")
+        #expect(switchedBackToUnrestricted?.projectDirs == [])
     }
 }

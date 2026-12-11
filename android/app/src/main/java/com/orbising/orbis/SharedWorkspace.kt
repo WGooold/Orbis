@@ -688,6 +688,7 @@ fun SharedWorkspaceSheetContent(
     currentPath: String,
     parentPath: String? = null,
     sessionCwd: String = "",
+    sessionCwds: List<String> = emptyList(),
     loading: Boolean,
     loadingMore: Boolean = false,
     appliedSearchQuery: String = "",
@@ -778,20 +779,36 @@ fun SharedWorkspaceSheetContent(
         }
     }
 
-    val quickPills = remember(sessionCwd, roots, favoritePaths) {
+    val quickPills = remember(sessionCwd, sessionCwds, roots, favoritePaths) {
         val list = ArrayList<WorkspaceQuickPill>()
         val seen = HashSet<String>()
-        val trimmedCwd = sessionCwd.trim()
-        if (trimmedCwd.isNotEmpty()) {
-            seen.add(trimmedCwd)
-            list.add(
-                WorkspaceQuickPill(
-                    id = "session-cwd",
-                    title = L10n.tr("当前会话"),
-                    icon = OrbisSymbols.Terminal,
-                    path = trimmedCwd,
-                ),
-            )
+        val cleanedCwds = sessionCwds.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanedCwds.isNotEmpty()) {
+            cleanedCwds.forEachIndexed { idx, dir ->
+                if (seen.add(dir)) {
+                    list.add(
+                        WorkspaceQuickPill(
+                            id = "bot-dir-$idx",
+                            title = sharedWorkspaceFolderDisplayName(dir),
+                            icon = OrbisSymbols.FolderFill,
+                            path = dir,
+                        ),
+                    )
+                }
+            }
+        } else {
+            val trimmedCwd = sessionCwd.trim()
+            if (trimmedCwd.isNotEmpty()) {
+                seen.add(trimmedCwd)
+                list.add(
+                    WorkspaceQuickPill(
+                        id = "session-cwd",
+                        title = L10n.tr("当前会话"),
+                        icon = OrbisSymbols.Terminal,
+                        path = trimmedCwd,
+                    ),
+                )
+            }
         }
         for (root in roots) {
             if (!seen.add(root.path)) continue

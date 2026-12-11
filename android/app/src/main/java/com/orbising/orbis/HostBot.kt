@@ -894,7 +894,7 @@ internal fun projectOptimisticBotSelection(
         needsYouCount = targetSummary?.needsYouCount ?: cached?.needsYouCount ?: 0,
         bots = curSnap.bots,
         templates = if (curSnap.templates.isNotEmpty()) curSnap.templates else base.templates,
-        projectDirs = targetSummary?.projectDirs?.takeIf { it.isNotEmpty() } ?: cached?.projectDirs.orEmpty(),
+        projectDirs = targetSummary?.projectDirs ?: cached?.projectDirs.orEmpty(),
         knownDirectories = if (curSnap.knownDirectories.isNotEmpty()) curSnap.knownDirectories else base.knownDirectories,
         availableModels = if (curSnap.availableModels.isNotEmpty()) curSnap.availableModels else base.availableModels,
         managedRuntimeIds = curSnap.managedRuntimeIds + resolvedRid,

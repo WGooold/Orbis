@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -195,18 +197,51 @@ internal fun DownloadFileSheet(
     onDownload: (String) -> Unit,
     onOpen: () -> Unit = { onBrowse(null) },
     onSelectPath: ((String) -> Unit)? = null,
+    initialSelectedPaths: List<String> = emptyList(),
+    onSelectPaths: ((List<String>) -> Unit)? = null,
     directoriesOnly: Boolean = false,
 ) {
+    val palette = LocalOrbisPalette.current
     val browse = state.sessionBrowse?.takeIf { it.forDownload }
     val connected = state.connection == RelayConnection.ONLINE && state.e2eReady
+    val isMultiDirPicker = directoriesOnly && onSelectPaths != null
+    val isPickerMode = onSelectPath != null || onSelectPaths != null
     var selectedFiles by remember(browse?.path) { mutableStateOf(emptySet<String>()) }
     var selectedDirectory by remember(browse?.path) { mutableStateOf<String?>(null) }
+    var pickedDirs by rememberSaveable {
+        mutableStateOf(initialSelectedPaths.map { it.trim() }.filter { it.isNotEmpty() }.distinct())
+    }
+    var hasToggledDirs by rememberSaveable { mutableStateOf(false) }
+
     val selected = browse?.entries.orEmpty().filter { !it.isDir && it.name in selectedFiles }
     val selectedFolder = browse?.entries?.firstOrNull { it.isDir && it.name == selectedDirectory }
     val selectedName = if (directoriesOnly) selectedFolder?.name else (selectedFolder?.name ?: selected.singleOrNull()?.name)
     val selectedPath = selectedName?.let { remoteBrowsePath(browse?.path, it) }
-    val currentDirPath = browse?.path?.takeIf { it.isNotBlank() }
+    val currentDirPath = browse?.path?.trim()?.takeIf { it.isNotEmpty() }
     val effectiveDirPath = selectedPath ?: currentDirPath
+
+    val selectedDirNamesInCurrent = if (isMultiDirPicker) {
+        browse?.entries.orEmpty()
+            .filter { it.isDir && remoteBrowsePath(browse?.path, it.name) in pickedDirs }
+            .mapTo(LinkedHashSet()) { it.name }
+    } else {
+        setOfNotNull(selectedFolder?.name)
+    }
+
+    val togglePickedPath = { rawPath: String ->
+        val trimmed = rawPath.trim()
+        if (trimmed.isNotEmpty()) {
+            hasToggledDirs = true
+            pickedDirs = if (trimmed in pickedDirs) {
+                pickedDirs - trimmed
+            } else if (pickedDirs.size < 16) {
+                pickedDirs + trimmed
+            } else {
+                pickedDirs
+            }
+        }
+    }
+
     // FILE-BROWSER-02: the opening (or reconnection), not a changed saved path, triggers a read.
     LaunchedEffect(connected, state.hostId) {
         if (connected) onOpen()
@@ -222,7 +257,15 @@ internal fun DownloadFileSheet(
         },
     ) {
         val confirmDownload = sheetCloseAction {
-            if (directoriesOnly && onSelectPath != null) {
+            if (isMultiDirPicker && onSelectPaths != null) {
+                val finalDirs = if (!hasToggledDirs && currentDirPath != null && currentDirPath !in pickedDirs) {
+                    if (pickedDirs.size < 16) pickedDirs + currentDirPath else pickedDirs
+                } else {
+                    pickedDirs
+                }
+                onSelectPaths(finalDirs)
+                onDismiss()
+            } else if (directoriesOnly && onSelectPath != null) {
                 effectiveDirPath?.let(onSelectPath)
                 if (effectiveDirPath != null) onDismiss()
             } else if (onSelectPath != null) {
@@ -242,38 +285,130 @@ internal fun DownloadFileSheet(
             }
         }
         val toggleDirectory = { name: String ->
-            selectedFiles = emptySet()
-            selectedDirectory = if (selectedDirectory == name) null else name
+            if (isMultiDirPicker) {
+                togglePickedPath(remoteBrowsePath(browse?.path, name))
+            } else {
+                selectedFiles = emptySet()
+                selectedDirectory = if (selectedDirectory == name) null else name
+            }
         }
-        val canCommitSelection = if (directoriesOnly) (effectiveDirPath != null) else if (onSelectPath != null) selectedPath != null else selected.isNotEmpty()
+        val canCommitSelection = when {
+            isMultiDirPicker -> hasToggledDirs || pickedDirs.isNotEmpty() || currentDirPath != null
+            directoriesOnly -> effectiveDirPath != null
+            onSelectPath != null -> selectedPath != null
+            else -> selected.isNotEmpty()
+        }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f, fill = false)) {
             // A compact window cannot fit browser chrome plus a fixed footer. Keep them in one
             // scroll range and retain the browser's bounded lazy list within it.
             val scrollAll = maxHeight < 400.dp * LocalDensity.current.fontScale
             Column(Modifier.fillMaxWidth().then(if (scrollAll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = RemoteUi.PagePadding).padding(bottom = 24.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (directoriesOnly) L10n.tr("浏览电脑目录")
-                    else if (onSelectPath != null) L10n.tr("选择电脑上的文件或目录")
-                    else L10n.tr("选择电脑上的文件"),
+                    when {
+                        isMultiDirPicker -> L10n.tr("选择负责目录")
+                        directoriesOnly -> L10n.tr("浏览电脑目录")
+                        onSelectPath != null -> L10n.tr("选择电脑上的文件或目录")
+                        else -> L10n.tr("选择电脑上的文件")
+                    },
                     style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 )
+                if (isMultiDirPicker) {
+                    if (currentDirPath != null) {
+                        val curChosen = currentDirPath in pickedDirs
+                        val curBase = botPathBasename(currentDirPath)
+                        NeumorphSurface(
+                            onClick = { togglePickedPath(currentDirPath) },
+                            enabled = connected && browse?.isLoading == false && browse.error == null,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).testTag("browser-toggle-current-dir"),
+                            shape = RoundedCornerShape(14.dp),
+                            style = if (curChosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            shadowScale = 0.34f,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    if (curChosen) OrbisSymbols.CheckCircle else OrbisSymbols.Add,
+                                    contentDescription = null,
+                                    tint = if (curChosen) palette.accent else palette.muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    if (curChosen) L10n.tr("已选当前目录") else L10n.tr("选定当前目录"),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (curChosen) palette.accent else palette.ink,
+                                )
+                                Text(
+                                    curBase,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                    if (pickedDirs.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            pickedDirs.forEachIndexed { idx, dir ->
+                                val base = botPathBasename(dir)
+                                NeumorphSurface(
+                                    onClick = { togglePickedPath(dir) },
+                                    modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("browser-picked-dir-$idx"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    shadowScale = 0.32f,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                                        Text(base, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.accent, maxLines = 1)
+                                        Icon(OrbisSymbols.Close, contentDescription = L10n.tr("移除目录 {0}", base), tint = palette.muted, modifier = Modifier.size(15.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 RemoteDirectoryBrowser(
                     browse, connected, onBrowse, onBrowseInto, onBrowseUp,
                     modifier = Modifier.fillMaxWidth().then(if (scrollAll) Modifier.heightIn(max = 320.dp) else Modifier.weight(1f, fill = false)),
-                    showFiles = !directoriesOnly, selectedFiles = selectedFiles, selectedDirectories = setOfNotNull(selectedFolder?.name),
-                    onSelectFile = toggleFile, onSelectDirectory = toggleDirectory.takeIf { onSelectPath != null },
+                    showFiles = !directoriesOnly, selectedFiles = selectedFiles, selectedDirectories = selectedDirNamesInCurrent,
+                    onSelectFile = toggleFile, onSelectDirectory = toggleDirectory.takeIf { isPickerMode },
                 )
-                FileNameText((selectedName ?: if (directoriesOnly) currentDirPath else null).orEmpty(), Modifier.fillMaxWidth().height(24.dp),
-                    style = MaterialTheme.typography.labelSmall)
+                if (!isMultiDirPicker) {
+                    FileNameText((selectedName ?: if (directoriesOnly) currentDirPath else null).orEmpty(), Modifier.fillMaxWidth().height(24.dp),
+                        style = MaterialTheme.typography.labelSmall)
+                }
                 NeumorphActionButton(
-                    text = if (directoriesOnly) {
-                        if (selectedPath != null) L10n.tr("添加所选目录") else L10n.tr("添加当前目录")
-                    } else if (onSelectPath != null) L10n.tr("引用到输入框")
-                    else if (selected.size <= 1) L10n.tr("下载到手机")
-                    else L10n.tr("下载所选 {0} 个文件", selected.size),
-                    icon = if (onSelectPath != null) OrbisSymbols.Check else OrbisSymbols.Download,
+                    text = when {
+                        isMultiDirPicker -> {
+                            if (!hasToggledDirs && currentDirPath != null && currentDirPath !in pickedDirs) {
+                                L10n.tr("添加当前目录")
+                            } else if (pickedDirs.isEmpty()) {
+                                L10n.tr("确认清空目录")
+                            } else {
+                                L10n.tr("确认负责目录（{0}）", pickedDirs.size)
+                            }
+                        }
+                        directoriesOnly -> if (selectedPath != null) L10n.tr("添加所选目录") else L10n.tr("添加当前目录")
+                        onSelectPath != null -> L10n.tr("引用到输入框")
+                        selected.size <= 1 -> L10n.tr("下载到手机")
+                        else -> L10n.tr("下载所选 {0} 个文件", selected.size)
+                    },
+                    icon = if (isPickerMode) OrbisSymbols.Check else OrbisSymbols.Download,
                     modifier = Modifier.fillMaxWidth().testTag("download-browser-confirm"),
                     enabled = connected && browse?.isLoading == false && browse.error == null && canCommitSelection,
                     onClick = confirmDownload,

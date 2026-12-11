@@ -983,7 +983,7 @@ func projectOptimisticBotSnapshot(
         isDefault: summary?.isDefault ?? (target == "default"),
         bots: curSnap.bots,
         templates: curSnap.templates.isEmpty ? (cached?.templates ?? []) : curSnap.templates,
-        projectDirs: summary?.projectDirs.isEmpty == false ? summary!.projectDirs : (cached?.projectDirs ?? []),
+        projectDirs: summary != nil ? summary!.projectDirs : (cached?.projectDirs ?? []),
         knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
         modelId: cached?.modelId,
         availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels

@@ -942,5 +942,13 @@ class HostBotTest {
         assertEquals("proj-shop", optimistic.nextState.botSnapshot?.botId)
         assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app"), optimistic.nextState.botSnapshot?.projectDirs)
         assertEquals(3, optimistic.nextState.botSnapshot?.knownDirectories?.size)
+
+        val staleDefault = parsed.copy(projectDirs = listOf("/Users/dev/stale-dir"))
+        val stateWithStaleCache = optimistic.nextState.copy(
+            botSnapshotsById = mapOf("default" to staleDefault),
+        )
+        val backToDefault = projectOptimisticBotSelection(stateWithStaleCache, "default")
+        assertEquals("default", backToDefault.nextState.botSnapshot?.botId)
+        assertEquals(emptyList<String>(), backToDefault.nextState.botSnapshot?.projectDirs)
     }
 }

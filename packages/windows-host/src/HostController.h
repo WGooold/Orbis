@@ -363,6 +363,7 @@ public:
     Q_INVOKABLE void controlBot(const QString &action, const QString &itemId = {}, const QString &memoryEntry = {}, bool force = false, const QString &groupId = {}, const QString &nodeId = {});
     Q_INVOKABLE void openBotPath(const QString &path);
     Q_INVOKABLE QString pickBotWorktreeRoot(const QString &currentPath = {});
+    Q_INVOKABLE QVariantList pickBotDirectories(const QString &currentPath = {});
     Q_INVOKABLE void restartDshServer();
     Q_INVOKABLE void openAgent(const QString &kind);
     Q_INVOKABLE void openAgentTui(const QString &kind);

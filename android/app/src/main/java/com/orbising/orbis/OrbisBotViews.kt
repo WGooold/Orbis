@@ -325,12 +325,12 @@ internal fun OrbisBotProjectDirsSection(
         }
         seen.toList()
     }
-    val addDir = { rawDir: String ->
-        val trimmed = rawDir.trim()
-        if (trimmed.isNotEmpty() && trimmed !in selectedDirs) {
-            val wasEmpty = selectedDirs.isEmpty()
-            onSelectedDirsChange(selectedDirs + trimmed)
-            if (wasEmpty) onFirstDirPicked?.invoke(botPathBasename(trimmed))
+    val applyDirs = { rawList: List<String> ->
+        val wasEmpty = selectedDirs.isEmpty()
+        val cleaned = rawList.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(16)
+        onSelectedDirsChange(cleaned)
+        if (wasEmpty && cleaned.isNotEmpty()) {
+            onFirstDirPicked?.invoke(botPathBasename(cleaned.first()))
         }
     }
     val toggleDir = { rawDir: String ->
@@ -338,7 +338,7 @@ internal fun OrbisBotProjectDirsSection(
         if (trimmed.isNotEmpty()) {
             if (trimmed in selectedDirs) {
                 onSelectedDirsChange(selectedDirs - trimmed)
-            } else {
+            } else if (selectedDirs.size < 16) {
                 val wasEmpty = selectedDirs.isEmpty()
                 onSelectedDirsChange(selectedDirs + trimmed)
                 if (wasEmpty) onFirstDirPicked?.invoke(botPathBasename(trimmed))
@@ -347,10 +347,31 @@ internal fun OrbisBotProjectDirsSection(
     }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(L10n.tr("管辖项目目录"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.muted, modifier = Modifier.weight(1f))
-            if (selectedDirs.isNotEmpty()) {
-                Text(L10n.tr("已选 {0} 个", selectedDirs.size.toString()), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = palette.accent)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(L10n.tr("负责目录"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.muted)
+            Text(
+                if (selectedDirs.isEmpty()) L10n.tr(if (isDefaultBot) "全部工作区" else "可多选")
+                else L10n.tr("已选 {0} 个", selectedDirs.size.toString()),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (selectedDirs.isNotEmpty()) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selectedDirs.isNotEmpty()) palette.accent else palette.muted,
+                modifier = Modifier.weight(1f),
+            )
+            if (selectedDirs.isNotEmpty() && (isDefaultBot || selectedDirs.size > 1)) {
+                TextButton(
+                    onClick = { onSelectedDirsChange(emptyList()) },
+                    modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-clear-dirs"),
+                ) {
+                    Text(
+                        L10n.tr(if (isDefaultBot) "恢复全部工作区" else "清空"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = palette.muted,
+                    )
+                }
             }
         }
         if (selectedDirs.isEmpty()) {
@@ -414,7 +435,7 @@ internal fun OrbisBotProjectDirsSection(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(OrbisSymbols.Folder, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                    Text(L10n.tr("浏览电脑目录…"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = palette.accent, modifier = Modifier.weight(1f))
+                    Text(L10n.tr("选择电脑目录（可多选）…"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = palette.accent, modifier = Modifier.weight(1f))
                     Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
                 }
             }
@@ -439,7 +460,7 @@ internal fun OrbisBotProjectDirsSection(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(
-                                if (chosen) OrbisSymbols.Check else OrbisSymbols.Folder,
+                                if (chosen) OrbisSymbols.CheckCircle else OrbisSymbols.Add,
                                 contentDescription = null,
                                 tint = if (chosen) palette.accent else palette.muted,
                                 modifier = Modifier.size(16.dp),
@@ -472,7 +493,8 @@ internal fun OrbisBotProjectDirsSection(
                 if (!initialDir.isNullOrBlank()) owner?.browseDownloadDirectory(initialDir)
                 else owner?.openDownloadBrowser()
             },
-            onSelectPath = { picked -> addDir(picked) },
+            initialSelectedPaths = selectedDirs,
+            onSelectPaths = { nextDirs -> applyDirs(nextDirs) },
             directoriesOnly = true,
         )
     }

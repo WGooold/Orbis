@@ -528,6 +528,7 @@ struct SharedWorkspaceSheetView: View {
     let agentTitleOverride: String?
     let runtimeStatus: String
     let sessionCwd: String
+    let sessionCwds: [String]
     @Binding var fullScreen: Bool
     var isDockedSplit: Bool
     let onQuickAsk: (String) -> Void
@@ -540,6 +541,7 @@ struct SharedWorkspaceSheetView: View {
         agentTitleOverride: String? = nil,
         runtimeStatus: String,
         sessionCwd: String = "",
+        sessionCwds: [String] = [],
         fullScreen: Binding<Bool>,
         isDockedSplit: Bool = false,
         onQuickAsk: @escaping (String) -> Void,
@@ -552,6 +554,7 @@ struct SharedWorkspaceSheetView: View {
         self.agentTitleOverride = agentTitleOverride
         self.runtimeStatus = runtimeStatus
         self.sessionCwd = sessionCwd
+        self.sessionCwds = sessionCwds
         self._fullScreen = fullScreen
         self.isDockedSplit = isDockedSplit
         self.onQuickAsk = onQuickAsk
@@ -620,10 +623,25 @@ struct SharedWorkspaceSheetView: View {
     private var quickPills: [WorkspaceQuickPill] {
         var list: [WorkspaceQuickPill] = []
         var seen = Set<String>()
-        let trimmedCwd = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedCwd.isEmpty {
-            seen.insert(trimmedCwd)
-            list.append(WorkspaceQuickPill(id: "session-cwd", title: L10n.tr("当前会话"), symbol: "terminal", path: trimmedCwd))
+        let cleanedCwds = sessionCwds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanedCwds.isEmpty {
+            for (idx, dir) in cleanedCwds.enumerated() where !seen.contains(dir) {
+                seen.insert(dir)
+                list.append(WorkspaceQuickPill(
+                    id: "bot-dir-\(idx)",
+                    title: sharedWorkspaceFolderDisplayName(dir),
+                    symbol: "folder.fill",
+                    path: dir
+                ))
+            }
+        } else {
+            let trimmedCwd = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedCwd.isEmpty {
+                seen.insert(trimmedCwd)
+                list.append(WorkspaceQuickPill(id: "session-cwd", title: L10n.tr("当前会话"), symbol: "terminal", path: trimmedCwd))
+            }
         }
         for root in connection.sharedWorkspaceRoots {
             guard !seen.contains(root.path) else { continue }
