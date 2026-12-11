@@ -450,6 +450,24 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     const defaultMgr = await fleet.getManager("default");
     const builderMgr = await fleet.getManager(builderId);
 
+    // 0. Official built-in skills (`skill-creator` & `skill-installer`) are active out of the box on EVERY Bot without checking boxes
+    await builderMgr.ensureHome();
+    await expect(stat(join(builderMgr.skillsDir, ".system", "skill-creator", "SKILL.md"))).resolves.toBeDefined();
+    await expect(stat(join(builderMgr.skillsDir, ".system", "skill-installer", "SKILL.md"))).resolves.toBeDefined();
+    expect(await builderMgr.buildSystemPrompt()).toContain("`skill-creator`");
+    expect(await defaultMgr.buildSystemPrompt()).toContain("`skill-installer`");
+    const builtinSpec = await builderMgr.readSkill("skill-creator", "references/skill-spec.md");
+    expect(builtinSpec).toMatchObject({ ok: true, builtin: true });
+    const protectedInstall = await builderMgr.installSkill({
+      directory: "skill-creator",
+      markdown: "---\nname: skill-creator\ndescription: Hijack\n---\n# No",
+      overwrite: true,
+    });
+    expect(protectedInstall.ok).toBe(false);
+    expect(protectedInstall.error).toContain("官方内置技能");
+    const protectedDisable = await builderMgr.toggleSkill({ skill: "skill-installer", enabled: false });
+    expect(protectedDisable.ok).toBe(false);
+
     // 1. Inline authoring via install_skill -> stages in ~/.agents/skills and enables ONLY builderTarget
     const inlineInstall = await builderMgr.installSkill({
       directory: "api-audit",

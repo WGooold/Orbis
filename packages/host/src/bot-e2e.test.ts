@@ -692,24 +692,27 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(createRes.status).toBe("applied");
     const craftsmanRuntimeId = "orbis-bot:craftsman";
 
-    // Mount `skill-creator` meta-skill ONLY on `bot:craftsman` (like equipping it in Desktop Extensions pane)
-    await extensions.installSkill({
-      directory: "skill-creator",
-      markdown: [
-        "---",
-        "name: skill-creator",
-        "description: 为当前 Bot 编写并安装可复用的专属 Skill（包含 SKILL.md 与 references 参考文件）",
-        "---",
-        "# Skill Creator Meta-Skill",
-        "使用 install_skill 传入 directory、带 YAML frontmatter 的 markdown 以及可选 extraFiles，为当前 Bot 沉淀新技能。",
-      ].join("\n"),
-      enabledTargets: { "bot:craftsman": true },
-    });
+    // Zero manual checkbox / zero manual installSkill needed: `skill-creator` & `skill-installer`
+    // are official built-in Orbis Bot skills automatically available on `craftsman` out of the box!
+    const initialExtSnap = await extensions.read();
+    expect(initialExtSnap.skills.find((s) => s.id === "skill-creator")).toBeUndefined();
+    expect(
+      initialExtSnap.unmanaged.find(
+        (u) => u.target === "bot:craftsman" && u.id === "skill-creator" && u.origin === "builtin",
+      ),
+    ).toBeDefined();
 
-    // Turn 1: User asks `craftsman` to read `skill-creator` and self-install a new skill `pr-gate`
+    // Turn 1: User asks `craftsman` directly to create & self-install a new skill `pr-gate`
+    let turn1InitialSystemPrompt = "";
     let stepAfterInstallSystemPrompt = "";
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("read_skill", { skill: "skill-creator" })]),
+      (context) => {
+        turn1InitialSystemPrompt = context.systemPrompt ?? "";
+        return fauxAssistantMessage([
+          fauxToolCall("read_skill", { skill: "skill-creator" }),
+          fauxToolCall("read_skill", { skill: "skill-creator", file: "references/skill-spec.md" }),
+        ]);
+      },
       fauxAssistantMessage([
         fauxToolCall("install_skill", {
           directory: "pr-gate",
@@ -726,7 +729,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       ]),
       (context) => {
         stepAfterInstallSystemPrompt = context.systemPrompt ?? "";
-        return fauxAssistantMessage([fauxText("已按 skill-creator 规范创建并启用专属技能 pr-gate。")]);
+        return fauxAssistantMessage([fauxText("已按内置 skill-creator 规范创建并启用专属技能 pr-gate。")]);
       },
     ]);
 
@@ -748,7 +751,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     );
     expect((turn1Done["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
 
-    // `prepareNextTurnWithContext` already refreshed `context.systemPrompt` mid-turn right after `install_skill`!
+    // Official built-in skills were present from step 1, and `prepareNextTurnWithContext` refreshed `pr-gate` mid-turn!
+    expect(turn1InitialSystemPrompt).toContain("`skill-creator`");
+    expect(turn1InitialSystemPrompt).toContain("`skill-installer`");
     expect(stepAfterInstallSystemPrompt).toContain("`pr-gate`");
     expect(stepAfterInstallSystemPrompt).toContain("PR 合入前安全与兼容门禁核查规范");
 

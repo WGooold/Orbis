@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import type { SkillDeployMode } from "@orbis/protocol";
+import { listBotBuiltinSkillInfos, readBotBuiltinSkillResource } from "./bot-builtin-skills.js";
 import { isDirectory, isRegularFile } from "./extension-targets.js";
 
 const execFileAsync = promisify(execFile);
@@ -21,6 +22,7 @@ export type InstalledSkillInfo = {
   name: string;
   description?: string;
   disableModelInvocation?: boolean;
+  builtin?: boolean;
   contentHash: string;
   treeHash: string;
   ssotPath: string;
@@ -517,6 +519,18 @@ export async function scanSkillsDirectory(skillsDir: string): Promise<InstalledS
   return results;
 }
 
+/**
+ * Lists all effective Skills available to a Bot: always-on official built-in Orbis Bot skills
+ * (`skill-creator`, `skill-installer`) plus user-mounted per-Bot skills in `<skillsDir>/*`.
+ * If a user explicitly mounted a custom skill with the same directory name, the user skill takes precedence.
+ */
+export async function scanBotEffectiveSkills(skillsDir: string): Promise<InstalledSkillInfo[]> {
+  const userSkills = await scanSkillsDirectory(skillsDir).catch(() => []);
+  const seen = new Set(userSkills.map((s) => s.directory.toLowerCase()));
+  const builtins = listBotBuiltinSkillInfos(skillsDir).filter((b) => !seen.has(b.directory.toLowerCase()));
+  return [...builtins, ...userSkills];
+}
+
 const MAX_BOT_SKILL_READ_BYTES = 64 * 1024;
 const MAX_BOT_SKILL_LIST_FILES = 64;
 
@@ -555,6 +569,7 @@ export async function readBotSkillResource(input: {
   directory?: string;
   name?: string;
   description?: string;
+  builtin?: boolean;
   file?: string;
   content?: string;
   truncated?: boolean;
@@ -566,18 +581,20 @@ export async function readBotSkillResource(input: {
     return { ok: false, error: "请提供要读取的 Skill 目录名或名称" };
   }
   const installed = await scanSkillsDirectory(input.skillsDir);
-  if (installed.length === 0) {
-    return { ok: false, error: "当前 Bot 尚未启用任何专属 Skill" };
-  }
   const lower = query.toLowerCase();
   const matched =
     installed.find((s) => s.directory === query) ??
     installed.find((s) => s.directory.toLowerCase() === lower) ??
     installed.find((s) => s.name.toLowerCase() === lower);
   if (!matched) {
+    const builtinRes = readBotBuiltinSkillResource({ skill: query, file: input.file });
+    if (builtinRes) {
+      return builtinRes;
+    }
+    const effective = await scanBotEffectiveSkills(input.skillsDir);
     return {
       ok: false,
-      error: `当前 Bot 未启用名为「${query}」的 Skill。已启用：${installed.map((s) => s.directory).join(", ")}`,
+      error: `当前 Bot 未启用名为「${query}」的 Skill。当前可用：${effective.map((s) => s.directory).join(", ")}`,
     };
   }
 

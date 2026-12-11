@@ -27,6 +27,12 @@ import {
 } from "@orbis/protocol";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import {
+  BOT_BUILTIN_SKILLS,
+  ensureBotBuiltinSkills,
+  findBotBuiltinSkill,
+  isBotBuiltinSkill,
+} from "./bot-builtin-skills.js";
+import {
   addNodeToCollabGroup,
   applyNodeOutcome,
   attachCollabReviewer,
@@ -89,6 +95,7 @@ import {
   parseSkillMarkdown,
   readBotSkillResource,
   readSkillFromDirectory,
+  scanBotEffectiveSkills,
   scanSkillsDirectory,
   validateSkillDirectory,
   withClonedGitSkill,
@@ -461,7 +468,7 @@ export class BotManager {
   }
 
   listInstalledSkills(): Promise<InstalledSkillInfo[]> {
-    return scanSkillsDirectory(this.skillsDir).catch(() => []);
+    return scanBotEffectiveSkills(this.skillsDir).catch(() => []);
   }
 
   async expandSkillPrompt(text: string): Promise<string> {
@@ -513,13 +520,28 @@ export class BotManager {
       enabled: boolean;
       state: string;
       managed: boolean;
+      builtin?: boolean;
       disableModelInvocation?: boolean;
       repoUrl?: string;
       sharedWithOtherTargets: boolean;
     }> = [];
 
+    for (const def of BOT_BUILTIN_SKILLS) {
+      seen.add(def.directory);
+      items.push({
+        directory: def.directory,
+        name: def.name,
+        description: def.description,
+        enabled: true,
+        state: "builtin",
+        managed: false,
+        builtin: true,
+        sharedWithOtherTargets: false,
+      });
+    }
+
     for (const s of snapshot.skills) {
-      if (s.origin === "builtin") continue;
+      if (s.origin === "builtin" || seen.has(s.directory)) continue;
       seen.add(s.directory);
       const selfBind = s.targets.find((b) => b.target === selfTarget);
       const diskMeta = diskByDir.get(s.directory);
@@ -622,6 +644,13 @@ export class BotManager {
       repoUrl?: string;
     }) => {
       const directory = validateSkillDirectory(staged.directory);
+      if (isBotBuiltinSkill(directory)) {
+        return {
+          ok: false,
+          directory,
+          error: `「${directory}」是 Orbis Bot 官方内置技能，默认对所有 Bot 自动生效，无需安装或覆盖；请为新技能使用其他 directory 名称。`,
+        };
+      }
       const [snapshot, existingOnDisk] = await Promise.all([
         ext.read(),
         isDirectory(join(ext.skillsSsotDir, directory)),
@@ -767,6 +796,21 @@ export class BotManager {
     const query = args.skill.trim();
     if (!query) {
       return { ok: false, error: "请提供要开启或停用的 Skill 目录名或名称" };
+    }
+    const builtinHit = findBotBuiltinSkill(query);
+    if (builtinHit) {
+      return {
+        ok: args.enabled,
+        status: "unchanged" as const,
+        directory: builtinHit.directory,
+        name: builtinHit.name,
+        builtin: true,
+        target: botSkillTargetId(this.#botId),
+        enabled: true,
+        ...(args.enabled
+          ? { message: `「${builtinHit.directory}」为 Orbis Bot 官方内置技能，默认始终启用，无需手动勾选。` }
+          : { error: `「${builtinHit.directory}」为 Orbis Bot 官方内置技能，不支持停用。` }),
+      };
     }
     const ext = this.#resolveExtensionManager();
     const selfTarget = botSkillTargetId(this.#botId);
@@ -1350,7 +1394,7 @@ export class BotManager {
       this.#loadInternalState(),
       this.#readHomeFiles(),
       readTopicSummaries(this.#homeDir),
-      scanSkillsDirectory(this.skillsDir).catch(() => []),
+      scanBotEffectiveSkills(this.skillsDir).catch(() => []),
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
     ]);
     const cb = this.#callbacks;
@@ -1372,6 +1416,7 @@ export class BotManager {
           directory: s.directory,
           name: s.name,
           ...(s.description ? { description: s.description } : {}),
+          ...(s.builtin ? { builtin: true } : {}),
         })),
       items: ledger.items,
       collabGroups: (ledger.collabGroups ?? []).map((r) => r.group),
@@ -2552,6 +2597,7 @@ export class BotManager {
 
     await writeAtomicFile(this.#binPath, renderBotCliScript(this.#botId), 0o700);
     await chmod(this.#binPath, 0o700);
+    await ensureBotBuiltinSkills(this.skillsDir);
 
     // Clean up obsolete v1 external-CLI guides so zero legacy v1 files linger in Bot home.
     await Promise.all([

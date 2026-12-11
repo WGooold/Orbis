@@ -33,6 +33,7 @@ import {
   type ResolvedBotSkillTarget,
   type ResolvedTargetPaths,
 } from "./extension-targets.js";
+import { BOT_BUILTIN_SKILLS } from "./bot-builtin-skills.js";
 import {
   classifyMcpServerOrigin,
   classifySkillOrigin,
@@ -663,6 +664,20 @@ export class ExtensionManager {
           name: nativeSkill.name,
           origin: "user",
           ...(nativeSkill.description ? { description: nativeSkill.description.slice(0, 1_024) } : {}),
+        });
+      }
+      for (const builtinDef of BOT_BUILTIN_SKILLS) {
+        if (Object.hasOwn(ledger.skills, builtinDef.directory)) continue;
+        const dedupKey = `skill:${botTarget.target}:${builtinDef.directory}`;
+        if (seenUnmanagedKeys.has(dedupKey)) continue;
+        seenUnmanagedKeys.add(dedupKey);
+        builtinUnmanaged.push({
+          kind: "skill",
+          target: botTarget.target,
+          id: builtinDef.directory,
+          name: builtinDef.name,
+          origin: "builtin",
+          description: builtinDef.description.slice(0, 160),
         });
       }
     }

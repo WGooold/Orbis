@@ -1494,8 +1494,17 @@ ColumnLayout {
                         id: roItem
                         required property var modelData
                         readonly property bool isBuiltin: root.isBuiltinItem(modelData)
+                        readonly property var botMeta: root.isBotTarget(modelData.target) ? root.botTargetFor(modelData.target) : null
                         Layout.fillWidth: true; spacing: 10
-                        AgentMark { kind: roItem.modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm }
+                        OrbisBotAvatar {
+                            visible: roItem.botMeta !== null || root.isBotTarget(roItem.modelData.target)
+                            avatarId: roItem.botMeta && roItem.botMeta.avatarId ? roItem.botMeta.avatarId : "mochi"
+                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                        }
+                        AgentMark {
+                            visible: !root.isBotTarget(roItem.modelData.target)
+                            kind: roItem.modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                        }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
                             RowLayout {

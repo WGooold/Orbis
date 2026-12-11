@@ -1884,6 +1884,16 @@ private slots:
                 {"skillReloadEffect", "immediate"},
             },
         };
+        QJsonArray unmanaged{
+            QJsonObject{
+                {"kind", "skill"},
+                {"target", "bot:default"},
+                {"id", "skill-creator"},
+                {"name", "skill-creator"},
+                {"origin", "builtin"},
+                {"description", "创建、编写或迭代当前 Bot 专属 Skill"},
+            },
+        };
         QJsonObject snapshot{
             {"revision", 5},
             {"skillDeployMode", "auto"},
@@ -1891,7 +1901,7 @@ private slots:
             {"botTargets", botTargets},
             {"mcpServers", mcpServers},
             {"skills", skills},
-            {"unmanaged", QJsonArray{}},
+            {"unmanaged", unmanaged},
         };
 
         QVERIFY(QMetaObject::invokeMethod(window, "selectPage", Q_ARG(QVariant, 6)));
@@ -2047,6 +2057,21 @@ private slots:
         QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
 
         QVERIFY(QMetaObject::invokeMethod(moreMenu, "close"));
+
+        // 5. Built-in Bot skills (`skill-creator`) stay hidden from manual checkboxes by default and appear as read-only built-ins when `showBuiltin` is toggled.
+        auto *unmanagedTab = findVisualItem(extPane, "extensionsTab-2");
+        auto *builtinBtn = findVisualItem(extPane, "toggleBuiltinBtn");
+        QVERIFY(unmanagedTab && builtinBtn && builtinBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(unmanagedTab, "clicked"));
+        QTRY_COMPARE(extPane->property("sectionIndex").toInt(), 2);
+        QVERIFY(findTextLabel(extPane, "skill-creator") == nullptr);
+        QVERIFY(QMetaObject::invokeMethod(builtinBtn, "clicked"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extPane->property("showBuiltin").toBool(), true);
+        QVERIFY(findTextLabel(extPane, "skill-creator") != nullptr);
+        QVERIFY(findTextLabel(extPane, "Skill / Orbis Bot") != nullptr);
+        QVERIFY(findTextLabel(extPane, "内置只读") != nullptr);
+
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
