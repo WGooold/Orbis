@@ -5908,7 +5908,7 @@ final class OrbisUITests: XCTestCase {
         nameField.tap()
         nameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 14))
         nameField.typeText("商城项目")
-        app.staticTexts["管辖项目目录"].firstMatch.tap()
+        app.staticTexts["负责目录"].firstMatch.tap()
         saveShot("04-create-sheet-two-folders-bound", app: app)
 
         // Screenshot 05: Create & wake "商城项目" Project Bot -> TopBar shows api-server · web-app

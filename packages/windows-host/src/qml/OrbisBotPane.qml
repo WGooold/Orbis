@@ -230,6 +230,19 @@ Item {
         return parts[parts.length - 1] || s
     }
 
+    function expandLocalDirPath(rawPath) {
+        let s = String(rawPath || "").trim().replace(/^["']+|["']+$/g, "")
+        if (!s) return ""
+        if (s === "~" || s.indexOf("~/") === 0 || s.indexOf("~\\") === 0) {
+            const hm = String(root.liveHomeDir || "").match(/^(\/Users\/[^/]+|\/home\/[^/]+|[A-Za-z]:\\Users\\[^\\]+)/)
+            if (hm && hm[1]) {
+                s = hm[1] + s.slice(1)
+            }
+        }
+        if (s.length > 1) s = s.replace(/[\/]+$/, "")
+        return s
+    }
+
     function openCreateBotDialog() {
         newBotNameField.text = ""
         createBotPopup.selectedDirs = []
@@ -540,7 +553,7 @@ Item {
                             }
 
                             Label {
-                                visible: root.liveIsDefault || root.liveProjectDirs.length === 0
+                                visible: root.liveProjectDirs.length === 0
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 text: root.liveSpecialty
@@ -557,7 +570,7 @@ Item {
                                 spacing: 6
 
                                 Repeater {
-                                    model: (!root.liveIsDefault && root.liveProjectDirs.length > 0) ? root.liveProjectDirs : []
+                                    model: root.liveProjectDirs
                                     delegate: AbstractButton {
                                         id: projDirChip
                                         required property string modelData
@@ -593,6 +606,8 @@ Item {
                                         }
                                     }
                                 }
+
+
 
                                 AbstractButton {
                                     id: botModelSelectBtn
@@ -1625,6 +1640,249 @@ Item {
         }
     }
 
+    // ─── Minimalist Multi-Directory Scope Selector (Create & Per-Bot Settings) ─
+    component BotProjectDirsEditor: ColumnLayout {
+        id: dirsEditor
+        property string idPrefix: "create"
+        property var selectedDirs: []
+        property bool allowUnrestricted: false
+        property bool showSuggestions: false
+        property bool controlsEnabled: true
+        signal dirsEdited(var nextDirs)
+        signal firstDirPicked(string folderName)
+
+        readonly property var unselectedKnownDirs: {
+            const out = []
+            const known = root.knownDirectories || []
+            const chosen = dirsEditor.selectedDirs || []
+            for (let i = 0; i < known.length && out.length < 6; ++i) {
+                if (chosen.indexOf(known[i]) < 0) out.push(known[i])
+            }
+            return out
+        }
+
+        Layout.fillWidth: true
+        spacing: 8
+
+        function addDirs(rawList) {
+            if (!rawList || !rawList.length) return
+            const next = (dirsEditor.selectedDirs || []).slice()
+            const wasEmpty = next.length === 0
+            let changed = false
+            let firstAdded = ""
+            for (let i = 0; i < rawList.length; ++i) {
+                const d = root.expandLocalDirPath(rawList[i])
+                if (!d || next.indexOf(d) >= 0) continue
+                if (next.length >= 16) break
+                next.push(d)
+                if (!firstAdded) firstAdded = d
+                changed = true
+            }
+            if (!changed) return
+            if (wasEmpty && firstAdded) {
+                dirsEditor.firstDirPicked(root.pathBasename(firstAdded))
+            }
+            dirsEditor.dirsEdited(next)
+        }
+
+        function toggleDir(rawDir) {
+            const d = root.expandLocalDirPath(rawDir)
+            if (!d) return
+            const next = (dirsEditor.selectedDirs || []).slice()
+            const idx = next.indexOf(d)
+            if (idx >= 0) {
+                next.splice(idx, 1)
+                dirsEditor.dirsEdited(next)
+            } else {
+                if (next.length >= 16) return
+                const wasEmpty = next.length === 0
+                next.push(d)
+                if (wasEmpty) {
+                    dirsEditor.firstDirPicked(root.pathBasename(d))
+                }
+                dirsEditor.dirsEdited(next)
+            }
+        }
+
+        function removeDir(rawDir) {
+            const d = String(rawDir || "").trim()
+            if (!d) return
+            const next = (dirsEditor.selectedDirs || []).filter(function(item) { return item !== d })
+            if (next.length !== (dirsEditor.selectedDirs || []).length) {
+                dirsEditor.dirsEdited(next)
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Label {
+                objectName: dirsEditor.idPrefix + "DirCountBadge"
+                text: dirsEditor.selectedDirs.length > 0
+                    ? ("负责目录 · " + dirsEditor.selectedDirs.length)
+                    : "负责目录"
+                font.pixelSize: Theme.caption
+                font.weight: Font.DemiBold
+                color: Theme.inkMuted
+                font.features: ({ "tnum": 1 })
+            }
+
+            Item { Layout.fillWidth: true }
+
+            ActionButton {
+                objectName: dirsEditor.idPrefix + "BrowseBotDirsBtn"
+                text: "添加目录"
+                symbol: "add"
+                compact: true
+                pill: true
+                implicitHeight: 28
+                font.pixelSize: Theme.caption
+                enabled: dirsEditor.controlsEnabled && root.controller !== null
+                onClicked: {
+                    if (!root.controller) return
+                    const seed = dirsEditor.selectedDirs.length > 0 ? dirsEditor.selectedDirs[dirsEditor.selectedDirs.length - 1] : ""
+                    const picked = root.controller.pickBotDirectories(seed)
+                    if (picked && picked.length > 0) {
+                        dirsEditor.addDirs(picked)
+                    }
+                }
+            }
+        }
+
+        Label {
+            visible: dirsEditor.selectedDirs.length === 0
+            Layout.fillWidth: true
+            text: dirsEditor.allowUnrestricted ? "全部工作区" : "尚未选择目录，点击右上角可一次多选"
+            color: Theme.inkMuted
+            font.pixelSize: Theme.caption
+            wrapMode: Text.WordWrap
+        }
+
+        Flow {
+            visible: dirsEditor.selectedDirs.length > 0
+            Layout.fillWidth: true
+            spacing: 6
+
+            Repeater {
+                model: dirsEditor.selectedDirs
+                delegate: Rectangle {
+                    id: selectedDirChip
+                    required property string modelData
+                    required property int index
+                    objectName: dirsEditor.idPrefix + "SelectedDir_" + index
+                    implicitHeight: 28
+                    implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + 14)
+                    radius: 14
+                    color: Theme.accentSoft
+                    border.width: 1
+                    border.color: Qt.alpha(Theme.accent, 0.36)
+
+                    RowLayout {
+                        id: selectedChipRow
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: 9
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        spacing: 5
+
+                        SymbolIcon {
+                            name: "folder"
+                            color: Theme.accent
+                            Layout.preferredWidth: 13
+                            Layout.preferredHeight: 13
+                        }
+
+                        Label {
+                            text: root.pathBasename(modelData)
+                            font.pixelSize: Theme.caption
+                            font.weight: Font.Medium
+                            color: Theme.accent
+                            elide: Text.ElideRight
+                            Layout.maximumWidth: Math.max(80, dirsEditor.width - 70)
+                        }
+
+                        AbstractButton {
+                            id: removeDirIconBtn
+                            objectName: dirsEditor.idPrefix + "RemoveDirBtn_" + index
+                            implicitWidth: 20
+                            implicitHeight: 20
+                            padding: 0
+                            hoverEnabled: true
+                            enabled: dirsEditor.controlsEnabled
+                            Accessible.name: "移除目录 " + root.pathBasename(modelData)
+                            ToolTip.visible: removeDirIconBtn.hovered
+                            ToolTip.delay: 350
+                            ToolTip.text: root.shortPath(modelData)
+                            onClicked: dirsEditor.removeDir(modelData)
+                            background: Rectangle {
+                                radius: 10
+                                color: removeDirIconBtn.hovered ? Qt.alpha(Theme.danger, 0.16) : "transparent"
+                            }
+                            contentItem: Item {
+                                SymbolIcon {
+                                    anchors.centerIn: parent
+                                    name: "close"
+                                    color: removeDirIconBtn.hovered ? Theme.danger : Theme.accent
+                                    width: 11
+                                    height: 11
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Flow {
+            visible: dirsEditor.showSuggestions && dirsEditor.unselectedKnownDirs.length > 0
+            Layout.fillWidth: true
+            spacing: 6
+
+            Repeater {
+                model: dirsEditor.unselectedKnownDirs
+                delegate: AbstractButton {
+                    id: dirSuggestChip
+                    required property string modelData
+                    objectName: dirsEditor.idPrefix + "KnownDir_" + root.pathBasename(modelData)
+                    implicitHeight: 26
+                    leftPadding: 8
+                    rightPadding: 9
+                    hoverEnabled: true
+                    enabled: dirsEditor.controlsEnabled
+                    ToolTip.visible: dirSuggestChip.hovered
+                    ToolTip.delay: 350
+                    ToolTip.text: root.shortPath(modelData)
+                    onClicked: dirsEditor.toggleDir(modelData)
+                    background: Rectangle {
+                        radius: 13
+                        color: dirSuggestChip.hovered ? Theme.surfaceTop : Theme.surfaceLift
+                        border.width: 1
+                        border.color: dirSuggestChip.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
+                    }
+                    contentItem: Row {
+                        spacing: 4
+                        SymbolIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            name: "add"
+                            color: dirSuggestChip.hovered ? Theme.accent : Theme.inkMuted
+                            width: 12
+                            height: 12
+                        }
+                        Label {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.pathBasename(modelData)
+                            color: dirSuggestChip.hovered ? Theme.ink : Theme.inkMuted
+                            font.pixelSize: Theme.caption
+                            font.weight: Font.Medium
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // ─── Studio Create Project Bot Popup (ADR-0111 Multi-Directory Scope) ────
     Popup {
         id: createBotPopup
@@ -1633,8 +1891,8 @@ Item {
         property string selectedAvatarId: "rocket"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: 540
-        padding: 24
+        width: parent ? Math.min(parent.width - 80, 500) : 500
+        padding: 22
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: Surface {
@@ -1643,51 +1901,34 @@ Item {
         }
 
         function toggleDir(dir) {
-            const d = String(dir || "").trim()
-            if (!d) return
-            const next = createBotPopup.selectedDirs.slice()
-            const idx = next.indexOf(d)
-            if (idx >= 0) {
-                next.splice(idx, 1)
-            } else {
-                const wasEmpty = next.length === 0
-                next.push(d)
-                if (wasEmpty && !newBotNameField.text.trim()) {
-                    newBotNameField.text = root.pathBasename(d)
-                }
-            }
-            createBotPopup.selectedDirs = next
+            createDirsEditor.toggleDir(dir)
         }
 
         function addDir(dir) {
-            const d = String(dir || "").trim()
-            if (!d || createBotPopup.selectedDirs.indexOf(d) >= 0) return
-            const next = createBotPopup.selectedDirs.slice()
-            const wasEmpty = next.length === 0
-            next.push(d)
-            createBotPopup.selectedDirs = next
-            if (wasEmpty && !newBotNameField.text.trim()) {
-                newBotNameField.text = root.pathBasename(d)
-            }
+            createDirsEditor.addDirs([dir])
+        }
+
+        function addDirs(list) {
+            createDirsEditor.addDirs(list)
         }
 
         contentItem: ColumnLayout {
-            spacing: 16
+            spacing: 14
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 14
+                spacing: 12
 
                 OrbisBotAvatar {
-                    Layout.preferredWidth: 62
-                    Layout.preferredHeight: 62
+                    Layout.preferredWidth: 52
+                    Layout.preferredHeight: 52
                     avatarId: createBotPopup.selectedAvatarId
                     animated: true
                 }
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: 2
                     Label {
                         text: newBotNameField.text.trim().length > 0 ? newBotNameField.text.trim() : "新建项目 Bot"
                         font.pixelSize: Theme.title
@@ -1697,7 +1938,7 @@ Item {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: "绑定项目关联文件夹，独立把控上下文与记忆"
+                        text: "可绑定一个或多个目录，独立隔离上下文与记忆"
                         font.pixelSize: Theme.caption
                         color: Theme.inkMuted
                         Layout.fillWidth: true
@@ -1705,109 +1946,19 @@ Item {
                 }
             }
 
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                RowLayout {
-                    Layout.fillWidth: true
-                    Label {
-                        text: "管辖项目目录"
-                        font.pixelSize: Theme.caption
-                        font.weight: Font.Medium
-                        color: Theme.inkMuted
-                        Layout.fillWidth: true
-                    }
-                    ActionButton {
-                        text: "浏览电脑目录…"
-                        implicitHeight: 32
-                        onClicked: {
-                            if (!root.controller) return
-                            const seed = createBotPopup.selectedDirs.length > 0 ? createBotPopup.selectedDirs[createBotPopup.selectedDirs.length - 1] : ""
-                            const picked = root.controller.pickBotWorktreeRoot(seed)
-                            if (picked) createBotPopup.addDir(picked)
-                        }
-                    }
+            BotProjectDirsEditor {
+                id: createDirsEditor
+                idPrefix: "create"
+                selectedDirs: createBotPopup.selectedDirs
+                allowUnrestricted: false
+                showSuggestions: true
+                controlsEnabled: !root.busyWrite
+                onDirsEdited: function(nextDirs) {
+                    createBotPopup.selectedDirs = nextDirs
                 }
-
-                Repeater {
-                    model: createBotPopup.selectedDirs
-                    delegate: Rectangle {
-                        required property string modelData
-                        Layout.fillWidth: true
-                        implicitHeight: 38
-                        radius: Theme.radiusSm
-                        color: Theme.accentSoft
-                        border.width: 1
-                        border.color: Qt.alpha(Theme.accent, 0.45)
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 12
-                            anchors.rightMargin: 8
-                            spacing: 8
-                            Label {
-                                text: root.pathBasename(modelData)
-                                font.pixelSize: Theme.label
-                                font.weight: Font.DemiBold
-                                color: Theme.accent
-                            }
-                            Label {
-                                text: root.shortPath(modelData)
-                                font.pixelSize: Theme.caption
-                                color: Theme.inkMuted
-                                elide: Text.ElideMiddle
-                                Layout.fillWidth: true
-                            }
-                            ActionButton {
-                                text: "移除"
-                                implicitHeight: 26
-                                onClicked: createBotPopup.toggleDir(modelData)
-                            }
-                        }
-                    }
-                }
-
-                GridLayout {
-                    visible: root.knownDirectories.length > 0
-                    Layout.fillWidth: true
-                    columns: 2
-                    columnSpacing: 8
-                    rowSpacing: 8
-                    Repeater {
-                        model: root.knownDirectories.slice(0, 8)
-                        delegate: AbstractButton {
-                            id: dirBtn
-                            required property string modelData
-                            readonly property bool chosen: createBotPopup.selectedDirs.indexOf(modelData) >= 0
-                            Layout.fillWidth: true
-                            implicitHeight: 50
-                            padding: 8
-                            hoverEnabled: true
-                            onClicked: createBotPopup.toggleDir(modelData)
-                            background: Rectangle {
-                                radius: Theme.radiusSm
-                                color: dirBtn.chosen ? Theme.accentSoft : (dirBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                border.width: dirBtn.chosen ? 1.5 : 1
-                                border.color: dirBtn.chosen ? Qt.alpha(Theme.accent, 0.55) : Theme.hairline
-                            }
-                            contentItem: ColumnLayout {
-                                spacing: 2
-                                Label {
-                                    text: root.pathBasename(modelData)
-                                    color: dirBtn.chosen ? Theme.accent : Theme.ink
-                                    font.pixelSize: Theme.label
-                                    font.weight: Font.DemiBold
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
-                                Label {
-                                    text: root.shortPath(modelData)
-                                    color: Theme.inkMuted
-                                    font.pixelSize: 11
-                                    elide: Text.ElideMiddle
-                                    Layout.fillWidth: true
-                                }
-                            }
-                        }
+                onFirstDirPicked: function(folderName) {
+                    if (!newBotNameField.text.trim()) {
+                        newBotNameField.text = folderName
                     }
                 }
             }
@@ -1826,7 +1977,7 @@ Item {
                     objectName: "newBotNameField"
                     Layout.fillWidth: true
                     implicitHeight: 40
-                    placeholderText: "留空则按首个项目目录自动命名"
+                    placeholderText: "留空则按首个负责目录自动命名"
                     color: Theme.ink
                     placeholderTextColor: Theme.inkMuted
                     font.pixelSize: Theme.body
@@ -1891,7 +2042,7 @@ Item {
                     objectName: "confirmCreateBotBtn"
                     text: "创建项目 Bot"
                     primary: true
-                    enabled: createBotPopup.selectedDirs.length > 0
+                    enabled: createBotPopup.selectedDirs.length > 0 && !root.busyWrite
                     implicitHeight: 36
                     onClicked: {
                         if (root.controller) {
@@ -2288,10 +2439,14 @@ Item {
         objectName: "botSettingsPopup"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: parent ? Math.min(parent.width - 80, 500) : 500
+        width: parent ? Math.min(parent.width - 80, 540) : 540
         padding: 22
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        function addDirs(list) {
+            settingsDirsEditor.addDirs(list)
+        }
 
         background: Surface {
             anchors.fill: parent; anchors.margins: -14; margin: 14
@@ -2356,6 +2511,43 @@ Item {
                 color: Theme.hairline
                 opacity: 0.65
             }
+
+            Flickable {
+                id: settingsScrollFlick
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(
+                    settingsScrollCol.implicitHeight,
+                    botSettingsPopup.parent ? Math.max(300, botSettingsPopup.parent.height - 220) : 500
+                )
+                contentHeight: settingsScrollCol.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                ColumnLayout {
+                    id: settingsScrollCol
+                    width: settingsScrollFlick.width
+                    spacing: 16
+
+                    BotProjectDirsEditor {
+                        id: settingsDirsEditor
+                        objectName: "botSettingsDirsSection"
+                        idPrefix: "settings"
+                        selectedDirs: root.liveProjectDirs
+                        allowUnrestricted: root.liveIsDefault
+                        showSuggestions: false
+                        controlsEnabled: !root.busyWrite && root.loadedRevision >= 0
+                        onDirsEdited: function(nextDirs) {
+                            root.savePatch({ projectDirs: nextDirs })
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: Theme.hairline
+                        opacity: 0.65
+                    }
 
             ColumnLayout {
                 Layout.fillWidth: true
@@ -2610,50 +2802,6 @@ Item {
                 }
             }
 
-            ColumnLayout {
-                visible: !root.liveIsDefault && root.liveProjectDirs.length > 0
-                Layout.fillWidth: true
-                spacing: 6
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    Layout.bottomMargin: 4
-                    height: 1
-                    color: Theme.hairline
-                    opacity: 0.65
-                }
-
-                Label {
-                    text: "管辖项目目录"
-                    color: Theme.inkMuted
-                    font.pixelSize: Theme.caption
-                    font.weight: Font.DemiBold
-                }
-
-                Repeater {
-                    model: root.liveProjectDirs
-                    delegate: RowLayout {
-                        required property string modelData
-                        Layout.fillWidth: true
-                        spacing: 8
-                        Label {
-                            text: root.shortPath(modelData)
-                            color: Theme.ink
-                            font.family: "monospace"
-                            font.pixelSize: Theme.caption
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
-                        }
-                        ActionButton {
-                            text: "打开"
-                            symbol: "folder"
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            onClicked: if (root.controller) root.controller.openBotPath(modelData)
-                        }
-                    }
                 }
             }
 

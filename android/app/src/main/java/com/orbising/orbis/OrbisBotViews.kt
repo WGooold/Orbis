@@ -311,6 +311,7 @@ internal fun OrbisBotProjectDirsSection(
     selectedDirs: List<String>,
     onSelectedDirsChange: (List<String>) -> Unit,
     isDefaultBot: Boolean = false,
+    showSuggestions: Boolean = false,
     onFirstDirPicked: ((String) -> Unit)? = null,
 ) {
     val palette = LocalOrbisPalette.current
@@ -325,66 +326,78 @@ internal fun OrbisBotProjectDirsSection(
         }
         seen.toList()
     }
+    val unselectedCandidates = remember(candidates, selectedDirs) {
+        candidates.filter { it !in selectedDirs }
+    }
+    val applyDirs = { rawList: List<String> ->
+        val wasEmpty = selectedDirs.isEmpty()
+        val cleaned = rawList.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(16)
+        onSelectedDirsChange(cleaned)
+        if (wasEmpty && cleaned.isNotEmpty()) {
+            onFirstDirPicked?.invoke(botPathBasename(cleaned.first()))
+        }
+    }
     val addDir = { rawDir: String ->
         val trimmed = rawDir.trim()
-        if (trimmed.isNotEmpty() && trimmed !in selectedDirs) {
+        if (trimmed.isNotEmpty() && trimmed !in selectedDirs && selectedDirs.size < 16) {
             val wasEmpty = selectedDirs.isEmpty()
             onSelectedDirsChange(selectedDirs + trimmed)
             if (wasEmpty) onFirstDirPicked?.invoke(botPathBasename(trimmed))
         }
     }
-    val toggleDir = { rawDir: String ->
-        val trimmed = rawDir.trim()
-        if (trimmed.isNotEmpty()) {
-            if (trimmed in selectedDirs) {
-                onSelectedDirsChange(selectedDirs - trimmed)
-            } else {
-                val wasEmpty = selectedDirs.isEmpty()
-                onSelectedDirsChange(selectedDirs + trimmed)
-                if (wasEmpty) onFirstDirPicked?.invoke(botPathBasename(trimmed))
-            }
-        }
-    }
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(L10n.tr("管辖项目目录"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.muted, modifier = Modifier.weight(1f))
-            if (selectedDirs.isNotEmpty()) {
-                Text(L10n.tr("已选 {0} 个", selectedDirs.size.toString()), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium, color = palette.accent)
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                if (selectedDirs.isEmpty()) L10n.tr("负责目录")
+                else L10n.tr("负责目录 · {0}", selectedDirs.size.toString()),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.muted,
+                modifier = Modifier.weight(1f),
+            )
+            if (model != null) {
+                TextButton(
+                    onClick = { browserOpen = true },
+                    enabled = state.e2eReady,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-browse-computer-dir"),
+                ) {
+                    Icon(OrbisSymbols.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(L10n.tr("添加目录"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                }
             }
         }
         if (selectedDirs.isEmpty()) {
-            NeumorphSurface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                style = NeumorphStyle.Pressed,
-                shadowScale = 0.28f,
-            ) {
-                Text(
-                    if (isDefaultBot) L10n.tr("当前未限定目录（可查看全部工作区，也可勾选绑定专属项目文件夹）")
-                    else L10n.tr("请勾选该项目关联的 1 个或多个电脑文件夹"),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = palette.muted,
-                    modifier = Modifier.padding(12.dp),
-                )
-            }
+            Text(
+                if (isDefaultBot) L10n.tr("全部工作区")
+                else L10n.tr("尚未选择目录，点击右上角可一次多选"),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+            )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 selectedDirs.forEachIndexed { idx, dir ->
                     val base = botPathBasename(dir)
-                    NeumorphSurface(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("orbis-bot-selected-dir-$idx"),
-                        shape = RoundedCornerShape(14.dp),
-                        shadowScale = 0.36f,
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = palette.material.lift,
+                        border = BorderStroke(1.dp, palette.hairline),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-selected-dir-$idx"),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(base, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(base, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(dir, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             NeumorphIconButton(
@@ -400,54 +413,28 @@ internal fun OrbisBotProjectDirsSection(
             }
         }
 
-        if (model != null) {
-            NeumorphSurface(
-                modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-browse-computer-dir"),
-                shape = RoundedCornerShape(14.dp),
-                shadowScale = 0.38f,
-                enabled = state.e2eReady,
-                onClick = { browserOpen = true },
+        if (showSuggestions && unselectedCandidates.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(OrbisSymbols.Folder, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                    Text(L10n.tr("浏览电脑目录…"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = palette.accent, modifier = Modifier.weight(1f))
-                    Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
-                }
-            }
-        }
-
-        if (candidates.isNotEmpty()) {
-            Text(L10n.tr("电脑常用目录（可多选）"), style = MaterialTheme.typography.labelSmall, color = palette.muted)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                candidates.forEach { dir ->
-                    val chosen = dir in selectedDirs
+                unselectedCandidates.take(6).forEach { dir ->
                     val base = botPathBasename(dir)
                     Surface(
-                        onClick = { toggleDir(dir) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (chosen) palette.accent.copy(alpha = 0.12f) else palette.material.lift,
-                        border = BorderStroke(if (chosen) 1.5.dp else 1.dp, if (chosen) palette.accent.copy(alpha = 0.48f) else palette.hairline),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-known-dir-$base"),
+                        onClick = { addDir(dir) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = palette.material.lift,
+                        border = BorderStroke(1.dp, palette.hairline),
+                        modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("orbis-bot-known-dir-$base"),
                     ) {
                         Row(
-                            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Icon(
-                                if (chosen) OrbisSymbols.Check else OrbisSymbols.Folder,
-                                contentDescription = null,
-                                tint = if (chosen) palette.accent else palette.muted,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(base, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = if (chosen) palette.accent else palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(dir, style = MaterialTheme.typography.labelSmall, color = palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Icon(OrbisSymbols.Add, contentDescription = null, tint = palette.muted, modifier = Modifier.size(14.dp))
+                            Text(base, style = MaterialTheme.typography.labelMedium, color = palette.ink, maxLines = 1)
                         }
                     }
                 }
@@ -472,7 +459,8 @@ internal fun OrbisBotProjectDirsSection(
                 if (!initialDir.isNullOrBlank()) owner?.browseDownloadDirectory(initialDir)
                 else owner?.openDownloadBrowser()
             },
-            onSelectPath = { picked -> addDir(picked) },
+            initialSelectedPaths = selectedDirs,
+            onSelectPaths = { nextDirs -> applyDirs(nextDirs) },
             directoriesOnly = true,
         )
     }
@@ -794,6 +782,7 @@ internal fun OrbisBotTopBar(
                             selectedDirs = selectedProjectDirs,
                             onSelectedDirsChange = { selectedProjectDirs = it },
                             isDefaultBot = false,
+                            showSuggestions = true,
                             onFirstDirPicked = { folderName ->
                                 if (newName.isBlank()) newName = folderName
                             },

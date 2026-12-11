@@ -28,6 +28,77 @@ class DownloadFileBrowserInstrumentedTest {
     @get:Rule val compose = createComposeRule()
 
     // CHAT-PATH-02: a directory has a separate reference action, while tapping its row still navigates.
+    @Test fun botMultiDirectoryPickerSelectsMultipleFoldersAcrossLevelsWithoutLosingSelection() {
+        val state = mutableStateOf(
+            RemoteState(
+                connection = RelayConnection.ONLINE,
+                e2eReady = true,
+                hostId = "host",
+                sessionBrowse = SessionBrowseState(
+                    requestId = "r1",
+                    path = "/Users/dev/workspace",
+                    parent = "/Users/dev",
+                    entries = listOf(
+                        SessionBrowseEntry("api-server", isDir = true, hasSessions = true),
+                        SessionBrowseEntry("web-app", isDir = true, hasSessions = false),
+                        SessionBrowseEntry("infra", isDir = true, hasSessions = false),
+                    ),
+                    isLoading = false,
+                    forDownload = true,
+                ),
+            )
+        )
+        var committed: List<String>? = null
+        compose.setContent {
+            OrbisTheme {
+                DownloadFileSheet(
+                    state = state.value,
+                    onDismiss = {},
+                    onBrowse = {},
+                    onBrowseInto = { sub ->
+                        if (sub == "infra") {
+                            state.value = state.value.copy(
+                                sessionBrowse = SessionBrowseState(
+                                    requestId = "r2",
+                                    path = "/Users/dev/workspace/infra",
+                                    parent = "/Users/dev/workspace",
+                                    entries = listOf(SessionBrowseEntry("deploy", isDir = true, hasSessions = false)),
+                                    isLoading = false,
+                                    forDownload = true,
+                                )
+                            )
+                        }
+                    },
+                    onBrowseUp = {},
+                    onDownload = {},
+                    onOpen = {},
+                    initialSelectedPaths = listOf("/Users/dev/shared-proto"),
+                    onSelectPaths = { committed = it },
+                    directoriesOnly = true,
+                )
+            }
+        }
+
+        // Tick two sibling directories without unchecking each other or the initial folder
+        compose.onNodeWithTag("remote-directory-reference-api-server").performClick().assertIsSelected()
+        compose.onNodeWithTag("remote-directory-reference-web-app").performClick().assertIsSelected()
+        compose.onNodeWithTag("remote-directory-reference-api-server").assertIsSelected()
+
+        // Navigate into infra and tick deploy across levels
+        compose.onNodeWithText("infra").performClick()
+        compose.onNodeWithTag("remote-directory-reference-deploy").performClick().assertIsSelected()
+
+        // Remove web-app via the selected chip tray and confirm the remaining 3 directories
+        compose.onNodeWithTag("browser-picked-dir-2").performClick()
+        compose.onNodeWithTag("download-browser-confirm").assertIsEnabled().performClick()
+        compose.runOnIdle {
+            assertEquals(
+                listOf("/Users/dev/shared-proto", "/Users/dev/workspace/api-server", "/Users/dev/workspace/infra/deploy"),
+                committed,
+            )
+        }
+    }
+
     @Test fun computerPathPickerCanReferenceDirectoryWithoutNavigatingIntoIt() {
         val state = RemoteState(
             connection = RelayConnection.ONLINE,

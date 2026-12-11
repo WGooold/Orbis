@@ -15,6 +15,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileDialog>
+#include <QAbstractItemView>
+#include <QListView>
+#include <QTreeView>
+#ifdef Q_OS_MACOS
+#include "FolderPickerMac.h"
+#endif
 #include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -2254,6 +2260,8 @@ void HostController::selectBot(const QString &botId) {
                 optimistic.insert(QStringLiteral("templates"), m_hostBot.value(QStringLiteral("templates")));
             if (m_hostBot.contains(QStringLiteral("availableModels")))
                 optimistic.insert(QStringLiteral("availableModels"), m_hostBot.value(QStringLiteral("availableModels")));
+            if (m_hostBot.contains(QStringLiteral("knownDirectories")))
+                optimistic.insert(QStringLiteral("knownDirectories"), m_hostBot.value(QStringLiteral("knownDirectories")));
             if (!matchedSummary.isEmpty()) {
                 if (matchedSummary.contains(QStringLiteral("name"))) optimistic.insert(QStringLiteral("name"), matchedSummary.value(QStringLiteral("name")));
                 if (matchedSummary.contains(QStringLiteral("avatarId"))) optimistic.insert(QStringLiteral("avatarId"), matchedSummary.value(QStringLiteral("avatarId")));
@@ -2408,8 +2416,58 @@ QString HostController::pickBotWorktreeRoot(const QString &currentPath) {
     const QString initial = !currentPath.trimmed().isEmpty() && QDir(currentPath.trimmed()).exists()
         ? currentPath.trimmed()
         : QDir::homePath();
-    const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择 Worktree 根目录", initial);
+    const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择目录", initial);
     return dir.trimmed();
+}
+QVariantList HostController::pickBotDirectories(const QString &currentPath) {
+    QString initial = currentPath.trimmed();
+    if (!initial.isEmpty()) {
+        const QFileInfo fi(initial);
+        if (fi.exists() && fi.isDir()) {
+            const QString parent = fi.dir().absolutePath();
+            if (!parent.isEmpty() && QDir(parent).exists()) initial = parent;
+        } else {
+            initial.clear();
+        }
+    }
+    if (initial.isEmpty()) {
+        const QString saved = m_settings.value("lastBotProjectDirParent").toString().trimmed();
+        initial = (!saved.isEmpty() && QDir(saved).exists()) ? saved : QDir::homePath();
+    }
+    QStringList selected;
+#ifdef Q_OS_MACOS
+    selected = pickMacDirectoriesModal(QStringLiteral("选择负责目录（可按住 ⌘ 或 Shift 多选）"), initial);
+#else
+    QFileDialog dialog(nullptr, QStringLiteral("选择负责目录（可按住 Ctrl 或 Shift 多选）"), initial);
+    dialog.setFileMode(QFileDialog::Directory);
+    dialog.setOption(QFileDialog::ShowDirsOnly, true);
+    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    if (auto *lv = dialog.findChild<QListView *>(QStringLiteral("listView"))) {
+        lv->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    }
+    if (auto *tv = dialog.findChild<QTreeView *>()) {
+        tv->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    }
+    if (dialog.exec() == QDialog::Accepted) {
+        selected = dialog.selectedFiles();
+    }
+#endif
+    QVariantList out;
+    QStringList seen;
+    for (const QString &raw : std::as_const(selected)) {
+        const QString clean = QDir::cleanPath(raw.trimmed());
+        if (clean.isEmpty() || seen.contains(clean)) continue;
+        if (!QFileInfo(clean).isDir()) continue;
+        seen.append(clean);
+        out.append(clean);
+    }
+    if (!seen.isEmpty()) {
+        const QString parent = QFileInfo(seen.last()).dir().absolutePath();
+        if (!parent.isEmpty() && QDir(parent).exists()) {
+            m_settings.setValue("lastBotProjectDirParent", parent);
+        }
+    }
+    return out;
 }
 QString HostController::pickSkillDirectory() {
     const auto dir = QFileDialog::getExistingDirectory(nullptr, "选择本地目录",

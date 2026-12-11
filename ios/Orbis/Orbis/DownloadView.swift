@@ -143,21 +143,47 @@ struct DownloadBrowserView: View {
     let initialPath: String?
     let onDismiss: () -> Void
     let onSelectPath: ((String) -> Void)?
+    let onSelectPaths: (([String]) -> Void)?
     let directoriesOnly: Bool
     @State private var selected: Set<String> = []
+    @State private var pickedDirs: [String]
+    @State private var hasToggledDirs = false
     @State private var pathInput = ""
     @FocusState private var pathFocused: Bool
 
-    init(owner: HostConnection, initialPath: String? = nil, onDismiss: @escaping () -> Void, onSelectPath: ((String) -> Void)? = nil, directoriesOnly: Bool = false) {
+    init(
+        owner: HostConnection,
+        initialPath: String? = nil,
+        onDismiss: @escaping () -> Void,
+        onSelectPath: ((String) -> Void)? = nil,
+        initialSelectedPaths: [String] = [],
+        onSelectPaths: (([String]) -> Void)? = nil,
+        directoriesOnly: Bool = false
+    ) {
         self.owner = owner
         self.initialPath = initialPath
         self.onDismiss = onDismiss
         self.onSelectPath = onSelectPath
+        self.onSelectPaths = onSelectPaths
         self.directoriesOnly = directoriesOnly
+        var dedup: [String] = []
+        for raw in initialSelectedPaths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !dedup.contains(trimmed) {
+                dedup.append(trimmed)
+            }
+        }
+        self._pickedDirs = State(initialValue: dedup)
     }
 
-    private var remembersPath: Bool { onSelectPath == nil }
+    private var isMultiDirectoryPicker: Bool { directoriesOnly && onSelectPaths != nil }
+    private var isPickerMode: Bool { onSelectPath != nil || onSelectPaths != nil }
+    private var remembersPath: Bool { !isPickerMode }
     private var directory: DirectoryBrowse? { owner.browse?.forDownload == true ? owner.browse : nil }
+    private var currentDirPath: String? {
+        guard let p = directory?.path?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else { return nil }
+        return p
+    }
     private var selectedFiles: [BrowseEntry] {
         (directory?.entries ?? []).filter { !$0.isDir && selected.contains($0.id) }
     }
@@ -172,6 +198,25 @@ struct DownloadBrowserView: View {
         }
     }
 
+    private func folderBasename(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"[/\\]+$"#, with: "", options: .regularExpression)
+        guard !trimmed.isEmpty else { return path }
+        let parts = trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        return parts.last.map(String.init) ?? trimmed
+    }
+
+    private func togglePickedDir(_ rawPath: String) {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        hasToggledDirs = true
+        if let idx = pickedDirs.firstIndex(of: trimmed) {
+            pickedDirs.remove(at: idx)
+        } else if pickedDirs.count < 16 {
+            pickedDirs.append(trimmed)
+        }
+    }
+
     private func jumpToPath() {
         guard !trimmedPath.isEmpty, owner.connection == .secured, directory?.loading != true else { return }
         pathFocused = false
@@ -180,13 +225,25 @@ struct DownloadBrowserView: View {
 
     private func downloadSelected() {
         guard owner.connection == .secured, directory?.loading == false, directory?.error == nil else { return }
+        if isMultiDirectoryPicker, let onSelectPaths {
+            if !hasToggledDirs, let curPath = currentDirPath, !pickedDirs.contains(curPath) {
+                var next = pickedDirs
+                if next.count < 16 { next.append(curPath) }
+                onSelectPaths(next)
+                onDismiss()
+                return
+            }
+            onSelectPaths(pickedDirs)
+            onDismiss()
+            return
+        }
         if let onSelectPath {
             if let entry = selectedReference {
                 onSelectPath(remoteBrowsePath(parent: directory?.path, name: entry.name))
                 onDismiss()
                 return
             }
-            if directoriesOnly, let curPath = directory?.path, !curPath.isEmpty {
+            if directoriesOnly, let curPath = currentDirPath {
                 onSelectPath(curPath)
                 onDismiss()
                 return
@@ -202,12 +259,13 @@ struct DownloadBrowserView: View {
 
     @ViewBuilder
     private func browserEntry(_ entry: BrowseEntry) -> some View {
-        let isSelected = selected.contains(entry.id)
+        let fullEntryPath = remoteBrowsePath(parent: directory?.path, name: entry.name)
+        let isSelected = isMultiDirectoryPicker ? pickedDirs.contains(fullEntryPath) : selected.contains(entry.id)
         HStack(spacing: 8) {
             OrbisMotionButton {
                 if entry.isDir {
-                    selected.removeAll()
-                    owner.browseDownloadDirectory(remoteBrowsePath(parent: directory?.path, name: entry.name), rememberPath: remembersPath)
+                    if !isMultiDirectoryPicker { selected.removeAll() }
+                    owner.browseDownloadDirectory(fullEntryPath, rememberPath: remembersPath)
                 } else if onSelectPath != nil {
                     selected = selected.contains(entry.id) ? [] : [entry.id]
                 } else if !selected.insert(entry.id).inserted {
@@ -215,13 +273,13 @@ struct DownloadBrowserView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    OrbisActionSymbol(systemName: entry.isDir ? "folder" : "doc")
+                    OrbisActionSymbol(systemName: entry.isDir ? (isSelected ? "folder.fill" : "folder") : "doc")
                         .foregroundStyle(OrbisPalette(scheme).accent)
                     Group {
                         if entry.isDir { Text(entry.name).lineLimit(1) }
                         else { FileNameText(name: entry.name) }
                     }
-                    .font(.orbisBody())
+                    .font(.orbisBody(isSelected && entry.isDir ? .semibold : .regular))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if entry.isDir { OrbisActionSymbol(systemName: "chevron.right").imageScale(.small) }
                     else { OrbisActionSymbol(systemName: "checkmark.circle.fill").opacity(isSelected ? 1 : 0) }
@@ -231,13 +289,17 @@ struct DownloadBrowserView: View {
             }
             .buttonStyle(NeuButtonStyle(selected: isSelected))
 
-            if entry.isDir, onSelectPath != nil {
-                // CHAT-PATH-02: the trailing action references this folder; the main row still navigates into it.
+            if entry.isDir, isPickerMode {
+                // CHAT-PATH-02 / Multi-Dir Picker: trailing button toggles folder selection while main row navigates into it.
                 OrbisMotionButton {
-                    selected = isSelected ? [] : [entry.id]
+                    if isMultiDirectoryPicker {
+                        togglePickedDir(fullEntryPath)
+                    } else {
+                        selected = isSelected ? [] : [entry.id]
+                    }
                 } label: {
                     OrbisActionSymbol(systemName: isSelected ? "checkmark.circle.fill" : "plus.circle")
-                        .frame(width: 44, height: 52)
+                        .frame(width: 48, height: 52)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(NeuButtonStyle(selected: isSelected))
@@ -257,12 +319,49 @@ struct DownloadBrowserView: View {
         .padding(.horizontal, 24)
     }
 
+    @ViewBuilder
+    private var multiDirSelectionTray: some View {
+        if isMultiDirectoryPicker, !pickedDirs.isEmpty {
+            let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(pickedDirs.enumerated()), id: \.element) { idx, dir in
+                        let base = folderBasename(dir)
+                        Button {
+                            togglePickedDir(dir)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(base)
+                                    .font(.orbisCaption(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.secondary)
+                            }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 48)
+                            .neuSurface(inset: false, radius: 14, intensity: 0.34)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("移除目录 {0}", base))
+                        .accessibilityIdentifier("browser-picked-dir-\(idx)")
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .padding(.horizontal, 24)
+        }
+    }
+
     private var browserContents: some View {
         ScrollView {
             VStack(spacing: 14) {
                 if directory?.path?.isEmpty == false {
                     OrbisActionButton(title: L10n.tr("上一级"), symbol: "arrow.up") {
-                        selected.removeAll()
+                        if !isMultiDirectoryPicker { selected.removeAll() }
                         owner.browseDownloadDirectory(directory?.parent, rememberPath: remembersPath)
                     }
                     .disabled(directory?.loading == true)
@@ -275,7 +374,7 @@ struct DownloadBrowserView: View {
                 } else if directory?.loading == false {
                     ForEach(sortedEntries) { browserEntry($0) }
                     if directory?.entries.isEmpty == true {
-                        Text(L10n.tr("此目录没有可浏览的文件或子目录"))
+                        Text(L10n.tr(directoriesOnly ? "此目录没有子目录" : "此目录没有可浏览的文件或子目录"))
                             .font(.orbisLabel())
                             .foregroundStyle(OrbisPalette(scheme).secondary)
                             .padding(24)
@@ -288,23 +387,64 @@ struct DownloadBrowserView: View {
         .disabled(owner.connection != .secured)
     }
 
+    private var footerTitle: String {
+        if isMultiDirectoryPicker {
+            if !hasToggledDirs, let curPath = currentDirPath, !pickedDirs.contains(curPath) {
+                return L10n.tr("添加当前目录")
+            }
+            return pickedDirs.isEmpty
+                ? L10n.tr("确认清空目录")
+                : L10n.tr("确认负责目录（{0}）", "\(pickedDirs.count)")
+        }
+        if directoriesOnly {
+            return selectedReference != nil ? L10n.tr("添加所选目录") : L10n.tr("添加当前目录")
+        }
+        if onSelectPath != nil {
+            return L10n.tr("引用到输入框")
+        }
+        return selectedFiles.count > 1
+            ? L10n.tr("下载所选 {0} 个文件", selectedFiles.count)
+            : L10n.tr("下载到手机")
+    }
+
+    private var footerDisabled: Bool {
+        if owner.connection != .secured || directory?.loading != false || directory?.error != nil {
+            return true
+        }
+        if isMultiDirectoryPicker {
+            return !hasToggledDirs && pickedDirs.isEmpty && currentDirPath == nil
+        }
+        if directoriesOnly {
+            return selectedReference == nil && currentDirPath == nil
+        }
+        return onSelectPath != nil ? selectedReference == nil : selectedFiles.isEmpty
+    }
+
+    private var headerTitle: String {
+        if isMultiDirectoryPicker { return L10n.tr("选择负责目录") }
+        if directoriesOnly { return L10n.tr("浏览电脑目录") }
+        if onSelectPath != nil { return L10n.tr("选择电脑上的文件或目录") }
+        return L10n.tr("浏览电脑文件")
+    }
+
     private var downloadFooter: some View {
         OrbisActionButton(
-            title: directoriesOnly ? (selectedReference != nil ? L10n.tr("添加所选目录") : L10n.tr("添加当前目录")) : (onSelectPath != nil ? L10n.tr("引用到输入框") : selectedFiles.count > 1 ? L10n.tr("下载所选 {0} 个文件", selectedFiles.count) : L10n.tr("下载到手机")),
-            symbol: onSelectPath != nil ? "checkmark" : "arrow.down.to.line",
+            title: footerTitle,
+            symbol: isPickerMode ? "checkmark" : "arrow.down.to.line",
             action: downloadSelected
         )
-        .disabled((directoriesOnly ? (selectedReference == nil && (directory?.path?.isEmpty ?? true)) : (onSelectPath != nil ? selectedReference == nil : selectedFiles.isEmpty)) || directory?.loading != false || directory?.error != nil || owner.connection != .secured)
+        .disabled(footerDisabled)
         .accessibilityIdentifier("download-browser-confirm")
         .padding(.horizontal, 24)
         .padding(.bottom, 24)
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            OrbisPageHeader(title: L10n.tr(onSelectPath != nil ? "选择电脑上的文件或目录" : "浏览电脑文件"),
+        VStack(spacing: 14) {
+            OrbisPageHeader(title: headerTitle,
                             closes: true, back: onDismiss) { EmptyView() }
             pathEntry
+            multiDirSelectionTray
             browserContents
             downloadFooter
         }
