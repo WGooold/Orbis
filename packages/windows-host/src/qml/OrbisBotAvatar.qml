@@ -62,6 +62,7 @@ Item {
         cache: true
         fillMode: Image.PreserveAspectFit
         smooth: true
+        mipmap: true
         opacity: root.status === "offline" ? 0.52 : 1.0
         scale: root.interactive && hoverArea.containsMouse ? 1.05 : 1.0
         Behavior on scale {
