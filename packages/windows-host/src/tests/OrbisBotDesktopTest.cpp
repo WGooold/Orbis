@@ -135,10 +135,14 @@ private slots:
         QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"), "v1 spawnMode and agentKind must be absent from hostBot snapshot");
         QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
 
+        QVERIFY2(findVisualItem(headerCard, "refreshBotBtn") == nullptr, "refreshBotBtn must be removed from Bot header");
+        QVERIFY2(findVisualItem(headerCard, "openBotProvidersBtn") == nullptr, "openBotProvidersBtn must be removed from Bot header");
+        QVERIFY2(findVisualItem(headerCard, "openBotDirBtn") == nullptr, "openBotDirBtn must not sit on Bot header");
+        QVERIFY2(findVisualItem(headerCard, "deleteBotBtn") == nullptr, "deleteBotBtn must not sit on Bot header");
         auto *openDocsOnBotBtn = findVisualItem(botPane, "openBotDocsBtn");
         auto *openSettingsOnBotBtn = findVisualItem(botPane, "openBotSettingsBtn");
-        QVERIFY2(openDocsOnBotBtn && openDocsOnBotBtn->isVisible(), "Per-bot SOUL.md / MEMORY.md button must be on Bot header");
-        QVERIFY2(openSettingsOnBotBtn && openSettingsOnBotBtn->isVisible(), "Per-bot settings button must be on Bot header");
+        QVERIFY2(openDocsOnBotBtn && openDocsOnBotBtn->isVisible(), "Per-bot SOUL.md / MEMORY.md pill must be on Bot header");
+        QVERIFY2(openSettingsOnBotBtn && openSettingsOnBotBtn->isVisible(), "Per-bot settings gear button must be on Bot header");
 
         // 2. Switch to Settings page (page 3): verify per-bot items are NOT on Host Settings page
         auto *settingsNavBtn = findVisualItem(window->contentItem(), "page-button-3");
@@ -230,8 +234,14 @@ private slots:
         auto *delegationBtn = findVisualItem(settingsPopupContent, "toggleBotDelegationBtn");
         auto *lookAroundBtn = findVisualItem(settingsPopupContent, "toggleBotLookAroundBtn");
         auto *openDirBtn = findVisualItem(settingsPopupContent, "openBotDirBtn");
+        auto *thinkingMedBtn = findVisualItem(settingsPopupContent, "botThinkingBtn_medium");
         auto *closeBotSettingsBtn = findVisualItem(settingsPopupContent, "closeBotSettingsBtn");
-        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && closeBotSettingsBtn);
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && thinkingMedBtn && thinkingMedBtn->isVisible() && closeBotSettingsBtn);
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-02b-bot-settings-popup-light.png"));
+        }
 
         {
             const int r2 = controller.hostBot().value("revision", -1).toInt();

@@ -151,6 +151,30 @@ Item {
         return "idle"
     }
 
+    function thinkingLabel(level) {
+        if (level === "low") return "敏捷"
+        if (level === "high") return "深入"
+        return "均衡"
+    }
+
+    function heroModelSummary() {
+        if (!liveModelReady) return "未配置模型"
+        let base = ""
+        if (!liveModelId) {
+            base = liveModelLabel ? liveModelLabel : "自动模型"
+        } else {
+            for (let i = 0; i < availableModels.length; ++i) {
+                const item = availableModels[i]
+                if (item && item.id === liveModelId) {
+                    base = item.label || item.modelId || liveModelId
+                    break
+                }
+            }
+            if (!base) base = liveModelLabel || liveModelId
+        }
+        return base + " · " + thinkingLabel(liveThinkingLevel)
+    }
+
     function currentModelSummary() {
         if (!liveModelReady) return "未检测到可用模型凭据"
         if (!liveModelId) {
@@ -426,43 +450,6 @@ Item {
                     }
                 }
 
-                AbstractButton {
-                    id: addBotFooterBtn
-                    Layout.fillWidth: true
-                    implicitHeight: 40
-                    padding: 0
-                    hoverEnabled: true
-                    enabled: !root.busyWrite && root.controller && root.controller.bridgeReady
-                    onClicked: root.openCreateBotDialog()
-                    background: Rectangle {
-                        radius: Theme.concentricRadius(Theme.radiusLg, botRosterCard.padding)
-                        color: addBotFooterBtn.hovered ? Theme.surfaceTop : "transparent"
-                        border.width: 1
-                        border.color: addBotFooterBtn.hovered ? Qt.alpha(Theme.accent, 0.4) : Theme.hairline
-                    }
-                    contentItem: Item {
-                        clip: true
-                        Row {
-                            anchors.centerIn: parent
-                            anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(addBotFooterBtn.height, true, false)
-                            spacing: 6
-                            SymbolIcon {
-                                anchors.verticalCenter: parent.verticalCenter
-                                name: "add"
-                                color: addBotFooterBtn.hovered ? Theme.accent : Theme.inkMuted
-                                width: 15
-                                height: 15
-                            }
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "添加新 Bot"
-                                color: addBotFooterBtn.hovered ? Theme.accent : Theme.inkMuted
-                                font.pixelSize: Theme.caption
-                                font.weight: Font.Medium
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -474,7 +461,7 @@ Item {
             Layout.alignment: Qt.AlignTop
             spacing: 16
 
-            // 1. Hero Profile & Clean Control Card
+            // 1. Compact Focused Bot Hero Card
             Card {
                 id: botHeaderCard
                 objectName: "botHeaderCard"
@@ -487,7 +474,7 @@ Item {
                 ColumnLayout {
                     id: heroCol
                     width: botHeaderCard.availableWidth
-                    spacing: 14
+                    spacing: 10
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -495,8 +482,8 @@ Item {
 
                         OrbisBotAvatar {
                             objectName: "botHeaderMascot"
-                            Layout.preferredWidth: 54
-                            Layout.preferredHeight: 54
+                            Layout.preferredWidth: 52
+                            Layout.preferredHeight: 52
                             avatarId: root.liveAvatarId
                             interactive: !root.busyWrite && root.loadedRevision >= 0
                             showStatusDot: true
@@ -508,7 +495,7 @@ Item {
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 4
+                            spacing: 6
 
                             RowLayout {
                                 id: heroTitleRow
@@ -526,9 +513,9 @@ Item {
 
                                 Rectangle {
                                     id: botStatusCapsule
-                                    implicitHeight: 26
-                                    implicitWidth: Theme.capsuleWidth(26, statusPillRow.implicitWidth, true, false, 8, 0)
-                                    radius: 13
+                                    implicitHeight: 24
+                                    implicitWidth: Theme.capsuleWidth(24, statusPillRow.implicitWidth, true, false, 8, 0)
+                                    radius: 12
                                     color: Qt.alpha(root.statusColor(), Theme.dark ? 0.18 : 0.10)
                                     border.width: 1
                                     border.color: Qt.alpha(root.statusColor(), 0.28)
@@ -536,9 +523,9 @@ Item {
                                         id: statusPillRow
                                         anchors.verticalCenter: parent.verticalCenter
                                         anchors.left: parent.left
-                                        anchors.leftMargin: Theme.capsuleIconPadding(26, 8)
+                                        anchors.leftMargin: Theme.capsuleIconPadding(24, 8)
                                         anchors.right: parent.right
-                                        anchors.rightMargin: Theme.capsuleTextPadding(26)
+                                        anchors.rightMargin: Theme.capsuleTextPadding(24)
                                         spacing: 6
                                         StatusDot {
                                             color: root.statusColor()
@@ -560,205 +547,189 @@ Item {
                             }
 
                             Label {
+                                visible: root.liveIsDefault || root.liveProjectDirs.length === 0
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 text: root.liveSpecialty
                                 color: Theme.inkMuted
-                                font.pixelSize: Theme.label
-                                wrapMode: Text.WordWrap
-                                maximumLineCount: 2
+                                font.pixelSize: Theme.caption
                                 elide: Text.ElideRight
+                                maximumLineCount: 1
+                            }
+
+                            Flow {
+                                id: heroMetaFlow
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 6
+
+                                Repeater {
+                                    model: (!root.liveIsDefault && root.liveProjectDirs.length > 0) ? root.liveProjectDirs : []
+                                    delegate: AbstractButton {
+                                        id: projDirChip
+                                        required property string modelData
+                                        required property int index
+                                        objectName: "botProjectDirChip_" + index
+                                        implicitHeight: 24
+                                        leftPadding: 8
+                                        rightPadding: 9
+                                        hoverEnabled: true
+                                        onClicked: if (root.controller) root.controller.openBotPath(modelData)
+                                        background: Rectangle {
+                                            radius: 12
+                                            color: projDirChip.hovered ? Theme.surfaceTop : Theme.surfaceLift
+                                            border.width: 1
+                                            border.color: projDirChip.hovered ? Qt.alpha(Theme.accent, 0.4) : Theme.hairline
+                                        }
+                                        contentItem: Row {
+                                            spacing: 5
+                                            SymbolIcon {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                name: "folder"
+                                                color: projDirChip.hovered ? Theme.accent : Theme.inkMuted
+                                                width: 13
+                                                height: 13
+                                            }
+                                            Label {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: root.pathBasename(modelData)
+                                                color: projDirChip.hovered ? Theme.accent : Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.Medium
+                                            }
+                                        }
+                                    }
+                                }
+
+                                AbstractButton {
+                                    id: botModelSelectBtn
+                                    objectName: "botModelSelectBtn"
+                                    implicitHeight: 24
+                                    width: Math.min(implicitWidth, Math.max(120, heroMetaFlow.width))
+                                    leftPadding: 9
+                                    rightPadding: 7
+                                    hoverEnabled: true
+                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    onClicked: modelPickerPopup.open()
+                                    background: Rectangle {
+                                        radius: 12
+                                        color: !root.liveModelReady
+                                            ? Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
+                                            : (botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                        border.width: 1
+                                        border.color: !root.liveModelReady
+                                            ? Qt.alpha(Theme.warning, 0.45)
+                                            : (botModelSelectBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline)
+                                    }
+                                    contentItem: RowLayout {
+                                        spacing: 4
+                                        Label {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: root.heroModelSummary()
+                                            color: !root.liveModelReady ? Theme.warning : (botModelSelectBtn.hovered ? Theme.ink : Theme.inkMuted)
+                                            font.pixelSize: Theme.caption
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+                                        SymbolIcon {
+                                            Layout.preferredWidth: 14
+                                            Layout.preferredHeight: 14
+                                            name: "keyboard_arrow_down"
+                                            color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
+                                        }
+                                    }
+                                }
+
+                                AbstractButton {
+                                    id: openBotDocsBtn
+                                    objectName: "openBotDocsBtn"
+                                    implicitHeight: 24
+                                    leftPadding: 8
+                                    rightPadding: 9
+                                    hoverEnabled: true
+                                    enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
+                                    onClicked: botDocsPopup.openEditor()
+                                    background: Rectangle {
+                                        radius: 12
+                                        color: openBotDocsBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
+                                        border.width: 1
+                                        border.color: openBotDocsBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
+                                    }
+                                    contentItem: Row {
+                                        spacing: 5
+                                        SymbolIcon {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            name: "description"
+                                            color: openBotDocsBtn.hovered ? Theme.accent : Theme.inkMuted
+                                            width: 13
+                                            height: 13
+                                        }
+                                        Label {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "准则与记忆"
+                                            color: openBotDocsBtn.hovered ? Theme.ink : Theme.inkMuted
+                                            font.pixelSize: Theme.caption
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        Row {
+                        RowLayout {
                             Layout.alignment: Qt.AlignVCenter
                             spacing: 8
-                            height: 32
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "启用"
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.label
-                                font.weight: Font.Medium
-                            }
+
                             AgentLatch {
-                                anchors.verticalCenter: parent.verticalCenter
                                 objectName: "toggleBotEnabledBtn"
                                 powered: root.liveEnabled
                                 enabled: !root.busyWrite && root.loadedRevision >= 0
                                 Accessible.name: "启用 " + root.liveName
                                 onClicked: root.savePatch({ enabled: !root.liveEnabled })
                             }
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: Theme.hairline
-                        opacity: 0.65
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            Label {
-                                text: "Bot 模型"
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.caption
-                                font.weight: Font.Medium
-                            }
-
-                            AbstractButton {
-                                id: botModelSelectBtn
-                                objectName: "botModelSelectBtn"
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 140
-                                implicitHeight: 34
-                                leftPadding: 12
-                                rightPadding: 10
-                                hoverEnabled: true
-                                enabled: !root.busyWrite && root.loadedRevision >= 0
-                                onClicked: modelPickerPopup.open()
-                                background: Rectangle {
-                                    radius: Theme.radiusSm
-                                    color: botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
-                                    border.width: 1
-                                    border.color: !root.liveModelReady
-                                        ? Qt.alpha(Theme.warning, 0.45)
-                                        : (botModelSelectBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline)
-                                }
-                                contentItem: RowLayout {
-                                    spacing: 6
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: root.currentModelSummary()
-                                        color: !root.liveModelReady ? Theme.warning : Theme.ink
-                                        font.pixelSize: Theme.caption
-                                        font.weight: Font.Medium
-                                        elide: Text.ElideRight
-                                    }
-                                    SymbolIcon {
-                                        name: "keyboard_arrow_down"
-                                        color: Theme.inkMuted
-                                        Layout.preferredWidth: 16
-                                        Layout.preferredHeight: 16
-                                    }
-                                }
-                            }
-
-                            RowLayout {
-                                spacing: 4
-                                Repeater {
-                                    model: [
-                                        { id: "low", label: "敏捷" },
-                                        { id: "medium", label: "均衡" },
-                                        { id: "high", label: "深入" }
-                                    ]
-                                    delegate: AbstractButton {
-                                        required property var modelData
-                                        readonly property bool selected: root.liveThinkingLevel === modelData.id
-                                        objectName: "botThinkingBtn_" + modelData.id
-                                        implicitHeight: 32
-                                        implicitWidth: Theme.capsuleWidth(32, thinkLbl.implicitWidth, false, false, 0, 0)
-                                        padding: 0
-                                        hoverEnabled: true
-                                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                                        onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData.id })
-                                        background: Rectangle {
-                                            radius: 16
-                                            color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                            border.width: 1
-                                            border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
-                                        }
-                                        contentItem: Label {
-                                            id: thinkLbl
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
-                                            text: modelData.label
-                                            color: parent.selected ? Theme.accent : Theme.inkMuted
-                                            font.pixelSize: Theme.caption
-                                            font.weight: parent.selected ? Font.DemiBold : Font.Normal
-                                        }
-                                    }
-                                }
-                            }
 
                             ActionButton {
-                                objectName: "openBotProvidersBtn"
-                                text: root.liveModelReady ? "供应商" : "配置供应商"
-                                primary: !root.liveModelReady
+                                objectName: "resetBotBtn"
+                                text: "新对话"
                                 compact: true
                                 pill: true
                                 implicitHeight: 32
                                 font.pixelSize: Theme.caption
-                                onClicked: root.openProvidersRequested()
+                                enabled: !root.busyWrite && root.loadedRevision >= 0
+                                onClicked: confirmResetPopup.open()
                             }
-                        }
-                    }
 
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        ActionButton {
-                            objectName: "openBotDocsBtn"
-                            text: "准则与记忆"
-                            symbol: "description"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
-                            onClicked: botDocsPopup.openEditor()
-                        }
-
-                        ActionButton {
-                            objectName: "openBotSettingsBtn"
-                            text: "Bot 设置"
-                            symbol: "tune"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: root.loadedRevision >= 0
-                            onClicked: botSettingsPopup.open()
-                        }
-
-                        ActionButton {
-                            objectName: "resetBotBtn"
-                            text: "新对话"
-                            symbol: "chat_bubble"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            onClicked: confirmResetPopup.open()
-                        }
-
-                        ActionButton {
-                            objectName: "refreshBotBtn"
-                            text: "刷新"
-                            symbol: "refresh"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: root.controller && root.controller.bridgeReady && !root.reading
-                            loading: root.reading
-                            onClicked: root.controller.loadBot()
+                            AbstractButton {
+                                id: openBotSettingsBtn
+                                objectName: "openBotSettingsBtn"
+                                implicitWidth: 32
+                                implicitHeight: 32
+                                padding: 0
+                                hoverEnabled: true
+                                enabled: root.loadedRevision >= 0
+                                Accessible.name: "Bot 设置"
+                                onClicked: botSettingsPopup.open()
+                                background: Rectangle {
+                                    radius: 16
+                                    color: openBotSettingsBtn.pressed ? Theme.accentSoft : (openBotSettingsBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    border.width: 1
+                                    border.color: openBotSettingsBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
+                                }
+                                contentItem: Item {
+                                    SymbolIcon {
+                                        anchors.centerIn: parent
+                                        name: "settings"
+                                        color: openBotSettingsBtn.hovered ? Theme.accent : Theme.inkMuted
+                                        width: 16
+                                        height: 16
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-
             // 2. 0-Token Decision Dock
             Card {
                 id: botDecisionDockCard
@@ -1381,14 +1352,16 @@ Item {
                 Layout.fillWidth: true
                 spacing: 8
                 Label {
-                    text: "Bot 模型与供应商"
+                    text: "Bot 模型"
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
                     color: Theme.ink
                     Layout.fillWidth: true
                 }
                 ActionButton {
-                    text: "管理供应商"
+                    visible: !root.liveModelReady || root.availableModels.length === 0
+                    text: "配置供应商"
+                    primary: true
                     compact: true
                     pill: true
                     implicitHeight: 30
@@ -2317,7 +2290,7 @@ Item {
         objectName: "botSettingsPopup"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: parent ? Math.min(parent.width - 80, 520) : 520
+        width: parent ? Math.min(parent.width - 80, 500) : 500
         padding: 22
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -2335,8 +2308,8 @@ Item {
                 spacing: 12
 
                 OrbisBotAvatar {
-                    Layout.preferredWidth: 40
-                    Layout.preferredHeight: 40
+                    Layout.preferredWidth: 38
+                    Layout.preferredHeight: 38
                     avatarId: root.liveAvatarId
                     status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
                     showStatusDot: false
@@ -2368,12 +2341,133 @@ Item {
 
                 ActionButton {
                     objectName: "openBotDirBtn"
-                    text: "目录"
+                    text: "数据目录"
                     symbol: "folder"
-                    implicitHeight: 34
+                    compact: true
+                    pill: true
+                    implicitHeight: 32
                     font.pixelSize: Theme.caption
                     enabled: root.liveHomeDir.length > 0 && root.controller !== null
                     onClicked: root.controller.openBotPath(root.liveHomeDir)
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Theme.hairline
+                opacity: 0.65
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Label {
+                    text: "推理配置"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    font.weight: Font.DemiBold
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Label {
+                        text: "模型"
+                        color: Theme.ink
+                        font.pixelSize: Theme.label
+                        font.weight: Font.Medium
+                    }
+
+                    AbstractButton {
+                        id: botSettingsModelBtn
+                        objectName: "botSettingsModelBtn"
+                        Layout.fillWidth: true
+                        implicitHeight: 34
+                        leftPadding: 12
+                        rightPadding: 10
+                        hoverEnabled: true
+                        enabled: !root.busyWrite && root.loadedRevision >= 0
+                        onClicked: modelPickerPopup.open()
+                        background: Rectangle {
+                            radius: Theme.radiusSm
+                            color: botSettingsModelBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
+                            border.width: 1
+                            border.color: !root.liveModelReady
+                                ? Qt.alpha(Theme.warning, 0.45)
+                                : (botSettingsModelBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline)
+                        }
+                        contentItem: RowLayout {
+                            spacing: 6
+                            Label {
+                                Layout.fillWidth: true
+                                text: root.currentModelSummary()
+                                color: !root.liveModelReady ? Theme.warning : Theme.ink
+                                font.pixelSize: Theme.caption
+                                font.weight: Font.Medium
+                                elide: Text.ElideRight
+                            }
+                            SymbolIcon {
+                                name: "keyboard_arrow_down"
+                                color: Theme.inkMuted
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
+                            }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Label {
+                        text: "思考深度"
+                        color: Theme.ink
+                        font.pixelSize: Theme.label
+                        font.weight: Font.Medium
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    RowLayout {
+                        spacing: 6
+                        Repeater {
+                            model: [
+                                { id: "low", label: "敏捷" },
+                                { id: "medium", label: "均衡" },
+                                { id: "high", label: "深入" }
+                            ]
+                            delegate: AbstractButton {
+                                required property var modelData
+                                readonly property bool selected: root.liveThinkingLevel === modelData.id
+                                objectName: "botThinkingBtn_" + modelData.id
+                                implicitHeight: 30
+                                implicitWidth: Theme.capsuleWidth(30, thinkLbl.implicitWidth, false, false, 0, 0)
+                                padding: 0
+                                hoverEnabled: true
+                                enabled: !root.busyWrite && root.loadedRevision >= 0
+                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData.id })
+                                background: Rectangle {
+                                    radius: 15
+                                    color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    border.width: 1
+                                    border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
+                                }
+                                contentItem: Label {
+                                    id: thinkLbl
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: modelData.label
+                                    color: parent.selected ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: parent.selected ? Font.DemiBold : Font.Normal
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2519,48 +2613,47 @@ Item {
             }
 
             ColumnLayout {
+                visible: !root.liveIsDefault && root.liveProjectDirs.length > 0
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 6
 
-                Label {
-                    text: "形象头像"
-                    color: Theme.ink
-                    font.pixelSize: Theme.body
-                    font.weight: Font.Medium
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.bottomMargin: 4
+                    height: 1
+                    color: Theme.hairline
+                    opacity: 0.65
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    Repeater {
-                        model: root.avatarCatalog
-                        delegate: AbstractButton {
-                            required property var modelData
-                            readonly property bool chosen: root.liveAvatarId === modelData.id
-                            objectName: "botSettingsAvatar_" + modelData.id
+                Label {
+                    text: "管辖项目目录"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    font.weight: Font.DemiBold
+                }
+
+                Repeater {
+                    model: root.liveProjectDirs
+                    delegate: RowLayout {
+                        required property string modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            text: root.shortPath(modelData)
+                            color: Theme.ink
+                            font.family: "monospace"
+                            font.pixelSize: Theme.caption
+                            elide: Text.ElideMiddle
                             Layout.fillWidth: true
-                            implicitHeight: 52
-                            padding: 0
-                            hoverEnabled: true
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            Accessible.name: modelData.label
-                            onClicked: if (!chosen) root.savePatch({ avatarId: modelData.id })
-                            background: Rectangle {
-                                radius: Theme.radiusSm
-                                color: parent.chosen ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : "transparent")
-                                border.width: parent.chosen ? 1.5 : 1
-                                border.color: parent.chosen ? Qt.alpha(Theme.accent, 0.5) : (parent.hovered ? Theme.hairline : "transparent")
-                            }
-                            contentItem: Item {
-                                OrbisBotAvatar {
-                                    anchors.centerIn: parent
-                                    width: 38
-                                    height: 38
-                                    avatarId: modelData.id
-                                    status: "idle"
-                                    showStatusDot: false
-                                }
-                            }
+                        }
+                        ActionButton {
+                            text: "打开"
+                            symbol: "folder"
+                            compact: true
+                            pill: true
+                            implicitHeight: 28
+                            font.pixelSize: Theme.caption
+                            onClicked: if (root.controller) root.controller.openBotPath(modelData)
                         }
                     }
                 }
@@ -2582,7 +2675,10 @@ Item {
                     visible: !root.liveIsDefault
                     text: "删除此 Bot"
                     danger: true
-                    implicitHeight: 36
+                    compact: true
+                    pill: true
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
                     enabled: !root.busyWrite && root.loadedRevision >= 0
                     onClicked: {
                         botSettingsPopup.close()
@@ -2596,7 +2692,10 @@ Item {
                     objectName: "closeBotSettingsBtn"
                     text: "完成"
                     primary: true
-                    implicitHeight: 36
+                    compact: true
+                    pill: true
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
                     onClicked: botSettingsPopup.close()
                 }
             }
