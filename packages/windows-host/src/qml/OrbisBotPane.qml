@@ -51,12 +51,16 @@ Item {
     readonly property string liveAvatarId: snapshot.avatarId || "mochi"
     readonly property string liveHomeDir: snapshot.homeDir || ""
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
+    readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
+    readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
+    readonly property bool liveDocsReady: snapshot.soul !== undefined || snapshot.memory !== undefined
     readonly property string liveModelId: snapshot.modelId ? String(snapshot.modelId) : ""
     readonly property string liveModelLabel: snapshot.modelLabel ? String(snapshot.modelLabel) : ""
     readonly property bool liveModelReady: snapshot.modelReady !== false
     readonly property string liveThinkingLevel: snapshot.thinkingLevel ? String(snapshot.thinkingLevel) : "medium"
     readonly property var availableModels: snapshot.availableModels || []
 
+    property string loadedBotId: ""
     property int loadedRevision: -1
 
     readonly property int runningCount: {
@@ -123,13 +127,16 @@ Item {
 
     function syncFromSnapshot() {
         const rev = snapshot.revision !== undefined ? Number(snapshot.revision) : -1
-        if (rev < 0 || rev === loadedRevision) return
+        const bid = liveBotId
+        if (rev < 0) return
+        if (rev === loadedRevision && bid === loadedBotId) return
+        loadedBotId = bid
         loadedRevision = rev
     }
 
     function savePatch(patch) {
         if (busyWrite || loadedRevision < 0) return
-        const payload = { expectedRevision: loadedRevision }
+        const payload = { botId: liveBotId, expectedRevision: loadedRevision }
         const keys = Object.keys(patch)
         for (let i = 0; i < keys.length; ++i) {
             payload[keys[i]] = patch[keys[i]]
@@ -563,26 +570,15 @@ Item {
                                 elide: Text.ElideRight
                             }
                         }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: Theme.hairline
-                        opacity: 0.65
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 12
 
                         Row {
+                            Layout.alignment: Qt.AlignVCenter
                             spacing: 8
                             height: 32
                             Label {
                                 anchors.verticalCenter: parent.verticalCenter
-                                text: "启用 Bot"
-                                color: Theme.ink
+                                text: "启用"
+                                color: Theme.inkMuted
                                 font.pixelSize: Theme.label
                                 font.weight: Font.Medium
                             }
@@ -591,30 +587,17 @@ Item {
                                 objectName: "toggleBotEnabledBtn"
                                 powered: root.liveEnabled
                                 enabled: !root.busyWrite && root.loadedRevision >= 0
-                                Accessible.name: "启用 Bot"
+                                Accessible.name: "启用 " + root.liveName
                                 onClicked: root.savePatch({ enabled: !root.liveEnabled })
                             }
                         }
+                    }
 
-                        Row {
-                            spacing: 8
-                            height: 32
-                            Label {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: "低风险自动审批"
-                                color: Theme.ink
-                                font.pixelSize: Theme.label
-                                font.weight: Font.Medium
-                            }
-                            AgentLatch {
-                                anchors.verticalCenter: parent.verticalCenter
-                                objectName: "botDelegationPill"
-                                powered: root.liveDelegation
-                                enabled: !root.busyWrite && root.loadedRevision >= 0
-                                Accessible.name: "低风险自动审批"
-                                onClicked: root.savePatch({ allowApprovalDelegation: !root.liveDelegation })
-                            }
-                        }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: Theme.hairline
+                        opacity: 0.65
                     }
 
                     ColumnLayout {
@@ -725,6 +708,42 @@ Item {
                         spacing: 8
 
                         ActionButton {
+                            objectName: "openBotDocsBtn"
+                            text: "准则与记忆"
+                            symbol: "description"
+                            compact: true
+                            pill: true
+                            implicitHeight: 32
+                            font.pixelSize: Theme.caption
+                            enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
+                            onClicked: botDocsPopup.openEditor()
+                        }
+
+                        ActionButton {
+                            objectName: "openBotSettingsBtn"
+                            text: "Bot 设置"
+                            symbol: "tune"
+                            compact: true
+                            pill: true
+                            implicitHeight: 32
+                            font.pixelSize: Theme.caption
+                            enabled: root.loadedRevision >= 0
+                            onClicked: botSettingsPopup.open()
+                        }
+
+                        ActionButton {
+                            objectName: "resetBotBtn"
+                            text: "新对话"
+                            symbol: "chat_bubble"
+                            compact: true
+                            pill: true
+                            implicitHeight: 32
+                            font.pixelSize: Theme.caption
+                            enabled: !root.busyWrite && root.loadedRevision >= 0
+                            onClicked: confirmResetPopup.open()
+                        }
+
+                        ActionButton {
                             objectName: "refreshBotBtn"
                             text: "刷新"
                             symbol: "refresh"
@@ -735,52 +754,6 @@ Item {
                             enabled: root.controller && root.controller.bridgeReady && !root.reading
                             loading: root.reading
                             onClicked: root.controller.loadBot()
-                        }
-
-                        ActionButton {
-                            objectName: "openBotDirBtn"
-                            text: "目录"
-                            symbol: "folder"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: root.liveHomeDir.length > 0
-                            onClicked: root.controller.openBotPath(root.liveHomeDir)
-                        }
-
-                        ActionButton {
-                            objectName: "resetBotBtn"
-                            text: "新对话"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            onClicked: confirmResetPopup.open()
-                        }
-
-                        ActionButton {
-                            text: "更换头像"
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            onClicked: avatarPickerPopup.open()
-                        }
-
-                        ActionButton {
-                            objectName: "deleteBotBtn"
-                            visible: !root.liveIsDefault
-                            text: "删除"
-                            danger: true
-                            compact: true
-                            pill: true
-                            implicitHeight: 32
-                            font.pixelSize: Theme.caption
-                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                            onClicked: confirmDeleteBotPopup.open()
                         }
                     }
                 }
@@ -2008,6 +1981,623 @@ Item {
                         if (root.controller) root.controller.deleteBot(root.liveBotId)
                         confirmDeleteBotPopup.close()
                     }
+                }
+            }
+        }
+    }
+
+    // ─── Per-Bot SOUL.md & MEMORY.md Workbench Popup ─────────────────────────
+    Popup {
+        id: botDocsPopup
+        objectName: "botDocsPopup"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: parent ? Math.min(parent.width - 80, 740) : 740
+        padding: 22
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        property int activeDocTab: 0
+        property string draftSoul: ""
+        property string draftMemory: ""
+        property string savedSoul: ""
+        property string savedMemory: ""
+        property string loadedBotId: ""
+        property int loadedRevision: -1
+        readonly property bool docsDirty: loadedRevision >= 0 && (draftSoul !== savedSoul || draftMemory !== savedMemory)
+        readonly property string homeDir: root.liveHomeDir
+
+        function syncFromSnapshot(forceReset) {
+            const rev = root.loadedRevision
+            const bid = root.liveBotId
+            if (rev < 0 || !bid) return
+            if (!forceReset && !root.liveDocsReady) return
+            const botSwitched = loadedBotId.length > 0 && loadedBotId !== bid
+            const nextSoul = root.snapshot.soul || ""
+            const nextMemory = root.snapshot.memory || ""
+            if (forceReset || botSwitched || loadedRevision < 0 || !docsDirty) {
+                draftSoul = nextSoul
+                draftMemory = nextMemory
+            }
+            savedSoul = nextSoul
+            savedMemory = nextMemory
+            loadedBotId = bid
+            loadedRevision = rev
+        }
+
+        function openEditor() {
+            syncFromSnapshot(true)
+            open()
+        }
+
+        function saveDocs() {
+            if (root.busyWrite || root.loadedRevision < 0 || !docsDirty || !root.controller) return
+            root.controller.saveBot({
+                botId: loadedBotId || root.liveBotId,
+                expectedRevision: root.loadedRevision,
+                soul: draftSoul,
+                memory: draftMemory
+            })
+        }
+
+        function discardDocs() {
+            draftSoul = savedSoul
+            draftMemory = savedMemory
+        }
+
+        Connections {
+            target: root.controller
+            function onHostBotChanged() {
+                if (botDocsPopup.visible || botDocsPopup.loadedRevision >= 0) {
+                    botDocsPopup.syncFromSnapshot(false)
+                }
+            }
+        }
+
+        Shortcut {
+            sequences: [StandardKey.Save]
+            enabled: botDocsPopup.visible && botDocsPopup.docsDirty && !root.busyWrite
+            onActivated: botDocsPopup.saveDocs()
+        }
+
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; floatsOverModal: true
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 14
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                OrbisBotAvatar {
+                    Layout.preferredWidth: 38
+                    Layout.preferredHeight: 38
+                    avatarId: root.liveAvatarId
+                    status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
+                    showStatusDot: false
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 2
+
+                    Label {
+                        objectName: "botDocsTitleLabel"
+                        Layout.fillWidth: true
+                        text: root.liveName + " · 准则与记忆"
+                        color: Theme.ink
+                        font.pixelSize: Theme.title
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        objectName: "botDocsHomeDirLabel"
+                        Layout.fillWidth: true
+                        text: (root.liveIsDefault ? "主 Bot 独立目录 · " : "项目 Bot 独立目录 · ") + root.shortPath(botDocsPopup.homeDir)
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        elide: Text.ElideMiddle
+                    }
+                }
+
+                ActionButton {
+                    objectName: "openBotDocsHomeDirBtn"
+                    text: "目录"
+                    symbol: "folder"
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
+                    enabled: botDocsPopup.homeDir.length > 0 && root.controller !== null
+                    onClicked: root.controller.openBotPath(botDocsPopup.homeDir)
+                }
+
+                ActionButton {
+                    objectName: "openDocExternalBtn"
+                    text: "外部打开"
+                    symbol: "open_in_new"
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
+                    enabled: botDocsPopup.homeDir.length > 0 && root.controller !== null
+                    onClicked: {
+                        const fileName = botDocsPopup.activeDocTab === 0 ? "SOUL.md" : "MEMORY.md"
+                        root.controller.openBotPath(botDocsPopup.homeDir + "/" + fileName)
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                Item {
+                    Layout.preferredHeight: 44
+                    Layout.preferredWidth: popupDocTabRow.implicitWidth + 20
+                    Surface {
+                        anchors.fill: parent
+                        cornerRadius: 18
+                        inset: true
+                        margin: 5
+                        shadowScale: 0.4
+                    }
+                    RowLayout {
+                        id: popupDocTabRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        Repeater {
+                            model: [
+                                { idx: 0, id: "soul", label: "行事准则 SOUL.md", dirty: botDocsPopup.draftSoul !== botDocsPopup.savedSoul },
+                                { idx: 1, id: "memory", label: "长期记忆 MEMORY.md", dirty: botDocsPopup.draftMemory !== botDocsPopup.savedMemory }
+                            ]
+                            delegate: AbstractButton {
+                                required property var modelData
+                                readonly property bool selected: botDocsPopup.activeDocTab === modelData.idx
+                                objectName: "botDocTab_" + modelData.id
+                                implicitHeight: 30
+                                implicitWidth: popupDocPillRow.implicitWidth + 24
+                                padding: 0
+                                hoverEnabled: true
+                                onClicked: botDocsPopup.activeDocTab = modelData.idx
+                                background: Rectangle {
+                                    radius: 15
+                                    color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
+                                    border.width: selected ? 1 : 0
+                                    border.color: selected ? Qt.alpha(Theme.hairline, 0.8) : "transparent"
+                                }
+                                contentItem: Item {
+                                    Row {
+                                        id: popupDocPillRow
+                                        anchors.centerIn: parent
+                                        spacing: 6
+                                        Label {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: modelData.label
+                                            color: selected ? Theme.accent : Theme.inkMuted
+                                            font.pixelSize: Theme.label
+                                            font.weight: selected ? Font.DemiBold : Font.Medium
+                                        }
+                                        Rectangle {
+                                            visible: modelData.dirty
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 6
+                                            height: 6
+                                            radius: 3
+                                            color: Theme.warning
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Label {
+                    text: (botDocsPopup.activeDocTab === 0 ? botDocsPopup.draftSoul.length : botDocsPopup.draftMemory.length) + " 字符"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    font.features: ({ "tnum": 1 })
+                }
+            }
+
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 360
+                currentIndex: botDocsPopup.activeDocTab
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -8
+                        margin: 8
+                        cornerRadius: Theme.radiusMd
+                        inset: true
+                        focused: popupSoulEditor.activeFocus
+                    }
+                    TextArea {
+                        id: popupSoulEditor
+                        objectName: "botSoulEditor"
+                        text: botDocsPopup.draftSoul
+                        onTextChanged: if (text !== botDocsPopup.draftSoul) botDocsPopup.draftSoul = text
+                        wrapMode: TextArea.Wrap
+                        selectByMouse: true
+                        leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        background: null
+                        placeholderText: "SOUL.md"
+                        placeholderTextColor: Theme.inkFaint
+                    }
+                }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -8
+                        margin: 8
+                        cornerRadius: Theme.radiusMd
+                        inset: true
+                        focused: popupMemoryEditor.activeFocus
+                    }
+                    TextArea {
+                        id: popupMemoryEditor
+                        objectName: "botMemoryEditor"
+                        text: botDocsPopup.draftMemory
+                        onTextChanged: if (text !== botDocsPopup.draftMemory) botDocsPopup.draftMemory = text
+                        wrapMode: TextArea.Wrap
+                        selectByMouse: true
+                        leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        background: null
+                        placeholderText: "MEMORY.md"
+                        placeholderTextColor: Theme.inkFaint
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                StatusDot {
+                    color: botDocsPopup.docsDirty ? Theme.warning : Theme.success
+                    idle: !botDocsPopup.docsDirty
+                }
+                Label {
+                    text: botDocsPopup.docsDirty ? "未保存" : "已同步"
+                    color: botDocsPopup.docsDirty ? Theme.warning : Theme.inkMuted
+                    font.pixelSize: Theme.label
+                }
+
+                Item { Layout.fillWidth: true }
+
+                ActionButton {
+                    objectName: "discardBotDocsBtn"
+                    visible: botDocsPopup.docsDirty
+                    text: "放弃更改"
+                    implicitHeight: 38
+                    enabled: !root.busyWrite
+                    onClicked: botDocsPopup.discardDocs()
+                }
+
+                ActionButton {
+                    objectName: "closeBotDocsBtn"
+                    text: "关闭"
+                    implicitHeight: 38
+                    onClicked: botDocsPopup.close()
+                }
+
+                ActionButton {
+                    objectName: "saveBotBtn"
+                    text: "保存文档"
+                    primary: true
+                    implicitHeight: 38
+                    enabled: !root.busyWrite && root.loadedRevision >= 0 && botDocsPopup.docsDirty
+                    loading: root.busyWrite
+                    onClicked: botDocsPopup.saveDocs()
+                }
+            }
+        }
+    }
+
+    // ─── Per-Bot Behavior & Lifecycle Settings Popup ─────────────────────────
+    Popup {
+        id: botSettingsPopup
+        objectName: "botSettingsPopup"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: parent ? Math.min(parent.width - 80, 520) : 520
+        padding: 22
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; floatsOverModal: true
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 16
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 12
+
+                OrbisBotAvatar {
+                    Layout.preferredWidth: 40
+                    Layout.preferredHeight: 40
+                    avatarId: root.liveAvatarId
+                    status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
+                    showStatusDot: false
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 2
+
+                    Label {
+                        objectName: "botSettingsTitleLabel"
+                        Layout.fillWidth: true
+                        text: root.liveName + " · Bot 设置"
+                        color: Theme.ink
+                        font.pixelSize: Theme.title
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: root.shortPath(root.liveHomeDir)
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        elide: Text.ElideMiddle
+                    }
+                }
+
+                ActionButton {
+                    objectName: "openBotDirBtn"
+                    text: "目录"
+                    symbol: "folder"
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
+                    enabled: root.liveHomeDir.length > 0 && root.controller !== null
+                    onClicked: root.controller.openBotPath(root.liveHomeDir)
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Theme.hairline
+                opacity: 0.65
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Label {
+                        text: "低风险自动审批"
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        font.weight: Font.Medium
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: "允许该 Bot 自动放行只读与低风险工具调用"
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                AgentLatch {
+                    objectName: "toggleBotDelegationBtn"
+                    powered: root.liveDelegation
+                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                    Accessible.name: "低风险自动审批"
+                    onClicked: root.savePatch({ allowApprovalDelegation: !root.liveDelegation })
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 14
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+
+                        Label {
+                            text: "定时巡检"
+                            color: Theme.ink
+                            font.pixelSize: Theme.body
+                            font.weight: Font.Medium
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: "按固定间隔自动检查关联工作区与待处理任务"
+                            color: Theme.inkMuted
+                            font.pixelSize: Theme.caption
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+
+                    AgentLatch {
+                        objectName: "toggleBotLookAroundBtn"
+                        powered: root.liveLookAroundEnabled
+                        enabled: !root.busyWrite && root.loadedRevision >= 0
+                        Accessible.name: "定时巡检"
+                        onClicked: root.savePatch({ lookAroundEnabled: !root.liveLookAroundEnabled })
+                    }
+                }
+
+                RowLayout {
+                    visible: root.liveLookAroundEnabled
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        text: "巡检间隔"
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        font.weight: Font.Medium
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    Item {
+                        Layout.preferredHeight: 40
+                        Layout.preferredWidth: botLookIntervalRow.implicitWidth + 16
+                        Surface {
+                            anchors.fill: parent
+                            cornerRadius: 16
+                            inset: true
+                            margin: 4
+                            shadowScale: 0.4
+                        }
+                        RowLayout {
+                            id: botLookIntervalRow
+                            anchors.centerIn: parent
+                            spacing: 4
+                            Repeater {
+                                model: [
+                                    { mins: 60, label: "1 小时" },
+                                    { mins: 120, label: "2 小时" },
+                                    { mins: 240, label: "4 小时" }
+                                ]
+                                delegate: AbstractButton {
+                                    required property var modelData
+                                    readonly property bool selected: root.liveLookAroundInterval === modelData.mins
+                                    objectName: "botLookInterval_" + modelData.mins
+                                    implicitHeight: 28
+                                    implicitWidth: botIvLbl.implicitWidth + 20
+                                    padding: 0
+                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    hoverEnabled: true
+                                    onClicked: if (!selected) root.savePatch({ lookAroundIntervalMinutes: modelData.mins })
+                                    background: Rectangle {
+                                        radius: 14
+                                        color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
+                                    }
+                                    contentItem: Label {
+                                        id: botIvLbl
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                        text: modelData.label
+                                        color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    text: "形象头像"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.Medium
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Repeater {
+                        model: root.avatarCatalog
+                        delegate: AbstractButton {
+                            required property var modelData
+                            readonly property bool chosen: root.liveAvatarId === modelData.id
+                            objectName: "botSettingsAvatar_" + modelData.id
+                            Layout.fillWidth: true
+                            implicitHeight: 52
+                            padding: 0
+                            hoverEnabled: true
+                            enabled: !root.busyWrite && root.loadedRevision >= 0
+                            Accessible.name: modelData.label
+                            onClicked: if (!chosen) root.savePatch({ avatarId: modelData.id })
+                            background: Rectangle {
+                                radius: Theme.radiusSm
+                                color: parent.chosen ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : "transparent")
+                                border.width: parent.chosen ? 1.5 : 1
+                                border.color: parent.chosen ? Qt.alpha(Theme.accent, 0.5) : (parent.hovered ? Theme.hairline : "transparent")
+                            }
+                            contentItem: Item {
+                                OrbisBotAvatar {
+                                    anchors.centerIn: parent
+                                    width: 38
+                                    height: 38
+                                    avatarId: modelData.id
+                                    status: "idle"
+                                    showStatusDot: false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: Theme.hairline
+                opacity: 0.65
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+
+                ActionButton {
+                    objectName: "deleteBotBtn"
+                    visible: !root.liveIsDefault
+                    text: "删除此 Bot"
+                    danger: true
+                    implicitHeight: 36
+                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                    onClicked: {
+                        botSettingsPopup.close()
+                        confirmDeleteBotPopup.open()
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                ActionButton {
+                    objectName: "closeBotSettingsBtn"
+                    text: "完成"
+                    primary: true
+                    implicitHeight: 36
+                    onClicked: botSettingsPopup.close()
                 }
             }
         }

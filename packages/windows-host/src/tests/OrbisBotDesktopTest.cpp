@@ -135,16 +135,25 @@ private slots:
         QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"), "v1 spawnMode and agentKind must be absent from hostBot snapshot");
         QCOMPARE(controller.hostBot().value("autoTidyUp").toBool(), true);
 
-        auto *delegationPill = findVisualItem(botPane, "botDelegationPill");
-        QVERIFY2(delegationPill && delegationPill->isVisible(), "Transparent delegation pill must be visible on header");
+        auto *openDocsOnBotBtn = findVisualItem(botPane, "openBotDocsBtn");
+        auto *openSettingsOnBotBtn = findVisualItem(botPane, "openBotSettingsBtn");
+        QVERIFY2(openDocsOnBotBtn && openDocsOnBotBtn->isVisible(), "Per-bot SOUL.md / MEMORY.md button must be on Bot header");
+        QVERIFY2(openSettingsOnBotBtn && openSettingsOnBotBtn->isVisible(), "Per-bot settings button must be on Bot header");
 
-        // 2. Switch to Settings page (page 3): verify delegation, look-around, and deeper 准则与记忆 modal editor
+        // 2. Switch to Settings page (page 3): verify per-bot items are NOT on Host Settings page
         auto *settingsNavBtn = findVisualItem(window->contentItem(), "page-button-3");
         QVERIFY2(settingsNavBtn && settingsNavBtn->isVisible(), "Sidebar button page-button-3 ('设置') must be visible");
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           settingsNavBtn->mapToScene(settingsNavBtn->boundingRect().center()).toPoint());
         QTRY_COMPARE(window->property("page").toInt(), 3);
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 10000);
+
+        QVERIFY2(findVisualItem(window->contentItem(), "openBotDocsBtn") == nullptr,
+                 "Per-bot SOUL/MEMORY button must not appear on Host Settings page");
+        QVERIFY2(findVisualItem(window->contentItem(), "toggleBotDelegationBtn") == nullptr,
+                 "Per-bot delegation switch must not appear on Host Settings page");
+        QVERIFY2(findVisualItem(window->contentItem(), "toggleBotLookAroundBtn") == nullptr,
+                 "Per-bot look-around switch must not appear on Host Settings page");
 
         // Verify single Gemini MCP toggle switch, live bridge round-trip, URL display & copy feedback
         auto *geminiToggleBtn = findVisualItem(window->contentItem(), "toggleGeminiMcpBtn");
@@ -182,10 +191,47 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
         QTRY_VERIFY(!geminiUrlField->isVisible());
 
-        auto *delegationBtn = findVisualItem(window->contentItem(), "toggleBotDelegationBtn");
-        auto *lookAroundBtn = findVisualItem(window->contentItem(), "toggleBotLookAroundBtn");
-        auto *openDocsBtn = findVisualItem(window->contentItem(), "openBotDocsBtn");
-        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDocsBtn && openDocsBtn->isVisible());
+        // 1c. Verify Settings (3) and Diagnostics (4) are not flattened into the main sidebar list,
+        // and Diagnostics is reachable one level deeper from Settings with a back button returning to Settings.
+        const QVariantList sidebarOrder = window->property("sidebarPageOrder").toList();
+        QVERIFY2(!sidebarOrder.contains(QVariant(3)) && !sidebarOrder.contains(QVariant(4)),
+                 "Settings (3) and Diagnostics (4) must not be flattened in sidebarPageOrder");
+        auto *diagEntryBtn = findVisualItem(window->contentItem(), "page-button-4");
+        QVERIFY2(diagEntryBtn && diagEntryBtn->isVisible(), "Diagnostics entry button inside Settings must be visible");
+        QVERIFY(QMetaObject::invokeMethod(diagEntryBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 4);
+        QVERIFY2(settingsNavBtn->property("active").toBool(), "Footer settings button should stay active on Diagnostics sub-page");
+        auto *diagBackBtn = findVisualItem(window->contentItem(), "diagnosticsBackButton");
+        QVERIFY2(diagBackBtn && diagBackBtn->isVisible(), "Back button to Settings must be visible on Diagnostics page");
+        QVERIFY(QMetaObject::invokeMethod(diagBackBtn, "clicked"));
+        QTRY_COMPARE(window->property("page").toInt(), 3);
+
+        // Return to Bot page (page 7) to test per-bot Settings & per-bot SOUL.md / MEMORY.md across multiple bots
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
+                                 && botPane->isVisible()
+                                 && botPane->property("loadedRevision").toInt() >= 0
+                                 && !controller.busy(), 10000);
+
+        openSettingsOnBotBtn = findVisualItem(botPane, "openBotSettingsBtn");
+        openDocsOnBotBtn = findVisualItem(botPane, "openBotDocsBtn");
+        QVERIFY(openSettingsOnBotBtn && openDocsOnBotBtn);
+
+        // Open per-bot settings popup on default Bot: exercise delegation & look-around interval
+        QVERIFY(QMetaObject::invokeMethod(openSettingsOnBotBtn, "clicked"));
+        auto *botSettingsPopup = botPane->findChild<QObject *>("botSettingsPopup");
+        QVERIFY(botSettingsPopup);
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
+
+        auto *settingsPopupContent = botSettingsPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsPopupContent);
+        auto *delegationBtn = findVisualItem(settingsPopupContent, "toggleBotDelegationBtn");
+        auto *lookAroundBtn = findVisualItem(settingsPopupContent, "toggleBotLookAroundBtn");
+        auto *openDirBtn = findVisualItem(settingsPopupContent, "openBotDirBtn");
+        auto *closeBotSettingsBtn = findVisualItem(settingsPopupContent, "closeBotSettingsBtn");
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && closeBotSettingsBtn);
 
         {
             const int r2 = controller.hostBot().value("revision", -1).toInt();
@@ -202,7 +248,7 @@ private slots:
         }
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), true);
 
-        auto *iv60Btn = findVisualItem(window->contentItem(), "botLookInterval_60");
+        auto *iv60Btn = findVisualItem(settingsPopupContent, "botLookInterval_60");
         QVERIFY(iv60Btn && iv60Btn->isVisible());
         {
             const int r6 = controller.hostBot().value("revision", -1).toInt();
@@ -211,34 +257,23 @@ private slots:
         }
         QCOMPARE(controller.hostBot().value("lookAroundIntervalMinutes").toInt(), 60);
 
-        // 1c. Verify Settings (3) and Diagnostics (4) are not flattened into the main sidebar list,
-        // and Diagnostics is reachable one level deeper from Settings with a back button returning to Settings.
-        const QVariantList sidebarOrder = window->property("sidebarPageOrder").toList();
-        QVERIFY2(!sidebarOrder.contains(QVariant(3)) && !sidebarOrder.contains(QVariant(4)),
-                 "Settings (3) and Diagnostics (4) must not be flattened in sidebarPageOrder");
-        auto *diagEntryBtn = findVisualItem(window->contentItem(), "page-button-4");
-        QVERIFY2(diagEntryBtn && diagEntryBtn->isVisible(), "Diagnostics entry button inside Settings must be visible");
-        QVERIFY(QMetaObject::invokeMethod(diagEntryBtn, "clicked"));
-        QTRY_COMPARE(window->property("page").toInt(), 4);
-        QVERIFY2(settingsNavBtn->property("active").toBool(), "Footer settings button should stay active on Diagnostics sub-page");
-        auto *diagBackBtn = findVisualItem(window->contentItem(), "diagnosticsBackButton");
-        QVERIFY2(diagBackBtn && diagBackBtn->isVisible(), "Back button to Settings must be visible on Diagnostics page");
-        QVERIFY(QMetaObject::invokeMethod(diagBackBtn, "clicked"));
-        QTRY_COMPARE(window->property("page").toInt(), 3);
+        QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
+        QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
 
-        // Open 准则与记忆 modal workbench from Settings page, edit SOUL.md & MEMORY.md, and Save
-        QVERIFY(QMetaObject::invokeMethod(openDocsBtn, "clicked"));
-        auto *docsPopup = window->findChild<QObject *>("botDocsPopup");
+        // Open 准则与记忆 modal workbench on default Bot, edit SOUL.md & MEMORY.md, and Save
+        QVERIFY(QMetaObject::invokeMethod(openDocsOnBotBtn, "clicked"));
+        auto *docsPopup = botPane->findChild<QObject *>("botDocsPopup");
         QVERIFY(docsPopup);
         QTRY_VERIFY(docsPopup->property("visible").toBool());
 
         auto *docsContent = docsPopup->property("contentItem").value<QQuickItem *>();
         QVERIFY(docsContent);
+        auto *docsTitleLabel = findVisualItem(docsContent, "botDocsTitleLabel");
         auto *soulEditor = findVisualItem(docsContent, "botSoulEditor");
         auto *memoryEditor = findVisualItem(docsContent, "botMemoryEditor");
         auto *saveBtn = findVisualItem(docsContent, "saveBotBtn");
         auto *closeDocsBtn = findVisualItem(docsContent, "closeBotDocsBtn");
-        QVERIFY(soulEditor && memoryEditor && saveBtn && closeDocsBtn);
+        QVERIFY(docsTitleLabel && soulEditor && memoryEditor && saveBtn && closeDocsBtn);
 
         const QString customSoul = "## 角色定位\n- 你是这台电脑的常驻工程总管，负责把手机端指令拆解并派发给合适的项目会话。\n\n## 派发原则\n- 先分析根因，再在独立 Git Worktree 执行修改并附带验证摘要。\n- 遇到破坏性命令或外部发布动作必须先向用户确认。";
         const QString customMem = "## 跨项目长期记忆\n- 主力仓库：/Volumes/WD1TB/Orbis/orbis\n- 偏好语言：简体中文\n- 本地覆盖安装不保留历史备份";
@@ -248,7 +283,7 @@ private slots:
         QVERIFY(saveBtn->isEnabled());
         if (!shotDir.isEmpty()) {
             QTest::qWait(250);
-            QVERIFY(window->grabWindow().save(shotDir + "/desktop-04-settings-bot-docs.png"));
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-04-bot-docs.png"));
         }
 
         const int revBeforeSave = controller.hostBot().value("revision", -1).toInt();
@@ -260,22 +295,65 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(closeDocsBtn, "clicked"));
         QTRY_VERIFY(!docsPopup->property("visible").toBool());
 
-        // Verify real SOUL.md and MEMORY.md persisted on disk inside stateDir/bot/
+        // Verify real SOUL.md and MEMORY.md persisted on disk inside stateDir/bot/home/
         QFile soulFile(stateDir + "/bot/home/SOUL.md");
         QFile memFile(stateDir + "/bot/home/MEMORY.md");
         QVERIFY(soulFile.open(QIODevice::ReadOnly));
         QVERIFY(memFile.open(QIODevice::ReadOnly));
         QVERIFY(QString::fromUtf8(soulFile.readAll()).contains("先分析根因"));
         QVERIFY(QString::fromUtf8(memFile.readAll()).contains("简体中文"));
+        soulFile.close();
+        memFile.close();
 
-        // Return to Bot page (page 7)
-        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
-                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
-        QTRY_COMPARE(window->property("page").toInt(), 7);
-        QTRY_VERIFY_WITH_TIMEOUT((botPane = findVisualItem(window->contentItem(), "orbisBotPane")) != nullptr
-                                 && botPane->isVisible()
-                                 && botPane->property("loadedRevision").toInt() >= 0
-                                 && !controller.busy(), 10000);
+        // 2b. Create a second project-scoped Bot and verify independent per-Bot SOUL.md / MEMORY.md & switching
+        const QString projRelayDir = temp.filePath("proj-relay");
+        QDir().mkpath(projRelayDir);
+        controller.createBot(QStringLiteral("Relay 运维"), QString(), QString(), QString(),
+                             QStringLiteral("rocket"), QVariantList{projRelayDir});
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() != QStringLiteral("default") && !controller.busy(), 10000);
+        const QString secondBotId = controller.selectedBotId();
+        const QString secondBotHome = controller.hostBot().value("homeDir").toString();
+        QVERIFY(!secondBotHome.isEmpty() && secondBotHome != stateDir + "/bot/home");
+        QTRY_VERIFY(botPane->property("liveDocsReady").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(openDocsOnBotBtn, "clicked"));
+        QTRY_VERIFY(docsPopup->property("visible").toBool());
+        QVERIFY(docsTitleLabel->property("text").toString().contains("Relay 运维"));
+        QVERIFY(!memoryEditor->property("text").toString().contains("跨项目长期记忆"));
+
+        const QString relaySoul = "## Relay 专属准则\n- 仅负责 Relay 节点监控与证书巡检。";
+        const QString relayMem = "## Relay 记忆\n- 生产端口 443，健康检查 /healthz";
+        soulEditor->setProperty("text", relaySoul);
+        memoryEditor->setProperty("text", relayMem);
+        QTRY_VERIFY(docsPopup->property("docsDirty").toBool());
+
+        const int secondRevBeforeSave = controller.hostBot().value("revision", -1).toInt();
+        QVERIFY(QMetaObject::invokeMethod(saveBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > secondRevBeforeSave && !controller.busy(), 10000);
+        QTRY_VERIFY(!docsPopup->property("docsDirty").toBool());
+        QVERIFY(QMetaObject::invokeMethod(closeDocsBtn, "clicked"));
+        QTRY_VERIFY(!docsPopup->property("visible").toBool());
+
+        QFile secondSoulFile(secondBotHome + "/SOUL.md");
+        QFile secondMemFile(secondBotHome + "/MEMORY.md");
+        QVERIFY(secondSoulFile.open(QIODevice::ReadOnly));
+        QVERIFY(secondMemFile.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(secondSoulFile.readAll()).contains("Relay 专属准则"));
+        QVERIFY(QString::fromUtf8(secondMemFile.readAll()).contains("健康检查 /healthz"));
+
+        // Switch back to default Bot via left roster chip and confirm default Bot's SOUL/MEMORY are intact
+        auto *defaultChip = findVisualItem(botPane, "botChip_default");
+        QVERIFY(defaultChip && defaultChip->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(defaultChip, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("default")
+                                 && !controller.busy()
+                                 && botPane->property("liveDocsReady").toBool(), 10000);
+        QVERIFY(QMetaObject::invokeMethod(openDocsOnBotBtn, "clicked"));
+        QTRY_VERIFY(docsPopup->property("visible").toBool());
+        QVERIFY(soulEditor->property("text").toString().contains("先分析根因"));
+        QVERIFY(memoryEditor->property("text").toString().contains("跨项目长期记忆"));
+        QVERIFY(QMetaObject::invokeMethod(closeDocsBtn, "clicked"));
+        QTRY_VERIFY(!docsPopup->property("visible").toBool());
 
         // 3. Exercise "开启新对话" -> F5 confirmation dialog -> confirm -> real bot.reset
         auto *resetBtn = findVisualItem(botPane, "resetBotBtn");
