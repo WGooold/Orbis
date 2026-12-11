@@ -177,8 +177,9 @@ func sessionDirectories(_ sessions: [SessionSummary], query: String, kind: Strin
                         title: (SessionSummary) -> String) -> [SessionDirectory] {
     let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
     let visible = sessions.filter { session in
-        (session.archived == true) == archived && (kind == nil || session.agentKind == kind) &&
-        (term.isEmpty || session.cwd.localizedCaseInsensitiveContains(term) || title(session).localizedCaseInsensitiveContains(term))
+        let effectiveKind = session.agentKind ?? inferredCatalogAgentKind(session.sessionId) ?? "pi"
+        return (session.archived == true) == archived && (kind == nil || effectiveKind == kind) &&
+            (term.isEmpty || session.cwd.localizedCaseInsensitiveContains(term) || title(session).localizedCaseInsensitiveContains(term))
     }
     return Dictionary(grouping: visible, by: \.cwd).map { path, sessions in
         SessionDirectory(path: path, sessions: sessions.sorted { lhs, rhs in
@@ -1504,14 +1505,31 @@ actor SessionDirectoryCatalogWorker {
 
     func resolve(sessions: [SessionSummary], runtimes: [RuntimeSummary], messages: [String: [ChatMessage]],
                  archived: [String: Bool], kimiCodeSupported: Bool = false, kimiCodeDesktopSupported: Bool = false, unifiedCodex: Bool = false) -> SessionDirectoryCatalog {
-        let sessions = sessions.filter { row in
+        let normalized = sessions.map { $0.withInferredAgentKind() }
+        let shadowIndex = buildUnifiedCodexShadowIndex(normalized)
+        let onlineDirectoryIds = Set(runtimes.compactMap { unifiedCodex ? $0.directorySessionId : $0.sessionId })
+        let supersededWireIds = Set(runtimes.compactMap { rt -> String? in
+            guard let catalogId = rt.codexCatalogId, let wireId = rt.sessionId, wireId != catalogId else { return nil }
+            return wireId
+        })
+        let sessions = normalized.filter { row in
             guard supportsKimiCode(kind: row.agentKind, id: row.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return false }
+            if supersededWireIds.contains(row.sessionId) && row.isUnverifiedRuntimeStub { return false }
+            if isPhantomCodexStub(row, shadowIndex: shadowIndex, onlineDirectoryIds: onlineDirectoryIds) { return false }
             if ["codex", "codexDesktop"].contains(row.agentKind ?? "") || row.sessionId.hasPrefix("codex-history:") {
                 return row.sessionId.hasPrefix("codex-history:") == unifiedCodex
             }
             return true
         }
-        let bySession = Dictionary(runtimes.compactMap { runtime in (unifiedCodex ? runtime.directorySessionId : runtime.sessionId).map { ($0, runtime) } },
+        let admittedRuntimes = runtimes.filter { runtime in
+            guard let dirId = unifiedCodex ? runtime.directorySessionId : runtime.sessionId else { return false }
+            let runtimeKind = runtime.agentKind ?? AgentCatalog.runtimeAgentKind(runtime.runtimeId)
+            if ["codex", "codexDesktop"].contains(runtimeKind ?? "") || dirId.hasPrefix("codex-history:") {
+                return dirId.hasPrefix("codex-history:") == unifiedCodex
+            }
+            return true
+        }
+        let bySession = Dictionary(admittedRuntimes.compactMap { runtime in (unifiedCodex ? runtime.directorySessionId : runtime.sessionId).map { ($0, runtime) } },
                                    uniquingKeysWith: { first, _ in first })
         let sameSessions = source == sessions
         if !sameSessions { sessionIndex = Dictionary(sessions.map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first }) }
@@ -1579,7 +1597,8 @@ actor SessionDirectoryWorker {
         if let previous, previous.filter == filter { return previous }
         beforeResolve?()
         let admitted = catalog.sessions.filter { session in
-            session.agentKind.map { filter.enabledAgentKinds?.contains($0) != false } ?? true
+            let effectiveKind = session.agentKind ?? inferredCatalogAgentKind(session.sessionId) ?? "pi"
+            return filter.enabledAgentKinds?.contains(effectiveKind) != false
         }
         let options = sessionProviderOptions(admitted, kind: filter.kind ?? "codex", current: filter.currentProvider,
             knownProviders: knownProviders, hasUnknown: hasUnknown)

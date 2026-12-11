@@ -159,7 +159,7 @@ internal fun RemoteState.reconcileSessionTitleCache(previous: RemoteState? = nul
                 if (runtime !== previous.runtimes[runtime.runtimeId] ||
                     conversations[runtime.runtimeId] !== previous.conversations[runtime.runtimeId]) {
                     runtime.directorySessionId?.let(candidates::add)
-                    runtime.sessionId?.takeIf(sessions::containsKey)?.let(candidates::add)
+                    runtime.sessionId?.takeIf { sessions[it]?.agentKind != null }?.let(candidates::add)
                 }
             }
         }
@@ -172,7 +172,7 @@ internal fun RemoteState.reconcileSessionTitleCache(previous: RemoteState? = nul
     for (runtime in runtimes.values) {
         runtime.directorySessionId?.let { runtimeByKey.getOrPut(it, ::mutableListOf).add(runtime) }
         val wireId = runtime.sessionId
-        if (wireId != null && wireId != runtime.directorySessionId && wireId in sessions) {
+        if (wireId != null && wireId != runtime.directorySessionId && sessions[wireId]?.agentKind != null) {
             runtimeByKey.getOrPut(wireId, ::mutableListOf).add(runtime)
         }
     }
@@ -181,7 +181,10 @@ internal fun RemoteState.reconcileSessionTitleCache(previous: RemoteState? = nul
         if (id.isBlank()) continue
         val windows = runtimeByKey[id].orEmpty()
         val existing = sessions[id]
-        val entry = existing ?: windows.firstOrNull()?.catalogEntry()?.takeIf { it.sessionId == id } ?: continue
+        val entry = existing ?: windows.firstOrNull()?.catalogEntry()?.takeIf {
+            it.sessionId == id && it.agentKind != null &&
+                (!unifiedCodexHistory || it.agentKind !in setOf("codex", "codexDesktop") || isCodexCatalogId(id))
+        } ?: continue
         val runtimeClearedNative = windows.any { it.sessionName == "" } && entry.name != ""
         if (!runtimeClearedNative && !entry.cachedDisplayName.isNullOrBlank()) continue
 

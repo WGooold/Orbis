@@ -8,4 +8,10 @@ import kotlinx.coroutines.withContext
 internal suspend fun loadHostCache(
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
     load: () -> RemoteState,
-): RemoteState = withContext(dispatcher) { load().reconcileSessionTitleCache() }
+): RemoteState = withContext(dispatcher) {
+    val loaded = load()
+    val seeded = if (!loaded.unifiedCodexHistory && loaded.sessions.keys.any(::isCodexCatalogId)) {
+        loaded.copy(unifiedCodexHistory = true)
+    } else loaded
+    seeded.reconcileSessionTitleCache()
+}

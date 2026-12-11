@@ -150,9 +150,9 @@ internal fun RemoteState.applyAgentDomainProjection(
     } catch (failure: Exception) {
         return copy(agentProjectionFailure = L10n.tr("会话内容读取失败，请重新加载"))
     }
-    val identity = if (domains["identity"]?.availability == "ready") runtime.catalogEntry() else null
-    val catalog = if (identity == null) sessions else sessions +
-        (identity.sessionId to mergeSessionCatalogEntry(sessions[identity.sessionId], identity))
+    val catalog = if (domains["identity"]?.availability == "ready") {
+        mergeLiveRuntimeCatalog(sessions, runtime, unifiedCodexHistory)
+    } else sessions
     val projected = copy(agentProjectionFailure = null, runtimes = runtimes + (id to runtime), sessions = catalog, conversations = conversations + (id to conversation),
         capabilities = commands?.let { capabilities + (id to it) } ?: capabilities, pendingCommands = pending)
     // `runtime.online` carries no `agentKind`; Codex launch-mode arbitration can settle once `identity` arrives.
@@ -181,11 +181,35 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         val rangeComplete = value.text("nextCursor") == null && value["truncated"]?.jsonPrimitive?.booleanOrNull != true
         val completeKinds = if (!rangeComplete) emptySet() else (value["backends"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
             .filter { it["complete"]?.jsonPrimitive?.booleanOrNull == true }.mapNotNull { it.text("kind") }.toSet()
-        val online = state.runtimes.values.flatMap { listOfNotNull(it.sessionId, it.codexCatalogId) }.toSet()
-        val merged = state.sessions.filterValues { entry -> entry.sessionId in listed || entry.hasHistoryCache ||
-            entry.sessionId in online || entry.agentKind !in completeKinds ||
-            (entry.agentKind in setOf("codex", "codexDesktop") && isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory) }.toMutableMap()
-        for (entry in entries) {
+        val onlineDirectoryIds = state.runtimes.values.mapNotNull { it.directorySessionId }.toSet()
+        val supersededWireIds = state.runtimes.values.mapNotNull { rt ->
+            rt.sessionId?.takeIf { rt.codexCatalogId != null && it != rt.codexCatalogId }
+        }.toSet()
+        val incomingNormalized = entries.map(SessionCatalogEntry::withInferredAgentKind)
+        val normalizedCurrent = state.sessions.mapValues { (_, row) -> row.withInferredAgentKind() }
+        val shadowIndex = buildUnifiedCodexShadowIndex(
+            (normalizedCurrent + incomingNormalized.associateBy(SessionCatalogEntry::sessionId)).values,
+        )
+        val merged = normalizedCurrent.filterValues { entry ->
+            if (entry.sessionId in listed) return@filterValues true
+            if (entry.sessionId in supersededWireIds && (entry.isUnverifiedRuntimeStub || entry.isRuntimeOnlyPlaceholder)) {
+                return@filterValues false
+            }
+            if (entry.sessionId in onlineDirectoryIds) return@filterValues true
+            if (isPhantomCodexStub(entry, shadowIndex, onlineDirectoryIds)) return@filterValues false
+            if (entry.isUnverifiedRuntimeStub && completeKinds.isNotEmpty()) return@filterValues false
+            val effectiveKind = entry.agentKind ?: "pi"
+            if (state.unifiedCodexHistory && "codex" in completeKinds && entry.isRuntimeOnlyPlaceholder &&
+                effectiveKind in setOf("codex", "codexDesktop") && !isCodexCatalogId(entry.sessionId)) {
+                return@filterValues false
+            }
+            if (entry.hasHistoryCache) return@filterValues true
+            effectiveKind !in completeKinds ||
+                (effectiveKind in setOf("codex", "codexDesktop") &&
+                    isCodexCatalogId(entry.sessionId) != state.unifiedCodexHistory &&
+                    !entry.isRuntimeOnlyPlaceholder)
+        }.toMutableMap()
+        for (entry in incomingNormalized) {
             val previous = merged[entry.sessionId]
             merged[entry.sessionId] = mergeSessionCatalogEntry(previous, entry)
         }

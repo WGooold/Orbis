@@ -503,9 +503,43 @@ func makePreviewStore(screen: String) -> OrbisStore {
     let standardPreferences = ProcessInfo.processInfo.arguments.contains("--preview-standard-preferences")
     if standardPreferences { UserDefaults.standard.removeObject(forKey: "orbis.sessionDrafts") }
     let browserPreferences = screen == "downloads" && ProcessInfo.processInfo.arguments.contains("--preview-download-browser")
-    let preferences = browserPreferences ? UserDefaults(suiteName: "orbis.preview.download-browser") : (standardPreferences ? UserDefaults.standard : nil)
+    let unifiedPhantomPreview = ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-regression")
+    let phantomSuite = "orbis.preview.unified-codex-phantom"
+    let preferences = unifiedPhantomPreview ? UserDefaults(suiteName: phantomSuite)
+        : browserPreferences ? UserDefaults(suiteName: "orbis.preview.download-browser")
+        : (standardPreferences ? UserDefaults.standard : nil)
     if browserPreferences { preferences?.removePersistentDomain(forName: "orbis.preview.download-browser") }
-    let store = OrbisStore(secure: PreviewStorage(empty: screen == "pairing", twoHosts: twoHosts), preferences: preferences,
+    let previewSecure = PreviewStorage(empty: screen == "pairing", twoHosts: twoHosts)
+    if unifiedPhantomPreview {
+        preferences?.removePersistentDomain(forName: phantomSuite)
+        if let host = previewSecure.hosts.first, let preferences {
+            let catalogA = "codex-history:" + String(repeating: "a", count: 64)
+            let catalogB = "codex-history:" + String(repeating: "b", count: 64)
+            let catalogC = "codex-history:" + String(repeating: "c", count: 64)
+            let polluted: [SessionSummary] = [
+                SessionSummary(sessionId: catalogA, name: "项目A会话", cwd: "/Projects/orbis", createdAt: 100, modifiedAt: 500,
+                               messageCount: 5, agentKind: "codex", modelProvider: "openai", codexLaunchModes: [.desktop, .terminal]),
+                SessionSummary(sessionId: "codex-desktop:thread-a", name: "项目A会话", cwd: "/Projects/orbis", createdAt: 0, modifiedAt: 0,
+                               messageCount: 0, agentKind: nil, cachedDisplayName: "项目A会话"),
+                SessionSummary(sessionId: catalogB, name: "升级数据库索引", cwd: "/Projects/orbis", createdAt: 150, modifiedAt: 450,
+                               messageCount: 4, agentKind: "codex", modelProvider: "openai", codexLaunchModes: [.desktop]),
+                SessionSummary(sessionId: "019c-bare-thread-b", name: "升级数据库索引", cwd: "/Projects/orbis", createdAt: 0, modifiedAt: 0,
+                               messageCount: 0, agentKind: nil, cachedDisplayName: "升级数据库索引"),
+                SessionSummary(sessionId: catalogC, name: "双模式恢复验证", cwd: "/Projects/orbis", createdAt: 120, modifiedAt: 420,
+                               messageCount: 3, agentKind: "codex", modelProvider: "openai", codexLaunchModes: [.desktop, .terminal]),
+                SessionSummary(sessionId: "019c-orphan-stub", name: "旧改名前孤儿残影", cwd: "/Projects/orbis", createdAt: 0, modifiedAt: 0,
+                               messageCount: 0, agentKind: nil, cachedDisplayName: "旧改名前孤儿残影"),
+                SessionSummary(sessionId: "legacy-pi-1", name: "旧版无类型 Pi 会话", cwd: "/Projects/orbis", createdAt: 50, modifiedAt: 300,
+                               messageCount: 2, agentKind: nil),
+                SessionSummary(sessionId: "real-pi-1", name: "真正的 Pi 会话", cwd: "/Projects/orbis", createdAt: 90, modifiedAt: 350,
+                               messageCount: 2, agentKind: "pi"),
+            ]
+            if let encoded = try? JSONEncoder().encode(polluted) {
+                preferences.set(encoded, forKey: "orbis.sessionDirectory." + hostKeyPrefix(host))
+            }
+        }
+    }
+    let store = OrbisStore(secure: previewSecure, preferences: preferences,
                            transferRoot: preferences == nil ? nil : FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString),
                            transportFactory: { pairing in pairing.hostId == "preview-host" ? transport : PreviewTransport(screen: screen, variant: 1) })
     PreviewViewportUpdates.changeList = { [weak store, weak transport] operation in
@@ -1192,6 +1226,10 @@ private final class PreviewTransport: OrbisTransport {
         self.receive = receive
         reconnect = { [weak self] in self?.connect(pairing: pairing, identity: identity, receive: receive, state: state) }
         dropConnection = { state(.connecting, nil) }
+        if ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-offline") {
+            state(.connecting, nil)
+            return
+        }
         state(.secured, nil)
         Task { @MainActor in
             if ProcessInfo.processInfo.arguments.contains("--preview-home-staged") {
@@ -1204,7 +1242,13 @@ private final class PreviewTransport: OrbisTransport {
                 receive(["type": "device.path", "path": "lan", "rttMs": 8], "ctl")
                 return
             }
-            var runtimes: [[String: Any]] = [
+            let unifiedPhantomPreview = ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-regression")
+            var runtimes: [[String: Any]] = unifiedPhantomPreview ? [
+                // Pre-identity handshake frames: omit agentKind and codexCatalogId.
+                ["runtimeId": "codex:019c-cli", "sessionId": "019c-cli", "sessionName": "项目A会话", "name": "Codex", "cwd": "/Projects/orbis", "status": "idle"],
+                ["runtimeId": "codex-desktop:019c-desk", "sessionId": "codex-desktop:019c-desk", "sessionName": "升级数据库索引", "name": "Codex Desktop", "cwd": "/Projects/orbis", "status": "running"],
+                ["runtimeId": "7d0c4f1e-pi-live", "sessionId": "online-pi-untitled", "name": "Pi", "cwd": "/Projects/orbis", "status": "idle"],
+            ] : [
                 ["runtimeId": "preview-codex", "sessionId": "session-1", "sessionName": "对齐移动端的使用体验", "name": "Codex", "cwd": "/Projects/orbis", "status": "idle", "agentKind": "codex",
                  "model": ["provider": "openai", "id": "gpt-5.4", "name": self.modelName], "thinkingLevel": "high", "contextUsage": ["tokens": 24000, "contextWindow": 128000, "percent": 18.75],
                  "permissionManagement": ["summary": "工作区写入", "details": "允许在工作区中编辑文件，需要时请求确认。", "tone": "restricted", "settings": []]],
@@ -1226,13 +1270,17 @@ private final class PreviewTransport: OrbisTransport {
             let launchableDshOnly = ProcessInfo.processInfo.arguments.contains("--preview-launchable-dsh")
             let managedDial = ProcessInfo.processInfo.arguments.contains("--preview-agent-enablement")
             let managedExtensions = ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions")
-            let providerAgents = managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop"]
+            let providerAgents = unifiedPhantomPreview ? ["pi", "codex", "codexDesktop"]
+                : managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop"]
                 : screen == "providers" ? ["pi", "codex", "claude", "dsh"] : ["pi", "codex", "dsh"]
             var ready: [String: Any] = ["type": "device.ready", "protocolVersion": orbisProtocolVersion, "modelEpoch": "preview-model", "notificationEpoch": "preview-notices", "runtimes": runtimes,
                      "sessionConfiguration": ProcessInfo.processInfo.arguments.contains("--preview-permission-options") ? 1 : 0,
                      "agents": launchableDshOnly ? ["pi"] : providerAgents,
-                     "launchableAgents": launchableDshOnly ? ["pi", "dsh"] : managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "pi"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"]]
+                     "launchableAgents": unifiedPhantomPreview ? ["pi", "codex", "codexDesktop"] : launchableDshOnly ? ["pi", "dsh"] : managedDial ? ["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "pi"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop-only") ? ["codexDesktop"] : ProcessInfo.processInfo.arguments.contains("--preview-draft-desktop") ? ["pi", "codex", "codexDesktop", "dsh"] : ["pi", "codex", "dsh"]]
             var negotiatedFeatures: [String] = []
+            if unifiedPhantomPreview {
+                negotiatedFeatures.append(codexUnifiedHistoryFeature)
+            }
             if managedDial {
                 negotiatedFeatures += ["agent.enablement.v1", "agent.kimiCode", "agent.kimiCodeDesktop"]
             }
@@ -1569,17 +1617,37 @@ private final class PreviewTransport: OrbisTransport {
                 }
                 return Dictionary(uniqueKeysWithValues: rows.map { ($0["requestId"] as! String, $0) })
             }
+            let unifiedPhantomPreview = ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-regression")
             let epoch = variant == 1 ? "preview-model-2" : "preview-model"
-            let kind = object["agentKind"] as? String ?? "codex"
+            let kind: String = {
+                if unifiedPhantomPreview {
+                    if runtime == "codex:019c-cli" { return "codex" }
+                    if runtime == "codex-desktop:019c-desk" { return "codexDesktop" }
+                    if runtime == "7d0c4f1e-pi-live" { return "pi" }
+                }
+                return object["agentKind"] as? String ?? "codex"
+            }()
             let titles = ["preview-codex": "对齐移动端的使用体验", "preview-pi": "梳理项目中的页面结构",
-                          "preview-dsh": "检查服务端连接状态", "home-pi": "整理家庭照片脚本"]
+                          "preview-dsh": "检查服务端连接状态", "home-pi": "整理家庭照片脚本",
+                          "codex:019c-cli": "项目A会话", "codex-desktop:019c-desk": "升级数据库索引"]
             let cwd = variant == 1 ? "/Users/home/scripts" : runtime == "preview-pi" ? "/Projects/website" : "/Projects/orbis"
             let supported = ["identity", "interactions", "execution", "model", "context"]
             let requested = object["domains"] as? [String] ?? supported
             let domains = supported.filter { requested.contains($0) }.map { name -> [String: Any] in
-                var value: [String: Any] = name == "identity" ? ["runtimeId": runtime, "sessionId": session,
-                    "name": agentTitle(kind), "sessionName": session == "replacement" ? "已完整切换的会话" : titles[runtime] ?? "滚动测试会话 \(session)", "cwd": cwd, "agentKind": kind] :
-                    name == "interactions" ? previewInteractions(runtime) : name == "execution" ? ["phase": "idle", "waitingFor": [], "retry": "unavailable", "compaction": compacting && runtime == "preview-codex" ? ["phase": "running"] : "unavailable", "turn": ["turnId": "preview-turn", "startedAt": 1793232000000, "durationMs": 3240]] : name == "model" ? ["provider": "openai", "id": "gpt-5.4", "name": modelName, "thinkingLevel": "high"] : ["tokens": 24000, "contextWindow": 128000, "percent": 18.75]
+                var value: [String: Any] = name == "identity" ? {
+                    var identityValue: [String: Any] = ["runtimeId": runtime, "sessionId": session,
+                        "name": agentTitle(kind), "cwd": cwd, "agentKind": kind]
+                    if !(unifiedPhantomPreview && runtime == "7d0c4f1e-pi-live") {
+                        identityValue["sessionName"] = session == "replacement" ? "已完整切换的会话" : titles[runtime] ?? "滚动测试会话 \(session)"
+                    }
+                    if unifiedPhantomPreview && runtime == "codex:019c-cli" {
+                        identityValue["codexCatalogId"] = "codex-history:" + String(repeating: "a", count: 64)
+                    } else if unifiedPhantomPreview && runtime == "codex-desktop:019c-desk" {
+                        identityValue["codexCatalogId"] = "codex-history:" + String(repeating: "b", count: 64)
+                    }
+                    return identityValue
+                }() :
+                    name == "interactions" ? previewInteractions(runtime) : name == "execution" ? ["phase": unifiedPhantomPreview && runtime == "codex-desktop:019c-desk" ? "running" : "idle", "waitingFor": [], "retry": "unavailable", "compaction": compacting && runtime == "preview-codex" ? ["phase": "running"] : "unavailable", "turn": ["turnId": "preview-turn", "startedAt": 1793232000000, "durationMs": 3240]] : name == "model" ? ["provider": "openai", "id": "gpt-5.4", "name": modelName, "thinkingLevel": "high"] : ["tokens": 24000, "contextWindow": 128000, "percent": 18.75]
                 if name == "execution", keyboardStream, runtime == "preview-codex" { value["phase"] = "running" }
                 if ProcessInfo.processInfo.arguments.contains("--preview-current-turn"), runtime == "preview-codex" {
                     if name == "execution" { value["phase"] = "running" }
@@ -2071,10 +2139,32 @@ private final class PreviewTransport: OrbisTransport {
             }
             return ["providers": rows, "checkedAt": 1793232000000]
         case "diagnostics": return ["records": 3, "dropped": 0, "persistFailures": 0, "checkedAt": 1793232000000]
-        case "catalog": return ["totalSessions": 7, "truncated": false, "nextCursor": NSNull(),
-                                "backends": ["pi", "codex", "dsh"].map { ["kind": $0, "ready": true, "complete": true] }]
+        case "catalog":
+            if ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-regression") {
+                let catalogA = "codex-history:" + String(repeating: "a", count: 64)
+                let catalogB = "codex-history:" + String(repeating: "b", count: 64)
+                let catalogC = "codex-history:" + String(repeating: "c", count: 64)
+                let sessions: [[String: Any]] = [
+                    ["sessionId": catalogA, "name": "项目A会话", "cwd": "/Projects/orbis", "createdAt": 100, "modifiedAt": 500,
+                     "messageCount": 5, "agentKind": "codex", "modelProvider": "openai", "codexLaunchModes": ["desktop", "terminal"]],
+                    ["sessionId": catalogB, "name": "升级数据库索引", "cwd": "/Projects/orbis", "createdAt": 150, "modifiedAt": 450,
+                     "messageCount": 4, "agentKind": "codex", "modelProvider": "openai", "codexLaunchModes": ["desktop"]],
+                    ["sessionId": catalogC, "name": "双模式恢复验证", "cwd": "/Projects/orbis", "createdAt": 120, "modifiedAt": 420,
+                     "messageCount": 3, "agentKind": "codex", "modelProvider": "openai", "codexLaunchModes": ["desktop", "terminal"]],
+                ]
+                // Omit "pi" from complete backends to verify offline 0-timestamp orphan stubs are evicted while legacy/real Pi rows survive.
+                return ["sessions": sessions, "totalSessions": 3, "truncated": false, "nextCursor": NSNull(),
+                        "backends": [["kind": "codex", "ready": true, "complete": true]]]
+            }
+            return ["totalSessions": 7, "truncated": false, "nextCursor": NSNull(),
+                    "backends": ["pi", "codex", "dsh"].map { ["kind": $0, "ready": true, "complete": true] }]
         case "backends":
             let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("--preview-unified-codex-phantom-regression") {
+                let agents = ["pi", "codex", "codexDesktop"]
+                return ["backends": agents.map { ["kind": $0, "ready": true] }, "agents": agents, "launchableAgents": agents,
+                        "codexDesktop": ["state": "ready", "reason": NSNull()]]
+            }
             let openCodeReady = arguments.contains("--preview-opencode-ready")
             let openCodeIncompatible = arguments.contains("--preview-opencode-incompatible")
             let managedDial = arguments.contains("--preview-agent-enablement")

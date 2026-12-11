@@ -97,7 +97,9 @@ internal class DrawerCatalogWorker(
                 val sessions = directory.sessions.filter { row ->
                     !isBotOwnedSession(row.sessionId, row.cwd, botSnap) &&
                         (row.runtimeId == null || request.state?.runtimes?.get(row.runtimeId)?.let { isBotOwnedRuntime(it, botSnap) } != true) &&
-                        (row.catalogEntry?.agentKind?.let { filter.enabledAgentKinds?.contains(it) != false } ?: true) &&
+                        ((row.catalogEntry?.agentKind ?: inferredCatalogAgentKind(row.sessionId) ?: "pi").let {
+                            filter.enabledAgentKinds?.contains(it) != false
+                        }) &&
                         agent.matches(row) && row.isArchived == filter.archived &&
                         (!agent.hasProviderFilter || host.hostId != request.state?.hostId ||
                             matchesCodexProvider(row, provider, filter.hostProvider)) &&
