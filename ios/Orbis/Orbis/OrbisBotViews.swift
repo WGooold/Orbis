@@ -521,6 +521,7 @@ struct OrbisBotProjectDirsSection: View {
     @ObservedObject var store: OrbisStore
     @Binding var selectedDirs: [String]
     var isDefaultBot: Bool = false
+    var showSuggestions: Bool = false
     var onFirstDirPicked: ((String) -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
@@ -540,12 +541,16 @@ struct OrbisBotProjectDirsSection: View {
         return out
     }
 
+    private var unselectedCandidates: [String] {
+        Array(candidateDirs.filter { !selectedDirs.contains($0) }.prefix(8))
+    }
+
     private func toggleDir(_ dir: String) {
         let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let idx = selectedDirs.firstIndex(of: trimmed) {
             selectedDirs.remove(at: idx)
-        } else {
+        } else if selectedDirs.count < 16 {
             let wasEmpty = selectedDirs.isEmpty
             selectedDirs.append(trimmed)
             if wasEmpty {
@@ -571,51 +576,42 @@ struct OrbisBotProjectDirsSection: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let candidates = candidateDirs
-        VStack(alignment: .leading, spacing: 10) {
+        let suggestions = showSuggestions ? unselectedCandidates : []
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text(L10n.tr("负责目录"))
+                Text(selectedDirs.isEmpty ? L10n.tr("负责目录") : L10n.tr("负责目录 · {0}", "\(selectedDirs.count)"))
                     .font(.orbisCaption(.semibold))
                     .foregroundStyle(palette.secondary)
-                if selectedDirs.isEmpty {
-                    Text(L10n.tr(isDefaultBot ? "全部工作区" : "可多选"))
-                        .font(.orbisCaption(.medium))
-                        .foregroundStyle(palette.secondary)
-                } else {
-                    Text(L10n.tr("已选 {0} 个", "\(selectedDirs.count)"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(palette.accent)
-                }
                 Spacer()
-                if !selectedDirs.isEmpty && (isDefaultBot || selectedDirs.count > 1) {
-                    Button {
-                        selectedDirs.removeAll()
-                    } label: {
-                        Text(L10n.tr(isDefaultBot ? "恢复全部工作区" : "清空"))
-                            .font(.orbisCaption(.medium))
-                            .foregroundStyle(palette.secondary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 48)
-                            .contentShape(Rectangle())
+                Button {
+                    browserOpen = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(L10n.tr("添加目录"))
+                            .font(.orbisCaption(.semibold))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("orbis-bot-clear-dirs")
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(store.connection != .secured)
+                .accessibilityIdentifier("orbis-bot-browse-computer-dir")
             }
 
             if selectedDirs.isEmpty {
-                Text(isDefaultBot ? L10n.tr("当前未限定目录（可查看全部工作区，也可勾选绑定专属项目文件夹）") : L10n.tr("请勾选该项目关联的 1 个或多个电脑文件夹"))
+                Text(isDefaultBot ? L10n.tr("全部工作区") : L10n.tr("尚未选择目录，点击右上角可一次多选"))
                     .font(.orbisCaption())
                     .foregroundStyle(palette.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .neuSurface(inset: true, radius: 12, padding: 0)
             } else {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     ForEach(Array(selectedDirs.enumerated()), id: \.element) { idx, dir in
                         HStack(spacing: 10) {
                             Image(systemName: "folder.fill")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(palette.accent)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(botPathBasename(dir))
@@ -632,8 +628,8 @@ struct OrbisBotProjectDirsSection: View {
                             Button {
                                 selectedDirs.removeAll { $0 == dir }
                             } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 17))
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 13, weight: .semibold))
                                     .foregroundStyle(palette.secondary)
                                     .frame(width: 48, height: 48)
                                     .contentShape(Rectangle())
@@ -643,79 +639,40 @@ struct OrbisBotProjectDirsSection: View {
                             .accessibilityIdentifier("orbis-bot-remove-dir-\(idx)")
                         }
                         .padding(.leading, 12)
-                        .padding(.trailing, 4)
-                        .frame(minHeight: 52)
-                        .neuSurface(inset: false, radius: 14, intensity: 0.38)
+                        .padding(.trailing, 2)
+                        .frame(minHeight: 48)
+                        .neuSurface(inset: false, radius: 12, intensity: 0.34)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("orbis-bot-selected-dir-\(idx)")
                     }
                 }
             }
 
-            Button {
-                browserOpen = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(L10n.tr("选择电脑目录（可多选）…"))
-                        .font(.orbisLabel(.semibold))
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(palette.secondary)
-                }
-                .foregroundStyle(palette.accent)
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.4)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.connection != .secured)
-            .accessibilityIdentifier("orbis-bot-browse-computer-dir")
-
-            if !candidates.isEmpty {
-                Text(L10n.tr("电脑常用目录（可多选）"))
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.secondary)
-                    .padding(.top, 2)
-
-                VStack(spacing: 8) {
-                    ForEach(candidates, id: \.self) { dir in
-                        let chosen = selectedDirs.contains(dir)
-                        let base = botPathBasename(dir)
-                        Button {
-                            toggleDir(dir)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: chosen ? "checkmark.circle.fill" : "plus.circle")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(chosen ? palette.accent : palette.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
+            if !suggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(suggestions, id: \.self) { dir in
+                            let base = botPathBasename(dir)
+                            Button {
+                                toggleDir(dir)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 12, weight: .semibold))
                                     Text(base)
-                                        .font(.orbisLabel(.semibold))
-                                        .foregroundStyle(chosen ? palette.accent : palette.text)
+                                        .font(.orbisCaption(.medium))
                                         .lineLimit(1)
-                                    Text(dir)
-                                        .font(.orbisCaption())
-                                        .foregroundStyle(palette.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
                                 }
-                                Spacer(minLength: 0)
+                                .foregroundStyle(palette.secondary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 48)
+                                .neuSurface(inset: false, radius: 14, intensity: 0.32)
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-                            .neuSurface(inset: chosen, radius: 14, intensity: chosen ? 0.45 : 0.35)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(chosen ? palette.accent : palette.outline, lineWidth: chosen ? 1.5 : 1)
-                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("orbis-bot-known-dir-\(base)")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("orbis-bot-known-dir-\(base)")
                     }
+                    .padding(.vertical, 2)
                 }
             }
         }
@@ -724,7 +681,7 @@ struct OrbisBotProjectDirsSection: View {
         }) {
             DownloadBrowserView(
                 owner: store.activeConnection,
-                initialPath: selectedDirs.last ?? candidates.first,
+                initialPath: selectedDirs.last ?? candidateDirs.first,
                 onDismiss: {
                     store.activeConnection.dismissDownloadBrowser()
                     browserOpen = false
@@ -776,6 +733,7 @@ struct OrbisBotCreateSheet: View {
                         store: store,
                         selectedDirs: $selectedProjectDirs,
                         isDefaultBot: false,
+                        showSuggestions: true,
                         onFirstDirPicked: { folderName in
                             if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 name = folderName

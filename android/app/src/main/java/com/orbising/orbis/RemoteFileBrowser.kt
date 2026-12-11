@@ -314,69 +314,28 @@ internal fun DownloadFileSheet(
                     },
                     style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 )
-                if (isMultiDirPicker) {
-                    if (currentDirPath != null) {
-                        val curChosen = currentDirPath in pickedDirs
-                        val curBase = botPathBasename(currentDirPath)
-                        NeumorphSurface(
-                            onClick = { togglePickedPath(currentDirPath) },
-                            enabled = connected && browse?.isLoading == false && browse.error == null,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).testTag("browser-toggle-current-dir"),
-                            shape = RoundedCornerShape(14.dp),
-                            style = if (curChosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                            shadowScale = 0.34f,
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                if (isMultiDirPicker && pickedDirs.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        pickedDirs.forEachIndexed { idx, dir ->
+                            val base = botPathBasename(dir)
+                            NeumorphSurface(
+                                onClick = { togglePickedPath(dir) },
+                                modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("browser-picked-dir-$idx"),
+                                shape = RoundedCornerShape(14.dp),
+                                shadowScale = 0.32f,
                             ) {
-                                Icon(
-                                    if (curChosen) OrbisSymbols.CheckCircle else OrbisSymbols.Add,
-                                    contentDescription = null,
-                                    tint = if (curChosen) palette.accent else palette.muted,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Text(
-                                    if (curChosen) L10n.tr("已选当前目录") else L10n.tr("选定当前目录"),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (curChosen) palette.accent else palette.ink,
-                                )
-                                Text(
-                                    curBase,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = palette.muted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-                    if (pickedDirs.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            pickedDirs.forEachIndexed { idx, dir ->
-                                val base = botPathBasename(dir)
-                                NeumorphSurface(
-                                    onClick = { togglePickedPath(dir) },
-                                    modifier = Modifier.heightIn(min = RemoteUi.TouchTarget).testTag("browser-picked-dir-$idx"),
-                                    shape = RoundedCornerShape(14.dp),
-                                    shadowScale = 0.32f,
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
-                                        Text(base, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.accent, maxLines = 1)
-                                        Icon(OrbisSymbols.Close, contentDescription = L10n.tr("移除目录 {0}", base), tint = palette.muted, modifier = Modifier.size(15.dp))
-                                    }
+                                    Icon(OrbisSymbols.FolderFill, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                                    Text(base, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = palette.accent, maxLines = 1)
+                                    Icon(OrbisSymbols.Close, contentDescription = L10n.tr("移除目录 {0}", base), tint = palette.muted, modifier = Modifier.size(15.dp))
                                 }
                             }
                         }

@@ -60,9 +60,9 @@ class DownloadFileBrowserInstrumentedTest {
                             state.value = state.value.copy(
                                 sessionBrowse = SessionBrowseState(
                                     requestId = "r2",
-                                    path = "/Users/dev/workspace/infra/deploy",
-                                    parent = "/Users/dev/workspace/infra",
-                                    entries = emptyList(),
+                                    path = "/Users/dev/workspace/infra",
+                                    parent = "/Users/dev/workspace",
+                                    entries = listOf(SessionBrowseEntry("deploy", isDir = true, hasSessions = false)),
                                     isLoading = false,
                                     forDownload = true,
                                 )
@@ -84,9 +84,9 @@ class DownloadFileBrowserInstrumentedTest {
         compose.onNodeWithTag("remote-directory-reference-web-app").performClick().assertIsSelected()
         compose.onNodeWithTag("remote-directory-reference-api-server").assertIsSelected()
 
-        // Navigate into infra -> deploy and select current directory too
+        // Navigate into infra and tick deploy across levels
         compose.onNodeWithText("infra").performClick()
-        compose.onNodeWithTag("browser-toggle-current-dir").performClick()
+        compose.onNodeWithTag("remote-directory-reference-deploy").performClick().assertIsSelected()
 
         // Remove web-app via the selected chip tray and confirm the remaining 3 directories
         compose.onNodeWithTag("browser-picked-dir-2").performClick()

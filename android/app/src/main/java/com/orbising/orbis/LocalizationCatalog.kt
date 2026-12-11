@@ -1030,6 +1030,7 @@ internal object LocalizationCatalog {
         "尚未读取会话状态" to "Session status not loaded",
         "尚未读取到供应商清单，请刷新后重试" to "Provider list not loaded. Refresh and try again.",
         "尚未连接到电脑，连接建立后才能操作会话" to "Not connected to the computer. Connect before using session actions.",
+        "尚未选择目录，点击右上角可一次多选" to "No folders yet. Tap top right to multi-select",
         "尚未配置 OpenClaw Gateway。请在电脑的 Orbis Host → OpenClaw 保存本机端口或远程地址。" to "OpenClaw Gateway is not configured. On your computer, open Orbis Host → OpenClaw and save a local port or remote address.",
         "尚未配置总管大模型，顶部活态工作台与拍板能力仍可零消耗正常使用" to "Foreman model is not configured yet; the live workbench and decision dock remain available at zero token cost",
         "局域网" to "LAN",
@@ -1084,9 +1085,9 @@ internal object LocalizationCatalog {
         "工具清单读取超时，请重试。" to "Tool inventory read timed out. Try again.",
         "工具清单超过预算" to "Tool inventory exceeds the budget",
         "工具清单身份不匹配" to "Tool inventory identity mismatch",
-        "工具清单身份不匹配。" to "Tool inventory identity mismatch.",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "工具清单身份不匹配。" to "Tool inventory identity mismatch.",
         "工具清单需要重新读取" to "Tool inventory needs to be reloaded",
         "工具清单页无效" to "Invalid tool inventory page",
         "工具清单顺序无效" to "Invalid tool inventory order",
@@ -1236,9 +1237,9 @@ internal object LocalizationCatalog {
         "当前 provider（尚未获取）" to "Current provider (not loaded)",
         "当前 {0} 个底层运行会话" to "{0} active underlying sessions",
         "当前 {0} 没有匹配的可选项" to "No matching options for {0}",
-        "当前不可修改" to "Unavailable to change",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "当前不可修改" to "Unavailable to change",
         "当前不可用" to "Currently unavailable",
         "当前会话" to "Current session",
         "当前会话尚未提供历史分支" to "History branches are not available for this session yet",
@@ -1388,9 +1389,9 @@ internal object LocalizationCatalog {
         "技能内容已更新，待重新同步" to "Skill content changed and needs resyncing.",
         "拆解并行" to "Parallel split",
         "拒绝" to "Deny",
-        "拓扑画布" to "Topology",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "拓扑画布" to "Topology",
         "拨盘转动 {0} 格" to "Dial turned {0} detents",
         "择优定标  {0}" to "Pick winner  {0}",
         "择优定标门" to "Winner selection gate",
@@ -1540,9 +1541,9 @@ internal object LocalizationCatalog {
         "无法启动相机，可返回粘贴配对内容。" to "Could not start the camera. Go back to paste the pairing data.",
         "无法打开网页，请在电脑端完成操作。" to "Could not open the webpage. Complete this action on the computer.",
         "无法打开链接，请重试" to "Could not open the link. Try again.",
-        "无法撤回" to "Cannot withdraw",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "无法撤回" to "Cannot withdraw",
         "无法检查更新" to "Unable to check for updates",
         "无法检查更新，请稍后重试" to "Could not check for updates. Try again shortly.",
         "无法读取传输记录：{0}" to "Could not read transfer records: {0}",
@@ -1692,9 +1693,9 @@ internal object LocalizationCatalog {
         "本轮耗时 %.1f 秒" to "Turn duration %.1f s",
         "权限" to "Permissions",
         "权限模式" to "Permission mode",
-        "权限设置尚未确认，请稍后重试" to "Permissions are unconfirmed. Try again shortly.",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "权限设置尚未确认，请稍后重试" to "Permissions are unconfirmed. Try again shortly.",
         "权限设置未发送：中继服务器当前离线" to "Permission update not sent: relay is offline",
         "权限设置未发送：当前离线" to "Permission settings not sent: offline",
         "权限设置正在保存，请稍后重试" to "Permission settings are being saved. Try again shortly.",
@@ -1844,9 +1845,9 @@ internal object LocalizationCatalog {
         "正在读取 Agent" to "Loading Agents",
         "正在读取…" to "Loading…",
         "正在读取会话目录（已读取 {0} / {1}）" to "Loading sessions ({0} / {1})",
-        "正在读取供应商" to "Loading providers",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "正在读取供应商" to "Loading providers",
         "正在读取差异…" to "Loading diff…",
         "正在读取文件清单" to "Loading file list",
         "正在读取文件清单…" to "Loading file list…",
@@ -1946,6 +1947,7 @@ internal object LocalizationCatalog {
         "添加当前目录" to "Add current folder",
         "添加所选目录" to "Add selected folder",
         "添加电脑" to "Add computer",
+        "添加目录" to "Add folder",
         "添加说明…" to "Add a note…",
         "添加附件" to "Add attachment",
         "清单不完整" to "Incomplete list",
@@ -1995,10 +1997,10 @@ internal object LocalizationCatalog {
         "电脑上的会话与历史不受影响，之后可以重新扫码配对。" to "Sessions and history on your computer stay intact. You can scan again to pair later.",
         "电脑上的会话仍在运行，请稍后重试或在电脑上关闭。" to "The session is still running on the computer. Try again later or close it on the computer.",
         "电脑上的会话可能仍在启动。结束等待后首句会保留为草稿；再次创建可能打开另一个会话。" to "The session on your computer may still be starting. Your first message will be kept as a draft. Creating again may open another session.",
-        "电脑上的会话目录仍是原状态" to "The computer's session catalog is unchanged",
-        "电脑上的原文件不受影响。" to "Original files on the computer are unaffected.",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "电脑上的会话目录仍是原状态" to "The computer's session catalog is unchanged",
+        "电脑上的原文件不受影响。" to "Original files on the computer are unaffected.",
         "电脑全部会话" to "All computer sessions",
         "电脑全部会话（底层直连）" to "All computer sessions (direct)",
         "电脑其他运行会话" to "Other active computer sessions",
@@ -2147,10 +2149,10 @@ internal object LocalizationCatalog {
         "等待{0}切换" to "Waiting for {0} switch",
         "等待中" to "Waiting",
         "等待交互" to "Waiting for interaction",
-        "等待任务完成后归档" to "Waiting for the task to finish before archiving",
-        "等待会话启动" to "Waiting for session to start",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "等待任务完成后归档" to "Waiting for the task to finish before archiving",
+        "等待会话启动" to "Waiting for session to start",
         "等待传输" to "Waiting to transfer",
         "等待你的确认" to "Awaiting your confirmation",
         "等待前一条发送" to "Waiting for the previous message",
@@ -2299,10 +2301,10 @@ internal object LocalizationCatalog {
         "详情所属会话已变化，请重新打开。" to "The details' session changed. Reopen them.",
         "详情范围或版本无效" to "Invalid details range or version",
         "详情读取已取消" to "Details read cancelled",
-        "详情读取已取消。" to "Details read cancelled.",
-        "详情读取超时，可重试" to "Details read timed out. You can retry.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "详情读取已取消。" to "Details read cancelled.",
+        "详情读取超时，可重试" to "Details read timed out. You can retry.",
         "语言" to "Language",
         "语音识别暂不可用" to "Speech recognition is unavailable",
         "语音识别说明" to "Speech recognition info",
@@ -2362,6 +2364,7 @@ internal object LocalizationCatalog {
         "谁来处理审批" to "Who reviews approvals",
         "调整阵型" to "Adjust formation",
         "负责目录" to "Assigned folders",
+        "负责目录 · {0}" to "Assigned folders · {0}",
         "负载不是对象" to "Payload is not an object",
         "负载里没有 backends" to "Payload has no backends",
         "负载里没有 providers" to "Payload has no providers",
@@ -2450,11 +2453,11 @@ internal object LocalizationCatalog {
         "这台电脑不认识这个领域" to "This computer does not recognize this domain",
         "这台电脑没启用 Codex 后端" to "Codex backend is not enabled on this computer",
         "这台电脑的连接已停用，请联系管理员" to "Connections to this computer are disabled. Contact your administrator.",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "这张图片里没有找到二维码" to "No QR code was found in this image",
         "这是一条还没有对话内容的记录。" to "This record has no conversation content yet.",
         "这是旧版二维码（无端到端加密材料）：请在电脑上重新执行 orbis pair" to "Old QR code without encryption material. Run orbis pair again on the computer.",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "这条内容已选定其他会话" to "This item is already assigned to another session",
         "这条记录只能预览" to "This record is preview only",
         "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。" to "These changes apply to the current session's persistent permissions. They do not change other sessions or defaults for new sessions. Allow once approves only the current operation and does not change session permissions.",
@@ -2602,11 +2605,11 @@ internal object LocalizationCatalog {
         "长期记忆" to "Long-term memory",
         "长期记忆 (MEMORY.md)" to "Long-term memory (MEMORY.md)",
         "问题" to "Question",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "阅读操作区" to "Reading controls",
         "队列项不是对象" to "Queue item is not an object",
         "队列项缺少投递方式" to "Queue item is missing delivery mode",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "队列项缺少正文" to "Queue item is missing content",
         "队列项缺少状态" to "Queue item is missing state",
         "队列项缺少身份" to "Queue item is missing identity",

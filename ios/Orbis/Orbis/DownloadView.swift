@@ -321,67 +321,36 @@ struct DownloadBrowserView: View {
 
     @ViewBuilder
     private var multiDirSelectionTray: some View {
-        if isMultiDirectoryPicker {
+        if isMultiDirectoryPicker, !pickedDirs.isEmpty {
             let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist)
-            VStack(alignment: .leading, spacing: 8) {
-                if let curPath = currentDirPath {
-                    let curChosen = pickedDirs.contains(curPath)
-                    Button {
-                        togglePickedDir(curPath)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: curChosen ? "checkmark.circle.fill" : "plus.circle")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(curChosen ? palette.accent : palette.secondary)
-                            Text(curChosen ? L10n.tr("已选当前目录") : L10n.tr("选定当前目录"))
-                                .font(.orbisLabel(.semibold))
-                                .foregroundStyle(curChosen ? palette.accent : palette.text)
-                            Text(folderBasename(curPath))
-                                .font(.orbisCaption())
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                        }
-                        .padding(.horizontal, 14)
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .neuSurface(inset: curChosen, radius: OrbisRadius.control, intensity: 0.36)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(directory?.loading == true || directory?.error != nil || owner.connection != .secured)
-                    .accessibilityIdentifier("browser-toggle-current-dir")
-                }
-
-                if !pickedDirs.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Array(pickedDirs.enumerated()), id: \.element) { idx, dir in
-                                let base = folderBasename(dir)
-                                Button {
-                                    togglePickedDir(dir)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "folder.fill")
-                                            .font(.system(size: 13, weight: .semibold))
-                                        Text(base)
-                                            .font(.orbisCaption(.semibold))
-                                            .lineLimit(1)
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(palette.secondary)
-                                    }
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 48)
-                                    .neuSurface(inset: false, radius: 14, intensity: 0.34)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(L10n.tr("移除目录 {0}", base))
-                                .accessibilityIdentifier("browser-picked-dir-\(idx)")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(pickedDirs.enumerated()), id: \.element) { idx, dir in
+                        let base = folderBasename(dir)
+                        Button {
+                            togglePickedDir(dir)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(base)
+                                    .font(.orbisCaption(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.secondary)
                             }
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 48)
+                            .neuSurface(inset: false, radius: 14, intensity: 0.34)
                         }
-                        .padding(.vertical, 2)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("移除目录 {0}", base))
+                        .accessibilityIdentifier("browser-picked-dir-\(idx)")
                     }
                 }
+                .padding(.vertical, 2)
             }
             .padding(.horizontal, 24)
         }

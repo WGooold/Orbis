@@ -333,23 +333,21 @@ private slots:
         auto *createPopupContent = createPopup->property("contentItem").value<QQuickItem *>();
         QVERIFY(createPopupContent);
 
-        auto *createManualField = findVisualItem(createPopupContent, "createManualDirField");
-        auto *createAddManualBtn = findVisualItem(createPopupContent, "createAddManualDirBtn");
         auto *createCountBadge = findVisualItem(createPopupContent, "createDirCountBadge");
         auto *newBotNameField = findVisualItem(createPopupContent, "newBotNameField");
         auto *confirmCreateBotBtn = findVisualItem(createPopupContent, "confirmCreateBotBtn");
-        QVERIFY(createManualField && createAddManualBtn && createCountBadge && newBotNameField && confirmCreateBotBtn);
+        QVERIFY(createCountBadge && newBotNameField && confirmCreateBotBtn);
         QVERIFY(!confirmCreateBotBtn->isEnabled());
 
-        createManualField->setProperty("text", projRelayDir + ";" + projRelayWebDir + ";" + projRelayInfraDir);
-        QVERIFY(QMetaObject::invokeMethod(createAddManualBtn, "clicked"));
-        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("已选 3 个"));
+        QVERIFY(QMetaObject::invokeMethod(createPopup, "addDirs",
+                                          Q_ARG(QVariant, QVariant::fromValue(QStringList{projRelayDir, projRelayWebDir, projRelayInfraDir}))));
+        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
         QCOMPARE(newBotNameField->property("text").toString(), QFileInfo(projRelayDir).fileName());
 
         auto *removeSecondCreateDirBtn = findVisualItem(createPopupContent, "createRemoveDirBtn_1");
         QVERIFY(removeSecondCreateDirBtn);
         QVERIFY(QMetaObject::invokeMethod(removeSecondCreateDirBtn, "clicked"));
-        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("已选 2 个"));
+        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 · 2"));
 
         newBotNameField->setProperty("text", QStringLiteral("Relay 运维"));
         QVERIFY(confirmCreateBotBtn->isEnabled());
@@ -360,26 +358,23 @@ private slots:
         const QString secondBotId = controller.selectedBotId();
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 2);
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_0") != nullptr && findVisualItem(botPane, "botProjectDirChip_1") != nullptr);
+        QVERIFY2(findVisualItem(botPane, "manageBotDirsChipBtn") == nullptr, "redundant header manageBotDirsChipBtn must be removed");
 
-        // Open Bot Settings via header manageBotDirsChipBtn -> dynamically add a 3rd folder & remove one
-        auto *manageDirsChip = findVisualItem(botPane, "manageBotDirsChipBtn");
-        QVERIFY(manageDirsChip && manageDirsChip->isVisible());
-        QVERIFY(QMetaObject::invokeMethod(manageDirsChip, "clicked"));
+        // Open Bot Settings via gear button -> dynamically add a 3rd folder & remove one
+        QVERIFY(QMetaObject::invokeMethod(openSettingsOnBotBtn, "clicked"));
         QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
-        auto *settingsManualField = findVisualItem(settingsPopupContent, "settingsManualDirField");
-        auto *settingsAddManualBtn = findVisualItem(settingsPopupContent, "settingsAddManualDirBtn");
         auto *settingsCountBadge = findVisualItem(settingsPopupContent, "settingsDirCountBadge");
-        QVERIFY(settingsManualField && settingsAddManualBtn && settingsCountBadge);
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("已选 2 个"));
+        QVERIFY(settingsCountBadge);
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 2"));
 
         {
             const int revBeforeAddDir = controller.hostBot().value("revision", -1).toInt();
-            settingsManualField->setProperty("text", projRelayWebDir);
-            QVERIFY(QMetaObject::invokeMethod(settingsAddManualBtn, "clicked"));
+            QVERIFY(QMetaObject::invokeMethod(botSettingsPopup, "addDirs",
+                                              Q_ARG(QVariant, QVariant::fromValue(QStringList{projRelayWebDir}))));
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeAddDir && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 3);
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("已选 3 个"));
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_2") != nullptr);
 
         {
@@ -435,27 +430,27 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(closeDocsBtn, "clicked"));
         QTRY_VERIFY(!docsPopup->property("visible").toBool());
 
-        // Verify default Bot can also bind multiple directories in Settings and restore back to 全部工作区
+        // Verify default Bot can also bind multiple directories in Settings and remove them back to 全部工作区
         QVERIFY(QMetaObject::invokeMethod(openSettingsOnBotBtn, "clicked"));
         QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("全部工作区"));
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录"));
         {
             const int revBeforeScopeDefault = controller.hostBot().value("revision", -1).toInt();
-            settingsManualField->setProperty("text", projRelayDir + ";" + projRelayWebDir);
-            QVERIFY(QMetaObject::invokeMethod(settingsAddManualBtn, "clicked"));
+            QVERIFY(QMetaObject::invokeMethod(botSettingsPopup, "addDirs",
+                                              Q_ARG(QVariant, QVariant::fromValue(QStringList{projRelayDir, projRelayWebDir}))));
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeScopeDefault && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 2);
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_0") != nullptr && findVisualItem(botPane, "botProjectDirChip_1") != nullptr);
-        auto *clearDefaultDirsBtn = findVisualItem(settingsPopupContent, "settingsClearBotDirsBtn");
-        QVERIFY(clearDefaultDirsBtn && clearDefaultDirsBtn->isVisible());
-        {
-            const int revBeforeClearDefault = controller.hostBot().value("revision", -1).toInt();
-            QVERIFY(QMetaObject::invokeMethod(clearDefaultDirsBtn, "clicked"));
-            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeClearDefault && !controller.busy(), 10000);
+        for (int remaining = 2; remaining > 0; --remaining) {
+            const int revBeforeRm = controller.hostBot().value("revision", -1).toInt();
+            auto *rmBtn = findVisualItem(settingsPopupContent, "settingsRemoveDirBtn_0");
+            QVERIFY(rmBtn);
+            QVERIFY(QMetaObject::invokeMethod(rmBtn, "clicked"));
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeRm && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 0);
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("全部工作区"));
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录"));
         QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
         QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
 
