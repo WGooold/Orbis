@@ -82,6 +82,7 @@ export const PROBE_TAG_HOST = 0x48; // 'H'
 const PROBE_BYTES = 9;
 const DEFAULT_PROBE_INTERVAL_MS = 2_000;
 const PROBE_TIMEOUT_MS = 30_000;
+const DEFAULT_REACTIVE_RESET_INTERVAL_MS = 2_000;
 
 export type ActivePathChange = {
   from: PathKind | undefined;
@@ -138,6 +139,12 @@ export type DeviceLinkOptions = {
   bulkQueueLimitBytes?: number;
   /** 普通 `msg` 等待队列每路径上限，缺省 32 MiB。 */
   msgQueueLimitBytes?: number;
+  /** `msg` 封帧前合并高水位（字节）；高于它时上层暂缓序列化并合并中间状态。 */
+  msgCoalesceHighWaterBytes?: number;
+  /** `msg` 队列排空并回到低水位以下时回调，唤醒上层冲刷合并后的最新状态。 */
+  onMsgDrained?: (kind: PathKind) => void;
+  /** 被动 `hs_reset` 提示的最小发送间隔（毫秒），缺省 2000ms。 */
+  reactiveResetIntervalMs?: number;
   /** 控制 `ctl` 等待队列每路径上限，缺省 4 MiB。 */
   ctlQueueLimitBytes?: number;
   /** `bulk` channel 的速率上限（字节/秒）。`0`/缺省 = 不限速。 */
@@ -260,6 +267,7 @@ export class DeviceLink {
   #probeTimer: NodeJS.Timeout | undefined;
   #probeCounter = 0;
   #closed = false;
+  readonly #lastReactiveResetAt = new Map<PathKind, number>();
   /**
    * 中继回报对端已不在的路径（`device_offline`）。中继不通知设备掉线，会话仍是 ready，
    * 探针会每轮换回一条回绝；对端在这条路上发来任何帧（重连后的 HS1 等）前不再探测它。
@@ -340,6 +348,18 @@ export class DeviceLink {
    * 开始（见 `HostDeviceSession`），那一刻旧会话的帧才真的作废。所以重建只发生在 `#resetMux`
    * 的两个调用点：`detach()`（这条 socket 死了）与 `handle()` 的 `confirmed`。
    */
+  /** 该路径当前是否挂有出站物理出口。 */
+  hasSink(kind: PathKind): boolean {
+    return this.#sinks.has(kind);
+  }
+
+  /** 当前生效路径的 `msg` 通道是否处于积压态（供上层封帧前合并门控使用）。 */
+  isMsgCongested(): boolean {
+    const mux = this.#muxForActivePath();
+    if (mux === undefined) return false;
+    return mux.isMsgCongested(this.#options.msgCoalesceHighWaterBytes);
+  }
+
   attach(kind: PathKind, sink: PathSink): void {
     this.#sinks.set(kind, sink);
     if (!this.#muxes.has(kind)) this.#muxes.set(kind, this.#createMux(kind));
@@ -359,6 +379,11 @@ export class DeviceLink {
     return new OutboundChannelMux<EnvelopeV2>({
       ...(this.#options.onQueueDiagnostic === undefined ? {} : {
         onQueueDiagnostic: (sample: OutboundQueueDiagnostic) => this.#options.onQueueDiagnostic?.(kind, sample),
+      }),
+      ...(this.#options.onMsgDrained === undefined ? {} : {
+        onMsgDrained: () => {
+          if (this.#selector.active === kind) this.#options.onMsgDrained?.(kind);
+        },
       }),
       // 出口不能在这里捕获：调用方可能在后续帧到来时替换 sink 对象，捕获构造时那一个会把帧写进一条已经作废的 socket。
       write: (envelope) => {
@@ -391,7 +416,7 @@ export class DeviceLink {
       // 主机侧要丢 `bulk` 就在**封帧之前**丢（`#sendSealed` 里问 `hasBulkRoom`）。这里的帧
       // 已经封好了，丢弃会让发送序号推进却到不了对端——接收侧就是一个永久空洞。
       onWriteAbandoned: (_channel, _attempts, error) => {
-        this.detach(kind);
+        this.resetSession(kind);
         this.#options.onPathWriteAbandoned?.(kind, error);
       },
       ...(this.#options.onBulkQueuedTooLong === undefined
@@ -417,22 +442,43 @@ export class DeviceLink {
   }
 
   /**
-   * 一条路径的入站连接断开。
-   * 如果它正是生效路径，选路器会**立刻**换到剩下的最优路径——不等采样。
+   * 重置一条路径上的 E2E 会话（队列准入拒绝、写入重试耗尽、握手帧异常等），但**保留物理出站出口**。
+   *
+   * 常驻中继连接（Relay WebSocket）在单设备队列溢出时并不会断线重连，若把 `#sinks` 一并删掉，
+   * 对端后续发来的 `HS1` 重新握手帧会因「路径没有出口」被永久丢弃。仅物理通道本身断开时才调 `detach()`。
    */
-  detach(kind: PathKind): void {
+  resetSession(kind: PathKind): void {
+    const relaySink = kind === "relay" ? this.#sinks.get("relay") : undefined;
+    const activeReset = relaySink === undefined ? undefined : this.#sessions.get("relay")?.buildActiveResetEnvelope();
     if (this.#notificationProbe?.kind === kind) this.#notificationProbe.finish(false);
-    this.#sinks.delete(kind);
     this.#sessions.delete(kind);
     this.#absentPeers.delete(kind);
-    this.#muxes.get(kind)?.stop();
-    this.#muxes.delete(kind);
-    this.#loseSyncDeliveries(kind);
+    this.#lastReactiveResetAt.delete(kind);
+    if (this.#sinks.has(kind)) {
+      this.#resetMux(kind);
+    } else {
+      this.#muxes.get(kind)?.stop();
+      this.#muxes.delete(kind);
+      this.#loseSyncDeliveries(kind);
+    }
     for (const [key, pending] of this.#pending) {
       if (pending.kind === kind) this.#pending.delete(key);
     }
     this.#announce(this.#selector.markUnavailable(kind));
+    if (this.#selector.active === undefined) this.#reassembler.clear();
     this.#syncProbeTimer();
+    if (activeReset !== undefined && relaySink !== undefined) {
+      try { relaySink(activeReset); } catch { /* 提示帧尽力发送，底层掉线由连接状态机单独处理 */ }
+    }
+  }
+
+  /**
+   * 一条路径的物理传输连接断开（如 LAN socket 关闭或 Host 自身中继连接断开）。
+   * 连同出站出口与会话一并摘除；如果它正是生效路径，选路器会**立刻**换到剩下的最优路径——不等采样。
+   */
+  detach(kind: PathKind): void {
+    this.#sinks.delete(kind);
+    this.resetSession(kind);
   }
 
   /** 处理一条入站帧。返回它是否被某条路径消化掉。 */
@@ -445,6 +491,18 @@ export class DeviceLink {
     const complete = this.#reassembler.accept(envelope);
     if (complete === undefined) return isPieceEnvelope(envelope);
     const session = this.#session(kind);
+    if (kind === "relay" && session.state === "idle" && complete.hdr.k !== "hs" && complete.hdr.k !== "pair") {
+      const now = Date.now();
+      const minInterval = Math.max(0, this.#options.reactiveResetIntervalMs ?? DEFAULT_REACTIVE_RESET_INTERVAL_MS);
+      const lastAt = this.#lastReactiveResetAt.get("relay");
+      if (lastAt === undefined || now - lastAt >= minInterval) {
+        const reactiveReset = session.buildReactiveResetEnvelope(complete);
+        if (reactiveReset !== undefined) {
+          this.#lastReactiveResetAt.set("relay", now);
+          try { sink(reactiveReset); } catch { /* 提示帧失败不影响既有 not_ready 诊断流程 */ }
+        }
+      }
+    }
     const outcome = session.handle(complete, kind === "lan" ? lanVersion : undefined);
     if (outcome.kind === "handshake-reply") {
       if (this.#options.compatible) {
@@ -540,11 +598,11 @@ export class DeviceLink {
       this.#syncDeliveries.add(delivery);
       for (const piece of pieces) this.#syncPieces.set(piece, delivery);
       for (const piece of pieces) if (!mux.enqueue("bulk", piece, piece.ct.length + PIECE_HEADER_BYTES, attribution)) {
-        this.detach(kind); return false;
+        this.resetSession(kind); return false;
       }
       return true;
     } catch (error) {
-      if (!delivery) this.#toolBytes -= bytes; else this.detach(kind);
+      if (!delivery) this.#toolBytes -= bytes; else this.resetSession(kind);
       this.#options.onError?.(error); return false;
     }
   }
@@ -598,14 +656,14 @@ export class DeviceLink {
       for (const piece of pieces) this.#syncPieces.set(piece, delivery);
       for (const piece of pieces) {
         if (!mux.enqueue(lane, piece, piece.ct.length + PIECE_HEADER_BYTES, attribution)) {
-          this.detach(kind);
+          this.resetSession(kind);
           return false;
         }
       }
       return true;
     } catch (error) {
       if (delivery === undefined) this.#syncBytes -= bytes;
-      else this.detach(kind);
+      else this.resetSession(kind);
       this.#options.onError?.(error);
       return false;
     }
@@ -702,9 +760,9 @@ export class DeviceLink {
       queueLimitBytes: mux.queueLimitBytes(channel),
       ...(source === undefined ? {} : { source }),
     });
-    // The frame has not been sealed, so no E2E nonce or sequence was consumed. Drop the
-    // path and let the existing handshake/session-sync recovery establish a fresh session.
-    this.detach(kind);
+    // The frame has not been sealed, so no E2E nonce or sequence was consumed. Reset the
+    // path's E2E session while retaining its transport sink so incoming HS1 rehandshakes recover.
+    this.resetSession(kind);
   }
 
   /**
@@ -744,6 +802,7 @@ export class DeviceLink {
       this.#probeTimer = undefined;
     }
     this.#pending.clear();
+    this.#lastReactiveResetAt.clear();
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -752,7 +811,7 @@ export class DeviceLink {
     const existing = this.#sessions.get(kind);
     if (existing !== undefined) return existing;
     const session = new HostDeviceSession({ hostId: this.#options.hostId, device: this.#options.device, compatible: this.#options.compatible === true,
-      supportsHistoryStreams: () => kind === "relay" && this.#options.relayHistoryMode === "background" &&
+      supportsHistoryStreams: () => kind === "relay" && relayHistoryMode(this.#options.relayHistoryMode) === "background" &&
         this.#sinks.get(kind)?.supportsHistoryStreams?.() === true });
     this.#sessions.set(kind, session);
     return session;

@@ -1,6 +1,10 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 /**
  * 连接级握手（HS1/HS2/HS3）与加密流（spec §5.3 / §5.4）。
@@ -37,6 +41,60 @@ object HandshakeE2e {
 
     fun handshakeMacFromDevice(keys: SessionKeys, hostEphemeralPublic: ByteArray, deviceEphemeralPublic: ByteArray, historyStreams: Boolean = false): ByteArray =
         Crypto.hmacSha256(keys.kDeviceToHost, "hs-d|", Crypto.toBase64Url(hostEphemeralPublic), Crypto.toBase64Url(deviceEphemeralPublic), if (historyStreams) "|history-streams-v1" else "")
+
+    const val SENT_CIPHERTEXT_RING_CAPACITY = 32
+    private val VALID_RESET_CHANNELS = setOf("ctl", "msg", "bulk", "history", "catchup")
+
+    fun hsResetCiphertextHash(ct: String): String = Crypto.toBase64Url(Crypto.sha256(ct))
+
+    fun verifyActiveHandshakeReset(
+        body: JsonObject,
+        kHostToDevice: ByteArray,
+        hostId: String,
+        deviceId: String,
+    ): Boolean {
+        if (body["type"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull != "hs_reset") return false
+        if (body["mode"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull != "active") return false
+        val macText = body["macH"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: return false
+        val actual = runCatching { Crypto.fromBase64Url(macText, "macH") }.getOrNull() ?: return false
+        val expected = Crypto.hmacSha256(kHostToDevice, "hs-reset-active-v1|", hostId, "|", deviceId)
+        return Crypto.constantTimeEqual(expected, actual)
+    }
+
+    fun verifyReactiveHandshakeReset(
+        body: JsonObject,
+        pskRoot: ByteArray,
+        hostId: String,
+        deviceId: String,
+        matchesSent: (ch: String, n: Long, ctHash: String) -> Boolean,
+    ): Boolean {
+        if (body["type"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull != "hs_reset") return false
+        if (body["mode"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull != "reactive") return false
+        val ch = body["ch"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: return false
+        if (ch !in VALID_RESET_CHANNELS) return false
+        val nPrim = body["n"]?.jsonPrimitive ?: return false
+        if (nPrim.isString) return false
+        val n = nPrim.longOrNull ?: return false
+        if (n < 1L || n > 9_007_199_254_740_991L) return false
+        val ctHash = body["ctHash"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: return false
+        val macText = body["macH"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: return false
+        if (!matchesSent(ch, n, ctHash)) return false
+        val actual = runCatching { Crypto.fromBase64Url(macText, "macH") }.getOrNull() ?: return false
+        val expected = Crypto.hmacSha256(
+            pskRoot,
+            "hs-reset-reactive-v1|",
+            hostId,
+            "|",
+            deviceId,
+            "|",
+            ch,
+            "|",
+            n.toString(),
+            "|",
+            ctHash,
+        )
+        return Crypto.constantTimeEqual(expected, actual)
+    }
 }
 
 data class SessionKeys(val kHostToDevice: ByteArray, val kDeviceToHost: ByteArray, val historyStreams: Boolean = false)
@@ -118,10 +176,13 @@ class DeviceHandshake(
  * 对「中继用重放刷错误」也是釜底抽薪。不做应用层重传、不做乱序重排：
  * 底层是有序可靠传输，丢的帧不会迟到。
  */
-class E2eChannel(keys: SessionKeys, role: String) {
+class E2eChannel(keys: SessionKeys, private val role: String) {
+    private data class SentCiphertextEntry(val ch: String, val n: Long, val ctHash: String)
+
     private val sendKey: ByteArray
     private val receiveKey: ByteArray
     private val historyStreams = keys.historyStreams
+    private val sentCiphertexts = ArrayDeque<SentCiphertextEntry>(HandshakeE2e.SENT_CIPHERTEXT_RING_CAPACITY)
 
     /**
      * 序号按 channel 各自计数（spec 票 07）。
@@ -148,6 +209,13 @@ class E2eChannel(keys: SessionKeys, role: String) {
         }
     }
 
+    val hostToDeviceKey: ByteArray
+        get() = (if (role == ROLE_HOST) sendKey else receiveKey).copyOf()
+
+    fun matchesSentCiphertext(ch: String, n: Long, ctHash: String): Boolean = synchronized(this) {
+        sentCiphertexts.any { it.ch == ch && it.n == n && it.ctHash == ctHash }
+    }
+
     /** 下一条该用的序号（按 channel 各自计数）。 */
     fun nextSequence(channel: String): Long = (sendSequences[channel] ?: 0L) + 1
 
@@ -172,7 +240,16 @@ class E2eChannel(keys: SessionKeys, role: String) {
             plaintext = payload,
         )
         sendSequences[channel] = next
-        return EnvelopeV2(v = EnvelopeV2Contract.VERSION, hdr = hdr, ct = Crypto.toBase64Url(sealed))
+        val ct = Crypto.toBase64Url(sealed)
+        if (role == ROLE_DEVICE) {
+            synchronized(this) {
+                if (sentCiphertexts.size >= HandshakeE2e.SENT_CIPHERTEXT_RING_CAPACITY) {
+                    sentCiphertexts.removeFirst()
+                }
+                sentCiphertexts.addLast(SentCiphertextEntry(channel, hdr.n, HandshakeE2e.hsResetCiphertextHash(ct)))
+            }
+        }
+        return EnvelopeV2(v = EnvelopeV2Contract.VERSION, hdr = hdr, ct = ct)
     }
 
     /**

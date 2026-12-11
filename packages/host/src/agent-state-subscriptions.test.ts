@@ -98,4 +98,63 @@ describe("model subscriptions", () => {
     expect(snapshot.unchanged).toEqual(["execution"]);
     expect(registry.read(scope, "execution")?.revision).toBe(1);
   });
+  it("coalesces intermediate revisions per device under msg congestion and preserves compact-v2 delta baseline on drain or safety timer", async () => {
+    const registry = new AgentStateRegistry({ modelEpoch: "model" });
+    const messages: Array<{ device: string; message: RelayToDeviceMessage }> = [];
+    const congested = new Set<string>(["slow"]);
+    const subscriptions = new AgentStateSubscriptions(
+      registry,
+      (device, message) => messages.push({ device, message }),
+      undefined,
+      device => congested.has(device),
+      40,
+    );
+    const baseCollection = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, { id: `k${i}`, text: "payload".repeat(30), rev: 1 }]));
+    registry.commitValue(scope, "delivery", fact(baseCollection, 1));
+    for (const device of ["slow", "fast"]) {
+      subscriptions.register(device, scope, {
+        type: "agent.state.request",
+        requestId: device,
+        subscribe: true,
+        domains: ["delivery"],
+        stateFormat: "compact-v2",
+      });
+    }
+    let latest = baseCollection;
+    for (let rev = 2; rev <= 6; rev++) {
+      latest = { ...latest, k0: { ...latest.k0!, rev } };
+      registry.commitValue(scope, "delivery", fact(latest, rev));
+      await Promise.resolve();
+    }
+    // fast 设备在无积压下逐拍收到 5 次更新，而 slow 设备在积压门控下暂不封帧发送任何过渡修订
+    expect(messages.filter(m => m.device === "fast")).toHaveLength(5);
+    expect(messages.filter(m => m.device === "slow")).toHaveLength(0);
+
+    // 积压排空后主动冲刷：slow 设备只收到唯一 1 条从 baseRevision=1 直达 revision=6 的增量！
+    congested.delete("slow");
+    subscriptions.flushDevice("slow");
+    const slowMessages = messages.filter(m => m.device === "slow");
+    expect(slowMessages).toHaveLength(1);
+    const snap = slowMessages[0]!.message;
+    if (snap.type !== "agent.state.snapshot") throw new Error("expected snapshot");
+    expect(snap.domains[0]!.revision).toBe(6);
+    expect(snap.domains[0]!.delta?.baseRevision).toBe(1);
+    expect(applyStateDelta(baseCollection, snap.domains[0]!.delta!.operations)).toEqual(latest);
+
+    // 即使持续积压不排空，最大合并延迟定时器（40ms）也会兜底强制冲刷，防止状态无限饿死
+    congested.add("slow");
+    const finalState = { ...latest, k1: { ...latest.k1!, rev: 7 } };
+    registry.commitValue(scope, "delivery", fact(finalState, 7));
+    await Promise.resolve();
+    expect(messages.filter(m => m.device === "slow")).toHaveLength(1);
+    await new Promise(resolve => setTimeout(resolve, 65));
+    const afterTimer = messages.filter(m => m.device === "slow");
+    expect(afterTimer).toHaveLength(2);
+    const timerSnap = afterTimer[1]!.message;
+    if (timerSnap.type !== "agent.state.snapshot") throw new Error("expected snapshot");
+    expect(timerSnap.domains[0]!.revision).toBe(7);
+    expect(timerSnap.domains[0]!.delta?.baseRevision).toBe(6);
+    expect(applyStateDelta(latest, timerSnap.domains[0]!.delta!.operations)).toEqual(finalState);
+    subscriptions.close();
+  });
 });

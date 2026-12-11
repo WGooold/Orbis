@@ -11,7 +11,9 @@ import {
   E2eChannel,
   E2eError,
   HostHandshake,
+  buildActiveHandshakeReset,
   buildPlaintextEnvelope,
+  buildReactiveHandshakeReset,
   readHandshakeEnvelope,
   type DeviceRecord,
 } from "@orbis/e2e";
@@ -73,6 +75,51 @@ export class HostDeviceSession {
   }
 
   get historyStreams(): boolean { return this.#channel !== undefined && this.#handshake?.keys.historyStreams === true; }
+
+  /**
+   * 主动会话重置通知：在销毁已确认的会话前用单向临时密钥 `k_h2d` 签名，通知对端立即重跑 HS1。
+   * 仅在会话已 `ready` 时可用；每次新握手都会换新 `k_h2d`，旧重置帧天然不可重放。
+   */
+  buildActiveResetEnvelope(): EnvelopeV2 | undefined {
+    if (this.#channel === undefined || this.#handshake === undefined) return undefined;
+    return buildPlaintextEnvelope({
+      kind: "hs",
+      room: this.#room ?? this.#hostId,
+      from: this.#hostId,
+      to: this.#deviceId,
+      body: buildActiveHandshakeReset({
+        kHostToDevice: this.#handshake.keys.kHostToDevice,
+        hostId: this.#hostId,
+        deviceId: this.#deviceId,
+      }),
+    });
+  }
+
+  /**
+   * 被动会话重置通知：Host 重启或早已无会话（`idle`）时收到对端发来的加密帧，
+   * 用 `pskRoot` 绑定该入站密文摘要签名，供对端对照当前通道最近出站记录后立即重握手。
+   */
+  buildReactiveResetEnvelope(envelope: EnvelopeV2): EnvelopeV2 | undefined {
+    if (this.state !== "idle") return undefined;
+    const { hdr, ct } = envelope;
+    if (hdr.k === "hs" || hdr.k === "pair" || hdr.ch === undefined || !Number.isSafeInteger(hdr.n) || hdr.n < 1) {
+      return undefined;
+    }
+    return buildPlaintextEnvelope({
+      kind: "hs",
+      room: hdr.room,
+      from: this.#hostId,
+      to: this.#deviceId,
+      body: buildReactiveHandshakeReset({
+        pskRoot: this.#pskRoot,
+        hostId: this.#hostId,
+        deviceId: this.#deviceId,
+        ch: hdr.ch,
+        n: hdr.n,
+        ct,
+      }),
+    });
+  }
 
   /**
    * 处理一条来自该设备的帧。

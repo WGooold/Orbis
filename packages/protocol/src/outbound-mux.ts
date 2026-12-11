@@ -133,6 +133,8 @@ export type OutboundMuxOptions<T> = {
   maxWriteAttempts?: number;
   /** Non-bulk queue >= 1 MiB: at most one bounded sample per five seconds. */
   onQueueDiagnostic?: (sample: OutboundQueueDiagnostic) => void;
+  /** Fired once after `isMsgCongested()` armed when `msg` queue empties and transport backlog drops to or below `msgLowWaterBytes`. */
+  onMsgDrained?: () => void;
 };
 
 /**
@@ -157,6 +159,8 @@ export const DEFAULT_BULK_LOW_WATER_BYTES = 64 * 1024;
  * `#pump` 里 `msg` 先于 `bulk` 取，所以两者水位相同也不会互相饿死。
  */
 export const DEFAULT_MSG_LOW_WATER_BYTES = DEFAULT_BULK_LOW_WATER_BYTES;
+/** 封帧前状态合并高水位：高于它时上层暂缓序列化并合并中间修订，直到回落至 `msgLowWaterBytes`。 */
+export const DEFAULT_MSG_COALESCE_HIGH_WATER_BYTES = 2 * DEFAULT_MSG_LOW_WATER_BYTES;
 /** `bulk` 等待队列的字节上限。
  *
  * **它是内存护栏，不是流控。** 流控由传输自己的窗口负责，而今天唯一的窗口是**设备侧的 pull
@@ -219,6 +223,7 @@ export class OutboundChannelMux<T> {
   readonly #drainPollIntervalMs: number;
   /** 上一次 `#pump` 是**因为 socket 积压**停下的（而不是因为队列空或写被拒）。它决定下次用哪个节拍。 */
   #gatedByBacklog = false;
+  #msgDrainArmed = false;
   #bulkWaitMs: number | undefined;
   #queuedBytes = 0;
   #channelBytes: Record<MuxChannel, number> = { ctl: 0, msg: 0, bulk: 0, history: 0, catchup: 0 };
@@ -258,6 +263,27 @@ export class OutboundChannelMux<T> {
 
   get msgQueuedBytes(): number {
     return this.#channelBytes.msg + this.#channelBytes.history + this.#channelBytes.catchup;
+  }
+
+  get transportBacklogBytes(): number {
+    return this.#options.channelBacklog?.("msg") ?? this.#options.backlog?.() ?? 0;
+  }
+
+  /**
+   * 判定实时 `msg` 通道是否处于积压态。
+   * 返回 `true` 时顺手挂载一次 `onMsgDrained` 观察点，确保即便应用层队列已写空而 socket
+   * 缓冲区仍高于低水位，定时器也会持续复查并在排空时唤醒上层冲刷合并后的最新状态。
+   */
+  isMsgCongested(highWaterBytes?: number): boolean {
+    if (this.#stopped) return false;
+    const lowWater = this.#options.msgLowWaterBytes ?? DEFAULT_MSG_LOW_WATER_BYTES;
+    const threshold = highWaterBytes ?? Math.max(DEFAULT_MSG_COALESCE_HIGH_WATER_BYTES, 2 * lowWater);
+    const congested = threshold <= 0 ? true : this.#channelBytes.msg + this.transportBacklogBytes > threshold;
+    if (congested) {
+      this.#msgDrainArmed = true;
+      this.#syncTimer();
+    }
+    return congested;
   }
 
   queueLimitBytes(channel: MuxChannel): number {
@@ -346,6 +372,7 @@ export class OutboundChannelMux<T> {
     this.#channelBytes = { ctl: 0, msg: 0, bulk: 0, history: 0, catchup: 0 };
     this.#bulkBytes = 0;
     this.#gatedByBacklog = false;
+    this.#msgDrainArmed = false;
     this.#bulkWaitMs = undefined;
   }
 
@@ -386,8 +413,12 @@ export class OutboundChannelMux<T> {
       }
     }
     // **只有这里排定时器**：节拍由这一轮的停止原因决定，所以必须在循环之后才定。
+    const lowWater = this.#options.msgLowWaterBytes ?? DEFAULT_MSG_LOW_WATER_BYTES;
+    const drainedMsg = this.#msgDrainArmed && this.#channelBytes.msg === 0 && this.transportBacklogBytes <= lowWater;
+    if (drainedMsg) this.#msgDrainArmed = false;
     this.#syncTimer();
     this.#reportQueueDiagnostic();
+    if (drainedMsg) this.#options.onMsgDrained?.();
   }
 
   /** 交付一帧。返回 `false` 表示它被留在队首（重试），队列已经不再前进。 */
@@ -452,7 +483,7 @@ export class OutboundChannelMux<T> {
   #syncTimer(): void {
     // `ctl` 也算在内：它平时不排队，但写被拒时同样会留在队首等重试。
     const pending = this.#queues.ctl.length + this.#queues.msg.length + this.#queues.history.length + this.#queues.catchup.length + this.#queues.bulk.length;
-    if (pending === 0 || this.#stopped) {
+    if ((pending === 0 && !this.#msgDrainArmed) || this.#stopped) {
       if (this.#timer !== undefined) {
         clearTimeout(this.#timer);
         this.#timer = undefined;
@@ -460,7 +491,9 @@ export class OutboundChannelMux<T> {
       this.#gatedByBacklog = false;
       return;
     }
-    const delay = this.#gatedByBacklog ? this.#drainPollIntervalMs : this.#bulkWaitMs ?? this.#pumpIntervalMs;
+    const delay = pending === 0
+      ? this.#pumpIntervalMs
+      : this.#gatedByBacklog ? this.#drainPollIntervalMs : this.#bulkWaitMs ?? this.#pumpIntervalMs;
     const dueAt = Date.now() + delay;
     // A new msg can need a fast backlog check while bulk is waiting for credit.
     // Keep an earlier wakeup, but never leave that msg behind a long bulk timer.

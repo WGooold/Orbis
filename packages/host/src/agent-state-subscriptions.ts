@@ -6,10 +6,12 @@ type Subscription = { deviceId: string; request: AgentStateRequest; scope: State
 const scopeId = (scope: StateScope): string => JSON.stringify(scope);
 // Match the conversation model's 256 current sessions; host/device subscriptions use separate scopes.
 const MAX_AGENT_SUBSCRIPTIONS_PER_DEVICE = 256;
+const DEFAULT_MAX_COALESCE_DELAY_MS = 1_000;
 
 /** Coalesced complete-domain publications. No I/O or source RPC occurs inside Registry commits. */
 export class AgentStateSubscriptions {
   readonly #entries = new Map<string, Subscription>();
+  readonly #deviceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #unsubscribe: () => void;
   #scheduled = false;
   #closed = false;
@@ -17,8 +19,13 @@ export class AgentStateSubscriptions {
    * `project` adapts a domain value to what one device can parse (ADR-0076 DSH-DESKTOP-06). It runs
    * before delta computation and on the stored baseline, so a delta always moves the device's own view.
    */
-  constructor(readonly registry: AgentStateRegistry, readonly send: (deviceId: string, message: RelayToDeviceMessage) => void,
-    readonly project?: (deviceId: string, scope: StateScope, domain: string, value: unknown) => unknown) {
+  constructor(
+    readonly registry: AgentStateRegistry,
+    readonly send: (deviceId: string, message: RelayToDeviceMessage) => void,
+    readonly project?: (deviceId: string, scope: StateScope, domain: string, value: unknown) => unknown,
+    readonly isCongested?: (deviceId: string) => boolean,
+    readonly maxCoalesceDelayMs = DEFAULT_MAX_COALESCE_DELAY_MS,
+  ) {
     this.#unsubscribe = registry.subscribe(change => this.#changed(change));
   }
   #projected<T extends { value: unknown }>(deviceId: string, scope: StateScope, domain: string, state: T): T {
@@ -40,7 +47,17 @@ export class AgentStateSubscriptions {
     return true;
   }
   clearDevice(deviceId: string): void {
+    const timer = this.#deviceTimers.get(deviceId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.#deviceTimers.delete(deviceId);
+    }
     for (const [key, entry] of this.#entries) if (entry.deviceId === deviceId) this.#entries.delete(key);
+  }
+  /** Flush deferred domain changes for a device when its outbound `msg` queue drains below low water. */
+  flushDevice(deviceId: string, force = false): void {
+    if (this.#closed) return;
+    this.#flushEntries(deviceId, force);
   }
   /** A feature change invalidates compact deltas from the previous device projection. */
   resetHostProjection(deviceId: string): void {
@@ -73,34 +90,70 @@ export class AgentStateSubscriptions {
     queueMicrotask(() => {
       this.#scheduled = false;
       if (this.#closed) return;
-      for (const entry of this.#entries.values()) {
-        if (entry.changed.size === 0) continue;
-        const domains = [...entry.changed]; entry.changed.clear();
-        for (const part of buildAgentStateSnapshotParts({ registry: this.registry, scope: entry.scope,
-          requestId: entry.request.requestId, identity: entry.request, domains, update: true, stateFormat: entry.request.stateFormat })) {
-          if (this.project !== undefined) for (const current of part.domains) {
-            if (current.value !== null) current.value = this.project(entry.deviceId, entry.scope, current.domain, current.value) as typeof current.value;
-          }
-          if (entry.request.stateFormat === "compact-v2") for (const current of part.domains) {
-            const old = entry.baseline.get(current.domain);
-            if (old && old.modelEpoch === current.modelEpoch && old.revision < current.revision &&
-              old.availability === "ready" && current.availability === "ready" &&
-              old.source.producer === current.source.producer && old.source.sourceEpoch === current.source.sourceEpoch && old.source.sourceId === current.source.sourceId) {
-              const operations = stateDelta(old.value, current.value);
-              const delta = operations && { baseRevision: old.revision, operations };
-              if (delta && Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(current.value)) * 0.8) {
-                current.delta = delta; current.value = null;
-              }
-            }
-          }
-          this.send(entry.deviceId, part);
-        }
-        if (entry.request.stateFormat === "compact-v2") for (const domain of domains) {
-          const state = this.registry.read(entry.scope, domain as StateDomain);
-          if (state) entry.baseline.set(domain, this.#projected(entry.deviceId, entry.scope, domain, state)); else entry.baseline.delete(domain);
-        }
-      }
+      this.#flushEntries();
     });
   }
-  close(): void { this.#closed = true; this.#unsubscribe(); this.#entries.clear(); }
+  #flushEntries(targetDeviceId?: string, force = false): void {
+    const congestedDevices = new Set<string>();
+    const flushedDevices = new Set<string>();
+    for (const entry of this.#entries.values()) {
+      if (targetDeviceId !== undefined && entry.deviceId !== targetDeviceId) continue;
+      if (entry.changed.size === 0) continue;
+      if (!force && (congestedDevices.has(entry.deviceId) || this.isCongested?.(entry.deviceId) === true)) {
+        congestedDevices.add(entry.deviceId);
+        this.#armDeviceTimer(entry.deviceId);
+        continue;
+      }
+      flushedDevices.add(entry.deviceId);
+      const domains = [...entry.changed]; entry.changed.clear();
+      for (const part of buildAgentStateSnapshotParts({ registry: this.registry, scope: entry.scope,
+        requestId: entry.request.requestId, identity: entry.request, domains, update: true, stateFormat: entry.request.stateFormat })) {
+        if (this.project !== undefined) for (const current of part.domains) {
+          if (current.value !== null) current.value = this.project(entry.deviceId, entry.scope, current.domain, current.value) as typeof current.value;
+        }
+        if (entry.request.stateFormat === "compact-v2") for (const current of part.domains) {
+          const old = entry.baseline.get(current.domain);
+          if (old && old.modelEpoch === current.modelEpoch && old.revision < current.revision &&
+            old.availability === "ready" && current.availability === "ready" &&
+            old.source.producer === current.source.producer && old.source.sourceEpoch === current.source.sourceEpoch && old.source.sourceId === current.source.sourceId) {
+            const operations = stateDelta(old.value, current.value);
+            const delta = operations && { baseRevision: old.revision, operations };
+            if (delta && Buffer.byteLength(JSON.stringify(delta)) < Buffer.byteLength(JSON.stringify(current.value)) * 0.8) {
+              current.delta = delta; current.value = null;
+            }
+          }
+        }
+        this.send(entry.deviceId, part);
+      }
+      if (entry.request.stateFormat === "compact-v2") for (const domain of domains) {
+        const state = this.registry.read(entry.scope, domain as StateDomain);
+        if (state) entry.baseline.set(domain, this.#projected(entry.deviceId, entry.scope, domain, state)); else entry.baseline.delete(domain);
+      }
+    }
+    for (const deviceId of flushedDevices) {
+      if (congestedDevices.has(deviceId)) continue;
+      const timer = this.#deviceTimers.get(deviceId);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        this.#deviceTimers.delete(deviceId);
+      }
+    }
+  }
+  #armDeviceTimer(deviceId: string): void {
+    if (this.#deviceTimers.has(deviceId)) return;
+    const delay = Math.max(10, this.maxCoalesceDelayMs);
+    const timer = setTimeout(() => {
+      this.#deviceTimers.delete(deviceId);
+      this.flushDevice(deviceId, true);
+    }, delay);
+    timer.unref?.();
+    this.#deviceTimers.set(deviceId, timer);
+  }
+  close(): void {
+    this.#closed = true;
+    this.#unsubscribe();
+    for (const timer of this.#deviceTimers.values()) clearTimeout(timer);
+    this.#deviceTimers.clear();
+    this.#entries.clear();
+  }
 }

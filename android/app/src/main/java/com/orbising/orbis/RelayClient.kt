@@ -942,6 +942,40 @@ class RelayClient internal constructor(
                 state.options.onPairAccepted?.invoke()
             }
             "hs" -> {
+                val rawBody = runCatching {
+                    val decoded = Crypto.fromBase64Url(envelope.ct, "hs.ct").toString(Charsets.UTF_8)
+                    E2eJson.json.parseToJsonElement(decoded).jsonObject
+                }.getOrNull()
+                if (rawBody?.get("type")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull == "hs_reset") {
+                    if (envelope.hdr.n != EnvelopeV2Contract.HANDSHAKE_SEQUENCE ||
+                        envelope.hdr.room != state.room ||
+                        envelope.hdr.from != state.options.hostId ||
+                        envelope.hdr.to != state.options.deviceId
+                    ) {
+                        return
+                    }
+                    val currentChannel = synchronized(state.lock) { state.channel } ?: return
+                    val pskRoot = state.options.pskRoot ?: return
+                    val validActive = HandshakeE2e.verifyActiveHandshakeReset(
+                        body = rawBody,
+                        kHostToDevice = currentChannel.hostToDeviceKey,
+                        hostId = state.options.hostId,
+                        deviceId = state.options.deviceId,
+                    )
+                    val validReactive = !validActive && HandshakeE2e.verifyReactiveHandshakeReset(
+                        body = rawBody,
+                        pskRoot = pskRoot,
+                        hostId = state.options.hostId,
+                        deviceId = state.options.deviceId,
+                        matchesSent = { ch, n, ctHash -> currentChannel.matchesSentCiphertext(ch, n, ctHash) },
+                    )
+                    if (validActive || validReactive) {
+                        val mode = if (validActive) "active" else "reactive"
+                        trace("e2e.hs.reset_verified mode=$mode hostId=${state.options.hostId}")
+                        startHandshake(state, preservePending = true)
+                    }
+                    return
+                }
                 val handshake = synchronized(state.lock) { state.handshake }
                     ?: throw Crypto.E2eCryptoException("not_ready", L10n.tr("收到 hs2 但没有进行中的握手"))
                 val hs2 = PlaintextEnvelope.read<HandshakeAcceptBody>(envelope, "hs")
@@ -949,15 +983,21 @@ class RelayClient internal constructor(
                     throw Crypto.E2eCryptoException("malformed", L10n.tr("期望 hs2，收到 {0}", hs2.type))
                 }
                 val hs3 = handshake.accept(hs2)
+                val installed = synchronized(state.lock) {
+                    if (state.handshake !== handshake) false
+                    else {
+                        state.channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
+                        state.handshake = null
+                        true
+                    }
+                }
+                if (!installed) return
                 sendV2Frame(
                     PlaintextEnvelope.build(
                         "hs", room = state.room, from = state.options.deviceId, to = state.options.hostId,
                         body = hs3,
                     ),
                 )
-                synchronized(state.lock) {
-                    state.channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
-                }
                 trace("e2e.hs.confirmed hostId=${state.options.hostId}")
                 // SC88: Relay rewrites the outer frame version; it cannot select Host
                 // features. Offer our highest implemented business format through a

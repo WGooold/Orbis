@@ -36,6 +36,14 @@ enum E2ECrypto {
         return Data(mac)
     }
 
+    static func sha256(_ data: Data) -> Data {
+        Data(SHA256.hash(data: data))
+    }
+
+    static func sha256(_ text: String) -> Data {
+        sha256(Data(text.utf8))
+    }
+
     static func x25519Private(_ raw: Data) throws -> Curve25519.KeyAgreement.PrivateKey {
         guard raw.count == keyBytes else { throw E2ECryptoError(message: L10n.tr("X25519 私钥长度无效")) }
         return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw)

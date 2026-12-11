@@ -124,6 +124,11 @@ object Crypto {
         return mac.doFinal()
     }
 
+    fun sha256(bytes: ByteArray): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+
+    fun sha256(text: String): ByteArray = sha256(text.toByteArray(Charsets.UTF_8))
+
     // ── AES-256-GCM ─────────────────────────────────────────────────────────────
 
     /** 返回 `ciphertext || tag`：nonce 由序号派生、不随报文传输（见 `envelopeNonce`）。 */

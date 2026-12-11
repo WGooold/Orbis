@@ -276,10 +276,19 @@ export function channelForDeviceMessage(message: {
 
 /** 水位告警的节流窗口，与 relay 的 `MUX_WARN_INTERVAL_MS` 同一判据。 */
 const BULK_WARN_INTERVAL_MS = 10_000;
+const LIVE_PATCH_MAX_COALESCE_DELAY_MS = 1_000;
+
+type PendingLivePatchSlot = {
+  message: Extract<RelayToDeviceMessage, { type: "runtime.event" }>;
+  patch: Extract<RuntimeEvent, { type: "session.patch" }>;
+  timer: NodeJS.Timeout;
+};
 
 export type HostServiceOptions = {
   relayUrl: string;
   relayHistoryMode?: RelayHistoryMode;
+  msgCoalesceHighWaterBytes?: number;
+  reactiveResetIntervalMs?: number;
   credential: string;
   /** 只在 `pair` 时用得到：签发设备管道凭据。 */
   adminToken?: string;
@@ -522,7 +531,8 @@ export class HostService {
    */
   readonly #eventSequences = new Map<string, number>();
   // undefined = capability offered but no accepted interest; null = explicitly closed.
-  readonly #historyInterests = new Map<string, { runtimeId: string; sessionId: string } | null | undefined>();
+  readonly #historyInterests = new Map<string, { runtimeId: string; sessionId?: string } | null | undefined>();
+  readonly #pendingLivePatches = new Map<string, Map<string, PendingLivePatchSlot>>();
   readonly #catalogQueryDevices = new Set<string>();
   /**
    * ADR-0032 的统一状态模型：单写者 Registry + 适配层事实投影。
@@ -1042,6 +1052,16 @@ export class HostService {
       },
       encodeEvent: (runtimeId, event, deviceId) => {
         if (!this.#allowsDeviceRuntime(deviceId, runtimeId)) throw new Error("agent_feature_required");
+        if (event.type === "session.snapshot" && event.range === "preview") {
+          const pending = this.#pendingLivePatches.get(deviceId)?.get(runtimeId);
+          if (pending !== undefined) {
+            if (event.source && pending.patch.source.epoch === event.source.epoch && pending.patch.seq <= event.source.seq) {
+              this.#dropPendingLivePatches(deviceId, runtimeId);
+            } else {
+              this.#flushPendingLivePatches(deviceId, runtimeId, true);
+            }
+          }
+        }
         return this.#encodeForDevice(deviceId, this.#runtimeEventMessage(runtimeId, event));
       },
       acceptSnapshot: (runtimeId, event, verifiedPreview) => {
@@ -1251,10 +1271,11 @@ export class HostService {
       runtimeId => this.#runtimesSnapshot().find(runtime => runtime.runtimeId === runtimeId));
     this.#toolIngestion = new ToolInventoryIngestion(this.#toolInventory);
     const project = (deviceId: string, scope: StateScope, domain: string, value: unknown) => this.#projectHostDomain(deviceId, scope, domain, value);
-    this.#agentStateSubscriptions = new AgentStateSubscriptions(agentStateRegistry, (deviceId, message) => this.#sendToDevice(deviceId, message), project);
+    const isDeviceMsgCongested = (deviceId: string): boolean => this.#links.get(deviceId)?.isMsgCongested() === true;
+    this.#agentStateSubscriptions = new AgentStateSubscriptions(agentStateRegistry, (deviceId, message) => this.#sendToDevice(deviceId, message), project, isDeviceMsgCongested);
     this.#compactState = new CompactStateModel(agentStateRegistry, value => new Map(policyAgentViews(this.#disabledSources).filter(view => view !== 0).map(view =>
       [view, this.#projectCatalog(view, value)])));
-    this.#compactStateSubscriptions = new AgentStateSubscriptions(this.#compactState.registry, (deviceId, message) => this.#sendToDevice(deviceId, message), project);
+    this.#compactStateSubscriptions = new AgentStateSubscriptions(this.#compactState.registry, (deviceId, message) => this.#sendToDevice(deviceId, message), project, isDeviceMsgCongested);
     for (const codex of [options.codexRuntime, options.codexDesktopRuntime]) {
       if (codex !== undefined) this.#attachCodexBackend(codex);
     }
@@ -2143,7 +2164,13 @@ export class HostService {
     this.#agentStateSubscriptions.clearDevice(deviceId);
     this.#compactStateSubscriptions.clearDevice(deviceId);
     this.#sessionSync.clearDevice(deviceId);
-    this.#historyInterests.delete(deviceId);
+    this.#dropPendingLivePatches(deviceId);
+    if (this.#historyInterests.has(deviceId)) {
+      const current = this.#historyInterests.get(deviceId);
+      if (current && !this.#allowsDeviceRuntime(deviceId, current.runtimeId)) {
+        this.#historyInterests.set(deviceId, null);
+      }
+    }
     this.#fieldTraffic.release(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
   }
@@ -4255,6 +4282,7 @@ export class HostService {
     this.#lan = undefined;
     for (const link of this.#links.values()) link.close();
     this.#links.clear();
+    this.#dropPendingLivePatches();
     this.#historyInterests.clear();
     this.#catalogQueryDevices.clear();
     await this.#loopback?.stop();
@@ -4355,6 +4383,7 @@ export class HostService {
     this.#messageFileReferences.releaseDevice(deviceId);
     this.#links.get(deviceId)?.close();
     this.#links.delete(deviceId);
+    this.#dropPendingLivePatches(deviceId);
     this.#deviceFeatures.delete(deviceId); this.#deviceViewEpochs.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
@@ -4401,6 +4430,9 @@ export class HostService {
       // 见 #attachRelaySink）。这种事默认是无声的，而它恰好是「手机在等 HS2、Host 这边
       // 一点痕迹都没有」的成因，所以必须留一行日志。
       const link = this.#requireLink(deviceId);
+      if (path === "relay" && this.#relay?.state === "connected" && !link.hasSink("relay")) {
+        this.#attachRelaySink(link);
+      }
       if (!link.handle(path, envelope)) {
         this.#options.log?.(`${path} 路径没有出口，丢弃来自 ${deviceId} 的 ${envelope.hdr.k} 帧`);
       }
@@ -4410,7 +4442,7 @@ export class HostService {
       this.#options.log?.(
         `处理来自 ${deviceId} 的帧失败：${isE2eError(error) ? `${error.code} ` : ""}${describeError(error)}`,
       );
-      if (envelope.hdr.k === "hs") this.#links.get(deviceId)?.detach(path);
+      if (envelope.hdr.k === "hs") this.#links.get(deviceId)?.resetSession(path);
     }
   }
 
@@ -4600,7 +4632,18 @@ export class HostService {
         scope?.kind === "agent" && scope.key.sessionId === message.sessionId);
       if (accepted) this.#historyInterests.set(deviceId, message.runtimeId === null ? null :
         { runtimeId: message.runtimeId, sessionId: message.sessionId! });
-      else if (this.#historyInterests.has(deviceId)) this.#historyInterests.set(deviceId, undefined);
+      else if (this.#historyInterests.has(deviceId)) this.#historyInterests.set(deviceId,
+        message.runtimeId === null ? null : { runtimeId: message.runtimeId });
+      const nextInterest = this.#historyInterests.get(deviceId);
+      const pendingByRuntime = this.#pendingLivePatches.get(deviceId);
+      if (pendingByRuntime !== undefined) {
+        for (const [pendingRuntimeId, slot] of pendingByRuntime) {
+          if (!nextInterest || nextInterest.runtimeId !== pendingRuntimeId ||
+              (nextInterest.sessionId !== undefined && nextInterest.sessionId !== slot.patch.sessionId)) {
+            this.#dropPendingLivePatches(deviceId, pendingRuntimeId);
+          }
+        }
+      }
       this.#sendToDevice(deviceId, { type: "session.history.interest.result", protocolVersion: PROTOCOL_VERSION,
         requestId: message.requestId, accepted });
       return;
@@ -5980,6 +6023,7 @@ export class HostService {
     this.#agentStateSubscriptions.clearDevice(deviceId);
     this.#compactStateSubscriptions.clearDevice(deviceId);
     this.#sessionSync.clearDevice(deviceId);
+    this.#dropPendingLivePatches(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
     this.#syncDeviceTransfers(deviceId);
@@ -6033,6 +6077,7 @@ export class HostService {
     );
     if (change.to === undefined) {
       this.#sessionSync.clearDevice(deviceId);
+      this.#dropPendingLivePatches(deviceId);
       return;
     }
     this.#sendToDevice(deviceId, {
@@ -6041,6 +6086,9 @@ export class HostService {
       path: change.to,
       ...(change.rttMs === undefined ? {} : { rttMs: Math.round(change.rttMs) }),
     });
+    this.#agentStateSubscriptions.flushDevice(deviceId);
+    this.#compactStateSubscriptions.flushDevice(deviceId);
+    this.#flushPendingLivePatches(deviceId);
     this.#options.onPathChange?.(deviceId, change);
   }
 
@@ -6294,7 +6342,8 @@ export class HostService {
       link: this.#links.get(device.deviceId), interest: this.#historyInterests.get(device.deviceId) }));
     queueMicrotask(() => {
       void Promise.all(recipients.map(async ({ device, link, interest }) => {
-        const watching = interest === undefined || interest !== null && interest.runtimeId === runtimeId && interest.sessionId === sessionId;
+        const watching = interest === undefined || interest !== null && interest.runtimeId === runtimeId &&
+          (interest.sessionId === undefined || interest.sessionId === sessionId);
         if (watching && await link?.confirmNotificationReachability()) return undefined;
         // Unpair/replacement may race the probe. Never revive an old recipient.
         return this.#allowsDeviceRuntime(device.deviceId, runtimeId) && this.#store.devices.some(current => current.deviceId === device.deviceId && !current.revoked && current.pskRoot === device.pskRoot)
@@ -6321,8 +6370,94 @@ export class HostService {
     this.#sendToDevice(deviceId, this.#notifications.snapshot(runtimeId, deviceId));
   }
 
+  #dropPendingLivePatches(deviceId?: string, runtimeId?: string): void {
+    if (deviceId !== undefined) {
+      const byRuntime = this.#pendingLivePatches.get(deviceId);
+      if (byRuntime === undefined) return;
+      if (runtimeId !== undefined) {
+        const slot = byRuntime.get(runtimeId);
+        if (slot !== undefined) {
+          clearTimeout(slot.timer);
+          byRuntime.delete(runtimeId);
+          if (byRuntime.size === 0) this.#pendingLivePatches.delete(deviceId);
+        }
+        return;
+      }
+      for (const slot of byRuntime.values()) clearTimeout(slot.timer);
+      this.#pendingLivePatches.delete(deviceId);
+      return;
+    }
+    for (const [id, byRuntime] of this.#pendingLivePatches) {
+      if (runtimeId !== undefined) {
+        const slot = byRuntime.get(runtimeId);
+        if (slot !== undefined) {
+          clearTimeout(slot.timer);
+          byRuntime.delete(runtimeId);
+          if (byRuntime.size === 0) this.#pendingLivePatches.delete(id);
+        }
+      } else {
+        for (const slot of byRuntime.values()) clearTimeout(slot.timer);
+      }
+    }
+    if (runtimeId === undefined) this.#pendingLivePatches.clear();
+  }
+
+  #storePendingLivePatch(
+    deviceId: string,
+    runtimeId: string,
+    message: Extract<RelayToDeviceMessage, { type: "runtime.event" }>,
+    patch: Extract<RuntimeEvent, { type: "session.patch" }>,
+  ): void {
+    let byRuntime = this.#pendingLivePatches.get(deviceId);
+    if (byRuntime === undefined) {
+      byRuntime = new Map();
+      this.#pendingLivePatches.set(deviceId, byRuntime);
+    }
+    const existing = byRuntime.get(runtimeId);
+    if (existing !== undefined) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      this.#flushPendingLivePatches(deviceId, runtimeId, true);
+    }, LIVE_PATCH_MAX_COALESCE_DELAY_MS);
+    timer.unref?.();
+    byRuntime.set(runtimeId, { message: { ...message, event: patch }, patch, timer });
+  }
+
+  #flushPendingLivePatches(deviceId: string, runtimeId?: string, force = false): void {
+    const byRuntime = this.#pendingLivePatches.get(deviceId);
+    if (byRuntime === undefined || byRuntime.size === 0) return;
+    const link = this.#links.get(deviceId);
+    if (link === undefined || link.active === undefined) {
+      this.#dropPendingLivePatches(deviceId, runtimeId);
+      return;
+    }
+    if (!force && link.isMsgCongested()) return;
+    const targets = runtimeId !== undefined ? [runtimeId] : [...byRuntime.keys()];
+    for (const targetRuntimeId of targets) {
+      const slot = byRuntime.get(targetRuntimeId);
+      if (slot === undefined) continue;
+      if (!force && link.isMsgCongested()) break;
+      clearTimeout(slot.timer);
+      byRuntime.delete(targetRuntimeId);
+      if (byRuntime.size === 0) this.#pendingLivePatches.delete(deviceId);
+      const interest = this.#historyInterests.get(deviceId);
+      if (interest !== undefined &&
+          (!interest || interest.runtimeId !== targetRuntimeId ||
+            (interest.sessionId !== undefined && interest.sessionId !== slot.patch.sessionId))) continue;
+      if (this.#visibleTo(deviceId, slot.message) === undefined) continue;
+      try {
+        const payload = this.#encodeForDevice(deviceId, slot.message);
+        link.send(payload, channelForDeviceMessage(slot.message), outboundQueueSource(slot.message, payload.byteLength));
+      } catch (error) {
+        this.#options.onDeviceError?.(deviceId, error);
+      }
+    }
+  }
+
   #broadcastDeviceMessage(message: RelayToDeviceMessage): void {
-    if (message.type === "runtime.offline") this.#deviceMessageRendering.releaseRuntime(message.runtimeId);
+    if (message.type === "runtime.offline") {
+      this.#dropPendingLivePatches(undefined, message.runtimeId);
+      this.#deviceMessageRendering.releaseRuntime(message.runtimeId);
+    }
     if (message.type === "runtime.online" || message.type === "runtime.offline") this.refreshHostFacts();
     if (message.type === "runtime.online") {
       message = { ...message, runtime: this.#stampRuntimeBotRole(message.runtime) };
@@ -6351,11 +6486,48 @@ export class HostService {
     if (message.type === "runtime.event" && chatEvent) {
       const scope = this.#agentFacts.scopeOf(message.runtimeId);
       const sessionId = "sessionId" in message.event ? message.event.sessionId : scope?.kind === "agent" ? scope.key.sessionId : undefined;
+      const pureLivePatch = message.event.type === "session.patch" &&
+        message.event.source.ready &&
+        (!message.event.entries || message.event.entries.length === 0)
+        ? message.event
+        : undefined;
       for (const [deviceId, link] of this.#links) {
         const interest = this.#historyInterests.get(deviceId);
         if (interest !== undefined &&
-            (!interest || interest.runtimeId !== message.runtimeId || interest.sessionId !== sessionId)) continue;
+            (!interest || interest.runtimeId !== message.runtimeId ||
+              (interest.sessionId !== undefined && interest.sessionId !== sessionId))) continue;
         if (!visible(deviceId)) continue;
+        const existing = this.#pendingLivePatches.get(deviceId)?.get(message.runtimeId);
+        if (pureLivePatch !== undefined && (existing !== undefined || link.isMsgCongested())) {
+          if (existing !== undefined) {
+            if (existing.patch.sessionId === pureLivePatch.sessionId &&
+                existing.patch.source.epoch === pureLivePatch.source.epoch &&
+                pureLivePatch.baseSeq === existing.patch.seq &&
+                pureLivePatch.seq > existing.patch.baseSeq) {
+              const mergedPatch = { ...pureLivePatch, baseSeq: existing.patch.baseSeq };
+              existing.patch = mergedPatch;
+              existing.message = { ...message, event: mergedPatch };
+              if (!link.isMsgCongested()) this.#flushPendingLivePatches(deviceId, message.runtimeId, true);
+              continue;
+            }
+            this.#flushPendingLivePatches(deviceId, message.runtimeId, true);
+            if (!link.isMsgCongested()) {
+              try { const payload = this.#encodeForDevice(deviceId, message); link.send(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength)); }
+              catch (error) { this.#options.onDeviceError?.(deviceId, error); }
+              continue;
+            }
+          }
+          this.#storePendingLivePatch(deviceId, message.runtimeId, message, pureLivePatch);
+          continue;
+        }
+        if (existing !== undefined) {
+          if (message.event.type === "session.patch" && !message.event.source.ready &&
+              existing.patch.source.epoch !== message.event.source.epoch) {
+            this.#dropPendingLivePatches(deviceId, message.runtimeId);
+          } else {
+            this.#flushPendingLivePatches(deviceId, message.runtimeId, true);
+          }
+        }
         try { const payload = this.#encodeForDevice(deviceId, message); link.send(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength)); }
         catch (error) { this.#options.onDeviceError?.(deviceId, error); }
       }
@@ -6432,15 +6604,26 @@ export class HostService {
       compatible: true,
       hostId: this.#identity.hostId,
       device: record,
-      relayHistoryMode: this.#options.relayHistoryMode ?? "shared",
+      relayHistoryMode: relayHistoryMode(this.#options.relayHistoryMode),
+      ...(this.#options.msgCoalesceHighWaterBytes === undefined ? {} : { msgCoalesceHighWaterBytes: this.#options.msgCoalesceHighWaterBytes }),
+      ...(this.#options.reactiveResetIntervalMs === undefined ? {} : { reactiveResetIntervalMs: this.#options.reactiveResetIntervalMs }),
+      onMsgDrained: () => {
+        this.#agentStateSubscriptions.flushDevice(deviceId);
+        this.#compactStateSubscriptions.flushDevice(deviceId);
+        this.#flushPendingLivePatches(deviceId);
+      },
       onQueueDiagnostic: (path, sample) => {
         for (const input of outboundQueueDiagnosticRecords(deviceId, path, sample)) this.recordDiagnostic(input);
       },
       onQueueAdmissionRejected: (path, rejection) => {
         this.recordDiagnostic(outboundQueueAdmissionRecord(deviceId, path, rejection));
+        const src = rejection.source;
+        const sourceDetail = src === undefined
+          ? ""
+          : `，来源 ${src.type}${src.eventType ? `/${src.eventType}` : ""}${src.runtimeId ? ` (${src.runtimeId})` : ""}`;
         this.#options.log?.(
           `[queue] ${path}/${rejection.channel} 出站队列达到上限（${rejection.queuedBytes}/${rejection.queueLimitBytes} 字节，` +
-          `请求 ${rejection.requestedBytes} 字节）：摘除路径并等待重新握手`,
+          `请求 ${rejection.requestedBytes} 字节${sourceDetail}）：摘除路径并等待重新握手`,
         );
       },
       ...(this.#options.probeIntervalMs === undefined ? {} : { probeIntervalMs: this.#options.probeIntervalMs }),
@@ -6487,7 +6670,7 @@ export class HostService {
         this.#options.log?.(
           `${kind} 路径上的写入重试耗尽（${describeError(error)}）：摘掉这条路径，让选路回落`,
         );
-        this.#links.get(deviceId)?.detach(kind);
+        this.#links.get(deviceId)?.resetSession(kind);
       },
       onError: (error) => {
         this.#options.onDeviceError?.(deviceId, error);

@@ -451,4 +451,36 @@ describe("independent native stream admission", () => {
       expect(wsSent).toEqual(["state"]);
     } finally { shared.stop(); }
   });
+
+  it("arms onMsgDrained when msg queue + socket backlog exceed coalesce high water and fires once drained to low water", () => {
+    vi.useFakeTimers();
+    let backlog = 200_000;
+    let drained = 0;
+    const sent: string[] = [];
+    const mux = new OutboundChannelMux<string>({
+      write: frame => { sent.push(frame); },
+      backlog: () => backlog,
+      onMsgDrained: () => { drained += 1; },
+    });
+    try {
+      // Socket backlog alone exceeds 128 KiB high-water mark even when queue is empty.
+      expect(mux.isMsgCongested()).toBe(true);
+      expect(drained).toBe(0);
+      mux.enqueue("msg", "queued-under-backlog", 1024);
+      expect(sent).toEqual([]);
+      // Backlog drops to 80 KiB (still above 64 KiB low water): not drained yet.
+      backlog = 80_000;
+      vi.advanceTimersByTime(15);
+      expect(drained).toBe(0);
+      // Backlog drops to 32 KiB (<= 64 KiB low water): queued msg writes out, and once backlog stays <= 64 KiB onMsgDrained fires once.
+      backlog = 32_000;
+      vi.advanceTimersByTime(15);
+      expect(sent).toEqual(["queued-under-backlog"]);
+      expect(drained).toBe(1);
+      expect(mux.isMsgCongested()).toBe(false);
+    } finally {
+      mux.stop();
+      vi.useRealTimers();
+    }
+  });
 });
