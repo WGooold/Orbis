@@ -567,6 +567,21 @@ export class BotForemanBackend {
             .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
           break;
         }
+        if (command.name.startsWith("skill:")) {
+          const skillSlug = command.name.slice("skill:".length).trim();
+          if (!skillSlug) {
+            this.#result(session, commandId, "failure", "missing_skill_name");
+            break;
+          }
+          const trimmedArgs = command.args.trim();
+          const text = trimmedArgs ? `/${command.name} ${trimmedArgs}` : `/${command.name}`;
+          this.#handleUserMessage(session, commandId, {
+            type: "user_message",
+            text,
+            ...(command.messageId ? { messageId: command.messageId } : {}),
+          });
+          break;
+        }
         return "unsupported";
       }
 
@@ -682,7 +697,10 @@ export class BotForemanBackend {
     try {
       const { images, nonImagePaths } = await loadImageAttachments(command.attachments);
       const allPaths = command.attachments ?? [];
-      const basePrompt = internalPromptOverride ?? command.text;
+      const rawBasePrompt = internalPromptOverride ?? command.text;
+      const basePrompt = isInternalSystemWake
+        ? rawBasePrompt
+        : await session.manager.expandSkillPrompt(rawBasePrompt);
       const promptWithAttachments =
         allPaths.length > 0
           ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
@@ -894,13 +912,14 @@ export class BotForemanBackend {
       outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
       persistedMessages,
     };
-    this.#send(session, finishedEvent);
     session.source.transaction(() => {
       session.source.observe(finishedEvent);
       session.source.discardLiveMessage(turn.user.messageId);
       session.source.discardLiveMessage(turn.assistant.messageId);
       session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null, persistedMessages);
     });
+    session.source.flushPending();
+    this.#send(session, finishedEvent);
 
     for (const stopId of turn.stops) {
       this.#result(session, stopId, status === "cancelled" ? "success" : "not_cancelable");
@@ -960,7 +979,10 @@ export class BotForemanBackend {
   }
 
   async #emitCapabilities(session: ActiveBotSession): Promise<void> {
-    const candidates = await session.manager.modelResolver.listCandidates();
+    const [candidates, installedSkills] = await Promise.all([
+      session.manager.modelResolver.listCandidates(),
+      session.manager.listInstalledSkills(),
+    ]);
     const commands: RuntimeSlashCommand[] = [
       {
         name: "thinking",
@@ -995,6 +1017,14 @@ export class BotForemanBackend {
             })),
           ],
         },
+      });
+    }
+    for (const skill of installedSkills.slice(0, 64)) {
+      const desc = (skill.description ?? skill.name).replace(/\r?\n+/g, " ").trim().slice(0, 240);
+      commands.push({
+        name: `skill:${skill.directory}`,
+        description: desc || skill.name,
+        source: "skill",
       });
     }
     this.#send(session, { type: "runtime.capabilities", capabilities: { commands } });

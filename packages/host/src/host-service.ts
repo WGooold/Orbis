@@ -2560,7 +2560,10 @@ export class HostService {
       this.#unsubscribeEnablement = this.#options.agentEnablement.subscribe(snapshot => this.#applyManagedPolicy(snapshot));
     }
     if (this.#options.extensionManager) {
-      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
+      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => {
+        this.#broadcastExtensionsSnapshot(snapshot);
+        void this.#botBackend?.refreshAllBots();
+      });
     }
     this.#attachBotManager();
     await this.#seedBotOwnedTargets().catch(() => undefined);
@@ -3704,6 +3707,9 @@ export class HostService {
   #attachBotManager(): void {
     const manager = this.#options.botManager;
     if (!manager) return;
+    if (this.#options.extensionManager) {
+      manager.attachExtensions(this.#options.extensionManager);
+    }
     manager.attachHost({
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",

@@ -99,6 +99,7 @@
      - `cleanup_worktree`：校验目标工作树确系总管创建、无未提交脏文件且改动已合入目标分支（或经用户明确确认放弃）后，安全执行 `git worktree remove` 并更新任务卡为「已清场」
    - 审批与等待：`list_approvals`、`resolve_approval`、`wait_condition`（支持定时提醒与只读命令退出码 0-Token 周期检查）、`cancel_wait`
    - 记忆治理：`memory_show`、`memory_search`、`memory_update`、`memory_forget`、`memory_demote`、`memory_retire`
+   - 专属 Skill 按需加载与受控自安装（严格限定当前 `bot:<botId>` 作用域，联动 `ExtensionManager` 实时同步桌面「Skill 与 MCP」页面，支持 `disable-model-invocation: true` 与 `/skill:<name>` 显式调用）：`read_skill`、`list_skill_catalog`、`install_skill`（直接编写 `markdown`+`extraFiles`、本机目录导入 `sourceDir`、GitHub 浅克隆校验 `repoUrl`+`subpath`）、`toggle_skill`
    - `<stateDir>/bot/home/bin/orbis-bot` 裁剪瘦身为**仅供外部派发子会话（Worker）回调使用**的极简信使（仅保留 `worker-ask` 与 `worker-done` 回环上报）。
 3. **`Pi Core` 凭据复用与零门槛降级（`BotModelResolver`）**：
    - 统一通过 `BotModelResolver` 复用 `ProviderManager` 已配置的 API Key 与 OAuth 凭据驱动进程内 `Pi Core`（`@earendil-works/pi-agent-core` + `@earendil-works/pi-ai`），不再暴露多 Agent 底座切换开关。

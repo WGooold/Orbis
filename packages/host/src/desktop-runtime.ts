@@ -324,6 +324,7 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
+    this.#bot.attachExtensions(this.#extensions);
     this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
       botStateDir,
       ...(this.#qa ? {

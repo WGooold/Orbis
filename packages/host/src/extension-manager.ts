@@ -213,6 +213,10 @@ export class ExtensionManager {
     if (onUpdate) this.#listeners.add(onUpdate);
   }
 
+  get skillsSsotDir(): string {
+    return resolveSkillsSsotDir(this.#paths);
+  }
+
   subscribe(listener: (snapshot: AgentExtensionsSnapshot) => void): () => void {
     this.#listeners.add(listener);
     return () => {

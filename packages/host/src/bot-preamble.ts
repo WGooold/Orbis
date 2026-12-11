@@ -189,12 +189,13 @@ export function buildBotForemanSystemPrompt(input: {
       : [];
 
   const enabledSkills = input.skills ?? [];
-  const skillsLines =
-    enabledSkills.length > 0
+  const skillsLines: string[] = [
+    "",
+    "## 专属 Skill 体系（按 Bot 独立挂载，按需加载与受控自安装）",
+    "- 作用域与管理：每个 Bot 拥有独立的 Skill 开关（与桌面端「Skill 与 MCP」页面实时同步）。你可通过 `list_skill_catalog` 查看本机中央技能库、通过 `toggle_skill` 开启或停用当前 Bot 自身的技能，或通过 `install_skill` 自主编写沉淀新 Skill（`directory` + `markdown` + 可选 `extraFiles`）、导入本机目录（`sourceDir`）或从 GitHub 仓库拉取入库（`repoUrl` + 可选 `subpath`），所有操作仅作用于当前 Bot，不影响其他 Bot；用户也可通过 `/skill:<名称> [参数]` 显式调用已启用技能。",
+    ...(enabledSkills.length > 0
       ? [
-          "",
-          "## 已启用专属 Skill（仅限当前 Bot，按需调用 `read_skill` 读取）",
-          "- 以下为当前 Bot 独立启用的专属 Skill 摘要（不同 Bot 之间的 Skill 相互独立）。当用户意图或任务领域命中某项 Skill 时，先调用 `read_skill` 读取其 `SKILL.md`（及目录内附属参考文件）再按规范回复或拆单编排；若需派发底层编码 Agent 施工，将 Skill 中的关键约束提炼写入派单 `prompt`：",
+          "- 当前已启用专属 Skill（当任务命中某项 Skill 时，先调用 `read_skill` 读取其 `SKILL.md` 及附属参考文件再按规范回复或拆单；若需派发底层编码 Worker 施工，将 Skill 中的关键约束提炼写入派单 `prompt`）：",
           ...enabledSkills.map(
             (s) =>
               `  - \`${s.directory}\`${s.name && s.name !== s.directory ? `（${s.name}）` : ""}${
@@ -202,7 +203,10 @@ export function buildBotForemanSystemPrompt(input: {
               }`,
           ),
         ]
-      : [];
+      : [
+          "- 当前尚未启用自动触发的专属 Skill（如需复用已有技能或自建新技能，可调用 `list_skill_catalog`、`toggle_skill` 或 `install_skill`）。",
+        ]),
+  ];
 
   const firstRunSection = isDefaultBotSoul(input.soul)
     ? [

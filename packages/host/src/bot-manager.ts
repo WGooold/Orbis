@@ -1,12 +1,14 @@
 import { exec, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
+  botSkillTargetId,
   isBotRuntimeId,
   type AgentKind,
   type BotCollabGroup,
@@ -77,8 +79,21 @@ import {
   type BotForemanCollabNodeToolInput,
   type BotForemanToolCallbacks,
 } from "./bot-tools.js";
+import { ExtensionError, ExtensionManager } from "./extension-manager.js";
+import { isDirectory } from "./extension-targets.js";
 import type { ProviderManager } from "./provider-manager.js";
-import { readBotSkillResource, scanSkillsDirectory } from "./skill-library.js";
+import {
+  SkillConflictError,
+  SkillValidationError,
+  expandBotSkillCommand,
+  parseSkillMarkdown,
+  readBotSkillResource,
+  readSkillFromDirectory,
+  scanSkillsDirectory,
+  validateSkillDirectory,
+  withClonedGitSkill,
+  type InstalledSkillInfo,
+} from "./skill-library.js";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -306,6 +321,7 @@ export type BotManagerOptions = {
   power?: BackgroundRunPower;
   providers?: ProviderManager;
   modelResolver?: BotModelResolver;
+  extensionManager?: ExtensionManager;
 };
 
 export class BotManager {
@@ -329,6 +345,8 @@ export class BotManager {
   readonly #modelResolver: BotModelResolver;
   readonly #coreEngine: BotCoreEngine;
   readonly #historyService: BotHistoryService;
+  #extensionManager: ExtensionManager | undefined;
+  #fallbackExtensionManager: ExtensionManager | undefined;
   #callbacks: BotHostCallbacks | undefined;
   #peerCallbacks: BotPeerCallbacks | undefined;
   #ledgerCache: PersistedBotLedger | undefined;
@@ -363,6 +381,7 @@ export class BotManager {
     this.#sessionsRoot = join(this.#homeDir, "sessions");
     this.#autoReleaseMs = Math.max(0, options?.autoReleaseMs ?? DEFAULT_AUTO_RELEASE_MS);
     this.#power = options?.power ?? createBackgroundRunPower();
+    this.#extensionManager = options?.extensionManager;
 
     this.#modelResolver =
       options?.modelResolver ??
@@ -439,6 +458,376 @@ export class BotManager {
       skill,
       ...(file !== undefined ? { file } : {}),
     });
+  }
+
+  listInstalledSkills(): Promise<InstalledSkillInfo[]> {
+    return scanSkillsDirectory(this.skillsDir).catch(() => []);
+  }
+
+  async expandSkillPrompt(text: string): Promise<string> {
+    const res = await expandBotSkillCommand({
+      skillsDir: this.skillsDir,
+      text,
+    });
+    return res.expandedText;
+  }
+
+  attachExtensions(extensions: ExtensionManager | undefined): void {
+    this.#extensionManager = extensions;
+  }
+
+  #resolveExtensionManager(): ExtensionManager {
+    if (this.#extensionManager) return this.#extensionManager;
+    if (!this.#fallbackExtensionManager) {
+      this.#fallbackExtensionManager = new ExtensionManager(this.#stateDir, {
+        botStateDir: this.#stateDir,
+      });
+    }
+    return this.#fallbackExtensionManager;
+  }
+
+  #isUnderCanonicalRoot(candidatePath: string, rootPath: string): boolean {
+    const candVariants = this.#canonicalPathVariants(candidatePath);
+    for (const rv of this.#canonicalPathVariants(rootPath)) {
+      const prefix = rv.endsWith(sep) ? rv : `${rv}${sep}`;
+      for (const cv of candVariants) {
+        if (cv === rv || cv.startsWith(prefix)) return true;
+      }
+    }
+    return false;
+  }
+
+  async listSkillCatalog(query?: string) {
+    const ext = this.#resolveExtensionManager();
+    const selfTarget = botSkillTargetId(this.#botId);
+    const [snapshot, diskSsotSkills] = await Promise.all([
+      ext.read(),
+      scanSkillsDirectory(ext.skillsSsotDir).catch(() => []),
+    ]);
+    const diskByDir = new Map(diskSsotSkills.map((s) => [s.directory, s]));
+    const seen = new Set<string>();
+    const items: Array<{
+      directory: string;
+      name: string;
+      description?: string;
+      enabled: boolean;
+      state: string;
+      managed: boolean;
+      disableModelInvocation?: boolean;
+      repoUrl?: string;
+      sharedWithOtherTargets: boolean;
+    }> = [];
+
+    for (const s of snapshot.skills) {
+      if (s.origin === "builtin") continue;
+      seen.add(s.directory);
+      const selfBind = s.targets.find((b) => b.target === selfTarget);
+      const diskMeta = diskByDir.get(s.directory);
+      const sharedWithOtherTargets = s.targets.some((b) => b.target !== selfTarget && b.enabled === true);
+      items.push({
+        directory: s.directory,
+        name: s.name,
+        ...(s.description ? { description: s.description } : {}),
+        enabled: selfBind?.enabled === true,
+        state: selfBind?.state ?? "disabled",
+        managed: true,
+        ...(diskMeta?.disableModelInvocation ? { disableModelInvocation: true } : {}),
+        ...(s.repoUrl ? { repoUrl: s.repoUrl } : {}),
+        sharedWithOtherTargets,
+      });
+    }
+
+    for (const d of diskSsotSkills) {
+      if (seen.has(d.directory)) continue;
+      items.push({
+        directory: d.directory,
+        name: d.name,
+        ...(d.description ? { description: d.description } : {}),
+        enabled: false,
+        state: "unmanaged",
+        managed: false,
+        ...(d.disableModelInvocation ? { disableModelInvocation: true } : {}),
+        sharedWithOtherTargets: false,
+      });
+    }
+
+    const q = query?.trim().toLowerCase() ?? "";
+    const filtered = q
+      ? items.filter(
+          (item) =>
+            item.directory.toLowerCase().includes(q) ||
+            item.name.toLowerCase().includes(q) ||
+            (item.description ?? "").toLowerCase().includes(q),
+        )
+      : items;
+
+    return {
+      ok: true,
+      botId: this.#botId,
+      target: selfTarget,
+      count: filtered.length,
+      skills: filtered,
+    };
+  }
+
+  async installSkill(args: {
+    directory?: string;
+    markdown?: string;
+    extraFiles?: Array<{ path: string; content: string }> | Record<string, string>;
+    sourceDir?: string;
+    repoUrl?: string;
+    subpath?: string;
+    ref?: string;
+    overwrite?: boolean;
+  }) {
+    await this.ensureHome();
+    const ext = this.#resolveExtensionManager();
+    const selfTarget = botSkillTargetId(this.#botId);
+    const hasMarkdown = typeof args.markdown === "string" && args.markdown.trim().length > 0;
+    const hasSourceDir = typeof args.sourceDir === "string" && args.sourceDir.trim().length > 0;
+    const hasRepoUrl = typeof args.repoUrl === "string" && args.repoUrl.trim().length > 0;
+    const modeCount = Number(hasMarkdown) + Number(hasSourceDir) + Number(hasRepoUrl);
+    if (modeCount !== 1) {
+      return {
+        ok: false,
+        error: "请在 markdown（直接编写）、sourceDir（本机目录导入）或 repoUrl（Git 仓库拉取）三种来源中择一提供",
+      };
+    }
+
+    const normalizeExtraFiles = (
+      raw: Array<{ path: string; content: string }> | Record<string, string> | undefined,
+    ): Record<string, string> | undefined => {
+      if (!raw) return undefined;
+      if (Array.isArray(raw)) {
+        const out: Record<string, string> = {};
+        for (const entry of raw) {
+          if (entry && typeof entry.path === "string" && typeof entry.content === "string") {
+            out[entry.path] = entry.content;
+          }
+        }
+        return Object.keys(out).length > 0 ? out : undefined;
+      }
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === "string") out[k] = v;
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    const executeStagedInstall = async (staged: {
+      directory: string;
+      markdown?: string;
+      extraFiles?: Record<string, string>;
+      sourceDir?: string;
+      repoUrl?: string;
+    }) => {
+      const directory = validateSkillDirectory(staged.directory);
+      const [snapshot, existingOnDisk] = await Promise.all([
+        ext.read(),
+        isDirectory(join(ext.skillsSsotDir, directory)),
+      ]);
+      const existingManaged = snapshot.skills.find((s) => s.id === directory || s.directory === directory);
+
+      if (existingManaged || existingOnDisk) {
+        if (args.overwrite !== true) {
+          const alreadyEnabled = existingManaged?.targets.find((b) => b.target === selfTarget)?.enabled === true;
+          return {
+            ok: false,
+            alreadyExists: true,
+            directory,
+            enabled: alreadyEnabled,
+            error: `中央技能库已存在同名技能「${directory}」。若只需对当前 Bot 启用现有技能，请直接调用 toggle_skill({ skill: "${directory}", enabled: true })；若确需覆盖更新，请传 overwrite: true。`,
+          };
+        }
+        if (existingManaged?.origin === "builtin") {
+          return { ok: false, directory, error: `技能「${directory}」为受保护的内置技能，禁止覆盖` };
+        }
+        const usedByOtherTargets =
+          existingManaged?.targets.some((b) => b.target !== selfTarget && b.enabled === true) ?? false;
+        if (usedByOtherTargets) {
+          return {
+            ok: false,
+            directory,
+            error: `技能「${directory}」当前已被其他 Bot 或编码 Agent 启用，为保障多端隔离禁止覆盖共享技能；请改用新的 directory 名称，或调用 toggle_skill 直接启用现有技能。`,
+          };
+        }
+      }
+
+      const res = await ext.installSkill({
+        directory,
+        ...(staged.sourceDir ? { sourceDir: staged.sourceDir } : {}),
+        ...(staged.markdown ? { markdown: staged.markdown } : {}),
+        ...(staged.extraFiles ? { extraFiles: staged.extraFiles } : {}),
+        ...(staged.repoUrl ? { repoUrl: staged.repoUrl } : {}),
+        overwriteExisting: Boolean(args.overwrite),
+        enabledTargets: { [selfTarget]: true },
+      });
+      await this.#callbacks?.refreshForemanMetadata?.(this.#botId).catch(() => undefined);
+      const installedMeta = await readSkillFromDirectory(join(this.skillsDir, directory), directory).catch(
+        () => undefined,
+      );
+      return {
+        ok: res.status === "applied" || res.status === "unchanged",
+        status: res.status,
+        directory,
+        name: installedMeta?.name ?? directory,
+        ...(installedMeta?.description ? { description: installedMeta.description } : {}),
+        disableModelInvocation: installedMeta?.disableModelInvocation === true,
+        target: selfTarget,
+        enabled: true,
+        ...(res.message ? { message: res.message } : {}),
+      };
+    };
+
+    try {
+      if (hasMarkdown) {
+        const rawDir = args.directory?.trim() ?? "";
+        if (!rawDir) {
+          return { ok: false, error: "使用 markdown 直接创建新技能时，必须指定单段 directory 目录名" };
+        }
+        const directory = validateSkillDirectory(rawDir);
+        const parsedMeta = parseSkillMarkdown(args.markdown!, directory);
+        if (!parsedMeta.description) {
+          return {
+            ok: false,
+            error: "SKILL.md 顶部须包含 YAML frontmatter 并提供非空 description（例如 ---\\nname: my-skill\\ndescription: 触发条件与技能用途\\n---）",
+          };
+        }
+        const extraFiles = normalizeExtraFiles(args.extraFiles);
+        return await executeStagedInstall({
+          directory,
+          markdown: args.markdown!,
+          ...(extraFiles ? { extraFiles } : {}),
+        });
+      }
+
+      if (hasSourceDir) {
+        const rawSource = args.sourceDir!.trim();
+        if (!isAbsolute(rawSource) || !(await isDirectory(rawSource))) {
+          return { ok: false, error: "sourceDir 必须是本机已存在的绝对目录路径" };
+        }
+        const canonicalSource = await realpath(rawSource);
+        const home = homedir();
+        const forbiddenRoots = [
+          this.#stateDir,
+          join(home, ".ssh"),
+          join(home, ".gnupg"),
+          join(home, ".aws"),
+        ];
+        if (forbiddenRoots.some((root) => this.#isUnderCanonicalRoot(canonicalSource, root))) {
+          return { ok: false, error: "禁止从受保护配置或凭据目录导入技能" };
+        }
+        const ledger = await this.#loadLedger();
+        if (
+          (ledger.projectDirs ?? []).length > 0 &&
+          !this.#isPathWithinProjectScope(canonicalSource, ledger) &&
+          !this.#isUnderCanonicalRoot(canonicalSource, ext.skillsSsotDir)
+        ) {
+          return {
+            ok: false,
+            error: "当前项目专属 Bot 仅允许从所管辖的项目目录、工作树或中央技能库导入技能",
+          };
+        }
+        const inferredDir = validateSkillDirectory(args.directory?.trim() || basename(canonicalSource));
+        await readSkillFromDirectory(canonicalSource, inferredDir);
+        return await executeStagedInstall({
+          directory: inferredDir,
+          sourceDir: canonicalSource,
+        });
+      }
+
+      return await withClonedGitSkill(
+        {
+          repoUrl: args.repoUrl!,
+          ...(args.subpath ? { subpath: args.subpath } : {}),
+          ...(args.ref ? { ref: args.ref } : {}),
+          ...(args.directory ? { directory: args.directory } : {}),
+        },
+        async ({ sourceDir: clonedDir, directory, normalizedRepoUrl }) =>
+          executeStagedInstall({
+            directory,
+            sourceDir: clonedDir,
+            repoUrl: normalizedRepoUrl,
+          }),
+      );
+    } catch (error) {
+      if (
+        error instanceof SkillValidationError ||
+        error instanceof SkillConflictError ||
+        error instanceof ExtensionError
+      ) {
+        return { ok: false, error: error.message };
+      }
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async toggleSkill(args: { skill: string; enabled: boolean }) {
+    await this.ensureHome();
+    const query = args.skill.trim();
+    if (!query) {
+      return { ok: false, error: "请提供要开启或停用的 Skill 目录名或名称" };
+    }
+    const ext = this.#resolveExtensionManager();
+    const selfTarget = botSkillTargetId(this.#botId);
+    try {
+      const snapshot = await ext.read();
+      const lower = query.toLowerCase();
+      const matched =
+        snapshot.skills.find((s) => s.origin !== "builtin" && (s.id === query || s.directory === query)) ??
+        snapshot.skills.find((s) => s.origin !== "builtin" && s.directory.toLowerCase() === lower) ??
+        snapshot.skills.find((s) => s.origin !== "builtin" && s.name.toLowerCase() === lower);
+
+      if (!matched) {
+        if (args.enabled) {
+          const diskSkills = await scanSkillsDirectory(ext.skillsSsotDir).catch(() => []);
+          const diskMatch =
+            diskSkills.find((s) => s.directory === query) ??
+            diskSkills.find((s) => s.directory.toLowerCase() === lower) ??
+            diskSkills.find((s) => s.name.toLowerCase() === lower);
+          if (diskMatch) {
+            const adopted = await ext.installSkill({
+              directory: diskMatch.directory,
+              sourceDir: diskMatch.ssotPath,
+              overwriteExisting: false,
+              enabledTargets: { [selfTarget]: true },
+            });
+            await this.#callbacks?.refreshForemanMetadata?.(this.#botId).catch(() => undefined);
+            return {
+              ok: adopted.status === "applied" || adopted.status === "unchanged",
+              status: adopted.status,
+              directory: diskMatch.directory,
+              name: diskMatch.name,
+              target: selfTarget,
+              enabled: true,
+              ...(adopted.message ? { message: adopted.message } : {}),
+            };
+          }
+        }
+        return {
+          ok: false,
+          error: `未在中央技能库中找到名为「${query}」的技能，请先调用 list_skill_catalog 查看可用技能或使用 install_skill 安装。`,
+        };
+      }
+
+      const res = await ext.toggleSkill({
+        skillId: matched.id,
+        target: selfTarget,
+        enabled: args.enabled,
+      });
+      await this.#callbacks?.refreshForemanMetadata?.(this.#botId).catch(() => undefined);
+      return {
+        ok: res.status === "applied" || res.status === "unchanged",
+        status: res.status,
+        directory: matched.directory,
+        name: matched.name,
+        target: selfTarget,
+        enabled: args.enabled,
+        ...(res.message ? { message: res.message } : {}),
+      };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
 
   get modelResolver(): BotModelResolver {
@@ -977,11 +1366,13 @@ export class BotManager {
       soul: files.soul,
       memory: files.memory,
       topics,
-      skills: installedSkills.map((s) => ({
-        directory: s.directory,
-        name: s.name,
-        ...(s.description ? { description: s.description } : {}),
-      })),
+      skills: installedSkills
+        .filter((s) => !s.disableModelInvocation)
+        .map((s) => ({
+          directory: s.directory,
+          name: s.name,
+          ...(s.description ? { description: s.description } : {}),
+        })),
       items: ledger.items,
       collabGroups: (ledger.collabGroups ?? []).map((r) => r.group),
       queuedCount: internal.queuedDispatches.length,
@@ -1489,11 +1880,16 @@ export class BotManager {
       },
 
       readSkill: async ({ skill, file }) =>
-        readBotSkillResource({
-          skillsDir: this.skillsDir,
-          skill,
-          ...(file !== undefined ? { file } : {}),
-        }),
+        this.readSkill(skill, file),
+
+      listSkillCatalog: async ({ query }) =>
+        this.listSkillCatalog(query),
+
+      installSkill: async (args) =>
+        this.installSkill(args),
+
+      toggleSkill: async (args) =>
+        this.toggleSkill(args),
     };
   }
 
@@ -2588,8 +2984,9 @@ export class BotManager {
       await this.#coreEngine.probeModel(ledger.modelId).catch(() => null);
       if (rawPrompt) {
         this.recordOwnerPrompt(rawPrompt);
+        const expandedPrompt = await this.expandSkillPrompt(rawPrompt);
         await this.#coreEngine.setThinkingLevel(ledger.thinkingLevel ?? "medium");
-        await this.#coreEngine.prompt(rawPrompt);
+        await this.#coreEngine.prompt(expandedPrompt);
         await this.#reconcileBotDiskAfterTurn(ledger);
       }
     }

@@ -100,8 +100,20 @@ export interface BotForemanToolCallbacks {
   listBots?(): Promise<unknown>;
   askBot?(args: { targetBot: string; prompt: string }): Promise<unknown>;
 
-  // 6. Per-bot independent Skills (read-only progressive disclosure inside <botHomeDir>/skills)
+  // 6. Per-bot independent Skills (strictly scoped to bot:<this.#botId> via ExtensionManager)
   readSkill?(args: { skill: string; file?: string }): Promise<unknown>;
+  listSkillCatalog?(args: { query?: string }): Promise<unknown>;
+  installSkill?(args: {
+    directory?: string;
+    markdown?: string;
+    extraFiles?: Array<{ path: string; content: string }> | Record<string, string>;
+    sourceDir?: string;
+    repoUrl?: string;
+    subpath?: string;
+    ref?: string;
+    overwrite?: boolean;
+  }): Promise<unknown>;
+  toggleSkill?(args: { skill: string; enabled: boolean }): Promise<unknown>;
 }
 
 function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
@@ -552,6 +564,125 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): HarnessTool[
             }),
             (args: { skill: string; file?: string }) => cb.readSkill!(args),
             "safe",
+          ),
+        ]
+      : []),
+    ...(cb.listSkillCatalog
+      ? [
+          makeTool(
+            "list_skill_catalog",
+            "查看本机 Skill 目录库",
+            "列出本机中央技能库（~/.agents/skills）中已有的全部 Skill 及当前 Bot 自身的启用状态（已有技能可直接调用 toggle_skill 启用，无需重复安装）。",
+            Type.Object({
+              query: Type.Optional(
+                Type.String({
+                  description: "可选搜索关键词（匹配技能目录名、名称或描述）",
+                }),
+              ),
+            }),
+            (args: { query?: string }) => cb.listSkillCatalog!(args),
+            "safe",
+          ),
+        ]
+      : []),
+    ...(cb.installSkill
+      ? [
+          makeTool(
+            "install_skill",
+            "创建或安装当前 Bot 专属 Skill",
+            "将新 Skill 安装入中央技能库（~/.agents/skills）并自动且仅对当前 Bot 自身启用（同步桌面「Skill 与 MCP」页面，不影响其他 Bot 或编码 Agent）。支持三种来源：(1) 直接传入 directory + markdown（+ 可选 extraFiles）编写沉淀新 Skill；(2) 传入 sourceDir 收编本机现成技能目录；(3) 传入 repoUrl（+ 可选 subpath / ref）从 GitHub 仓库浅克隆校验入库。",
+            Type.Object({
+              directory: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  maxLength: 128,
+                  description: "单段技能目录名（如 release-gate）；直接编写 markdown 时必填，从 sourceDir 或 repoUrl 导入时可省略自动推断",
+                }),
+              ),
+              markdown: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "直接编写新 Skill 时的 SKILL.md 内容（建议包含 YAML frontmatter 的 name 与 description）",
+                }),
+              ),
+              extraFiles: Type.Optional(
+                Type.Array(
+                  Type.Object({
+                    path: Type.String({
+                      minLength: 1,
+                      description: "技能目录内相对路径，如 references/spec.md 或 scripts/helper.py",
+                    }),
+                    content: Type.String({
+                      description: "UTF-8 文件内容",
+                    }),
+                  }),
+                  {
+                    maxItems: 32,
+                    description: "直接编写新 Skill 时的可选附属参考文件列表",
+                  },
+                ),
+              ),
+              sourceDir: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "从本机现成技能目录导入时的绝对路径（目录内须含 SKILL.md）",
+                }),
+              ),
+              repoUrl: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "从 GitHub / Git 仓库拉取时的 https:// 地址、GitHub /tree/<branch>/<subpath> 链接或 owner/repo 简写",
+                }),
+              ),
+              subpath: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "多技能 Git 仓库内的技能子目录相对路径（如 skills/skill-creator）",
+                }),
+              ),
+              ref: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "可选 Git 分支或标签名",
+                }),
+              ),
+              overwrite: Type.Optional(
+                Type.Boolean({
+                  description: "当中央库已存在同名技能且未被其他 Bot/Agent 启用时，是否允许覆盖更新（默认 false）",
+                }),
+              ),
+            }),
+            (
+              args: {
+                directory?: string;
+                markdown?: string;
+                extraFiles?: Array<{ path: string; content: string }>;
+                sourceDir?: string;
+                repoUrl?: string;
+                subpath?: string;
+                ref?: string;
+                overwrite?: boolean;
+              },
+            ) => cb.installSkill!(args),
+          ),
+        ]
+      : []),
+    ...(cb.toggleSkill
+      ? [
+          makeTool(
+            "toggle_skill",
+            "开启或停用当前 Bot 专属 Skill",
+            "仅开启或停用当前 Bot 自身的指定 Skill（禁止也无法修改其他 Bot 或其他编码 Agent 的开关，操作后立即生效并同步桌面管理页）。",
+            Type.Object({
+              skill: Type.String({
+                minLength: 1,
+                description: "目标 Skill 的目录名或名称",
+              }),
+              enabled: Type.Boolean({
+                description: "true 为对当前 Bot 启用，false 为对当前 Bot 停用",
+              }),
+            }),
+            (args: { skill: string; enabled: boolean }) => cb.toggleSkill!(args),
           ),
         ]
       : []),
