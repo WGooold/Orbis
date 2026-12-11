@@ -53,8 +53,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DesktopWindows
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
@@ -669,6 +667,7 @@ private data class WorkspaceQuickPill(
     val title: String,
     val icon: ImageVector,
     val path: String,
+    val isFavorite: Boolean = false,
 )
 
 private fun quickRootIcon(kind: String): ImageVector = when (kind) {
@@ -810,17 +809,6 @@ fun SharedWorkspaceSheetContent(
                 )
             }
         }
-        for (root in roots) {
-            if (!seen.add(root.path)) continue
-            list.add(
-                WorkspaceQuickPill(
-                    id = root.id,
-                    title = L10n.tr(root.name),
-                    icon = quickRootIcon(root.kind),
-                    path = root.path,
-                ),
-            )
-        }
         for (fav in favoritePaths) {
             if (!seen.add(fav)) continue
             list.add(
@@ -829,6 +817,18 @@ fun SharedWorkspaceSheetContent(
                     title = sharedWorkspaceFolderDisplayName(fav),
                     icon = Icons.Rounded.Star,
                     path = fav,
+                    isFavorite = true,
+                ),
+            )
+        }
+        for (root in roots) {
+            if (!seen.add(root.path)) continue
+            list.add(
+                WorkspaceQuickPill(
+                    id = root.id,
+                    title = L10n.tr(root.name),
+                    icon = quickRootIcon(root.kind),
+                    path = root.path,
                 ),
             )
         }
@@ -1676,10 +1676,13 @@ fun SharedWorkspaceSheetContent(
                     .padding(bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val quickPillsScrollState = rememberScrollState()
+
                 // Header
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(if (!isDockedSplit) sheetDragHandleModifier() else Modifier)
                         .padding(horizontal = 16.dp, vertical = if (isDockedSplit) 6.dp else 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1705,7 +1708,15 @@ fun SharedWorkspaceSheetContent(
                     if (canWriteCurrentDirectory) {
                         NeumorphIconButton(
                             onClick = {
+                                val wasFavorited = isCurrentPathFavorited
+                                val folderName = sharedWorkspaceFolderDisplayName(currentPath)
                                 favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, currentPath)
+                                if (!wasFavorited) {
+                                    showToast(L10n.tr("已收藏「{0}」到快捷栏", folderName))
+                                    scope.launch { quickPillsScrollState.animateScrollTo(0) }
+                                } else {
+                                    showToast(L10n.tr("已取消收藏「{0}」", folderName))
+                                }
                             },
                             icon = if (isCurrentPathFavorited) Icons.Rounded.Star else Icons.Rounded.StarBorder,
                             contentDescription = if (isCurrentPathFavorited) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录"),
@@ -1763,14 +1774,7 @@ fun SharedWorkspaceSheetContent(
                         }
                     }
 
-                    if (!isDockedSplit) {
-                        NeumorphIconButton(
-                            onClick = { onToggleFullScreen(!fullScreen) },
-                            icon = if (fullScreen) Icons.Rounded.ExpandMore else Icons.Rounded.ExpandLess,
-                            contentDescription = if (fullScreen) L10n.tr("收起为半屏") else L10n.tr("展开全屏"),
-                            compact = true,
-                        )
-                    }
+
 
                     NeumorphIconButton(
                         onClick = closeAction,
@@ -1819,7 +1823,7 @@ fun SharedWorkspaceSheetContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
+                            .horizontalScroll(quickPillsScrollState)
                             .padding(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -1834,6 +1838,12 @@ fun SharedWorkspaceSheetContent(
                                     onClearHighlight()
                                     onListDirectory(pill.path)
                                 },
+                                onLongClick = if (pill.isFavorite) {
+                                    {
+                                        favoritePaths = SharedWorkspaceFavoritesStore.toggle(context, hostId, pill.path)
+                                        showToast(L10n.tr("已取消收藏「{0}」", pill.title))
+                                    }
+                                } else null,
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1843,7 +1853,7 @@ fun SharedWorkspaceSheetContent(
                                     Icon(
                                         pill.icon,
                                         contentDescription = null,
-                                        tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        tint = if (selected || pill.isFavorite) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(15.dp),
                                     )
                                     Text(

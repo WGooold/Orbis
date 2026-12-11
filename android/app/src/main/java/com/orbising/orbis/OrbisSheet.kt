@@ -59,6 +59,9 @@ internal fun OrbisBottomSheet(
     tonalElevation: Dp = 0.dp,
     dragHandle: (@Composable () -> Unit)? = { DefaultSheetGrip() },
     maxHeightFraction: Float = 1f,
+    collapsedHeightFraction: Float? = null,
+    expanded: Boolean = true,
+    onExpandedChange: ((Boolean) -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val appearance = remember { Animatable(0f) }
@@ -67,6 +70,8 @@ internal fun OrbisBottomSheet(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val currentDismiss by rememberUpdatedState(onDismissRequest)
+    val currentExpanded by rememberUpdatedState(expanded)
+    val currentOnExpandedChange by rememberUpdatedState(onExpandedChange)
     fun close(action: () -> Unit) {
         if (closing) return
         closing = true
@@ -76,19 +81,6 @@ internal fun OrbisBottomSheet(
         }
     }
     fun dismiss() = close { currentDismiss() }
-    val dragModifier = Modifier.pointerInput(Unit) {
-        detectVerticalDragGestures(
-            onVerticalDrag = { change, amount ->
-                change.consume()
-                if (!closing) scope.launch { drag.snapTo((drag.value + amount).coerceAtLeast(0f)) }
-            },
-            onDragEnd = {
-                if (drag.value > with(density) { 72.dp.toPx() }) dismiss()
-                else scope.launch { drag.animateTo(0f, OrbisMotion.drag()) }
-            },
-            onDragCancel = { scope.launch { drag.animateTo(0f, OrbisMotion.drag()) } },
-        )
-    }
     // Compose 1.7's non-default-width Dialog measures from screenHeightDp instead of the
     // window's constraints. A full-screen native window must use its actual measure specs.
     Dialog(onDismissRequest = ::dismiss, properties = DialogProperties(decorFitsSystemWindows = false)) {
@@ -118,17 +110,116 @@ internal fun OrbisBottomSheet(
             BoxWithConstraints(Modifier.fillMaxSize()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                 .imePadding().padding(top = 16.dp)) {
+                val containerHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+                val hasDetents = collapsedHeightFraction != null && collapsedHeightFraction < maxHeightFraction
+                val collapsedPx = containerHeightPx * (collapsedHeightFraction ?: maxHeightFraction)
+                val expandedPx = containerHeightPx * maxHeightFraction
+                val currentCollapsedPx by rememberUpdatedState(collapsedPx)
+                val currentExpandedPx by rememberUpdatedState(expandedPx)
+                val sheetHeight = remember { Animatable(if (!hasDetents || expanded) expandedPx else collapsedPx) }
+                var dragging by remember { mutableStateOf(false) }
+                LaunchedEffect(hasDetents, expanded, collapsedPx, expandedPx) {
+                    if (!hasDetents || dragging) return@LaunchedEffect
+                    val target = if (expanded) expandedPx else collapsedPx
+                    if (kotlin.math.abs(sheetHeight.value - target) > 1f) {
+                        sheetHeight.animateTo(target, OrbisMotion.drag())
+                    }
+                }
+                val dragModifier = Modifier.pointerInput(hasDetents) {
+                    var dragStartedExpanded = false
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            dragging = true
+                            dragStartedExpanded = currentExpanded
+                        },
+                        onVerticalDrag = { change, amount ->
+                            change.consume()
+                            if (closing) return@detectVerticalDragGestures
+                            if (!hasDetents) {
+                                scope.launch { drag.snapTo((drag.value + amount).coerceAtLeast(0f)) }
+                            } else {
+                                scope.launch {
+                                    val minH = currentCollapsedPx
+                                    val maxH = currentExpandedPx
+                                    if (drag.value > 0f) {
+                                        val nextDrag = drag.value + amount
+                                        if (nextDrag >= 0f) {
+                                            drag.snapTo(nextDrag)
+                                        } else {
+                                            drag.snapTo(0f)
+                                            sheetHeight.snapTo((sheetHeight.value - nextDrag).coerceIn(minH, maxH))
+                                        }
+                                    } else {
+                                        val nextHeight = sheetHeight.value - amount
+                                        if (nextHeight >= minH) {
+                                            sheetHeight.snapTo(nextHeight.coerceAtMost(maxH))
+                                        } else {
+                                            sheetHeight.snapTo(minH)
+                                            drag.snapTo((minH - nextHeight).coerceAtLeast(0f))
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            dragging = false
+                            val dismissThreshold = with(density) { 72.dp.toPx() }
+                            if (drag.value > dismissThreshold) {
+                                dismiss()
+                            } else {
+                                scope.launch { drag.animateTo(0f, OrbisMotion.drag()) }
+                                if (hasDetents) {
+                                    val minH = currentCollapsedPx
+                                    val maxH = currentExpandedPx
+                                    val detentThreshold = with(density) { 48.dp.toPx() }
+                                    val mid = (minH + maxH) / 2f
+                                    val targetExpanded = if (!dragStartedExpanded) {
+                                        sheetHeight.value > minH + detentThreshold || sheetHeight.value >= mid
+                                    } else {
+                                        !(sheetHeight.value < maxH - detentThreshold || sheetHeight.value < mid)
+                                    }
+                                    val targetPx = if (targetExpanded) maxH else minH
+                                    scope.launch { sheetHeight.animateTo(targetPx, OrbisMotion.drag()) }
+                                    if (targetExpanded != currentExpanded) {
+                                        currentOnExpandedChange?.invoke(targetExpanded)
+                                    }
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            dragging = false
+                            scope.launch {
+                                drag.animateTo(0f, OrbisMotion.drag())
+                                if (hasDetents) {
+                                    val targetPx = if (currentExpanded) currentExpandedPx else currentCollapsedPx
+                                    sheetHeight.animateTo(targetPx, OrbisMotion.drag())
+                                }
+                            }
+                        },
+                    )
+                }
+                val heightModifier = if (hasDetents) {
+                    Modifier.height(with(density) { sheetHeight.value.toDp() })
+                } else {
+                    Modifier.heightIn(max = maxHeight * maxHeightFraction)
+                }
                 CompositionLocalProvider(LocalSheetDragModifier provides dragModifier) {
                     OrbisModalSurface(modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp).fillMaxWidth()
-                        .heightIn(max = maxHeight * maxHeightFraction).then(modifier).graphicsLayer {
+                        .then(heightModifier).then(modifier).graphicsLayer {
                             alpha = appearance.value
                             translationY = with(density) { 24.dp.toPx() } * (1 - appearance.value) + drag.value
+                        }.pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent()
+                                }
+                            }
                         }.testTag("orbis-sheet-surface"), shape = RoundedCornerShape(32.dp),
                         containerColor = containerColor, contentInset = 16.dp) {
                         // Own the bottom inset once, inside the measured surface. Every caller's
                         // footer and scroll viewport now share the same safe available height.
                         Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
-                            if (dragHandle != null) Box(Modifier.fillMaxWidth().heightIn(min = 32.dp)
+                            if (dragHandle != null) Box(Modifier.fillMaxWidth().heightIn(min = 36.dp)
                                 .testTag("orbis-sheet-grip").then(dragModifier), contentAlignment = Alignment.Center) { dragHandle() }
                             CompositionLocalProvider(LocalSheetCommit provides ::close) { content() }
                         }

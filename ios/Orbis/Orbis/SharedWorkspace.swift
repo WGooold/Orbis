@@ -518,6 +518,7 @@ private struct WorkspaceQuickPill: Identifiable, Equatable {
     let title: String
     let symbol: String
     let path: String
+    var isFavorite: Bool = false
 }
 
 /// Zero-config full-disk File Workspace (Phone half/full bottom sheet + iPad right split-pane + immersive preview & quick-chat).
@@ -564,7 +565,9 @@ struct SharedWorkspaceSheetView: View {
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAccent) private var envAccent
+    @Environment(\.orbisSheetSelectedDetent) private var sheetSelectedDetent
     @State private var searchText = ""
+    @State private var favoriteScrollTrigger = 0
     @State private var hadRemoteSearch = false
     @FocusState private var searchFocused: Bool
     @State private var isGridView = true
@@ -643,6 +646,10 @@ struct SharedWorkspaceSheetView: View {
                 list.append(WorkspaceQuickPill(id: "session-cwd", title: L10n.tr("当前会话"), symbol: "terminal", path: trimmedCwd))
             }
         }
+        for fav in favoritePaths where !seen.contains(fav) {
+            seen.insert(fav)
+            list.append(WorkspaceQuickPill(id: "fav:\(fav)", title: sharedWorkspaceFolderDisplayName(fav), symbol: "star.fill", path: fav, isFavorite: true))
+        }
         for root in connection.sharedWorkspaceRoots {
             guard !seen.contains(root.path) else { continue }
             seen.insert(root.path)
@@ -656,10 +663,6 @@ struct SharedWorkspaceSheetView: View {
             }
             list.append(WorkspaceQuickPill(id: root.id, title: L10n.tr(root.name), symbol: symbol, path: root.path))
         }
-        for fav in favoritePaths where !seen.contains(fav) {
-            seen.insert(fav)
-            list.append(WorkspaceQuickPill(id: "fav:\(fav)", title: sharedWorkspaceFolderDisplayName(fav), symbol: "star.fill", path: fav))
-        }
         return list
     }
 
@@ -670,6 +673,12 @@ struct SharedWorkspaceSheetView: View {
                 SharedWorkspaceDetentDriver(fullScreen: fullScreen)
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
+                    .onChange(of: sheetSelectedDetent) { _, detent in
+                        let isLarge = (detent == .large)
+                        if fullScreen != isLarge {
+                            fullScreen = isLarge
+                        }
+                    }
             }
 
             if let file = connection.sharedWorkspacePreviewFile {
@@ -873,7 +882,15 @@ struct SharedWorkspaceSheetView: View {
                         tint: isCurrentPathFavorited ? accent : nil,
                         compact: true
                     ) {
+                        let wasFavorited = isCurrentPathFavorited
+                        let folderName = sharedWorkspaceFolderDisplayName(currentPath)
                         favoritePaths = SharedWorkspaceFavoritesStore.toggle(hostId: hostIdentityKey, path: currentPath)
+                        if !wasFavorited {
+                            showTransientFeedback(L10n.tr("已收藏「{0}」到快捷栏", folderName))
+                            favoriteScrollTrigger += 1
+                        } else {
+                            showTransientFeedback(L10n.tr("已取消收藏「{0}」", folderName))
+                        }
                     }
                 }
 
@@ -916,17 +933,7 @@ struct SharedWorkspaceSheetView: View {
                     .accessibilityLabel(L10n.tr("上传到当前目录"))
                 }
 
-                if !isDockedSplit {
-                    OrbisIconButton(
-                        symbol: fullScreen ? "chevron.down" : "chevron.up",
-                        label: fullScreen ? L10n.tr("收起为半屏") : L10n.tr("展开全屏"),
-                        compact: true
-                    ) {
-                        withAnimation(.orbisCollapse) {
-                            fullScreen.toggle()
-                        }
-                    }
-                }
+
 
                 OrbisIconButton(
                     symbol: "xmark",
@@ -966,30 +973,51 @@ struct SharedWorkspaceSheetView: View {
             // Quick-Access Shortcuts & Pinned Favorites
             let pills = quickPills
             if !pills.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(pills) { pill in
-                            let selected = !currentPath.isEmpty && currentPath == pill.path
-                            Button {
-                                connection.clearSharedWorkspaceHighlight()
-                                connection.listSharedWorkspace(path: pill.path)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: pill.symbol)
-                                        .font(.system(size: 13, weight: .medium))
-                                    Text(pill.title)
-                                        .font(.orbisLabel(selected ? .semibold : .regular))
-                                        .lineLimit(1)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(pills) { pill in
+                                let selected = !currentPath.isEmpty && currentPath == pill.path
+                                Button {
+                                    connection.clearSharedWorkspaceHighlight()
+                                    connection.listSharedWorkspace(path: pill.path)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: pill.symbol)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(selected || pill.isFavorite ? accent : palette.secondary)
+                                        Text(pill.title)
+                                            .font(.orbisLabel(selected ? .semibold : .regular))
+                                            .foregroundStyle(selected ? accent : palette.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 38)
                                 }
-                                .foregroundStyle(selected ? accent : palette.secondary)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 38)
+                                .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+                                .frame(minHeight: 48)
+                                .id(pill.id)
+                                .contextMenu {
+                                    if pill.isFavorite {
+                                        Button(role: .destructive) {
+                                            favoritePaths = SharedWorkspaceFavoritesStore.toggle(hostId: hostIdentityKey, path: pill.path)
+                                            showTransientFeedback(L10n.tr("已取消收藏「{0}」", pill.title))
+                                        } label: {
+                                            Label(L10n.tr("取消收藏"), systemImage: "star.slash")
+                                        }
+                                    }
+                                }
                             }
-                            .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
-                            .frame(minHeight: 48)
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                    .onChange(of: favoriteScrollTrigger) { _, _ in
+                        if let targetId = pills.first?.id {
+                            withAnimation(.orbisCollapse) {
+                                proxy.scrollTo(targetId, anchor: .leading)
+                            }
                         }
                     }
-                    .padding(.horizontal, 16)
                 }
             }
 

@@ -3707,18 +3707,16 @@ internal fun ChatScreen(
         content = historyPage,
     )
     if (sharedWorkspaceOpen && !isTabletWorkspaceSplit) {
-        val sheetHeightFraction by animateFloatAsState(
-            targetValue = if (sharedWorkspaceFullScreen) 0.94f else 0.56f,
-            animationSpec = tween(InteractionMotion.duration(InteractionMotion.Panel)),
-            label = "shared-workspace-sheet-height",
-        )
         ModalBottomSheet(
             onDismissRequest = {
                 model.clearSharedWorkspacePreview()
                 sharedWorkspaceOpen = false
             },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            maxHeightFraction = sheetHeightFraction,
+            maxHeightFraction = 0.94f,
+            collapsedHeightFraction = 0.56f,
+            expanded = sharedWorkspaceFullScreen,
+            onExpandedChange = { sharedWorkspaceFullScreen = it },
         ) {
             SharedWorkspaceSheetContent(
                 roots = state.sharedWorkspaceRoots,

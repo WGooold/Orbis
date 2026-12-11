@@ -797,6 +797,7 @@ internal object LocalizationCatalog {
         "取消回答" to "Cancel answer",
         "取消导出" to "Cancel export",
         "取消常用目录" to "Unpin folder",
+        "取消收藏" to "Unpin",
         "取消添加电脑" to "Cancel adding computer",
         "取消盯守" to "Stop watching",
         "取消草案" to "Cancel draft",
@@ -932,9 +933,9 @@ internal object LocalizationCatalog {
         "基于这张图的效果生成对应的深色模式版本" to "Create a dark-mode counterpart based on this image",
         "填写其他答案" to "Enter another answer",
         "填写回答" to "Enter your answer",
-        "处理中" to "Working",
     )
     private fun part6(): Map<String, String> = mapOf(
+        "处理中" to "Working",
         "处理中…" to "Processing…",
         "复制" to "Copy",
         "复制代码" to "Copy code",
@@ -1084,9 +1085,9 @@ internal object LocalizationCatalog {
         "工具清单等待任务已满。" to "Tool inventory waiting task limit reached.",
         "工具清单读取未送达。" to "Tool inventory request was not delivered.",
         "工具清单读取超时" to "Tool inventory read timed out",
-        "工具清单读取超时，请重试。" to "Tool inventory read timed out. Try again.",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "工具清单读取超时，请重试。" to "Tool inventory read timed out. Try again.",
         "工具清单超过预算" to "Tool inventory exceeds the budget",
         "工具清单身份不匹配" to "Tool inventory identity mismatch",
         "工具清单身份不匹配。" to "Tool inventory identity mismatch.",
@@ -1121,6 +1122,7 @@ internal object LocalizationCatalog {
         "已发送到当前对话" to "Sent to current chat",
         "已发送到电脑" to "Sent to computer",
         "已取消" to "Cancelled",
+        "已取消收藏「{0}」" to "Unpinned \"{0}\"",
         "已合回结项" to "Merged and settled",
         "已合并结项" to "Merged & settled",
         "已同步" to "Synced",
@@ -1153,6 +1155,7 @@ internal object LocalizationCatalog {
         "已提交，等待电脑确认…" to "Submitted. Waiting for the computer to confirm…",
         "已提交，等待电脑端确认" to "Submitted. Waiting for the computer to confirm.",
         "已撤回" to "Withdrawn",
+        "已收藏「{0}」到快捷栏" to "Pinned \"{0}\" to quick bar",
         "已收起" to "Collapsed",
         "已断开" to "Disconnected",
         "已是最新版本" to "Up to date",
@@ -1234,11 +1237,11 @@ internal object LocalizationCatalog {
         "当前" to "Current",
         "当前 Agent 版本无法按队列项取消，消息仍会保留" to "This Agent version cannot cancel individual queued messages. The message is still queued.",
         "当前 Git 工作分支" to "Current Git branch",
+    )
+    private fun part8(): Map<String, String> = mapOf(
         "当前 provider" to "Current provider",
         "当前 provider 筛选" to "Current provider filter",
         "当前 provider（尚未获取）" to "Current provider (not loaded)",
-    )
-    private fun part8(): Map<String, String> = mapOf(
         "当前 {0} 个底层运行会话" to "{0} active underlying sessions",
         "当前 {0} 没有匹配的可选项" to "No matching options for {0}",
         "当前不可修改" to "Unavailable to change",
@@ -1386,11 +1389,11 @@ internal object LocalizationCatalog {
         "批准继续" to "Approve",
         "批量移除已停止：" to "Bulk removal stopped: ",
         "批量移除已停止：{0}" to "Bulk removal stopped: {0}",
+    )
+    private fun part9(): Map<String, String> = mapOf(
         "找人审查" to "Request review",
         "承载 Agent" to "Backing Agent",
         "技能内容已更新，待重新同步" to "Skill content changed and needs resyncing.",
-    )
-    private fun part9(): Map<String, String> = mapOf(
         "拆解并行" to "Parallel split",
         "拒绝" to "Deny",
         "拓扑画布" to "Topology",
@@ -1538,11 +1541,11 @@ internal object LocalizationCatalog {
         "无法写入手机下载文件" to "Could not write the download file on the phone",
         "无法创建下载临时文件" to "Could not create a temporary download file",
         "无法创建导出文件" to "Could not create the export file",
+    )
+    private fun part10(): Map<String, String> = mapOf(
         "无法创建导出文件。" to "Could not create the export file.",
         "无法创建手机下载文件" to "Could not create the download file on the phone",
         "无法启动相机，可返回粘贴配对内容。" to "Could not start the camera. Go back to paste the pairing data.",
-    )
-    private fun part10(): Map<String, String> = mapOf(
         "无法打开网页，请在电脑端完成操作。" to "Could not open the webpage. Complete this action on the computer.",
         "无法打开链接，请重试" to "Could not open the link. Try again.",
         "无法撤回" to "Cannot withdraw",
@@ -1690,11 +1693,11 @@ internal object LocalizationCatalog {
         "本轮文件变化未记录" to "File changes were not recorded for this turn",
         "本轮文件差异" to "This turn's file diff",
         "本轮概况已更新，当前保持打开时的版本。" to "Turn summary updated. Keeping the version opened here.",
+    )
+    private fun part11(): Map<String, String> = mapOf(
         "本轮没有文件变化" to "No file changes in this turn",
         "本轮耗时" to "Turn duration",
         "本轮耗时 %.1f 秒" to "Turn duration %.1f s",
-    )
-    private fun part11(): Map<String, String> = mapOf(
         "权限" to "Permissions",
         "权限模式" to "Permission mode",
         "权限设置尚未确认，请稍后重试" to "Permissions are unconfirmed. Try again shortly.",
@@ -1842,11 +1845,11 @@ internal object LocalizationCatalog {
         "正在聆听 · 本机识别，不会自动发送" to "Listening · on-device recognition; nothing sends automatically",
         "正在聆听 · 系统识别，不会自动发送" to "Listening · system recognition; nothing sends automatically",
         "正在聆听 · 结束后可编辑，不会自动发送" to "Listening · edit the text before sending; nothing sends automatically",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "正在请求文件" to "Requesting file",
         "正在读取" to "Loading",
         "正在读取 Agent" to "Loading Agents",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "正在读取…" to "Loading…",
         "正在读取会话目录（已读取 {0} / {1}）" to "Loading sessions ({0} / {1})",
         "正在读取供应商" to "Loading providers",
@@ -1994,11 +1997,11 @@ internal object LocalizationCatalog {
         "由 Codex 自动审查风险并决定是否允许。" to "Codex automatically reviews the risk and decides whether to allow the operation.",
         "由 DSH 自动审查操作，审查仍可能拒绝。" to "DSH automatically reviews operations and may still reject them.",
         "由分类器批准或拒绝权限请求" to "A classifier approves or rejects permission requests",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "由我处理" to "Review myself",
         "电脑" to "Computer",
         "电脑上的会话与历史不受影响，之后可以重新扫码配对。" to "Sessions and history on your computer stay intact. You can scan again to pair later.",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "电脑上的会话仍在运行，请稍后重试或在电脑上关闭。" to "The session is still running on the computer. Try again later or close it on the computer.",
         "电脑上的会话可能仍在启动。结束等待后首句会保留为草稿；再次创建可能打开另一个会话。" to "The session on your computer may still be starting. Your first message will be kept as a draft. Creating again may open another session.",
         "电脑上的会话目录仍是原状态" to "The computer's session catalog is unchanged",
@@ -2146,11 +2149,11 @@ internal object LocalizationCatalog {
         "第 {0} 轮" to "Turn {0}",
         "第 {0}/{1} 轮审查闭环" to "Review round {0}/{1}",
         "第三方导入" to "User imported",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "第三方导入 ({0})" to "User imported ({0})",
         "等待" to "Waiting",
         "等待{0}切换" to "Waiting for {0} switch",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "等待中" to "Waiting",
         "等待交互" to "Waiting for interaction",
         "等待任务完成后归档" to "Waiting for the task to finish before archiving",
@@ -2298,11 +2301,11 @@ internal object LocalizationCatalog {
         "该协作组已结项" to "This collaboration group is settled",
         "该历史窗口已关闭" to "This history window is closed",
         "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "该节点没有可预览的消息内容。" to "No message content to preview at this node.",
         "详情所属会话已变化，请重新打开" to "The details' session changed. Reopen them.",
         "详情所属会话已变化，请重新打开。" to "The details' session changed. Reopen them.",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "详情范围或版本无效" to "Invalid details range or version",
         "详情读取已取消" to "Details read cancelled",
         "详情读取已取消。" to "Details read cancelled.",
@@ -2450,11 +2453,11 @@ internal object LocalizationCatalog {
         "这些进程不再关联活跃会话，结束后不会删除历史会话。" to "These processes are no longer linked to an active session. Ending them keeps saved history.",
         "这份会话还没有完整的本地历史缓存。" to "This session does not yet have a complete local history cache.",
         "这台手机上的配对不完整（缺少端到端加密材料）：请重新扫码配对" to "Incomplete pairing on this phone (missing encryption material). Scan to pair again.",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "这台手机的配对不完整" to "This phone's pairing is incomplete",
         "这台手机的配对已失效" to "This phone's pairing is no longer valid",
         "这台电脑不认识这个领域" to "This computer does not recognize this domain",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "这台电脑没启用 Codex 后端" to "Codex backend is not enabled on this computer",
         "这台电脑的连接已停用，请联系管理员" to "Connections to this computer are disabled. Contact your administrator.",
         "这张图片里没有找到二维码" to "No QR code was found in this image",
@@ -2602,11 +2605,11 @@ internal object LocalizationCatalog {
         "重试读取" to "Retry loading",
         "重跑节点" to "Retry Node",
         "链接" to "Link",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "长按已启用的供应商可多选移除" to "Hold an enabled provider to select multiple for removal",
         "长按进入多选" to "Hold to select",
         "长按进入多选移除" to "Hold to select for removal",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "长期记忆" to "Long-term memory",
         "长期记忆 (MEMORY.md)" to "Long-term memory (MEMORY.md)",
         "问题" to "Question",
