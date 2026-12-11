@@ -2244,6 +2244,8 @@ void HostController::selectBot(const QString &botId) {
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
+            optimistic.remove(QStringLiteral("soul"));
+            optimistic.remove(QStringLiteral("memory"));
         }
         if (!optimistic.isEmpty()) {
             optimistic.insert(QStringLiteral("botId"), target);
@@ -2264,6 +2266,9 @@ void HostController::selectBot(const QString &botId) {
                 if (matchedSummary.contains(QStringLiteral("runningCount"))) optimistic.insert(QStringLiteral("runningCount"), matchedSummary.value(QStringLiteral("runningCount")));
                 if (matchedSummary.contains(QStringLiteral("needsYouCount"))) optimistic.insert(QStringLiteral("needsYouCount"), matchedSummary.value(QStringLiteral("needsYouCount")));
                 if (matchedSummary.contains(QStringLiteral("isDefault"))) optimistic.insert(QStringLiteral("isDefault"), matchedSummary.value(QStringLiteral("isDefault")));
+                if (matchedSummary.contains(QStringLiteral("specialty"))) optimistic.insert(QStringLiteral("specialty"), matchedSummary.value(QStringLiteral("specialty")));
+                if (matchedSummary.contains(QStringLiteral("allowApprovalDelegation"))) optimistic.insert(QStringLiteral("allowApprovalDelegation"), matchedSummary.value(QStringLiteral("allowApprovalDelegation")));
+                if (matchedSummary.contains(QStringLiteral("projectDirs"))) optimistic.insert(QStringLiteral("projectDirs"), matchedSummary.value(QStringLiteral("projectDirs")));
             }
             if (m_hostBot != optimistic) {
                 m_hostBot = optimistic;
