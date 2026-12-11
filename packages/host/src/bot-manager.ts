@@ -78,6 +78,7 @@ import {
   type BotForemanToolCallbacks,
 } from "./bot-tools.js";
 import type { ProviderManager } from "./provider-manager.js";
+import { readBotSkillResource, scanSkillsDirectory } from "./skill-library.js";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -422,6 +423,22 @@ export class BotManager {
 
   get homeDir(): string {
     return this.#homeDir;
+  }
+
+  get skillsDir(): string {
+    return join(this.#homeDir, "skills");
+  }
+
+  buildSystemPrompt(): Promise<string> {
+    return this.#buildForemanSystemPrompt();
+  }
+
+  readSkill(skill: string, file?: string) {
+    return readBotSkillResource({
+      skillsDir: this.skillsDir,
+      skill,
+      ...(file !== undefined ? { file } : {}),
+    });
   }
 
   get modelResolver(): BotModelResolver {
@@ -939,11 +956,12 @@ export class BotManager {
   }
 
   async #buildForemanSystemPrompt(): Promise<string> {
-    const [ledger, internal, files, topics, peers] = await Promise.all([
+    const [ledger, internal, files, topics, installedSkills, peers] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
       this.#readHomeFiles(),
       readTopicSummaries(this.#homeDir),
+      scanSkillsDirectory(this.skillsDir).catch(() => []),
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
     ]);
     const cb = this.#callbacks;
@@ -959,6 +977,11 @@ export class BotManager {
       soul: files.soul,
       memory: files.memory,
       topics,
+      skills: installedSkills.map((s) => ({
+        directory: s.directory,
+        name: s.name,
+        ...(s.description ? { description: s.description } : {}),
+      })),
       items: ledger.items,
       collabGroups: (ledger.collabGroups ?? []).map((r) => r.group),
       queuedCount: internal.queuedDispatches.length,
@@ -1464,6 +1487,13 @@ export class BotManager {
         }
         return this.#peerCallbacks.askBot(targetBot, prompt);
       },
+
+      readSkill: async ({ skill, file }) =>
+        readBotSkillResource({
+          skillsDir: this.skillsDir,
+          skill,
+          ...(file !== undefined ? { file } : {}),
+        }),
     };
   }
 

@@ -3369,9 +3369,10 @@ export class HostService {
       });
       return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
     });
-    const visibleTargets = new Set(targets.map(info => info.target));
+    const visibleTargets: ReadonlySet<string> = new Set(targets.map(info => info.target));
     return {
-      ...snapshot,
+      revision: snapshot.revision,
+      skillDeployMode: snapshot.skillDeployMode,
       targets,
       skills: snapshot.skills.map(skill => ({
         ...skill,
@@ -3395,6 +3396,7 @@ export class HostService {
   }
 
   #allowsExtensionTarget(deviceId: string, target: string): boolean {
+    if (target.startsWith("bot:")) return false;
     const features = this.#deviceFeatures.get(deviceId);
     if (!features) return false;
     if (target === "agy") return this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY);

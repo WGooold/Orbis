@@ -12,6 +12,7 @@ import {
   AgentKindSchema,
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
+  ManagedSkillTargetSchema,
   SkillDeployModeSchema,
   type HostBotSnapshot,
   hostRecoveryProof,
@@ -291,8 +292,24 @@ export class DesktopRuntime {
       this.#reconcileCodexRouting(snapshot.agents.some(row => (row.kind === "codex" || row.kind === "codexDesktop") && row.enabled));
       this.#emit({ event: "agentEnablement", snapshot });
     });
+    const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
+    this.#bot = new BotFleetManager(botStateDir);
+    this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#extensions = new ExtensionManager(this.#stateDir, {
       ...(this.#qa ? { homeDir: this.#qa.home } : {}),
+      botStateDir,
+      listBotTargets: async () => {
+        const summaries = await this.#bot.listSummaries();
+        return summaries.map(b => ({
+          botId: b.id,
+          name: b.name,
+          avatarId: b.avatarId ?? null,
+          specialty: b.specialty ?? null,
+          isDefault: b.isDefault,
+          enabled: b.enabled,
+          homeDir: b.homeDir ?? (b.id === "default" ? join(botStateDir, "bot", "home") : join(botStateDir, "bots", b.id, "home")),
+        }));
+      },
       ...(providerPaths?.codex ? { codexDir: providerPaths.codex } : {}),
       ...(providerPaths?.pi ? { piAgentDir: providerPaths.pi } : {}),
       ...(providerPaths?.dsh ? { dshDir: providerPaths.dsh } : {}),
@@ -307,9 +324,6 @@ export class DesktopRuntime {
       },
     });
     this.#extensions.subscribe(snapshot => this.#emit({ event: "agentExtensions", snapshot }));
-    const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
-    this.#bot = new BotFleetManager(botStateDir);
-    this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#tokenUsage = new TokenUsageStore(this.#stateDir, {
       botStateDir,
       ...(this.#qa ? {
@@ -2699,7 +2713,7 @@ export class DesktopRuntime {
     const enabledTargets = input.enabledTargets && typeof input.enabledTargets === "object" && !Array.isArray(input.enabledTargets)
       ? Object.fromEntries(
         Object.entries(input.enabledTargets as Record<string, unknown>)
-          .filter(([k, v]) => ManagedExtensionTargetSchema.safeParse(k).success && typeof v === "boolean")
+          .filter(([k, v]) => ManagedSkillTargetSchema.safeParse(k).success && typeof v === "boolean")
           .map(([k, v]) => [k, v as boolean]),
       )
       : undefined;
@@ -2732,9 +2746,9 @@ export class DesktopRuntime {
   }
 
   toggleExtensionSkill(input: Record<string, unknown>): Promise<ExtensionMutationResult> {
-    const target = ManagedExtensionTargetSchema.safeParse(input.target);
+    const target = ManagedSkillTargetSchema.safeParse(input.target);
     if (!target.success || typeof input.enabled !== "boolean") {
-      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或启用状态");
+      throw new ExtensionError("invalid_extension_target", "无效的目标 Agent、Bot 或启用状态");
     }
     return this.#extensions.toggleSkill({
       skillId: String(input.skillId ?? input.id ?? ""),
@@ -2767,10 +2781,10 @@ export class DesktopRuntime {
   }
 
   resyncExtensions(input: Record<string, unknown> = {}): Promise<ExtensionMutationResult> {
-    let target: ReturnType<typeof ManagedExtensionTargetSchema.parse> | undefined;
+    let target: ReturnType<typeof ManagedSkillTargetSchema.parse> | undefined;
     if (input.target !== undefined) {
-      const parsed = ManagedExtensionTargetSchema.safeParse(input.target);
-      if (!parsed.success) throw new ExtensionError("invalid_extension_target", "无效的目标 Agent");
+      const parsed = ManagedSkillTargetSchema.safeParse(input.target);
+      if (!parsed.success) throw new ExtensionError("invalid_extension_target", "无效的目标 Agent 或 Bot");
       target = parsed.data;
     }
     return this.#extensions.resync({
@@ -2784,8 +2798,8 @@ export class DesktopRuntime {
     return this.#bot.read(botId);
   }
 
-  createBot(input: Record<string, unknown>) {
-    return this.#bot.create({
+  async createBot(input: Record<string, unknown>) {
+    const res = await this.#bot.create({
       ...(typeof input.name === "string" ? { name: input.name } : {}),
       ...(typeof input.templateId === "string" && input.templateId.trim() ? { templateId: input.templateId.trim() } : {}),
       ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
@@ -2796,16 +2810,24 @@ export class DesktopRuntime {
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
+    if (res.status === "applied") {
+      void this.#extensions.notifyBotTargetsChanged().catch(() => undefined);
+    }
+    return res;
   }
 
-  deleteBot(input: Record<string, unknown>) {
+  async deleteBot(input: Record<string, unknown>) {
     const botId = typeof input.botId === "string" ? input.botId.trim() : "";
     if (!botId) throw new BotError("缺少目标 Bot 编号");
-    return this.#bot.delete(botId);
+    const res = await this.#bot.delete(botId);
+    if (res.status === "applied") {
+      void this.#extensions.pruneBotTarget(botId).catch(() => undefined);
+    }
+    return res;
   }
 
-  saveBot(input: Record<string, unknown>) {
-    return this.#bot.configure({
+  async saveBot(input: Record<string, unknown>) {
+    const res = await this.#bot.configure({
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
@@ -2825,6 +2847,13 @@ export class DesktopRuntime {
       ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
+    if (
+      res.status === "applied" &&
+      (input.name !== undefined || input.avatarId !== undefined || input.enabled !== undefined || input.projectDirs !== undefined)
+    ) {
+      void this.#extensions.notifyBotTargetsChanged().catch(() => undefined);
+    }
+    return res;
   }
 
   async checkGitHubStar(): Promise<{ state: "starred" | "notStarred" | "web" }> {

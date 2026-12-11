@@ -1,6 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import type { ManagedExtensionTarget } from "@orbis/protocol";
+import type { ManagedExtensionTarget, ManagedSkillTarget } from "@orbis/protocol";
 import {
   classifyMcpServerOrigin,
   classifySkillOrigin,
@@ -10,6 +10,7 @@ import {
   isDirectory,
   isRegularFile,
   MANAGED_EXTENSION_TARGETS,
+  resolveAllBotSkillTargets,
   resolveAllTargetPaths,
   resolveCcSwitchDir,
   resolveSkillsSsotDir,
@@ -47,7 +48,7 @@ export type ImportedSkillCandidate = {
   contentHash: string;
   treeHash: string;
   repoUrl?: string;
-  enabledTargets: Partial<Record<ManagedExtensionTarget, boolean>>;
+  enabledTargets: Partial<Record<ManagedSkillTarget, boolean>>;
   source: "native-import" | "cc-switch";
 };
 
@@ -90,6 +91,7 @@ async function readSkillLockUrls(ssotRoot: string): Promise<Map<string, string>>
  */
 export async function scanNativeExtensionsForImport(
   options: ExtensionPathsOptions = {},
+  stateDir?: string,
 ): Promise<ExtensionImportScanResult> {
   const ssotRoot = resolveSkillsSsotDir(options);
   const targetPathsMap = await resolveAllTargetPaths(options);
@@ -198,6 +200,56 @@ export async function scanNativeExtensionsForImport(
         }
       }
       current.enabledTargets[target] = true;
+    }
+  }
+
+  // Also scan per-Bot skill directories if stateDir / botStateDir / listBotTargets is provided
+  if (stateDir || options.botStateDir || options.listBotTargets) {
+    const botTargets = await resolveAllBotSkillTargets(stateDir ?? options.botStateDir ?? "", options).catch(() => []);
+    for (const botTarget of botTargets) {
+      const discovered = await scanSkillsDirectory(botTarget.skillsDir);
+      for (const item of discovered) {
+        const realSkillDir = await realpath(item.ssotPath).catch(() => item.ssotPath);
+        const rawMarkdown = await readFile(join(item.ssotPath, "SKILL.md"), "utf8").catch(() => undefined);
+        const origin = classifySkillOrigin({
+          directory: item.directory,
+          name: item.name,
+          skillDir: realSkillDir,
+          ssotRoot,
+          markdown: rawMarkdown,
+          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesBundledNames,
+        });
+        if (origin === "builtin") continue;
+
+        let current = skillsByDir.get(item.directory);
+        if (!current) {
+          try {
+            const staged: InstalledSkillInfo = await stageSkillIntoSsot({
+              ssotRoot,
+              directory: item.directory,
+              sourceDir: item.ssotPath,
+              overwriteExisting: false,
+            });
+            const repoUrl = lockUrls.get(staged.directory);
+            current = {
+              directory: staged.directory,
+              name: staged.name,
+              ...(staged.description ? { description: staged.description } : {}),
+              contentHash: staged.contentHash,
+              treeHash: staged.treeHash,
+              ...(repoUrl ? { repoUrl } : {}),
+              enabledTargets: {},
+              source: "native-import",
+            };
+            skillsByDir.set(staged.directory, current);
+          } catch (error) {
+            warnings.push(`导入技能 ${item.directory}（来自 ${botTarget.name}）失败：${error instanceof Error ? error.message : String(error)}`);
+            continue;
+          }
+        }
+        current.enabledTargets[botTarget.target] = true;
+      }
     }
   }
 

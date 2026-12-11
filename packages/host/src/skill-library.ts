@@ -300,8 +300,9 @@ export async function inspectSkillDeployment(input: {
   targetSkillsDir: string;
   directory: string;
   deployedHash?: string | undefined;
+  alwaysPresentRoot?: boolean | undefined;
 }): Promise<SkillTargetInspection> {
-  const targetRootExists = await isDirectory(input.targetRootDir);
+  const targetRootExists = input.alwaysPresentRoot ? true : await isDirectory(input.targetRootDir);
   if (!targetRootExists) {
     return { targetRootExists: false, present: false, owned: false, matchesContent: false };
   }
@@ -374,6 +375,7 @@ export async function deploySkillToTarget(input: {
   deployMode: SkillDeployMode;
   previousDeployedHash?: string | undefined;
   forceOverwrite?: boolean | undefined;
+  alwaysPresentRoot?: boolean | undefined;
 }): Promise<{ status: "synced" | "target_missing" | "conflict"; mode?: "symlink" | "copy"; deployedHash?: string; changed?: boolean; detail?: string }> {
   const inspection = await inspectSkillDeployment({
     ssotSkillDir: input.ssotSkillDir,
@@ -382,6 +384,7 @@ export async function deploySkillToTarget(input: {
     targetSkillsDir: input.targetSkillsDir,
     directory: input.directory,
     deployedHash: input.previousDeployedHash,
+    alwaysPresentRoot: input.alwaysPresentRoot,
   });
 
   if (!inspection.targetRootExists) {
@@ -448,6 +451,7 @@ export async function undeploySkillFromTarget(input: {
   directory: string;
   previousDeployedHash?: string | undefined;
   forceRemove?: boolean | undefined;
+  alwaysPresentRoot?: boolean | undefined;
 }): Promise<{ status: "removed" | "absent" | "conflict"; detail?: string }> {
   const inspection = await inspectSkillDeployment({
     ssotSkillDir: input.ssotSkillDir,
@@ -456,6 +460,7 @@ export async function undeploySkillFromTarget(input: {
     targetSkillsDir: input.targetSkillsDir,
     directory: input.directory,
     deployedHash: input.previousDeployedHash,
+    alwaysPresentRoot: input.alwaysPresentRoot,
   });
 
   if (!inspection.present) {
@@ -492,4 +497,117 @@ export async function scanSkillsDirectory(skillsDir: string): Promise<InstalledS
     }
   }
   return results;
+}
+
+const MAX_BOT_SKILL_READ_BYTES = 64 * 1024;
+const MAX_BOT_SKILL_LIST_FILES = 64;
+
+async function listSkillRelativeFiles(skillDir: string): Promise<string[]> {
+  const results: string[] = [];
+  async function walk(current: string): Promise<void> {
+    if (results.length >= MAX_BOT_SKILL_LIST_FILES) return;
+    const entries = await readdir(current, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (results.length >= MAX_BOT_SKILL_LIST_FILES) break;
+      if (entry.name.startsWith(".") || entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.isFile()) {
+        results.push(relative(skillDir, full).split("\\").join("/"));
+      }
+    }
+  }
+  await walk(skillDir);
+  results.sort((a, b) => (a === "SKILL.md" ? -1 : b === "SKILL.md" ? 1 : a.localeCompare(b)));
+  return results;
+}
+
+/**
+ * Safely reads `SKILL.md` or a bundled relative file from a skill installed inside a single Bot's `skillsDir`.
+ * Strictly enforces per-Bot skill directory isolation and canonical realpath containment.
+ */
+export async function readBotSkillResource(input: {
+  skillsDir: string;
+  skill: string;
+  file?: string | undefined;
+}): Promise<{
+  ok: boolean;
+  directory?: string;
+  name?: string;
+  description?: string;
+  file?: string;
+  content?: string;
+  truncated?: boolean;
+  availableFiles?: string[];
+  error?: string;
+}> {
+  const query = input.skill.trim();
+  if (!query) {
+    return { ok: false, error: "请提供要读取的 Skill 目录名或名称" };
+  }
+  const installed = await scanSkillsDirectory(input.skillsDir);
+  if (installed.length === 0) {
+    return { ok: false, error: "当前 Bot 尚未启用任何专属 Skill" };
+  }
+  const lower = query.toLowerCase();
+  const matched =
+    installed.find((s) => s.directory === query) ??
+    installed.find((s) => s.directory.toLowerCase() === lower) ??
+    installed.find((s) => s.name.toLowerCase() === lower);
+  if (!matched) {
+    return {
+      ok: false,
+      error: `当前 Bot 未启用名为「${query}」的 Skill。已启用：${installed.map((s) => s.directory).join(", ")}`,
+    };
+  }
+
+  const rawRel = (input.file ?? "SKILL.md").trim().replaceAll("\\", "/").replace(/^(?:\.\/)+/u, "");
+  if (!rawRel || rawRel.startsWith("/") || rawRel.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    return { ok: false, directory: matched.directory, error: `无效的技能内相对文件路径：${input.file ?? ""}` };
+  }
+
+  let canonicalSkillRoot: string;
+  let canonicalTargetFile: string;
+  try {
+    canonicalSkillRoot = await realpath(matched.ssotPath);
+    canonicalTargetFile = await realpath(join(canonicalSkillRoot, rawRel));
+  } catch {
+    const availableFiles = await listSkillRelativeFiles(matched.ssotPath);
+    return {
+      ok: false,
+      directory: matched.directory,
+      name: matched.name,
+      availableFiles,
+      error: `技能 ${matched.directory} 内不存在文件：${rawRel}`,
+    };
+  }
+
+  if (!isInsideCanonicalRoot(canonicalSkillRoot, canonicalTargetFile) || canonicalTargetFile === canonicalSkillRoot) {
+    return { ok: false, directory: matched.directory, error: `禁止读取技能目录外部的路径：${rawRel}` };
+  }
+
+  const fileStat = await stat(canonicalTargetFile).catch(() => null);
+  if (!fileStat || !fileStat.isFile()) {
+    return { ok: false, directory: matched.directory, error: `目标路径不是普通文件：${rawRel}` };
+  }
+
+  const [rawBytes, availableFiles] = await Promise.all([
+    readFile(canonicalTargetFile),
+    listSkillRelativeFiles(canonicalSkillRoot),
+  ]);
+  const truncated = rawBytes.byteLength > MAX_BOT_SKILL_READ_BYTES;
+  const text = rawBytes.subarray(0, MAX_BOT_SKILL_READ_BYTES).toString("utf8");
+
+  return {
+    ok: true,
+    directory: matched.directory,
+    name: matched.name,
+    ...(matched.description ? { description: matched.description } : {}),
+    file: rawRel,
+    content: truncated ? `${text}\n\n(内容超过 64KB，已截断)` : text,
+    truncated,
+    availableFiles,
+  };
 }

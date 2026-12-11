@@ -1,16 +1,21 @@
 import { readFile, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type {
-  AgentExtensionOrigin,
-  AgentExtensionSource,
-  AgentExtensionsResultStatus,
-  AgentExtensionsSnapshot,
-  AgentExtensionTargetBinding,
-  AgentMcpServerSummary,
-  AgentSkillSummary,
-  AgentUnmanagedExtensionItem,
-  ManagedExtensionTarget,
-  SkillDeployMode,
+import {
+  botSkillTargetId,
+  isBotSkillTarget,
+  type AgentExtensionOrigin,
+  type AgentExtensionSource,
+  type AgentExtensionsResultStatus,
+  type AgentExtensionsSnapshot,
+  type AgentExtensionTargetBinding,
+  type AgentMcpServerSummary,
+  type AgentSkillSummary,
+  type AgentSkillTargetBinding,
+  type AgentUnmanagedExtensionItem,
+  type BotSkillTarget,
+  type ManagedExtensionTarget,
+  type ManagedSkillTarget,
+  type SkillDeployMode,
 } from "@orbis/protocol";
 import {
   ALL_EXTENSION_TARGETS,
@@ -19,10 +24,14 @@ import {
   isManagedExtensionTarget,
   MANAGED_EXTENSION_TARGETS,
   pathExists,
+  resolveAllBotSkillTargets,
   resolveAllTargetPaths,
   resolveSkillsSsotDir,
   sanitizeEndpointSummary,
+  toBotTargetInfo,
   type ExtensionPathsOptions,
+  type ResolvedBotSkillTarget,
+  type ResolvedTargetPaths,
 } from "./extension-targets.js";
 import {
   classifyMcpServerOrigin,
@@ -103,7 +112,7 @@ export type StoredSkill = {
   origin?: AgentExtensionOrigin;
   installedAt: number;
   updatedAt: number;
-  targets: Partial<Record<ManagedExtensionTarget, StoredSkillTargetState>>;
+  targets: Partial<Record<ManagedSkillTarget, StoredSkillTargetState>>;
 };
 
 type StoredLedger = {
@@ -157,7 +166,7 @@ export type InstallSkillInput = {
   description?: string | undefined;
   repoUrl?: string | undefined;
   overwriteExisting?: boolean | undefined;
-  enabledTargets?: Partial<Record<ManagedExtensionTarget, boolean>> | undefined;
+  enabledTargets?: Partial<Record<ManagedSkillTarget, boolean>> | undefined;
   expectedRevision?: number | undefined;
 };
 
@@ -289,14 +298,101 @@ export class ExtensionManager {
     });
   }
 
+  async #resolveSkillTargetsContext(): Promise<{
+    targetPathsMap: Record<
+      (typeof ALL_EXTENSION_TARGETS)[number],
+      ResolvedTargetPaths
+    >;
+    botTargets: ResolvedBotSkillTarget[];
+    allManagedSkillTargets: Array<{
+      target: ManagedSkillTarget;
+      rootDir: string;
+      skillsDir: string;
+      remote: boolean;
+      alwaysPresentRoot: boolean;
+    }>;
+    byTarget: Map<
+      ManagedSkillTarget,
+      {
+        target: ManagedSkillTarget;
+        rootDir: string;
+        skillsDir: string;
+        remote: boolean;
+        alwaysPresentRoot: boolean;
+      }
+    >;
+  }> {
+    const [targetPathsMap, botTargets] = await Promise.all([
+      resolveAllTargetPaths(this.#paths),
+      resolveAllBotSkillTargets(this.#stateDir, this.#paths),
+    ]);
+    const agentInfos = await Promise.all(
+      MANAGED_EXTENSION_TARGETS.map((t) => inspectTargetInfo(targetPathsMap[t], this.#paths)),
+    );
+    const remoteByTarget = new Map(agentInfos.map((i) => [i.target, i.remote]));
+    const allManagedSkillTargets: Array<{
+      target: ManagedSkillTarget;
+      rootDir: string;
+      skillsDir: string;
+      remote: boolean;
+      alwaysPresentRoot: boolean;
+    }> = [
+      ...MANAGED_EXTENSION_TARGETS.map((target) => ({
+        target: target as ManagedSkillTarget,
+        rootDir: targetPathsMap[target].rootDir,
+        skillsDir: targetPathsMap[target].skillsDir,
+        remote: remoteByTarget.get(target) === true,
+        alwaysPresentRoot: false,
+      })),
+      ...botTargets.map((b) => ({
+        target: b.target as ManagedSkillTarget,
+        rootDir: b.rootDir,
+        skillsDir: b.skillsDir,
+        remote: false,
+        alwaysPresentRoot: true,
+      })),
+    ];
+    return {
+      targetPathsMap,
+      botTargets,
+      allManagedSkillTargets,
+      byTarget: new Map(allManagedSkillTargets.map((item) => [item.target, item])),
+    };
+  }
+
   async #buildSnapshot(ledger: StoredLedger): Promise<AgentExtensionsSnapshot> {
     const ssotRoot = resolveSkillsSsotDir(this.#paths);
-    const targetPathsMap = await resolveAllTargetPaths(this.#paths);
+    const [targetPathsMap, botTargetsList] = await Promise.all([
+      resolveAllTargetPaths(this.#paths),
+      resolveAllBotSkillTargets(this.#stateDir, this.#paths),
+    ]);
     const [targetInfos, hermesBundledNames] = await Promise.all([
       Promise.all(ALL_EXTENSION_TARGETS.map((target) => inspectTargetInfo(targetPathsMap[target], this.#paths))),
       readHermesBundledManifest(targetPathsMap.hermes.skillsDir),
     ]);
     const infoByTarget = new Map(targetInfos.map((info) => [info.target, info]));
+    const allSkillTargets: Array<{
+      target: ManagedSkillTarget;
+      rootDir: string;
+      skillsDir: string;
+      remote: boolean;
+      alwaysPresentRoot: boolean;
+    }> = [
+      ...MANAGED_EXTENSION_TARGETS.map((target) => ({
+        target: target as ManagedSkillTarget,
+        rootDir: targetPathsMap[target].rootDir,
+        skillsDir: targetPathsMap[target].skillsDir,
+        remote: infoByTarget.get(target)?.remote === true,
+        alwaysPresentRoot: false,
+      })),
+      ...botTargetsList.map((b) => ({
+        target: b.target as ManagedSkillTarget,
+        rootDir: b.rootDir,
+        skillsDir: b.skillsDir,
+        remote: false,
+        alwaysPresentRoot: true,
+      })),
+    ];
 
     // Build Skills summaries (passive read — never mutates native files)
     const skillSummaries: AgentSkillSummary[] = [];
@@ -319,11 +415,11 @@ export class ExtensionManager {
       const treeHash = liveSkill?.treeHash ?? skill.treeHash;
       const ssotMissing = liveSkill === undefined;
 
-      const bindings: AgentExtensionTargetBinding[] = [];
-      for (const target of MANAGED_EXTENSION_TARGETS) {
+      const bindings: AgentSkillTargetBinding[] = [];
+      for (const desc of allSkillTargets) {
+        const { target } = desc;
         const desired = skill.targets[target]?.enabled === true;
-        const tInfo = infoByTarget.get(target)!;
-        if (tInfo.remote) {
+        if (desc.remote) {
           bindings.push({
             target,
             enabled: desired,
@@ -344,12 +440,13 @@ export class ExtensionManager {
         const inspection = await inspectSkillDeployment({
           ssotSkillDir,
           ssotTreeHash: treeHash,
-          targetRootDir: targetPathsMap[target].rootDir,
-          targetSkillsDir: targetPathsMap[target].skillsDir,
+          targetRootDir: desc.rootDir,
+          targetSkillsDir: desc.skillsDir,
           directory: skill.directory,
           deployedHash: skill.targets[target]?.deployedHash,
+          alwaysPresentRoot: desc.alwaysPresentRoot,
         });
-        let state: AgentExtensionTargetBinding["state"];
+        let state: AgentSkillTargetBinding["state"];
         let detail: string | undefined;
         if (!inspection.targetRootExists) {
           state = desired ? "target_missing" : "disabled";
@@ -548,12 +645,31 @@ export class ExtensionManager {
       }
     }
 
+    for (const botTarget of botTargetsList) {
+      const nativeSkills = await scanSkillsDirectory(botTarget.skillsDir).catch(() => []);
+      for (const nativeSkill of nativeSkills) {
+        if (Object.hasOwn(ledger.skills, nativeSkill.directory)) continue;
+        const dedupKey = `skill:${botTarget.target}:${nativeSkill.directory}`;
+        if (seenUnmanagedKeys.has(dedupKey)) continue;
+        seenUnmanagedKeys.add(dedupKey);
+        userUnmanaged.push({
+          kind: "skill",
+          target: botTarget.target,
+          id: nativeSkill.directory,
+          name: nativeSkill.name,
+          origin: "user",
+          ...(nativeSkill.description ? { description: nativeSkill.description.slice(0, 1_024) } : {}),
+        });
+      }
+    }
+
     const unmanaged = [...userUnmanaged, ...builtinUnmanaged].slice(0, 500);
 
     return {
       revision: ledger.revision,
       skillDeployMode: ledger.skillDeployMode,
       targets: targetInfos,
+      botTargets: botTargetsList.map(toBotTargetInfo),
       skills: skillSummaries.slice(0, 500),
       mcpServers: mcpSummaries.slice(0, 500),
       unmanaged,
@@ -689,10 +805,10 @@ export class ExtensionManager {
     });
   }
 
-  /** Paired-device & Desktop safe per-target Skill toggle with non-destructive collision guard. */
+  /** Paired-device & Desktop safe per-target Skill toggle with non-destructive collision guard (supports per-Bot targets `bot:<id>`). */
   toggleSkill(input: {
     skillId: string;
-    target: ManagedExtensionTarget;
+    target: ManagedSkillTarget;
     enabled: boolean;
     expectedRevision?: number | undefined;
   }): Promise<ExtensionMutationResult> {
@@ -713,17 +829,25 @@ export class ExtensionManager {
 
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
       const ssotSkillDir = join(ssotRoot, skill.directory);
-      const [liveInfo, liveMarkdown, targetPathsMap] = await Promise.all([
+      const [liveInfo, liveMarkdown, ctx] = await Promise.all([
         readSkillFromDirectory(ssotSkillDir, skill.directory).catch(() => undefined),
         readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
-        resolveAllTargetPaths(this.#paths),
+        this.#resolveSkillTargetsContext(),
       ]);
-      const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
+      const targetDesc = ctx.byTarget.get(input.target);
+      if (!targetDesc) {
+        return {
+          status: "conflict",
+          message: `未找到目标 Bot 或 Agent：${input.target}`,
+          snapshot: await this.#buildSnapshot(ledger),
+        };
+      }
+      const hermesBundledNames = await readHermesBundledManifest(ctx.targetPathsMap.hermes.skillsDir);
       if (
         this.#resolveSkillOrigin({
           skill,
           ssotRoot,
-          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesSkillsDir: ctx.targetPathsMap.hermes.skillsDir,
           hermesBundledNames,
           liveName: liveInfo?.name,
           markdown: liveMarkdown,
@@ -742,9 +866,8 @@ export class ExtensionManager {
           snapshot: await this.#buildSnapshot(ledger),
         };
       }
-      const tInfo = await inspectTargetInfo(targetPathsMap[input.target], this.#paths);
 
-      if (tInfo.remote) {
+      if (targetDesc.remote) {
         if (input.enabled) {
           return {
             status: "conflict",
@@ -759,10 +882,11 @@ export class ExtensionManager {
       const inspection = await inspectSkillDeployment({
         ssotSkillDir,
         ssotTreeHash: effectiveTreeHash,
-        targetRootDir: targetPathsMap[input.target].rootDir,
-        targetSkillsDir: targetPathsMap[input.target].skillsDir,
+        targetRootDir: targetDesc.rootDir,
+        targetSkillsDir: targetDesc.skillsDir,
         directory: skill.directory,
         deployedHash: previousTarget?.deployedHash,
+        alwaysPresentRoot: targetDesc.alwaysPresentRoot,
       });
 
       if (
@@ -782,12 +906,13 @@ export class ExtensionManager {
         const deployed = await deploySkillToTarget({
           ssotSkillDir,
           ssotTreeHash: liveInfo.treeHash,
-          targetRootDir: targetPathsMap[input.target].rootDir,
-          targetSkillsDir: targetPathsMap[input.target].skillsDir,
+          targetRootDir: targetDesc.rootDir,
+          targetSkillsDir: targetDesc.skillsDir,
           directory: skill.directory,
           deployMode: ledger.skillDeployMode,
           previousDeployedHash: previousTarget?.deployedHash,
           forceOverwrite: false,
+          alwaysPresentRoot: targetDesc.alwaysPresentRoot,
         });
         if (deployed.status === "conflict") {
           return {
@@ -803,11 +928,12 @@ export class ExtensionManager {
         const removed = await undeploySkillFromTarget({
           ssotSkillDir,
           ssotTreeHash: effectiveTreeHash,
-          targetRootDir: targetPathsMap[input.target].rootDir,
-          targetSkillsDir: targetPathsMap[input.target].skillsDir,
+          targetRootDir: targetDesc.rootDir,
+          targetSkillsDir: targetDesc.skillsDir,
           directory: skill.directory,
           previousDeployedHash: previousTarget?.deployedHash,
           forceRemove: false,
+          alwaysPresentRoot: targetDesc.alwaysPresentRoot,
         });
         if (removed.status === "conflict") {
           return {
@@ -858,7 +984,7 @@ export class ExtensionManager {
   /** Explicit reconciliation: re-projects managed desired states onto native files without clobbering conflicts. */
   resync(input: {
     expectedRevision?: number | undefined;
-    target?: ManagedExtensionTarget | undefined;
+    target?: ManagedSkillTarget | undefined;
   } = {}): Promise<ExtensionMutationResult> {
     return this.#serialize(async () => {
       const ledger = await this.#loadLedger();
@@ -870,9 +996,15 @@ export class ExtensionManager {
         };
       }
 
-      const targets = input.target ? [input.target] : [...MANAGED_EXTENSION_TARGETS];
+      const ctx = await this.#resolveSkillTargetsContext();
+      const mcpTargets: ManagedExtensionTarget[] = input.target
+        ? (isBotSkillTarget(input.target) ? [] : [input.target])
+        : [...MANAGED_EXTENSION_TARGETS];
+      const skillTargets = input.target
+        ? (ctx.byTarget.has(input.target) ? [ctx.byTarget.get(input.target)!] : [])
+        : ctx.allManagedSkillTargets;
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
-      const targetPathsMap = await resolveAllTargetPaths(this.#paths);
+      const targetPathsMap = ctx.targetPathsMap;
       const now = Date.now();
       let mutated = false;
       const conflicts: string[] = [];
@@ -883,7 +1015,7 @@ export class ExtensionManager {
         if (this.#resolveMcpOrigin(server) === "builtin") continue;
         const updatedTargets = { ...server.targets };
         let serverTouched = false;
-        for (const target of targets) {
+        for (const target of mcpTargets) {
           const desired = server.targets[target]?.enabled === true;
           const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
           if (tInfo.remote) continue;
@@ -946,14 +1078,13 @@ export class ExtensionManager {
           continue;
         }
         if (!live) {
-          // If the skill was manually deleted from both SSOT and all local Agent directories
+          // If the skill was manually deleted from both SSOT and all local Agent/Bot directories
           // (leaving only absent paths or dangling symlinks to the deleted SSOT), prune the orphaned ledger record.
           let hasLiveTargetFiles = false;
-          const danglingTargets: ManagedExtensionTarget[] = [];
-          for (const target of MANAGED_EXTENSION_TARGETS) {
-            const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-            if (tInfo.remote) {
-              if (skill.targets[target]?.enabled === true) {
+          const danglingTargets: typeof ctx.allManagedSkillTargets = [];
+          for (const desc of ctx.allManagedSkillTargets) {
+            if (desc.remote) {
+              if (skill.targets[desc.target]?.enabled === true) {
                 hasLiveTargetFiles = true;
               }
               continue;
@@ -961,28 +1092,30 @@ export class ExtensionManager {
             const inspection = await inspectSkillDeployment({
               ssotSkillDir,
               ssotTreeHash: skill.treeHash,
-              targetRootDir: targetPathsMap[target].rootDir,
-              targetSkillsDir: targetPathsMap[target].skillsDir,
+              targetRootDir: desc.rootDir,
+              targetSkillsDir: desc.skillsDir,
               directory: skill.directory,
-              deployedHash: skill.targets[target]?.deployedHash,
+              deployedHash: skill.targets[desc.target]?.deployedHash,
+              alwaysPresentRoot: desc.alwaysPresentRoot,
             });
             if (!inspection.present) continue;
             if (inspection.owned && inspection.mode === "symlink") {
-              danglingTargets.push(target);
+              danglingTargets.push(desc);
             } else {
               hasLiveTargetFiles = true;
             }
           }
           if (!hasLiveTargetFiles) {
-            for (const target of danglingTargets) {
+            for (const desc of danglingTargets) {
               await undeploySkillFromTarget({
                 ssotSkillDir,
                 ssotTreeHash: skill.treeHash,
-                targetRootDir: targetPathsMap[target].rootDir,
-                targetSkillsDir: targetPathsMap[target].skillsDir,
+                targetRootDir: desc.rootDir,
+                targetSkillsDir: desc.skillsDir,
                 directory: skill.directory,
-                previousDeployedHash: skill.targets[target]?.deployedHash,
+                previousDeployedHash: skill.targets[desc.target]?.deployedHash,
                 forceRemove: false,
+                alwaysPresentRoot: desc.alwaysPresentRoot,
               }).catch(() => {});
             }
             delete nextSkills[skill.id];
@@ -994,21 +1127,22 @@ export class ExtensionManager {
         }
         const updatedTargets = { ...skill.targets };
         let skillTouched = live.contentHash !== skill.contentHash || live.treeHash !== skill.treeHash;
-        for (const target of targets) {
+        for (const desc of skillTargets) {
+          const { target } = desc;
           const desired = skill.targets[target]?.enabled === true;
-          const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-          if (tInfo.remote) continue;
+          if (desc.remote) continue;
 
           if (desired) {
             const outcome = await deploySkillToTarget({
               ssotSkillDir,
               ssotTreeHash: live.treeHash,
-              targetRootDir: targetPathsMap[target].rootDir,
-              targetSkillsDir: targetPathsMap[target].skillsDir,
+              targetRootDir: desc.rootDir,
+              targetSkillsDir: desc.skillsDir,
               directory: skill.directory,
               deployMode: ledger.skillDeployMode,
               previousDeployedHash: skill.targets[target]?.deployedHash,
               forceOverwrite: false,
+              alwaysPresentRoot: desc.alwaysPresentRoot,
             });
             if (outcome.status === "conflict") {
               conflicts.push(`${target}:${skill.directory}`);
@@ -1033,11 +1167,12 @@ export class ExtensionManager {
             const outcome = await undeploySkillFromTarget({
               ssotSkillDir,
               ssotTreeHash: live.treeHash,
-              targetRootDir: targetPathsMap[target].rootDir,
-              targetSkillsDir: targetPathsMap[target].skillsDir,
+              targetRootDir: desc.rootDir,
+              targetSkillsDir: desc.skillsDir,
               directory: skill.directory,
               previousDeployedHash: skill.targets[target]?.deployedHash,
               forceRemove: false,
+              alwaysPresentRoot: desc.alwaysPresentRoot,
             });
             if (outcome.status === "conflict") {
               conflicts.push(`${target}:${skill.directory}`);
@@ -1265,19 +1400,19 @@ export class ExtensionManager {
       });
 
       const now = Date.now();
-      const targetPathsMap = await resolveAllTargetPaths(this.#paths);
-      const targetStates: Partial<Record<ManagedExtensionTarget, StoredSkillTargetState>> = { ...(existing?.targets ?? {}) };
+      const ctx = await this.#resolveSkillTargetsContext();
+      const targetStates: Partial<Record<ManagedSkillTarget, StoredSkillTargetState>> = { ...(existing?.targets ?? {}) };
       const warnings: string[] = [];
 
-      for (const target of MANAGED_EXTENSION_TARGETS) {
+      for (const desc of ctx.allManagedSkillTargets) {
+        const { target } = desc;
         const wantEnabled = input.enabledTargets && Object.hasOwn(input.enabledTargets, target)
           ? input.enabledTargets[target] === true
           : existing?.targets[target]?.enabled === true;
         const wasEnabled = existing?.targets[target]?.enabled === true;
         if (!wantEnabled && !wasEnabled) continue;
 
-        const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-        if (tInfo.remote) {
+        if (desc.remote) {
           targetStates[target] = { enabled: wantEnabled, updatedAt: now };
           continue;
         }
@@ -1286,12 +1421,13 @@ export class ExtensionManager {
           const outcome = await deploySkillToTarget({
             ssotSkillDir: staged.ssotPath,
             ssotTreeHash: staged.treeHash,
-            targetRootDir: targetPathsMap[target].rootDir,
-            targetSkillsDir: targetPathsMap[target].skillsDir,
+            targetRootDir: desc.rootDir,
+            targetSkillsDir: desc.skillsDir,
             directory,
             deployMode: ledger.skillDeployMode,
             previousDeployedHash: existing?.targets[target]?.deployedHash,
             forceOverwrite: false,
+            alwaysPresentRoot: desc.alwaysPresentRoot,
           });
           if (outcome.status === "conflict") {
             warnings.push(`${target}: ${outcome.detail ?? "目标路径冲突"}`);
@@ -1306,11 +1442,12 @@ export class ExtensionManager {
           await undeploySkillFromTarget({
             ssotSkillDir: staged.ssotPath,
             ssotTreeHash: staged.treeHash,
-            targetRootDir: targetPathsMap[target].rootDir,
-            targetSkillsDir: targetPathsMap[target].skillsDir,
+            targetRootDir: desc.rootDir,
+            targetSkillsDir: desc.skillsDir,
             directory,
             previousDeployedHash: existing?.targets[target]?.deployedHash,
             forceRemove: false,
+            alwaysPresentRoot: desc.alwaysPresentRoot,
           });
           targetStates[target] = { enabled: false, updatedAt: now };
         }
@@ -1378,32 +1515,32 @@ export class ExtensionManager {
 
       const ssotRoot = resolveSkillsSsotDir(this.#paths);
       const ssotSkillDir = join(ssotRoot, existing.directory);
-      const [targetPathsMap, liveMarkdown] = await Promise.all([
-        resolveAllTargetPaths(this.#paths),
+      const [ctx, liveMarkdown] = await Promise.all([
+        this.#resolveSkillTargetsContext(),
         readFile(join(ssotSkillDir, "SKILL.md"), "utf8").catch(() => undefined),
       ]);
-      const hermesBundledNames = await readHermesBundledManifest(targetPathsMap.hermes.skillsDir);
+      const hermesBundledNames = await readHermesBundledManifest(ctx.targetPathsMap.hermes.skillsDir);
       const isBuiltin =
         this.#resolveSkillOrigin({
           skill: existing,
           ssotRoot,
-          hermesSkillsDir: targetPathsMap.hermes.skillsDir,
+          hermesSkillsDir: ctx.targetPathsMap.hermes.skillsDir,
           hermesBundledNames,
           markdown: liveMarkdown,
         }) === "builtin";
 
       if (!isBuiltin) {
-        for (const target of MANAGED_EXTENSION_TARGETS) {
-          const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-          if (tInfo.remote) continue;
+        for (const desc of ctx.allManagedSkillTargets) {
+          if (desc.remote) continue;
           await undeploySkillFromTarget({
             ssotSkillDir,
             ssotTreeHash: existing.treeHash,
-            targetRootDir: targetPathsMap[target].rootDir,
-            targetSkillsDir: targetPathsMap[target].skillsDir,
+            targetRootDir: desc.rootDir,
+            targetSkillsDir: desc.skillsDir,
             directory: existing.directory,
-            previousDeployedHash: existing.targets[target]?.deployedHash,
+            previousDeployedHash: existing.targets[desc.target]?.deployedHash,
             forceRemove: false,
+            alwaysPresentRoot: desc.alwaysPresentRoot,
           }).catch(() => {});
         }
 
@@ -1484,7 +1621,7 @@ export class ExtensionManager {
         batches.push(await scanCcSwitchForImport(this.#paths));
       }
       if (sources.includes("native")) {
-        batches.push(await scanNativeExtensionsForImport(this.#paths));
+        batches.push(await scanNativeExtensionsForImport(this.#paths, this.#stateDir));
       }
 
       const now = Date.now();
@@ -1552,9 +1689,10 @@ export class ExtensionManager {
 
         for (const candidate of batch.skills) {
           const existing = nextSkills[candidate.directory];
+          const candidateTargetKeys = Object.keys(candidate.enabledTargets) as ManagedSkillTarget[];
           if (!existing) {
-            const targets: Partial<Record<ManagedExtensionTarget, StoredSkillTargetState>> = {};
-            for (const target of MANAGED_EXTENSION_TARGETS) {
+            const targets: Partial<Record<ManagedSkillTarget, StoredSkillTargetState>> = {};
+            for (const target of candidateTargetKeys) {
               if (candidate.enabledTargets[target] === true) {
                 targets[target] = {
                   enabled: true,
@@ -1581,7 +1719,7 @@ export class ExtensionManager {
           } else {
             let entryUpdated = false;
             const mergedTargets = { ...existing.targets };
-            for (const target of MANAGED_EXTENSION_TARGETS) {
+            for (const target of candidateTargetKeys) {
               if (candidate.enabledTargets[target] === true && mergedTargets[target]?.enabled !== true) {
                 mergedTargets[target] = {
                   enabled: true,
@@ -1644,21 +1782,22 @@ export class ExtensionManager {
             }
           }
         }
+        const ctx = await this.#resolveSkillTargetsContext();
         for (const skill of Object.values(nextSkills)) {
           const ssotSkillDir = join(ssotRoot, skill.directory);
-          for (const target of MANAGED_EXTENSION_TARGETS) {
-            if (skill.targets[target]?.enabled !== true) continue;
-            const tInfo = await inspectTargetInfo(targetPathsMap[target], this.#paths);
-            if (tInfo.remote) continue;
+          for (const desc of ctx.allManagedSkillTargets) {
+            const { target } = desc;
+            if (skill.targets[target]?.enabled !== true || desc.remote) continue;
             const deployed = await deploySkillToTarget({
               ssotSkillDir,
               ssotTreeHash: skill.treeHash,
-              targetRootDir: targetPathsMap[target].rootDir,
-              targetSkillsDir: targetPathsMap[target].skillsDir,
+              targetRootDir: desc.rootDir,
+              targetSkillsDir: desc.skillsDir,
               directory: skill.directory,
               deployMode: ledger.skillDeployMode,
               previousDeployedHash: skill.targets[target]?.deployedHash,
               forceOverwrite: false,
+              alwaysPresentRoot: desc.alwaysPresentRoot,
             }).catch(() => undefined);
             if (deployed?.status === "synced") {
               skill.targets[target] = {
@@ -1690,6 +1829,59 @@ export class ExtensionManager {
         warnings,
         snapshot,
       };
+    });
+  }
+
+  /** Re-publishes snapshot when Bot fleet roster (names, avatars, newly created bots) changes. */
+  notifyBotTargetsChanged(): Promise<AgentExtensionsSnapshot> {
+    return this.#serialize(async () => {
+      const ledger = await this.#loadLedger();
+      const snapshot = await this.#buildSnapshot(ledger);
+      this.#publish(snapshot);
+      return snapshot;
+    });
+  }
+
+  /** Cleans up deleted secondary Bot target bindings from the ledger and publishes updated snapshot. */
+  pruneBotTarget(botId: string): Promise<AgentExtensionsSnapshot> {
+    return this.#serialize(async () => {
+      const ledger = await this.#loadLedger();
+      let target: BotSkillTarget;
+      try {
+        target = botSkillTargetId(botId);
+      } catch {
+        const snapshot = await this.#buildSnapshot(ledger);
+        this.#publish(snapshot);
+        return snapshot;
+      }
+      if (target === "bot:default") {
+        const snapshot = await this.#buildSnapshot(ledger);
+        this.#publish(snapshot);
+        return snapshot;
+      }
+      const now = Date.now();
+      let mutated = false;
+      const nextSkills: Record<string, StoredSkill> = { ...ledger.skills };
+      for (const skill of Object.values(ledger.skills)) {
+        if (!Object.hasOwn(skill.targets, target)) continue;
+        const nextTargets = { ...skill.targets };
+        delete nextTargets[target];
+        nextSkills[skill.id] = {
+          ...skill,
+          updatedAt: now,
+          targets: nextTargets,
+        };
+        mutated = true;
+      }
+      const activeLedger: StoredLedger = mutated
+        ? { ...ledger, revision: ledger.revision + 1, skills: nextSkills }
+        : ledger;
+      if (mutated) {
+        await this.#saveLedger(activeLedger);
+      }
+      const snapshot = await this.#buildSnapshot(activeLedger);
+      this.#publish(snapshot);
+      return snapshot;
     });
   }
 }

@@ -13,6 +13,7 @@ ColumnLayout {
     readonly property var skillRows: snapshot.skills || []
     readonly property var unmanagedRows: snapshot.unmanaged || []
     readonly property var targetInfos: snapshot.targets || []
+    readonly property var botTargets: snapshot.botTargets || []
     readonly property string deployMode: snapshot.skillDeployMode || "auto"
     readonly property var activityKinds: controller ? (controller.activityKinds || []) : []
     readonly property bool busyWrite: !controller || !controller.bridgeReady || activityKinds.indexOf("extensions") >= 0
@@ -29,16 +30,64 @@ ColumnLayout {
     property bool deleteMcpIsBuiltin: false
     property string deleteSkillId: ""
     property bool deleteSkillIsBuiltin: false
+    property string popupSkillId: ""
 
     onBusyWriteChanged: if (!busyWrite) pendingToggleKey = ""
+    onSectionIndexChanged: {
+        if (sectionIndex === 0 && isBotTarget(targetFilter)) targetFilter = ""
+        if (botTargetPopup.opened) botTargetPopup.close()
+    }
 
     readonly property var managedTargets: AgentCatalog.managedExtensionTargets
 
     function isBuiltinItem(item) {
         return !!(item && item.origin === "builtin")
     }
+    function isBotTarget(targetId) {
+        return typeof targetId === "string" && targetId.indexOf("bot:") === 0
+    }
+    function botTargetFor(targetId) {
+        return botTargets.find(b => b.target === targetId) || null
+    }
     function targetLabel(target) {
+        if (isBotTarget(target)) {
+            const b = botTargetFor(target)
+            return b && b.name ? b.name : "Orbis Bot"
+        }
         return AgentCatalog.extensionTargetLabel(target)
+    }
+    function enabledBotCountFor(item) {
+        if (!item || !item.targets || !botTargets.length) return 0
+        let count = 0
+        for (const b of botTargets) {
+            if (bindingFor(item, b.target).enabled === true) count++
+        }
+        return count
+    }
+    function botAggregateState(item) {
+        if (!item || !item.targets || !botTargets.length) return "disabled"
+        let hasDrifted = false
+        let hasEnabled = false
+        for (const b of botTargets) {
+            const bind = bindingFor(item, b.target)
+            if (bind.state === "conflict") return "conflict"
+            if (bind.state === "drifted") hasDrifted = true
+            if (bind.enabled === true) hasEnabled = true
+        }
+        if (hasDrifted) return "drifted"
+        return hasEnabled ? "synced" : "disabled"
+    }
+    function botPendingForItem(skillId) {
+        if (!pendingToggleKey.length) return false
+        return pendingToggleKey.indexOf("skill:" + skillId + ":bot:") === 0
+    }
+    function openBotTargetPopup(anchorItem, skillId) {
+        popupSkillId = skillId
+        if (!anchorItem) return
+        const pt = anchorItem.mapToItem(root, anchorItem.width - botTargetPopup.width, anchorItem.height + 6)
+        botTargetPopup.x = Math.max(8, Math.min(root.width - botTargetPopup.width - 8, pt.x))
+        botTargetPopup.y = Math.max(8, pt.y)
+        botTargetPopup.open()
     }
     function targetInfoFor(target) {
         return targetInfos.find(t => t.target === target) || null
@@ -203,6 +252,8 @@ ColumnLayout {
     component FilterPill: AbstractButton {
         id: pill
         property string mark: ""
+        property string botAvatarId: ""
+        property bool useBotEntryIcon: false
         property bool active: false
         property string tipText: ""
         padding: 0
@@ -224,8 +275,15 @@ ColumnLayout {
         contentItem: RowLayout {
             id: pillRow
             anchors.centerIn: parent; spacing: 5
+            OrbisBotAvatar {
+                visible: pill.useBotEntryIcon || pill.botAvatarId.length > 0
+                useEntryIcon: pill.useBotEntryIcon
+                avatarId: pill.botAvatarId.length > 0 ? pill.botAvatarId : "mochi"
+                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                opacity: pill.active || pill.hovered ? 1 : 0.76
+            }
             AgentMark {
-                visible: pill.mark.length > 0
+                visible: !pill.useBotEntryIcon && pill.botAvatarId.length === 0 && pill.mark.length > 0
                 kind: pill.mark
                 Layout.preferredWidth: 15; Layout.preferredHeight: 15
                 opacity: pill.active || pill.hovered ? 1 : 0.7
@@ -236,6 +294,83 @@ ColumnLayout {
                 color: pill.active ? Theme.accent : pill.hovered ? Theme.ink : Theme.inkMuted
                 font.pixelSize: Theme.caption
                 font.weight: pill.active ? Font.DemiBold : Font.Normal
+            }
+        }
+    }
+
+    component BotMatrixCell: AbstractButton {
+        id: botCell
+        property string botAvatarId: "mochi"
+        property bool useEntryIcon: false
+        property string labelText: "Orbis Bot"
+        property bool activeState: false
+        property int countValue: 0
+        property string syncState: "disabled"
+        property string detailText: ""
+        property bool pending: false
+        padding: 0
+        implicitWidth: countValue > 0 && useEntryIcon ? 40 : 28
+        implicitHeight: 28
+        hoverEnabled: true
+        Accessible.role: Accessible.Button
+        Accessible.name: labelText + "，" + root.stateText(syncState)
+        Accessible.checked: activeState
+        ToolTip.visible: hovered
+        ToolTip.delay: 250
+        ToolTip.text: detailText.length > 0
+            ? detailText
+            : (labelText + "，" + root.stateText(syncState) + "（立即生效）")
+        background: Rectangle {
+            radius: Theme.radiusXs
+            color: botCell.activeState
+                ? Theme.accentSoft
+                : (botCell.hovered && botCell.enabled ? Theme.surfaceTop : "transparent")
+            border.width: botCell.activeState ? 1 : (botCell.visualFocus ? 1 : 0)
+            border.color: botCell.activeState ? Qt.alpha(Theme.accent, 0.35) : Theme.accent
+        }
+        contentItem: Item {
+            RowLayout {
+                anchors.centerIn: parent
+                spacing: 3
+                visible: !botCell.pending
+                OrbisBotAvatar {
+                    useEntryIcon: botCell.useEntryIcon
+                    avatarId: botCell.botAvatarId.length > 0 ? botCell.botAvatarId : "mochi"
+                    Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                    opacity: botCell.activeState ? 1 : (botCell.hovered && botCell.enabled ? 0.75 : 0.36)
+                }
+                Label {
+                    visible: botCell.useEntryIcon && botCell.countValue > 0
+                    text: String(botCell.countValue)
+                    color: Theme.accent
+                    font.pixelSize: Theme.caption
+                    font.weight: Font.DemiBold
+                }
+            }
+            Rectangle {
+                visible: !botCell.pending && (botCell.activeState || botCell.syncState === "drifted" || botCell.syncState === "conflict")
+                anchors.top: parent.top; anchors.right: parent.right
+                anchors.topMargin: 2; anchors.rightMargin: 2
+                width: 6; height: 6; radius: 3
+                color: root.stateColor(botCell.syncState)
+            }
+            Canvas {
+                id: botCellSpinner
+                anchors.centerIn: parent; width: 16; height: 16
+                visible: botCell.pending
+                onPaint: {
+                    var ctx = getContext("2d")
+                    ctx.clearRect(0, 0, width, height)
+                    ctx.strokeStyle = Theme.accent
+                    ctx.lineWidth = 1.8; ctx.lineCap = "round"
+                    ctx.beginPath()
+                    ctx.arc(width / 2, height / 2, width / 2 - 2, -Math.PI / 2, Math.PI)
+                    ctx.stroke()
+                }
+                RotationAnimator on rotation {
+                    from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                    running: botCellSpinner.visible && Theme.motionEnabled
+                }
             }
         }
     }
@@ -377,10 +512,19 @@ ColumnLayout {
         const next = Object.assign({}, skillTargetDraft); next[id] = checked; skillTargetDraft = next
     }
     function setAllDraftTargets(kind, checked) {
-        const next = ({})
-        for (const t of managedTargets) next[t.id] = checked
-        if (kind === "mcp") mcpTargetDraft = next
-        else skillTargetDraft = next
+        if (kind === "mcp") {
+            const next = ({})
+            for (const t of managedTargets) next[t.id] = checked
+            mcpTargetDraft = next
+        } else if (kind === "skillBot") {
+            const next = Object.assign({}, skillTargetDraft)
+            for (const b of botTargets) next[b.target] = checked
+            skillTargetDraft = next
+        } else {
+            const next = Object.assign({}, skillTargetDraft)
+            for (const t of managedTargets) next[t.id] = checked
+            skillTargetDraft = next
+        }
     }
     function openCreateMcp() {
         mcpCreateMode = true; mcpFormError = ""; mcpTransportIdx = 0
@@ -631,6 +775,55 @@ ColumnLayout {
                         active: root.targetFilter === modelData.id
                         tipText: "筛选：" + modelData.label
                         onClicked: root.targetFilter = root.targetFilter === modelData.id ? "" : modelData.id
+                    }
+                }
+                Rectangle {
+                    visible: root.sectionIndex !== 0 && root.botTargets.length > 0
+                    width: 1; height: 16; color: Theme.hairline
+                    Layout.leftMargin: 3; Layout.rightMargin: 3
+                }
+                Repeater {
+                    model: root.sectionIndex !== 0 && root.botTargets.length <= 3 ? root.botTargets : []
+                    delegate: FilterPill {
+                        required property var modelData
+                        objectName: "targetFilter-" + modelData.target
+                        botAvatarId: modelData.avatarId || "mochi"
+                        text: root.targetFilter === modelData.target ? modelData.name : ""
+                        active: root.targetFilter === modelData.target
+                        tipText: "筛选 Bot：" + modelData.name
+                        onClicked: root.targetFilter = root.targetFilter === modelData.target ? "" : modelData.target
+                    }
+                }
+                FilterPill {
+                    id: botFilterMenuBtn
+                    visible: root.sectionIndex !== 0 && root.botTargets.length > 3
+                    objectName: "targetFilter-botMenu"
+                    readonly property var activeBot: root.isBotTarget(root.targetFilter) ? root.botTargetFor(root.targetFilter) : null
+                    useBotEntryIcon: activeBot === null
+                    botAvatarId: activeBot ? (activeBot.avatarId || "mochi") : ""
+                    text: activeBot ? activeBot.name : "Bot"
+                    active: activeBot !== null || botFilterMenu.visible
+                    tipText: "按独立 Bot 筛选已启用 Skill"
+                    onClicked: botFilterMenu.visible ? botFilterMenu.close() : botFilterMenu.popup(botFilterMenuBtn, 0, botFilterMenuBtn.height + 6)
+                }
+                Menu {
+                    id: botFilterMenu
+                    objectName: "botFilterMenu"
+                    padding: 6
+                    background: Surface {
+                        implicitWidth: 210
+                        anchors.fill: parent; anchors.margins: -16; margin: 16
+                        cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.85
+                    }
+                    Repeater {
+                        model: root.botTargets
+                        delegate: ExtMenuItem {
+                            required property var modelData
+                            objectName: "botFilterMenuItem-" + modelData.target
+                            text: modelData.name
+                            checkedMark: root.targetFilter === modelData.target
+                            onTriggered: root.targetFilter = root.targetFilter === modelData.target ? "" : modelData.target
+                        }
                     }
                 }
             }
@@ -992,6 +1185,56 @@ ColumnLayout {
                                         }
                                     }
                                 }
+                                Rectangle {
+                                    visible: root.botTargets.length > 0 && (!skillRow.isBuiltin || root.enabledBotCountFor(skillRow.modelData) > 0)
+                                    width: 1; height: 16; color: Theme.hairline
+                                    Layout.leftMargin: 3; Layout.rightMargin: 3
+                                }
+                                BotMatrixCell {
+                                    readonly property var singleBot: root.isBotTarget(root.targetFilter)
+                                        ? root.botTargetFor(root.targetFilter)
+                                        : (root.botTargets.length === 1 ? root.botTargets[0] : null)
+                                    readonly property var singleBinding: singleBot ? root.bindingFor(skillRow.modelData, singleBot.target) : ({ enabled: false, state: "disabled", detail: "" })
+                                    visible: singleBot !== null && (!skillRow.isBuiltin || singleBinding.enabled === true)
+                                    objectName: singleBot ? ("skillCell-" + skillRow.modelData.id + "-" + singleBot.target) : ""
+                                    botAvatarId: singleBot && singleBot.avatarId ? singleBot.avatarId : "mochi"
+                                    useEntryIcon: false
+                                    labelText: singleBot ? singleBot.name : "Orbis Bot"
+                                    activeState: singleBinding.enabled === true
+                                    syncState: singleBinding.state || "disabled"
+                                    detailText: singleBot
+                                        ? (singleBot.name + "，" + root.stateText(singleBinding.state || "disabled")
+                                            + (singleBinding.detail && singleBinding.detail.length > 0 ? "：" + singleBinding.detail : "")
+                                            + "（立即生效）")
+                                        : ""
+                                    pending: singleBot !== null && root.pendingToggleKey === ("skill:" + skillRow.modelData.id + ":" + singleBot.target)
+                                    enabled: !root.busyWrite && !skillRow.isBuiltin && singleBot !== null
+                                    onClicked: {
+                                        if (!singleBot) return
+                                        root.selectedSkillId = skillRow.modelData.id
+                                        root.requestToggleSkill(skillRow.modelData.id, singleBot.target, !singleBinding.enabled)
+                                    }
+                                }
+                                BotMatrixCell {
+                                    id: multiBotCellBtn
+                                    readonly property bool multiMode: root.botTargets.length > 1 && !root.isBotTarget(root.targetFilter)
+                                    readonly property int botEnabledCount: root.enabledBotCountFor(skillRow.modelData)
+                                    readonly property string aggState: root.botAggregateState(skillRow.modelData)
+                                    visible: multiMode && (!skillRow.isBuiltin || botEnabledCount > 0)
+                                    objectName: "skillBotCell-" + skillRow.modelData.id
+                                    useEntryIcon: true
+                                    labelText: "Orbis Bot"
+                                    activeState: botEnabledCount > 0
+                                    countValue: botEnabledCount
+                                    syncState: aggState
+                                    detailText: "Orbis Bot（已启用 " + botEnabledCount + "/" + root.botTargets.length + "），单击为各 Bot 独立启停"
+                                    pending: root.botPendingForItem(skillRow.modelData.id)
+                                    enabled: !root.busyWrite && !skillRow.isBuiltin
+                                    onClicked: {
+                                        root.selectedSkillId = skillRow.modelData.id
+                                        root.openBotTargetPopup(multiBotCellBtn, skillRow.modelData.id)
+                                    }
+                                }
                             }
                             FilterPill {
                                 visible: skillRow.isBuiltin
@@ -1055,7 +1298,67 @@ ColumnLayout {
                     color: Theme.inkMuted; font.pixelSize: Theme.label; wrapMode: Text.WordWrap; Layout.fillWidth: true
                 }
                 Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                Label { text: "目标部署状态"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
+                ColumnLayout {
+                    visible: root.botTargets.length > 0
+                    Layout.fillWidth: true; spacing: 4
+                    Label {
+                        text: root.botTargets.length > 1 ? "Orbis Bot（按实例独立）" : "Orbis Bot"
+                        color: Theme.inkFaint; font.pixelSize: Theme.caption
+                    }
+                    Repeater {
+                        model: root.botTargets
+                        delegate: Item {
+                            id: inspBotTarget
+                            required property var modelData
+                            readonly property var binding: root.bindingFor(skillInspector.item, modelData.target)
+                            objectName: "inspBotSkill-" + modelData.target
+                            Layout.fillWidth: true; implicitHeight: inspBotRow.implicitHeight + 6
+                            Rectangle {
+                                anchors.fill: parent; radius: Theme.radiusXs
+                                color: inspBotHover.hovered && !skillInspector.isBuiltin ? Theme.surfaceLift : "transparent"
+                            }
+                            HoverHandler { id: inspBotHover }
+                            TapHandler {
+                                enabled: !root.busyWrite && !skillInspector.isBuiltin
+                                onTapped: root.requestToggleSkill(skillInspector.item.id, inspBotTarget.modelData.target, !inspBotTarget.binding.enabled)
+                            }
+                            ColumnLayout {
+                                id: inspBotRow
+                                x: 6; y: 3; width: parent.width - 12; spacing: 2
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 6
+                                    OrbisBotAvatar {
+                                        avatarId: inspBotTarget.modelData.avatarId || "mochi"
+                                        Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                                        opacity: inspBotTarget.binding.enabled ? 1 : 0.42
+                                    }
+                                    Label {
+                                        text: inspBotTarget.modelData.name
+                                        color: inspBotTarget.binding.enabled ? Theme.ink : Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    Label {
+                                        visible: !!(inspBotTarget.modelData.specialty && inspBotTarget.modelData.specialty.length && inspBotTarget.modelData.specialty !== "全部工作区")
+                                        text: inspBotTarget.modelData.specialty || ""
+                                        color: Theme.inkFaint; font.pixelSize: Theme.caption
+                                        elide: Text.ElideRight; Layout.maximumWidth: 72
+                                    }
+                                    StatusDot { diameter: 6; color: root.stateColor(inspBotTarget.binding.state || "disabled"); idle: !inspBotTarget.binding.enabled }
+                                    Label { text: root.stateText(inspBotTarget.binding.state || "disabled"); color: root.stateColor(inspBotTarget.binding.state || "disabled"); font.pixelSize: Theme.caption }
+                                }
+                                Label {
+                                    visible: !!(inspBotTarget.binding.detail && inspBotTarget.binding.detail.length)
+                                    text: inspBotTarget.binding.detail || ""
+                                    color: Theme.warning; font.pixelSize: Theme.caption; wrapMode: Text.WordWrap; Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 4; Layout.bottomMargin: 2 }
+                }
+                Label { text: root.botTargets.length > 0 ? "编码 Agent" : "目标部署状态"; color: Theme.inkFaint; font.pixelSize: Theme.caption }
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
                     Repeater {
@@ -1152,8 +1455,17 @@ ColumnLayout {
                     model: root.visible && root.sectionIndex === 2 ? root.importableUnmanagedRows : []
                     delegate: RowLayout {
                         required property var modelData
+                        readonly property var botMeta: root.isBotTarget(modelData.target) ? root.botTargetFor(modelData.target) : null
                         Layout.fillWidth: true; spacing: 10
-                        AgentMark { kind: modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm }
+                        OrbisBotAvatar {
+                            visible: botMeta !== null || root.isBotTarget(modelData.target)
+                            avatarId: botMeta && botMeta.avatarId ? botMeta.avatarId : "mochi"
+                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                        }
+                        AgentMark {
+                            visible: !root.isBotTarget(modelData.target)
+                            kind: modelData.target; Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                        }
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
                             RowLayout {
@@ -1338,7 +1650,7 @@ ColumnLayout {
                 ExtCheck { id: skillOverwriteCheck; text: "覆盖中央目录中已存在的同名技能" }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 8
-                    Label { text: "部署至目标 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label; Layout.fillWidth: true }
+                    Label { text: "部署至编码 Agent"; color: Theme.inkMuted; font.pixelSize: Theme.label; Layout.fillWidth: true }
                     FilterPill { text: "全选"; onClicked: root.setAllDraftTargets("skill", true) }
                     FilterPill { text: "清空"; onClicked: root.setAllDraftTargets("skill", false) }
                 }
@@ -1351,6 +1663,32 @@ ColumnLayout {
                             text: modelData.label
                             checked: root.skillTargetDraft[modelData.id] === true
                             onToggled: root.toggleSkillDraftTarget(modelData.id, checked)
+                        }
+                    }
+                }
+                ColumnLayout {
+                    visible: root.botTargets.length > 0
+                    Layout.fillWidth: true; spacing: 8
+                    RowLayout {
+                        Layout.fillWidth: true; spacing: 8
+                        Label {
+                            text: root.botTargets.length > 1 ? "部署至 Orbis Bot（按实例独立）" : "部署至 Orbis Bot"
+                            color: Theme.inkMuted; font.pixelSize: Theme.label; Layout.fillWidth: true
+                        }
+                        FilterPill { visible: root.botTargets.length > 1; text: "全选"; onClicked: root.setAllDraftTargets("skillBot", true) }
+                        FilterPill { visible: root.botTargets.length > 1; text: "清空"; onClicked: root.setAllDraftTargets("skillBot", false) }
+                    }
+                    Flow {
+                        Layout.fillWidth: true; spacing: 8
+                        Repeater {
+                            model: root.botTargets
+                            delegate: ExtCheck {
+                                required property var modelData
+                                objectName: "installSkillBotCheck-" + modelData.target
+                                text: modelData.name
+                                checked: root.skillTargetDraft[modelData.target] === true
+                                onToggled: root.toggleSkillDraftTarget(modelData.target, checked)
+                            }
                         }
                     }
                 }
@@ -1400,6 +1738,86 @@ ColumnLayout {
             spacing: 10; Item { Layout.fillWidth: true }
             ActionButton { text: "取消"; onClicked: deleteSkillDialog.close() }
             ActionButton { text: root.deleteSkillIsBuiltin ? "移出台账" : "移除"; danger: !root.deleteSkillIsBuiltin; primary: root.deleteSkillIsBuiltin; onClicked: { root.controller.deleteExtensionSkill(root.deleteSkillId, keepSsotFilesCheck.checked); deleteSkillDialog.close() } }
+        }
+    }
+
+    Popup {
+        id: botTargetPopup
+        objectName: "botTargetPopup"
+        width: 256
+        padding: 10
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        readonly property var skillItem: root.skillRows.find(s => s.id === root.popupSkillId) || null
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.9
+        }
+        contentItem: ColumnLayout {
+            spacing: 4
+            Label {
+                text: "独立启停 Bot Skill（立即生效）"
+                color: Theme.inkFaint; font.pixelSize: Theme.caption
+                Layout.leftMargin: 6; Layout.bottomMargin: 2
+            }
+            Repeater {
+                model: root.botTargets
+                delegate: AbstractButton {
+                    id: popRow
+                    required property var modelData
+                    readonly property var binding: root.bindingFor(botTargetPopup.skillItem, modelData.target)
+                    readonly property bool isPending: root.pendingToggleKey === ("skill:" + root.popupSkillId + ":" + modelData.target)
+                    objectName: "botPopupToggle-" + root.popupSkillId + "-" + modelData.target
+                    Layout.fillWidth: true
+                    implicitHeight: 38
+                    hoverEnabled: true
+                    enabled: !root.busyWrite && botTargetPopup.skillItem !== null
+                    onClicked: {
+                        if (!botTargetPopup.skillItem) return
+                        root.requestToggleSkill(botTargetPopup.skillItem.id, modelData.target, !binding.enabled)
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusXs
+                        color: popRow.hovered && popRow.enabled ? Theme.surfaceTop : (popRow.binding.enabled ? Qt.alpha(Theme.accentSoft, 0.55) : "transparent")
+                    }
+                    contentItem: RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 8; anchors.rightMargin: 8
+                        spacing: 8
+                        OrbisBotAvatar {
+                            avatarId: popRow.modelData.avatarId || "mochi"
+                            Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                            opacity: popRow.binding.enabled ? 1 : 0.45
+                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true; spacing: 0
+                            Label {
+                                text: popRow.modelData.name
+                                color: popRow.binding.enabled ? Theme.ink : Theme.inkMuted
+                                font.pixelSize: Theme.label
+                                font.weight: popRow.binding.enabled ? Font.DemiBold : Font.Normal
+                                elide: Text.ElideRight; Layout.fillWidth: true
+                            }
+                            Label {
+                                visible: !!(popRow.modelData.specialty && popRow.modelData.specialty.length && popRow.modelData.specialty !== "全部工作区")
+                                text: popRow.modelData.specialty || ""
+                                color: Theme.inkFaint; font.pixelSize: Theme.caption
+                                elide: Text.ElideRight; Layout.fillWidth: true
+                            }
+                        }
+                        StatusDot {
+                            diameter: 6
+                            color: root.stateColor(popRow.binding.state || "disabled")
+                            idle: !popRow.binding.enabled
+                        }
+                        SymbolIcon {
+                            visible: popRow.binding.enabled === true
+                            name: "check"
+                            Layout.preferredWidth: 15; Layout.preferredHeight: 15
+                            color: Theme.accent
+                        }
+                    }
+                }
+            }
         }
     }
 }

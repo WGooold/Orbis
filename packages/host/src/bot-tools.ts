@@ -99,6 +99,9 @@ export interface BotForemanToolCallbacks {
   // 5. Multi-bot roster & peer delegation
   listBots?(): Promise<unknown>;
   askBot?(args: { targetBot: string; prompt: string }): Promise<unknown>;
+
+  // 6. Per-bot independent Skills (read-only progressive disclosure inside <botHomeDir>/skills)
+  readSkill?(args: { skill: string; file?: string }): Promise<unknown>;
 }
 
 function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
@@ -529,6 +532,26 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): HarnessTool[
               prompt: Type.String({ minLength: 1, description: "要发送的问题或委派说明" }),
             }),
             (args: { targetBot: string; prompt: string }) => cb.askBot!(args),
+          ),
+        ]
+      : []),
+    ...(cb.readSkill
+      ? [
+          makeTool(
+            "read_skill",
+            "读取当前 Bot 专属 Skill",
+            "读取当前 Bot 已启用专属 Skill 的 SKILL.md 完整说明或该技能目录内的附属参考文件。",
+            Type.Object({
+              skill: Type.String({ minLength: 1, description: "Skill 目录标识或名称" }),
+              file: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  description: "技能目录内的相对文件路径（默认 SKILL.md）",
+                }),
+              ),
+            }),
+            (args: { skill: string; file?: string }) => cb.readSkill!(args),
+            "safe",
           ),
         ]
       : []),

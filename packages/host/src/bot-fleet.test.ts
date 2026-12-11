@@ -315,4 +315,85 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
 
     fleet.dispose();
   });
+
+  it("isolates enabled Skills per Bot in system prompt and read_skill tool with immediate toggle effect", async () => {
+    const rootDir = await makeTempDir();
+    const stateDir = join(rootDir, "state");
+    const homeDir = join(rootDir, "home");
+    const { ExtensionManager } = await import("./extension-manager.js");
+
+    const fleet = new BotFleetManager(stateDir);
+    await fleet.warmup();
+    const created = await fleet.create({ name: "发版专员", avatarId: "rocket" });
+    const releaseBotId = created.snapshot.botId!;
+    const releaseTarget = `bot:${releaseBotId}` as const;
+
+    const ext = new ExtensionManager(stateDir, {
+      homeDir,
+      botStateDir: stateDir,
+      listBotTargets: async () => {
+        const list = await fleet.listSummaries();
+        return list.map((b) => ({
+          botId: b.id,
+          name: b.name,
+          avatarId: b.avatarId ?? null,
+          specialty: b.specialty ?? null,
+          isDefault: b.isDefault,
+          enabled: b.enabled,
+          homeDir: b.homeDir!,
+        }));
+      },
+      env: {},
+    });
+
+    await ext.installSkill({
+      directory: "release-checklist",
+      markdown: ["---", "name: Release Checklist", "description: 发版与签名检查单", "---", "# Release Steps\n1. Check tag", ""].join("\n"),
+      extraFiles: { "references/gates.md": "Gate A: TestFlight compliance" },
+      enabledTargets: { [releaseTarget]: true },
+    });
+    await ext.installSkill({
+      directory: "triage-guide",
+      markdown: ["---", "name: Triage Guide", "description: 日常问题分诊流程", "---", "# Triage Rules", ""].join("\n"),
+      enabledTargets: { "bot:default": true },
+    });
+
+    const defaultMgr = await fleet.getManager("default");
+    const releaseMgr = await fleet.getManager(releaseBotId);
+
+    const [defaultPrompt, releasePrompt] = await Promise.all([
+      defaultMgr.buildSystemPrompt(),
+      releaseMgr.buildSystemPrompt(),
+    ]);
+
+    // Default Bot only sees triage-guide; Release Bot only sees release-checklist
+    expect(defaultPrompt).toContain("`triage-guide`");
+    expect(defaultPrompt).not.toContain("`release-checklist`");
+    expect(releasePrompt).toContain("`release-checklist`");
+    expect(releasePrompt).not.toContain("`triage-guide`");
+
+    // Release Bot reads its own SKILL.md and bundled file, but cannot read Default Bot's skill or traverse outside
+    const mainDoc = await releaseMgr.readSkill("release-checklist");
+    expect(mainDoc.ok).toBe(true);
+    expect(mainDoc.content).toContain("# Release Steps");
+    expect(mainDoc.availableFiles).toEqual(["SKILL.md", "references/gates.md"]);
+
+    const refDoc = await releaseMgr.readSkill("Release Checklist", "references/gates.md");
+    expect(refDoc.ok).toBe(true);
+    expect(refDoc.content).toBe("Gate A: TestFlight compliance");
+
+    const crossRead = await releaseMgr.readSkill("triage-guide");
+    expect(crossRead.ok).toBe(false);
+    expect(crossRead.error).toContain("未启用");
+
+    const traversal = await releaseMgr.readSkill("release-checklist", "../triage-guide/SKILL.md");
+    expect(traversal.ok).toBe(false);
+
+    // Toggling off release-checklist removes it immediately on next prompt build
+    await ext.toggleSkill({ skillId: "release-checklist", target: releaseTarget, enabled: false });
+    const afterOffPrompt = await releaseMgr.buildSystemPrompt();
+    expect(afterOffPrompt).not.toContain("`release-checklist`");
+
+    fleet.dispose();
+  });
 });

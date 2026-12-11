@@ -1839,7 +1839,11 @@ private slots:
                 {"origin", "user"},
                 {"installedAt", 1},
                 {"updatedAt", 1},
-                {"targets", QJsonArray{QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}}}},
+                {"targets", QJsonArray{
+                    QJsonObject{{"target", "claude"}, {"enabled", true}, {"state", "synced"}},
+                    QJsonObject{{"target", "bot:default"}, {"enabled", true}, {"state", "synced"}},
+                    QJsonObject{{"target", "bot:frontend"}, {"enabled", false}, {"state", "disabled"}},
+                }},
             },
             QJsonObject{
                 {"id", "pdf-export"},
@@ -1851,13 +1855,40 @@ private slots:
                 {"origin", "user"},
                 {"installedAt", 2},
                 {"updatedAt", 2},
-                {"targets", QJsonArray{QJsonObject{{"target", "pi"}, {"enabled", true}, {"state", "synced"}}}},
+                {"targets", QJsonArray{
+                    QJsonObject{{"target", "pi"}, {"enabled", true}, {"state", "synced"}},
+                    QJsonObject{{"target", "bot:default"}, {"enabled", false}, {"state", "disabled"}},
+                    QJsonObject{{"target", "bot:frontend"}, {"enabled", false}, {"state", "disabled"}},
+                }},
+            },
+        };
+        QJsonArray botTargets{
+            QJsonObject{
+                {"target", "bot:default"},
+                {"botId", "default"},
+                {"name", "Orbis Bot"},
+                {"avatarId", "mochi"},
+                {"specialty", "全部工作区"},
+                {"isDefault", true},
+                {"enabled", true},
+                {"skillReloadEffect", "immediate"},
+            },
+            QJsonObject{
+                {"target", "bot:frontend"},
+                {"botId", "frontend"},
+                {"name", "前端 Bot"},
+                {"avatarId", "pixel"},
+                {"specialty", "web-app"},
+                {"isDefault", false},
+                {"enabled", true},
+                {"skillReloadEffect", "immediate"},
             },
         };
         QJsonObject snapshot{
             {"revision", 5},
             {"skillDeployMode", "auto"},
             {"targets", QJsonArray{}},
+            {"botTargets", botTargets},
             {"mcpServers", mcpServers},
             {"skills", skills},
             {"unmanaged", QJsonArray{}},
@@ -1939,6 +1970,43 @@ private slots:
         QCOMPARE(controller.m_requestParams.value(skillToggleReqId).value("target").toString(), QString("codex"));
         QCOMPARE(controller.m_requestParams.value(skillToggleReqId).value("enabled").toBool(), true);
         QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+
+        // 3b. Per-Bot independent Skill matrix popup, inspector listing, and Bot filter pill.
+        QVERIFY(findTextLabel(skillInspector, "Orbis Bot（按实例独立）") != nullptr);
+        QVERIFY(findVisualItem(skillInspector, "inspBotSkill-bot:default") != nullptr);
+        QVERIFY(findVisualItem(skillInspector, "inspBotSkill-bot:frontend") != nullptr);
+
+        auto *releaseBotCell = findVisualItem(extPane, "skillBotCell-orbis-release");
+        auto *botPopup = extPane->findChild<QObject *>("botTargetPopup");
+        QVERIFY(releaseBotCell && releaseBotCell->isVisible() && botPopup);
+        QCOMPARE(releaseBotCell->property("countValue").toInt(), 1);
+        QVERIFY(QMetaObject::invokeMethod(releaseBotCell, "clicked"));
+        QTRY_VERIFY(botPopup->property("opened").toBool());
+
+        auto *frontendPopupToggle = findVisualItem(
+            botPopup->property("contentItem").value<QQuickItem *>(),
+            "botPopupToggle-orbis-release-bot:frontend");
+        QVERIFY(frontendPopupToggle != nullptr);
+        const int botToggleReqId = controller.m_nextId;
+        QVERIFY(QMetaObject::invokeMethod(frontendPopupToggle, "clicked"));
+        QCOMPARE(controller.m_methods.value(botToggleReqId), QString("extensions.skill.toggle"));
+        QCOMPARE(controller.m_requestParams.value(botToggleReqId).value("skillId").toString(), QString("orbis-release"));
+        QCOMPARE(controller.m_requestParams.value(botToggleReqId).value("target").toString(), QString("bot:frontend"));
+        QCOMPARE(controller.m_requestParams.value(botToggleReqId).value("enabled").toBool(), true);
+        QTRY_VERIFY(!controller.activityKinds().contains("extensions"));
+        QVERIFY(QMetaObject::invokeMethod(botPopup, "close"));
+
+        auto *defaultBotFilter = findVisualItem(extPane, "targetFilter-bot:default");
+        QVERIFY(defaultBotFilter && defaultBotFilter->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(defaultBotFilter, "clicked"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extPane->property("targetFilter").toString(), QString("bot:default"));
+        QVERIFY(findVisualItem(extPane, "skillCard-orbis-release") != nullptr);
+        QVERIFY(findVisualItem(extPane, "skillCard-pdf-export") == nullptr);
+        QVERIFY(findVisualItem(extPane, "skillCell-orbis-release-bot:default") != nullptr);
+        QVERIFY(QMetaObject::invokeMethod(defaultBotFilter, "clicked"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extPane->property("targetFilter").toString(), QString(""));
 
         // 4. More menu exposes deploy mode selection and import action.
         auto *moreBtn = findVisualItem(extPane, "extensionsMoreBtn");

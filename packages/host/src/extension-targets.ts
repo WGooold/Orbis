@@ -1,15 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   AGENT_EXTENSION_TARGET_META,
   ALL_AGENT_EXTENSION_TARGETS,
+  botSkillTargetId,
   MANAGED_AGENT_EXTENSION_TARGETS,
+  ORBIS_DEFAULT_BOT_ID,
+  type AgentExtensionBotTargetInfo,
   type AgentExtensionReloadEffect,
   type AgentExtensionTarget,
   type AgentExtensionTargetInfo,
   type AgentKind,
+  type BotSkillTarget,
   type ManagedExtensionTarget,
   type McpTransportKind,
 } from "@orbis/protocol";
@@ -21,6 +25,29 @@ export const MANAGED_EXTENSION_TARGETS: readonly ManagedExtensionTarget[] = MANA
 export function isManagedExtensionTarget(value: string): value is ManagedExtensionTarget {
   return (MANAGED_EXTENSION_TARGETS as readonly string[]).includes(value);
 }
+
+export type BotSkillTargetDescriptor = {
+  botId: string;
+  name: string;
+  avatarId?: string | null | undefined;
+  specialty?: string | null | undefined;
+  isDefault?: boolean | undefined;
+  enabled?: boolean | undefined;
+  homeDir: string;
+};
+
+export type ResolvedBotSkillTarget = {
+  target: BotSkillTarget;
+  botId: string;
+  name: string;
+  avatarId: string | null;
+  specialty: string | null;
+  isDefault: boolean;
+  enabled: boolean;
+  rootDir: string;
+  skillsDir: string;
+  skillReloadEffect: "immediate";
+};
 
 export type ExtensionPathsOptions = {
   homeDir?: string;
@@ -36,6 +63,8 @@ export type ExtensionPathsOptions = {
   hermesDir?: string;
   agyDir?: string;
   openclawDir?: string;
+  botStateDir?: string;
+  listBotTargets?: () => Promise<readonly BotSkillTargetDescriptor[]> | readonly BotSkillTargetDescriptor[];
   env?: NodeJS.ProcessEnv;
   isHermesRemote?: () => Promise<boolean> | boolean;
   isOpenClawRemote?: () => Promise<boolean> | boolean;
@@ -227,6 +256,130 @@ export async function inspectTargetInfo(
     supportsSkills: resolved.supportsSkills,
     supportsSseMcp: resolved.supportsSseMcp,
     mcpReloadEffect: resolved.mcpReloadEffect,
+    skillReloadEffect: resolved.skillReloadEffect,
+  };
+}
+
+const VALID_BOT_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+async function readBotLedgerMeta(
+  ledgerPath: string,
+  fallbackName: string,
+  fallbackAvatarId: string | null,
+): Promise<{ name: string; avatarId: string | null; enabled: boolean; specialty: string | null }> {
+  try {
+    const raw = JSON.parse(await readFile(ledgerPath, "utf8")) as Record<string, unknown>;
+    const name = typeof raw["name"] === "string" && raw["name"].trim()
+      ? raw["name"].trim().slice(0, 128)
+      : fallbackName;
+    const avatarId = typeof raw["avatarId"] === "string" && raw["avatarId"].trim()
+      ? raw["avatarId"].trim().slice(0, 32)
+      : fallbackAvatarId;
+    const enabled = raw["enabled"] !== false;
+    const dirs = Array.isArray(raw["projectDirs"])
+      ? raw["projectDirs"].filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+      : [];
+    const specialty = dirs.length > 0
+      ? dirs.map((d) => basename(d.replace(/[\\/]+$/, "")) || d).slice(0, 3).join("、").slice(0, 256)
+      : null;
+    return { name, avatarId, enabled, specialty };
+  } catch {
+    return { name: fallbackName, avatarId: fallbackAvatarId, enabled: true, specialty: null };
+  }
+}
+
+export async function resolveAllBotSkillTargets(
+  stateDir: string,
+  options: ExtensionPathsOptions = {},
+): Promise<ResolvedBotSkillTarget[]> {
+  if (options.listBotTargets) {
+    const items = await options.listBotTargets();
+    const out: ResolvedBotSkillTarget[] = [];
+    const seen = new Set<string>();
+    for (const item of items) {
+      const botId = item.botId.trim() || ORBIS_DEFAULT_BOT_ID;
+      if (!VALID_BOT_ID_RE.test(botId) || seen.has(botId)) continue;
+      seen.add(botId);
+      const target = botSkillTargetId(botId);
+      out.push({
+        target,
+        botId,
+        name: (item.name.trim() || (botId === ORBIS_DEFAULT_BOT_ID ? "Orbis Bot" : botId)).slice(0, 128),
+        avatarId: item.avatarId?.trim() ? item.avatarId.trim().slice(0, 32) : "mochi",
+        specialty: item.specialty?.trim() ? item.specialty.trim().slice(0, 256) : null,
+        isDefault: item.isDefault ?? botId === ORBIS_DEFAULT_BOT_ID,
+        enabled: item.enabled !== false,
+        rootDir: item.homeDir,
+        skillsDir: join(item.homeDir, "skills"),
+        skillReloadEffect: "immediate",
+      });
+    }
+    if (out.length > 0) return out;
+  }
+
+  const botRoot = options.botStateDir ?? stateDir;
+  const defaultMeta = await readBotLedgerMeta(join(botRoot, "orbis-bot.json"), "Orbis Bot", "mochi");
+  const defaultHome = join(botRoot, "bot", "home");
+  const results: ResolvedBotSkillTarget[] = [
+    {
+      target: botSkillTargetId(ORBIS_DEFAULT_BOT_ID),
+      botId: ORBIS_DEFAULT_BOT_ID,
+      name: defaultMeta.name,
+      avatarId: defaultMeta.avatarId ?? "mochi",
+      specialty: defaultMeta.specialty,
+      isDefault: true,
+      enabled: defaultMeta.enabled,
+      rootDir: defaultHome,
+      skillsDir: join(defaultHome, "skills"),
+      skillReloadEffect: "immediate",
+    },
+  ];
+
+  const seen = new Set<string>([ORBIS_DEFAULT_BOT_ID]);
+  try {
+    const rawRegistry = JSON.parse(await readFile(join(botRoot, "bots-registry.json"), "utf8")) as {
+      bots?: Array<{ id?: unknown; avatarId?: unknown }>;
+    };
+    const entries = Array.isArray(rawRegistry?.bots) ? rawRegistry.bots : [];
+    for (const entry of entries) {
+      const botId = typeof entry?.id === "string" ? entry.id.trim() : "";
+      if (!botId || !VALID_BOT_ID_RE.test(botId) || seen.has(botId)) continue;
+      seen.add(botId);
+      const fallbackAvatar = typeof entry?.avatarId === "string" && entry.avatarId.trim()
+        ? entry.avatarId.trim().slice(0, 32)
+        : "pixel";
+      const subRoot = join(botRoot, "bots", botId);
+      const subHome = join(subRoot, "home");
+      const meta = await readBotLedgerMeta(join(subRoot, "orbis-bot.json"), botId, fallbackAvatar);
+      results.push({
+        target: botSkillTargetId(botId),
+        botId,
+        name: meta.name,
+        avatarId: meta.avatarId ?? fallbackAvatar,
+        specialty: meta.specialty,
+        isDefault: false,
+        enabled: meta.enabled,
+        rootDir: subHome,
+        skillsDir: join(subHome, "skills"),
+        skillReloadEffect: "immediate",
+      });
+    }
+  } catch {
+    // No secondary bots registered yet
+  }
+
+  return results;
+}
+
+export function toBotTargetInfo(resolved: ResolvedBotSkillTarget): AgentExtensionBotTargetInfo {
+  return {
+    target: resolved.target,
+    botId: resolved.botId,
+    name: resolved.name,
+    avatarId: resolved.avatarId,
+    specialty: resolved.specialty,
+    isDefault: resolved.isDefault,
+    enabled: resolved.enabled,
     skillReloadEffect: resolved.skillReloadEffect,
   };
 }
