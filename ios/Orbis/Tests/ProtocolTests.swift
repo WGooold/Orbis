@@ -201,4 +201,223 @@ struct ProtocolTests {
         #expect(!RelayURL.isSupported("wss://relay.example/relay?credential=secret"))
         #expect(!RelayURL.isSupported("wss://relay.example/relay#fragment"))
     }
+
+    @Test func dualProofHandshakeResetMatchesCrossPlatformVectorsAndGuardsReplay() throws {
+        let pskRoot = Data((0..<32).map(UInt8.init))
+        let fixedKHostToDevice = Data((0x20..<0x40).map(UInt8.init))
+        let fixedActive: [String: Any] = [
+            "type": "hs_reset",
+            "mode": "active",
+            "macH": "ohZF9E6YGhE4Prdhn6zOjweGPgQUNcCkv7bdOtOvvck",
+        ]
+        #expect(HandshakeReset.verifyActive(body: fixedActive, kHostToDevice: fixedKHostToDevice, hostId: "host-vec-1", deviceId: "device-vec-1"))
+        #expect(!HandshakeReset.verifyActive(body: fixedActive, kHostToDevice: E2ECrypto.random(32), hostId: "host-vec-1", deviceId: "device-vec-1"))
+        #expect(!HandshakeReset.verifyActive(body: fixedActive, kHostToDevice: fixedKHostToDevice, hostId: "other-host", deviceId: "device-vec-1"))
+
+        let expectedCtHash = "2SMcuB7V0mL3FIsSIiVnXjzzl-SNBAcrhYWE_GwwNAw"
+        #expect(HandshakeReset.ciphertextHash("sample-ciphertext-payload-v1") == expectedCtHash)
+        let fixedReactive: [String: Any] = [
+            "type": "hs_reset",
+            "mode": "reactive",
+            "ch": "ctl",
+            "n": 7,
+            "ctHash": expectedCtHash,
+            "macH": "aHaqwtaoABJPs-eRrmP63YSVgKTsbAhtxGG-anWMEas",
+        ]
+        #expect(HandshakeReset.verifyReactive(body: fixedReactive, pskRoot: pskRoot, hostId: "host-vec-1", deviceId: "device-vec-1") { ch, n, hash in
+            ch == "ctl" && n == 7 && hash == expectedCtHash
+        })
+        var booleanN = fixedReactive; booleanN["n"] = true
+        #expect(!HandshakeReset.verifyReactive(body: booleanN, pskRoot: pskRoot, hostId: "host-vec-1", deviceId: "device-vec-1") { _, _, _ in true })
+
+        // Verify 32-slot outbound ciphertext digest ring isolation and FIFO eviction.
+        let session1 = E2EChannel(keys: SessionKeys(hostToDevice: E2ECrypto.random(32), deviceToHost: E2ECrypto.random(32)))
+        let session2 = E2EChannel(keys: SessionKeys(hostToDevice: E2ECrypto.random(32), deviceToHost: E2ECrypto.random(32)))
+        let first = try session1.seal(room: "host-1", from: "device-1", to: "host-1", channel: "ctl", payload: Data("ping-after-restart".utf8))
+        let ctHash = HandshakeReset.ciphertextHash(first.ct)
+        let reactiveMac = Base64URL.encode(E2ECrypto.hmac(pskRoot, parts: "hs-reset-reactive-v1|", "host-1", "|", "device-1", "|", "ctl", "|", String(first.hdr.n), "|", ctHash))
+        let reactiveBody: [String: Any] = [
+            "type": "hs_reset",
+            "mode": "reactive",
+            "ch": "ctl",
+            "n": Int(first.hdr.n),
+            "ctHash": ctHash,
+            "macH": reactiveMac,
+        ]
+        #expect(HandshakeReset.verifyReactive(body: reactiveBody, pskRoot: pskRoot, hostId: "host-1", deviceId: "device-1") {
+            session1.matchesSentCiphertext(channel: $0, sequence: $1, ctHash: $2)
+        })
+        #expect(!HandshakeReset.verifyReactive(body: reactiveBody, pskRoot: pskRoot, hostId: "host-1", deviceId: "device-1") {
+            session2.matchesSentCiphertext(channel: $0, sequence: $1, ctHash: $2)
+        })
+        for index in 0..<SentCiphertextRing.capacity {
+            _ = try session1.seal(room: "host-1", from: "device-1", to: "host-1", channel: "ctl", payload: Data("later-\(index)".utf8))
+        }
+        #expect(!HandshakeReset.verifyReactive(body: reactiveBody, pskRoot: pskRoot, hostId: "host-1", deviceId: "device-1") {
+            session1.matchesSentCiphertext(channel: $0, sequence: $1, ctHash: $2)
+        })
+    }
+
+    @Test @MainActor func relayTransportRehandshakesOnVerifiedActiveAndReactiveResetWithoutClosingSocket() async throws {
+        final class MockRelaySocket: RelaySocketConnection {
+            let onOpen: (any RelaySocketConnection) -> Void
+            let onClose: (any RelaySocketConnection, Error?) -> Void
+            var sentTexts: [String] = []
+            var onSend: ((String) -> Void)?
+            private var inbox: [RelayMessage] = []
+            private var waiters: [(Result<RelayMessage, Error>) -> Void] = []
+            private(set) var closeCalls = 0
+
+            init(onOpen: @escaping (any RelaySocketConnection) -> Void, onClose: @escaping (any RelaySocketConnection, Error?) -> Void) {
+                self.onOpen = onOpen; self.onClose = onClose
+            }
+            func start() { onOpen(self) }
+            @discardableResult func send(_ message: RelayMessage, completionHandler: @escaping @Sendable (Error?) -> Void) -> Bool {
+                if case .string(let text) = message { sentTexts.append(text); onSend?(text) }
+                completionHandler(nil)
+                return true
+            }
+            func receive(completionHandler: @escaping @Sendable (Result<RelayMessage, Error>) -> Void) {
+                if !inbox.isEmpty { completionHandler(.success(inbox.removeFirst())) }
+                else { waiters.append(completionHandler) }
+            }
+            func push(_ object: [String: Any]) throws {
+                let text = String(decoding: try E2ECrypto.jsonData(object), as: UTF8.self)
+                if !waiters.isEmpty { waiters.removeFirst()(.success(.string(text))) }
+                else { inbox.append(.string(text)) }
+            }
+            func pushEnvelope(kind: String, hostId: String, deviceId: String, body: [String: Any]) throws {
+                let ct = Base64URL.encode(try E2ECrypto.jsonData(body))
+                try push([
+                    "type": "v2.frame",
+                    "protocolVersion": orbisProtocolVersion,
+                    "envelope": ["v": 2, "hdr": ["k": kind, "room": hostId, "from": hostId, "to": deviceId, "n": 0], "ct": ct],
+                ])
+            }
+            func cancel() { closeCalls += 1 }
+        }
+
+        func waitUntil(_ predicate: @escaping @MainActor () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(5)
+            while !predicate() && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+            try #require(predicate())
+        }
+
+        let hostId = "host-reset-1", deviceId = "device-reset-1"
+        let pskRoot = Data((0..<32).map { UInt8($0 + 1) })
+        let hostIdentity = DeviceIdentity.generate()
+        let deviceIdentity = DeviceIdentity.generate()
+        let pairing = HostPairing(
+            hostId: hostId,
+            hostName: "Reset Host",
+            hostPub: hostIdentity.publicText,
+            pskRoot: Base64URL.encode(pskRoot),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: deviceId, credential: "cred"),
+            lan: []
+        )
+
+        var sockets: [MockRelaySocket] = []
+        let transport = RelayTransport { _, opened, closed in
+            let mock = MockRelaySocket(onOpen: opened, onClose: closed)
+            sockets.append(mock)
+            return mock
+        }
+        defer { transport.disconnect() }
+
+        var states: [ConnectionState] = []
+        var received: [[String: Any]] = []
+        transport.connect(pairing: pairing, identity: deviceIdentity, receive: { msg, _ in received.append(msg) }, state: { st, _ in states.append(st) })
+        let socket = try #require(sockets.first)
+
+        func extractHandshakes() throws -> [(Envelope, [String: Any])] {
+            try socket.sentTexts.compactMap { text in
+                guard let frame = try? JSONDecoder().decode(V2Frame.self, from: Data(text.utf8)),
+                      frame.envelope.hdr.k == "hs" else { return nil }
+                let body = try E2ECrypto.jsonObject(Base64URL.decode(frame.envelope.ct, label: "hs"))
+                return (frame.envelope, body)
+            }
+        }
+
+        func completeHostHandshake(hs1Index: Int, generation: Int) async throws -> SessionKeys {
+            try await waitUntil { ((try? extractHandshakes())?.filter { $0.1["type"] as? String == "hs1" }.count ?? 0) > hs1Index }
+            let hs1List = try extractHandshakes().filter { $0.1["type"] as? String == "hs1" }
+            let ePubD = try #require(hs1List[hs1Index].1["ePubD"] as? String)
+            let hostEph = DeviceIdentity.generate()
+            let ePubH = hostEph.publicText
+            let shared = try E2ECrypto.sharedSecret(privateKey: hostEph.privateKey, peerPublicRaw: Base64URL.decodeFixed(ePubD, bytes: 32, label: "ePubD"))
+            let keys = SessionKeys(
+                hostToDevice: E2ECrypto.hkdf(shared, salt: pskRoot, info: "h2d|\(ePubH)\(ePubD)"),
+                deviceToHost: E2ECrypto.hkdf(shared, salt: pskRoot, info: "d2h|\(ePubH)\(ePubD)")
+            )
+            let macH = Base64URL.encode(E2ECrypto.hmac(keys.hostToDevice, parts: "hs-h|", ePubH, ePubD))
+            let expectedHs3Count = hs1Index + 1
+            try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: ["type": "hs2", "ePubH": ePubH, "macH": macH])
+            try await waitUntil { ((try? extractHandshakes())?.filter { $0.1["type"] as? String == "hs3" }.count ?? 0) >= expectedHs3Count }
+            // Send encrypted device.ready from Host perspective (swap send/receive keys for host E2EChannel)
+            let hostChannel = E2EChannel(keys: SessionKeys(hostToDevice: keys.deviceToHost, deviceToHost: keys.hostToDevice))
+            let readyPayload = try E2ECrypto.jsonData(["type": "device.ready", "protocolVersion": orbisProtocolVersion, "deviceId": deviceId, "runtimes": [], "gen": generation])
+            let readyEnv = try hostChannel.seal(room: hostId, from: hostId, to: deviceId, channel: "ctl", payload: readyPayload)
+            let readyWire = try JSONEncoder().encode(V2Frame(type: "v2.frame", protocolVersion: orbisProtocolVersion, envelope: readyEnv))
+            try socket.push(try E2ECrypto.jsonObject(readyWire))
+            try await waitUntil { received.contains { $0["gen"] as? Int == generation } }
+            return keys
+        }
+
+        // 1. Complete initial handshake (Session #1)
+        let keys1 = try await completeHostHandshake(hs1Index: 0, generation: 1)
+        #expect(states.last == .secured)
+        #expect(sockets.count == 1 && socket.closeCalls == 0)
+
+        // 2. Forged active & reactive hs_reset frames must be ignored without closing socket or starting HS1
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "active", "macH": Base64URL.encode(E2ECrypto.random(32)),
+        ])
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "reactive", "ch": "ctl", "n": 1,
+            "ctHash": Base64URL.encode(E2ECrypto.random(32)), "macH": Base64URL.encode(E2ECrypto.random(32)),
+        ])
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(try extractHandshakes().filter { $0.1["type"] as? String == "hs1" }.count == 1)
+        #expect(states.last == .secured && socket.closeCalls == 0)
+
+        // 3. Valid active hs_reset (signed with keys1.hostToDevice) triggers immediate HS1 on the same socket
+        let activeMac1 = Base64URL.encode(E2ECrypto.hmac(keys1.hostToDevice, parts: "hs-reset-active-v1|", hostId, "|", deviceId))
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "active", "macH": activeMac1,
+        ])
+        let keys2 = try await completeHostHandshake(hs1Index: 1, generation: 2)
+        #expect(keys2.hostToDevice != keys1.hostToDevice)
+        #expect(sockets.count == 1 && socket.closeCalls == 0 && states.last == .secured)
+
+        // Replaying session #1's active hs_reset on session #2 must be rejected
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "active", "macH": activeMac1,
+        ])
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(try extractHandshakes().filter { $0.1["type"] as? String == "hs1" }.count == 2)
+
+        // 4. Seal an outbound frame via OutboundFrameEncoder under session #2, then trigger reactive hs_reset
+        let beforeDataCount = socket.sentTexts.count
+        #expect(transport.send(["type": "client.probe", "protocolVersion": orbisProtocolVersion]))
+        try await waitUntil { socket.sentTexts.count > beforeDataCount }
+        let sentDataFrame = try #require(socket.sentTexts.suffix(from: beforeDataCount).compactMap {
+            try? JSONDecoder().decode(V2Frame.self, from: Data($0.utf8))
+        }.last { $0.envelope.hdr.k == "data" })
+        let ctHash = HandshakeReset.ciphertextHash(sentDataFrame.envelope.ct)
+        let ch = try #require(sentDataFrame.envelope.hdr.ch)
+        let seq = sentDataFrame.envelope.hdr.n
+        let reactiveMac = Base64URL.encode(E2ECrypto.hmac(pskRoot, parts: "hs-reset-reactive-v1|", hostId, "|", deviceId, "|", ch, "|", String(seq), "|", ctHash))
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "reactive", "ch": ch, "n": Int(seq), "ctHash": ctHash, "macH": reactiveMac,
+        ])
+        _ = try await completeHostHandshake(hs1Index: 2, generation: 3)
+        #expect(sockets.count == 1 && socket.closeCalls == 0 && states.last == .secured)
+
+        // Replaying session #2's reactive hs_reset on session #3 must be rejected by session #3's fresh ring
+        try socket.pushEnvelope(kind: "hs", hostId: hostId, deviceId: deviceId, body: [
+            "type": "hs_reset", "mode": "reactive", "ch": ch, "n": Int(seq), "ctHash": ctHash, "macH": reactiveMac,
+        ])
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(try extractHandshakes().filter { $0.1["type"] as? String == "hs1" }.count == 3)
+    }
 }

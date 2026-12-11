@@ -1,9 +1,71 @@
 import Foundation
 
+final class SentCiphertextRing: @unchecked Sendable {
+    static let capacity = 32
+    private struct Entry {
+        let channel: String
+        let sequence: UInt64
+        let ctHash: String
+    }
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(channel: String, sequence: UInt64, ctHash: String) {
+        lock.lock(); defer { lock.unlock() }
+        if entries.count >= Self.capacity { entries.removeFirst() }
+        entries.append(Entry(channel: channel, sequence: sequence, ctHash: ctHash))
+    }
+
+    func matches(channel: String, sequence: UInt64, ctHash: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entries.contains { $0.channel == channel && $0.sequence == sequence && $0.ctHash == ctHash }
+    }
+}
+
+enum HandshakeReset {
+    static let validChannels: Set<String> = ["ctl", "msg", "bulk", "history", "catchup"]
+
+    static func ciphertextHash(_ ct: String) -> String {
+        Base64URL.encode(E2ECrypto.sha256(ct))
+    }
+
+    static func verifyActive(body: [String: Any], kHostToDevice: Data, hostId: String, deviceId: String) -> Bool {
+        guard body["type"] as? String == "hs_reset",
+              body["mode"] as? String == "active",
+              let macText = body["macH"] as? String,
+              let actual = try? Base64URL.decode(macText, label: "macH") else { return false }
+        let expected = E2ECrypto.hmac(kHostToDevice, parts: "hs-reset-active-v1|", hostId, "|", deviceId)
+        return E2ECrypto.constantTimeEqual(expected, actual)
+    }
+
+    static func verifyReactive(
+        body: [String: Any],
+        pskRoot: Data,
+        hostId: String,
+        deviceId: String,
+        matchesSent: (String, UInt64, String) -> Bool
+    ) -> Bool {
+        guard body["type"] as? String == "hs_reset",
+              body["mode"] as? String == "reactive",
+              let ch = body["ch"] as? String,
+              validChannels.contains(ch),
+              let rawN = sessionInteger(body["n"]),
+              rawN >= 1,
+              let ctHash = body["ctHash"] as? String,
+              let macText = body["macH"] as? String else { return false }
+        let n = UInt64(rawN)
+        guard matchesSent(ch, n, ctHash),
+              let actual = try? Base64URL.decode(macText, label: "macH") else { return false }
+        let expected = E2ECrypto.hmac(pskRoot, parts: "hs-reset-reactive-v1|", hostId, "|", deviceId, "|", ch, "|", String(n), "|", ctHash)
+        return E2ECrypto.constantTimeEqual(expected, actual)
+    }
+}
+
 struct SessionKeys: Sendable {
     let hostToDevice: Data
     let deviceToHost: Data
     var historyStreams = false
+    let sentCiphertexts = SentCiphertextRing()
 }
 
 final class DeviceHandshake {
@@ -65,7 +127,13 @@ final class E2EChannel {
         let hdr = RoutingHeader(k: kind, room: room, from: from, to: to, n: n, ch: channel)
         let sealed = try E2ECrypto.seal(payload, key: keys.deviceToHost, nonce: E2ECrypto.frameNonce(channel: channel, sequence: n), aad: hdr.aad())
         sendSequences[channel] = n
-        return Envelope(v: 2, hdr: hdr, ct: Base64URL.encode(sealed))
+        let ct = Base64URL.encode(sealed)
+        keys.sentCiphertexts.record(channel: channel, sequence: n, ctHash: HandshakeReset.ciphertextHash(ct))
+        return Envelope(v: 2, hdr: hdr, ct: ct)
+    }
+
+    func matchesSentCiphertext(channel: String, sequence: UInt64, ctHash: String) -> Bool {
+        keys.sentCiphertexts.matches(channel: channel, sequence: sequence, ctHash: ctHash)
     }
 
     private func requireNegotiated(_ channel: String) throws {

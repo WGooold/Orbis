@@ -33,7 +33,10 @@ import {
   loadDeviceStore,
   readHandshakeEnvelope,
   readPairEnvelope,
+  verifyActiveHandshakeReset,
   verifyPairAccept,
+  verifyReactiveHandshakeReset,
+  type HandshakeResetBody,
   type PairingQrPayload,
 } from "@orbis/e2e";
 import {
@@ -225,6 +228,9 @@ class TestPath {
   /** 握手阶段帧归自己；握手完成后交给设备层。 */
   #handshaking = false;
   readonly #queue = new EnvelopeQueue();
+  readonly resets: HandshakeResetBody[] = [];
+  onVerifiedReset?: (mode: "active" | "reactive") => void;
+  #pskRoot: Buffer | undefined;
 
   constructor(kind: PathKind, socket: WebSocket, onIncoming: (incoming: Incoming) => void) {
     this.kind = kind;
@@ -242,9 +248,14 @@ class TestPath {
       const envelope = decoded.envelope as EnvelopeV2;
       if (this.#handshaking) {
         // Match the released phones: HS1 retires the old keys. A prior-session
-        // RTT/path update can already be in flight on this same socket; it is
-        // neither HS2 nor decryptable with the new session, so ignore it here.
+        // RTT/path update or a concurrent hs_reset hint can already be in flight
+        // on this same socket; ignore both while waiting for HS2.
         if (envelope.hdr.k === "data" || envelope.hdr.k === "bin" || envelope.hdr.k === "ping") return;
+        if (envelope.hdr.k === "hs") {
+          try {
+            if (readHandshakeEnvelope(envelope).type === "hs_reset") return;
+          } catch { /* Handled by handshake reader below if malformed. */ }
+        }
         this.#queue.push(envelope);
         return;
       }
@@ -262,6 +273,34 @@ class TestPath {
     this.#draining = true;
     try {
       for (let envelope = this.#pending.shift(); envelope !== undefined; envelope = this.#pending.shift()) {
+        if (envelope.hdr.k === "hs") {
+          try {
+            const body = readHandshakeEnvelope(envelope);
+            if (body.type === "hs_reset") {
+              this.resets.push(body);
+              const channel = this.#channel;
+              if (channel !== undefined) {
+                const validActive = verifyActiveHandshakeReset({
+                  body,
+                  kHostToDevice: channel.hostToDeviceKey,
+                  hostId: this.#hostId,
+                  deviceId: this.#deviceId,
+                });
+                const validReactive = !validActive && this.#pskRoot !== undefined && verifyReactiveHandshakeReset({
+                  body,
+                  pskRoot: this.#pskRoot,
+                  hostId: this.#hostId,
+                  deviceId: this.#deviceId,
+                  matchesSent: (ch, n, ctHash) => channel.matchesSentCiphertext(ch, n, ctHash),
+                });
+                if (validActive || validReactive) {
+                  this.onVerifiedReset?.(validActive ? "active" : "reactive");
+                }
+              }
+              continue;
+            }
+          } catch { /* Non-reset handshake frames continue through existing path. */ }
+        }
         // 配对与握手帧本来就没有会话密钥，原样转交。
         if (envelope.hdr.k === "pair" || envelope.hdr.k === "hs") {
           this.#onIncoming({ kind: this.kind, envelope });
@@ -301,6 +340,7 @@ class TestPath {
   /** HS1 → HS2 → HS3，密钥全部由自己这一侧算出来。 */
   async openChannel(pskRoot: Buffer, room: string, hostId: string, deviceId: string): Promise<void> {
     const handshake = new DeviceHandshake(pskRoot, this.kind === "relay" && process.env.ORBIS_TEST_HISTORY_STREAMS === "1");
+    this.#pskRoot = pskRoot;
     this.#room = room;
     this.#hostId = hostId;
     this.#deviceId = deviceId;
@@ -490,6 +530,18 @@ class TestDevice {
 
   sendPayload(payload: Uint8Array): EnvelopeV2 {
     return this.#outbound().seal("data", payload);
+  }
+
+  sendEnvelope(kind: PathKind, envelope: EnvelopeV2): void {
+    this.#require(kind).send(envelope);
+  }
+
+  enableAutoRehandshake(kind: PathKind, pskRoot: Buffer, hostId: string, onReset?: (mode: "active" | "reactive") => void): void {
+    const path = this.#require(kind);
+    path.onVerifiedReset = (mode) => {
+      onReset?.(mode);
+      void this.openChannel(kind, pskRoot, hostId, hostId);
+    };
   }
 
   /** 上传分片走的是 `bin` 帧：与下载回程同一条路、同一套密钥，只是方向相反。 */
@@ -6769,5 +6821,204 @@ describe("APNS-L18/L19 per-phone push routing", () => {
     await vi.waitFor(() => expect(wake).toHaveBeenCalledTimes(1), { timeout: 2500 });
     expect(JSON.parse(wake.mock.calls[0]![1]!.body as string).deviceIds).toEqual([phone.device.deviceId]);
     expect(host.activePathOf(phone.device.deviceId)).toBe("relay");
+  });
+
+  // 回归：Host↔Relay WebSocket 常驻不断线时，异常 hs3 或队列准入拒绝只能重置单设备会话，
+  // 手机无需重新绑定即可在同一条中继连接上重发 HS1 恢复；且 10 个并发 Pi 会话下，
+  // session.history.interest 临时未匹配 sessionId 或触发视图重置时不得退化为 10 会话全量广播。
+  it("recovers Relay rehandshake without re-pairing after hs reset and isolates 10 concurrent Pi sessions on rejected or reset history interest", async () => {
+    await setup();
+    const paired = await pair();
+    await open(paired);
+    const descriptor = host.loopback!.descriptor!;
+    const extraRuntimes: TestRuntime[] = [];
+    try {
+      for (let i = 1; i <= 10; i++) {
+        const rt = await TestRuntime.connect({
+          url: descriptor.url,
+          token: descriptor.token,
+          metadata: { runtimeId: `pi-${i}`, sessionId: `sess-${i}`, name: `Pi ${i}`, cwd: `${directory}/p${i}`, status: "running" },
+        });
+        await rt.next();
+        extraRuntimes.push(rt);
+      }
+      await until(paired.device, message => message.type === "runtime.online" && message.runtime?.runtimeId === "pi-10");
+
+      // 1. 协商历史按需订阅能力后，即使目标会话因切换竞态返回 accepted: false，
+      //    也只允许所请求的 pi-1 保留恢复流，其余 pi-2..pi-10 的后台正文绝不能灌入 relay/msg。
+      paired.device.sendData(JSON.stringify({ type: "session.history.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "cap-10" }));
+      await until(paired.device, message => message.requestId === "cap-10");
+      paired.device.sendData(JSON.stringify({
+        type: "session.history.interest", protocolVersion: PROTOCOL_VERSION,
+        requestId: "interest-stale-session", runtimeId: "pi-1", sessionId: "rotating-session",
+      }));
+      expect(await until(paired.device, message => message.requestId === "interest-stale-session")).toMatchObject({ accepted: false });
+
+      for (let i = 2; i <= 10; i++) {
+        extraRuntimes[i - 1]!.publish(1, { type: "message.delta", messageId: `bg-${i}`, delta: `background-flood-${i}` });
+      }
+      extraRuntimes[0]!.publish(1, { type: "message.delta", messageId: "fg-1", delta: "foreground-recovery-1" });
+      const receivedDeltas: string[] = [];
+      const firstDelta: any = await until(paired.device, message => {
+        if (message.event?.type === "message.delta") receivedDeltas.push(message.event.delta as string);
+        return message.event?.delta === "foreground-recovery-1";
+      });
+      expect(firstDelta.event.delta).toBe("foreground-recovery-1");
+      expect(receivedDeltas).toEqual(["foreground-recovery-1"]);
+
+      // 2. 切回首页（runtimeId: null）并触发 device.features -> #resetAgentView，后台 10 个会话仍保持静默。
+      paired.device.sendData(JSON.stringify({
+        type: "session.history.interest", protocolVersion: PROTOCOL_VERSION,
+        requestId: "interest-home", runtimeId: null, sessionId: null,
+      }));
+      expect(await until(paired.device, message => message.requestId === "interest-home")).toMatchObject({ accepted: true });
+      paired.device.sendData(JSON.stringify({
+        type: "device.features", protocolVersion: PROTOCOL_VERSION, features: ["agent.opencode"],
+      }));
+      await until(paired.device, message => message.type === "device.ready");
+      for (let i = 1; i <= 10; i++) {
+        extraRuntimes[i - 1]!.publish(2, { type: "message.delta", messageId: `after-reset-${i}`, delta: `hidden-${i}` });
+      }
+      paired.device.sendCommand("pi-1", "reset-barrier", { type: "stop" });
+      expect(await extraRuntimes[0]!.next()).toMatchObject({ commandId: "reset-barrier" });
+      extraRuntimes[0]!.publish(3, { type: "command.result", commandId: "reset-barrier", ok: true });
+      for (;;) {
+        const message: any = await paired.device.receiveMessage();
+        expect(message.event?.type).not.toBe("message.delta");
+        if (message.event?.commandId === "reset-barrier") break;
+      }
+
+      // 3. 模拟在常驻中继连接上触发会话重置（如孤立 hs3 帧导致会话作废），随后手机无需重新配对，
+      //    直接在同一中继上重新发起 openChannel (HS1 -> HS2 -> HS3) 即可恢复，且全程零「relay 路径没有出口」。
+      paired.device.sendEnvelope("relay", {
+        v: 2,
+        hdr: { k: "hs", room: paired.payload.hostId, from: paired.device.deviceId, to: paired.payload.hostId, n: 0 },
+        ct: Buffer.from(JSON.stringify({ type: "hs3", macD: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }), "utf8").toString("base64url"),
+      });
+      await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBeUndefined());
+      await open(paired);
+      expect(host.activePathOf(paired.device.deviceId)).toBe("relay");
+      expect(logs.some(line => line.includes("relay 路径没有出口"))).toBe(false);
+    } finally {
+      for (const rt of extraRuntimes) rt.close();
+    }
+  });
+
+  // 回归：方案一（封帧前流式 session.patch 传递合并）与方案二（双证明 hs_reset 触发手机秒级自动重握手）。
+  it("coalesces bursty pure-live session.patch frames under Relay congestion without breaking baseSeq and auto-rehandshakes on active/reactive hs_reset", async () => {
+    directory = await mkdtemp(join(tmpdir(), "orbis-coalesce-and-fast-reset-"));
+    relay = await createRelayServer({ port: 0, runtimeCredentials: ["runtime-secret"], adminToken: "owner-secret" });
+    host = await HostService.create({
+      relayUrl: relay.url,
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir: directory,
+      reconnect: false,
+      lan: false,
+      probeIntervalMs: 0,
+      msgCoalesceHighWaterBytes: 0, // 强制持续开启 msg 拥塞门控，确定性验证封帧前传递合并与边界帧/兜底定时器冲刷
+      reactiveResetIntervalMs: 50,
+      log: line => logs.push(line),
+    });
+    await host.start();
+
+    const paired = await pair();
+    await open(paired);
+    await backend("pi-stream");
+    await until(paired.device, message => message.type === "runtime.online" && message.runtime?.runtimeId === "pi-stream");
+
+    // 1. 封帧前传递合并：
+    //    (a) 先发一帧含 entries 的条目帧建好基线 seq=1；
+    //    (b) 背靠背推入 5 帧纯 live 流式增量 (seq 2..6) + turn.finished 边界帧：
+    //        5 帧在 #encodeForDevice / seal() 之前被传递合并为单帧 (baseSeq: 1, seq: 6)，并严格排在 turn.finished 之前冲刷！
+    const mkLive = (text: string) => ({
+      complete: true,
+      turn: { turnId: "t-1", startedAt: 1000 },
+      messages: [{
+        message: { messageId: "m-1", role: "assistant" as const, timestamp: 1000, content: [{ type: "text" as const, text }] },
+        finished: false,
+        contentComplete: true,
+      }],
+      tools: [],
+    });
+    runtime.publish(1, {
+      type: "session.patch",
+      sessionId: "session",
+      source: { epoch: "ep-1", seq: 1, ready: true },
+      baseSeq: 0,
+      seq: 1,
+      checkpointId: "ep-1:1",
+      head: { leafId: "e-1" },
+      headCompleteness: "complete",
+      entries: [{ entryId: "e-1", parentId: null, type: "message", timestamp: "2026-12-11T00:00:00Z",
+        data: { message: { messageId: "u-1", role: "user", timestamp: 999, content: [{ type: "text", text: "hi" }] } } }],
+      live: mkLive("step-1"),
+    });
+    expect(await until(paired.device, message => message.event?.type === "session.patch" && message.event.seq === 1))
+      .toMatchObject({ event: { baseSeq: 0, seq: 1 } });
+
+    for (let seq = 2; seq <= 6; seq++) {
+      runtime.publish(seq, {
+        type: "session.patch",
+        sessionId: "session",
+        source: { epoch: "ep-1", seq, ready: true },
+        baseSeq: seq - 1,
+        seq,
+        checkpointId: `ep-1:${seq}`,
+        head: { leafId: "e-1" },
+        headCompleteness: "complete",
+        live: mkLive(`token-${seq}`),
+      });
+    }
+    runtime.publish(7, { type: "turn.finished", turnId: "t-1", startedAt: 1000, durationMs: 250, outcome: "completed" });
+
+    const observedPatches: Array<{ baseSeq: number; seq: number; text: string }> = [];
+    for (;;) {
+      const msg: any = await paired.device.receiveMessage();
+      if (msg.event?.type === "session.patch") {
+        observedPatches.push({
+          baseSeq: msg.event.baseSeq,
+          seq: msg.event.seq,
+          text: msg.event.live.messages[0].message.content[0].text,
+        });
+      }
+      if (msg.event?.type === "turn.finished") break;
+    }
+    expect(observedPatches).toEqual([{ baseSeq: 1, seq: 6, text: "token-6" }]);
+
+    // 2. 验证双证明 hs_reset 自动触发手机 1-RTT 秒级重握手（无需等 20s 超时、无需重开 WebSocket）：
+    const resetModes: Array<"active" | "reactive"> = [];
+    paired.device.enableAutoRehandshake("relay", paired.pskRoot, paired.payload.hostId, mode => resetModes.push(mode));
+
+    // (a) 主动重置：Host 侧会话重置时主动发出 k_h2d 签名的 active hs_reset，手机验签后当场自动重跑 HS1 恢复
+    paired.device.sendEnvelope("relay", {
+      v: 2,
+      hdr: { k: "hs", room: paired.payload.hostId, from: paired.device.deviceId, to: paired.payload.hostId, n: 0 },
+      ct: Buffer.from(JSON.stringify({ type: "hs3", macD: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }), "utf8").toString("base64url"),
+    });
+    await until(paired.device, message => message.type === "device.ready");
+    await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBe("relay"));
+    expect(resetModes).toEqual(["active"]);
+
+    // (b) 被动重置：模拟 Host 重启后中继不断开（用相同身份与配对库重建 HostService），手机发出一帧旧会话 data 帧，
+    //     新 Host 处于 idle 返回 pskRoot+ctHash 签名的 reactive hs_reset，手机核对出站摘要环后立即自动重握手恢复！
+    await host.stop();
+    host = await HostService.create({
+      relayUrl: relay.url,
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir: directory,
+      reconnect: false,
+      lan: false,
+      probeIntervalMs: 0,
+      reactiveResetIntervalMs: 50,
+      log: line => logs.push(line),
+    });
+    await host.start();
+    // 吞掉或忽略非关联生命周期消息，直接用旧会话密钥发一帧业务数据以触发 reactive hs_reset：
+    paired.device.sendData(JSON.stringify({ type: "host.lan.request", protocolVersion: PROTOCOL_VERSION }));
+    await until(paired.device, message => message.type === "device.ready");
+    await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBe("relay"));
+    expect(resetModes).toEqual(["active", "reactive"]);
   });
 });

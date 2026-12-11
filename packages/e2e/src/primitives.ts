@@ -8,6 +8,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   createHmac,
   createPrivateKey,
   createPublicKey,
@@ -176,6 +177,12 @@ export function hmacSha256(key: Uint8Array, ...parts: readonly string[]): Buffer
     mac.update(part, "utf8");
   }
   return mac.digest();
+}
+
+export function sha256(value: string | Uint8Array): Buffer {
+  return createHash("sha256")
+    .update(typeof value === "string" ? utf8(value) : Buffer.from(value))
+    .digest();
 }
 
 /** 返回 `ciphertext || tag`：nonce 由序号派生，不随报文传输（见 protocol 的 `envelopeNonce`）。 */

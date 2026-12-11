@@ -1,8 +1,14 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -344,6 +350,208 @@ class E2eProtocolTest {
         )
         assertTrue("显式片字段必须出现在线格式里：$piece", piece.contains("\"ik\":\"bin\""))
         assertTrue("末片标记必须出现在线格式里：$piece", piece.contains("\"last\":true"))
+    }
+
+    @Test
+    fun dual_proof_hs_reset_matches_node_vectors_and_enforces_32_slot_ring() {
+        val pskRoot = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        val fixedKHostToDevice = hex("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+        val fixedActive = buildJsonObject {
+            put("type", "hs_reset")
+            put("mode", "active")
+            put("macH", "ohZF9E6YGhE4Prdhn6zOjweGPgQUNcCkv7bdOtOvvck")
+        }
+        assertTrue(HandshakeE2e.verifyActiveHandshakeReset(fixedActive, fixedKHostToDevice, "host-vec-1", "device-vec-1"))
+        assertFalse(HandshakeE2e.verifyActiveHandshakeReset(fixedActive, Crypto.randomBytes(32), "host-vec-1", "device-vec-1"))
+        assertFalse(HandshakeE2e.verifyActiveHandshakeReset(fixedActive, fixedKHostToDevice, "other-host", "device-vec-1"))
+
+        val expectedCtHash = "2SMcuB7V0mL3FIsSIiVnXjzzl-SNBAcrhYWE_GwwNAw"
+        assertEquals(expectedCtHash, HandshakeE2e.hsResetCiphertextHash("sample-ciphertext-payload-v1"))
+        val fixedReactive = buildJsonObject {
+            put("type", "hs_reset")
+            put("mode", "reactive")
+            put("ch", "ctl")
+            put("n", 7)
+            put("ctHash", expectedCtHash)
+            put("macH", "aHaqwtaoABJPs-eRrmP63YSVgKTsbAhtxGG-anWMEas")
+        }
+        assertTrue(HandshakeE2e.verifyReactiveHandshakeReset(fixedReactive, pskRoot, "host-vec-1", "device-vec-1") { ch, n, hash ->
+            ch == "ctl" && n == 7L && hash == expectedCtHash
+        })
+        val stringN = buildJsonObject {
+            put("type", "hs_reset"); put("mode", "reactive"); put("ch", "ctl")
+            put("n", "7"); put("ctHash", expectedCtHash); put("macH", "aHaqwtaoABJPs-eRrmP63YSVgKTsbAhtxGG-anWMEas")
+        }
+        assertFalse(HandshakeE2e.verifyReactiveHandshakeReset(stringN, pskRoot, "host-vec-1", "device-vec-1") { _, _, _ -> true })
+
+        val session1 = E2eChannel(SessionKeys(Crypto.randomBytes(32), Crypto.randomBytes(32)), E2eChannel.ROLE_DEVICE)
+        val session2 = E2eChannel(SessionKeys(Crypto.randomBytes(32), Crypto.randomBytes(32)), E2eChannel.ROLE_DEVICE)
+        val first = session1.seal("data", "host-1", "device-1", "host-1", "ping-after-restart".toByteArray(Charsets.UTF_8), "ctl")
+        val ctHash = HandshakeE2e.hsResetCiphertextHash(first.ct)
+        val reactiveMac = Crypto.toBase64Url(
+            Crypto.hmacSha256(pskRoot, "hs-reset-reactive-v1|", "host-1", "|", "device-1", "|", "ctl", "|", first.hdr.n.toString(), "|", ctHash),
+        )
+        val reactiveBody = buildJsonObject {
+            put("type", "hs_reset"); put("mode", "reactive"); put("ch", "ctl")
+            put("n", first.hdr.n); put("ctHash", ctHash); put("macH", reactiveMac)
+        }
+        assertTrue(HandshakeE2e.verifyReactiveHandshakeReset(reactiveBody, pskRoot, "host-1", "device-1") { ch, n, hash ->
+            session1.matchesSentCiphertext(ch, n, hash)
+        })
+        assertFalse(HandshakeE2e.verifyReactiveHandshakeReset(reactiveBody, pskRoot, "host-1", "device-1") { ch, n, hash ->
+            session2.matchesSentCiphertext(ch, n, hash)
+        })
+        repeat(HandshakeE2e.SENT_CIPHERTEXT_RING_CAPACITY) { idx ->
+            session1.seal("data", "host-1", "device-1", "host-1", "later-$idx".toByteArray(Charsets.UTF_8), "ctl")
+        }
+        assertFalse(HandshakeE2e.verifyReactiveHandshakeReset(reactiveBody, pskRoot, "host-1", "device-1") { ch, n, hash ->
+            session1.matchesSentCiphertext(ch, n, hash)
+        })
+    }
+
+    @Test
+    fun relay_client_rehandshakes_preserving_pending_queue_on_active_and_reactive_hs_reset() {
+        class FakeSocket(val listener: RelaySocketListener) : RelaySocketConnection {
+            val sent = mutableListOf<String>()
+            var closedCount = 0
+            override fun start() { listener.onOpen(this) }
+            override fun queueSize(): Long = 0L
+            override fun send(text: String): Boolean { sent.add(text); return true }
+            override fun close(code: Int, reason: String?): Boolean { closedCount += 1; return true }
+            override fun cancel() { closedCount += 1 }
+        }
+
+        val hostId = "host-reset-kt"
+        val deviceId = "device-reset-kt"
+        val pskRoot = ByteArray(32) { (it + 1).toByte() }
+        val sockets = mutableListOf<FakeSocket>()
+        val client = RelayClient(socketFactory = { _, listener -> FakeSocket(listener).also(sockets::add) })
+        val received = mutableListOf<String>()
+        try {
+            client.connect(
+                device = DeviceCredential("wss://relay.example", deviceId, "cred"),
+                onMessage = { text, _ -> received.add(text) },
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = hostId,
+                    deviceId = deviceId,
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = pskRoot,
+                ),
+            )
+            assertEquals(1, sockets.size)
+            val socket = sockets.single()
+
+            fun hsFrames(): List<Pair<EnvelopeV2, JsonObject>> = socket.sent.mapNotNull { raw ->
+                val frame = runCatching { E2eJson.decode<V2Frame>(raw, "v2") }.getOrNull() ?: return@mapNotNull null
+                if (frame.envelope.hdr.k != "hs") return@mapNotNull null
+                val bodyText = Crypto.fromBase64Url(frame.envelope.ct, "hs").toString(Charsets.UTF_8)
+                frame.envelope to E2eJson.json.parseToJsonElement(bodyText).jsonObject
+            }
+
+            fun pushHs(body: JsonObject) {
+                val env = EnvelopeV2(
+                    v = EnvelopeV2Contract.VERSION,
+                    hdr = RoutingHeaderV2(k = "hs", room = hostId, from = hostId, to = deviceId, n = 0L),
+                    ct = Crypto.toBase64Url(body.toString().toByteArray(Charsets.UTF_8)),
+                )
+                socket.listener.onMessage(socket, E2eJson.json.encodeToString(V2Frame("v2.frame", PROTOCOL_VERSION, env)))
+            }
+
+            fun completeHostHandshake(hs1Index: Int, gen: Int): Pair<SessionKeys, E2eChannel> {
+                val hs1List = hsFrames().filter { it.second["type"]?.jsonPrimitive?.content == "hs1" }
+                assertEquals(hs1Index + 1, hs1List.size)
+                val ePubDText = hs1List[hs1Index].second["ePubD"]!!.jsonPrimitive.content
+                val ePubDRaw = Crypto.fromBase64UrlFixed(ePubDText, 32, "ePubD")
+                val hostEph = X25519KeyPair.generate()
+                val shared = Crypto.deriveSharedSecret(hostEph.privateRaw, ePubDRaw)
+                val keys = HandshakeE2e.deriveSessionKeys(shared, pskRoot, hostEph.publicRaw, ePubDRaw)
+                val macH = Crypto.toBase64Url(HandshakeE2e.handshakeMacFromHost(keys, hostEph.publicRaw, ePubDRaw))
+                pushHs(buildJsonObject {
+                    put("type", "hs2")
+                    put("ePubH", Crypto.toBase64Url(hostEph.publicRaw))
+                    put("macH", macH)
+                })
+                assertEquals(hs1Index + 1, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs3" })
+                val hostChannel = E2eChannel(keys, E2eChannel.ROLE_HOST)
+                val readyPayload = buildJsonObject {
+                    put("type", "device.ready")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("deviceId", deviceId)
+                    put("gen", gen)
+                }.toString().toByteArray(Charsets.UTF_8)
+                val readyEnv = hostChannel.seal("data", hostId, hostId, deviceId, readyPayload, "ctl")
+                socket.listener.onMessage(socket, E2eJson.json.encodeToString(V2Frame("v2.frame", PROTOCOL_VERSION, readyEnv)))
+                assertTrue(client.hasE2eChannel())
+                return keys to hostChannel
+            }
+
+            // 1. Complete initial handshake (Session #1)
+            val (keys1, _) = completeHostHandshake(0, 1)
+
+            // 2. Forged active & reactive hs_reset must be ignored without closing socket or emitting HS1
+            pushHs(buildJsonObject { put("type", "hs_reset"); put("mode", "active"); put("macH", Crypto.toBase64Url(Crypto.randomBytes(32))) })
+            pushHs(buildJsonObject {
+                put("type", "hs_reset"); put("mode", "reactive"); put("ch", "ctl"); put("n", 1)
+                put("ctHash", Crypto.toBase64Url(Crypto.randomBytes(32))); put("macH", Crypto.toBase64Url(Crypto.randomBytes(32)))
+            })
+            assertEquals(1, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs1" })
+            assertEquals(0, socket.closedCount)
+            assertTrue(client.hasE2eChannel())
+
+            // 3. Valid active hs_reset triggers immediate HS1 on the same socket, and commands sent during
+            //    the rehandshake window stay queued (preservePending = true) and flush once Session #2 activates.
+            val activeMac1 = Crypto.toBase64Url(Crypto.hmacSha256(keys1.kHostToDevice, "hs-reset-active-v1|", hostId, "|", deviceId))
+            pushHs(buildJsonObject { put("type", "hs_reset"); put("mode", "active"); put("macH", activeMac1) })
+            assertFalse(client.hasE2eChannel())
+            assertEquals(2, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs1" })
+            val queuedCmdId = client.stop("pi-1")
+            assertTrue(queuedCmdId != null)
+            val beforeSession2Count = socket.sent.size
+            val (keys2, hostChannel2) = completeHostHandshake(1, 2)
+            assertFalse(keys1.kHostToDevice.contentEquals(keys2.kHostToDevice))
+            // Verify the queued command flushed encrypted under Session #2's keys!
+            val flushedPayloads = socket.sent.drop(beforeSession2Count).mapNotNull { raw ->
+                val frame = runCatching { E2eJson.decode<V2Frame>(raw, "v2") }.getOrNull() ?: return@mapNotNull null
+                if (frame.envelope.hdr.k != "data") return@mapNotNull null
+                hostChannel2.open(frame.envelope)?.toString(Charsets.UTF_8)
+            }
+            assertTrue(flushedPayloads.any { it.contains(queuedCmdId!!) })
+
+            // Replaying Session #1's active hs_reset on Session #2 must fail
+            pushHs(buildJsonObject { put("type", "hs_reset"); put("mode", "active"); put("macH", activeMac1) })
+            assertEquals(2, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs1" })
+
+            // 4. Send an outbound data frame under Session #2, then send a valid reactive hs_reset
+            val beforeProbeCount = socket.sent.size
+            client.stop("pi-2")
+            val sentDataEnv = socket.sent.drop(beforeProbeCount).mapNotNull { raw ->
+                runCatching { E2eJson.decode<V2Frame>(raw, "v2") }.getOrNull()?.envelope
+            }.last { it.hdr.k == "data" }
+            val ctHash = HandshakeE2e.hsResetCiphertextHash(sentDataEnv.ct)
+            val ch = sentDataEnv.hdr.ch!!
+            val reactiveMac = Crypto.toBase64Url(
+                Crypto.hmacSha256(pskRoot, "hs-reset-reactive-v1|", hostId, "|", deviceId, "|", ch, "|", sentDataEnv.hdr.n.toString(), "|", ctHash),
+            )
+            pushHs(buildJsonObject {
+                put("type", "hs_reset"); put("mode", "reactive"); put("ch", ch)
+                put("n", sentDataEnv.hdr.n); put("ctHash", ctHash); put("macH", reactiveMac)
+            })
+            assertEquals(3, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs1" })
+            completeHostHandshake(2, 3)
+            assertEquals(1, sockets.size)
+            assertEquals(0, socket.closedCount)
+
+            // Replaying Session #2's reactive hs_reset on Session #3 must be rejected by Session #3's fresh ring
+            pushHs(buildJsonObject {
+                put("type", "hs_reset"); put("mode", "reactive"); put("ch", ch)
+                put("n", sentDataEnv.hdr.n); put("ctHash", ctHash); put("macH", reactiveMac)
+            })
+            assertEquals(3, hsFrames().count { it.second["type"]?.jsonPrimitive?.content == "hs1" })
+        } finally {
+            client.disconnect()
+        }
     }
 
     private fun hostChannel(): E2eChannel = E2eChannel(

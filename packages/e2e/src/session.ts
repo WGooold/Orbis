@@ -21,6 +21,7 @@ import {
   hmacSha256,
   openAead,
   sealAead,
+  sha256,
   toBase64Url,
   type X25519KeyPair,
 } from "./primitives.js";
@@ -39,7 +40,123 @@ export type HandshakeHello = {
 };
 export type HandshakeAcceptBody = { type: "hs2"; ePubH: string; macH: string; historyStreams?: string; historyMac?: string };
 export type HandshakeConfirmBody = { type: "hs3"; macD: string; historyStreams?: string };
-export type HandshakeBody = HandshakeHello | HandshakeAcceptBody | HandshakeConfirmBody;
+export type HandshakeActiveResetBody = { type: "hs_reset"; mode: "active"; macH: string };
+export type HandshakeReactiveResetBody = {
+  type: "hs_reset";
+  mode: "reactive";
+  ch: EnvelopeChannel;
+  n: number;
+  ctHash: string;
+  macH: string;
+};
+export type HandshakeResetBody = HandshakeActiveResetBody | HandshakeReactiveResetBody;
+export type HandshakeBody = HandshakeHello | HandshakeAcceptBody | HandshakeConfirmBody | HandshakeResetBody;
+
+const VALID_RESET_CHANNELS = new Set<EnvelopeChannel>(["ctl", "msg", "bulk", "history", "catchup"]);
+export const SENT_CIPHERTEXT_RING_CAPACITY = 32;
+
+export function hsResetCiphertextHash(ct: string): string {
+  return toBase64Url(sha256(ct));
+}
+
+export function buildActiveHandshakeReset(input: {
+  kHostToDevice: Uint8Array;
+  hostId: string;
+  deviceId: string;
+}): HandshakeActiveResetBody {
+  const mac = hmacSha256(input.kHostToDevice, "hs-reset-active-v1|", input.hostId, "|", input.deviceId);
+  return { type: "hs_reset", mode: "active", macH: toBase64Url(mac) };
+}
+
+export function verifyActiveHandshakeReset(input: {
+  body: unknown;
+  kHostToDevice: Uint8Array;
+  hostId: string;
+  deviceId: string;
+}): boolean {
+  if (input.body === null || typeof input.body !== "object") return false;
+  const candidate = input.body as Record<string, unknown>;
+  if (candidate.type !== "hs_reset" || candidate.mode !== "active" || typeof candidate.macH !== "string") return false;
+  let actual: Buffer;
+  try {
+    actual = fromBase64Url(candidate.macH, "macH");
+  } catch {
+    return false;
+  }
+  const expected = hmacSha256(input.kHostToDevice, "hs-reset-active-v1|", input.hostId, "|", input.deviceId);
+  return constantTimeEqual(expected, actual);
+}
+
+export function buildReactiveHandshakeReset(input: {
+  pskRoot: Uint8Array;
+  hostId: string;
+  deviceId: string;
+  ch: EnvelopeChannel;
+  n: number;
+  ct: string;
+}): HandshakeReactiveResetBody {
+  const ctHash = hsResetCiphertextHash(input.ct);
+  const mac = hmacSha256(
+    input.pskRoot,
+    "hs-reset-reactive-v1|",
+    input.hostId,
+    "|",
+    input.deviceId,
+    "|",
+    input.ch,
+    "|",
+    String(input.n),
+    "|",
+    ctHash,
+  );
+  return { type: "hs_reset", mode: "reactive", ch: input.ch, n: input.n, ctHash, macH: toBase64Url(mac) };
+}
+
+export function verifyReactiveHandshakeReset(input: {
+  body: unknown;
+  pskRoot: Uint8Array;
+  hostId: string;
+  deviceId: string;
+  matchesSent: (ch: EnvelopeChannel, n: number, ctHash: string) => boolean;
+}): boolean {
+  if (input.body === null || typeof input.body !== "object") return false;
+  const candidate = input.body as Record<string, unknown>;
+  if (
+    candidate.type !== "hs_reset" ||
+    candidate.mode !== "reactive" ||
+    typeof candidate.ch !== "string" ||
+    !VALID_RESET_CHANNELS.has(candidate.ch as EnvelopeChannel) ||
+    typeof candidate.n !== "number" ||
+    !Number.isSafeInteger(candidate.n) ||
+    candidate.n < 1 ||
+    typeof candidate.ctHash !== "string" ||
+    typeof candidate.macH !== "string"
+  ) {
+    return false;
+  }
+  const ch = candidate.ch as EnvelopeChannel;
+  if (!input.matchesSent(ch, candidate.n, candidate.ctHash)) return false;
+  let actual: Buffer;
+  try {
+    actual = fromBase64Url(candidate.macH, "macH");
+  } catch {
+    return false;
+  }
+  const expected = hmacSha256(
+    input.pskRoot,
+    "hs-reset-reactive-v1|",
+    input.hostId,
+    "|",
+    input.deviceId,
+    "|",
+    ch,
+    "|",
+    String(candidate.n),
+    "|",
+    candidate.ctHash,
+  );
+  return constantTimeEqual(expected, actual);
+}
 
 /** `info` 里两个临时公钥**固定 `e_pub_h` 在前**，写反会导致两端派生出不同密钥。 */
 export function deriveSessionKeys(input: {
@@ -272,6 +389,7 @@ export class HostHandshake {
  * 底层是有序可靠传输，丢的帧不会迟到。
  */
 export class E2eChannel {
+  readonly #role: E2eRole;
   readonly #sendKey: Buffer;
   readonly #receiveKey: Buffer;
   readonly #historyStreams: boolean;
@@ -284,12 +402,22 @@ export class E2eChannel {
   readonly #sendSequences = new Map<string, number>();
   readonly #receiveSequences = new Map<string, number>();
   readonly #onStale: ((channel: string, n: number, last: number) => void) | undefined;
+  readonly #sentCiphertexts: Array<{ ch: EnvelopeChannel; n: number; ctHash: string }> = [];
 
   constructor(input: { keys: SessionKeys; role: E2eRole; onStale?: (channel: string, n: number, last: number) => void }) {
+    this.#role = input.role;
     this.#historyStreams = input.keys.historyStreams === true;
     this.#sendKey = input.role === "host" ? input.keys.kHostToDevice : input.keys.kDeviceToHost;
     this.#receiveKey = input.role === "host" ? input.keys.kDeviceToHost : input.keys.kHostToDevice;
     this.#onStale = input.onStale;
+  }
+
+  get hostToDeviceKey(): Buffer {
+    return this.#role === "host" ? Buffer.from(this.#sendKey) : Buffer.from(this.#receiveKey);
+  }
+
+  matchesSentCiphertext(ch: EnvelopeChannel, n: number, ctHash: string): boolean {
+    return this.#sentCiphertexts.some(entry => entry.ch === ch && entry.n === n && entry.ctHash === ctHash);
   }
 
   /** 下一条该用的序号。调用方把它填进 `hdr.n`；同一条 channel 上必须严格递增。 */
@@ -316,7 +444,12 @@ export class E2eChannel {
       plaintext: payload,
     });
     this.#sendSequences.set(key, hdr.n);
-    return { v: 2, hdr, ct: toBase64Url(sealed) };
+    const ct = toBase64Url(sealed);
+    if (this.#role === "device") {
+      if (this.#sentCiphertexts.length >= SENT_CIPHERTEXT_RING_CAPACITY) this.#sentCiphertexts.shift();
+      this.#sentCiphertexts.push({ ch: key, n: hdr.n, ctHash: hsResetCiphertextHash(ct) });
+    }
+    return { v: 2, hdr, ct };
   }
 
   /**

@@ -14,6 +14,8 @@ import {
   randomKey,
   readHandshakeEnvelope,
   toBase64Url,
+  verifyActiveHandshakeReset,
+  verifyReactiveHandshakeReset,
   type DeviceRecord,
 } from "@orbis/e2e";
 import { EnvelopeReassembler, PIECE_HEADER_BYTES, type EnvelopeChannel, type EnvelopeV2, type OutboundQueueDiagnostic, type PathKind } from "@orbis/protocol";
@@ -42,6 +44,14 @@ class FakePeer {
 
   get ready(): boolean {
     return this.#channel !== undefined;
+  }
+
+  get hostToDeviceKey(): Buffer {
+    return this.#require().hostToDeviceKey;
+  }
+
+  matchesSent(ch: EnvelopeChannel, n: number, ctHash: string): boolean {
+    return this.#require().matchesSentCiphertext(ch, n, ctHash);
   }
 
   hello(): EnvelopeV2 {
@@ -507,6 +517,99 @@ describe("DeviceLink", () => {
       expect(done.mock.calls).toEqual([[true]]);
     } finally { h.link.close(); }
   }, 30_000);
+
+  // 回归：中继连接常驻不断线时，单台设备 relay/msg 队列溢出只能重置该设备的 E2E 会话，
+  // 不能删掉 relay PathSink（否则后续对端发来的 HS1 会因「relay 路径没有出口」永久死锁）。
+  it("retains the persistent Relay sink across msg queue overflow and write abandonment so HS1 recovers without re-attaching", async () => {
+    const root = randomKey();
+    const rejections: { kind: PathKind; channel: string }[] = [];
+    let failWrites = false;
+    let backlog = 10_000_000;
+    const h = harness({ pskRoot: root, msgQueueLimitBytes: 2 * 1024 * 1024 });
+    const linkWithReject = new DeviceLink({
+      hostId: HOST_ID,
+      device: deviceRecord(root),
+      probeIntervalMs: 0,
+      msgQueueLimitBytes: 2 * 1024 * 1024,
+      onQueueAdmissionRejected: (kind, rejection) => rejections.push({ kind, channel: rejection.channel }),
+    });
+    const outbox: EnvelopeV2[] = [];
+    const peer1 = new FakePeer("relay", root, true);
+    const sink: PathSink = (envelope) => {
+      if (failWrites) throw new Error("transient_relay_backpressure");
+      outbox.push(envelope);
+    };
+    sink.backlog = () => backlog;
+    sink.supportsHistoryStreams = () => true;
+    linkWithReject.attach("relay", sink);
+    try {
+      expect(linkWithReject.handle("relay", peer1.hello())).toBe(true);
+      expect(linkWithReject.handle("relay", peer1.accept(outbox.shift()!))).toBe(true);
+      expect(linkWithReject.active).toBe("relay");
+      // 默认开启 background 历史隔离：relay catchup 走独立 catchup 流，不挤占 msg 预算。
+      const catchupDone = vi.fn();
+      expect(linkWithReject.sendSessionSnapshot(Buffer.from("bg-catchup"), catchupDone, undefined, undefined, "catchup")).toBe(true);
+
+      // 灌满 relay/msg 触发 #rejectQueueAdmission：会话作废，但 hasSink("relay") 必须仍为 true，
+      // 且立即在中继上发出一帧由旧临时密钥 k_h2d 签名的主动 hs_reset 提示。
+      expect(linkWithReject.send(Buffer.alloc(1_000_000), "msg")).toBe(true);
+      expect(linkWithReject.send(Buffer.alloc(1_000_000), "msg")).toBe(false);
+      expect(rejections).toEqual([{ kind: "relay", channel: "msg" }]);
+      expect(linkWithReject.active).toBeUndefined();
+      expect(linkWithReject.hasSink("relay")).toBe(true);
+      expect(catchupDone).toHaveBeenCalledExactlyOnceWith(false);
+      expect(outbox).toHaveLength(1);
+      const activeResetBody = readHandshakeEnvelope(outbox.shift()!);
+      expect(verifyActiveHandshakeReset({
+        body: activeResetBody,
+        kHostToDevice: peer1.hostToDeviceKey,
+        hostId: HOST_ID,
+        deviceId: DEVICE_ID,
+      })).toBe(true);
+
+      // 旧会话的加密 data 帧在重新握手前必须以 not_ready 拒绝，并回出一帧限频的被动 hs_reset（绑定刚收到的密文摘要）。
+      const staleFrame1 = peer1.sendData("stale-encrypted-frame-1");
+      expect(() => linkWithReject.handle("relay", staleFrame1)).toThrow(/握手尚未完成/u);
+      expect(outbox).toHaveLength(1);
+      const reactiveResetBody = readHandshakeEnvelope(outbox.shift()!);
+      expect(verifyReactiveHandshakeReset({
+        body: reactiveResetBody,
+        pskRoot: root,
+        hostId: HOST_ID,
+        deviceId: DEVICE_ID,
+        matchesSent: (ch, n, ctHash) => peer1.matchesSent(ch, n, ctHash),
+      })).toBe(true);
+      // 同一限频窗口（2s）内连续到达的后续旧 data 帧不再重复刷 hs_reset。
+      expect(() => linkWithReject.handle("relay", peer1.sendData("stale-encrypted-frame-2"))).toThrow(/握手尚未完成/u);
+      expect(outbox).toHaveLength(0);
+
+      // 不再调用 attach("relay")（模拟 Host↔Relay 常驻 WebSocket 从未断开）：新 HS1 必须当场收到 HS2 并恢复。
+      backlog = 0;
+      outbox.length = 0;
+      const peer2 = new FakePeer("relay", root, true);
+      expect(linkWithReject.handle("relay", peer2.hello())).toBe(true);
+      expect(outbox).toHaveLength(1);
+      expect(linkWithReject.handle("relay", peer2.accept(outbox.shift()!))).toBe(true);
+      expect(linkWithReject.active).toBe("relay");
+      expect(linkWithReject.send(Buffer.from("recovered-after-overflow"), "msg")).toBe(true);
+      expect(peer2.open(outbox.shift()!).toString("utf8")).toBe("recovered-after-overflow");
+
+      // 底层写入重试耗尽（onWriteAbandoned）同样只重置会话，不删常驻中继出口。
+      failWrites = true;
+      expect(linkWithReject.send(Buffer.from("will-abandon"), "ctl")).toBe(true);
+      await vi.waitFor(() => expect(linkWithReject.active).toBeUndefined());
+      expect(linkWithReject.hasSink("relay")).toBe(true);
+      failWrites = false;
+      outbox.length = 0;
+      const peer3 = new FakePeer("relay", root, true);
+      expect(linkWithReject.handle("relay", peer3.hello())).toBe(true);
+      expect(linkWithReject.handle("relay", peer3.accept(outbox.shift()!))).toBe(true);
+      expect(linkWithReject.active).toBe("relay");
+    } finally {
+      h.link.close();
+      linkWithReject.close();
+    }
+  });
 
   it("retires queued old ciphertext at HS1 before emitting HS2", async () => {
     const root = randomKey();

@@ -53,14 +53,15 @@ describe("Orbis Host configuration", () => {
         .rejects.toThrow(/wss/u);
     }
   });
-  it("isolates background history only when explicitly configured and validates overrides", async () => {
+  it("defaults to background history isolation on Relay and validates explicit overrides", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-history-config-"));
     temporaryDirectories.push(stateDir);
     const base = { relayUrl: "wss://relay.example.test", runtimeCredential: "fixture" };
     await writeFile(join(stateDir, "config.json"), JSON.stringify(base));
-    expect((await loadHostConfig({ stateDir, env: {} })).relayHistoryMode).toBe("shared");
-    await writeFile(join(stateDir, "config.json"), JSON.stringify({ ...base, relayHistoryMode: "background" }));
     expect((await loadHostConfig({ stateDir, env: {} })).relayHistoryMode).toBe("background");
+    await writeFile(join(stateDir, "config.json"), JSON.stringify({ ...base, relayHistoryMode: "shared" }));
+    expect((await loadHostConfig({ stateDir, env: {} })).relayHistoryMode).toBe("shared");
+    expect((await loadHostConfig({ stateDir, env: { ORBIS_RELAY_HISTORY_MODE: "background" } })).relayHistoryMode).toBe("background");
     expect((await loadHostConfig({ stateDir, env: { ORBIS_RELAY_HISTORY_MODE: "shared" } })).relayHistoryMode).toBe("shared");
     await expect(loadHostConfig({ stateDir, env: { ORBIS_RELAY_HISTORY_MODE: "new-channel" } })).rejects.toThrow("relayHistoryMode");
   });

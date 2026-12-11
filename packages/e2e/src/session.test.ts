@@ -6,11 +6,17 @@ import {
   E2eChannel,
   E2eError,
   HostHandshake,
+  SENT_CIPHERTEXT_RING_CAPACITY,
+  buildActiveHandshakeReset,
   buildHandshakeEnvelope,
+  buildReactiveHandshakeReset,
+  hsResetCiphertextHash,
   randomKey,
   readHandshakeEnvelope,
   toBase64Url,
   utf8,
+  verifyActiveHandshakeReset,
+  verifyReactiveHandshakeReset,
   type E2eRole,
 } from "./index.js";
 
@@ -284,5 +290,133 @@ describe("逻辑多路复用（票 07）", () => {
     expect(() =>
       host.channel.open({ v: 2, hdr: { k: "data", room: ROOM, from: DEVICE_ID, to: HOST_ID, n: 1 }, ct: "AAAA" }),
     ).toThrowError(/缺少 hdr\.ch/);
+  });
+});
+
+describe("双证明 hs_reset 快速会话重置", () => {
+  it("validates active (k_h2d) and reactive (pskRoot + sent ctHash ring) proofs and rejects forgery or cross-session replay", () => {
+    const pskRoot = Buffer.from("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "hex");
+    const fixedKHostToDevice = Buffer.from("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f", "hex");
+
+    // 固定向量（与 Swift ProtocolTests 和 Kotlin E2eProtocolTest 逐字节对齐）
+    const fixedActive = buildActiveHandshakeReset({
+      kHostToDevice: fixedKHostToDevice,
+      hostId: "host-vec-1",
+      deviceId: "device-vec-1",
+    });
+    expect(fixedActive).toEqual({
+      type: "hs_reset",
+      mode: "active",
+      macH: "ohZF9E6YGhE4Prdhn6zOjweGPgQUNcCkv7bdOtOvvck",
+    });
+    const fixedReactive = buildReactiveHandshakeReset({
+      pskRoot,
+      hostId: "host-vec-1",
+      deviceId: "device-vec-1",
+      ch: "ctl",
+      n: 7,
+      ct: "sample-ciphertext-payload-v1",
+    });
+    expect(fixedReactive).toEqual({
+      type: "hs_reset",
+      mode: "reactive",
+      ch: "ctl",
+      n: 7,
+      ctHash: "2SMcuB7V0mL3FIsSIiVnXjzzl-SNBAcrhYWE_GwwNAw",
+      macH: "aHaqwtaoABJPs-eRrmP63YSVgKTsbAhtxGG-anWMEas",
+    });
+    expect(verifyReactiveHandshakeReset({
+      body: fixedReactive,
+      pskRoot,
+      hostId: "host-vec-1",
+      deviceId: "device-vec-1",
+      matchesSent: (ch, n, ctHash) => ch === "ctl" && n === 7 && ctHash === "2SMcuB7V0mL3FIsSIiVnXjzzl-SNBAcrhYWE_GwwNAw",
+    })).toBe(true);
+    expect(verifyActiveHandshakeReset({
+      body: fixedActive,
+      kHostToDevice: fixedKHostToDevice,
+      hostId: "host-vec-1",
+      deviceId: "device-vec-1",
+    })).toBe(true);
+    expect(verifyActiveHandshakeReset({
+      body: fixedActive,
+      kHostToDevice: randomKey(),
+      hostId: "host-vec-1",
+      deviceId: "device-vec-1",
+    })).toBe(false);
+    expect(verifyActiveHandshakeReset({
+      body: fixedActive,
+      kHostToDevice: fixedKHostToDevice,
+      hostId: "other-host",
+      deviceId: "device-vec-1",
+    })).toBe(false);
+
+    // 真实握手会话：主动重置在新会话上重放必败；被动重置绑定当前通道最近 32 条出站密文摘要。
+    const session1 = establish(pskRoot);
+    const session2 = establish(pskRoot);
+    const active1 = buildActiveHandshakeReset({
+      kHostToDevice: session1.device.channel.hostToDeviceKey,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+    });
+    expect(verifyActiveHandshakeReset({
+      body: active1,
+      kHostToDevice: session1.device.channel.hostToDeviceKey,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+    })).toBe(true);
+    // 重放到新握手会话（不同 k_h2d）必须失败
+    expect(verifyActiveHandshakeReset({
+      body: active1,
+      kHostToDevice: session2.device.channel.hostToDeviceKey,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+    })).toBe(false);
+
+    const firstSent = sealFrom(session1.device, "ping-after-host-restart");
+    const reactive = buildReactiveHandshakeReset({
+      pskRoot,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+      ch: firstSent.hdr.ch!,
+      n: firstSent.hdr.n,
+      ct: firstSent.ct,
+    });
+    expect(reactive.ctHash).toBe(hsResetCiphertextHash(firstSent.ct));
+    expect(verifyReactiveHandshakeReset({
+      body: reactive,
+      pskRoot,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+      matchesSent: (ch, n, ctHash) => session1.device.channel.matchesSentCiphertext(ch, n, ctHash),
+    })).toBe(true);
+    // 旧会话出站密文的 reactive reset 重放到新会话必须被出站摘要环拒绝
+    expect(verifyReactiveHandshakeReset({
+      body: reactive,
+      pskRoot,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+      matchesSent: (ch, n, ctHash) => session2.device.channel.matchesSentCiphertext(ch, n, ctHash),
+    })).toBe(false);
+    // 伪造 pskRoot 必须失败
+    expect(verifyReactiveHandshakeReset({
+      body: { ...reactive, macH: toBase64Url(randomKey()) },
+      pskRoot,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+      matchesSent: (ch, n, ctHash) => session1.device.channel.matchesSentCiphertext(ch, n, ctHash),
+    })).toBe(false);
+
+    // 超过 32 槽环形窗口后最老记录被自然淘汰
+    for (let i = 0; i < SENT_CIPHERTEXT_RING_CAPACITY; i++) {
+      sealFrom(session1.device, `later-${i}`);
+    }
+    expect(verifyReactiveHandshakeReset({
+      body: reactive,
+      pskRoot,
+      hostId: HOST_ID,
+      deviceId: DEVICE_ID,
+      matchesSent: (ch, n, ctHash) => session1.device.channel.matchesSentCiphertext(ch, n, ctHash),
+    })).toBe(false);
   });
 });

@@ -611,8 +611,23 @@ final class RelayTransport: NSObject, OrbisTransport {
                 pending?.resume()
                 closeConnection()
             } else if envelope.hdr.k == "hs" {
-                guard envelope.hdr.n == 0, let handshake else { return }
-                let reply = try handshake.accept(E2ECrypto.jsonObject(Base64URL.decode(envelope.ct, label: "hs.ct")))
+                guard envelope.hdr.n == 0 else { return }
+                if handshake == nil {
+                    guard let raw = try? Base64URL.decode(envelope.ct, label: "hs.ct"),
+                          let body = try? E2ECrypto.jsonObject(raw),
+                          body["type"] as? String == "hs_reset",
+                          let channel, let pairing,
+                          let root = try? Base64URL.decodeFixed(pairing.pskRoot, bytes: 32, label: "pskRoot") else { return }
+                    let verified = HandshakeReset.verifyActive(body: body, kHostToDevice: channel.keys.hostToDevice, hostId: hostId, deviceId: fromId) ||
+                        HandshakeReset.verifyReactive(body: body, pskRoot: root, hostId: hostId, deviceId: fromId,
+                            matchesSent: { channel.matchesSentCiphertext(channel: $0, sequence: $1, ctHash: $2) })
+                    if verified { try beginHandshake() }
+                    return
+                }
+                guard let handshake else { return }
+                let body = try E2ECrypto.jsonObject(Base64URL.decode(envelope.ct, label: "hs.ct"))
+                if body["type"] as? String == "hs_reset" { return }
+                let reply = try handshake.accept(body)
                 guard let keys = handshake.keys else { throw PairingError.handshake(L10n.tr("会话密钥未建立")) }
                 channel = E2EChannel(keys: keys)
                 self.handshake = nil
