@@ -1,9 +1,11 @@
 package com.orbising.orbis
 
 import android.view.WindowManager
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,8 +22,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalView
@@ -35,6 +39,7 @@ import kotlinx.coroutines.launch
 internal val LocalSheetCommit = staticCompositionLocalOf<((() -> Unit) -> Unit)?> { null }
 internal val LocalModalCommit = staticCompositionLocalOf<((() -> Unit) -> Unit)?> { null }
 private val LocalSheetDragModifier = staticCompositionLocalOf<Modifier> { Modifier }
+private val LocalSheetDragging = compositionLocalOf { false }
 
 /** Custom sheet headers share the grip's drag lifecycle without capturing body scrolling. */
 @Composable
@@ -69,6 +74,7 @@ internal fun OrbisBottomSheet(
     var closing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
     val currentDismiss by rememberUpdatedState(onDismissRequest)
     val currentExpanded by rememberUpdatedState(expanded)
     val currentOnExpandedChange by rememberUpdatedState(onExpandedChange)
@@ -181,6 +187,7 @@ internal fun OrbisBottomSheet(
                                     val targetPx = if (targetExpanded) maxH else minH
                                     scope.launch { sheetHeight.animateTo(targetPx, OrbisMotion.drag()) }
                                     if (targetExpanded != currentExpanded) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         currentOnExpandedChange?.invoke(targetExpanded)
                                     }
                                 }
@@ -203,7 +210,7 @@ internal fun OrbisBottomSheet(
                 } else {
                     Modifier.heightIn(max = maxHeight * maxHeightFraction)
                 }
-                CompositionLocalProvider(LocalSheetDragModifier provides dragModifier) {
+                CompositionLocalProvider(LocalSheetDragModifier provides dragModifier, LocalSheetDragging provides dragging) {
                     OrbisModalSurface(modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp).fillMaxWidth()
                         .then(heightModifier).then(modifier).graphicsLayer {
                             alpha = appearance.value
@@ -232,7 +239,14 @@ internal fun OrbisBottomSheet(
 
 @Composable
 private fun DefaultSheetGrip() {
-    Box(Modifier.padding(vertical = 12.dp).size(40.dp, 4.dp).background(MaterialTheme.colorScheme.outlineVariant, CircleShape))
+    val dragging = LocalSheetDragging.current
+    val width by animateDpAsState(targetValue = if (dragging) 56.dp else 40.dp, animationSpec = tween(180), label = "sheet-grip-width")
+    val color by animateColorAsState(
+        targetValue = if (dragging) MaterialTheme.colorScheme.primary.copy(alpha = 0.72f) else MaterialTheme.colorScheme.outlineVariant,
+        animationSpec = tween(180),
+        label = "sheet-grip-color",
+    )
+    Box(Modifier.padding(vertical = 12.dp).size(width, 4.dp).background(color, CircleShape))
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
