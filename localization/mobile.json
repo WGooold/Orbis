@@ -2435,5 +2435,8 @@
   "已选": "Selected",
   "选用": "Select",
   "无法检查更新": "Unable to check for updates",
-  "检查中…": "Checking…"
+  "检查中…": "Checking…",
+  "协作阵型": "Formation",
+  "取消协作阵型": "Clear formation",
+  "选择协作阵型": "Choose formation"
 }

@@ -34,6 +34,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.verticalScroll
@@ -593,10 +594,21 @@ internal fun RemoteApp(
     // S32 / SC51: peer tabs share the root; only chats, downloads and management are pushed pages.
     val rootStateHolder = rememberSaveableStateHolder()
     val rootHomeContent: @Composable () -> Unit = {
+        var tabBarHeightPx by remember { mutableIntStateOf(0) }
+        val density = LocalDensity.current
         Column(Modifier.fillMaxSize()) {
-            // The sibling tab bar owns the bottom system inset; root Scaffolds must not add it again.
-            Box(Modifier.weight(1f).fillMaxWidth()
-                .consumeWindowInsets(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))) {
+            // The sibling tab bar owns the bottom inset plus its own height; consume its full measured
+            // height so child imePadding() sits flush above the soft keyboard with no blank gap.
+            val bottomConsumeModifier = when {
+                permanentDirectory -> Modifier
+                tabBarHeightPx > 0 -> Modifier.consumeWindowInsets(
+                    PaddingValues(bottom = with(density) { tabBarHeightPx.toDp() }),
+                )
+                else -> Modifier.consumeWindowInsets(
+                    WindowInsets.navigationBars.only(WindowInsetsSides.Bottom),
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().then(bottomConsumeModifier)) {
                 androidx.compose.animation.AnimatedContent(targetState = homeTab, transitionSpec = {
                     (fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) +
                         androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) { 8 })
@@ -638,6 +650,7 @@ internal fun RemoteApp(
                 }
             }
             if (!permanentDirectory) HomeTabBar(homeTab, onSelect = ::switchRootTab,
+                modifier = Modifier.onSizeChanged { tabBarHeightPx = it.height },
                 settingsHasBadge = AppUpdateController.availableUpdate != null,
                 showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
         }
@@ -2710,6 +2723,15 @@ internal fun ChatScreen(
                     chipScrollState = botChipScrollState,
                     onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
+                    onToggleSharedWorkspace = if (state.supportsSharedWorkspace) {
+                        {
+                            sharedWorkspaceUnreadBadge = false
+                            if (!sharedWorkspaceOpen) sharedWorkspaceFullScreen = false
+                            sharedWorkspaceOpen = !sharedWorkspaceOpen
+                        }
+                    } else null,
+                    sharedWorkspaceOpen = sharedWorkspaceOpen,
+                    sharedWorkspaceUnread = sharedWorkspaceUnreadBadge,
                     onSelectBot = { model.selectHostBot(it) },
                     onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
                 )
@@ -2933,16 +2955,12 @@ internal fun ChatScreen(
                     // 输入斜杠命令时让位给命令列表，命令紧贴输入框（与 iOS 一致）。
                     if (!input.trimStart().startsWith("/")) {
                         if (isBotMainChat) {
-                            OrbisBotFormationBar(
-                                selected = botFormation,
-                                onSelect = { botFormationId = it.id },
-                            )
                             if (runtime?.permissionManagement != null) {
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 20.dp)
-                                        .padding(top = 6.dp),
+                                        .padding(top = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.End,
                                 ) {
@@ -3034,23 +3052,99 @@ internal fun ChatScreen(
                             }
                         }
                     }
-                    Row(
-                        Modifier.fillMaxWidth().navigationBarsPadding()
-                            .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                    if (canAttachFiles) {
-                        Box(Modifier.padding(bottom = 4.dp)) {
+                    val onComposerValueChange: (TextFieldValue) -> Unit = { value ->
+                        val triggerIndex = insertedComputerPathTriggerIndex(
+                            previous = input,
+                            current = value.text,
+                            caretUtf16 = value.selection.end,
+                            markedText = value.composition != null,
+                        )
+                        showDeliveryChoices = false
+                        cancelVoiceCleanup()
+                        if (conversation.operationError != null) model.clearComposerError(runtimeId)
+                        composerValue = value
+                        model.saveDraft(runtimeId, value.text)
+                        if (!matchesSelectedSlashCommand(value.text, selectedSlashCommandName)) {
+                            selectedSlashCommandName = null
+                        }
+                        if (triggerIndex != null && !computerPathPickerOpen && state.e2eReady) {
+                            pendingPathTriggerIndex = triggerIndex
+                            restoreComposerFocus = true
+                            computerPathPickerOpen = true
+                            focusManager.clearFocus()
+                        }
+                    }
+                    val sendEnabled = when (composerMode) {
+                        ComposerAction.Abort -> runtime != null
+                        ComposerAction.Send -> (runtime != null || launchOpen) && (!openClawComposer || runtime?.status != "running") && canSubmitInput(
+                            input,
+                            slashCommands,
+                            selectedSlashCommandName,
+                            hasAttachments = hasComposerAttachments,
+                        ) && pendingMessageCommandId == null &&
+                            // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
+                            attachedUploads.none { it.status == "failed" || it.status == "cancelled" }
+                    }
+                    var composerActivation by remember { mutableIntStateOf(0) }
+                    val onPrimaryComposerAction: () -> Unit = {
+                        composerActivation++
+                        when (composerMode) {
+                            ComposerAction.Abort -> {
+                                showDeliveryChoices = false
+                                if (model.stopRuntime() != null) actionHaptic()
+                            }
+
+                            ComposerAction.Send -> {
+                                val selectedCommand = slashCommands.find { it.name == selectedSlashCommandName }
+                                val slash = parseSlashInvocation(input)
+                                if (selectedCommand != null && slash?.first == selectedCommand.name) {
+                                    showDeliveryChoices = false
+                                    // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
+                                    if (selectedCommand.name == "quit" && slash.second.isBlank()) {
+                                        val plan = state.closePlan(setOf(runtimeId))
+                                        if (plan?.requiresConfirmation == true) pendingClose = plan
+                                        else state.hostId?.let { host ->
+                                            if (model.closeSessionFromChat(host, runtimeId, plan, confirmed = false)) actionHaptic()
+                                        }
+                                    } else if (model.producesMessage(selectedCommand, runtime)) {
+                                        submitMessage(executeSlash(selectedCommand.name, slash.second))
+                                    } else if (OperationKinds.isConfigSetting(selectedCommand.name) && slash.second.isNotBlank()) {
+                                        // Config owns its receipt and confirmation in the ledger. It can also
+                                        // accept an unchanged/coalesced choice without creating a command.
+                                        // Leave the composer usable; new messages wait on the config ledger.
+                                        if (executeSlash(selectedCommand.name, slash.second) != null) {
+                                            actionHaptic()
+                                            model.clearComposerError(runtimeId)
+                                            setComposerInput("")
+                                            selectedSlashCommandName = null
+                                            model.clearDraft(runtimeId)
+                                        }
+                                    } else trackSubmission(
+                                        executeSlash(selectedCommand.name, slash.second),
+                                    )
+                                } else if (runtime?.status == "running" && runtime.agentKind == "claude" && runtime.steerSupported != true) {
+                                    submitComposerMessage("followUp")
+                                } else if (runtime?.status == "running") {
+                                    showDeliveryChoices = true
+                                } else {
+                                    submitComposerMessage()
+                                }
+                            }
+                        }
+                    }
+                    val attachmentButton: @Composable (Modifier) -> Unit = { boxModifier ->
+                        Box(boxModifier) {
                             NeumorphIconButton(
                                 onClick = { attachmentMenuExpanded = true },
                                 icon = OrbisSymbols.AttachFile,
                                 contentDescription = L10n.tr("添加附件"),
                                 enabled = attachedTaskIds.size < MAX_ATTACHMENTS_PER_MESSAGE,
+                                size = if (isBotMainChat) 40.dp else RemoteUi.TouchTarget,
                             )
                             DropdownMenu(
                                 expanded = attachmentMenuExpanded,
                                 onDismissRequest = { attachmentMenuExpanded = false },
+                                preferAbove = true,
                             ) {
                                 DropdownMenuItem(
                                     text = { Text(L10n.tr("照片")) },
@@ -3068,161 +3162,154 @@ internal fun ChatScreen(
                                         filePicker.launch(arrayOf("*/*"))
                                     },
                                 )
-                                if (state.supportsSharedWorkspace) {
-                                    DropdownMenuItem(
-                                        text = { Text(L10n.tr("工作区")) },
-                                        onClick = {
-                                            attachmentMenuExpanded = false
-                                            sharedWorkspaceUnreadBadge = false
-                                            sharedWorkspaceFullScreen = false
-                                            sharedWorkspaceOpen = true
+                            }
+                        }
+                    }
+                    val voiceButton: @Composable () -> Unit = {
+                        NeumorphIconButton(
+                            onClick = {
+                                when (voiceInput.phase) {
+                                    VoiceCapturePhase.Listening -> voiceInput.stop()
+                                    VoiceCapturePhase.Idle -> startVoiceInput()
+                                    VoiceCapturePhase.Finishing -> Unit
+                                }
+                            },
+                            icon = if (voiceInput.phase == VoiceCapturePhase.Listening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
+                            contentDescription = L10n.tr(when (voiceInput.phase) {
+                                VoiceCapturePhase.Listening -> "结束语音输入"
+                                VoiceCapturePhase.Finishing -> "正在整理语音"
+                                VoiceCapturePhase.Idle -> "开始语音输入"
+                            }),
+                            enabled = (runtime != null || launchOpen) && voiceInput.phase != VoiceCapturePhase.Finishing,
+                            tint = if (voiceInput.phase == VoiceCapturePhase.Listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            compact = true,
+                            modifier = Modifier.testTag("chat-voice-input"),
+                        )
+                    }
+                    val sendButton: @Composable (Modifier, androidx.compose.ui.unit.Dp) -> Unit = { btnModifier, btnSize ->
+                        NeumorphSurface(
+                            modifier = btnModifier.size(btnSize),
+                            shape = CircleShape,
+                            shadowScale = 0.75f,
+                            enabled = sendEnabled,
+                            onClick = onPrimaryComposerAction,
+                        ) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                when {
+                                    pendingMessageCommandId != null ->
+                                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+
+                                    composerMode == ComposerAction.Abort ->
+                                        OrbisMotionIcon(
+                                            Icons.Rounded.StopCircle,
+                                            description = L10n.tr("打断当前任务"),
+                                            tint = if (sendEnabled) MaterialTheme.colorScheme.error else LocalOrbisPalette.current.faint,
+                                            size = 22.dp, activation = composerActivation,
+                                        )
+
+                                    else ->
+                                        OrbisMotionIcon(
+                                            Icons.Rounded.Send,
+                                            description = L10n.tr("发送"),
+                                            tint = if (sendEnabled) MaterialTheme.colorScheme.primary else LocalOrbisPalette.current.faint,
+                                            size = 22.dp, activation = composerActivation,
+                                        )
+                                }
+                            }
+                        }
+                    }
+
+                    if (isBotMainChat) {
+                        val palette = LocalOrbisPalette.current
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, palette.hairline, RoundedCornerShape(24.dp))
+                                    .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
+                                shape = RoundedCornerShape(24.dp),
+                                style = NeumorphStyle.Raised,
+                                shadowScale = 0.45f,
+                            ) {
+                                Column(Modifier.fillMaxWidth()) {
+                                    androidx.compose.foundation.text.BasicTextField(
+                                        value = composerValue,
+                                        onValueChange = onComposerValueChange,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(composerFocusRequester)
+                                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                                        enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
+                                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.ink),
+                                        cursorBrush = androidx.compose.ui.graphics.SolidColor(palette.accent),
+                                        minLines = 1,
+                                        maxLines = 5,
+                                        decorationBox = { inner ->
+                                            Box(Modifier.fillMaxWidth()) {
+                                                if (composerValue.text.isEmpty()) {
+                                                    Text(
+                                                        text = L10n.tr("向 {0} 发送指令或提问…", state.botSnapshot?.name ?: "Bot"),
+                                                        style = MaterialTheme.typography.bodyLarge,
+                                                        color = palette.muted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                inner()
+                                            }
                                         },
                                     )
-                                }
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = composerValue,
-                        onValueChange = { value ->
-                            val triggerIndex = insertedComputerPathTriggerIndex(
-                                previous = input,
-                                current = value.text,
-                                caretUtf16 = value.selection.end,
-                                markedText = value.composition != null,
-                            )
-                            showDeliveryChoices = false
-                            cancelVoiceCleanup()
-                            if (conversation.operationError != null) model.clearComposerError(runtimeId)
-                            composerValue = value
-                            model.saveDraft(runtimeId, value.text)
-                            if (!matchesSelectedSlashCommand(value.text, selectedSlashCommandName)) {
-                                selectedSlashCommandName = null
-                            }
-                            if (triggerIndex != null && !computerPathPickerOpen && state.e2eReady) {
-                                pendingPathTriggerIndex = triggerIndex
-                                restoreComposerFocus = true
-                                computerPathPickerOpen = true
-                                focusManager.clearFocus()
-                            }
-                        },
-                        modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
-                            .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
-                        placeholder = { Text(if (isBotMainChat) L10n.tr("向 {0} 发送指令或提问…", state.botSnapshot?.name ?: "Bot") else L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        trailingIcon = {
-                            NeumorphIconButton(
-                                onClick = {
-                                    when (voiceInput.phase) {
-                                        VoiceCapturePhase.Listening -> voiceInput.stop()
-                                        VoiceCapturePhase.Idle -> startVoiceInput()
-                                        VoiceCapturePhase.Finishing -> Unit
-                                    }
-                                },
-                                icon = if (voiceInput.phase == VoiceCapturePhase.Listening) Icons.Rounded.StopCircle else Icons.Rounded.Mic,
-                                contentDescription = L10n.tr(when (voiceInput.phase) {
-                                    VoiceCapturePhase.Listening -> "结束语音输入"
-                                    VoiceCapturePhase.Finishing -> "正在整理语音"
-                                    VoiceCapturePhase.Idle -> "开始语音输入"
-                                }),
-                                enabled = (runtime != null || launchOpen) && voiceInput.phase != VoiceCapturePhase.Finishing,
-                                tint = if (voiceInput.phase == VoiceCapturePhase.Listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                compact = true,
-                                modifier = Modifier.testTag("chat-voice-input"),
-                            )
-                        },
-                        enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
-                        minLines = 1,
-                        maxLines = 5,
-                    )
-                    // 两侧按钮保持 48dp 触控区；输入框承担剩余宽度，多行输入时按钮贴底对齐。
-                    val sendEnabled = when (composerMode) {
-                        ComposerAction.Abort -> runtime != null
-                        ComposerAction.Send -> (runtime != null || launchOpen) && (!openClawComposer || runtime?.status != "running") && canSubmitInput(
-                            input,
-                            slashCommands,
-                            selectedSlashCommandName,
-                            hasAttachments = hasComposerAttachments,
-                        ) && pendingMessageCommandId == null &&
-                            // ADR-0049 §6.2：附件还在上传也可以发送，消息先等上传完成；失败或取消的附件需要先处理。
-                            attachedUploads.none { it.status == "failed" || it.status == "cancelled" }
-                    }
-                    var composerActivation by remember { mutableIntStateOf(0) }
-                    NeumorphSurface(
-                        modifier = Modifier.padding(bottom = 4.dp).size(48.dp),
-                        shape = CircleShape,
-                        shadowScale = 0.75f,
-                        enabled = sendEnabled,
-                        onClick = {
-                                composerActivation++
-                                when (composerMode) {
-                                    ComposerAction.Abort -> {
-                                        showDeliveryChoices = false
-                                        if (model.stopRuntime() != null) actionHaptic()
-                                    }
-
-                                    ComposerAction.Send -> {
-                                        val selectedCommand = slashCommands.find { it.name == selectedSlashCommandName }
-                                        val slash = parseSlashInvocation(input)
-                                        if (selectedCommand != null && slash?.first == selectedCommand.name) {
-                                            showDeliveryChoices = false
-                                            // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
-                                            if (selectedCommand.name == "quit" && slash.second.isBlank()) {
-                                                val plan = state.closePlan(setOf(runtimeId))
-                                                if (plan?.requiresConfirmation == true) pendingClose = plan
-                                                else state.hostId?.let { host ->
-                                                    if (model.closeSessionFromChat(host, runtimeId, plan, confirmed = false)) actionHaptic()
-                                                }
-                                            } else if (model.producesMessage(selectedCommand, runtime)) {
-                                                submitMessage(executeSlash(selectedCommand.name, slash.second))
-                                            } else if (OperationKinds.isConfigSetting(selectedCommand.name) && slash.second.isNotBlank()) {
-                                                // Config owns its receipt and confirmation in the ledger. It can also
-                                                // accept an unchanged/coalesced choice without creating a command.
-                                                // Leave the composer usable; new messages wait on the config ledger.
-                                                if (executeSlash(selectedCommand.name, slash.second) != null) {
-                                                    actionHaptic()
-                                                    model.clearComposerError(runtimeId)
-                                                    setComposerInput("")
-                                                    selectedSlashCommandName = null
-                                                    model.clearDraft(runtimeId)
-                                                }
-                                            } else trackSubmission(
-                                                executeSlash(selectedCommand.name, slash.second),
-                                            )
-                                        } else if (runtime?.status == "running" && runtime.agentKind == "claude" && runtime.steerSupported != true) {
-                                            submitComposerMessage("followUp")
-                                        } else if (runtime?.status == "running") {
-                                            showDeliveryChoices = true
-                                        } else {
-                                            submitComposerMessage()
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (canAttachFiles) {
+                                            attachmentButton(Modifier)
                                         }
+                                        OrbisBotFormationSelector(
+                                            selected = botFormation,
+                                            onSelect = { botFormationId = it.id },
+                                            enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        voiceButton()
+                                        Spacer(Modifier.width(4.dp))
+                                        sendButton(Modifier, 40.dp)
                                     }
                                 }
-                        },
-                    ) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            when {
-                                pendingMessageCommandId != null ->
-                                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-
-                                composerMode == ComposerAction.Abort ->
-                                    OrbisMotionIcon(
-                                        Icons.Rounded.StopCircle,
-                                        description = L10n.tr("打断当前任务"),
-                                        tint = if (sendEnabled) MaterialTheme.colorScheme.error else LocalOrbisPalette.current.faint,
-                                        size = 22.dp, activation = composerActivation,
-                                    )
-
-                                else ->
-                                    OrbisMotionIcon(
-                                        Icons.Rounded.Send,
-                                        description = L10n.tr("发送"),
-                                        tint = if (sendEnabled) MaterialTheme.colorScheme.primary else LocalOrbisPalette.current.faint,
-                                        size = 22.dp, activation = composerActivation,
-                                    )
                             }
                         }
+                    } else {
+                        Row(
+                            Modifier.fillMaxWidth().navigationBarsPadding()
+                                .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (canAttachFiles) {
+                                attachmentButton(Modifier.padding(bottom = 4.dp))
+                            }
+                            OutlinedTextField(
+                                value = composerValue,
+                                onValueChange = onComposerValueChange,
+                                modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
+                                    .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
+                                placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                trailingIcon = { voiceButton() },
+                                enabled = (runtime != null || launchOpen) && voiceInput.phase == VoiceCapturePhase.Idle,
+                                minLines = 1,
+                                maxLines = 5,
+                            )
+                            sendButton(Modifier.padding(bottom = 4.dp), 48.dp)
+                        }
                     }
-                }
             }
         }
         },

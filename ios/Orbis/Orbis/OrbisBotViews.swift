@@ -286,6 +286,7 @@ struct OrbisBotTopBar: View {
     let onOpenSettings: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -377,6 +378,13 @@ struct OrbisBotTopBar: View {
                     .accessibilityIdentifier("orbis-bot-topbar-title")
                 }
             } trailing: {
+                if store.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                    SharedWorkspaceHeaderButton(state: wsState, accent: palette.accent) {
+                        wsState.toggle()
+                    }
+                    .disabled(store.connection != .secured)
+                    .accessibilityIdentifier("orbis-bot-workspace-btn")
+                }
                 OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                     .disabled(store.connection != .secured)
                     .accessibilityIdentifier("orbis-bot-settings")
@@ -883,7 +891,7 @@ struct OrbisBotFormationIcon: View {
     }
 }
 
-struct OrbisBotFormationBar: View {
+struct OrbisBotFormationSelector: View {
     @Binding var selected: BotFormationPreset
     var enabled: Bool = true
     @Environment(\.colorScheme) private var scheme
@@ -891,49 +899,84 @@ struct OrbisBotFormationBar: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(BotFormationPreset.allCases) { preset in
-                    let active = selected == preset
-                    Button {
-                        OrbisHaptics.selectionChanged()
-                        selected = (active && preset != .auto) ? .auto : preset
-                    } label: {
-                        HStack(spacing: 6) {
-                            OrbisBotFormationIcon(preset: preset, tint: active ? palette.accent : palette.secondary, size: 15)
-                            Text(L10n.tr(preset.label))
-                                .font(.orbisCaption(active ? .semibold : .medium))
-                                .foregroundStyle(active ? palette.accent : palette.text)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 48)
-                        .neuSurface(inset: active, radius: 12, intensity: active ? 0.45 : 0.35)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(active ? palette.accent : palette.outline, lineWidth: active ? 1.5 : 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!enabled)
-                    .accessibilityIdentifier("orbis-bot-formation-pill-\(preset.rawValue)")
-                    .accessibilityAddTraits(active ? .isSelected : [])
+        let active = selected != .auto
+        let tint: Color = !enabled ? palette.faint : (active ? palette.accent : palette.secondary)
+        HStack(spacing: 4) {
+            Menu {
+                OrbisBotFormationMenuSection(selected: $selected)
+            } label: {
+                HStack(spacing: 5) {
+                    OrbisBotFormationIcon(preset: selected, tint: tint, size: 14)
+                    Text(L10n.tr(selected.label))
+                        .font(.orbisCaption(active ? .semibold : .medium))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tint)
                 }
+                .padding(.horizontal, active ? 8 : 4)
+                .padding(.vertical, 5)
+                .background(active ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    if active {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.accent.opacity(0.55), lineWidth: 1)
+                    }
+                }
+                .frame(minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
+            .disabled(!enabled)
+            .accessibilityLabel(L10n.tr("选择协作阵型"))
+            .accessibilityIdentifier("orbis-bot-formation-selector")
+
+            if active && enabled {
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    selected = .auto
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 36, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("取消协作阵型"))
+                .accessibilityIdentifier("orbis-bot-formation-clear")
+            }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("orbis-bot-formation-bar")
     }
 }
 
-struct OrbisBotCoordinatorFormationBar: View {
+struct OrbisBotCoordinatorFormationSelector: View {
     @Bindable var coordinator: OrbisBotFormationCoordinator
     var enabled: Bool = true
 
     var body: some View {
-        OrbisBotFormationBar(selected: $coordinator.selected, enabled: enabled)
+        OrbisBotFormationSelector(selected: $coordinator.selected, enabled: enabled)
+    }
+}
+
+struct OrbisBotFormationMenuSection: View {
+    @Binding var selected: BotFormationPreset
+
+    var body: some View {
+        Section(L10n.tr("协作阵型")) {
+            ForEach(BotFormationPreset.allCases) { preset in
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    selected = preset
+                } label: {
+                    if selected == preset {
+                        Label(L10n.tr(preset.label), systemImage: "checkmark")
+                    } else {
+                        Text(L10n.tr(preset.label))
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1909,35 +1952,46 @@ struct OrbisBotWorkspaceView: View {
 
             VStack(spacing: 0) {
                 Rectangle().fill(palette.outline).frame(height: 1)
-                if store.connection == .secured && snap?.enabled != false {
-                    OrbisBotFormationBar(
-                        selected: $coldFormation,
-                        enabled: !store.botBusy
-                    )
-                }
-                HStack(alignment: .bottom, spacing: 8) {
+                VStack(spacing: 0) {
                     TextField(L10n.tr("向 {0} 发送指令或提问…", snap?.name ?? "Orbis Bot"), text: $coldInput, axis: .vertical)
                         .lineLimit(1...5)
                         .font(.orbisBody())
                         .focused($coldFocused)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 14)
-                        .frame(minHeight: 56)
-                        .orbisField(focused: coldFocused)
+                        .padding(.top, 12)
+                        .padding(.bottom, 6)
+                        .frame(minHeight: 44, alignment: .topLeading)
                         .disabled(store.connection != .secured || store.botBusy)
                         .accessibilityIdentifier("orbis-bot-cold-input")
 
-                    OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: palette.accent) {
-                        let prompt = trimmed
-                        guard !prompt.isEmpty else { return }
-                        coldInput = ""
-                        sendColdPrompt(prompt)
+                    HStack(alignment: .center, spacing: 8) {
+                        if store.connection == .secured && snap?.enabled != false {
+                            OrbisBotFormationSelector(
+                                selected: $coldFormation,
+                                enabled: !store.botBusy
+                            )
+                        }
+                        Spacer(minLength: 0)
+                        OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: palette.accent, compact: true) {
+                            let prompt = trimmed
+                            guard !prompt.isEmpty else { return }
+                            coldInput = ""
+                            sendColdPrompt(prompt)
+                        }
+                        .disabled(!canSend)
+                        .accessibilityIdentifier("orbis-bot-cold-send")
                     }
-                    .disabled(!canSend)
-                    .accessibilityIdentifier("orbis-bot-cold-send")
+                    .padding(.leading, 8)
+                    .padding(.trailing, 4)
+                    .padding(.bottom, 4)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
+                .neuSurface(inset: false, radius: 24, intensity: 0.45, concentric: false, press: false)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .strokeBorder(coldFocused ? palette.accent : palette.outline, lineWidth: coldFocused ? 1.5 : 1)
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
                 .padding(.bottom, 12)
             }
             .background(palette.base.ignoresSafeArea(edges: .bottom))
