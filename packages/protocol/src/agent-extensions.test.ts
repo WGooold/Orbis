@@ -10,7 +10,10 @@ import {
   AgentExtensionsUpdateSchema,
   AgentMcpServerSummarySchema,
   AgentUnmanagedExtensionItemSchema,
+  botSkillTargetId,
   DeviceE2ePayloadSchema,
+  isBotSkillTarget,
+  parseBotIdFromSkillTarget,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
 } from "./index.js";
@@ -242,6 +245,44 @@ describe("agent-extensions protocol schemas", () => {
       type: "agent.extensions.resync",
       requestId: "r8",
       expectedRevision: Number.MAX_SAFE_INTEGER + 1,
+    }).success).toBe(false);
+  });
+
+  it("supports independent per-bot skill targets while rejecting bot targets on MCP toggles", () => {
+    expect(botSkillTargetId()).toBe("bot:default");
+    expect(botSkillTargetId("frontend-bot")).toBe("bot:frontend-bot");
+    expect(parseBotIdFromSkillTarget("bot:default")).toBe("default");
+    expect(parseBotIdFromSkillTarget("bot:relay_1")).toBe("relay_1");
+    expect(parseBotIdFromSkillTarget("bot:../bad")).toBeNull();
+    expect(parseBotIdFromSkillTarget("claude")).toBeNull();
+    expect(isBotSkillTarget("bot:default")).toBe(true);
+    expect(isBotSkillTarget("codex")).toBe(false);
+
+    expect(AgentExtensionsSkillToggleSchema.parse({
+      type: "agent.extensions.skill.toggle",
+      requestId: "bot-toggle-1",
+      skillId: "orbis-release",
+      target: "bot:default",
+      enabled: true,
+      expectedRevision: 2,
+    }).target).toBe("bot:default");
+
+    expect(AgentExtensionsSkillToggleSchema.parse({
+      type: "agent.extensions.skill.toggle",
+      requestId: "bot-toggle-2",
+      skillId: "orbis-release",
+      target: "bot:relay-bot",
+      enabled: true,
+      expectedRevision: 3,
+    }).target).toBe("bot:relay-bot");
+
+    expect(AgentExtensionsMcpToggleSchema.safeParse({
+      type: "agent.extensions.mcp.toggle",
+      requestId: "bot-mcp-reject",
+      serverId: "docs-mcp",
+      target: "bot:default",
+      enabled: true,
+      expectedRevision: 3,
     }).success).toBe(false);
   });
 });

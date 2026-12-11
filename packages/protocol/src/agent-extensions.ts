@@ -11,6 +11,42 @@ export type AgentExtensionTarget = z.infer<typeof AgentExtensionTargetSchema>;
 export const ManagedExtensionTargetSchema = z.enum(MANAGED_AGENT_EXTENSION_TARGETS);
 export type ManagedExtensionTarget = z.infer<typeof ManagedExtensionTargetSchema>;
 
+export const BOT_SKILL_TARGET_PREFIX = "bot:" as const;
+const BOT_ID_TARGET_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
+export const BotSkillTargetSchema = z
+  .string()
+  .min(5)
+  .max(68)
+  .regex(/^bot:[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, "bot skill target must be bot:<botId>")
+  .transform((value) => value as `bot:${string}`);
+export type BotSkillTarget = `bot:${string}`;
+
+export function botSkillTargetId(botId?: string | null): BotSkillTarget {
+  const normalized = typeof botId === "string" ? botId.trim() : "";
+  const id = normalized || "default";
+  if (!BOT_ID_TARGET_PATTERN.test(id)) {
+    throw new Error(`Invalid botId for skill target: ${id}`);
+  }
+  return `bot:${id}`;
+}
+
+export function parseBotIdFromSkillTarget(target?: string | null): string | null {
+  if (!target || !target.startsWith(BOT_SKILL_TARGET_PREFIX)) return null;
+  const id = target.slice(BOT_SKILL_TARGET_PREFIX.length).trim();
+  return BOT_ID_TARGET_PATTERN.test(id) ? id : null;
+}
+
+export function isBotSkillTarget(target?: string | null): target is BotSkillTarget {
+  return parseBotIdFromSkillTarget(target) !== null;
+}
+
+export const ManagedSkillTargetSchema = z.union([
+  ManagedExtensionTargetSchema,
+  BotSkillTargetSchema,
+]);
+export type ManagedSkillTarget = z.infer<typeof ManagedSkillTargetSchema>;
+
 export const SkillDeployModeSchema = z.enum(["auto", "symlink", "copy"]);
 export type SkillDeployMode = z.infer<typeof SkillDeployModeSchema>;
 
@@ -68,6 +104,26 @@ export const AgentExtensionTargetBindingSchema = z.strictObject({
 });
 export type AgentExtensionTargetBinding = z.infer<typeof AgentExtensionTargetBindingSchema>;
 
+export const AgentSkillTargetBindingSchema = z.strictObject({
+  target: ManagedSkillTargetSchema,
+  enabled: z.boolean(),
+  state: AgentExtensionSyncStateSchema,
+  detail: z.string().max(512).optional(),
+});
+export type AgentSkillTargetBinding = z.infer<typeof AgentSkillTargetBindingSchema>;
+
+export const AgentExtensionBotTargetInfoSchema = z.strictObject({
+  target: BotSkillTargetSchema,
+  botId: z.string().min(1).max(64).regex(BOT_ID_TARGET_PATTERN),
+  name: z.string().min(1).max(128),
+  avatarId: z.string().min(1).max(32).nullable().optional(),
+  specialty: z.string().max(256).nullable().optional(),
+  isDefault: z.boolean(),
+  enabled: z.boolean(),
+  skillReloadEffect: AgentExtensionReloadEffectSchema,
+});
+export type AgentExtensionBotTargetInfo = z.infer<typeof AgentExtensionBotTargetInfoSchema>;
+
 export const AgentSkillSummarySchema = z.strictObject({
   id: ExtensionIdSchema,
   directory: ExtensionIdSchema,
@@ -79,7 +135,7 @@ export const AgentSkillSummarySchema = z.strictObject({
   repoUrl: z.string().max(1_024).optional(),
   installedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-  targets: z.array(AgentExtensionTargetBindingSchema).max(16),
+  targets: z.array(AgentSkillTargetBindingSchema).max(48),
 });
 export type AgentSkillSummary = z.infer<typeof AgentSkillSummarySchema>;
 
@@ -107,7 +163,7 @@ export type AgentMcpServerSummary = z.infer<typeof AgentMcpServerSummarySchema>;
 
 export const AgentUnmanagedExtensionItemSchema = z.strictObject({
   kind: z.enum(["skill", "mcp"]),
-  target: AgentExtensionTargetSchema,
+  target: z.union([AgentExtensionTargetSchema, BotSkillTargetSchema]),
   id: ExtensionIdSchema,
   name: z.string().min(1).max(256),
   origin: AgentExtensionOriginSchema.optional(),
@@ -120,6 +176,7 @@ export const AgentExtensionsSnapshotSchema = z.strictObject({
   revision: ExtensionRevisionSchema,
   skillDeployMode: SkillDeployModeSchema,
   targets: z.array(AgentExtensionTargetInfoSchema).max(16),
+  botTargets: z.array(AgentExtensionBotTargetInfoSchema).max(32).optional(),
   skills: z.array(AgentSkillSummarySchema).max(500),
   mcpServers: z.array(AgentMcpServerSummarySchema).max(500),
   unmanaged: z.array(AgentUnmanagedExtensionItemSchema).max(500),
@@ -136,7 +193,7 @@ export const AgentExtensionsSkillToggleSchema = z.strictObject({
   type: z.literal("agent.extensions.skill.toggle"),
   requestId: RequestIdSchema,
   skillId: ExtensionIdSchema,
-  target: ManagedExtensionTargetSchema,
+  target: ManagedSkillTargetSchema,
   enabled: z.boolean(),
   expectedRevision: ExtensionRevisionSchema,
 });
@@ -156,7 +213,7 @@ export const AgentExtensionsResyncSchema = z.strictObject({
   type: z.literal("agent.extensions.resync"),
   requestId: RequestIdSchema,
   expectedRevision: ExtensionRevisionSchema,
-  target: ManagedExtensionTargetSchema.optional(),
+  target: ManagedSkillTargetSchema.optional(),
 });
 export type AgentExtensionsResync = z.infer<typeof AgentExtensionsResyncSchema>;
 

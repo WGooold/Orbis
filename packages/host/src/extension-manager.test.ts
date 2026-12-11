@@ -595,6 +595,103 @@ describe("extension-manager", () => {
     expect(pruned.snapshot.skills.some((s) => s.id === "orphan-skill")).toBe(false);
     await expect(lstat(orphanCodexLink)).rejects.toThrow();
   });
+
+  it("manages per-bot independent skills across default and project bots with isolated skill directories and pruning", async () => {
+    const { stateDir, paths } = await createSandbox();
+    await writeFile(
+      join(stateDir, "orbis-bot.json"),
+      JSON.stringify({ version: 2, revision: 1, enabled: true, name: "Orbis Bot", avatarId: "mochi" }),
+      "utf8",
+    );
+    await writeFile(
+      join(stateDir, "bots-registry.json"),
+      JSON.stringify({
+        version: 1,
+        bots: [
+          { id: "frontend", createdAt: 1, avatarId: "pixel" },
+          { id: "relay", createdAt: 2, avatarId: "rocket" },
+        ],
+      }),
+      "utf8",
+    );
+    await mkdir(join(stateDir, "bots", "frontend"), { recursive: true });
+    await writeFile(
+      join(stateDir, "bots", "frontend", "orbis-bot.json"),
+      JSON.stringify({
+        version: 2,
+        revision: 1,
+        enabled: true,
+        name: "前端 Bot",
+        avatarId: "pixel",
+        projectDirs: ["/Volumes/WD1TB/Projects/web-app"],
+      }),
+      "utf8",
+    );
+    await mkdir(join(stateDir, "bots", "relay"), { recursive: true });
+    await writeFile(
+      join(stateDir, "bots", "relay", "orbis-bot.json"),
+      JSON.stringify({
+        version: 2,
+        revision: 1,
+        enabled: true,
+        name: "Relay Bot",
+        avatarId: "rocket",
+        projectDirs: ["/Volumes/WD1TB/Projects/relay-node"],
+      }),
+      "utf8",
+    );
+
+    const manager = new ExtensionManager(stateDir, paths);
+    const initial = await manager.read();
+    expect(initial.botTargets?.map((b) => ({ target: b.target, name: b.name, avatarId: b.avatarId }))).toEqual([
+      { target: "bot:default", name: "Orbis Bot", avatarId: "mochi" },
+      { target: "bot:frontend", name: "前端 Bot", avatarId: "pixel" },
+      { target: "bot:relay", name: "Relay Bot", avatarId: "rocket" },
+    ]);
+
+    // Install skill enabled ONLY on frontend Bot (even before bots/frontend/home exists on disk)
+    const installed = await manager.installSkill({
+      directory: "ui-polish",
+      markdown: ["---", "name: UI Polish", "description: 前端样式规范", "---", "# UI Rules", ""].join("\n"),
+      enabledTargets: { "bot:frontend": true },
+    });
+    expect(installed.status).toBe("applied");
+
+    const defaultLink = join(stateDir, "bot", "home", "skills", "ui-polish");
+    const frontendLink = join(stateDir, "bots", "frontend", "home", "skills", "ui-polish");
+    const relayLink = join(stateDir, "bots", "relay", "home", "skills", "ui-polish");
+    expect((await lstat(frontendLink)).isSymbolicLink()).toBe(true);
+    await expect(lstat(defaultLink)).rejects.toThrow();
+    await expect(lstat(relayLink)).rejects.toThrow();
+
+    const uiSummary = installed.snapshot.skills.find((s) => s.id === "ui-polish")!;
+    expect(uiSummary.targets.find((t) => t.target === "bot:default")).toMatchObject({ enabled: false, state: "disabled" });
+    expect(uiSummary.targets.find((t) => t.target === "bot:frontend")).toMatchObject({ enabled: true, state: "synced" });
+    expect(uiSummary.targets.find((t) => t.target === "bot:relay")).toMatchObject({ enabled: false, state: "disabled" });
+
+    // Independently toggle ON for relay Bot without affecting default Bot
+    const toggledRelay = await manager.toggleSkill({
+      skillId: "ui-polish",
+      target: "bot:relay",
+      enabled: true,
+    });
+    expect(toggledRelay.status).toBe("applied");
+    expect((await lstat(relayLink)).isSymbolicLink()).toBe(true);
+    await expect(lstat(defaultLink)).rejects.toThrow();
+
+    // Deleting relay Bot and pruning cleans up bot:relay binding from ledger while keeping frontend Bot intact
+    await writeFile(
+      join(stateDir, "bots-registry.json"),
+      JSON.stringify({ version: 1, bots: [{ id: "frontend", createdAt: 1, avatarId: "pixel" }] }),
+      "utf8",
+    );
+    await rm(join(stateDir, "bots", "relay"), { recursive: true, force: true });
+    const prunedSnap = await manager.pruneBotTarget("relay");
+    expect(prunedSnap.botTargets?.map((b) => b.target)).toEqual(["bot:default", "bot:frontend"]);
+    const afterPruneSkill = prunedSnap.skills.find((s) => s.id === "ui-polish")!;
+    expect(afterPruneSkill.targets.some((t) => t.target === "bot:relay")).toBe(false);
+    expect(afterPruneSkill.targets.find((t) => t.target === "bot:frontend")).toMatchObject({ enabled: true, state: "synced" });
+  });
 });
 
 function stringifyDshMcp(serverName: string, command: string, args: string[]): string {

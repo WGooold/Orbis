@@ -15,6 +15,7 @@ import {
   type HostBotSnapshot,
 } from "@orbis/protocol";
 import { BotError, BotManager, type BotHostCallbacks, type BotManagerOptions } from "./bot-manager.js";
+import type { ExtensionManager } from "./extension-manager.js";
 import {
   BUILTIN_BOT_TEMPLATES,
   buildProjectBotDefaultSoul,
@@ -73,6 +74,7 @@ export class BotFleetManager {
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
   #callbacks: BotHostCallbacks | undefined;
   #providers: ProviderManager | undefined;
+  #extensions: ExtensionManager | undefined;
   #loaded = false;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
@@ -80,12 +82,13 @@ export class BotFleetManager {
 
   constructor(
     stateDir: string,
-    options?: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "providers" | "modelResolver">,
+    options?: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "providers" | "modelResolver" | "extensionManager">,
   ) {
     this.#stateDir = resolve(stateDir);
     this.#registryPath = join(this.#stateDir, REGISTRY_FILE);
     this.#botsDir = join(this.#stateDir, "bots");
     this.#providers = options?.providers;
+    this.#extensions = options?.extensionManager;
     this.#options = {
       ...(options?.autoReleaseMs !== undefined ? { autoReleaseMs: options.autoReleaseMs } : {}),
       ...(options?.power !== undefined ? { power: options.power } : {}),
@@ -111,6 +114,13 @@ export class BotFleetManager {
     this.#providers = providers;
     for (const manager of this.#managers.values()) {
       manager.attachProviders(providers);
+    }
+  }
+
+  attachExtensions(extensions: ExtensionManager | undefined): void {
+    this.#extensions = extensions;
+    for (const manager of this.#managers.values()) {
+      manager.attachExtensions(extensions);
     }
   }
 
@@ -611,6 +621,7 @@ export class BotFleetManager {
       ? new BotManager(this.#stateDir, {
           ...this.#options,
           ...(this.#providers ? { providers: this.#providers } : {}),
+          ...(this.#extensions ? { extensionManager: this.#extensions } : {}),
           botId: ORBIS_DEFAULT_BOT_ID,
           isDefault: true,
           defaultName: opts.defaultName ?? "Orbis Bot",
@@ -622,6 +633,7 @@ export class BotFleetManager {
           return new BotManager(this.#stateDir, {
             ...this.#options,
             ...(this.#providers ? { providers: this.#providers } : {}),
+            ...(this.#extensions ? { extensionManager: this.#extensions } : {}),
             botId,
             isDefault: false,
             ledgerPath: join(rootDir, "orbis-bot.json"),

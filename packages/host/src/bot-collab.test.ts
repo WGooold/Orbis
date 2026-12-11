@@ -18,6 +18,7 @@ import {
   startCollabGroup,
 } from "./bot-collab.js";
 import { BotManager } from "./bot-manager.js";
+import { BotModelResolver } from "./bot-model-resolver.js";
 import { createBotForemanTools, type BotForemanToolCallbacks } from "./bot-tools.js";
 
 const tempDirs: string[] = [];
@@ -350,7 +351,12 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
 
   it("integrates collabGroups, draft controls, and Stage-3 in-place single-task upgrades end-to-end in BotManager", async () => {
     const stateDir = await makeTempDir("orbis-bot-collab-mgr-");
-    const manager = new BotManager(stateDir);
+    const offlineResolver = new BotModelResolver({
+      botAuthPath: null,
+      piAgentDir: path.join(stateDir, "isolated-pi"),
+      claudeConfigDir: path.join(stateDir, "isolated-claude"),
+    });
+    const manager = new BotManager(stateDir, { modelResolver: offlineResolver });
 
     // 1. Orchestrate draft group & test 0-Token set_collab_node_agent + attach_collab_reviewer + start_collab_group
     const draftCreated = await manager.orchestrateCollaboration({
@@ -510,7 +516,13 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     await execFileAsync("git", ["add", "-A"], { cwd: repoDir });
     await execFileAsync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "chore: init"], { cwd: repoDir });
 
-    const manager = new BotManager(stateDir);
+    const manager = new BotManager(stateDir, {
+      modelResolver: new BotModelResolver({
+        botAuthPath: null,
+        piAgentDir: path.join(rootDir, "isolated-pi"),
+        claudeConfigDir: path.join(rootDir, "isolated-claude"),
+      }),
+    });
     await manager.configure({ enabled: true, worktreeRoot: path.join(rootDir, "worktrees") });
 
     const launchedRuntimes: Array<{ runtimeId: string; sessionId: string; cwd: string }> = [];

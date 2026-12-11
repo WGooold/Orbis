@@ -30,6 +30,7 @@ import { AgentEnablementController, AgentEnablementStore } from "./agent-enablem
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
+import { ExtensionManager } from "./extension-manager.js";
 import { HostService } from "./host-service.js";
 
 const hub = vi.hoisted(() => ({
@@ -602,5 +603,262 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(offlineMsg["runtimeId"]).toBe("orbis-bot:reviewer");
     const delRes = RelayToDeviceMessageSchema.parse(await phone.waitFor((m) => m["requestId"] === "del-rev"));
     expect(delRes.type === "host.bot.result" && delRes.status).toBe("applied");
+  });
+
+  it("completes end-to-end meta-skill self-installation loop on a single Bot, refreshes mid-turn system prompt & slash capabilities, and keeps peer Bots isolated", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-e2e-self-skill-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host-state");
+    const homeDir = join(root, "user-home");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+
+    const { faux, resolver } = makeFauxResolver();
+    const fleet = new BotFleetManager(stateDir, { modelResolver: resolver });
+    const extensionSnapshots: Array<{ revision: number; skillIds: string[] }> = [];
+    const extensions = new ExtensionManager(
+      stateDir,
+      {
+        homeDir,
+        botStateDir: stateDir,
+        listBotTargets: async () => {
+          const list = await fleet.listSummaries();
+          return list.map((b) => ({
+            botId: b.id,
+            name: b.name,
+            avatarId: b.avatarId ?? null,
+            specialty: b.specialty ?? null,
+            isDefault: b.isDefault,
+            enabled: b.enabled,
+            homeDir: b.homeDir!,
+          }));
+        },
+        env: {},
+      },
+      (snap) => extensionSnapshots.push({ revision: snap.revision, skillIds: snap.skills.map((s) => s.id) }),
+    );
+
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "dev-1",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(psk),
+          label: "Phone",
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: fleet,
+      extensionManager: extensions,
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("dev-1", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor((m) => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await phone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT),
+    );
+
+    // Create dedicated test Bot `craftsman`
+    phone.send({
+      type: "host.bot.create",
+      requestId: "create-craftsman",
+      name: "Craftsman",
+      avatarId: "sprout",
+    });
+    const createRes = RelayToDeviceMessageSchema.parse(
+      await phone.waitFor((m) => m["requestId"] === "create-craftsman"),
+    );
+    if (createRes.type !== "host.bot.result") throw new Error("expected host.bot.result");
+    expect(createRes.status).toBe("applied");
+    const craftsmanRuntimeId = "orbis-bot:craftsman";
+
+    // Zero manual checkbox / zero manual installSkill needed: `skill-creator` & `skill-installer`
+    // are official built-in Orbis Bot skills automatically available on `craftsman` out of the box!
+    const initialExtSnap = await extensions.read();
+    expect(initialExtSnap.skills.find((s) => s.id === "skill-creator")).toBeUndefined();
+    expect(
+      initialExtSnap.unmanaged.find(
+        (u) => u.target === "bot:craftsman" && u.id === "skill-creator" && u.origin === "builtin",
+      ),
+    ).toBeDefined();
+
+    // Turn 1: User asks `craftsman` directly to create & self-install a new skill `pr-gate`
+    let turn1InitialSystemPrompt = "";
+    let stepAfterInstallSystemPrompt = "";
+    faux.setResponses([
+      (context) => {
+        turn1InitialSystemPrompt = context.systemPrompt ?? "";
+        return fauxAssistantMessage([
+          fauxToolCall("read_skill", { skill: "skill-creator" }),
+          fauxToolCall("read_skill", { skill: "skill-creator", file: "references/skill-spec.md" }),
+        ]);
+      },
+      fauxAssistantMessage([
+        fauxToolCall("install_skill", {
+          directory: "pr-gate",
+          markdown: [
+            "---",
+            "name: pr-gate",
+            "description: PR 合入前安全与兼容门禁核查规范",
+            "---",
+            "# PR Gate Rules",
+            "核查口令：ORBIS-GATE-7788。所有协议修改必须通过跨版本回退校验。",
+          ].join("\n"),
+          extraFiles: [{ path: "references/matrix.md", content: "v1 <-> v2 matrix required" }],
+        }),
+      ]),
+      (context) => {
+        stepAfterInstallSystemPrompt = context.systemPrompt ?? "";
+        return fauxAssistantMessage([fauxText("已按内置 skill-creator 规范创建并启用专属技能 pr-gate。")]);
+      },
+    ]);
+
+    phone.send({
+      type: "runtime.command",
+      runtimeId: craftsmanRuntimeId,
+      commandId: "cmd-craft-1",
+      command: {
+        type: "user_message",
+        messageId: "msg-craft-1",
+        text: "请结合你的 skill-creator 技能，为自己编写并安装一个名为 pr-gate 的 PR 门禁检查技能",
+      },
+    });
+    const turn1Done = await phone.waitFor(
+      (m) =>
+        m.type === "runtime.event" &&
+        m["runtimeId"] === craftsmanRuntimeId &&
+        (m["event"] as Record<string, unknown>)?.["type"] === "turn.finished",
+    );
+    expect((turn1Done["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
+
+    // Official built-in skills were present from step 1, and `prepareNextTurnWithContext` refreshed `pr-gate` mid-turn!
+    expect(turn1InitialSystemPrompt).toContain("`skill-creator`");
+    expect(turn1InitialSystemPrompt).toContain("`skill-installer`");
+    expect(stepAfterInstallSystemPrompt).toContain("`pr-gate`");
+    expect(stepAfterInstallSystemPrompt).toContain("PR 合入前安全与兼容门禁核查规范");
+
+    // Verify Desktop Extensions snapshot live-synced `pr-gate` for `bot:craftsman` while `bot:default` remains completely untouched
+    const extSnap = await extensions.read();
+    const prGateSummary = extSnap.skills.find((s) => s.id === "pr-gate")!;
+    expect(prGateSummary).toBeDefined();
+    expect(prGateSummary.targets.find((t) => t.target === "bot:craftsman")).toMatchObject({
+      enabled: true,
+      state: "synced",
+    });
+    expect(prGateSummary.targets.find((t) => t.target === "bot:default")).toMatchObject({
+      enabled: false,
+      state: "disabled",
+    });
+    const defaultMgr = await fleet.getManager("default");
+    expect(await defaultMgr.buildSystemPrompt()).not.toContain("`pr-gate`");
+    expect((await defaultMgr.readSkill("pr-gate")).ok).toBe(false);
+
+    // Sync capabilities -> `skill:pr-gate` is now advertised in slash commands for `orbis-bot:craftsman`
+    phone.send({
+      type: "runtime.command",
+      runtimeId: craftsmanRuntimeId,
+      commandId: "cmd-sync-caps",
+      command: { type: "session.sync", sessionId: craftsmanRuntimeId, syncId: "s-caps", range: "preview" },
+    });
+    const capsMsg = await phone.waitFor(
+      (m) =>
+        m.type === "runtime.event" &&
+        m["runtimeId"] === craftsmanRuntimeId &&
+        (m["event"] as Record<string, unknown>)?.["type"] === "runtime.capabilities" &&
+        (((m["event"] as Record<string, unknown>)["capabilities"] as Record<string, unknown>)?.["commands"] as Array<
+          Record<string, unknown>
+        >)?.some((c) => c["name"] === "skill:pr-gate"),
+    );
+    expect(capsMsg).toBeDefined();
+
+    // Turn 2: Explicit invocation via `slash.execute` (`skill:pr-gate`) expands SKILL.md for LLM while keeping user bubble clean
+    let capturedUserPrompt = "";
+    faux.setResponses([
+      (context) => {
+        const lastUser = [...context.messages].reverse().find((m) => m.role === "user");
+        capturedUserPrompt =
+          typeof lastUser?.content === "string"
+            ? lastUser.content
+            : (lastUser?.content as Array<{ type: string; text?: string }>)
+                ?.filter((b) => b.type === "text")
+                .map((b) => b.text ?? "")
+                .join("\n") ?? "";
+        return fauxAssistantMessage([
+          fauxToolCall("read_skill", { skill: "pr-gate", file: "references/matrix.md" }),
+        ]);
+      },
+      fauxAssistantMessage([fauxText("门禁口令 ORBIS-GATE-7788，并已确认 v1 <-> v2 兼容矩阵。")]),
+    ]);
+
+    phone.send({
+      type: "runtime.command",
+      runtimeId: craftsmanRuntimeId,
+      commandId: "cmd-slash-skill",
+      command: {
+        type: "slash.execute",
+        name: "skill:pr-gate",
+        args: "检查本次协议改动",
+        messageId: "msg-slash-1",
+      },
+    });
+    const turn2Done = await phone.waitFor(
+      (m) =>
+        m.type === "runtime.event" &&
+        m["runtimeId"] === craftsmanRuntimeId &&
+        (m["event"] as Record<string, unknown>)?.["type"] === "turn.finished" &&
+        (((m["event"] as Record<string, unknown>)?.["persistedMessages"] as Array<Record<string, unknown>>) ?? []).some(
+          (p) => p["messageId"] === "msg-slash-1",
+        ),
+    );
+    expect((turn2Done["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
+    expect(capturedUserPrompt).toContain('<skill name="pr-gate" directory="pr-gate">');
+    expect(capturedUserPrompt).toContain("ORBIS-GATE-7788");
+    expect(capturedUserPrompt).toContain("检查本次协议改动");
+
+    // Verify user chat bubble kept concise `/skill:pr-gate 检查本次协议改动` rather than raw XML dump
+    phone.send({
+      type: "runtime.command",
+      runtimeId: craftsmanRuntimeId,
+      commandId: "cmd-sync-final",
+      command: { type: "session.sync", sessionId: craftsmanRuntimeId, syncId: "s-final", range: "preview" },
+    });
+    const finalSnap = await phone.waitFor(
+      (m) =>
+        m.type === "runtime.event" &&
+        m["runtimeId"] === craftsmanRuntimeId &&
+        (m["event"] as Record<string, unknown>)?.["type"] === "session.snapshot" &&
+        (m["event"] as Record<string, unknown>)?.["syncId"] === "s-final",
+    );
+    const allEntries = ((finalSnap["event"] as Record<string, unknown>)["entries"] as Array<Record<string, unknown>>) ?? [];
+    const slashUserEntry = allEntries.find(
+      (e) => ((e["data"] as Record<string, unknown>)?.["message"] as Record<string, unknown>)?.["clientMessageId"] === "msg-slash-1",
+    );
+    expect(slashUserEntry).toBeDefined();
+    const visibleBubbleText = (
+      (((slashUserEntry!["data"] as Record<string, unknown>)["message"] as Record<string, unknown>)["content"] as Array<
+        Record<string, unknown>
+      >)[0] ?? {}
+    )["text"];
+    expect(visibleBubbleText).toBe("/skill:pr-gate 检查本次协议改动");
   });
 });

@@ -246,12 +246,17 @@ export class BotCoreEngine {
           tools: this.options.tools,
           messages: restoredMessages,
         },
-        prepareNextTurn: async () => {
+        prepareNextTurnWithContext: async (turnContext) => {
           const latestPrompt = await this.options.buildSystemPrompt();
           if (this.agent) {
             this.agent.state.systemPrompt = latestPrompt;
           }
-          return undefined;
+          return {
+            context: {
+              ...turnContext.context,
+              systemPrompt: latestPrompt,
+            },
+          };
         },
       });
 

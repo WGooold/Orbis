@@ -2560,7 +2560,10 @@ export class HostService {
       this.#unsubscribeEnablement = this.#options.agentEnablement.subscribe(snapshot => this.#applyManagedPolicy(snapshot));
     }
     if (this.#options.extensionManager) {
-      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => this.#broadcastExtensionsSnapshot(snapshot));
+      this.#unsubscribeExtensions = this.#options.extensionManager.subscribe(snapshot => {
+        this.#broadcastExtensionsSnapshot(snapshot);
+        void this.#botBackend?.refreshAllBots();
+      });
     }
     this.#attachBotManager();
     await this.#seedBotOwnedTargets().catch(() => undefined);
@@ -3369,9 +3372,10 @@ export class HostService {
       });
       return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
     });
-    const visibleTargets = new Set(targets.map(info => info.target));
+    const visibleTargets: ReadonlySet<string> = new Set(targets.map(info => info.target));
     return {
-      ...snapshot,
+      revision: snapshot.revision,
+      skillDeployMode: snapshot.skillDeployMode,
       targets,
       skills: snapshot.skills.map(skill => ({
         ...skill,
@@ -3395,6 +3399,7 @@ export class HostService {
   }
 
   #allowsExtensionTarget(deviceId: string, target: string): boolean {
+    if (target.startsWith("bot:")) return false;
     const features = this.#deviceFeatures.get(deviceId);
     if (!features) return false;
     if (target === "agy") return this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY);
@@ -3702,6 +3707,9 @@ export class HostService {
   #attachBotManager(): void {
     const manager = this.#options.botManager;
     if (!manager) return;
+    if (this.#options.extensionManager) {
+      manager.attachExtensions(this.#options.extensionManager);
+    }
     manager.attachHost({
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
