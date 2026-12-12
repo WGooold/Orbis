@@ -15,6 +15,7 @@ import type {
   ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import { BotThinkingLevelSchema, type AgentKind } from "@orbis/protocol";
+import { codexContextWindows } from "./provider-catalog.js";
 import { claudeOfficial } from "./provider-claude.js";
 import { codexOfficial } from "./provider-codex.js";
 import { providerFields, type ProviderFields } from "./provider-form.js";
@@ -354,9 +355,14 @@ interface BridgedModelEntry {
   reasoning?: boolean;
   thinkingLevelMap?: ThinkingLevelMap;
   input: ("text" | "image")[];
-  contextWindow: number;
-  maxTokens: number;
+  contextWindow: number | undefined;
+  maxTokens: number | undefined;
   compat?: Record<string, unknown>;
+}
+
+function tokenLimit(value: unknown): number | undefined {
+  const limit = typeof value === "string" ? Number(value) : value;
+  return typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0 ? limit : undefined;
 }
 
 // Pi maps are sparse overrides (null disables a level); DSH and Codex catalogs
@@ -415,12 +421,6 @@ function collectModelEntries(
     const rawInput = Array.isArray(raw?.input)
       ? raw.input.filter((x): x is "text" | "image" => x === "text" || x === "image")
       : [];
-    const contextWindow = Number(raw?.contextWindow ?? raw?.context_window) > 0
-      ? Number(raw?.contextWindow ?? raw?.context_window)
-      : 128_000;
-    const maxTokens = Number(raw?.maxTokens ?? raw?.max_tokens) > 0
-      ? Number(raw?.maxTokens ?? raw?.max_tokens)
-      : 16_384;
     const compat =
       raw?.compat && typeof raw.compat === "object" && !Array.isArray(raw.compat)
         ? (raw.compat as Record<string, unknown>)
@@ -432,8 +432,8 @@ function collectModelEntries(
       name: rawName,
       ...bridgedThinking(profile.kind, raw),
       input: rawInput.length > 0 ? rawInput : ["text", "image"],
-      contextWindow,
-      maxTokens,
+      contextWindow: tokenLimit(raw?.contextWindow ?? raw?.context_window),
+      maxTokens: tokenLimit(raw?.maxTokens ?? raw?.max_tokens),
       ...(compat ? { compat } : {}),
     });
   };
@@ -691,6 +691,20 @@ export class BotModelResolver {
         const refresh = typeof tokens?.refresh_token === "string" ? tokens.refresh_token : "";
         const accountId = typeof tokens?.account_id === "string" ? tokens.account_id.trim() : "";
         if (access) {
+          // OAuth uses the built-in provider rather than registerBridgedProfile.
+          // Like the credential, its limits must come from the first enabled profile.
+          if (preferredOrder.includes("openai-codex")) continue;
+          const provider = registry.getProvider("openai-codex");
+          const windowFor = codexContextWindows(profile.config);
+          if (provider && windowFor) {
+            const withWindow = (model: Model<Api>) => ({ ...model, contextWindow: windowFor(model.id) ?? model.contextWindow });
+            registry.setProvider({
+              ...provider,
+              getModels: () => provider.getModels().map(withWindow),
+              getAllModels: () => (provider.getAllModels?.() ?? provider.getModels()).map(model =>
+                !model.type || model.type === "chat" ? withWindow(model) : model),
+            });
+          }
           credStore.seedBridgedIfAbsent("openai-codex", {
             type: "oauth",
             access,
@@ -699,7 +713,7 @@ export class BotModelResolver {
             ...(accountId ? { accountId } : {}),
           });
           providerLabels.set("openai-codex", `Codex · ${profile.name || "ChatGPT OAuth"}`);
-          if (!preferredOrder.includes("openai-codex")) preferredOrder.push("openai-codex");
+          preferredOrder.push("openai-codex");
           continue;
         }
       }
@@ -827,9 +841,12 @@ export class BotModelResolver {
 
     const nativeProvider = kind === "codex" ? "openai" : fields.providerKey;
     const overrides = kind === "pi" && isRecord(profile.config.modelOverrides) ? profile.config.modelOverrides : {};
+    const windowFor = kind === "codex" ? codexContextWindows(profile.config) : undefined;
     const modelList: Model<Api>[] = rawEntries.map((entry) => {
       const builtin = nativeProvider ? registry.getModel(nativeProvider, entry.id) : undefined;
-      const override = bridgedThinking(kind, overrides[entry.id]);
+      const settings = overrides[entry.id];
+      const override = bridgedThinking(kind, settings);
+      const limits = isRecord(settings) ? settings : {};
       const baseMap = entry.thinkingLevelMap ?? builtin?.thinkingLevelMap;
       const thinkingLevelMap = override.thinkingLevelMap ? { ...baseMap, ...override.thinkingLevelMap } : baseMap;
       return {
@@ -843,8 +860,10 @@ export class BotModelResolver {
         ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
         input: entry.input,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: entry.contextWindow,
-        maxTokens: entry.maxTokens,
+        // As in Pi's provider composer, explicit per-model overrides win. Don't
+        // mask the actual window of an ID-only model with the custom-model defaults.
+        contextWindow: tokenLimit(limits.contextWindow) ?? entry.contextWindow ?? windowFor?.(entry.id) ?? builtin?.contextWindow ?? 256_000,
+        maxTokens: tokenLimit(limits.maxTokens) ?? entry.maxTokens ?? builtin?.maxTokens ?? 16_384,
         ...(cleanHeaders ? { headers: cleanHeaders } : {}),
         ...(entry.compat ? { compat: entry.compat as never } : {}),
       };
