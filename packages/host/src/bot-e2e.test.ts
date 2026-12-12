@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +28,8 @@ import {
 } from "@orbis/protocol";
 import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
 import { ClaudeBackend, PiBackend } from "./agent-backend.js";
+import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
+import { createBackgroundRunPower } from "./bot-power.js";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -263,6 +265,77 @@ afterEach(async () => {
 });
 
 describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
+  // BOT-SUGGEST-01: no dispatch, real local Pi catalog, persisted chat, and a late
+  // change after the Host lookup but before the native file move.
+  it("suggests from verified exchanges and archives only still-current sessions after 整理吧", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-suggest-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host"), cwd = join(root, "project"), sessionsRoot = join(root, "pi");
+    const file = (id: string, archived = false) => join(archived ? piArchiveRoot(sessionsRoot) : sessionsRoot, "group", `${id}.jsonl`);
+    await Promise.all([mkdir(stateDir), mkdir(cwd), mkdir(join(sessionsRoot, "group"), { recursive: true })]);
+    const message = (role: string, text: string) => ({ type: "message", message: { role, content: [{ type: "text", text }], stopReason: "stop" } });
+    const save = async (id: string, open = false) => {
+      const lines = [{ type: "session", version: 3, id, cwd, name: "not evidence" }, message("user", "修复并自测"),
+        message("assistant", `回归通过 ${id}`), ...(open ? [message("user", "仍有问题")] : [])];
+      await writeFile(file(id), lines.map(x => JSON.stringify(x)).join("\n") + "\n");
+    };
+    for (const id of ["done", "changed", "unfinished"]) {
+      await save(id, id === "unfinished");
+      const previous = Date.now() / 1000 - 86_400;
+      await utimes(file(id), previous, previous);
+    }
+    const { faux, resolver } = makeFauxResolver();
+    const start = vi.spyOn(BotBackgroundScheduler.prototype, "start").mockImplementation(() => undefined);
+    const bot = new BotManager(stateDir, { modelResolver: resolver, power: createBackgroundRunPower({ platform: "linux" }) });
+    await bot.configure({ projectDirs: [cwd], lookAroundEnabled: true, autoTidyUp: false });
+    const native = PiBackend.prototype.setArchived;
+    const archive = vi.spyOn(PiBackend.prototype, "setArchived").mockImplementation(async function (this: PiBackend, id, archived, guard) {
+      if (id === "changed") await save(id, true);
+      return native.call(this, id, archived, guard);
+    });
+    const activate = vi.spyOn(PiBackend.prototype, "activate");
+    try {
+      activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot,
+        openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot });
+      await activeHost.start();
+      let scan = "", context = "", detail = "", result = "";
+      const say = (text: string) => fauxAssistantMessage([fauxText(text)]);
+      const target = (sessionId: string) => ({ agentKind: "pi", sessionId });
+      faux.setResponses([ctx => { scan = JSON.stringify(ctx.messages); return say('{"kind":"archive","indexes":[0,1]}'); }]);
+      await (start.mock.instances[0] as BotBackgroundScheduler).tick();
+      expect(scan).toContain("回归通过 done");
+      expect(scan).not.toContain("unfinished");
+      expect(bot.userNotices()).toMatchObject([{ kind: "suggestion", text: expect.stringContaining("2 个会话") }]);
+      expect(archive).not.toHaveBeenCalled();
+      faux.setResponses([ctx => {
+        context = getCurrentSystemPrompt(ctx.messages);
+        return fauxAssistantMessage([fauxToolCall("read_session", target("done"))]);
+      }, ctx => {
+        detail = JSON.stringify(ctx.messages.at(-1));
+        return fauxAssistantMessage([fauxToolCall("set_sessions_archived", {
+          archived: true, sessions: ["done", "changed", "unfinished"].map(target),
+        })]);
+      }, say('{"action":"archive","keepDays":0}'), ctx => {
+        result = JSON.stringify(ctx.messages.at(-1));
+        return say("已归档 1 个，另 2 个保留");
+      }]);
+      await bot.open({ prompt: "整理吧" });
+      await vi.waitFor(() => expect(result).toContain("changed"), { timeout: 3000 });
+      expect(context).toContain("2 个会话");
+      expect(detail).toContain("回归通过 done");
+      expect(result).toContain("提议后会话已变化");
+      expect(result).toContain("超出确认范围");
+      expect(await readFile(file("done", true), "utf8")).toContain("回归通过 done");
+      for (const id of ["changed", "unfinished"]) expect(await readFile(file(id), "utf8")).toContain("仍有问题");
+      expect(activate).not.toHaveBeenCalled();
+    } finally {
+      start.mockRestore();
+      archive.mockRestore();
+      activate.mockRestore();
+      await bot.dispose();
+    }
+  });
+
   // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
   it("archives and restores ordinary sessions by exact identity with per-item confirmation and no launch", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-archive-"));
@@ -313,12 +386,15 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     });
     const invoke = async (name: string, args: Parameters<typeof fauxToolCall>[1]) => {
       let result: unknown;
-      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+      const archive = name === "set_sessions_archived";
+      const action = args.archived ? "archive" : "restore";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]),
+        ...(archive ? [fauxAssistantMessage([fauxText(JSON.stringify({ action }))])] : []), context => {
         const last = context.messages.at(-1);
         if (last?.role === "toolResult" && last.content[0]?.type === "text") result = JSON.parse(last.content[0].text);
         return fauxAssistantMessage([fauxText("ok")]);
       }]);
-      await bot.open({ prompt: name });
+      await bot.open({ prompt: archive ? `${action} these sessions` : name });
       await vi.waitFor(() => expect(result).toBeDefined(), { timeout: 3000 });
       return result;
     };
@@ -401,7 +477,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return native.call(this, id, archived, guard);
       });
       let result = "";
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("set_sessions_archived", { archived: true, sessions: [target] })]), context => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("set_sessions_archived", { archived: true, sessions: [target] })]),
+        fauxAssistantMessage([fauxText('{"action":"archive"}')]), context => {
         result = JSON.stringify(context.messages.at(-1));
         return fauxAssistantMessage([fauxText("ok")]);
       }]);

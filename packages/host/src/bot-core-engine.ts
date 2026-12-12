@@ -197,6 +197,19 @@ export class BotCoreEngine {
       answer?.type === "text" && answer.text.trim() === "ALLOW_ONCE";
   }
 
+  /** One isolated, tool-free decision. Never persist these inputs in chat or memory. */
+  async reviewJson(systemPrompt: string, data: unknown, signal: AbortSignal): Promise<unknown> {
+    const resolved = await this.options.modelResolver.resolve(this.effectivePreferredModelId());
+    if (!resolved.ready || signal.aborted) return;
+    const result = await resolved.models.streamSimple(resolved.model, {
+      systemPrompt, tools: [],
+      messages: [{ role: "user", content: JSON.stringify(data), timestamp: Date.now() }],
+    }, { signal, maxTokens: 512 }).result();
+    if (signal.aborted || result.stopReason !== "stop" || result.content.some(c => c.type === "toolCall")) return;
+    const text = result.content.map(c => c.type === "text" ? c.text : "").join("");
+    try { return JSON.parse(text); } catch { return; }
+  }
+
   /** Only the explicitly enabled memory maintenance schedule can use these tools. */
   async tidyMemory(signal: AbortSignal): Promise<boolean> {
     const resolved = await this.options.modelResolver.resolve(this.effectivePreferredModelId());

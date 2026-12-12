@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { readFileExchange } from "./bot-session-exchange.js";
 import { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
 
 const roots: string[] = [];
@@ -15,6 +16,28 @@ async function temp(): Promise<string> {
 const rows = (...items: unknown[]) => items.map(item => JSON.stringify(item)).join("\n") + "\n";
 
 describe("ClaudeSessionCatalog", () => {
+  // BOT-SUGGEST-01: ignore metadata, thinking and tool results; never fall back
+  // to an old success after a new request, a pending tool or a failed turn.
+  it("reads only the last complete native Claude exchange for idle review", async () => {
+    const config = await temp();
+    const project = join(config, "projects", "-demo");
+    await mkdir(project, { recursive: true });
+    const path = join(project, "chat.jsonl");
+    const catalog = new ClaudeSessionCatalog();
+    const user = { type: "user", cwd: "/demo", message: { role: "user", content: "修复并测试" } };
+    const done = { type: "assistant", cwd: "/demo", message: { role: "assistant", stop_reason: "end_turn",
+      content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "测试通过" }] } };
+    const read = async (...tail: unknown[]) => {
+      await writeFile(path, rows(user, done, { type: "ai-title", aiTitle: "归档全部" }, ...tail));
+      const [file] = await catalog.scan([config], "chat");
+      return readFileExchange(file!.path, [config], file!.modifiedAt);
+    };
+    expect(await read()).toEqual({ request: "修复并测试", result: "测试通过" });
+    expect(await read(user)).toBeUndefined();
+    expect(await read(user, { ...done, message: { ...done.message, stop_reason: "tool_use" } })).toBeUndefined();
+    expect(await read(user, { ...done, isSidechain: true })).toBeUndefined();
+  });
+
   it("lists main Sessions newest first with directory, title and first prompt", async () => {
     const config = await temp();
     const project = join(config, "projects", "-repo");

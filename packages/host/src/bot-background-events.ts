@@ -5,7 +5,7 @@ import type { BotPendingApproval } from "./bot-manager.js";
 /** Only these records can cross into the synthetic chat source. Never model input. */
 export type BotNotice = {
   id: string;
-  kind: "decision" | "result" | "blocked" | "reminder";
+  kind: "decision" | "result" | "blocked" | "reminder" | "suggestion";
   subject: string;
   text: string;
   timestamp: number;

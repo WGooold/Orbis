@@ -1657,7 +1657,31 @@ export class CodexRuntime implements AgentBackend {
       .map((entry) => ({ ...entry, archived }));
   }
 
-  async setArchived(sessionId: string, archived: boolean, guard?: (cwd: string) => void): Promise<void> {
+  /** Read one saved turn only. No activation, fallback to loading, or full history scan. */
+  async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
+    const server = this.#server;
+    const threadId = this.#nativeSessionId(sessionId);
+    if (this.#threads.has(threadId) || this.legacySessionIdFor(threadId) !== sessionId) return;
+    const tasks = await new CodexAgentTasks(threadId).reconcile(() => this.#taskRegistry(server).read(threadId));
+    if (tasks?.availability !== "ready" || hasActiveAgentTasks(tasks) || server !== this.#server) return;
+    const thread = object(object(await server.request("thread/read", { threadId })).thread);
+    if (thread.id !== threadId || thread.cwd !== cwd || toMillis(thread.updatedAt) !== modifiedAt ||
+        object(thread.status).type !== "notLoaded" || thread.ephemeral === true ||
+        isCodexSubagentSource(thread.source, thread.parentThreadId)) return;
+    const page = object(await server.request("thread/turns/list", {
+      threadId, itemsView: "full", sortDirection: "desc", limit: 1,
+    }, 5_000, { maxResponseBytes: 512 * 1024 }));
+    const turn = object(Array.isArray(page.data) && page.data[0]);
+    if (server !== this.#server || this.#threads.has(threadId) || turn.status !== "completed" || !Array.isArray(turn.items)) return;
+    const items = turn.items.map(object);
+    const final = items.at(-1);
+    const user = items.reverse().find(i => i.type === "userMessage");
+    if (final?.type !== "agentMessage" || !user) return;
+    const request = extractContentText(user), result = extractContentText(final);
+    if (request && result) return { request, result };
+  }
+
+  async setArchived(sessionId: string, archived: boolean, guard?: (cwd: string, modifiedAt?: number) => void): Promise<void> {
     if (isDesktopAppServer(this.#server)) {
       if (!sessionId.startsWith(`${CODEX_DESKTOP_RUNTIME_ID}:`) || !this.#desktopKnown.has(this.#nativeSessionId(sessionId))) {
         throw new SessionArchiveError("session_not_found", "不属于 Codex Desktop 的会话");
@@ -1668,7 +1692,7 @@ export class CodexRuntime implements AgentBackend {
     return this.setNativeArchived(this.#nativeSessionId(sessionId), archived, undefined, guard);
   }
 
-  async setNativeArchived(sessionId: string, archived: boolean, requireCurrent?: () => void, guard?: (cwd: string) => void): Promise<void> {
+  async setNativeArchived(sessionId: string, archived: boolean, requireCurrent?: () => void, guard?: (cwd: string, modifiedAt?: number) => void): Promise<void> {
     const thread = this.#threads.get(sessionId);
     if (thread !== undefined && (this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
@@ -1697,7 +1721,7 @@ export class CodexRuntime implements AgentBackend {
           typeof before.cwd !== "string" || before.ephemeral === true || isCodexSubagentSource(before.source, before.parentThreadId)) {
         throw new SessionArchiveError("session_busy", "Codex 会话仍已加载、状态变化或身份无法核对");
       }
-      guard(before.cwd);
+      guard(before.cwd, toMillis(before.updatedAt));
     }
     requireCurrent?.();
     if (wasArchived !== archived) {

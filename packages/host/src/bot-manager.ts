@@ -42,6 +42,11 @@ import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from 
 import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
 import { WorkerProgress, WORKER_WAIT_HINT } from "./bot-worker-progress.js";
 import { approvalKey, BotBackgroundQueue, eligibleApproval, eventKey, recordActivity, type BotNotice } from "./bot-background-events.js";
+import {
+  allowedArchive, archiveIntentPrompt, changedSessions, exchangeKey, proposalId, restoreSuggestions, selectSuggestion, suggestionContext,
+  suggestionKey, suggestionPrompt, suggestionText, type Candidate, type SessionExchange, type SessionVersion,
+  type Suggestion, type SuggestionState,
+} from "./bot-suggestions.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import {
   BOT_BUILTIN_SKILLS,
@@ -162,6 +167,7 @@ export class BotWorkerStartupError extends BotError {
 type PersistedBotLedger = {
   version: 2;
   notices?: BotNotice[];
+  suggestions?: SuggestionState;
   // Durable hand-off between terminal receipt and notification / dependent launch.
   settling?: string;
   revision: number;
@@ -321,8 +327,10 @@ export type BotHostCallbacks = {
   dispatchableAgents?: () => readonly AgentKind[];
   listSessions: () => Promise<readonly BotSessionSummary[]>;
   deliverySessions?: () => Promise<readonly BotSessionSummary[]>;
-  listCatalogSessions?: () => Promise<readonly BotHistorySessionRecord[]>;
-  setSessionArchived?: (target: BotSessionTarget, archived: boolean, inScope: (cwd: string) => boolean) => Promise<BotArchiveOutcome>;
+  hostIdle?: () => boolean;
+  readExchange?: (session: SessionVersion) => Promise<SessionExchange | undefined>;
+  listCatalogSessions?: (ordinaryOnly?: boolean) => Promise<readonly BotHistorySessionRecord[]>;
+  setSessionArchived?: (target: BotSessionTarget, archived: boolean, inScope: (cwd: string) => boolean, expected?: SessionVersion) => Promise<BotArchiveOutcome>;
   listKnownDirectories?: () => Promise<readonly string[]>;
   activateSession: (params: {
     target:
@@ -459,7 +467,10 @@ export class BotManager {
   #sawRunning = new WeakSet<BotDispatchItem>();
   #disposed = false;
   #lastOwnerPrompt: string | undefined;
-  readonly #ownerTurn = new AsyncLocalStorage<{ text: string; epoch: string }>();
+  #conversation = 0;
+  readonly #ownerTurn = new AsyncLocalStorage<{
+    text: string; epoch: string; at: number; conversation: number; proposal?: Suggestion; intent?: Promise<unknown>;
+  }>();
   #cascade: Promise<unknown> = Promise.resolve();
   readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #waitTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -500,6 +511,14 @@ export class BotManager {
     this.#historyService = new BotHistoryService({
       listSessions: () => this.#collectHistorySessionRecords(),
       readSessionTranscript: async (session, maxMessages) => {
+        const cb = this.#callbacks;
+        if (!session.runtimeId && cb?.readExchange && this.#ownerTurn.getStore()?.proposal?.sessions.some(s =>
+          suggestionKey(s) === suggestionKey(session))) {
+          const current = await this.#ordinarySessions(await this.#loadLedger(), cb);
+          if (!current.some(s => suggestionKey(s) === suggestionKey(session))) return [];
+          const exchange = await cb.readExchange(session).catch(() => undefined);
+          return exchange ? [{ role: "user", text: exchange.request }, { role: "assistant", text: exchange.result }] : [];
+        }
         if (!session.runtimeId || !this.#callbacks?.readSessionOutput) return [];
         const out = await this.#callbacks
           .readSessionOutput({
@@ -1035,11 +1054,30 @@ export class BotManager {
   // Only genuine user turns may originate a grant. Peer prompts, scheduler
   // wakes, approval callbacks and tool output never inherit the last user text.
   async promptFromBackground(...args: Parameters<BotCoreEngine["prompt"]>) {
+    this.#conversation++;
+    await this.#takeSuggestion(await this.#loadLedger());
     return this.#ownerTurn.exit(() => this.#coreEngine.prompt(...args));
   }
 
+  // Consume even on refusal, topic change or interruption. Serialize with a
+  // scan still publishing its ledger write. Only an adjacent owner turn gets it.
+  #takeSuggestion(ledger: PersistedBotLedger, ownerAt?: number) {
+    return this.#queueLedgerWrite(async () => {
+      const state = ledger.suggestions;
+      if (!state?.pending) return;
+      const pending = state.pending;
+      const last = ledger.notices?.at(-1);
+      await this.#commitLedger(ledger, { suggestions: { seen: state.seen } });
+      if (ownerAt !== undefined && ledger.enabled && ledger.lookAroundEnabled &&
+          last?.id === proposalId(this.#botId, pending) && last.timestamp <= ownerAt) return pending;
+    });
+  }
+
   async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>) {
+    const conversation = ++this.#conversation;
+    const at = Date.now();
     const ledger = await this.#loadLedger();
+    const proposal = await this.#takeSuggestion(ledger, at);
     // An unqualified stop revokes this generation, including launches still
     // awaiting a runtime ID. A named stop must not affect unrelated work.
     const ids = stopScope(text);
@@ -1086,7 +1124,7 @@ export class BotManager {
       const notified = this.#callbacks?.publishBotNotice && latest !== previous && latest?.subject === followUp;
       return { ok: true, outcome: "completed" as const, text: notified ? "" : message };
     }
-    return this.#ownerTurn.run({ text, epoch: ledger.decisionEpoch }, () => this.#coreEngine.prompt(...args));
+    return this.#ownerTurn.run({ text, epoch: ledger.decisionEpoch, conversation, at, ...(proposal ? { proposal } : {}) }, () => this.#coreEngine.prompt(...args));
   }
 
   async drainPendingNotices(): Promise<void> {
@@ -1253,7 +1291,9 @@ export class BotManager {
       .filter((line) => line.trim().length > 0).length;
     const hasPendingItems = ledger.items.some((i) => i.status === "running" || i.status === "needs_you");
     const hasActionableLookAroundSignals =
-      hasPendingItems || internal.queuedDispatches.length > 0 || internal.waits.length > 0;
+      hasPendingItems || internal.queuedDispatches.length > 0 || internal.waits.length > 0 ||
+      Boolean(botIdle && ledger.lookAroundEnabled && this.#callbacks?.listCatalogSessions && this.#callbacks.readExchange && !ledger.suggestions?.pending &&
+        (this.#callbacks.hostIdle?.() ?? true));
     return {
       enabled: ledger.enabled,
       autoTidyUp: ledger.autoTidyUp,
@@ -1275,7 +1315,92 @@ export class BotManager {
 
   async #runScheduledLookAround(): Promise<boolean> {
     await this.#recoverEvents();
+    // Optional help must not count a missing model or a partial catalog as a
+    // failure of the existing work recovery schedule.
+    await this.#suggest().catch(() => undefined);
     return true;
+  }
+
+  async #suggest(): Promise<void> {
+    const cb = this.#callbacks;
+    if (!cb?.listCatalogSessions || !cb.readExchange) return;
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    if (internal.waits.length || internal.queuedDispatches.length) return;
+    const conversation = this.#conversation, power = this.#power.epoch(), revision = ledger.revision;
+    const current = () => !this.#disposed && cb === this.#callbacks && ledger.enabled && ledger.lookAroundEnabled &&
+      !ledger.suggestions?.pending && conversation === this.#conversation && revision === ledger.revision &&
+      this.#foremanStatus(ledger) === "idle" && (cb.hostIdle?.() ?? true) && power === this.#power.epoch() && this.#power.settled();
+    if (!current() || ledger.items.some(i => i.status === "running" || i.status === "needs_you")) return;
+    const seen = ledger.suggestions?.seen ?? [];
+    const changes = changedSessions(await this.#ordinarySessions(ledger, cb), seen);
+    if (!changes.length || !current()) return;
+    const observed = changes.map(suggestionKey);
+    const candidates: Candidate[] = [];
+    const evidence: (SessionExchange & { index: number; project: string; agent: AgentKind })[] = [];
+    for (const session of changes) {
+      if (!current()) return;
+      const exchange = await cb.readExchange(session).catch(() => undefined);
+      // Never truncate away a caveat, remaining task or a condition on delivery.
+      if (!exchange?.request.trim() || !exchange.result.trim() || exchange.request.length + exchange.result.length > 2400) continue;
+      // Renaming a chat or touching its file isn't a new reason to ask.
+      const key = exchangeKey(exchange);
+      const content = eventKey(session.agentKind, session.sessionId, session.cwd, key);
+      observed.push(content);
+      if (seen.includes(content)) continue;
+      evidence.push({ index: candidates.length, project: session.cwd, agent: session.agentKind,
+        request: exchange.request, result: exchange.result });
+      candidates.push({ ...session, exchangeKey: key });
+    }
+    let pending: Suggestion | undefined;
+    if (candidates.length && current()) {
+      const chat = (await this.#coreEngine.readPersistedTranscript()).slice(-6).map(m => ({ role: m.role, text: m.text.slice(-480) }));
+      if (!current()) return;
+      const answer = await this.#background.run(signal => this.#coreEngine.reviewJson(suggestionPrompt, { chat, evidence }, signal), this.#backgroundTimeoutMs);
+      pending = selectSuggestion(answer, candidates);
+      if (pending && current()) {
+        const fresh = new Set((await this.#ordinarySessions(ledger, cb)).map(suggestionKey));
+        if (pending.sessions.some(s => !fresh.has(suggestionKey(s)))) pending = undefined;
+      }
+    }
+    const next = { seen: [...seen.filter(k => !observed.includes(k)), ...observed].slice(-256) };
+    await this.#queueLedgerWrite(async () => {
+      if (!current()) return;
+      if (!pending) return this.#commitLedger(ledger, { suggestions: next });
+      const notice: BotNotice = { id: proposalId(this.#botId, pending), kind: "suggestion", subject: pending.kind,
+        text: suggestionText(pending), timestamp: Date.now() };
+      const notices = [...(ledger.notices ?? []), notice].slice(-MAX_PENDING_NOTICES);
+      await this.#commitLedger(ledger, { suggestions: { ...next, pending }, notices });
+      if (conversation !== this.#conversation || this.#disposed || cb !== this.#callbacks || !ledger.lookAroundEnabled ||
+          this.#foremanStatus(ledger) !== "idle" || !(cb.hostIdle?.() ?? true) || power !== this.#power.epoch()) {
+        await this.#commitLedger(ledger, { suggestions: next, notices: ledger.notices?.filter(n => n.id !== notice.id) ?? [] });
+        return;
+      }
+      cb.publishBotNotice?.(this.#botId, notice);
+    });
+  }
+
+  // Unlike search_history, this path needs neither repository discovery nor
+  // live titles and synthetic timestamps. The Host also excludes fleet targets.
+  async #ordinarySessions(ledger: PersistedBotLedger, cb: BotHostCallbacks) {
+    const [catalog, live, protectedTargets] = await Promise.all([
+      cb.listCatalogSessions!(true), (cb.deliverySessions ?? cb.listSessions)(), this.ownedTargetSet(true),
+    ]);
+    const excluded = new Set([...protectedTargets.sessionIds, ...protectedTargets.runtimeIds, ...live.map(s => s.sessionId)]);
+    const ordinary = catalog.filter(s => (s.agentKind === "pi" || s.agentKind === "claude" || isCodexKind(s.agentKind)) &&
+      s.archived === false && !s.online && !s.runtimeId && s.status === "idle" &&
+      !isBotRuntimeId(s.sessionId) && !excluded.has(s.sessionId) && isAbsolute(s.cwd) && !this.#isInsideBotHome(s.cwd));
+    // Resolve each distinct directory asynchronously, not synchronously per catalog
+    // row. For unsolicited help stick to explicit projects, not derived worktrees.
+    const canonical = (dir: string) => realpath(dir).catch(() => undefined);
+    const roots = await Promise.all((ledger.projectDirs ?? []).map(canonical));
+    const home = await canonical(this.#homeDir);
+    const permitted = new Set<string>();
+    await Promise.all([...new Set(ordinary.map(s => s.cwd))].map(async dir => {
+      const cwd = await canonical(dir);
+      if (!cwd || (home && (cwd === home || cwd.startsWith(home + sep)))) return;
+      if (!roots.length || roots.some(root => root && (cwd === root || cwd.startsWith(root.endsWith(sep) ? root : root + sep)))) permitted.add(dir);
+    }));
+    return ordinary.filter(s => permitted.has(s.cwd));
   }
 
   async #recordBackgroundOutcome(
@@ -1429,6 +1554,7 @@ export class BotManager {
         sessionId: canonicalId,
         runtimeId: canonicalId,
         ...(typeof raw.settling === "string" ? { settling: raw.settling } : {}),
+        suggestions: restoreSuggestions(raw.suggestions),
         notices: Array.isArray(raw.notices) ? raw.notices.slice(-MAX_PENDING_NOTICES) : [],
         items: Array.isArray(raw.items) ? raw.items as BotDispatchItem[] : [],
         modelId:
@@ -1807,6 +1933,7 @@ export class BotManager {
     ]);
     const cb = this.#callbacks;
     const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const proposal = this.#ownerTurn.getStore()?.proposal;
     return buildBotForemanSystemPrompt({
       botId: this.#botId,
       name: ledger.name,
@@ -1833,7 +1960,7 @@ export class BotManager {
       queuedCount: internal.queuedDispatches.length,
       waitsCount: internal.waits.length,
       peerBots: peers,
-    });
+    }) + (proposal ? suggestionContext(proposal) : "");
   }
 
   async #collectHistorySessionRecords(): Promise<BotHistorySessionRecord[]> {
@@ -1967,11 +2094,25 @@ export class BotManager {
         const ledger = await this.#loadLedger();
         await this.#ledgerTail;
         const dirs = ledger.projectDirs;
+        const turn = this.#ownerTurn.getStore();
+        const valid = () => turn?.conversation === this.#conversation && (!turn.proposal || ledger.lookAroundEnabled);
+        if (turn && valid()) {
+          turn.intent ??= this.#background.run(signal => this.#coreEngine.reviewJson(archiveIntentPrompt,
+            { proposal: turn.proposal?.kind ?? null, reply: turn.text }, signal), this.#backgroundTimeoutMs);
+        }
+        const allowed = turn && allowedArchive(await turn.intent, turn.proposal, turn.at, archived);
+        // One discovery snapshot per batch. The Host still revalidates each
+        // identity, scope, native version and runtime inside its own write lane.
+        const available = cb?.listCatalogSessions && Array.isArray(allowed) && allowed.length && valid()
+          ? await this.#ordinarySessions(ledger, cb).catch(() => []) : [];
         const results = [];
         for (const target of sessions) {
           const { agentKind, sessionId } = target ?? {};
+          const expected = Array.isArray(allowed) ? allowed.find(s => s.agentKind === agentKind && s.sessionId === sessionId) : undefined;
           let outcome: BotArchiveOutcome;
-          if (!AgentKindSchema.safeParse(agentKind).success || typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 256) {
+          if (!valid() || (allowed !== true && !expected)) {
+            outcome = { status: "skipped", reason: "本轮未获用户委托或超出确认范围" };
+          } else if (!AgentKindSchema.safeParse(agentKind).success || typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 256) {
             outcome = { status: "skipped", reason: "缺少明确的 agentKind 和 sessionId" };
           } else if (!cb?.setSessionArchived || this.#disposed || this.#callbacks !== cb || !ledger.enabled || dirs !== ledger.projectDirs) {
             outcome = { status: "skipped", reason: "归档能力不可用或 Bot 权限已变化" };
@@ -1979,10 +2120,17 @@ export class BotManager {
             // The Host supplies the native cwd inside the session lane, never a tool argument.
             const tail = this.#ledgerTail;
             await tail;
-            const inScope = (cwd: string) => !this.#disposed && this.#callbacks === cb && ledger.enabled &&
+            const inScope = (cwd: string) => valid() && !this.#disposed && this.#callbacks === cb && ledger.enabled &&
               dirs === ledger.projectDirs && tail === this.#ledgerTail && this.#isPathWithinProjectScope(cwd, ledger);
             try {
-              outcome = await cb.setSessionArchived({ agentKind, sessionId }, archived, inScope);
+              // Modification times alone can alias two turns (e.g. Unix seconds).
+              const current = expected && available.find(s => suggestionKey(s) === suggestionKey(expected));
+              const exchange = current && await cb.readExchange?.(current).catch(() => undefined);
+              if (expected && (!exchange || exchangeKey(exchange) !== expected.exchangeKey || !inScope(expected.cwd))) {
+                outcome = { status: "skipped", reason: "会话已变化或无法核实，已保留" };
+              } else {
+                outcome = await cb.setSessionArchived({ agentKind, sessionId }, archived, inScope, expected);
+              }
             } catch {
               outcome = { status: "failed", reason: "归档请求异常，结果未确认，请重新检索" };
             }
@@ -3551,6 +3699,10 @@ export class BotManager {
     }
     if (!changed && !nextDirs) return { status: "unchanged" };
     if (nextDirs) changes.projectDirs = nextDirs;
+    if (nextDirs || changes.enabled === false || changes.lookAroundEnabled === false) {
+      this.#conversation++;
+      if (ledger.suggestions) changes.suggestions = { seen: ledger.suggestions.seen };
+    }
     if (nextDirs || changes.worktreeRoot !== undefined || changes.enabled === false ||
         (changes.decisionMode === "manual" && ledger.decisionMode !== "manual")) {
       for (const meta of Object.values(internal.itemMeta)) {
@@ -3591,6 +3743,8 @@ export class BotManager {
 
   async resetSession(): Promise<{ status: HostBotResultStatus; snapshot: HostBotSnapshot }> {
     const ledger = await this.#loadLedger();
+    this.#conversation++;
+    if (ledger.suggestions) delete ledger.suggestions.pending;
     ledger.notices = [];
     this.#lastOwnerPrompt = undefined;
     if (this.#callbacks?.resetForemanSession) {
@@ -4634,11 +4788,17 @@ export class BotManager {
 
   async #publish(ledger: PersistedBotLedger, kind: BotNotice["kind"], subject: string, key: string, text: string) {
     const id = eventKey(this.#botId, kind, subject, key);
-    if (this.#disposed || !ledger.enabled || ledger.notices?.some(n => n.id === id)) return;
-    const notice = { id, kind, subject, text, timestamp: Date.now() };
-    ledger.notices = [...(ledger.notices ?? []), notice].slice(-MAX_PENDING_NOTICES);
-    await this.#saveLedger(ledger);
-    this.#callbacks?.publishBotNotice?.(this.#botId, notice);
+    // Serialize with suggestion publication: neither notice may replace a
+    // concurrent one. A newer visible event also ends the reply context.
+    await this.#queueLedgerWrite(async () => {
+      if (this.#disposed || !ledger.enabled || ledger.notices?.some(n => n.id === id)) return;
+      const notice = { id, kind, subject, text, timestamp: Date.now() };
+      const notices = [...(ledger.notices ?? []), notice].slice(-MAX_PENDING_NOTICES);
+      await this.#commitLedger(ledger, { notices,
+        ...(ledger.suggestions?.pending ? { suggestions: { seen: ledger.suggestions.seen } } : {}),
+      });
+      this.#callbacks?.publishBotNotice?.(this.#botId, notice);
+    });
   }
 
   async #groupNotice(ledger: PersistedBotLedger, group: BotCollabGroup) {
