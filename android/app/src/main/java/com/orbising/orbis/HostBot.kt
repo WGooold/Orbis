@@ -118,6 +118,7 @@ data class BotDispatchItemUi(
     val pipelineGroupId: String? = null,
     val round: Int = 1,
     val worktreeCleaned: Boolean = false,
+    val activityLog: List<String> = emptyList(),
     val activitySummary: String? = null,
     val changedFilesCount: Int? = null,
     val diffAdditions: Int? = null,
@@ -150,6 +151,7 @@ data class BotCollabNodeUi(
     val branch: String? = null,
     val cwd: String? = null,
     val round: Int = 1,
+    val activityLog: List<String> = emptyList(),
     val activitySummary: String? = null,
     val summary: String? = null,
     val diffAdditions: Int? = null,
@@ -383,6 +385,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
             pipelineGroupId = row["pipelineGroupId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             round = row["round"]?.jsonPrimitive?.intOrNull ?: 1,
             worktreeCleaned = row["worktreeCleaned"]?.jsonPrimitive?.booleanOrNull ?: false,
+            activityLog = parseBotActivity(row),
             activitySummary = row["activitySummary"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             changedFilesCount = row["changedFilesCount"]?.jsonPrimitive?.intOrNull,
             diffAdditions = row["diffAdditions"]?.jsonPrimitive?.intOrNull,
@@ -1102,3 +1105,8 @@ internal fun formatBotProjectScope(dirs: List<String>): String? {
     if (cleaned.size == 2) return "${botPathBasename(cleaned[0])} · ${botPathBasename(cleaned[1])}"
     return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), cleaned.size.toString())
 }
+
+internal fun parseBotActivity(row: JsonObject): List<String> =
+    (row["activityLog"] as? JsonArray)?.takeLast(12)?.mapNotNull {
+        (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.contentOrNull
+    }.orEmpty()

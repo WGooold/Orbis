@@ -147,7 +147,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     manager.dispose();
   });
 
-  it("dispatches isolated git worktree workers, steers rework, and wakes Pi Core foreman on worker-ask & worker-done", async () => {
+  it("dispatches isolated git worktree workers, routes worker questions and completion without a foreman turn", async () => {
     const root = await makeTempDir("orbis-bot-v2-dispatch-");
     const stateDir = join(root, "state");
     const repoDir = join(root, "repo");
@@ -237,18 +237,6 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     });
     expect(badTokenAsk.ok).toBe(false);
 
-    // Valid worker-ask wakes Pi Core foreman, which answers via send_to_worker
-    faux.setResponses([
-      fauxAssistantMessage([
-        fauxToolCall("send_to_worker", {
-          itemId: item.id,
-          message: "统一限制为单行省略并保留完整间距",
-          rework: true,
-        }),
-      ]),
-      fauxAssistantMessage([fauxText("已直接答复子会话按单行省略推进。")]),
-    ]);
-
     const askRes = await manager.handleLoopbackRpc({
       action: "worker-ask",
       flags: {
@@ -260,19 +248,20 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     });
     expect(askRes.ok).toBe(true);
 
-    const afterReplySnap = await manager.read();
-    expect(afterReplySnap.items[0]!.status).toBe("running");
-    expect(afterReplySnap.items[0]!.round).toBe(2);
-    expect(promptsSent.at(-1)?.text).toContain("统一限制为单行省略");
-
-    // Worker finishes via worker-done -> wakes Pi Core foreman & auto-releases idle worker runtime
-    faux.setResponses([fauxAssistantMessage([fauxText("卡片副标题溢出已修复并通过测试。")])]);
+    const question = (await manager.read()).items[0]!.pendingAction!;
+    expect(question.kind).toBe("select");
+    expect(manager.userNotices().map(n => n.kind)).toEqual(["decision"]);
+    await manager.respondPendingAction({ itemId: item.id, actionRequestId: question.requestId, decision: "select", optionId: "单行省略" });
+    expect(promptsSent.at(-1)?.text).toContain("单行省略");
+    const nextToken = /--token\s+([0-9a-f]+)/.exec(promptsSent.at(-1)!.text)![1]!;
+    expect(nextToken).not.toBe(workerToken);
+    expect((await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: item.id, token: workerToken, summary: "late" } })).ok).toBe(false);
     statuses.set(item.runtimeId!, "idle");
     const doneRes = await manager.handleLoopbackRpc({
       action: "worker-done",
       flags: {
         item: item.id,
-        token: workerToken,
+        token: nextToken,
         outcome: "succeeded",
         summary: "限制单行省略并补充宽度断言",
       },
@@ -294,6 +283,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await initGitRepo(repoDir);
 
     const { faux, resolver } = makeFauxResolver();
+    let launchToken = "";
     const approvals: BotPendingApproval[] = [];
     const responded: Array<{ decision: string; reason: string }> = [];
     let seq = 0;
@@ -302,7 +292,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     manager.attachHost({
       availableAgents: () => ["codex", "claude"],
       listSessions: async () => [],
-      activateSession: async ({ target }) => {
+      activateSession: async ({ target, prompt }) => {
+        launchToken = /--token\s+([0-9a-f]+)/.exec(prompt ?? "")?.[1] ?? "";
         seq += 1;
         return { agentKind: target.agentKind, sessionId: `s-${seq}`, runtimeId: `${target.agentKind}:rt-${seq}` };
       },
@@ -372,7 +363,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await manager.open({ prompt: "尝试自动批准" });
     expect(responded).toHaveLength(0);
 
-    // Enable allowApprovalDelegation -> approve_once succeeds
+    // Enabling the switch does not authorize an ambiguous command via main chat.
     await manager.configure({ allowApprovalDelegation: true });
     faux.setResponses([
       fauxAssistantMessage([
@@ -386,6 +377,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       fauxAssistantMessage([fauxText("已自动批准单测执行。")]),
     ]);
     await manager.open({ prompt: "现在批准单测" });
+    expect(responded).toHaveLength(0);
+    await manager.respondPendingAction({ itemId: stepA.id, actionRequestId: actReqId, decision: "approve_once" });
     expect(responded).toHaveLength(1);
     expect(responded[0]!.decision).toBe("approve");
 
@@ -393,7 +386,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     faux.setResponses([fauxAssistantMessage([fauxText("Step A 已完成，Step B 已自动接力启动。")])]);
     await manager.handleLoopbackRpc({
       action: "worker-done",
-      flags: { item: stepA.id, outcome: "succeeded", summary: "协议层通过测试" },
+      flags: { item: stepA.id, token: launchToken, outcome: "succeeded", summary: "协议层通过测试" },
     });
     const afterCascade = await manager.read();
     expect(afterCascade.items.map((i) => i.title)).toEqual(["Step B", "Step A"]);
@@ -434,7 +427,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await manager.open({ prompt: "普通状态问询" });
     expect((await manager.read()).memory).not.toContain("beta-flag");
 
-    // 4. Zero-token condition wait wakes Pi Core foreman when command exits 0
+    // 4. An explicit reminder does not wake the model or copy shell output.
     const flagFile = join(root, "ready.flag");
     faux.setResponses([
       fauxAssistantMessage([
@@ -458,7 +451,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       if (ev.type === "turn_end" && ev.text.includes("ready.flag")) wokenByWait = true;
     });
     await writeFile(flagFile, "ok\n", "utf8");
-    await vi.waitFor(() => expect(wokenByWait).toBe(true), { timeout: 6_000 });
+    await vi.waitFor(() => expect(manager.userNotices().at(-1)?.kind).toBe("reminder"), { timeout: 6_000 });
+    expect(wokenByWait).toBe(false);
     unsub();
 
     manager.dispose();

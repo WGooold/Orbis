@@ -5620,7 +5620,7 @@ final class HostConnection: ObservableObject {
                    let hostId = selectedHostId, let pairing = pairings.first(where: { $0.hostId == hostId }),
                    let turnId = turn?["turnId"] as? String,
                    let epoch = (event["source"] as? [String: Any])?["epoch"] as? String,
-                   let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }) {
+                   let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }), runtime.botRole != "worker" {
                     ReplyCompletionNotifications.shared.post(hostId: hostId, pairingKey: PushNotificationIdentity.pairingKey(pairing),
                         sessionId: session, epoch: epoch, turnId: turnId, title: displayName(runtime))
                 }

@@ -16,6 +16,7 @@ internal fun confirmedReplyCompletions(previous: RemoteState, next: RemoteState)
         previous.connection != RelayConnection.ONLINE || next.connection != RelayConnection.ONLINE) return emptyList()
     return previous.conversations.mapNotNull { (runtimeId, before) ->
         val runtime = next.runtimes[runtimeId] ?: return@mapNotNull null
+        if (runtime.botRole == "worker") return@mapNotNull null
         val session = runtime.sessionId ?: return@mapNotNull null
         if (previous.runtimes[runtimeId]?.sessionId != session) return@mapNotNull null
         val after = next.conversations[runtimeId] ?: return@mapNotNull null

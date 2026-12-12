@@ -1218,9 +1218,26 @@ Item {
                                     }
                                 }
 
+                                ActionButton {
+                                    id: activityToggle
+                                    readonly property var lines: modelData && modelData.activityLog || []
+                                    property bool expanded: false
+                                    visible: lines.length > 0
+                                    text: (expanded ? "▾ " : "▸ ") + "任务活动"
+                                    onClicked: expanded = !expanded
+                                }
                                 Label {
-                                    visible: hasSummary && !hasPrompt
-                                    text: String(modelData.summary || "")
+                                    visible: activityToggle.visible && activityToggle.expanded
+                                    text: Array.prototype.join.call(activityToggle.lines, "\n")
+                                    textFormat: Text.PlainText
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+                                Label {
+                                    visible: !hasPrompt && (hasSummary || (isRunningItem && !!modelData.activitySummary))
+                                    text: String((isRunningItem && modelData.activitySummary) || modelData.summary || "")
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.label
                                     wrapMode: Text.WordWrap

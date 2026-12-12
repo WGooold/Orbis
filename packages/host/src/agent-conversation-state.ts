@@ -337,6 +337,7 @@ export class AgentConversationState {
   recentTranscript(
     scope: StateScope,
     limit = 16,
+    since?: number,
   ): Array<{ role: "user" | "assistant" | "tool"; text: string; live?: boolean }> {
     if (scope.kind !== "agent") return [];
     const current = this.#current.get(scopeKey(scope));
@@ -346,6 +347,7 @@ export class AgentConversationState {
     const pushMessage = (raw: unknown, live = false): void => {
       if (!raw || typeof raw !== "object") return;
       const msg = raw as Record<string, unknown>;
+      if (since !== undefined && (typeof msg.timestamp !== "number" || msg.timestamp < since)) return;
       const roleRaw = typeof msg.role === "string" ? msg.role : "";
       const role: "user" | "assistant" | "tool" | null = roleRaw === "user"
         ? "user"

@@ -1534,6 +1534,8 @@ private fun OrbisBotWorkbenchItemRow(
             )
         }
 
+        BotActivityLog(item.id, item.activityLog, palette.muted)
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -2676,4 +2678,17 @@ internal fun OrbisBotSettingsSheet(
             }
         }
     }
+}
+
+@Composable
+internal fun BotActivityLog(id: String, lines: List<String>, color: androidx.compose.ui.graphics.Color) {
+    if (lines.isEmpty()) return
+    var expanded by remember(id) { mutableStateOf(false) }
+    Text(
+        (if (expanded) "▾ " else "▸ ") + L10n.tr("任务活动"),
+        modifier = Modifier.clickable { expanded = !expanded }.padding(vertical = 4.dp),
+        color = color,
+        style = MaterialTheme.typography.labelSmall,
+    )
+    if (expanded) Text(lines.joinToString("\n"), color = color, style = MaterialTheme.typography.bodySmall)
 }

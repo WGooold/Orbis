@@ -271,8 +271,26 @@ Popup {
                     elide: Text.ElideRight
                 }
 
+                ActionButton {
+                    id: activityToggle
+                    readonly property var lines: root.selectedNode && root.selectedNode.activityLog || []
+                    property bool expanded: false
+                    visible: lines.length > 0
+                    text: (expanded ? "▾ " : "▸ ") + "任务活动"
+                    onClicked: expanded = !expanded
+                }
                 Label {
-                    text: root.selectedNode ? (root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
+                    visible: activityToggle.visible && activityToggle.expanded
+                    text: Array.prototype.join.call(activityToggle.lines, "\n")
+                    textFormat: Text.PlainText
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    text: root.selectedNode ? ((root.selectedNode.status === "running" && root.selectedNode.activitySummary)
+                        || root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
                     font.pixelSize: 12
                     color: Theme.inkMuted
                     wrapMode: Text.WordWrap

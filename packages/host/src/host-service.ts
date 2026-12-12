@@ -30,7 +30,7 @@ import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEna
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
-import { ORBIS_DEFAULT_BOT_ID, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
+import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
@@ -3647,7 +3647,7 @@ export class HostService {
       const interactions = this.#agentStateRegistry.read<Record<string, Record<string, unknown>>>(scope, "interactions")?.value;
       if (!interactions) continue;
       for (const req of Object.values(interactions)) {
-        if (!req || typeof req.requestId !== "string" || typeof req.extensionId !== "string" || typeof req.kind !== "string") continue;
+        if (!req || req.submitted === true || typeof req.requestId !== "string" || typeof req.extensionId !== "string" || typeof req.kind !== "string") continue;
         const kind = req.kind as BotPendingApproval["kind"];
         const title = typeof req.title === "string" && req.title.trim() ? req.title.trim() : "等待确认";
         const options = Array.isArray(req.options)
@@ -3660,7 +3660,10 @@ export class HostService {
               }))
               .filter(o => o.value.length > 0)
           : undefined;
+        const readOnly = this.#backends.find(b => b.ownsRuntime(rt.runtimeId))?.delegableRead?.(rt.runtimeId, req.requestId);
         out.push({
+          ...(readOnly ? { readOnly } : {}),
+          ...(typeof req.expiresAt === "number" ? { expiresAt: req.expiresAt } : {}),
           runtimeId: rt.runtimeId,
           sessionId: rt.sessionId ?? scope.key.sessionId,
           agentKind: scope.key.agentKind,
@@ -3682,9 +3685,12 @@ export class HostService {
     requestId: string,
     extensionId: string,
     decision: "approve" | "deny",
+    once?: string,
   ): { ok: boolean; error?: string; chosenLabel?: string } {
     const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId);
-    if (!target) return { ok: false, error: "Approval request is no longer pending" };
+    if (!target || target.extensionId !== extensionId || (once !== undefined && target.readOnly?.once !== once)) {
+      return { ok: false, error: "Approval request is no longer pending" };
+    }
     let response: InteractionResponse | undefined;
     let chosenLabel: string | undefined;
     if (target.kind === "confirm") {
@@ -3695,7 +3701,7 @@ export class HostService {
       const standingPattern = /\b(always|permanent|forever|session|standing|remember|all)\b|始终|永久|总是|记住|本会话/i;
       if (decision === "approve") {
         const allowOncePattern = /\b(allow[_ -]?once|once|allow|approve|yes|accept|permit)\b|允许一次|单次允许|仅本次|允许|同意/i;
-        const candidate = options.find(o => !standingPattern.test(`${o.value} ${o.label}`) && allowOncePattern.test(`${o.value} ${o.label}`));
+        const candidate = options.find(o => (once === undefined || once === o.value) && !standingPattern.test(`${o.value} ${o.label}`) && allowOncePattern.test(`${o.value} ${o.label}`));
         if (!candidate) {
           return { ok: false, error: "This prompt has no safe one-time allow option; please approve it manually on your phone." };
         }
@@ -3724,7 +3730,12 @@ export class HostService {
     for (const b of this.#backends) {
       if (b.isReady() && b.ownsRuntime(runtimeId)) {
         const res = b.dispatchCommand(runtimeId, cid, cmd);
-        if (res === "handled") return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
+        if (res === "handled") {
+          // Codex reports a dispatch as handled even on a synchronous send failure.
+          // Its proof is consumed on successful submission, not before it.
+          if (once !== undefined && b.delegableRead?.(runtimeId, requestId)) return { ok: false, error: "Submission not confirmed" };
+          return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
+        }
         return { ok: false, error: res === "offline" ? "Target session offline" : "Backend does not support approval response" };
       }
     }
@@ -3815,6 +3826,7 @@ export class HostService {
         }
         return [...dirs];
       },
+      hasKnownWorkerWait: (runtimeId, sessionId, turnId) => this.#agentFacts.hasKnownWorkerWait(runtimeId, sessionId, turnId),
       runtimeStatus: (runtimeId, sessionId) => {
         const rt = this.#runtimesSnapshot().find(
           r => (runtimeId && r.runtimeId === runtimeId) || (sessionId && r.sessionId === sessionId),
@@ -3828,8 +3840,14 @@ export class HostService {
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive }) => this.#botCloseRuntime(runtimeId, sessionId, agentKind, archive === true),
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
-      respondApproval: async ({ runtimeId, requestId, extensionId, decision }) =>
-        this.#botRespondApproval(runtimeId, requestId, extensionId, decision),
+      respondApproval: async ({ runtimeId, requestId, extensionId, decision, once }) =>
+        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, once),
+      publishBotNotice: (botId, notice) => {
+        this.#botBackend?.publishNotice(botId, notice);
+        const runtimeId = botRuntimeId(botId);
+        this.#wakeDevices(notice.kind === "result" ? "task-completed" : "approval-requested",
+          createHash("sha256").update(notice.id).digest("hex"), runtimeId, runtimeId);
+      },
       activateSession: async ({ target, purpose, prompt, configuration }) => {
         const kind = target.agentKind;
         const isWorkerPurpose = purpose !== "user";
@@ -3949,54 +3967,55 @@ export class HostService {
   #observeBotEvent(runtimeId: string, event: RuntimeEvent): void {
     const manager = this.#options.botManager;
     if (!manager) return;
-    if (event.type === "runtime.metadata") {
-      const st = event.metadata.status;
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    const target = scope?.kind === "agent" ? { runtimeId, sessionId: scope.key.sessionId, agentKind: scope.key.agentKind } : { runtimeId };
+    // Only accepted live transitions, never history snapshots, are progress evidence.
+    manager.observeWorkerActivity(runtimeId, target.sessionId, event);
+    if (event.type === "runtime.metadata" || event.type === "runtime.status") {
+      const status = event.type === "runtime.metadata" ? event.metadata.status : event.status;
+      // A waiting label is not a request; the registry supplies identity and scope.
       void manager.observeRuntimeUpdate({
-        runtimeId,
-        sessionId: event.metadata.sessionId ?? null,
-        cwd: event.metadata.cwd,
-        ...(st === "waiting_local_interaction" ? { pendingPrompt: "等待确认" } : { status: st }),
+        ...target,
+        ...(event.type === "runtime.metadata" ? { sessionId: event.metadata.sessionId ?? null, cwd: event.metadata.cwd } : {}),
+        ...(status === "waiting_local_interaction" ? { reconcileApprovals: true } : { status }),
       }).catch(() => undefined);
       return;
     }
-    if (event.type === "runtime.status") {
-      const st = event.status;
-      void manager.observeRuntimeUpdate(st === "waiting_local_interaction" ? { runtimeId, pendingPrompt: "等待确认" } : { runtimeId, status: st }).catch(() => undefined);
+    if (event.type === "turn.started") {
+      void manager.observeRuntimeUpdate({ ...target, turnId: event.turnId, turnStarted: true, status: "running" }).catch(() => undefined);
       return;
     }
-    if (event.type === "interaction.requested") {
-      const req = event.request as Record<string, unknown>;
-      const label = typeof req.prompt === "string" && req.prompt.trim() ? req.prompt.trim() : "等待确认";
-      void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: label }).catch(() => undefined);
-      return;
-    }
-    if (event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
-      if ((this.#interactionIds.get(runtimeId)?.size ?? 0) === 0) {
-        void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: null }).catch(() => undefined);
-      }
-      return;
-    }
-    if (event.type === "turn.finished" && event.outcome === "completed") {
-      const scope = this.#agentFacts.scopeOf(runtimeId);
-      const recent = scope ? this.#conversationState.recentTranscript(scope, 8) : [];
-      const lastAssistant = [...recent].reverse().find(e => e.role === "assistant")?.text ?? null;
+    if (event.type === "interaction.requested" || event.type === "interaction.snapshot" ||
+        event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
       void manager.observeRuntimeUpdate({
-        runtimeId,
-        status: "idle",
+        ...target, reconcileApprovals: true,
+        ...(event.type === "interaction.requested" ? { requestId: event.request.requestId, pendingPrompt: event.request.title } : {}),
+        ...(event.type === "interaction.resolved" || event.type === "interaction.cancelled" ? { resolvedId: event.requestId } : {}),
+      }).catch(() => undefined);
+      return;
+    }
+    if (event.type === "turn.finished") {
+      if (!event.outcome || event.outcome === "unknown") return;
+      const recent = scope ? this.#conversationState.recentTranscript(scope, 8, event.startedAt) : [];
+      const last = [...recent].reverse().find(e => e.role !== "tool");
+      const lastAssistant = last?.role === "assistant" ? last.text : null;
+      void manager.observeRuntimeUpdate({
+        ...target, turnId: event.turnId,
+        status: event.outcome === "completed" ? "idle" : "error",
         pendingPrompt: null,
         turnCompleted: true,
         ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
       }).catch(() => undefined);
       return;
     }
-    if (event.type === "session.patch" && event.live?.turn?.outcome === "completed") {
-      const scope = this.#agentFacts.scopeOf(runtimeId);
-      const recent = scope ? this.#conversationState.recentTranscript(scope, 8) : [];
-      const lastAssistant = [...recent].reverse().find(e => e.role === "assistant")?.text ?? null;
+    if (event.type === "session.patch" && event.live?.turn?.outcome && event.live.turn.outcome !== "unknown") {
+      const recent = scope ? this.#conversationState.recentTranscript(scope, 8, event.live.turn.startedAt) : [];
+      const last = [...recent].reverse().find(e => e.role !== "tool");
+      const lastAssistant = last?.role === "assistant" ? last.text : null;
       void manager.observeRuntimeUpdate({
-        runtimeId,
+        ...target, turnId: event.live.turn.turnId,
         sessionId: event.sessionId,
-        status: "idle",
+        status: event.live.turn.outcome === "completed" ? "idle" : "error",
         pendingPrompt: null,
         turnCompleted: true,
         ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
@@ -6220,7 +6239,10 @@ export class HostService {
   #publishRuntimeEvent(runtimeId: string, event: RuntimeEvent, codex?: CodexRuntime): void {
     if (this.#isCodexRuntime(runtimeId)) this.#deviceMessageRendering.observe(runtimeId, event);
     if (!isKimiId(runtimeId) && !isAgyId(runtimeId) && !runtimeId.startsWith(OPENCLAW_PREFIX)) this.#fileChangeTurns.observe(runtimeId, event);
-    if (event.type === "tool.activity") return;
+    if (event.type === "tool.activity") {
+      this.#options.botManager?.observeWorkerActivity(runtimeId, event.summary.tool.agent.sessionId, event);
+      return;
+    }
     if (event.type === "session.tools.produced") {
       this.#countToolTraffic(runtimeId, "summaryJsonBytes", Buffer.byteLength(JSON.stringify(event.page), "utf8"));
       const scope = this.#agentFacts.scopeOf(runtimeId);
@@ -6288,7 +6310,7 @@ export class HostService {
       this.#notifications.interactionTerminated(runtimeId, event.requestId);
       // App responses already have an in-place ledger summary (ADR-0049 §6.5).
       // Consume the terminal identity even when no additional banner is needed.
-      if (wasPending && !(event.type === "interaction.resolved" && event.source === "remote")) {
+      if (wasPending && !this.#isBotWorkerRuntime(runtimeId) && !(event.type === "interaction.resolved" && event.source === "remote")) {
         const reason = event.type === "interaction.cancelled" ? event.reason : undefined;
         this.#notifications.outcome(runtimeId, { code: "interaction.result", occurrenceId: event.requestId,
           scope: { requestId: event.requestId }, lifecycle: "outcome",
@@ -6335,6 +6357,7 @@ export class HostService {
 
   readonly #pushWakeReceipts = new PushWakeReceipts();
   #wakeDevices(category: "task-completed" | "approval-requested", eventId: string, runtimeId: string, sessionId?: string): void {
+    if (this.#isBotWorkerRuntime(runtimeId, sessionId)) return;
     if ((runtimeId.startsWith(OPENCLAW_PREFIX) || runtimeId.startsWith("hermes:")) || !this.#pushWakeReceipts.observe(category, eventId)) return;
     // APNS-L19: capture each phone's interest at the semantic edge. Defer the
     // reachability probe until the event has been queued for its E2E recipients.
@@ -6455,6 +6478,12 @@ export class HostService {
 
   #broadcastDeviceMessage(message: RelayToDeviceMessage): void {
     if (message.type === "runtime.offline") {
+      // Reclaim the connection immediately. Only the worker-facing reminder is debounced.
+      const scope = this.#agentFacts.scopeOf(message.runtimeId);
+      void this.#options.botManager?.observeRuntimeUpdate({
+        runtimeId: message.runtimeId, status: "offline",
+        ...(scope?.kind === "agent" ? { sessionId: scope.key.sessionId, agentKind: scope.key.agentKind } : {}),
+      }).catch(() => undefined);
       this.#dropPendingLivePatches(undefined, message.runtimeId);
       this.#deviceMessageRendering.releaseRuntime(message.runtimeId);
     }
@@ -6463,12 +6492,15 @@ export class HostService {
       message = { ...message, runtime: this.#stampRuntimeBotRole(message.runtime) };
       const rt = message.runtime;
       const st = rt.status;
+      const scope = this.#agentFacts.scopeOf(rt.runtimeId);
       void this.#options.botManager?.observeRuntimeUpdate({
+        online: true,
+        ...(scope?.kind === "agent" ? { agentKind: scope.key.agentKind } : {}),
         runtimeId: rt.runtimeId,
         sessionId: rt.sessionId ?? null,
         cwd: rt.cwd,
         ...(st === "waiting_local_interaction"
-          ? { pendingPrompt: "等待确认" }
+          ? { reconcileApprovals: true }
           : st === "idle" || st === "running" || st === "error"
             ? { status: st }
             : {}),

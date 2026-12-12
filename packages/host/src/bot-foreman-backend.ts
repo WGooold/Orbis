@@ -22,6 +22,7 @@ import {
 } from "@orbis/protocol";
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreStreamEvent } from "./bot-core-engine.js";
+import type { BotNotice } from "./bot-background-events.js";
 import type { BotManager } from "./bot-manager.js";
 import { localHostname } from "./sessions.js";
 
@@ -92,8 +93,15 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 const NO_MODEL_REPLY =
   "电脑端当前尚未配置可用的模型供应商凭据。请在电脑端 Orbis Host 的「供应商」页面启用任意模型供应商（如 Pi、Claude、Codex、DeepSeek、OpenCode 或 Kimi），即可直接对话调度；顶部工作台的零 Token 旁路跟踪与审批功能当前仍可正常使用。";
 
+function noticeMessage(notice: BotNotice): ChatMessage {
+  return { messageId: `bot-notice:${notice.id}`, role: "assistant", timestamp: notice.timestamp,
+    content: [{ type: "text", text: notice.text }] };
+}
+
 function appendEntry(entries: RemoteSessionEntry[], message: ChatMessage): string {
-  const entryId = `bot-entry:${entries.length + 1}:${message.messageId.slice(0, 12)}`;
+  const entryId = message.messageId.startsWith("bot-notice:")
+    ? `bot-entry:${message.messageId}`
+    : `bot-entry:${entries.length + 1}:${message.messageId.slice(0, 12)}`;
   entries.push({
     entryId,
     parentId: entries.at(-1)?.entryId ?? null,
@@ -263,7 +271,11 @@ export class BotForemanBackend {
 
       const entries: RemoteSessionEntry[] = [];
       let index = 0;
+      const notices = [...manager.userNotices()];
       for (const msg of restored) {
+        if (msg.role === "user") {
+          while (notices.length && notices[0]!.timestamp < msg.timestamp) appendEntry(entries, noticeMessage(notices.shift()!));
+        }
         index += 1;
         const content: ChatMessage["content"] = [];
         if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
@@ -277,6 +289,7 @@ export class BotForemanBackend {
         });
       }
 
+      for (const notice of notices) appendEntry(entries, noticeMessage(notice));
       const source = new RecoverableSessionSource(runtimeId, (event) => this.#sink(event, runtimeId), {
         coalesceMs: 40,
       });
@@ -396,6 +409,18 @@ export class BotForemanBackend {
     session.source.flushPending();
     this.#active.delete(runtimeId);
     this.onOffline?.(this.#metadata(session), reason);
+  }
+
+  publishNotice(botId: string, notice: BotNotice): void {
+    const session = this.#active.get(botRuntimeId(botId));
+    // Offline notices are restored from this Bot's ledger, never replayed as prompts.
+    if (!session || session.botId !== botId || this.#stopped) return;
+    const message = noticeMessage(notice);
+    if (session.entries.some(e => (e.data.message as ChatMessage | undefined)?.messageId === message.messageId)) return;
+    const entryId = appendEntry(session.entries, message);
+    session.source.reconcile(session.entries, entryId, [{ entryId, messageId: message.messageId }]);
+    session.source.flushPending();
+    this.#publishMetadata(session);
   }
 
   async submitPrompt(
@@ -656,12 +681,11 @@ export class BotForemanBackend {
     internalPromptOverride?: string,
   ): Promise<void> {
     const startedAt = Date.now();
-    const isInternalSystemWake = /^\[Orbis Bot\b/.test((internalPromptOverride ?? command.text).trim()) && !commandId;
     const userMessage: ChatMessage = {
       messageId: userId,
       ...(command.messageId ? { clientMessageId: command.messageId } : {}),
       role: "user",
-      content: isInternalSystemWake ? [] : [{ type: "text", text: command.text }],
+      content: [{ type: "text", text: command.text }],
       timestamp: startedAt,
     };
     const assistantMessage: ChatMessage = {
@@ -684,23 +708,21 @@ export class BotForemanBackend {
     session.turn = turn;
 
     if (commandId) this.#result(session, commandId, "pending");
-    if (!isInternalSystemWake) this.#upsertLiveMessage(session, turn.user);
+    this.#upsertLiveMessage(session, turn.user);
     const startedEvent: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt };
     session.source.observe(startedEvent);
     this.#send(session, startedEvent);
     this.#publishMetadata(session);
     this.#options.onBotStateChanged?.(session.botId);
 
-    if (!isInternalSystemWake) session.manager.recordOwnerPrompt(command.text);
+    session.manager.recordOwnerPrompt(command.text);
 
     let receiptStatus: Receipt["status"] = "success";
     try {
       const { images, nonImagePaths } = await loadImageAttachments(command.attachments);
       const allPaths = command.attachments ?? [];
       const rawBasePrompt = internalPromptOverride ?? command.text;
-      const basePrompt = isInternalSystemWake
-        ? rawBasePrompt
-        : await session.manager.expandSkillPrompt(rawBasePrompt);
+      const basePrompt = await session.manager.expandSkillPrompt(rawBasePrompt);
       const promptWithAttachments =
         allPaths.length > 0
           ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`

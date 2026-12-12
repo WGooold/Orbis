@@ -22,6 +22,7 @@
  * Codex reasoning 的原生 itemId 可能跨回合复用；Orbis 用 turnId 和 itemId
  * 生成条目与消息 ID。其余项目仍直接使用原生 ID。
  */
+import { isReadOperation } from "./bot-background-events.js";
 import { agentPowerShellScript } from "./agent-command.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -1367,6 +1368,25 @@ export class CodexRuntime implements AgentBackend {
 
   isReady(): boolean {
     return this.#started;
+  }
+
+  delegableRead(runtimeId: string, requestId: string) {
+    const pending = this.#approvals.get(requestId);
+    if (!pending || pending.submitted || this.runtimeIdFor(pending.threadId) !== runtimeId ||
+        pending.serverRequest.method !== "item/commandExecution/requestApproval") return undefined;
+    // Never infer authority from the human-facing preview, reason or a worker label.
+    const params = object(pending.serverRequest.params);
+    const request = pending.interaction.request;
+    if (request.kind !== "select" || request.expiresAt <= Date.now() ||
+        params.threadId !== pending.threadId || typeof params.cwd !== "string" || !isReadOperation(params.command) ||
+        Object.keys(params).some(k => params[k] != null && ![
+          "threadId", "turnId", "itemId", "approvalId", "command", "cwd", "reason", "availableDecisions", "commandActions",
+        ].includes(k))) return undefined;
+    const decisions = params.availableDecisions;
+    if (decisions != null && !Array.isArray(decisions)) return undefined;
+    const index = Array.isArray(decisions) ? decisions.indexOf("accept") : 0;
+    if (index < 0 || request.options[index]?.label !== "允许一次") return undefined;
+    return { operation: params.command, cwd: params.cwd, once: String(index) };
   }
 
   /** 裸 `codex` 与 `codex:<threadId>` 都归本后端。 */

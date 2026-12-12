@@ -1314,6 +1314,8 @@ struct OrbisBotLiveWorkbench: View {
                 }
             }
 
+            BotActivityLog(lines: item.activityLog)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     if canOpen {
@@ -2272,5 +2274,20 @@ struct OrbisBotSettingsSheet: View {
         soulText = snap.soul
         selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
         editedProjectDirs = snap.projectDirs
+    }
+}
+
+struct BotActivityLog: View {
+    let lines: [String]
+
+    var body: some View {
+        if !lines.isEmpty {
+            DisclosureGroup(L10n.tr("任务活动")) {
+                Text(verbatim: lines.joined(separator: "\n"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .monospacedDigit()
+            }
+            .font(.orbisCaption())
+        }
     }
 }

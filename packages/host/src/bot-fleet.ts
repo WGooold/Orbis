@@ -523,6 +523,10 @@ export class BotFleetManager {
     return false;
   }
 
+  observeWorkerActivity(...args: Parameters<BotManager["observeWorkerActivity"]>) {
+    for (const manager of this.#managers.values()) manager.observeWorkerActivity(...args);
+  }
+
   async observeRuntimeUpdate(
     update: Parameters<BotManager["observeRuntimeUpdate"]>[0],
   ): Promise<void> {

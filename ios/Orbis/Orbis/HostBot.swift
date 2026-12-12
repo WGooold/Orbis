@@ -118,6 +118,7 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     var pipelineGroupId: String? = nil
     var round: Int = 1
     var worktreeCleaned: Bool = false
+    var activityLog: [String] = []
     var activitySummary: String? = nil
     var changedFilesCount: Int? = nil
     var diffAdditions: Int? = nil
@@ -151,6 +152,7 @@ struct BotCollabNodeUi: Equatable, Identifiable {
     let branch: String?
     let cwd: String?
     let round: Int
+    var activityLog: [String] = []
     let activitySummary: String?
     let summary: String?
     let diffAdditions: Int?
@@ -410,6 +412,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
             pipelineGroupId: row["pipelineGroupId"] as? String,
             round: asInt64Bot(row["round"]).map(Int.init) ?? 1,
             worktreeCleaned: row["worktreeCleaned"] as? Bool ?? false,
+            activityLog: Array((row["activityLog"] as? [String] ?? []).suffix(12)),
             activitySummary: row["activitySummary"] as? String,
             changedFilesCount: asInt64Bot(row["changedFilesCount"]).map(Int.init),
             diffAdditions: asInt64Bot(row["diffAdditions"]).map(Int.init),
@@ -842,6 +845,7 @@ func parseBotCollabGroups(_ rawList: [[String: Any]]?) -> [BotCollabGroupUi] {
                 branch: n["branch"] as? String,
                 cwd: n["cwd"] as? String,
                 round: asInt64Bot(n["round"]).map(Int.init) ?? 1,
+                activityLog: Array((n["activityLog"] as? [String] ?? []).suffix(12)),
                 activitySummary: n["activitySummary"] as? String,
                 summary: n["summary"] as? String,
                 diffAdditions: asInt64Bot(n["diffAdditions"]).map(Int.init),

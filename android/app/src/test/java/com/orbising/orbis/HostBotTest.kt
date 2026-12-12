@@ -84,6 +84,7 @@ class HostBotTest {
                     put("sessionId", "s-worker-1")
                     put("runtimeId", "rt-worker-1")
                     put("status", "needs_you")
+                    put("activityLog", buildJsonArray { add("已派发"); add("仅本次") })
                     put("diffAdditions", 18)
                     put("diffDeletions", 4)
                     put("pendingAction", buildJsonObject {
@@ -118,6 +119,8 @@ class HostBotTest {
         val parsed = parseHostBotSnapshot(snapJson)
         assertNotNull(parsed)
         assertEquals(4, parsed!!.revision)
+        assertEquals(listOf("已派发", "仅本次"), parsed.items.first().activityLog)
+        assertTrue(parsed.items.last().activityLog.isEmpty())
         assertEquals("high", parsed.thinkingLevel)
         assertEquals("Claude Sonnet 4", parsed.modelLabel)
         assertEquals(1, parsed.deskDigest?.externalSessions?.size)

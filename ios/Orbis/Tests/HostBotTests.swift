@@ -120,7 +120,7 @@ struct HostBotTests {
                     "id": "item-1", "title": "修复界面", "repoPath": "/repo", "cwd": "/wt/fix",
                     "agentKind": "codex", "sessionId": "s-worker-1", "runtimeId": "rt-worker-1",
                     "status": "needs_you", "pendingPrompt": "确认提交", "origin": "dispatched",
-                    "round": 2,
+                    "activityLog": ["已派发", "仅本次"], "round": 2,
                     "pendingAction": [
                         "requestId": "act-1", "kind": "approval", "title": "修改文件",
                         "prompt": "允许修改视图文件", "options": [["id": "approve_once", "label": "批准一次", "tone": "primary"]],
@@ -143,6 +143,8 @@ struct HostBotTests {
         #expect(snap?.settledRecords.count == 1)
         #expect(snap?.items.first?.pendingAction?.requestId == "act-1")
         #expect(snap?.items.first?.round == 2)
+        #expect(snap?.items.first?.activityLog == ["已派发", "仅本次"])
+        #expect(snap?.items.last?.activityLog.isEmpty == true)
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)
