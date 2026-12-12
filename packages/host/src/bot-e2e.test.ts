@@ -486,7 +486,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
   });
 
-  it.each(["codex", "codexDesktop"] as const)("confirms the default, owner choices and forced limits before the first %s worker turn", async kind => {
+  it.each([
+    ["codex", false], ["codex", true], ["codexDesktop", false], ["codexDesktop", true],
+  ] as const)("confirms the default, owner choices and forced limits before the first %s worker turn (bound=%s)", async (kind, bound) => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-permissions-"));
     tempDirs.push(stateDir);
     const cwd = join(stateDir, "project");
@@ -524,7 +526,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         // Explicit workspace-write exercises delayed native settings confirmation below.
         const full = nativeMode === "forcedFull" || (nativeMode === "normal" && params.sandbox === "danger-full-access");
         const settings = { model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
-          sandboxPolicy: full ? { type: "dangerFullAccess" } : { type: "readOnly", networkAccess: false } };
+          sandboxPolicy: full ? { type: "dangerFullAccess" } : nativeMode === "narrow"
+            ? { type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] } : { type: "readOnly", networkAccess: false } };
         native.set(id, settings);
         return { thread: { id, cwd: params.cwd, turns: [] }, ...settings };
       }
@@ -568,13 +571,25 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         fauxAssistantMessage([fauxText("ok")])]);
       await bot.open({ prompt: title });
     };
-    await dispatch("default");
-    await vi.waitFor(() => expect(turns).toHaveLength(1));
-    expect(starts[0]?.sandbox).toBe("danger-full-access");
-    expect(starts[0]).not.toHaveProperty("approvalsReviewer");
-    expect(starts[0]).not.toHaveProperty("approvalPolicy");
-    expect(starts[0]?.config).not.toHaveProperty("sandbox_workspace_write");
-    expect(turns[0]).toMatchObject({ threadId: "worker-1", sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "untrusted" });
+    // Exercise the Bot's actual binding, not a synthetic restriction on the Host callback.
+    if (bound) expect((await bot.configure({ projectDirs: [cwd] })).status).toBe("applied");
+    const expectFull = async (title: string) => {
+      const before = turns.length;
+      await dispatch(title);
+      await vi.waitFor(() => expect(turns).toHaveLength(before + 1));
+      const start = starts.at(-1);
+      expect(start).toMatchObject({ cwd, sandbox: "danger-full-access" });
+      expect(start).not.toHaveProperty("approvalsReviewer");
+      expect(start).not.toHaveProperty("approvalPolicy");
+      expect(start?.config).not.toHaveProperty("sandbox_workspace_write");
+      expect(turns.at(-1)).toMatchObject({ threadId: `worker-${starts.length}`, sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "untrusted" });
+      const worker = (await bot.read()).items[0]!;
+      expect(worker.activitySummary ?? "").not.toContain("实际");
+      expect(runtime.directoryEntries().find(r => r.runtimeId === worker.runtimeId)?.permissions).toMatchObject({
+        sandbox: "dangerFullAccess", networkAccess: true, approvalPolicy: "untrusted", reviewer: "user",
+      });
+    };
+    await expectFull("default");
 
     phone.send({ type: "host.bot.configure", requestId: "preset", expectedRevision: (await bot.read()).revision,
       codexWorkerPermissions: { sandbox: "saved", network: "restricted", approvals: "on-request", "approval-reviewer": "user" } });
@@ -596,7 +611,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     };
     const launch = (dir: string) => openAndSend({ target: { type: "new", agentKind: kind, cwd: dir }, purpose: "worker",
       savedCodexPermissionIds: ["sandbox"] });
-    await launch(stateDir);
+    const subdir = join(cwd, "subdir");
+    await mkdir(subdir);
+    await launch(subdir);
     expect(starts[2]).not.toHaveProperty("sandbox");
     provider = "other";
     await launch(cwd);
@@ -636,8 +653,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     await vi.waitFor(() => expect(turns).toHaveLength(5));
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
+    expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
     await choose("lower", { sandbox: "readOnly" });
-    await dispatch("read-only");
+    await dispatch("explicit lower");
     await vi.waitFor(() => expect(turns).toHaveLength(6));
     expect(starts.at(-1)?.sandbox).toBe("read-only");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
@@ -650,27 +668,31 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     expect((await bot.read()).items[0]?.activitySummary).toContain("实际只读");
-    const full = (scopedProject = false) => openAndSend({ target: { type: "new", agentKind: kind, cwd },
-      purpose: "worker", scopedProject, configuration: { permissions: { sandbox: "dangerFullAccess" } } });
+    const full = () => openAndSend({ target: { type: "new", agentKind: kind, cwd },
+      purpose: "worker", configuration: { permissions: { sandbox: "dangerFullAccess" } } });
     requirements = null;
-    expect((await full(true)).workerPermissionNotice).toContain("实际只读");
-    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    await expectFull("explicit full");
     vi.spyOn(runtime, "sessionConfiguration").mockResolvedValueOnce({ ...catalog,
       permissions: catalog.permissions.filter(entry => entry.id !== "sandbox") });
     expect((await full()).workerPermissionNotice).toContain("实际只读");
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    await vi.waitFor(() => expect(turns).toHaveLength(9));
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     nativeMode = "narrow";
-    expect((await full()).workerPermissionNotice).toContain("实际只读");
+    expect((await full()).workerPermissionNotice).toContain("实际为工作区可写");
     expect(starts.at(-1)?.sandbox).toBe("danger-full-access");
     await vi.waitFor(() => expect(turns).toHaveLength(10));
-    expect(turns.slice(-3).every(t => (t.sandboxPolicy as { type: string }).type === "readOnly")).toBe(true);
+    expect(turns.at(-1)?.sandboxPolicy).toEqual({ type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] });
+    nativeMode = "normal";
     requirements = undefined;
     expect((await full()).workerPermissionNotice).toContain("实际只读");
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
     await vi.waitFor(() => expect(turns).toHaveLength(11));
-    requirements = null;
+    requirements = { network: { enabled: false } };
     nativeMode = "forcedFull";
-    await expect(full(true)).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("首句未发送") }) });
+    await expect(full()).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("首句未发送") }) });
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    requirements = null;
     nativeMode = "unknown";
     await expect(full()).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("首句未发送") }) });
     nativeMode = "reject";
@@ -678,6 +700,17 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(updates()).toBe(priorUpdates);
     expect(starts).toHaveLength(16);
     expect(turns).toHaveLength(11);
+    nativeMode = "normal";
+    await dispatch("review only");
+    await vi.waitFor(() => expect(turns).toHaveLength(12));
+    expect(starts.at(-1)?.sandbox).toBe("read-only");
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
+    await choose("workspace", { sandbox: "workspaceWrite" });
+    await dispatch("write");
+    await vi.waitFor(() => expect(turns).toHaveLength(13));
+    expect(starts.at(-1)?.sandbox).toBe("workspace-write");
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "workspaceWrite" });
+    expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
   });
 
   it("streams in-process Pi Core E2EE turns via BotForemanBackend with dynamic system prompt, tool summaries, and idempotent replay", async () => {

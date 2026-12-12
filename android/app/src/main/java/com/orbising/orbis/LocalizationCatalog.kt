@@ -821,8 +821,6 @@ internal object LocalizationCatalog {
         "取消配对这台电脑？" to "Unpair this computer?",
         "受管进程" to "Managed Processes",
         "受限操作直接失败；这不代表自动批准所有操作。" to "Restricted operations fail directly. This does not automatically approve all operations.",
-        "受项目或引擎策略限制，实际为工作区可写" to "Limited by project or engine policy: workspace write",
-        "受项目或引擎策略限制，实际只读" to "Limited by project or engine policy: read-only",
         "变化" to "Changes",
         "另外 {0} 个" to "{0} more",
         "只使用 QUIC；网络不支持时无法连接" to "Use QUIC only; connection fails on unsupported networks",
@@ -933,10 +931,10 @@ internal object LocalizationCatalog {
         "在浏览器打开" to "Open in browser",
         "在电脑上的 Orbis 里填写连接配置。" to "Enter the connection settings in Orbis on your computer.",
         "在电脑上的 Orbis 里安装，完成后自动接入。" to "Install it in Orbis on your computer to connect automatically.",
-    )
-    private fun part6(): Map<String, String> = mapOf(
         "在电脑继续会话" to "Continue session on computer",
         "在线" to "Online",
+    )
+    private fun part6(): Map<String, String> = mapOf(
         "在这里新建 {0} 会话" to "New {0} session here",
         "在途与盯守 {0} 项" to "{0} active and watched",
         "在途任务 0 项" to "0 active tasks",
@@ -979,8 +977,9 @@ internal object LocalizationCatalog {
         "存在冲突" to "Conflict",
         "孤儿进程" to "Orphan process",
         "完全访问" to "Full access",
+        "完全访问未生效，实际为工作区可写" to "Full access was not granted. This session has workspace write access.",
+        "完全访问未生效，实际只读" to "Full access was not granted. This session is read-only.",
         "完全访问模式允许联网，无法单独限制网络；请先选择只读或工作区可写。" to "Full access allows network access and cannot restrict it separately. Select read-only or workspace write first.",
-        "完全访问（受项目限制，不启用）" to "Full access (blocked by project scope)",
         "完全访问（默认预设）" to "Full access (default preset)",
         "完成" to "Completed",
         "完成后发送" to "Send when done",
@@ -1085,9 +1084,9 @@ internal object LocalizationCatalog {
         "工具执行失败" to "Tool failed",
         "工具清单代次超限" to "Tool inventory generation limit exceeded",
         "工具清单代次超限。" to "Tool inventory generation limit exceeded.",
+        "工具清单分页无效" to "Invalid tool inventory pagination",
     )
     private fun part7(): Map<String, String> = mapOf(
-        "工具清单分页无效" to "Invalid tool inventory pagination",
         "工具清单分页无效。" to "Invalid tool inventory pagination.",
         "工具清单已更新，等待会话同步。" to "Tool inventory updated. Waiting for session sync.",
         "工具清单已更新，请重新同步。" to "Tool inventory updated. Sync again.",
@@ -1237,9 +1236,9 @@ internal object LocalizationCatalog {
         "开始执行" to "Start execution",
         "开始新的 Codex 会话" to "Start a new Codex session",
         "开始语音输入" to "Start voice input",
+        "开始跟踪于 {0}" to "Tracking started {0}",
     )
     private fun part8(): Map<String, String> = mapOf(
-        "开始跟踪于 {0}" to "Tracking started {0}",
         "开放给手机" to "Share with phone",
         "异常" to "Error",
         "引用" to "Quote",
@@ -1389,9 +1388,9 @@ internal object LocalizationCatalog {
         "打开工作台" to "Open workbench",
         "打开拓扑画布" to "Open Topology",
         "打开目录" to "Open folder",
+        "打开网页" to "Open webpage",
     )
     private fun part9(): Map<String, String> = mapOf(
-        "打开网页" to "Open webpage",
         "打开菜单" to "Open menu",
         "打断当前任务" to "Interrupt current task",
         "托比" to "Toby",
@@ -1541,12 +1540,12 @@ internal object LocalizationCatalog {
         "新增 {0} 行，删除 {1} 行" to "Lines added: {0}, deleted: {1}",
         "新建" to "New",
         "新建 Bot" to "New Bot",
+        "新建、编辑与导入请在电脑上的 Orbis 中操作" to "Create, edit, and import items in Orbis on your computer",
     )
     private fun part10(): Map<String, String> = mapOf(
-        "新建、编辑与导入请在电脑上的 Orbis 中操作" to "Create, edit, and import items in Orbis on your computer",
         "新建、编辑与导入请在电脑上的 Orbis 中操作。选定单个 Agent 可进入单点快速开关模式。" to "Create, edit, or import extensions in Orbis on your computer. Select a single Agent to enter quick-toggle mode.",
         "新建会话" to "New session",
-        "新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。" to "New writable Codex tasks and collaboration nodes request full access by default, including network access and reading or writing files outside the workspace under your account. This does not turn off approvals. Bound project folders require a restricted mode. Choose workspace write, read-only, or native defaults to opt out.",
+        "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。" to "New writable Codex tasks and collaboration nodes request full access by default without changing the approval policy. When granted, this allows network access and reading and writing files outside the workspace within your account permissions. You can choose workspace write, read-only, or native defaults instead.",
         "新建项目 Bot" to "New Project Bot",
         "新生成" to "New",
         "方案" to "Solution",
@@ -1693,9 +1692,9 @@ internal object LocalizationCatalog {
         "未配置模型，工作台与审批功能仍可正常使用" to "No model configured; workbench and approvals remain available",
         "未预先允许的操作直接拒绝" to "Operations without prior permission are rejected directly",
         "本地 Session 读取失败：{0}" to "Local session read failed: {0}",
+        "本地会话读取失败：{0}" to "Local session could not be read: {0}",
     )
     private fun part11(): Map<String, String> = mapOf(
-        "本地会话读取失败：{0}" to "Local session could not be read: {0}",
         "本地历史存在缺口，请连接后重试" to "Local history has gaps. Connect and try again.",
         "本地历史父节点形成循环" to "Local history parent nodes form a cycle",
         "本地历史范围无效：{0}" to "Invalid local history range: {0}",
@@ -1845,9 +1844,9 @@ internal object LocalizationCatalog {
         "正在启用" to "Enabling",
         "正在唤醒 Bot…" to "Waking Bot…",
         "正在唤醒 {0}…" to "Waking {0}…",
+        "正在唤醒总管…" to "Waking foreman…",
     )
     private fun part12(): Map<String, String> = mapOf(
-        "正在唤醒总管…" to "Waking foreman…",
         "正在唤醒电脑总管…" to "Waking Host Bot…",
         "正在处理…" to "Processing…",
         "正在处理导入…" to "Processing import…",
@@ -1997,9 +1996,9 @@ internal object LocalizationCatalog {
         "清空" to "Clear",
         "清空已读并继续" to "Clear loaded content and continue",
         "清除搜索" to "Clear search",
+        "清除筛选" to "Clear filters",
     )
     private fun part13(): Map<String, String> = mapOf(
-        "清除筛选" to "Clear filters",
         "渲染预览" to "Rendered view",
         "源文件已不可读，无法续传" to "Source file is no longer readable. Cannot resume.",
         "灰绿" to "Sage",
@@ -2149,9 +2148,9 @@ internal object LocalizationCatalog {
         "确认删除" to "Delete",
         "确认添加" to "Confirm addition",
         "确认清空目录" to "Clear folders",
+        "确认结束" to "End",
     )
     private fun part14(): Map<String, String> = mapOf(
-        "确认结束" to "End",
         "确认结项" to "Mark settled",
         "确认负责目录（{0}）" to "Confirm folders ({0})",
         "确认重启" to "Restart",
@@ -2301,9 +2300,9 @@ internal object LocalizationCatalog {
         "补齐范围未推进，请重试" to "Catch-up range made no progress. Try again.",
         "要开启新的总管对话吗？当前对话仍保留在会话目录中。" to "Start a new Orbis Bot conversation? The current conversation stays in your session catalog.",
         "要开启新的总管对话吗？当前对话仍保留在历史记录中。" to "Start a new foreman conversation? Your current conversation stays in history.",
+        "要开启新的总管对话吗？系统会为你创建一个全新的总管会话。" to "Start a new Host Bot conversation? A fresh Bot session will be created for you.",
     )
     private fun part15(): Map<String, String> = mapOf(
-        "要开启新的总管对话吗？系统会为你创建一个全新的总管会话。" to "Start a new Host Bot conversation? A fresh Bot session will be created for you.",
         "规划" to "Planner",
         "角色 {0}" to "Role {0}",
         "角色模板" to "Role templates",
@@ -2453,9 +2452,9 @@ internal object LocalizationCatalog {
         "输出" to "Output",
         "过大" to "Too large",
         "运行中" to "Running",
+        "运行中 {0}" to "Running {0}",
     )
     private fun part16(): Map<String, String> = mapOf(
-        "运行中 {0}" to "Running {0}",
         "运行中 · {0}" to "Running · {0}",
         "运行中 · {0} 个子任务" to "Running · {0} subtasks",
         "运行中 · 子任务待核对" to "Running · subtasks need checking",
@@ -2605,9 +2604,9 @@ internal object LocalizationCatalog {
         "配置未发送，请检查连接" to "Configuration was not sent. Check your connection.",
         "配置未确认" to "Configuration unconfirmed",
         "配置未确认，请刷新核对" to "Configuration is unconfirmed. Refresh to check.",
+        "配置未确认，请检查连接" to "Configuration is unconfirmed. Check your connection.",
     )
     private fun part17(): Map<String, String> = mapOf(
-        "配置未确认，请检查连接" to "Configuration is unconfirmed. Check your connection.",
         "配置请求未发送，请检查连接后重试" to "The configuration request was not sent. Check the connection and try again.",
         "配额不可用" to "Quota unavailable",
         "配额数据格式无法识别，请升级 Host 后重试" to "Unrecognized quota format. Update Host and try again.",
@@ -2823,8 +2822,6 @@ internal object LocalizationCatalog {
         "原生权限预设：自动审查。预设名称只标识配置，实际范围以原生报告的权限事实为准。",
         "原生权限预设：自定义。预设名称只标识配置，实际范围以原生报告的权限事实为准。",
         "受限操作直接失败；这不代表自动批准所有操作。",
-        "受项目或引擎策略限制，实际为工作区可写",
-        "受项目或引擎策略限制，实际只读",
         "只读",
         "只读分析并给出计划，不修改文件",
         "可信的读取操作直接执行，其他操作先申请审批。",
@@ -2832,8 +2829,9 @@ internal object LocalizationCatalog {
         "在手机或电脑上查看并决定。",
         "外部沙箱",
         "完全访问",
+        "完全访问未生效，实际为工作区可写",
+        "完全访问未生效，实际只读",
         "完全访问模式允许联网，无法单独限制网络；请先选择只读或工作区可写。",
-        "完全访问（受项目限制，不启用）",
         "完全访问（默认预设）",
         "审批处理者：未知。",
         "审批处理者：由我处理。在手机或电脑上查看并决定。",

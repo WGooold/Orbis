@@ -2928,7 +2928,7 @@ Item {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: "新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。"
+                    text: "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。"
                     color: Theme.inkMuted
                     font.pixelSize: Theme.caption
                     wrapMode: Text.WordWrap

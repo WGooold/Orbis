@@ -55,7 +55,7 @@ export type AgentActivateContext = {
   requireCurrent?: () => void;
   deviceId?: string;
   launchId?: string;
-  /** New Codex worker only: a scoped project or policy requires native confinement. */
+  /** New Codex worker only: verify native confinement when the backend catalog disallows full access. */
   requireRestrictedSandbox?: boolean;
   /** Claude's preallocated native identity, durably recorded before terminal launch. */
   expectedSessionId?: string;
