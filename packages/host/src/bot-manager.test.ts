@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, type Tool } from "@earendil-works/pi-ai";
+import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { BotStatus } from "@orbis/protocol";
+import { Value } from "typebox/value";
 import { BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
@@ -52,6 +54,79 @@ afterEach(async () => {
 });
 
 describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
+  it.each([
+    { mode: "graph", refs: {}, strict: false },
+    { mode: "review_loop", refs: { workspaceFrom: "", reworkToNodeId: " \t " }, strict: false },
+    { mode: "graph", refs: { workspaceFrom: " \t ", reworkToNodeId: "" }, strict: true },
+    { mode: "graph", refs: { workspaceFrom: null, reworkToNodeId: null }, strict: true },
+  ])("creates and extends a $mode write/review draft through Pi tools with root refs $refs", async ({ mode, refs, strict }) => {
+    const stateDir = await makeTempDir("orbis-bot-collab-tools-");
+    const { faux, resolver } = makeFauxResolver();
+    const manager = new BotManager(stateDir, { modelResolver: resolver });
+    const invoke = async (name: string, args: Record<string, unknown>) => {
+      let tools: Tool[] = [];
+      faux.setResponses([
+        (context) => {
+          tools = context.tools ?? [];
+          return fauxAssistantMessage([fauxToolCall(name, args)]);
+        },
+        fauxAssistantMessage([fauxText("草案已更新")]),
+      ]);
+      await manager.open({ prompt: name });
+      const tool = tools.find((t) => t.name === name)!;
+      // Codex forwards the source schema with strict: null. Also exercise Pi's explicit strict conversion.
+      for (const setting of strict ? [null, true] : [null]) {
+        const [wire] = convertResponsesTools([tool], { strict: setting });
+        if (wire?.type !== "function" || !wire.parameters) throw new Error(`Missing schema: ${name}`);
+        expect(Value.Check(wire.parameters, args), `${name} strict=${setting}`).toBe(true);
+      }
+      const snapshot = await manager.read();
+      expect(snapshot.items).toHaveLength(0);
+      expect(snapshot.collabGroups).toHaveLength(1);
+      return snapshot.collabGroups![0]!;
+    };
+    const root = {
+      nodeId: "implement", title: "写", role: "implementer", agentKind: "codex", prompt: "实现",
+      dependsOn: [], joinMode: "all", branch: "bot/implement", readOnly: false, maxReworkRounds: 5, ...refs,
+    };
+    const review = {
+      nodeId: "review", title: "审", role: "reviewer", agentKind: "claude", prompt: "审查",
+      dependsOn: ["implement"], joinMode: "all", branch: "bot/implement", readOnly: true,
+      workspaceFrom: " implement ", reworkToNodeId: " implement ", maxReworkRounds: 2,
+    };
+    try {
+      const draft = await invoke("orchestrate_collaboration", {
+        title: "写+审", mode, draft: true, repoPath: stateDir, maxRounds: 3, initialContract: "只审不改", nodes: [root, review],
+      });
+      expect(draft).toMatchObject({ mode, status: "draft", maxRounds: 3 });
+      expect(draft.nodes[0]!.workspaceFrom).toBeUndefined();
+      expect(draft.nodes[0]!.reworkTarget).toBeUndefined();
+      expect(draft.nodes[1]).toMatchObject({
+        workspaceFrom: "implement", readOnly: true, reworkTarget: { nodeId: "implement", maxRounds: 2 },
+      });
+      expect(draft.edges).toMatchObject([
+        { kind: "depends_on", fromNodeId: "implement", toNodeId: "review" },
+        { kind: "review_feedback", fromNodeId: "review", toNodeId: "implement" },
+      ]);
+      const extended = await invoke("add_collab_node", {
+        groupId: draft.groupId, ...root, nodeId: "extra", branch: "bot/extra",
+      });
+      expect(extended.nodes).toHaveLength(3);
+      expect(extended.nodes[2]!.workspaceFrom).toBeUndefined();
+      expect(extended.nodes[2]!.reworkTarget).toBeUndefined();
+      expect(extended.edges).toEqual(draft.edges);
+      const reviewed = await invoke("add_collab_node", {
+        groupId: draft.groupId, ...review, nodeId: "extra-review", branch: "bot/extra",
+        dependsOn: ["extra"], workspaceFrom: " extra ", reworkToNodeId: " extra ",
+      });
+      expect(reviewed.nodes[3]).toMatchObject({
+        workspaceFrom: "extra", readOnly: true, reworkTarget: { nodeId: "extra", maxRounds: 2 },
+      });
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it("migrates legacy v1 ledgers & guides, materializes worker-only bin/orbis-bot, and enforces revision conflicts", async () => {
     const stateDir = await makeTempDir("orbis-bot-v2-mig-");
     const homeDir = join(stateDir, "bot", "home");

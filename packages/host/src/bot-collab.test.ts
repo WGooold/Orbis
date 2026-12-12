@@ -150,6 +150,28 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     expect(unlocked).toEqual(["b"]);
   });
 
+  it.each(["workspaceFrom", "reworkTarget"])("normalizes blank %s but still requires a real ancestor on create and append", (field) => {
+    const node = { title: "节点", role: "implementer", agentKind: "codex", prompt: "实现" } as const;
+    const input = { groupId: "cg-refs", title: "引用", repoPath: "/tmp/orbis", draft: true };
+    const ref = (id: string) =>
+      field === "workspaceFrom" ? { workspaceFrom: id } : { reworkTarget: { nodeId: id, maxRounds: 5 } };
+    const root = { ...node, nodeId: "root", ...ref("  ") };
+    const peer = { ...node, nodeId: "peer", dependsOn: ["root"] };
+    const check = { ...node, nodeId: "check", dependsOn: ["root"] };
+    const tail = { ...node, nodeId: "tail", dependsOn: ["check"] };
+    const rec = createCollabGroup({ ...input, nodes: [root, peer] });
+    expect(rec.group.nodes[0]).not.toHaveProperty(field);
+    for (const id of ["check", "peer", "missing", "tail", "null"]) {
+      const invalid = { ...check, ...ref(` ${id} `) };
+      const message = `${field} '${id}' on node 'check' must reference an upstream ancestor`;
+      expect(() => createCollabGroup({ ...input, nodes: [root, peer, invalid, tail] })).toThrow(message);
+      expect(() => addNodeToCollabGroup(rec, invalid)).toThrow(message);
+    }
+    expect(rec.group.nodes).toHaveLength(2);
+    expect(addNodeToCollabGroup(rec, { ...check, ...ref("") })).not.toHaveProperty(field);
+    expect(addNodeToCollabGroup(rec, { ...tail, ...ref(" root ") })).toHaveProperty(field);
+  });
+
   it("runs bounded review_loop rework on request_changes and escalates to needs_you at maxRounds", () => {
     const rec = createCollabGroup({
       groupId: "cg-loop-1",

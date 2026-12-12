@@ -11,9 +11,9 @@ export interface BotForemanCollabNodeToolInput {
   dependsOn?: string[];
   joinMode?: BotCollabJoinMode;
   branch?: string;
-  workspaceFrom?: string;
+  workspaceFrom?: string | null;
   readOnly?: boolean;
-  reworkToNodeId?: string;
+  reworkToNodeId?: string | null;
   maxReworkRounds?: number;
 }
 
@@ -174,6 +174,15 @@ const CollabJoinModeUnion = Type.Union([
   Type.Literal("pick_one"),
 ]);
 
+// Some providers require every key without making optional properties nullable.
+function optionalAncestorId(description: string) {
+  return Type.Optional(
+    Type.Union([Type.String(), Type.Null()], {
+      description: `${description}。根节点或无引用时省略；若必填则传 null 或空字符串。`,
+    }),
+  );
+}
+
 const CollabNodeToolFields = {
   nodeId: Type.String({ minLength: 1 }),
   title: Type.String({ minLength: 1 }),
@@ -183,19 +192,9 @@ const CollabNodeToolFields = {
   dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
   joinMode: Type.Optional(CollabJoinModeUnion),
   branch: Type.Optional(Type.String()),
-  workspaceFrom: Type.Optional(
-    Type.String({
-      minLength: 1,
-      description: "复用指定上游祖先节点的同一 Git Worktree（常用于只读审查者或同分支接力工序）；缺省则创建独立工作树",
-    }),
-  ),
+  workspaceFrom: optionalAncestorId("复用指定上游祖先节点的 Git Worktree（常用于只读审查或同分支接力）"),
   readOnly: Type.Optional(Type.Boolean({ description: "是否声明为只读校验/审查节点" })),
-  reworkToNodeId: Type.Optional(
-    Type.String({
-      minLength: 1,
-      description: "当本节点审查给出 verdict=request_changes 时，自动打回重跑的上游祖先节点 ID",
-    }),
-  ),
+  reworkToNodeId: optionalAncestorId("本节点给出 verdict=request_changes 时自动打回的上游祖先节点 ID"),
   maxReworkRounds: Type.Optional(
     Type.Integer({
       minimum: 1,

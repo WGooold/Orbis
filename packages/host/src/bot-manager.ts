@@ -1654,21 +1654,6 @@ export class BotManager {
       },
 
       orchestrateCollaboration: async (args) => {
-        const mapNode = (n: BotForemanCollabNodeToolInput): CollabNodeInput => ({
-          nodeId: n.nodeId,
-          title: n.title,
-          role: n.role,
-          agentKind: n.agentKind,
-          prompt: n.prompt,
-          ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
-          ...(n.joinMode !== undefined ? { joinMode: n.joinMode } : {}),
-          ...(n.branch !== undefined ? { branch: n.branch } : {}),
-          ...(n.workspaceFrom !== undefined ? { workspaceFrom: n.workspaceFrom } : {}),
-          ...(n.readOnly !== undefined ? { readOnly: n.readOnly } : {}),
-          ...(n.reworkToNodeId
-            ? { reworkTarget: { nodeId: n.reworkToNodeId, maxRounds: n.maxReworkRounds ?? 3 } }
-            : {}),
-        });
         const res = await this.orchestrateCollaboration({
           title: args.title,
           mode: args.mode ?? "graph",
@@ -1676,7 +1661,7 @@ export class BotManager {
           ...(args.repoPath !== undefined ? { repoPath: args.repoPath } : {}),
           ...(args.maxRounds !== undefined ? { maxRounds: args.maxRounds } : {}),
           ...(args.initialContract !== undefined ? { initialContract: args.initialContract } : {}),
-          nodes: args.nodes.map(mapNode),
+          nodes: args.nodes.map(collabNodeFromTool),
         });
         return {
           groupId: res.group.groupId,
@@ -1687,21 +1672,7 @@ export class BotManager {
       },
 
       addCollabNode: async ({ groupId, ...n }) => {
-        const res = await this.addCollabNode(groupId, {
-          nodeId: n.nodeId,
-          title: n.title,
-          role: n.role,
-          agentKind: n.agentKind,
-          prompt: n.prompt,
-          ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
-          ...(n.joinMode !== undefined ? { joinMode: n.joinMode } : {}),
-          ...(n.branch !== undefined ? { branch: n.branch } : {}),
-          ...(n.workspaceFrom !== undefined ? { workspaceFrom: n.workspaceFrom } : {}),
-          ...(n.readOnly !== undefined ? { readOnly: n.readOnly } : {}),
-          ...(n.reworkToNodeId
-            ? { reworkTarget: { nodeId: n.reworkToNodeId, maxRounds: n.maxReworkRounds ?? 3 } }
-            : {}),
-        });
+        const res = await this.addCollabNode(groupId, collabNodeFromTool(n));
         return { nodeId: res.node.nodeId, launched: res.launched };
       },
 
@@ -4622,6 +4593,24 @@ async function runShellPrecheck(command: string, cwd: string): Promise<{ ok: boo
     const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}`.trim().slice(-500);
     return { ok: false, code, output: combined };
   }
+}
+
+function collabNodeFromTool(n: BotForemanCollabNodeToolInput): CollabNodeInput {
+  const workspaceFrom = n.workspaceFrom?.trim();
+  const reworkToNodeId = n.reworkToNodeId?.trim();
+  return {
+    nodeId: n.nodeId,
+    title: n.title,
+    role: n.role,
+    agentKind: n.agentKind,
+    prompt: n.prompt,
+    ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+    ...(n.joinMode !== undefined ? { joinMode: n.joinMode } : {}),
+    ...(n.branch !== undefined ? { branch: n.branch } : {}),
+    ...(workspaceFrom ? { workspaceFrom } : {}),
+    ...(n.readOnly !== undefined ? { readOnly: n.readOnly } : {}),
+    ...(reworkToNodeId ? { reworkTarget: { nodeId: reworkToNodeId, maxRounds: n.maxReworkRounds ?? 3 } } : {}),
+  };
 }
 
 function sanitizeBranchName(raw: string): string {
