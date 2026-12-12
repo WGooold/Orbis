@@ -5987,14 +5987,17 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(entry.waitForExistence(timeout: 8))
         entry.tap()
         XCTAssertTrue(backToChat.waitForExistence(timeout: 5))
-        while Date() < liveDeadline && !settleBtn.exists {
+        let resultCard = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "orbis-bot-item-")).firstMatch
+        let settledLine = app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch
+        while Date() < liveDeadline && !settledLine.exists && !(resultCard.exists && !app.buttons.matching(NSPredicate(format: "label == %@", "停止")).firstMatch.exists && !dock.exists) {
             if dock.exists {
                 let approveOnce = dock.buttons.matching(NSPredicate(format: "label IN %@", ["批准一次", "允许一次", "允许", "Allow once"])).firstMatch
                 if approveOnce.exists && approveOnce.isHittable { approveOnce.tap() }
             }
             Thread.sleep(forTimeInterval: 1.5)
         }
-        XCTAssertTrue(settleBtn.exists, "工作台应展示已完成任务的结项按钮")
+        XCTAssertTrue(settledLine.exists || resultCard.exists)
+        XCTAssertFalse(settleBtn.exists)
         backToChat.tap()
         XCTAssertTrue(entry.waitForExistence(timeout: 5))
         let toBottom = app.buttons["回到底部"].firstMatch
@@ -6003,13 +6006,8 @@ final class OrbisUITests: XCTestCase {
         XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
         saveShot("08-live-gpt-zero-path-boundary-session", app: app)
         entry.tap()
-        XCTAssertTrue(settleBtn.waitForExistence(timeout: 5))
-
-        // Screenshot 09: Settle completed item cleanly into single-line archive bar
-        settleBtn.tap()
-        let settledLine = app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch
-        XCTAssertTrue(settledLine.waitForExistence(timeout: 25), "工作台应保留单行归档记录")
-        saveShot("09-live-gpt-settled-clean", app: app)
+        XCTAssertFalse(settleBtn.exists)
+        saveShot("09-live-gpt-workbench-results", app: app)
         backToChat.tap()
 
         // Screenshot 10: Zero-config full-disk workspace (host.workspace.v1) opens directly on Project Bot's primary projectDir (api-server)

@@ -455,7 +455,6 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
       sendToWorker: ok,
       stopWorker: ok,
       cancelQueuedWorker: ok,
-      cleanupWorktree: ok,
       orchestrateCollaboration: vi.fn(ok),
       addCollabNode: vi.fn(ok),
       selectRaceWinner: vi.fn(ok),

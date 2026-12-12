@@ -348,7 +348,6 @@ struct OrbisBotCollabCanvasSheet: View {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)
         }
         let canAttachReviewer = node.role != "reviewer" && !alreadyHasReviewer && ["draft", "running", "needs_you"].contains(group.status)
-        let winnerIds = Set(pendingWinnerCandidates(group).map(\.nodeId))
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -448,16 +447,7 @@ struct OrbisBotCollabCanvasSheet: View {
                             store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
                         }
                     }
-                    if winnerIds.contains(node.nodeId) {
-                        actionButton(
-                            L10n.tr("采用此方案"),
-                            primary: true,
-                            palette: palette,
-                            identifier: "orbis-bot-collab-pick-\(node.nodeId)"
-                        ) {
-                            store.controlHostBot(action: "select_race_winner", groupId: group.groupId, nodeId: node.nodeId)
-                        }
-                    } else if node.status == "failed" {
+                    if node.status == "failed" {
                         actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
                             store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
                         }
@@ -493,9 +483,6 @@ struct OrbisBotCollabCanvasSheet: View {
                     }
                 }
                 if let escalatedRev, group.status == "needs_you" {
-                    actionButton(L10n.tr("强制通过审查"), primary: true, palette: palette) {
-                        store.controlHostBot(action: "approve_review_override", groupId: group.groupId, nodeId: escalatedRev.nodeId)
-                    }
                     actionButton(L10n.tr("再跑一轮"), primary: false, palette: palette) {
                         store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: escalatedRev.nodeId)
                     }
@@ -503,12 +490,6 @@ struct OrbisBotCollabCanvasSheet: View {
                 if group.status == "running" || group.status == "needs_you" {
                     actionButton(L10n.tr("停止协作组"), primary: false, palette: palette) {
                         store.controlHostBot(action: "stop_collab_group", groupId: group.groupId)
-                    }
-                }
-                if group.status == "completed" || group.status == "failed" || group.status == "cancelled" {
-                    actionButton(L10n.tr("合并并清理"), primary: true, palette: palette) {
-                        store.controlHostBot(action: "cleanup_collab_group", groupId: group.groupId)
-                        dismiss()
                     }
                 }
             }

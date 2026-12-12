@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { exec, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { constants, realpathSync } from "node:fs";
+import { constants, existsSync, realpathSync } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -35,7 +35,7 @@ import { isCodexKind } from "./codex-history-catalog.js";
 import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
 import {
   alreadyPublished, assertWorkspace, captureManualWorkspace, chooseDetail, createWorkspace, evaluateDelivery, publish, removeOwnedWorkspace, Rework,
-  reviewOnly, stopScope, submissionTree, verifyPublished, withRepository, type Delivery, type Grant, type Workspace,
+  deliveryReference, inspectRetainedWorkspace, readOnlyIntent, reviewOnly, stopScope, submissionTree, verifyPublished, withRepository, type Delivery, type Grant, type Workspace,
 } from "./bot-delivery.js";
 import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
 import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
@@ -184,7 +184,8 @@ type PersistedBotLedger = {
 };
 
 type PersistedItemMeta = {
-  handoff?: Workspace & { requirement: string };
+  result?: string;
+  handoff?: Workspace & { requirement: string; submitted?: string };
   workerToken: string;
   turnId?: string;
   previousTurns?: string[];
@@ -206,6 +207,7 @@ type PersistedItemMeta = {
 export type QueuedDispatchSpec = {
   launchStarted?: boolean;
   grant?: Grant;
+  readOnly?: boolean;
   id: string;
   afterIds: string[];
   title: string;
@@ -1014,13 +1016,6 @@ export class BotManager {
 
   async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>) {
     const ledger = await this.#loadLedger();
-    // Direct owner command only. No tool argument, background turn, history
-    // match or config migration can attach a grant to an in-flight task.
-    const handoff = /^接管\s+(item-[a-f0-9]{8}|cg-[a-f0-9]{8})\s+合入本地\s*main[。！!]?$/i.exec(text.trim());
-    if (handoff) {
-      const message = await this.#takeOver(ledger, handoff[1]!);
-      return { ok: true, outcome: "completed" as const, text: message };
-    }
     // An unqualified stop revokes this generation, including launches still
     // awaiting a runtime ID. A named stop must not affect unrelated work.
     const ids = stopScope(text);
@@ -1032,7 +1027,7 @@ export class BotManager {
         const d = ledger.deliveries[item.id];
         if (d && d.phase !== "stopped" && (all || ids.has(item.id))) {
           d.withdrawn = true;
-          this.#pauseDelivery(item, d, "已按用户要求停止合并，保留工作树");
+          await this.#pauseDelivery(ledger, item, d, "已按用户要求停止合并，保留工作树");
           changed = true;
         }
       }
@@ -1054,6 +1049,18 @@ export class BotManager {
         await this.#checkpoint(ledger);
         return { ok: true, outcome: "completed" as const, text: "已撤回对应任务的托管授权，保留现场；不会回滚已合入的提交。" };
       }
+    }
+    // Resolve references only in the current human turn. A reference is never
+    // a grant. An ambiguous target stays in conversation and changes nothing.
+    const followUp = deliveryReference(text, ledger.items.filter(i =>
+      i.origin !== "watched" && (!i.pipelineGroupId || i.pipelineGroupId === i.id) && this.#canManageItem(ledger, i)));
+    if (followUp) {
+      const previous = ledger.notices?.at(-1);
+      const message = await this.#takeOver(ledger, followUp);
+      // An inline retry can already have produced the visible result notice.
+      const latest = ledger.notices?.at(-1);
+      const notified = this.#callbacks?.publishBotNotice && latest !== previous && latest?.subject === followUp;
+      return { ok: true, outcome: "completed" as const, text: notified ? "" : message };
     }
     return this.#ownerTurn.run({ text, epoch: ledger.decisionEpoch }, () => this.#coreEngine.prompt(...args));
   }
@@ -1184,7 +1191,7 @@ export class BotManager {
     for (const item of ledger.items) {
       const d = ledger.deliveries[item.id];
       if (d && d.phase !== "blocked" && d.phase !== "stopped") {
-        this.#pauseDelivery(item, d, "Host 中断，请核对工作树后重新验证");
+        await this.#pauseDelivery(ledger, item, d, "Host 中断，请核对工作树后重新验证");
         interrupted = true;
       }
     }
@@ -1571,6 +1578,7 @@ export class BotManager {
           if (v && typeof v === "object" && typeof v.workerToken === "string") {
             itemMeta[k] = {
               workerToken: v.workerToken,
+              ...(typeof v.result === "string" ? { result: v.result.slice(0, 256) } : {}),
               ...(v.handoff?.manualTree === true ? { handoff: v.handoff } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
               ...(v.inferredIdle ? { inferredIdle: true } : {}),
@@ -1980,16 +1988,6 @@ export class BotManager {
         return { status: res.status, message: res.message };
       },
 
-      cleanupWorktree: async ({ itemId, force }) => {
-        if (force || (await this.#loadLedger()).decisionMode !== "manual") return { status: "error", message: "模型不能代替用户清理工作树" };
-        const res = await this.handleControl({
-          action: "cleanup_worktree",
-          itemId,
-          ...(force !== undefined ? { force } : {}),
-        });
-        return { status: res.status, message: res.message };
-      },
-
       orchestrateCollaboration: async (args) => {
         const res = await this.orchestrateCollaboration({
           title: args.title,
@@ -2014,7 +2012,9 @@ export class BotManager {
       },
 
       selectRaceWinner: async ({ groupId, nodeId }) => {
-        if ((await this.#loadLedger()).decisionMode !== "manual") return { status: "error", message: "比稿定标及清理需用户决定" };
+        if (!this.#ownerTurn.getStore() || (await this.#loadLedger()).decisionMode !== "manual") {
+          return { status: "error", message: "当前授权不支持比稿后启动下游，保留各方案" };
+        }
         const res = await this.handleControl({ action: "select_race_winner", groupId, nodeId });
         return { status: res.status, message: res.message };
       },
@@ -2028,7 +2028,7 @@ export class BotManager {
         const ledger = await this.#loadLedger();
         const hostApprovals = await this.#workbenchApprovals(ledger);
         const workbenchActions = ledger.items
-          .filter((i) => i.status === "needs_you" && this.#canManageItem(ledger, i))
+          .filter((i) => i.status === "needs_you" && !i.pendingAction?.requestId.startsWith("delivery-") && this.#canManageItem(ledger, i))
           .map((i) => ({
             itemId: i.id,
             title: i.title,
@@ -2045,7 +2045,7 @@ export class BotManager {
 
       resolveApproval: async ({ itemId, actionRequestId, decision, optionId, note }) => {
         const ledger = await this.#loadLedger();
-        if (this.#delivery(ledger, itemId)) return { ok: false, error: "托管交付的升级请求只能由用户处理" };
+        if (this.#delivery(ledger, itemId)) return { ok: false, error: "不能通过审批工具改变交付范围或代批权限" };
         const item = ledger.items.find(i => i.id === itemId);
         if (item?.pendingAction?.kind === "approval") {
           return { ok: false, error: "权限请求仅由后台受限委托或用户本人在工作台处理。" };
@@ -2344,7 +2344,11 @@ export class BotManager {
       return { ok: false, error: "电脑端当前没有可用的编码 Agent，请先在 Orbis Host 中启用至少一种编码 Agent" };
     }
 
-    const branch = !grant && args.branch?.trim() ? sanitizeBranchName(args.branch) : null;
+    const ownerText = this.#ownerTurn.getStore()?.text;
+    const isolated = !grant && !args.inheritCwd && ownerText &&
+      !readOnlyIntent(ownerText) && ledger.projectDirs?.includes(repoPath) && existsSync(join(repoPath, ".git"));
+    const branch = !grant && args.branch?.trim() && (!isolated || args.branch.trim() !== "main") ? sanitizeBranchName(args.branch)
+      : isolated ? `orbis-task-${randomUUID()}` : null;
     const inheritCwd = args.inheritCwd?.trim() ? resolve(args.inheritCwd.trim()) : null;
     if (inheritCwd && !this.#isPathWithinProjectScope(inheritCwd, ledger)) {
       return {
@@ -2365,6 +2369,7 @@ export class BotManager {
         return { ok: false, error: `排队任务已达上限 (${MAX_QUEUED_DISPATCHES})` };
       }
       const queued: QueuedDispatchSpec = {
+        ...(ownerText && readOnlyIntent(ownerText) ? { readOnly: true } : {}),
         ...(grant ? { grant } : {}),
         id: itemId,
         afterIds,
@@ -2485,6 +2490,7 @@ export class BotManager {
       delete meta.finished;
       delete meta.activeQuestion;
       delete meta.reportedOutcome;
+    delete meta.result;
       delete meta.autoReleaseAt;
       meta.awaitingTurnStart = true;
       if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
@@ -3400,6 +3406,15 @@ export class BotManager {
     }
     if (!changed && !nextDirs) return { status: "unchanged" };
     if (nextDirs) changes.projectDirs = nextDirs;
+    if (nextDirs || changes.worktreeRoot !== undefined || changes.enabled === false ||
+        (changes.decisionMode === "manual" && ledger.decisionMode !== "manual")) {
+      for (const meta of Object.values(internal.itemMeta)) {
+        if (meta.handoff) {
+          delete meta.handoff;
+          internalChanged = true;
+        }
+      }
+    }
     if (internalChanged) await this.#saveInternalState(internal);
     // Metadata events can lag a scope edit. Stage the current identity/location
     // and removals together, so a failed rename changes neither in memory.
@@ -3420,7 +3435,8 @@ export class BotManager {
           const upgrade = mode === "full" && d.mode === "smart" && !scopeChanged && !d.withdrawn &&
             patch.enabled !== false && (patch.worktreeRoot === undefined || patch.worktreeRoot === ledger.worktreeRoot);
           if (!upgrade) d.withdrawn = true;
-          this.#pauseDelivery(item, d, upgrade ? `旧授权失效。可发送「接管 ${item.id} 合入本地 main」重新授权。` : "授权范围已变化，旧授权失效；请停止托管并重新派单");
+          // Already in the ledger write queue; the scope commit below persists this change.
+          await this.#pauseDelivery(null, item, d, upgrade ? `授权已变化，保留原成果，未自动沿用旧授权。` : "授权范围已变化，旧授权失效");
         }
       }
       await this.#commitLedger(ledger);
@@ -3456,7 +3472,8 @@ export class BotManager {
       const shouldRemove = input.clearCompleted
         ? item.status === "completed" || item.status === "failed"
         : Boolean(input.itemId && item.id === input.itemId);
-      if (shouldRemove && (!this.#delivery(ledger, item.id) || (ledger.deliveries[item.id]?.phase === "stopped" && !item.pipelineGroupId))) {
+      const isolated = item.origin !== "watched" && (item.pipelineGroupId || !item.cwd || item.cwd !== item.repoPath);
+      if (shouldRemove && !isolated && !this.#delivery(ledger, item.id)) {
         if (item.origin !== "watched" && !(await this.#closeDispatchedRuntime(item, { archive: true }))) {
           continue;
         }
@@ -3564,38 +3581,70 @@ export class BotManager {
     const meta = internal.itemMeta[id];
     const prior = ledger.deliveries[id];
     const saved = prior ?? meta?.handoff;
-    const denied = "未接管：仅支持全程托管下有原始授权依据的专属在途任务；历史、旁路或已撤回任务不会被改动。";
-    if (!this.#callbacks || !ledger.enabled || ledger.decisionMode !== "full" || !item || !saved || !meta?.taskPrompt ||
-        item.origin === "watched" || !item.runtimeId || !item.sessionId || !saved.requirement || !meta.workerToken ||
+    const receipt = ledger.settledRecords?.find(r => r.id === id);
+    if (receipt?.delivery || receipt?.finding) return receipt.summary;
+    const denied = "未改动：无法核实独立工作树、原始需求或本轮有效交卷，已保留现场。";
+    if (!item || !this.#callbacks || !ledger.enabled || item.origin === "watched" || !ledger.projectDirs?.includes(item.repoPath)) return denied;
+    // A retry never consumes a major-decision confirmation or renews a revoked grant.
+    if (prior && prior.epoch === ledger.decisionEpoch && prior.phase === "blocked") {
+      if (prior.withdrawn || prior.confirmation || !prior.submitted || !item.pendingAction?.requestId.startsWith("delivery-") ||
+          prior.pair?.waiting && !prior.pair.review) return item.pendingPrompt || denied;
+      prior.phase = "submitted";
+      item.pendingAction = null;
+      item.pendingPrompt = null;
+      item.status = "running";
+      await this.#startDelivery(ledger, item, prior, undefined, true);
+      return item.pendingPrompt ?? ledger.settledRecords?.find(r => r.id === id)?.summary ?? item.activitySummary ?? denied;
+    }
+    if (!saved) return denied;
+    if (reviewOnly(saved.requirement)) return "原需求限制了修改或集成，保留现场，未合入。";
+    if (!prior && item.status === "completed" && meta?.handoff && !saved.submitted) {
+      // Older receipts had no commit pin. Current Git facts can inform the
+      // owner, but must never retroactively attest to what the worker submitted.
+      if (saved.cwd !== item.cwd || saved.repo !== item.repoPath || saved.branch !== item.branch) return denied;
+      try {
+        const { detail } = await inspectRetainedWorkspace(saved);
+        return `${detail}。缺少交卷时的提交凭据，已保留，未合入。`;
+      } catch { return denied; }
+    }
+    if (ledger.decisionMode !== "full") return meta?.result ?? "没有主分支写入授权，保留原任务和工作树。";
+    const submitted = saved.submitted;
+    const completed = !prior && item.status === "completed" && meta?.reportedOutcome === "succeeded" && !!submitted && submitted !== saved.start;
+    if (!meta?.taskPrompt || !saved.requirement || !meta.workerToken || meta.approval ||
+        (!completed && (!item.runtimeId || !item.sessionId)) ||
         item.cwd !== saved.cwd || item.repoPath !== saved.repo || item.branch !== saved.branch ||
-        !ledger.projectDirs?.includes(item.repoPath) || reviewOnly(`${saved.requirement}\n${meta.taskPrompt}`) ||
-        ledger.settledRecords?.some(r => r.id === id) || meta.activeQuestion || meta.reportedOutcome ||
+        reviewOnly(meta.taskPrompt) || receipt || meta.activeQuestion || (meta.reportedOutcome && !completed) ||
         ledger.items.some(i => i !== item && i.cwd === item.cwd && i.id !== prior?.pair?.reviewerId) ||
         internal.queuedDispatches.some(q => q.afterIds.includes(id) || q.inheritCwd === item.cwd)) return denied;
     // Never lift an explicit stop, replay a publishing intent, or replace
     // an already-current decision by retrying a conversational command.
-    const inFlight = !prior?.submitted && this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) === "running";
+    const inFlight = !submitted && this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) === "running";
     if (prior ? prior.withdrawn || prior.candidate || prior.epoch === ledger.decisionEpoch || prior.phase !== "blocked" ||
         !item.pendingAction?.requestId.startsWith("delivery-") || (!prior.submitted && !inFlight) || (prior.pair?.waiting && !prior.pair.review)
-      : item.pipelineGroupId || item.status !== "running" || item.pendingAction || !saved.manualTree || !inFlight) return denied;
+      : item.pipelineGroupId || item.pendingAction || !saved.manualTree || (!completed && (item.status !== "running" || !inFlight))) return denied;
     const epoch = ledger.decisionEpoch;
     const head = await assertWorkspace(saved).catch(() => null);
-    if (!head || (prior?.submitted && head !== prior.submitted) ||
+    if (!head || (submitted && head !== submitted) ||
         (inFlight && this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) !== "running") || epoch !== ledger.decisionEpoch || this.#disposed ||
         !ledger.items.includes(item) || ledger.deliveries[id] !== prior || meta !== internal.itemMeta[id] ||
-        (prior ? prior.phase !== "blocked" || prior.withdrawn : item.status !== "running" || meta.handoff !== saved || item.pendingAction)) return denied;
-    const d: Delivery = { ...saved, mode: "full", epoch, phase: prior?.submitted ? "submitted" : "working",
-      round: prior?.round ?? 1, log: [...(prior?.log ?? []), "用户点名授权接管至本地 main"] };
+        (prior ? prior.phase !== "blocked" || prior.withdrawn : item.status !== (completed ? "completed" : "running") || meta.handoff !== saved || item.pendingAction)) return denied;
+    const d: Delivery = { ...saved, mode: "full", epoch, phase: submitted ? "submitted" : "working",
+      round: prior?.round ?? 1, log: [...(prior?.log ?? []), "用户要求继续核对原任务"] };
     delete d.confirmation;
+    this.#cancelAutoRelease(id);
     ledger.deliveries[id] = d;
     delete meta.handoff;
+    delete meta.reportedOutcome;
+    delete meta.result;
+    delete meta.autoReleaseAt;
     item.pendingAction = null;
     item.pendingPrompt = null;
     item.status = "running";
-    item.activitySummary = "已接管 · 仅限本地 main";
+    item.activitySummary = "继续核对原任务与实际变更";
     await this.#checkpoint(ledger);
+    await this.#saveInternalState(internal);
     if (d.submitted) await this.#startDelivery(ledger, item, d, undefined, true);
-    return `已接管 ${id}，继续按原需求独立验证和交付；以工作台记录为准。`;
+    return item.pendingPrompt ?? ledger.settledRecords?.find(r => r.id === id)?.summary ?? item.activitySummary;
   }
 
   // A write/review group owns ONE grant, workspace, round counter and receipt.
@@ -3684,7 +3733,7 @@ export class BotManager {
     this.#notify(await this.read());
   }
 
-  #pauseDelivery(item: BotDispatchItem, d: Delivery, reason: string, confirmation?: string) {
+  async #pauseDelivery(ledger: PersistedBotLedger | null, item: BotDispatchItem, d: Delivery, reason: string, confirmation?: string) {
     d.phase = "blocked";
     delete d.confirmation;
     if (confirmation) d.confirmation = confirmation;
@@ -3692,14 +3741,13 @@ export class BotManager {
     item.status = "needs_you";
     item.updatedAt = Date.now();
     item.pendingPrompt = reason.slice(0, 512);
-    item.activitySummary = "托管暂停 · 已保留现场";
+    item.activitySummary = "已暂停 · 已保留现场";
     item.pendingAction = {
       requestId: `delivery-${randomUUID()}`, kind: "confirm", title: item.title, prompt: item.pendingPrompt,
-      options: [
-        { id: "approve_once", label: confirmation ? "同意并复验" : "重新核验", tone: "primary" },
-        { id: "reject", label: "停止托管", tone: "danger" },
-      ], createdAt: item.updatedAt,
+      options: [{ id: "reject", label: "停止", tone: "danger" }], createdAt: item.updatedAt,
     };
+    if (ledger) await this.#publish(ledger, "blocked", d.pair?.id ?? item.id, item.pendingAction.requestId,
+      `「${item.title}」已暂停，保留现场。${item.pendingPrompt}`);
   }
 
   readonly #choosing = new Set<string>();
@@ -3743,7 +3791,7 @@ export class BotManager {
       }
     } catch {
       if (!meta.activeQuestion && !item.pendingAction && d.phase === "working") {
-        this.#pauseDelivery(item, d, "无法确认总管答复已送达，请核对会话");
+        await this.#pauseDelivery(ledger, item, d, "无法确认总管答复已送达，请核对会话");
         await this.#checkpoint(ledger);
       }
     } finally { this.#choosing.delete(request.requestId); }
@@ -3780,6 +3828,17 @@ export class BotManager {
         const internal = await this.#loadInternalState();
         const meta = internal.itemMeta[item.id];
         if (!meta?.taskPrompt) throw new BotError("缺少原始任务");
+        const checkApprovals = async () => {
+          for (const member of peer ? [item, peer] : [item]) {
+            const state = internal.itemMeta[member.id];
+            if (!state || state.activeQuestion || state.approval || (member.runtimeId && cb.listApprovals &&
+                (await cb.listApprovals({ runtimeId: member.runtimeId, sessionId: member.sessionId })).length)) {
+              throw new BotError("会话还有未处理的提问或权限请求，未继续集成");
+            }
+          }
+          guard();
+        };
+        await checkApprovals();
         if (!d.submitted) throw new BotError("没有有效交卷，不能代替工人提交或验收");
         await this.#checkpoint(ledger);
         guard();
@@ -3804,7 +3863,7 @@ export class BotManager {
           if (confirmed && confirmed !== evaluated.binding) throw new BotError("确认后目标、基线或提交已变动，请重新核验");
           if (evaluated.next !== undefined) {
             if (evaluated.major && !confirmed && d.round < 3) {
-              this.#pauseDelivery(item, d, `需要决定下一步：${evaluated.next}。仅同意继续实施，不代表同意合并。`, evaluated.binding);
+              await this.#pauseDelivery(ledger, item, d, `下一步涉及超出当前授权的重大变更，尚未继续：${evaluated.next}`, evaluated.binding);
               await this.#checkpoint(ledger);
               return;
             }
@@ -3817,7 +3876,7 @@ export class BotManager {
             c = evaluated.candidate;
             if (!c) throw new BotError("缺少核验候选");
             if (evaluated.confirmation && evaluated.confirmation !== confirmed) {
-              this.#pauseDelivery(item, d, `重大事项：${c.summary}。${c.review}。允许复验后合入本地 main？${c.base.slice(0, 9)} → ${c.head.slice(0, 9)}`, evaluated.confirmation);
+              await this.#pauseDelivery(ledger, item, d, `变更涉及超出当前授权的重大取舍，未合入：${c.review}`, evaluated.confirmation);
               await this.#checkpoint(ledger);
               return;
             }
@@ -3825,7 +3884,7 @@ export class BotManager {
             d.candidate = c;
             item.activitySummary = `独立核验通过 · 正在集成本地 main@${c.base.slice(0, 10)}`;
             await this.#checkpoint(ledger);
-            guard();
+            await checkApprovals();
             await publish(d, c, guard);
           }
         }
@@ -3837,8 +3896,8 @@ export class BotManager {
         const proof = c ? { delivery: { target: c.target, head: c.head, base: c.base, commit: c.commit, checks: c.checks, review: review ?? c.review } } : { finding };
         const receipt: BotSettledRecord = {
           id: item.id, title: d.pair ? this.#pair(ledger, d).record.group.title : item.title, origin: "dispatched", settledAt: Date.now(), ...proof,
-          summary: c ? `本地 ${basename(d.repo).slice(0, 80) || "项目"}/main@${c.commit.slice(0, 12)} 已合并、复验，未推送或部署。${c.summary}。手验：${c.steps}。有问题可直接反馈现象或说「重开 ${item.id}」。`.slice(0, 512)
-            : `调研结论（未改代码）：${conclusion}。依据：${finding?.source} @${d.start.slice(0, 10)}。反馈请回复「重开 ${item.id}」。`.slice(0, 512),
+          summary: c ? `本地 ${basename(d.repo).slice(0, 80) || "项目"}/main@${c.commit.slice(0, 12)} 已合并、复验，未推送或部署。${c.summary}。手验：${c.steps}。`.slice(0, 512)
+            : `调研结论（未改代码）：${conclusion}。依据：${finding?.source} @${d.start.slice(0, 10)}。`.slice(0, 512),
         };
         // Single atomic ledger change for removing the live item and recording
         // the verified outcome. Cleanup is best effort and never replayed.
@@ -3874,7 +3933,9 @@ export class BotManager {
             ledger.revision++;
             await this.#saveLedger(ledger);
           }
-        } catch { /* Preserve ambiguous, reused, dirty or locked worktrees. */ }
+        } catch { /* Never retry removal on a changed or locked tree. */ }
+        const retained = receipt.worktreeCleaned ? "" : ` 工作树已保留：${d.branch}。`;
+        await this.#publish(ledger, "result", item.id, c?.commit ?? d.start, `「${receipt.title}」${receipt.summary}${retained}`);
         await this.#advanceDependentDispatches(ledger);
         this.#notify(await this.read());
       } catch (err) {
@@ -3927,7 +3988,7 @@ export class BotManager {
         }
         if (d.phase === "publishing") reason = `集成未确认，请核对本地 main 后复验：${reason}`;
         if (!["stopped", "blocked"].includes(d.phase) && d.attempt === requestId) {
-          this.#pauseDelivery(item, d, reason);
+          await this.#pauseDelivery(ledger, item, d, reason);
           await this.#checkpoint(ledger);
         }
       }
@@ -4027,6 +4088,8 @@ export class BotManager {
       }
       if (Object.values(ledger.deliveries).some(other => resolve(targetCwd) === other.cwd && other !== spec.reviewFor)) throw new BotError("托管工作树不可复用");
       const workerToken = randomBytes(delivery || spec.reviewFor || handoff ? 24 : 6).toString("hex");
+      const requirement = delivery?.requirement ?? handoff?.requirement ?? this.#ownerTurn.getStore()?.text;
+      const readOnly = spec.readOnly || readOnlyIntent(requirement ?? "") || readOnlyIntent(spec.prompt);
       const deliveredPrompt = spec.noEnvelope
         ? spec.prompt
         : renderWorkerDispatchPrompt({
@@ -4037,7 +4100,9 @@ export class BotManager {
             ...(spec.upstreamSummaries && spec.upstreamSummaries.length > 0
               ? { upstreamSummaries: spec.upstreamSummaries }
               : {}),
-            prompt: delivery ? `用户原话：${delivery.requirement}\n本阶段：${spec.prompt}\n${DELIVERY_RULES}` : spec.prompt,
+            prompt: delivery || handoff
+            ? `用户原话：${requirement}\n本阶段：${spec.prompt}\n${readOnly ? "只读任务：不得修改文件、提交或合并，只报告结论与仓库出处（相对路径:行号）。" : DELIVERY_RULES}`
+            : readOnly ? `本任务只读，不修改文件或执行合并。\n${spec.prompt}` : spec.prompt,
           });
 
     let checkPermission: (() => void) | undefined;
@@ -4067,11 +4132,11 @@ export class BotManager {
       if (!validCodexWorkerPermissions(preset, true)) throw new BotError("Codex 子会话权限预设已失效，请重新选择");
       const permissions: Record<string, string> = {};
       for (const [id, value] of Object.entries(preset)) {
-        if (spec.readOnly && id === "sandbox") continue;
+        if (readOnly && id === "sandbox") continue;
         if (value === SAVED_CODEX_PERMISSION) savedCodexPermissionIds.push(id);
         else permissions[id] = value;
       }
-      if (spec.readOnly) permissions.sandbox = "readOnly";
+      if (readOnly) permissions.sandbox = "readOnly";
       // A project fence (ADR-0111) cannot coexist with unrestricted filesystem access.
       if (ledger.projectDirs?.length && permissions.sandbox === "dangerFullAccess") delete permissions.sandbox;
       if (Object.keys(permissions).length) configuration = { ...configuration, permissions };
@@ -4150,7 +4215,7 @@ export class BotManager {
           requireCurrent();
           if (delivery) {
             ledger.deliveries[item.id] = delivery;
-            item.activitySummary = "托管施工中 · 目标本地 main";
+            item.activitySummary = readOnly ? "正在只读核查" : "在隔离工作树中处理，尚未集成";
           }
           if (collab) Object.assign(collab.node, { status: "running", itemId: item.id, cwd: item.cwd,
             branch: item.branch, activitySummary: collab.activity, updatedAt: now });
@@ -4314,6 +4379,7 @@ export class BotManager {
             keepOpen: q.keepOpen,
             noEnvelope: q.noEnvelope,
             prompt: q.prompt,
+            ...(q.readOnly ? { readOnly: true } : {}),
             upstreamSummaries,
           });
           const meta = internal.itemMeta[item.id];
@@ -4418,11 +4484,13 @@ export class BotManager {
     const id = group.groupId;
     if (group.status === "completed" || group.status === "failed") {
       const count = group.nodes.filter(n => n.status === "completed").length;
-      await this.#publish(ledger, "result", id, group.status, `协作 ${id} ${group.status === "completed" ? "已完成" : "未能完成"}（${count}/${group.nodes.length} 个节点完成）。详情见工作台。`);
+      await this.#publish(ledger, "result", id, group.status, `协作 ${id} ${group.status === "completed" ? "已交卷" : "未能完成"}（${count}/${group.nodes.length} 个节点完成）。没有统一核验的集成结果，保留各工作树。`);
     } else if (group.status === "needs_you") {
       const key = eventKey(group.nodes.filter(n => n.status === "needs_you" || n.status === "failed" ||
         (n.joinMode === "pick_one" && !n.selectedUpstreamId)).map(n => [n.nodeId, n.round]));
-      await this.#publish(ledger, "decision", id, key, `协作 ${id} 需要你在工作台选择下一步。`);
+      const reason = group.nodes.some(n => n.status === "failed") ? "节点执行失败"
+        : group.nodes.some(n => n.status === "needs_you") ? "有待处理的请求或未通过的审查" : "多个候选尚未核定";
+      await this.#publish(ledger, "decision", id, key, `协作 ${id} 已暂停：${reason}，保留各方案和现场。`);
     }
   }
 
@@ -4443,7 +4511,9 @@ export class BotManager {
           recordActivity(item, "等待接力完成");
         } else {
           const failed = members.some(i => i.status === "failed") || cascade.cancelled.some(c => members.some(i => i.id === c.failedDepId));
-          await this.#publish(ledger, "result", root, String(item.round ?? 1), `任务 ${root} ${failed ? "未能完成，请检查阻塞" : "已完成"}，详情见工作台。`);
+          const detail = failed ? "执行失败，已保留现场。" : item.origin === "watched" ? "原会话已结束，未改动其工作树。"
+            : internal.itemMeta[item.id]?.result ?? "已交卷，未核实独立提交或集成结果，保留现场。";
+          await this.#publish(ledger, "result", root, String(item.round ?? 1), `任务 ${root} ${detail}详情见工作台。`);
         }
       }
     } catch {
@@ -4863,7 +4933,7 @@ export class BotManager {
           if (!owner || delivery.phase === "blocked" || delivery.phase === "stopped") return;
           if (!active) {
             if (update.status === "running" || update.pendingPrompt || update.status === "error") {
-              this.#pauseDelivery(owner, delivery, "非当前写审会话发生变化，请核实");
+              await this.#pauseDelivery(ledger, owner, delivery, "非当前写审会话发生变化，请核实");
               await this.#checkpoint(ledger);
             }
             return;
@@ -4876,7 +4946,7 @@ export class BotManager {
         if (delivery.phase === "blocked" || delivery.phase === "stopped") return;
         if (delivery.phase !== "working") {
           if (update.pendingPrompt || update.status === "error" || (update.status === "running" && delivery.phase !== "submitted")) {
-            this.#pauseDelivery(item, delivery, "交卷后会话状态变化，请核实");
+            await this.#pauseDelivery(ledger, item, delivery, "交卷后会话状态变化，请核实");
             await this.#checkpoint(ledger);
           } else if (delivery.phase === "submitted" && update.status === "idle") {
             await this.#startDelivery(ledger, item, delivery);
@@ -4892,7 +4962,7 @@ export class BotManager {
             return;
           }
           if (update.status === "error" || (update.turnCompleted && !meta?.activeQuestion && !item.pendingAction)) {
-            this.#pauseDelivery(item, delivery, "未收到有效交卷，请确认工人提交后再核验");
+            await this.#pauseDelivery(ledger, item, delivery, "未收到有效交卷，请确认工人提交后再核验");
             await this.#checkpoint(ledger);
           }
           return;
@@ -4924,7 +4994,7 @@ export class BotManager {
           item.pendingAction = null;
           item.pendingPrompt = null;
           if (delivery) {
-            this.#pauseDelivery(item, delivery, failure ?? "Claude Code 执行失败，请检查电脑端");
+            await this.#pauseDelivery(ledger, item, delivery, failure ?? "Claude Code 执行失败，请检查电脑端");
             return this.#checkpoint(ledger);
           }
           return this.#finishObservedTurn(ledger, internal, item, meta, true, failure ?? "Claude Code 执行失败，请检查电脑端");
@@ -5132,6 +5202,10 @@ export class BotManager {
       if (meta.reportedOutcome || meta.activeQuestion || meta.approval || (item.status !== "running" && !meta.inferredIdle)) {
         return { ok: true, text: "Already handled" };
       }
+      // Worker questions cannot turn delivery into a generic approval prompt.
+      if (/(?:是否|要不要|能否|可以|允许|确认).{0,16}(?:合并到|合入|清理工作树|删除工作树|合并.{0,6}(?:main|主分支))|(?:should|can|may) (?:i|we) (?:merge|remove the worktree)/i.test(question)) {
+        return { ok: false, error: "不要合并或清理工作树。按原需求完成自测并交卷，Host 会独立核验。" };
+      }
       this.#cancelEdges(item);
       delete meta.inferredIdle;
       delete meta.finished;
@@ -5231,7 +5305,7 @@ export class BotManager {
       }
       if (d) {
         if (flags.outcome === "failed") {
-          this.#pauseDelivery(item, d, "工人报告失败，待处理");
+          await this.#pauseDelivery(ledger, item, d, "工人报告失败，待处理");
         } else {
           d.phase = "submitted";
           item.activitySummary = "已交卷 · 等待会话空闲后独立核验";
@@ -5252,7 +5326,7 @@ export class BotManager {
               d.submitted = head;
               if (head === d.start && meta) d.report = summary.slice(0, 2000).replaceAll(meta.workerToken, "[redacted]");
             }
-          } catch { if (d.phase === "submitted") this.#pauseDelivery(item, d, "无法核对授权、交卷提交或审查结论"); }
+          } catch { if (d.phase === "submitted") await this.#pauseDelivery(ledger, item, d, "无法核对授权、交卷提交或审查结论"); }
         }
         await this.#checkpoint(ledger);
         if (d.phase === "submitted") await this.#startDelivery(ledger, ledger.items.find(i => i.id === d.pair?.id) ?? item, d);
@@ -5292,6 +5366,20 @@ export class BotManager {
       const keepOpen = meta?.keepOpen === true;
       const autoReleaseAt =
         !keepOpen && this.#autoReleaseMs > 0 && item.runtimeId ? now + this.#autoReleaseMs : undefined;
+      if (outcome === "succeeded" && meta.handoff && !item.pipelineGroupId) {
+        const ws = meta.handoff;
+        try {
+          const { head, detail } = await inspectRetainedWorkspace(ws);
+          if (meta.handoff !== ws || !ledger.projectDirs?.includes(ws.repo)) throw new BotError("授权范围发生变化");
+          const restricted = reviewOnly(ws.requirement) || reviewOnly(meta.taskPrompt ?? "");
+          if (!restricted && head !== ws.start) ws.submitted = head;
+          meta.result = `${detail}。${restricted ? "按原要求保留" : "没有主分支写入授权"}，未合入。`;
+        } catch (err) {
+          delete meta.handoff;
+          meta.result = `未合入，保留现场：${err instanceof Error ? err.message : "无法核实交卷来源"}`;
+        }
+        item.activitySummary = meta.result = meta.result.slice(0, 256);
+      }
       internal.itemMeta[item.id] = {
         ...meta, awaitingTurnStart: false,
         reportedOutcome: outcome,
@@ -5430,6 +5518,11 @@ export class BotManager {
         return { status: "error", snapshot: await this.read() };
       }
       if (delivery.withdrawn || delivery.epoch !== ledger.decisionEpoch) return { status: "error", message: "旧授权无效，请重新派单", snapshot: await this.read() };
+      // Only a previously advertised legacy confirmation can consume a
+      // one-shot grant. A new stop-only blocker is not an approval prompt.
+      if (!pending.options.some(o => o.id === "approve_once")) {
+        return { status: "error", message: "这不是权限请求，保留现场", snapshot: await this.read() };
+      }
       const confirmation = delivery.confirmation;
       delete delivery.confirmation;
       delivery.phase = "submitted";
@@ -5698,56 +5791,20 @@ export class BotManager {
           if (!input.nodeId) {
             return { status: "error", message: "缺少胜出节点编号", snapshot: await this.read() };
           }
-          const { winner, cleanupNodes } = selectRaceWinner(record, input.nodeId, now);
-          for (const loser of cleanupNodes) {
-            const linked = loser.itemId ? ledger.items.find((i) => i.id === loser.itemId) : undefined;
-            if (linked?.runtimeId) {
-              await this.#callbacks
-                ?.closeRuntime?.({
-                  runtimeId: linked.runtimeId,
-                  agentKind: linked.agentKind,
-                  sessionId: linked.sessionId,
-                })
-                .catch(() => undefined);
-            }
-            if (loser.cwd && loser.cwd !== record.group.repoPath) {
-              await execFileAsync("git", ["-C", record.group.repoPath, "worktree", "remove", "--force", loser.cwd]).catch(
-                () => undefined,
-              );
-            }
-          }
+          const { winner } = selectRaceWinner(record, input.nodeId, now);
           await this.#launchReadyCollabNodes(ledger, internal, record);
           await this.#groupNotice(ledger, record.group);
           await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
           const snap = await this.read();
           this.#notify(snap);
-          return { status: "applied", message: `已采纳 ${winner.title} 并清理落选工作树`, snapshot: snap };
+          return { status: "applied", message: `已采纳 ${winner.title}，保留各方案工作树`, snapshot: snap };
         }
 
         if (input.action === "cleanup_collab_group") {
-          const uniqueWorktrees = new Set<string>();
-          for (const n of record.group.nodes) {
-            if (n.cwd && n.cwd !== record.group.repoPath) {
-              uniqueWorktrees.add(n.cwd);
-            }
+          // Old clients may call this action “merge”. It never authorizes deletion.
+          if (input.force || record.group.status !== "completed" || record.group.nodes.some(n => !n.cwd || n.cwd !== record.group.repoPath)) {
+            return { status: "conflict", message: "无法证明协作成果已集成，保留任务和工作树", snapshot: await this.read() };
           }
-          if (!input.force) {
-            for (const wt of uniqueWorktrees) {
-              try {
-                const { stdout } = await execFileAsync("git", ["-C", wt, "status", "--porcelain"]);
-                if (stdout.trim().length > 0) {
-                  return {
-                    status: "conflict",
-                    message: "协作组工作树仍有未提交修改，已暂停删除目录",
-                    snapshot: await this.read(),
-                  };
-                }
-              } catch {
-                // Ignore already-removed worktrees during group cleanup preflight.
-              }
-            }
-          }
-
           const linkedIds = new Set(
             record.group.nodes.map((n) => n.itemId).filter((id): id is string => Boolean(id)),
           );
@@ -5761,23 +5818,6 @@ export class BotManager {
                 message: "未能关闭协作组后台子会话，请稍后重试",
                 snapshot: await this.read(),
               };
-            }
-          }
-
-          let cleanedAny = false;
-          for (const wt of uniqueWorktrees) {
-            try {
-              await execFileAsync("git", [
-                "-C",
-                record.group.repoPath,
-                "worktree",
-                "remove",
-                ...(input.force ? ["--force"] : []),
-                wt,
-              ]);
-              cleanedAny = true;
-            } catch {
-              // Ignore already-removed worktrees during group cleanup.
             }
           }
 
@@ -5799,9 +5839,8 @@ export class BotManager {
             id: record.group.groupId,
             origin: "dispatched",
             title: record.group.title,
-            summary: cleanedAny ? "协作组已清理临时工作树" : "协作组已验收结项",
+            summary: "已归档协作记录，未执行合并或清理",
             settledAt: now,
-            ...(cleanedAny ? { worktreeCleaned: true } : {}),
           };
           ledger.settledRecords = [...(ledger.settledRecords ?? []), settledRecord].slice(-64);
           await this.#saveLedger(ledger);
@@ -6016,28 +6055,9 @@ export class BotManager {
     }
 
     if (input.action === "settle_item" || input.action === "cleanup_worktree") {
-      let cleaned = false;
       if (item.origin !== "watched") {
-        const hasSeparateWorktree =
-          input.action === "cleanup_worktree" &&
-          Boolean(item.cwd && item.repoPath && item.cwd !== item.repoPath);
-        if (hasSeparateWorktree && !input.force) {
-          try {
-            const { stdout } = await execFileAsync("git", ["-C", item.cwd, "status", "--porcelain"]);
-            if (stdout.trim().length > 0) {
-              return {
-                status: "conflict",
-                message: "工作树仍有未提交修改，已暂停删除目录",
-                snapshot: await this.read(),
-              };
-            }
-          } catch (err) {
-            return {
-              status: "error",
-              message: err instanceof Error ? err.message : "清理工作树失败",
-              snapshot: await this.read(),
-            };
-          }
+        if (input.force || item.status !== "completed" || item.pipelineGroupId || !item.cwd || item.cwd !== item.repoPath) {
+          return { status: "conflict", message: "尚无独立核验的集成记录，保留任务和工作树", snapshot: await this.read() };
         }
         const closed = await this.#closeDispatchedRuntime(item, { archive: true });
         if (!closed) {
@@ -6047,30 +6067,6 @@ export class BotManager {
             snapshot: await this.read(),
           };
         }
-        if (hasSeparateWorktree) {
-          try {
-            await execFileAsync("git", [
-              "-C",
-              item.repoPath,
-              "worktree",
-              "remove",
-              ...(input.force ? ["--force"] : []),
-              item.cwd,
-            ]);
-            cleaned = true;
-          } catch (err) {
-            if (item.runtimeId) {
-              item.runtimeId = null;
-              item.updatedAt = now;
-              await this.#saveLedger(ledger);
-            }
-            return {
-              status: "error",
-              message: err instanceof Error ? err.message : "清理工作树失败",
-              snapshot: await this.read(),
-            };
-          }
-        }
       }
 
       this.#stopEdges(item, internal);
@@ -6079,13 +6075,8 @@ export class BotManager {
         id: item.id,
         origin: item.origin ?? "dispatched",
         title: item.title,
-        summary: cleaned
-          ? "已清理临时工作树"
-          : item.origin === "watched"
-            ? "已确认结项（原会话保留）"
-            : (item.summary ?? "已验收结项"),
+        summary: item.origin === "watched" ? "已取消跟踪（原会话保留）" : "已归档任务记录，未执行合并或清理",
         settledAt: now,
-        ...(cleaned ? { worktreeCleaned: true } : {}),
       };
       delete internal.itemMeta[item.id];
       this.#retireDispatchedItems(internal, [item]);
@@ -6125,6 +6116,9 @@ export class BotManager {
         ledger.settledRecords?.some(r => r.id === groupId)) throw new BotError("重复的协作编号");
     const record = createCollabGroup({ ...input, repoPath: resolvedRepo.repoPath, groupId, now });
     const owner = this.#ownerTurn.getStore();
+    if (owner && readOnlyIntent(owner.text) && record.group.nodes.some(n => n.role !== "reviewer" && !n.readOnly)) {
+      throw new BotError("原始需求只读，不能启动写入节点");
+    }
     if (ledger.decisionMode !== "manual" && !input.draft) {
       const writer = record.group.nodes.find(n => n.role === "implementer");
       const reviewer = record.group.nodes.find(n => n.role === "reviewer");

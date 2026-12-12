@@ -290,7 +290,6 @@ internal fun OrbisBotCollabCanvasDialog(
         val base = availableAgents.filter { it.isNotBlank() }
         if (base.isNotEmpty()) base.distinct() else listOf("codex", "claude", "pi")
     }
-    val winnerCandidates = remember(group) { pendingWinnerCandidates(group).map { it.nodeId }.toSet() }
     val escalatedRev = remember(group) { pendingEscalatedReviewer(group) }
     val nodeBounds = remember(group.groupId, group.nodes.size) { mutableStateMapOf<String, Rect>() }
 
@@ -631,17 +630,7 @@ internal fun OrbisBotCollabCanvasDialog(
                             onControl("attach_collab_reviewer", group.groupId, selectedNode.nodeId, null)
                         }
                     }
-                    if (selectedNode.nodeId in winnerCandidates) {
-                        CollabActionButton(
-                            label = L10n.tr("采用此方案"),
-                            primary = true,
-                            enabled = connected,
-                            palette = palette,
-                            testTag = "orbis-bot-collab-pick-${selectedNode.nodeId}",
-                        ) {
-                            onControl("select_race_winner", group.groupId, selectedNode.nodeId, null)
-                        }
-                    } else if (selectedNode.status == "failed") {
+                    if (selectedNode.status == "failed") {
                         CollabActionButton(L10n.tr("重跑节点"), primary = true, enabled = connected, palette = palette) {
                             onControl("retry_collab_node", group.groupId, selectedNode.nodeId, null)
                         }
@@ -682,9 +671,6 @@ internal fun OrbisBotCollabCanvasDialog(
                 }
             }
             if (escalatedRev != null && group.status == "needs_you") {
-                CollabActionButton(L10n.tr("强制通过审查"), primary = true, enabled = connected, palette = palette) {
-                    onControl("approve_review_override", group.groupId, escalatedRev.nodeId, null)
-                }
                 CollabActionButton(L10n.tr("再跑一轮"), primary = false, enabled = connected, palette = palette) {
                     onControl("retry_collab_node", group.groupId, escalatedRev.nodeId, null)
                 }
@@ -692,12 +678,6 @@ internal fun OrbisBotCollabCanvasDialog(
             if (group.status == "running" || group.status == "needs_you") {
                 CollabActionButton(L10n.tr("停止协作组"), primary = false, enabled = connected, palette = palette) {
                     onControl("stop_collab_group", group.groupId, null, null)
-                }
-            }
-            if (group.status == "completed" || group.status == "failed" || group.status == "cancelled") {
-                CollabActionButton(L10n.tr("合并并清理"), primary = true, enabled = connected, palette = palette) {
-                    onControl("cleanup_collab_group", group.groupId, null, null)
-                    onDismiss()
                 }
             }
         }

@@ -1745,8 +1745,6 @@ internal fun OrbisBotLiveWorkbench(
     onOpenItem: (BotDispatchItemUi) -> Unit,
     onOpenExternalRuntime: (String, String?) -> Unit,
     onWatchSession: (String, Boolean) -> Unit,
-    onSettleItem: (String) -> Unit,
-    onCleanupWorktree: (String) -> Unit,
     onControlCollab: (action: String, groupId: String, nodeId: String?, agentKind: String?) -> Unit = { _, _, _, _ -> },
     onUpgradeItem: (action: String, itemId: String) -> Unit = { _, _ -> },
     onStopWorker: (String) -> Unit = {},
@@ -1829,9 +1827,7 @@ internal fun OrbisBotLiveWorkbench(
                         palette = palette,
                         onOpen = { onOpenItem(item) },
                         onUnwatch = { item.runtimeId?.let { onWatchSession(it, false) } },
-                        onSettle = { onSettleItem(item.id) },
                         onStop = { onStopWorker(item.id) },
-                        onCleanupWorktree = { onCleanupWorktree(item.id) },
                         onUpgrade = { act -> onUpgradeItem(act, item.id) },
                     )
                 }
@@ -2029,9 +2025,7 @@ private fun OrbisBotWorkbenchItemRow(
     palette: OrbisPalette,
     onOpen: () -> Unit,
     onUnwatch: () -> Unit,
-    onSettle: () -> Unit,
     onStop: () -> Unit,
-    onCleanupWorktree: () -> Unit,
     onUpgrade: (String) -> Unit = {},
 ) {
     val canOpen = (!item.runtimeId.isNullOrBlank() && item.runtimeId in state.runtimes) || !item.sessionId.isNullOrBlank()
@@ -2186,19 +2180,6 @@ private fun OrbisBotWorkbenchItemRow(
                         modifier = Modifier.testTag("orbis-bot-upgrade-compare-${item.id}"),
                     )
                 }
-                val canCleanup = !item.isWatched && !item.worktreeCleaned
-                NeumorphTextButton(
-                    text = when {
-                        item.isWatched -> L10n.tr("确认结项")
-                        canCleanup -> L10n.tr("合并并结项")
-                        else -> L10n.tr("结项归档")
-                    },
-                    onClick = { if (canCleanup) onCleanupWorktree() else onSettle() },
-                    enabled = state.e2eReady && !state.botBusy,
-                    filled = item.status == "completed",
-                    dismissOnClick = false,
-                    modifier = Modifier.testTag("orbis-bot-settle-${item.id}"),
-                )
             }
         }
     }
@@ -2385,7 +2366,14 @@ internal fun OrbisBotDecisionDock(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (action != null && action.options.isNotEmpty()) {
+                    if (action?.requestId?.startsWith("delivery-") == true) {
+                        NeumorphTextButton(
+                            text = L10n.tr("停止"),
+                            onClick = { onRespond(pendingItem, "reject", null) },
+                            enabled = state.e2eReady && !state.botBusy,
+                            dismissOnClick = false,
+                        )
+                    } else if (action != null && action.options.isNotEmpty()) {
                         action.options.take(3).forEach { opt ->
                             val isApprove = opt.tone == "primary" || opt.id == "approve" || opt.id == "allow"
                             val isDanger = opt.tone == "danger" || opt.id == "reject" || opt.id == "deny"
@@ -2437,7 +2425,6 @@ internal fun OrbisBotDecisionDock(
 
     val group = actionableGroup ?: return
     val isDraft = group.status == "draft"
-    val candidates = remember(group) { pendingWinnerCandidates(group) }
     val escalatedRev = remember(group) { pendingEscalatedReviewer(group) }
     val dockBorder = if (isDraft) palette.accent.copy(alpha = 0.5f) else palette.warning.copy(alpha = 0.5f)
 
@@ -2462,7 +2449,6 @@ internal fun OrbisBotDecisionDock(
                 Text(
                     text = when {
                         isDraft -> L10n.tr("阵型草案已就绪 · {0}", group.title)
-                        candidates.isNotEmpty() -> L10n.tr("比稿方案待选定 · {0}", group.title)
                         escalatedRev != null -> L10n.tr("审查已达轮次上限 · {0}", group.title)
                         else -> group.title
                     },
@@ -2497,9 +2483,8 @@ internal fun OrbisBotDecisionDock(
             Text(
                 text = when {
                     isDraft -> L10n.tr("共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动", group.nodes.size)
-                    candidates.isNotEmpty() -> L10n.tr("各方案已在独立工作树完成求解，请选择胜出方案继续推进")
-                    escalatedRev != null -> escalatedRev.summary ?: escalatedRev.activitySummary ?: L10n.tr("已达有界打回上限，请确认强制通过或加跑一轮")
-                    else -> L10n.tr("协作组等待你的确认")
+                    escalatedRev != null -> escalatedRev.summary ?: escalatedRev.activitySummary ?: L10n.tr("审查未通过，已保留现场")
+                    else -> L10n.tr("协作已暂停，可在对话中说明下一步")
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.ink,
@@ -2527,31 +2512,12 @@ internal fun OrbisBotDecisionDock(
                         dismissOnClick = false,
                         modifier = Modifier.testTag("orbis-bot-dock-start-draft"),
                     )
-                } else if (candidates.isNotEmpty()) {
-                    candidates.forEach { cand ->
-                        NeumorphTextButton(
-                            text = L10n.tr("采用 {0}", cand.title),
-                            onClick = { onControlCollab("select_race_winner", group.groupId, cand.nodeId, null) },
-                            enabled = state.e2eReady && !state.botBusy,
-                            filled = true,
-                            dismissOnClick = false,
-                            modifier = Modifier.testTag("orbis-bot-dock-pick-${cand.nodeId}"),
-                        )
-                    }
                 } else if (escalatedRev != null) {
                     NeumorphTextButton(
                         text = L10n.tr("再跑一轮"),
                         onClick = { onControlCollab("retry_collab_node", group.groupId, escalatedRev.nodeId, null) },
                         enabled = state.e2eReady && !state.botBusy,
                         dismissOnClick = false,
-                    )
-                    NeumorphTextButton(
-                        text = L10n.tr("强制通过"),
-                        onClick = { onControlCollab("approve_review_override", group.groupId, escalatedRev.nodeId, null) },
-                        enabled = state.e2eReady && !state.botBusy,
-                        filled = true,
-                        dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-dock-override-review"),
                     )
                 }
             }
@@ -2672,8 +2638,6 @@ internal fun OrbisBotWorkspaceScreen(
                         },
                         onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
                         onStopWorker = { itemId -> model.controlHostBot(action = "stop_worker", itemId = itemId) },
-                        onSettleItem = { itemId -> model.controlHostBot(action = "settle_item", itemId = itemId) },
-                        onCleanupWorktree = { itemId -> model.controlHostBot(action = "cleanup_worktree", itemId = itemId) },
                         onControlCollab = { action, groupId, nodeId, agentKind ->
                             model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
                         },
@@ -2979,7 +2943,6 @@ internal fun OrbisBotSettingsSheet(
     var selectedAvatarId by rememberSaveable { mutableStateOf("mochi") }
     var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var memoryText by rememberSaveable { mutableStateOf("") }
-    var decisionMode by rememberSaveable { mutableStateOf("manual") }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
     var workerPermissions by remember(state.hostId, snap?.botId, snap?.revision, snap?.codexWorkerPermissionSettings) {
         mutableStateOf(snap?.codexWorkerPermissions.orEmpty())
@@ -3022,7 +2985,6 @@ internal fun OrbisBotSettingsSheet(
                 memoryText = snap.memory
                 selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
                 editedProjectDirs = snap.projectDirs
-                decisionMode = snap.decisionMode ?: "manual"
                 allowApprovalDelegation = snap.allowApprovalDelegation
                 autoTidyUp = snap.autoTidyUp
                 lookAroundEnabled = snap.lookAroundEnabled
@@ -3122,22 +3084,6 @@ internal fun OrbisBotSettingsSheet(
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
-                        if (snap?.decisionMode != null) {
-                            Text(L10n.tr("交付决策"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                listOf("manual" to L10n.tr("人工决策"), "smart" to L10n.tr("智能托管"), "full" to L10n.tr("全程托管")).forEach { (key, label) ->
-                                    NeumorphTextButton(label, { decisionMode = key },
-                                        modifier = Modifier.weight(1f).testTag("orbis-bot-decision-$key"),
-                                        enabled = state.e2eReady && !state.botBusy, filled = decisionMode == key, dismissOnClick = false)
-                                }
-                            }
-                            Text(L10n.tr("人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
-                            Text(L10n.tr("在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
-                            if (editedProjectDirs.isEmpty() && decisionMode != "manual") {
-                                Text(L10n.tr("请先绑定项目仓库。"), style = MaterialTheme.typography.labelMedium, color = palette.ink)
-                            }
-                            Box(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(1.dp).background(palette.hairline.copy(alpha = 0.6f)))
-                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -3145,7 +3091,7 @@ internal fun OrbisBotSettingsSheet(
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(L10n.tr("允许自动审批低风险权限"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
-                                Text(L10n.tr("命令代批与交付决策相互独立"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                Text(L10n.tr("仅限低风险的单次只读请求"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
                             }
                             NeumorphSwitch(
                                 checked = allowApprovalDelegation,
@@ -3255,7 +3201,6 @@ internal fun OrbisBotSettingsSheet(
                                 rev = it.revision,
                                 soul = soulText,
                                 mem = memoryText,
-                                decisionMode = it.decisionMode?.let { decisionMode },
                                 allowApprovalDelegation = allowApprovalDelegation,
                                 codexWorkerPermissions = workerPermissions.takeIf { values ->
                                     permissionSettings.isNotEmpty() && values != it.codexWorkerPermissions
@@ -3268,8 +3213,7 @@ internal fun OrbisBotSettingsSheet(
                         }
                     },
                     modifier = Modifier.testTag("orbis-bot-save"),
-                    enabled = state.e2eReady && !state.botBusy && snap != null && snap.revision == loadedRevision && snap.botId == loadedBotId &&
-                        (decisionMode == "manual" || editedProjectDirs.isNotEmpty()),
+                    enabled = state.e2eReady && !state.botBusy && snap != null && snap.revision == loadedRevision && snap.botId == loadedBotId,
                     filled = true,
                     dismissOnClick = false,
                 )

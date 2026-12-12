@@ -1264,12 +1264,6 @@ struct OrbisBotLiveWorkbench: View {
                     }
                     .accessibilityIdentifier("orbis-bot-workbench-start-\(group.groupId)")
                 }
-            } else if group.status == "completed" || group.status == "failed" || group.status == "cancelled" {
-                HStack(spacing: 8) {
-                    workbenchActionButton(title: L10n.tr("合并并结项"), primary: true, palette: palette) {
-                        store.controlHostBot(action: "cleanup_collab_group", groupId: group.groupId)
-                    }
-                }
             }
         }
         .padding(10)
@@ -1365,17 +1359,6 @@ struct OrbisBotLiveWorkbench: View {
                         }
                         .accessibilityIdentifier("orbis-bot-upgrade-compare-\(item.id)")
                     }
-
-                    if !isRunning && !isNeedsYou {
-                        workbenchActionButton(
-                            title: L10n.tr(item.isWatched ? "确认结项" : "合并并结项"),
-                            primary: true,
-                            palette: palette
-                        ) {
-                            store.controlHostBot(action: item.isWatched ? "settle_item" : "cleanup_worktree", itemId: item.id)
-                        }
-                        .accessibilityIdentifier("orbis-bot-settle-\(item.id)")
-                    }
                 }
             }
         }
@@ -1428,7 +1411,7 @@ struct OrbisBotLiveWorkbench: View {
     }
 }
 
-/// 0-Token floating Decision Dock pinned right above the composer for item approvals, draft launch, pick_one winner selection, or escalated review.
+/// 0-Token floating Decision Dock pinned right above the composer for item approvals, draft launch, or review retries.
 struct OrbisBotDecisionDock: View {
     @ObservedObject var store: OrbisStore
     let onOpenItem: (BotDispatchItemUi) -> Void
@@ -1494,7 +1477,11 @@ struct OrbisBotDecisionDock: View {
                 .foregroundStyle(palette.secondary)
                 .lineLimit(3)
 
-            if let options = action?.options, !options.isEmpty {
+            if reqId.hasPrefix("delivery-") {
+                dockButton(L10n.tr("停止"), tint: palette.error) {
+                    store.controlHostBot(action: "stop_worker", itemId: item.id)
+                }
+            } else if let options = action?.options, !options.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(options.prefix(3)) { opt in
                         let isDanger = opt.tone == "danger" || opt.id == "reject"
@@ -1529,12 +1516,10 @@ struct OrbisBotDecisionDock: View {
 
     @ViewBuilder
     private func groupDecisionCard(group: BotCollabGroupUi, remainingCount: Int, palette: OrbisPalette) -> some View {
-        let winners = pendingWinnerCandidates(group)
         let escalated = pendingEscalatedReviewer(group)
         let isDraft = group.status == "draft"
         let headerTitle: String = {
             if isDraft { return L10n.tr("草案待确认  {0}", group.title) }
-            if !winners.isEmpty { return L10n.tr("择优定标  {0}", group.title) }
             if escalated != nil { return L10n.tr("审查达上限  {0}", group.title) }
             return L10n.tr("协作待处理  {0}", group.title)
         }()
@@ -1542,13 +1527,10 @@ struct OrbisBotDecisionDock: View {
             if isDraft {
                 return L10n.tr("已排好 {0} 节点协作阵型（当前零 Token 消耗），可直接开跑或点开画布微调模型", "\(group.nodes.count)")
             }
-            if !winners.isEmpty {
-                return L10n.tr("多路候选方案已跑完，挑一个效果最好的保留，其余工作树将自动清理")
-            }
             if let rev = escalated {
-                return rev.summary ?? L10n.tr("已达最大自动打回轮数，请拍板是否再跑一轮或直接放行")
+                return rev.summary ?? L10n.tr("审查未通过，已保留现场")
             }
-            return L10n.tr("请打开拓扑画布检查并处理当前卡点")
+            return L10n.tr("协作已暂停，可在对话中说明下一步")
         }()
 
         VStack(alignment: .leading, spacing: 10) {
@@ -1592,21 +1574,10 @@ struct OrbisBotDecisionDock: View {
                         store.controlHostBot(action: "start_collab_group", groupId: group.groupId)
                     }
                 }
-            } else if !winners.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(winners.prefix(3)) { cand in
-                        dockButton(L10n.tr("采用 {0}", AgentCatalog.botDisplayName(for: cand.agentKind)), tint: palette.accent) {
-                            store.controlHostBot(action: "select_race_winner", groupId: group.groupId, nodeId: cand.nodeId)
-                        }
-                    }
-                }
             } else if let rev = escalated {
                 HStack(spacing: 8) {
                     dockButton(L10n.tr("再跑一轮"), tint: palette.text) {
                         store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: rev.nodeId)
-                    }
-                    dockButton(L10n.tr("强制通过"), tint: palette.accent) {
-                        store.controlHostBot(action: "approve_review_override", groupId: group.groupId, nodeId: rev.nodeId)
                     }
                 }
             } else {
@@ -2389,7 +2360,6 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
-    @State private var decisionMode = "manual"
     @State private var allowDelegation = false
     @State private var workerPermissions: [String: String] = [:]
     @State private var proposedPermissions: [String: String] = [:]
@@ -2461,24 +2431,6 @@ struct OrbisBotSettingsSheet: View {
                         .accessibilityIdentifier("orbis-bot-codex-permissions")
                     }
 
-                    if snap?.decisionMode != nil {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(L10n.tr("交付决策")).font(.orbisBody(.semibold))
-                            Picker(L10n.tr("交付决策"), selection: $decisionMode) {
-                                Text(L10n.tr("人工决策")).tag("manual")
-                                Text(L10n.tr("智能托管")).tag("smart")
-                                Text(L10n.tr("全程托管")).tag("full")
-                            }
-                            .pickerStyle(.segmented)
-                            .accessibilityIdentifier("orbis-bot-decision-mode")
-                            Text(L10n.tr("人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。")).font(.orbisCaption()).foregroundStyle(palette.secondary)
-                            Text(L10n.tr("在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。")).font(.orbisCaption()).foregroundStyle(palette.secondary)
-                            if editedProjectDirs.isEmpty && decisionMode != "manual" {
-                                Text(L10n.tr("请先绑定项目仓库。")).font(.orbisCaption()).foregroundStyle(palette.warning)
-                            }
-                        }
-                    }
-
                     Toggle(isOn: $allowDelegation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("允许自动审批低风险权限"))
@@ -2530,7 +2482,6 @@ struct OrbisBotSettingsSheet: View {
                             store.configureHostBot(
                                 expectedRevision: rev,
                                 soul: soulText,
-                                decisionMode: snap.decisionMode == nil ? nil : decisionMode,
                                 allowApprovalDelegation: allowDelegation,
                                 avatarId: selectedAvatarId,
                                 projectDirs: editedProjectDirs,
@@ -2541,7 +2492,7 @@ struct OrbisBotSettingsSheet: View {
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
                         }
                         .buttonStyle(.plain)
-                        .disabled(store.botBusy || snap == nil || (decisionMode != "manual" && editedProjectDirs.isEmpty))
+                        .disabled(store.botBusy || snap == nil)
                         .accessibilityIdentifier("orbis-bot-save")
                     }
                 }
@@ -2608,7 +2559,6 @@ struct OrbisBotSettingsSheet: View {
         pendingSaveFromRevision = nil
         loadedBotId = snap.botId
         loadedRevision = snap.revision
-        decisionMode = snap.decisionMode ?? "manual"
         allowDelegation = snap.allowApprovalDelegation
         editingPermissions = false
         workerPermissions = snap.codexWorkerPermissions

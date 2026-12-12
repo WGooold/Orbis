@@ -936,7 +936,7 @@ export function selectRaceWinner(
       const loser = group.nodes.find((n) => n.nodeId === siblingId);
       if (loser && loser.status !== "skipped") {
         loser.status = "skipped";
-        loser.activitySummary = "落选分支已标记清理";
+        loser.activitySummary = "未选用，保留工作树";
         loser.updatedAt = now;
         cleanupNodes.push(loser);
       }
@@ -966,14 +966,14 @@ export function selectRaceWinner(
   }
   group.winnerNodeId = winner.nodeId;
   winner.status = "completed";
-  winner.activitySummary = "已选为最终方案，待合并至 main";
+  winner.activitySummary = "已选用，尚未核验集成";
   winner.updatedAt = now;
 
   const cleanupNodes: BotCollabNode[] = [];
   for (const n of group.nodes) {
     if (n.role === "contestant" && n.nodeId !== winner.nodeId) {
       n.status = "skipped";
-      n.activitySummary = "落选分支已标记清理";
+      n.activitySummary = "未选用，保留工作树";
       n.updatedAt = now;
       cleanupNodes.push(n);
     }

@@ -150,8 +150,8 @@ it.each(["dirty", "moved", "conflict", "missing-test", "stale-review", "revoke",
 
 it("serializes parallel changes, validates a new integration base and keeps ignored user content", async () => {
   const f = await fixture("full");
-  const a = await f.dispatch("第一项");
-  const b = await f.dispatch("第二项");
+  const a = await f.dispatch("更新第一项");
+  const b = await f.dispatch("更新第二项");
   await change(a.cwd, "first.md");
   await change(b.cwd, "second.md");
   await writeFile(join(f.repo, ".git/info/exclude"), "local.log\n");
@@ -167,7 +167,19 @@ it("serializes parallel changes, validates a new integration base and keeps igno
   expect(await readFile(join(f.repo, "second.md"), "utf8")).toContain("ok");
 });
 
-it("requires a bound human confirmation for major smart decisions", async () => {
+// Legacy requests may already have been displayed by an older client. Only
+// that persisted, bound choice remains compatible, not a new hidden approval.
+async function restoreLegacyChoice(f: Fixture) {
+  f.manager.dispose();
+  const path = join(f.state, "orbis-bot.json");
+  const ledger = JSON.parse(await readFile(path, "utf8"));
+  ledger.items[0].pendingAction.options.unshift({ id: "approve_once", label: "同意并复验", tone: "primary" });
+  await writeFile(path, JSON.stringify(ledger));
+  f.manager = f.makeManager();
+  await f.manager.warmup();
+}
+
+it("retains major changes without prompting and honors only a previously advertised legacy choice", async () => {
   const f = await fixture();
   const item = await f.dispatch();
   await change(item.cwd);
@@ -179,6 +191,10 @@ it("requires a bound human confirmation for major smart decisions", async () => 
   expect(id).toMatch(/^delivery-/);
   const approve = { itemId: item.id, decision: "approve_once" as const, actionRequestId: id };
   expect((await f.manager.respondPendingAction({ ...approve, actionRequestId: "stale" })).status).toBe("already_resolved");
+  expect(snapshot.items[0]?.pendingAction?.options.map(o => o.id)).toEqual(["reject"]);
+  expect((await f.manager.respondPendingAction(approve)).status).toBe("error");
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  await restoreLegacyChoice(f);
   await f.manager.respondPendingAction(approve);
   expect((await f.manager.read()).settledRecords).toHaveLength(1);
 });
@@ -243,6 +259,7 @@ it("does not transfer a major confirmation to a different target baseline", asyn
   await f.done(item);
   f.faux.setResponses([verdict("major"), verdict()]);
   await f.idle(item);
+  await restoreLegacyChoice(f);
   const base = await change(f.repo, "elsewhere.md");
   const id = (await f.manager.read()).items[0]?.pendingAction?.requestId ?? "";
   await f.manager.respondPendingAction({ itemId: item.id, decision: "approve_once", actionRequestId: id });
@@ -271,7 +288,8 @@ it.each(["before", "after"])('recovers a %s-publication interruption with a sing
   expect(snapshot.items[0]?.status).toBe("needs_you");
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(point === "after" ? head : f.start);
   const action = { itemId: item.id, actionRequestId: snapshot.items[0]?.pendingAction?.requestId ?? "", decision: "approve_once" as const };
-  await Promise.all([restored.respondPendingAction(action), restored.respondPendingAction(action)]);
+  expect((await restored.respondPendingAction(action)).status).toBe("error");
+  await restored.open({ prompt: "请重新核验刚才那个任务" });
   expect(publish).toHaveBeenCalledTimes(point === "after" ? 1 : 2);
   expect((await restored.read()).settledRecords).toHaveLength(1);
   restored.dispose();
@@ -328,7 +346,7 @@ it("cancels dependent work after a user stop and does not resurrect the old gran
   expect((await f.manager.respondPendingAction({ itemId: item.id, actionRequestId: id, decision: "approve_once" })).status).toBe("already_resolved");
 });
 
-it.each(["仅审查，不要合并", "修复标题，不要把改动合入 main", "Fix it, don't auto-merge"])(
+it.each(["仅审查，不要合并", "修复标题，不要把改动合入 main", "修复标题，不需要合并", "修复标题，主分支先别动", "Fix it, don't auto-merge"])(
   "rejects a no-merge instruction even with a permissive reviewer: %s", async owner => {
   const f = await fixture("full");
   const item = await f.dispatch("修复标题", [], owner);
@@ -463,14 +481,20 @@ it("keeps the smart-mode decision to continue separate from permission to merge"
   await f.idle(i);
   const id = (await f.manager.read()).items[0]?.pendingAction?.requestId ?? "";
   expect(id).toMatch(/^delivery-/);
+  await restoreLegacyChoice(f);
   await f.manager.respondPendingAction({ itemId: i.id, actionRequestId: id, decision: "approve_once" });
   expect((await f.manager.read()).items[0]?.round).toBe(2);
   await change(i.cwd);
-  await f.done(i);
-  await f.idle(i);
+  // The fixture's done/idle closures still reference the pre-upgrade manager.
+  expect((await f.manager.handleLoopbackRpc({ action: "worker-done", flags: {
+    item: i.id, token: f.token(i), outcome: "succeeded", summary: "已修正",
+  } })).ok).toBe(true);
+  f.statuses.set(i.runtimeId!, "idle");
+  await f.manager.observeRuntimeUpdate({ runtimeId: i.runtimeId!, status: "idle", turnCompleted: true });
   const second = (await f.manager.read()).items[0]?.pendingAction;
   expect(second?.requestId).not.toBe(id);
-  expect(second?.prompt).toContain("允许复验后合入");
+  expect(second?.prompt).toContain("未合入");
+  expect(second?.options.map(o => o.id)).toEqual(["reject"]);
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
 });
 
@@ -802,6 +826,7 @@ it("honors a stop while a manual task is still eligible for a handoff", async ()
 
 it("scopes a later stop without revoking other work for a new read-only request", () => {
   expect(delivery.stopScope("先不要合并")).toBe("all");
+  expect(delivery.stopScope("不需要合并了")).toBe("all");
   expect(delivery.stopScope("只读")).toBe("all");
   expect(delivery.stopScope("不要把 cg-010203ab 的改动合并")).toEqual(new Set(["cg-010203ab"]));
   expect(delivery.stopScope("只读调查这里，不要合并")).toBeNull();
@@ -816,4 +841,141 @@ it("revokes a registered delivery grant if the first prompt was never accepted",
   expect(snapshot.items[0]?.status).toBe("failed");
   expect(JSON.parse(await readFile(join(f.state, "orbis-bot.json"), "utf8")).deliveries).toEqual({});
   expect(await git(f.repo, "rev-parse", "main")).toBe(f.start);
+});
+
+
+it("checks an ordinary bound request even without a publish grant and preserves a clean, unmerged branch", async () => {
+  const f = await fixture("manual");
+  const i = await f.dispatch("更新说明");
+  expect(i.cwd).not.toBe(f.repo);
+  const head = await change(i.cwd);
+  await f.done(i);
+  await f.idle(i);
+  const notices = f.manager.userNotices();
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.text).toContain(head.slice(0, 10));
+  expect(notices[0]?.text).toContain("未合入");
+  expect(notices[0]?.text).not.toContain("forged");
+  for (const force of [false, true]) {
+    expect((await f.manager.handleControl({ action: "cleanup_worktree", itemId: i.id, force })).status).toBe("conflict");
+  }
+  await f.manager.dismissItem({ clearCompleted: true });
+  expect((await f.manager.read()).items[0]?.status).toBe("completed");
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  expect(await git(i.cwd, "rev-parse", "HEAD")).toBe(head);
+});
+
+it.each(["verified", "changed", "dirty", "readOnly", "withdrawn"])("checks a completed handoff from conversation, not from the worker's claim: %s", async kind => {
+  const f = await fixture("manual");
+  const i = await manualItem(f, kind === "readOnly" ? "只读，看看怎么修复标题" : "修正标题");
+  const head = await change(i.cwd);
+  if (kind === "dirty") await writeFile(join(i.cwd, "mine"), "keep");
+  await f.done(i);
+  await f.idle(i);
+  if (kind === "changed") await change(i.cwd, "other.md");
+  if (kind === "withdrawn") await f.manager.open({ prompt: "不要合并 " + i.id });
+  await full(f);
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+  f.faux.setResponses([verdict()]);
+  await f.manager.open({ prompt: "帮我把刚才做完的那个任务收尾吧" });
+  const snap = await f.manager.read();
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(kind === "verified" ? head : f.start);
+  expect(snap.settledRecords).toHaveLength(kind === "verified" ? 1 : 0);
+  expect(snap.items).toHaveLength(kind === "verified" ? 0 : 1);
+  expect((await stat(i.cwd)).isDirectory()).toBe(true);
+  if (kind === "dirty") expect(await readFile(join(i.cwd, "mine"), "utf8")).toBe("keep");
+});
+
+it("publishes a verified outcome to chat once, never the worker's untrusted message", async () => {
+  const f = await fixture();
+  const item = await f.dispatch("改一下标题", [], "帮我把标题改成更清楚的说法");
+  const head = await change(item.cwd);
+  await f.done(item);
+  expect(f.manager.userNotices()).toEqual([]);
+  f.faux.setResponses([verdict()]);
+  await Promise.all([f.idle(item), f.idle(item)]);
+  const results = f.manager.userNotices();
+  expect(results).toHaveLength(1);
+  expect(results[0]?.kind).toBe("result");
+  expect(results[0]?.text).toContain(head.slice(0, 12));
+  expect(results[0]?.text).toContain("已合并、复验");
+  expect(results[0]?.text).not.toMatch(/forged|重开/);
+});
+
+it.each(["先只看看如何修复，别动代码", "修复后只保留在分支", "分析如何修复？", "Fix this, do not touch main", "Explain the fix, do not edit files"])("never treats a worker patch as authorization: %s", async owner => {
+  const f = await fixture("full");
+  const i = await f.dispatch("修复标题", [], owner);
+  if (owner.startsWith("先只")) expect(f.launches[0]?.configuration?.permissions?.sandbox).toBe("readOnly");
+  await change(i.cwd);
+  await f.done(i);
+  f.faux.setResponses([verdict()]);
+  await f.idle(i);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  expect(f.manager.userNotices()[0]).toMatchObject({ kind: "blocked" });
+  expect(f.manager.userNotices()[0]?.text).toContain("保留现场");
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+});
+
+it("reports integration conflicts, refuses cleanup, and can retry from chat without inventing consent", async () => {
+  const f = await fixture("full");
+  const i = await f.dispatch();
+  const head = await change(i.cwd, "readme.md", "worker");
+  const base = await change(f.repo, "readme.md", "owner");
+  await f.done(i);
+  await f.idle(i);
+  expect(f.manager.userNotices()[0]?.text).toContain("冲突");
+  await f.manager.open({ prompt: "刚才的任务请重新核验" });
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(base);
+  expect(await git(i.cwd, "rev-parse", "HEAD")).toBe(head);
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+});
+
+
+it("does not retry a held decision by inferring authority from a question or an ambiguous reference", () => {
+  const items = [{ id: "item-12345678", title: "标题" }, { id: "item-98765432", title: "颜色" }];
+  for (const phrase of ["之前那个收尾吧", "标题和颜色都合入", "为什么合并了标题？", "标题合并了吗", "标题合并了没", "标题不需要合并", "别把标题合入 main", "只看标题合并情况"]) {
+    expect(delivery.deliveryReference(phrase, items)).toBeUndefined();
+  }
+});
+
+it("does not publish over a pending engine approval", async () => {
+  const f = await fixture("full");
+  const i = await f.dispatch();
+  await change(i.cwd);
+  await f.done(i);
+  f.cb.listApprovals = async () => [{ runtimeId: i.runtimeId!, sessionId: i.sessionId, agentKind: "codex", extensionId: "codex",
+    requestId: "pending-1", kind: "select", title: "command", prompt: "run?" }];
+  f.faux.setResponses([verdict()]);
+  await f.idle(i);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  expect(f.manager.userNotices()[0]?.text).toContain("权限请求");
+});
+
+it("does not remove an unverified group's working trees even through old force controls", async () => {
+  const f = await fixture("manual");
+  const { group } = await f.manager.orchestrateCollaboration({ title: "对比", repoPath: f.repo, mode: "race",
+    nodes: ["left", "right"].map(nodeId => ({ nodeId, title: nodeId, role: "contestant" as const, agentKind: "codex" as const, prompt: "更新说明" })) });
+  const items = (await f.manager.read()).items;
+  expect(items).toHaveLength(2);
+  for (const i of items) { await change(i.cwd); await f.done(i); await f.idle(i); }
+  const other = group.nodes.find(n => n.nodeId === "right")!.cwd!;
+  await writeFile(join(other, "mine"), "keep");
+  expect((await f.manager.handleControl({ action: "select_race_winner", groupId: group.groupId, nodeId: "left" })).status).toBe("applied");
+  for (const force of [false, true]) {
+    expect((await f.manager.handleControl({ action: "cleanup_collab_group", groupId: group.groupId, force })).status).toBe("conflict");
+  }
+  expect(await readFile(join(other, "mine"), "utf8")).toBe("keep");
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+});
+
+it("does not relay a worker's merge question to the owner's approval dock", async () => {
+  const f = await fixture("full");
+  const i = await f.dispatch();
+  const res = await f.manager.handleLoopbackRpc({ action: "worker-ask",
+    flags: { item: i.id, token: f.token(i), question: "是否合并到 main？", options: "是|否" } });
+  expect(res.ok).toBe(false);
+  expect(res.error).toContain("不要合并");
+  expect(f.manager.userNotices()).toEqual([]);
+  expect((await f.manager.read()).items[0]?.pendingAction).toBeFalsy();
 });

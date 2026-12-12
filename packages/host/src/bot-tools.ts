@@ -28,7 +28,7 @@ export interface BotForemanToolCallbacks {
   readSession(args: { sessionId: string; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
   lookAround(): Promise<unknown>;
 
-  // 2. Watch, dispatch, pipeline, steer, rework & worktree cleanup
+  // 2. Watch, dispatch, pipeline, steer, rework
   watchSession(args: { runtimeId: string }): Promise<unknown>;
   unwatchSession(args: { runtimeId: string }): Promise<unknown>;
   resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
@@ -50,7 +50,6 @@ export interface BotForemanToolCallbacks {
   }): Promise<unknown>;
   stopWorker(args: { itemId: string }): Promise<unknown>;
   cancelQueuedWorker(args: { itemId: string }): Promise<unknown>;
-  cleanupWorktree(args: { itemId: string; force?: boolean }): Promise<unknown>;
 
   // 2b. Orthogonal multi-agent collaborative orchestration (ADR-0110)
   orchestrateCollaboration?(args: {
@@ -329,16 +328,6 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       Type.Object({ itemId: Type.String({ minLength: 1 }) }),
       (args: { itemId: string }) => cb.cancelQueuedWorker(args),
     ),
-    makeTool(
-      "cleanup_worktree",
-      "安全清理临时工作树",
-      "校验总管创建的临时工作树无未提交脏文件且已合入后，安全移除目录并更新结项状态。",
-      Type.Object({
-        itemId: Type.String({ minLength: 1 }),
-        force: Type.Optional(Type.Boolean()),
-      }),
-      (args: { itemId: string; force?: boolean }) => cb.cleanupWorktree(args),
-    ),
     ...(cb.orchestrateCollaboration
       ? [
           makeTool(
@@ -390,7 +379,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "select_race_winner",
             "选定胜出方案",
-            "选定多方案比稿或 pick_one 闸门的胜出节点，保留该分支、解锁下游工序并自动清理其余落选工作树。",
+            "选定多方案比稿或 pick_one 闸门的胜出节点，仅解锁下游工序，保留全部工作树；不代表已合入。",
             Type.Object({
               groupId: Type.String({ minLength: 1 }),
               nodeId: Type.String({ minLength: 1 }),

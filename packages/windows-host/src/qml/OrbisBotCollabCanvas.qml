@@ -33,11 +33,6 @@ Popup {
         return nodes.length > 0 ? nodes[0] : null
     }
 
-    // A worker question belongs in the decision dock, not in the review override flow.
-    readonly property bool canOverrideReview: !!group && group.status === "needs_you" && !!selectedNode
-        && selectedNode.status === "needs_you" && (selectedNode.role === "reviewer" || !!selectedNode.reworkTarget?.nodeId)
-    readonly property bool canPickWinner: !!group && group.status === "needs_you"
-        && Workbench.canPickWinner(group, selectedNode)
 
     onClosed: root.closeRequested()
 
@@ -300,40 +295,11 @@ Popup {
                 RowLayout {
                     spacing: 8
                     ActionButton {
-                        objectName: "botPickWinner"
-                        visible: root.canPickWinner
-                        text: "采用此方案"
-                        primary: true
-                        implicitHeight: 40
-                        enabled: root.connected
-                        onClicked: root.controlRequested("select_race_winner", root.group.groupId, root.selectedNode.nodeId)
-                    }
-                    ActionButton {
-                        objectName: "botOverrideReview"
-                        visible: root.canOverrideReview
-                        text: "强制通过审查"
-                        primary: true
-                        implicitHeight: 40
-                        enabled: root.connected
-                        onClicked: root.controlRequested("approve_review_override", root.group.groupId, root.selectedNode.nodeId)
-                    }
-                    ActionButton {
                         visible: root.group && (root.group.status === "running" || root.group.status === "needs_you")
                         text: "停止协作组"
                         implicitHeight: 40
                         enabled: root.connected
                         onClicked: root.controlRequested("stop_collab_group", root.group.groupId, "")
-                    }
-                    ActionButton {
-                        visible: root.group && (root.group.status === "completed" || root.group.status === "failed" || root.group.status === "cancelled")
-                        text: "合并并清理"
-                        primary: true
-                        implicitHeight: 40
-                        enabled: root.connected
-                        onClicked: {
-                            root.controlRequested("cleanup_collab_group", root.group.groupId, "")
-                            root.close()
-                        }
                     }
                 }
             }

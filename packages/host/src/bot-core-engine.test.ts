@@ -38,7 +38,6 @@ function createStubToolCallbacks(overrides: Partial<BotForemanToolCallbacks> = {
     sendToWorker: vi.fn(async (a) => ok(a)),
     stopWorker: vi.fn(async (a) => ok(a)),
     cancelQueuedWorker: vi.fn(async (a) => ok(a)),
-    cleanupWorktree: vi.fn(async (a) => ok(a)),
     listApprovals: vi.fn(async () => []),
     resolveApproval: vi.fn(async (a) => ok(a)),
     waitCondition: vi.fn(async (a) => ok({ waitId: "wait-1", ...a })),

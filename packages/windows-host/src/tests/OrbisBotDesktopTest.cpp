@@ -268,9 +268,9 @@ private slots:
         }
         QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
         QCOMPARE(controller.hostBot().value("decisionMode").toString(), QString("manual"));
-        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_manual"));
-        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_smart"));
-        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_full"));
+        QVERIFY(!findVisualItem(settingsPopupContent, "botDecisionBtn_manual"));
+        QVERIFY(!findVisualItem(settingsPopupContent, "botDecisionBtn_smart"));
+        QVERIFY(!findVisualItem(settingsPopupContent, "botDecisionBtn_full"));
 
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), false);
         {
@@ -594,11 +594,11 @@ private slots:
 
         auto *statusLabel = findVisualItem(botPane, "botStatusLabel");
         auto *modelSelectBtn = findVisualItem(botPane, "botModelSelectBtn");
-        auto *clearBtn = findVisualItem(botPane, "clearCompletedBotBtn");
+        QVERIFY(!findVisualItem(botPane, "clearCompletedBotBtn"));
         auto *decisionDock = findVisualItem(botPane, "botDecisionDockCard");
         auto *watchBtn = findVisualItem(botPane, "watchSessionBtn_codex:ext-99");
         auto *settledRow = findVisualItem(botPane, "settledRow_settled-0");
-        QTRY_VERIFY(statusLabel && modelSelectBtn && modelSelectBtn->isVisible() && clearBtn && clearBtn->isVisible() && decisionDock && decisionDock->isVisible() && watchBtn && watchBtn->isVisible() && settledRow && settledRow->isVisible());
+        QTRY_VERIFY(statusLabel && modelSelectBtn && modelSelectBtn->isVisible() && decisionDock && decisionDock->isVisible() && watchBtn && watchBtn->isVisible() && settledRow && settledRow->isVisible());
         QCOMPARE(statusLabel->property("text").toString(), QString("1 个等待审批"));
 
         auto *reject = findVisualItem(botPane, "dockRejectBtn");
@@ -703,7 +703,7 @@ private slots:
         QCOMPARE(botPane->property("runningCount").toInt(), 1);
         QCOMPARE(botPane->property("needsYouCount").toInt(), 0);
         QCOMPARE(botPane->property("completedCount").toInt(), 0);
-        QVERIFY(!clearBtn->isVisible() && !decisionDock->isVisible());
+        QVERIFY(!decisionDock->isVisible());
         auto *progress = find("botGroupProgress_loop");
         QVERIFY(progress);
         const auto text = progress->property("text").toString();
@@ -786,12 +786,9 @@ private slots:
         auto *canvas = botPane->findChild<QObject *>("orbisBotCollabCanvasModal");
         QVERIFY(canvas);
         QTRY_VERIFY(canvas->property("opened").toBool());
-        canvas->setProperty("selectedNodeId", "write");
-        QTRY_VERIFY(canvas->property("canPickWinner").toBool() && !canvas->property("canOverrideReview").toBool());
-        canvas->setProperty("selectedNodeId", "other");
-        QVERIFY(!canvas->property("canPickWinner").toBool());
-        canvas->setProperty("selectedNodeId", "read");
-        QTRY_VERIFY(canvas->property("canOverrideReview").toBool() && !canvas->property("canPickWinner").toBool());
+        QVERIFY(!canvas->findChild<QObject *>("botPickWinner"));
+        QVERIFY(!canvas->findChild<QObject *>("botOverrideReview"));
+        QVERIFY(!find("settleBotItem_impl"));
         QVERIFY(QMetaObject::invokeMethod(canvas, "close"));
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));

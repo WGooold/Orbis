@@ -362,17 +362,9 @@ class Adr0111LiveProjectBotInstrumentedTest {
             compose.onAllNodesWithText("MALL_WEB_V2", substring = true).onFirst().assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-workbench-entry").performClick()
             compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-settle-$completedItemId").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-item-$completedItemId").performScrollTo().assertIsDisplayed()
             capture("08-android-live-gpt-zero-path-boundary-session")
-
-            // Step 09: Settle completed item cleanly into single-line archive bar
-            compose.onNodeWithTag("orbis-bot-settle-$completedItemId").performClick()
-            waitCondition(25_000, "Completed item should settle into settledRecords") {
-                model.state.value.botSnapshot?.settledRecords?.isNotEmpty() == true
-            }
-            compose.waitForIdle()
-            compose.onNodeWithTag("orbis-bot-settled-archive").assertIsDisplayed()
-            capture("09-android-live-gpt-settled-clean")
+            compose.onNodeWithTag("orbis-bot-settle-$completedItemId").assertDoesNotExist()
             compose.onNodeWithTag("orbis-bot-workbench-return").performClick()
 
             compose.runOnIdle { focusManager?.clearFocus(force = true) }

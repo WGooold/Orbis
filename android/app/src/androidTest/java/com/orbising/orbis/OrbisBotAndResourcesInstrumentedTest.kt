@@ -245,7 +245,7 @@ class OrbisBotAndResourcesInstrumentedTest {
                     workbench = { onReturn ->
                         OrbisBotLiveWorkbench(
                             state = RemoteState(), onOpenItem = {}, onOpenExternalRuntime = { _, _ -> },
-                            onWatchSession = { _, _ -> }, onSettleItem = {}, onCleanupWorktree = {},
+                            onWatchSession = { _, _ -> },
                             onRespond = { _, _, _ -> }, onReturn = onReturn,
                         )
                     },
@@ -346,8 +346,6 @@ class OrbisBotAndResourcesInstrumentedTest {
                                     onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
                                     onOpenExternalRuntime = { rid, _ -> openedRuntimes += rid },
                                     onWatchSession = { _, _ -> },
-                                    onSettleItem = {},
-                                    onCleanupWorktree = {},
                                     onRespond = { _, _, _ -> },
                                     onReturn = onReturn,
                                 )
