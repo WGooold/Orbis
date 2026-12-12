@@ -152,6 +152,10 @@ struct RuntimeSummary: Codable, Hashable, Identifiable {
     var botRole: String? = nil
     var directorySessionId: String? { codexCatalogId ?? sessionId }
     var id: String { runtimeId }
+    func claudeLocalWait(hasRequests: Bool) -> Bool {
+        agentKind == "claude" && status == "waiting_local_interaction" && !hasRequests
+    }
+
     var presentationStatus: String {
         if compactionPhase == "running" && ["idle", "running"].contains(status) { return "compacting" }
         if status == "idle", let tasks = backgroundTasks, tasks.visible {

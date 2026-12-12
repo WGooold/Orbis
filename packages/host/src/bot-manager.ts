@@ -25,6 +25,8 @@ import {
   type HostBotSnapshot,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
+import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
+import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import {
   BOT_BUILTIN_SKILLS,
@@ -159,6 +161,7 @@ type PersistedItemMeta = {
   taskPrompt?: string;
   keepOpen?: boolean;
   awaitingTurnStart?: boolean;
+  claudePrompt?: ClaudeWorkerPrompt;
   reportedOutcome?: "succeeded" | "failed";
   activeQuestion?: { question: string; options?: string[] };
   autoReleaseAt?: number;
@@ -264,10 +267,12 @@ export type BotHostCallbacks = {
       | { type: "new"; agentKind: AgentKind; cwd: string }
       | { type: "resume"; agentKind: AgentKind; sessionId: string };
     purpose?: "worker" | "user";
+    promptCommandId?: string;
     prompt?: string;
     configuration?: SessionConfigurationValues;
-  }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string }>;
+  }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string; localWait?: boolean }>;
   sendPrompt: (params: {
+    promptCommandId?: string;
     runtimeId: string;
     agentKind: AgentKind;
     sessionId: string;
@@ -1270,6 +1275,17 @@ export class BotManager {
             itemMeta[k] = {
               workerToken: v.workerToken,
               ...(typeof v.taskPrompt === "string" && v.taskPrompt.trim() ? { taskPrompt: v.taskPrompt } : {}),
+              ...(v.claudePrompt && typeof v.claudePrompt.commandId === "string" ? { claudePrompt: {
+                commandId: v.claudePrompt.commandId,
+                ...(typeof v.claudePrompt.turnId === "string" ? { turnId: v.claudePrompt.turnId } : {}),
+                ...(v.claudePrompt.accepted === true ? { accepted: true } : {}),
+                ...(v.claudePrompt.answered === true ? { answered: true } : {}),
+                ...(typeof v.claudePrompt.report?.summary === "string" ? { report: {
+                  summary: v.claudePrompt.report.summary.slice(0, 1024),
+                  ...(v.claudePrompt.report.verdict === "approve" || v.claudePrompt.report.verdict === "request_changes"
+                    ? { verdict: v.claudePrompt.report.verdict } : {}),
+                } } : {}),
+              } } : {}),
               ...(v.keepOpen === true ? { keepOpen: true } : {}),
               ...(v.reportedOutcome === "succeeded" || v.reportedOutcome === "failed"
                 ? { reportedOutcome: v.reportedOutcome }
@@ -1722,7 +1738,7 @@ export class BotManager {
           ? (await cb.listApprovals({})).filter((a) => !isBotRuntimeId(a.runtimeId))
           : [];
         const workbenchActions = ledger.items
-          .filter((i) => i.status === "needs_you")
+          .filter((i) => i.status === "needs_you" && (i.agentKind !== "claude" || i.pendingAction))
           .map((i) => ({
             itemId: i.id,
             title: i.title,
@@ -2079,7 +2095,7 @@ export class BotManager {
     this.#notify(await this.read());
     return {
       ok: true,
-      status: "running",
+      status: item.status,
       itemId: item.id,
       agentKind: item.agentKind,
       cwd: item.cwd,
@@ -2106,6 +2122,8 @@ export class BotManager {
         ? `${args.message}\n\n[参考文件绝对路径：${args.attachments.join(", ")}]`
         : args.message;
 
+    const promptCommandId = item.agentKind === "claude" && item.origin !== "watched" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
+    let localWait = item.agentKind === "claude" && item.status === "needs_you" && !item.pendingAction;
     let runtimeId = item.runtimeId;
     let sessionId = item.sessionId;
     if (!runtimeId && sessionId) {
@@ -2113,9 +2131,11 @@ export class BotManager {
         target: { type: "resume", agentKind: item.agentKind, sessionId },
         purpose: item.origin === "watched" ? "user" : "worker",
         prompt: promptText,
+        ...(promptCommandId ? { promptCommandId } : {}),
       });
       runtimeId = resumed.runtimeId;
       sessionId = resumed.sessionId;
+      localWait = resumed.localWait === true;
       item.runtimeId = runtimeId;
       item.sessionId = sessionId;
     } else {
@@ -2123,6 +2143,7 @@ export class BotManager {
         return { ok: false, error: `任务 ${item.id} 当前不在线且无可恢复会话` };
       }
       const sent = await cb.sendPrompt({
+        ...(promptCommandId ? { promptCommandId } : {}),
         runtimeId,
         agentKind: item.agentKind,
         sessionId,
@@ -2138,11 +2159,13 @@ export class BotManager {
       delete meta.reportedOutcome;
       delete meta.autoReleaseAt;
       meta.awaitingTurnStart = true;
+      if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
       await this.#saveInternalState(internal);
     }
-    item.status = "running";
-    item.pendingPrompt = null;
+    item.status = localWait ? "needs_you" : "running";
+    item.pendingPrompt = localWait ? CLAUDE_LOCAL_WAIT : null;
     item.pendingAction = null;
+    if (promptCommandId) item.summary = null;
     if (args.rework) {
       item.round = (item.round ?? 1) + 1;
     }
@@ -3087,7 +3110,9 @@ export class BotManager {
           prompt: spec.prompt,
         });
 
+    const promptCommandId = spec.agentKind === "claude" && deliveredPrompt ? `bot:${randomBytes(16).toString("hex")}` : undefined;
     const activated = await cb.activateSession({
+      ...(promptCommandId ? { promptCommandId } : {}),
       target: { type: "new", agentKind: spec.agentKind, cwd: targetCwd },
       purpose: "worker",
       prompt: deliveredPrompt,
@@ -3104,9 +3129,9 @@ export class BotManager {
       agentKind: activated.agentKind,
       sessionId: activated.sessionId,
       runtimeId: activated.runtimeId,
-      status: "running",
+      status: activated.localWait ? "needs_you" : "running",
       summary: null,
-      pendingPrompt: null,
+      pendingPrompt: activated.localWait ? CLAUDE_LOCAL_WAIT : null,
       createdAt: now,
       updatedAt: now,
     };
@@ -3116,6 +3141,7 @@ export class BotManager {
       taskPrompt: spec.prompt.slice(0, 4096),
       ...(spec.keepOpen ? { keepOpen: true } : {}),
       ...(spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
+      ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId } } : {}),
     };
     const allItems = [item, ...ledger.items];
     if (allItems.length > MAX_ITEMS) {
@@ -3368,6 +3394,8 @@ export class BotManager {
     pendingPrompt?: string | null;
     lastAssistantSummary?: string | null;
     turnCompleted?: boolean;
+    claude?: ClaudeWorkerEvidence;
+    localWait?: boolean;
   }): Promise<void> {
     if (update.runtimeId === this.runtimeId) {
       const ledger = await this.#loadLedger();
@@ -3385,7 +3413,7 @@ export class BotManager {
       (entry) =>
         entry.runtimeId === update.runtimeId ||
         (update.sessionId && entry.sessionId === update.sessionId) ||
-        (!entry.runtimeId && update.cwd === entry.cwd),
+        (!update.runtimeId.startsWith("claude:") && !entry.runtimeId && update.cwd === entry.cwd),
     );
     if (!item) return;
 
@@ -3401,7 +3429,65 @@ export class BotManager {
       changed = true;
     }
 
-    if (update.status === "running" && !update.pendingPrompt) {
+    // Native waiting is a display state, never a synthetic approval. Keep a
+    // real request until its resolution; a status snapshot cannot resolve it.
+    const claude = item.agentKind === "claude";
+    const worker = claude && item.origin !== "watched";
+    if (worker && (meta?.reportedOutcome || item.status === "completed" || item.status === "failed")) return;
+    if (claude && item.origin === "watched" && update.claude?.type === "finished") {
+      // BotFleet can pass the same event to multiple managers.
+      update = { ...update, status: update.claude.answered ? "idle" : "error", turnCompleted: true };
+    }
+    const prompt = worker ? meta?.claudePrompt : undefined;
+    const failure = prompt && update.claude ? observeClaudePrompt(prompt, update.claude) : undefined;
+    if (prompt && update.claude) {
+      internalChanged = true;
+      if (prompt.turnId && meta?.awaitingTurnStart) delete meta.awaitingTurnStart;
+      if (update.claude.type === "finished" && update.claude.turnId === prompt.turnId && update.claude.answered && update.claude.summary) {
+        item.summary = update.claude.summary.slice(0, 1024);
+        changed = true;
+      }
+    }
+    if (claude && (failure || update.status === "error")) {
+      if (meta?.activeQuestion) {
+        delete meta.activeQuestion;
+        internalChanged = true;
+      }
+      item.status = "failed";
+      item.summary = failure ?? "Claude Code 执行失败，请检查电脑端";
+      item.pendingAction = null;
+      item.pendingPrompt = null;
+      changed = true;
+    } else if (worker && meta?.activeQuestion) {
+      // An answer to worker-ask starts a new dispatch. The originating turn
+      // can fail but cannot settle the task or displace the open question.
+      if (internalChanged) await this.#saveInternalState(internal);
+      return;
+    } else if (claude && !update.pendingPrompt && (worker || update.localWait === true || item.pendingPrompt || (update.status === "idle" && !update.turnCompleted))) {
+      if (!item.pendingAction || (update.pendingPrompt === null && update.localWait !== undefined)) {
+        if (update.localWait === true && (!item.pendingPrompt || item.pendingAction)) {
+          item.status = "needs_you";
+          item.pendingPrompt = CLAUDE_LOCAL_WAIT;
+          item.pendingAction = null;
+          changed = true;
+        } else if (update.localWait === false && item.pendingPrompt) {
+          item.status = "running";
+          item.pendingPrompt = null;
+          item.pendingAction = null;
+          changed = true;
+        }
+      }
+      // Never fall through to the generic timed idle heuristic. Only the
+      // matching accepted command and a successful main turn can release a DAG.
+      if (!item.pendingPrompt && prompt?.accepted && prompt.turnId && prompt.answered) {
+        if (prompt.report) {
+          await this.#settleWorkerReport(ledger, internal, item, "succeeded", prompt.report.summary, prompt.report.verdict);
+          return;
+        }
+        item.status = "completed";
+        changed = true;
+      }
+    } else if (update.status === "running" && !update.pendingPrompt) {
       if (meta?.awaitingTurnStart) {
         delete meta.awaitingTurnStart;
         internalChanged = true;
@@ -3451,7 +3537,7 @@ export class BotManager {
           item.status = "needs_you";
           changed = true;
         }
-        if (item.pendingPrompt !== nextPrompt) {
+        if (item.pendingPrompt !== nextPrompt || (claude && nextPrompt && !item.pendingAction)) {
           item.pendingPrompt = nextPrompt;
           item.pendingAction = nextPrompt
             ? {
@@ -3525,6 +3611,11 @@ export class BotManager {
     ledger.revision += 1;
     await this.#saveLedger(ledger);
 
+    if (claude && item.status === "needs_you" && !item.pendingAction) {
+      this.#notify(await this.read());
+      await this.#clearPendingNotice(item.id, "approval");
+      return;
+    }
     if (item.status === "needs_you" && item.pendingPrompt && item.pendingPrompt !== prevPrompt) {
       this.#notify(await this.read());
       await this.#enqueueNotice(ledger, {
@@ -3541,6 +3632,7 @@ export class BotManager {
       return;
     }
     if ((item.status === "completed" || item.status === "failed") && prevStatus !== item.status) {
+      if (claude && prevStatus === "needs_you") await this.#clearPendingNotice(item.id, "approval");
       await appendJournalEntry(this.#homeDir, item).catch(() => false);
       const inferredVerdict = parseCollabVerdictFromText(item.summary);
       await this.#syncCollabOnItemSettled(ledger, internal, item, inferredVerdict);
@@ -3583,6 +3675,9 @@ export class BotManager {
       if (flags.token && meta?.workerToken && flags.token !== meta.workerToken) {
         return { ok: false, error: "Invalid worker token" };
       }
+      if (item.agentKind === "claude" && (item.status === "completed" || item.status === "failed")) {
+        return { ok: false, error: "Claude Code 任务已结算" };
+      }
       const options = flags.options
         ? flags.options
             .split("|")
@@ -3595,6 +3690,7 @@ export class BotManager {
         workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
         ...(meta?.taskPrompt ? { taskPrompt: meta.taskPrompt } : {}),
         ...(meta?.keepOpen ? { keepOpen: true } : {}),
+        ...(meta?.claudePrompt ? { claudePrompt: meta.claudePrompt } : {}),
         activeQuestion: { question, ...(options.length > 0 ? { options } : {}) },
       };
       const askNow = Date.now();
@@ -3655,54 +3751,77 @@ export class BotManager {
       if (flags.token && meta?.workerToken && flags.token !== meta.workerToken) {
         return { ok: false, error: "Invalid worker token" };
       }
-      const outcome: "succeeded" | "failed" = flags.outcome === "failed" ? "failed" : "succeeded";
-      const now = Date.now();
-      item.status = outcome === "failed" ? "failed" : "completed";
-      item.pendingPrompt = null;
-      item.pendingAction = null;
-      item.summary = summary.slice(0, 1024);
-      item.updatedAt = now;
-
-      const keepOpen = meta?.keepOpen === true;
-      const autoReleaseAt =
-        !keepOpen && this.#autoReleaseMs > 0 && item.runtimeId ? now + this.#autoReleaseMs : undefined;
-      internal.itemMeta[item.id] = {
-        workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
-        ...(meta?.taskPrompt ? { taskPrompt: meta.taskPrompt } : {}),
-        ...(keepOpen ? { keepOpen: true } : {}),
-        reportedOutcome: outcome,
-        ...(autoReleaseAt !== undefined ? { autoReleaseAt } : {}),
-      };
-      if (autoReleaseAt !== undefined) {
-        this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+      const outcome = flags.outcome === "failed" ? "failed" : "succeeded";
+      const verdict = flags.verdict === "approve" || flags.verdict === "request_changes" ? flags.verdict : undefined;
+      if (item.agentKind === "claude" && item.origin !== "watched") {
+        if (item.status === "completed" || item.status === "failed") {
+          return (item.status === "completed") === (outcome === "succeeded")
+            ? { ok: true, text: "Claude Code 任务已结算" }
+            : { ok: false, error: "不能用迟到的交卷更改已结算的 Claude Code 任务" };
+        }
+        if (outcome === "succeeded") {
+          const prompt = meta?.claudePrompt;
+          if (!prompt || !flags.token || meta?.activeQuestion) return { ok: false, error: "Claude Code 任务消息尚未确认" };
+          // A tool invocation usually precedes turn.complete, and can even
+          // precede the submit receipt. A report is not proof of either.
+          prompt.report = { summary: summary.slice(0, 1024), ...(verdict ? { verdict } : {}) };
+          await this.#saveInternalState(internal);
+          return { ok: true, text: `已记录 [${item.id}] 交卷，等待 Claude Code 确认本轮执行结果` };
+        }
       }
-
-      ledger.revision += 1;
-      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
-      await appendJournalEntry(this.#homeDir, item).catch(() => false);
-      const verdict: BotCollabVerdict | null =
-        flags.verdict === "approve" || flags.verdict === "request_changes"
-          ? flags.verdict
-          : parseCollabVerdictFromText(summary);
-      await this.#syncCollabOnItemSettled(ledger, internal, item, verdict);
-      const cascade = await this.#advanceDependentDispatches(ledger);
-      this.#notify(await this.read());
-      await this.#enqueueNotice(ledger, {
-        itemId: item.id,
-        kind: "settled",
-        text: this.#formatSettledNotice(item, { explicitReport: true, cascade }),
-        createdAt: now,
-      });
-      return {
-        ok: true,
-        text: `Reported worker-done (${outcome}) for [${item.id}]`,
-        data: { itemId: item.id, outcome, autoReleaseAt: autoReleaseAt ?? null },
-      };
+      return await this.#settleWorkerReport(ledger, internal, item, outcome, summary, verdict);
     }
 
     return {
       ok: false,
       error: `Unsupported loopback Bot RPC action '${action || "(empty)"}': only 'worker-ask' and 'worker-done' are accepted in Bot v2.`,
+    };
+  }
+
+  async #settleWorkerReport(
+    ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
+    outcome: "succeeded" | "failed", summary: string, explicitVerdict?: BotCollabVerdict,
+  ) {
+    const meta = internal.itemMeta[item.id];
+    const now = Date.now();
+    item.status = outcome === "failed" ? "failed" : "completed";
+    item.pendingPrompt = null;
+    item.pendingAction = null;
+    item.summary = summary.slice(0, 1024);
+    item.updatedAt = now;
+
+    const keepOpen = meta?.keepOpen === true;
+    const autoReleaseAt =
+      !keepOpen && this.#autoReleaseMs > 0 && item.runtimeId ? now + this.#autoReleaseMs : undefined;
+    internal.itemMeta[item.id] = {
+      workerToken: meta?.workerToken ?? randomBytes(6).toString("hex"),
+      ...(meta?.taskPrompt ? { taskPrompt: meta.taskPrompt } : {}),
+      ...(keepOpen ? { keepOpen: true } : {}),
+      reportedOutcome: outcome,
+      ...(autoReleaseAt !== undefined ? { autoReleaseAt } : {}),
+    };
+    if (autoReleaseAt !== undefined) {
+      this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+    }
+
+    ledger.revision += 1;
+    await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    await appendJournalEntry(this.#homeDir, item).catch(() => false);
+    const verdict: BotCollabVerdict | null =
+      explicitVerdict ?? parseCollabVerdictFromText(summary);
+    await this.#syncCollabOnItemSettled(ledger, internal, item, verdict);
+    const cascade = await this.#advanceDependentDispatches(ledger);
+    this.#notify(await this.read());
+    await this.#enqueueNotice(ledger, {
+      itemId: item.id,
+      kind: "settled",
+      text: this.#formatSettledNotice(item, { explicitReport: true, cascade }),
+      createdAt: now,
+    });
+    return {
+      ok: true,
+      text: `Reported worker-done (${outcome}) for [${item.id}]`,
+      data: { itemId: item.id, outcome, autoReleaseAt: autoReleaseAt ?? null },
     };
   }
 
@@ -3765,7 +3884,7 @@ export class BotManager {
       runtimeId: input.runtimeId,
       status: liveStatus,
       summary: null,
-      pendingPrompt: null,
+      pendingPrompt: fallbackAgent === "claude" && liveStatus === "needs_you" ? CLAUDE_LOCAL_WAIT : null,
       createdAt: now,
       updatedAt: now,
       origin: "watched",
@@ -3794,13 +3913,15 @@ export class BotManager {
       return { status: "already_resolved", message: "该任务已结项或已在电脑端处理", snapshot: await this.read() };
     }
     const pending = item.pendingAction;
-    if (item.status !== "needs_you" || (pending && pending.requestId !== input.actionRequestId)) {
+    if (item.status !== "needs_you" || (item.agentKind === "claude" && !pending) || (pending && pending.requestId !== input.actionRequestId)) {
       return { status: "already_resolved", message: "已在电脑端处理", snapshot: await this.read() };
     }
 
     const cb = this.#callbacks;
+    const meta = internal.itemMeta[item.id];
     let handledViaApprovalApi = false;
     if (
+      !(item.agentKind === "claude" && meta?.activeQuestion) &&
       item.runtimeId &&
       cb?.listApprovals &&
       cb?.respondApproval &&
@@ -3823,6 +3944,13 @@ export class BotManager {
         handledViaApprovalApi = res.ok;
       }
     }
+    if (item.agentKind === "claude" && !meta?.activeQuestion) {
+      // interaction.resolved owns the transition: the TUI may still be
+      // waiting locally, or the turn may already have ended during the call.
+      return handledViaApprovalApi
+        ? { status: "applied", snapshot: await this.read() }
+        : { status: "already_resolved", message: "请检查电脑端的原生请求", snapshot: await this.read() };
+    }
     if (!handledViaApprovalApi && item.runtimeId && item.sessionId) {
       const replyText =
         input.decision === "reject"
@@ -3830,15 +3958,20 @@ export class BotManager {
           : input.decision === "select"
             ? (input.optionId ?? input.note ?? "继续")
             : "已批准，请继续执行。";
-      await cb?.sendPrompt({
+      const promptCommandId = item.agentKind === "claude" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
+      const sent = await cb?.sendPrompt({
+        ...(promptCommandId ? { promptCommandId } : {}),
         runtimeId: item.runtimeId,
         agentKind: item.agentKind,
         sessionId: item.sessionId,
         text: replyText,
       });
+      if (promptCommandId && meta) {
+        if (!sent) return { status: "error", message: "Claude Code 未能提交回复，请检查电脑端", snapshot: await this.read() };
+        meta.claudePrompt = { commandId: promptCommandId };
+      }
     }
 
-    const meta = internal.itemMeta[item.id];
     if (meta?.activeQuestion) {
       delete meta.activeQuestion;
       await this.#saveInternalState(internal);

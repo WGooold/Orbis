@@ -158,6 +158,15 @@ describe("TerminalClaudeLauncher", () => {
     expect(await readdir(join(root, "s", "tmp")).catch(() => [])).toEqual([]);
   });
 
+  it("does not downgrade or launch if the provider did not confirm the selected Auto Mode", async () => {
+    const { root, pluginDir, config, env } = await setup();
+    const run = vi.fn(async () => {});
+    const launcher = new TerminalClaudeLauncher({ stateDir: join(root, "state"), configDir: config, env, platform: "darwin", pluginDir, run });
+    vi.mocked(claudeSessionConfiguration).mockResolvedValueOnce({ defaults: { permissions: { mode: "default" } }, models: [], permissions: [], binding: "mock" });
+    await expect(launcher.launch({ cwd: root, launchId: "auto", configuration: { permissions: { mode: "auto" } } })).rejects.toThrow("未确认 Auto Mode");
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("fails before opening for missing login but keeps explicit local setup reachable", async () => {
     const { root, config, env, pluginDir } = await setup();
     await writeClaudeFixture(join(root, ".local", "bin"), false);

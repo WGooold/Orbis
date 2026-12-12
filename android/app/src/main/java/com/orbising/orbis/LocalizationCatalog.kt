@@ -2168,6 +2168,7 @@ internal object LocalizationCatalog {
         "等待更多输出" to "Waiting for more output",
         "等待电脑确认已超过 75 秒，权限设置尚未确认；请检查当前权限后再决定是否重试" to "No confirmation after 75 seconds. Permissions remain unconfirmed. Check current permissions before retrying.",
         "等待电脑端交互" to "Waiting for computer interaction",
+        "等待电脑端处理，请检查 Claude Code 终端" to "Action needed on your computer. Check the Claude Code terminal.",
         "等待电脑连接" to "Waiting for the computer to connect",
         "等待电脑连接 · 上次同步 {0}" to "Waiting for computer · Last synced {0}",
         "等待确认" to "Awaiting confirmation",
@@ -2300,9 +2301,9 @@ internal object LocalizationCatalog {
         "该会话没有可用的本地历史缓存" to "No local history cache is available for this session",
         "该协作组已结项" to "This collaboration group is settled",
         "该历史窗口已关闭" to "This history window is closed",
-        "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
         "该节点没有可预览的消息内容。" to "No message content to preview at this node.",
         "详情所属会话已变化，请重新打开" to "The details' session changed. Reopen them.",
         "详情所属会话已变化，请重新打开。" to "The details' session changed. Reopen them.",
@@ -2452,9 +2453,9 @@ internal object LocalizationCatalog {
         "这个配置不提供配额查询" to "Quota lookup is unavailable for this profile",
         "这些进程不再关联活跃会话，结束后不会删除历史会话。" to "These processes are no longer linked to an active session. Ending them keeps saved history.",
         "这份会话还没有完整的本地历史缓存。" to "This session does not yet have a complete local history cache.",
-        "这台手机上的配对不完整（缺少端到端加密材料）：请重新扫码配对" to "Incomplete pairing on this phone (missing encryption material). Scan to pair again.",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "这台手机上的配对不完整（缺少端到端加密材料）：请重新扫码配对" to "Incomplete pairing on this phone (missing encryption material). Scan to pair again.",
         "这台手机的配对不完整" to "This phone's pairing is incomplete",
         "这台手机的配对已失效" to "This phone's pairing is no longer valid",
         "这台电脑不认识这个领域" to "This computer does not recognize this domain",
@@ -2604,9 +2605,9 @@ internal object LocalizationCatalog {
         "重试工具清单" to "Retry tool inventory",
         "重试读取" to "Retry loading",
         "重跑节点" to "Retry Node",
-        "链接" to "Link",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "链接" to "Link",
         "长按已启用的供应商可多选移除" to "Hold an enabled provider to select multiple for removal",
         "长按进入多选" to "Hold to select",
         "长按进入多选移除" to "Hold to select for removal",

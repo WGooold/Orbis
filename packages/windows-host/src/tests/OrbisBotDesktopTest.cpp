@@ -575,6 +575,28 @@ private slots:
         QTRY_VERIFY(statusLabel && modelSelectBtn && modelSelectBtn->isVisible() && clearBtn && clearBtn->isVisible() && decisionDock && decisionDock->isVisible() && watchBtn && watchBtn->isVisible() && settledRow && settledRow->isVisible());
         QCOMPARE(statusLabel->property("text").toString(), QString("1 个等待审批"));
 
+        auto *reject = findVisualItem(botPane, "dockRejectBtn");
+        QTRY_VERIFY(reject && reject->isVisible());
+        auto waiting = liveSnap;
+        auto items = waiting.value("items").toArray();
+        auto worker = items.at(0).toObject();
+        worker.insert("agentKind", "claude");
+        worker.insert("pendingPrompt", "等待电脑端处理，请检查 Claude Code 终端");
+        items.replace(0, worker);
+        waiting.insert("items", items);
+        waiting.insert("revision", liveSnap.value("revision").toInt() + 1);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", waiting}});
+        QTRY_VERIFY(decisionDock->isVisible() && !reject->isVisible());
+        worker.insert("pendingAction", QJsonObject{{"requestId", "r"}, {"prompt", "确认？"}});
+        worker.insert("id", "another-worker");
+        items.append(worker); // A native wait must not cover another worker's approval.
+        waiting.insert("items", items);
+        waiting.insert("revision", liveSnap.value("revision").toInt() + 2);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", waiting}});
+        QTRY_VERIFY(reject->isVisible());
+        liveSnap.insert("revision", liveSnap.value("revision").toInt() + 3);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
+
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-02-bot-pane-light.png"));

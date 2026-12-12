@@ -175,6 +175,7 @@
   "交互状态待核对": "Interaction status needs to be checked",
   "无法打开链接，请重试": "Could not open the link. Try again.",
   "等待交互": "Waiting for interaction",
+  "等待电脑端处理，请检查 Claude Code 终端": "Action needed on your computer. Check the Claude Code terminal.",
   "已提交，等待处理结果…": "Submitted. Waiting for a result…",
   "这台手机的配对不完整": "This phone's pairing is incomplete",
   "下载内容校验失败，请重试": "The download could not be verified. Try again.",

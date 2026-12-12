@@ -270,6 +270,17 @@ struct AgentStateTests {
         #expect(h.runtime.backgroundTasks?.inventoryNotice == "状态待核对，显示最后已知信息")
     }
 
+    @Test func claudeLocalWaitYieldsToApprovalsAndClearsOnResume() {
+        let h = Harness(agentKind: "claude")
+        h.receive([domain("execution", ["phase": "waiting_local_interaction", "waitingFor": []])])
+        #expect(h.runtime.claudeLocalWait(hasRequests: false))
+        #expect(!h.runtime.claudeLocalWait(hasRequests: true))
+        h.receive([domain("execution", ["phase": "running"], revision: 2)])
+        #expect(!h.runtime.claudeLocalWait(hasRequests: false))
+        h.receive([domain("execution", ["phase": "idle"], revision: 3)])
+        #expect(!h.runtime.claudeLocalWait(hasRequests: false))
+    }
+
     @Test func compactionActivityDrivesPresentationWithoutChangingExecutionPhase() {
         let h = Harness()
         h.receive([domain("execution", ["phase": "idle", "compaction": ["phase": "running"]])])

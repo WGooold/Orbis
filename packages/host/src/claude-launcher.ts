@@ -119,7 +119,9 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
       const { claudeSessionConfiguration } = await import("./session-configuration-probe.js");
       const checked = await claudeSessionConfiguration(claude, request.cwd, launchEnv, request.configuration);
       if (checked.defaults.permissions?.mode !== request.configuration.permissions.mode)
-        throw new Error("Claude 原生启动参数未确认所选权限模式，已停止启动");
+        throw new Error(request.configuration.permissions.mode === "auto"
+          ? "Claude Code 未确认 Auto Mode，已停止启动。请在电脑端检查供应商和模型是否支持该模式"
+          : "Claude 原生启动参数未确认所选权限模式，已停止启动");
     }
     request.requireCurrent?.();
     await trustClaudeWorkspace({ cwd: request.cwd, configFile: config.file, env,

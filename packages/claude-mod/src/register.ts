@@ -1,7 +1,7 @@
 import type { Hook, Register } from "claude-code";
 
 type Api = Parameters<Hook<"session.start">>[0];
-type Connection = { runtimeId: string; generation: string; sessionId: string; descriptor: Descriptor };
+type Connection = { activity: boolean; reportedActivity?: string; runtimeId: string; generation: string; sessionId: string; descriptor: Descriptor };
 type Descriptor = { url: string; token: string };
 type HelloReply = { ok: true; runtimeId: string; generation: string; resumed?: boolean } | { ok: false; error: string };
 type PollReply = { ok: true; commands: { commandId: string; command: RemoteCommand }[]; pendingInteractions?: number;
@@ -25,6 +25,9 @@ const STATE_EVERY = 20;
 const REJECTED_RETRY_MS = 60_000;
 const RESERVED_TOOL_FIELDS = new Set(["tool", "tool_use_id", "agentId", "requestMeta", "consent"]);
 const commands = new Map<string, CachedCommand>();
+// A successful submit can mean queued. Match only the main turn's actual text,
+// locally; never forward the worker envelope or infer ownership from busy/idle.
+const workerPrompts = new Map<string, string>();
 /** Native AskUserQuestion calls also shown on the phone, by tool call, until either side answers. */
 const questionWaiters = new Map<string, (answer: QuestionAnswer) => void>();
 let connection: Connection | undefined;
@@ -54,7 +57,7 @@ const TASK_STATUSES = new Set<string>(["pending", "running", "waiting", "idle", 
  * ended task leaves. A Claude Code without that list (`supported: false`) reports none.
  */
 let backgroundWork: { sessionId: string; items: Map<string, InventoryItem>; supported?: boolean } | undefined;
-let permissionMode: string | undefined;
+let permissionMode: { sessionId: string; mode: string } | undefined;
 type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 let selectedEffort: Effort | undefined;
 // settings.read() excludes --effort and native model defaults. Retain the first
@@ -66,9 +69,16 @@ let currentTurnConfiguration: { turnId: string; requestIndex?: number; model?: {
 export const register: Register = on => {
   // Native classic events include the effective mode even before the first prompt.
   on("classic.*", async ($, event, next) => {
-    if ("permission_mode" in event && typeof event.permission_mode === "string" && !("agent_id" in event && event.agent_id)) {
-      permissionMode = event.permission_mode;
+    if ("permission_mode" in event && typeof event.permission_mode === "string" && typeof event.session_id === "string"
+      && !("agent_id" in event && event.agent_id)) {
+      permissionMode = { sessionId: event.session_id, mode: event.permission_mode };
       void reportState($, true);
+    }
+    if ("hook_event_name" in event && event.hook_event_name === "StopFailure" && !("agent_id" in event && event.agent_id)
+      && connection?.sessionId === event.session_id) {
+      // Error details and the last assistant message can contain private data.
+      await postEvent($, connection, { type: "turn.failure", turnId: activeTurnId,
+        authentication: event.error === "authentication_failed" || event.error === "cloud_credential_error" });
     }
     if ("hook_event_name" in event && (event.hook_event_name === "Stop" || event.hook_event_name === "SubagentStop")) {
       reconcileBackgroundWork($, event.session_id, event.background_tasks);
@@ -137,11 +147,13 @@ export const register: Register = on => {
 
   on("turn.start", async ($, event, next) => {
     if (event.agentId === undefined) {
+      const workerCommandId = [...workerPrompts].find(([, text]) => text === event.text)?.[0];
+      if (workerCommandId) workerPrompts.delete(workerCommandId);
       activeTurnId = event.turnId;
       currentTurnConfiguration = { turnId: event.turnId };
       turnSelection = { turnId: event.turnId, ...(selectedEffort === undefined ? {} : { effort: selectedEffort }), captured: false };
       // The authenticated HTTP acknowledgement is the capture barrier. Never replay next().
-      await emit($, { type: "turn.start", turnId: event.turnId, startedAt: await $.clock.now() }).catch(() => false);
+      await emit($, { type: "turn.start", turnId: event.turnId, ...(workerCommandId ? { workerCommandId } : {}), startedAt: await $.clock.now() }).catch(() => false);
     }
     return await next(event);
   });
@@ -284,6 +296,8 @@ async function poll($: Api): Promise<void> {
   try {
     const current = await connect($);
     if (current === undefined) return;
+    if (current.activity) await reportActivity($, current);
+    if (connection !== current) return;
     void reportTasks($, current).catch(() => undefined);
     if (connection !== current) return;
     const response = await request<PollReply>($, "/v1/claude/mods/poll", {
@@ -456,8 +470,12 @@ async function connectOnce($: Api): Promise<Connection | undefined> {
   }
   rejected = undefined;
   showStatus($, undefined);
-  const next = { runtimeId: response.body.runtimeId, generation: response.body.generation, sessionId, descriptor };
-  if (connection?.generation !== next.generation) commands.clear();
+  const parts = /^v?(\d+)\.(\d+)\.(\d+)/u.exec(version.version);
+  const [, major, minor, patch] = parts?.map(Number) ?? [];
+  const activity = major !== undefined && minor !== undefined && patch !== undefined &&
+    (major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 333))));
+  const next: Connection = { activity, runtimeId: response.body.runtimeId, generation: response.body.generation, sessionId, descriptor };
+  if (connection?.generation !== next.generation) { commands.clear(); workerPrompts.clear(); }
   connection = next;
   // Only an explicit Host acknowledgement can transfer an in-flight native step. A different
   // Session or a fresh Host must not receive old-generation chunks or command results.
@@ -465,6 +483,22 @@ async function connectOnce($: Api): Promise<Connection | undefined> {
     && activeStep.target.runtimeId === next.runtimeId) activeStep.target = next;
   void reportState($, true);
   return next;
+}
+
+// session.state is coalesced, process-wide and not available on old engines.
+// Read its authoritative snapshot in the serialized poll (including reconnect)
+// rather than registering an unknown hook on those builds. This is NOT the
+// configuration delta called session.state in the Orbis v4 bridge.
+async function reportActivity($: Api, target: Connection): Promise<void> {
+  try {
+    const state = (await $.session.info()).state;
+    if (!state || connection !== target) return;
+    const activity = { type: "session.activity", status: state.status,
+      ...(state.status === "waiting" ? { waitingFor: state.waitingFor } : {}) };
+    const encoded = JSON.stringify(activity);
+    if (target.reportedActivity === encoded) return;
+    if (await postEvent($, target, activity)) target.reportedActivity = encoded;
+  } catch { /* Missing API is not evidence of an idle or waiting session. */ }
 }
 
 /** Model, context fill, slash commands and effort: sent when they change, or forced. */
@@ -475,7 +509,6 @@ async function reportState($: Api, force: boolean): Promise<void> {
     const target = connection;
     if (target === undefined) return;
     const state: Record<string, unknown> = {};
-    if (permissionMode !== undefined) state.permissionMode = permissionMode;
     const model = await $.session.model().catch(() => undefined);
     if (typeof model === "string" && model.length > 0) state.model = model.slice(0, 256);
     const usage = await $.session.usage().catch(() => undefined);
@@ -505,6 +538,7 @@ async function reportState($: Api, force: boolean): Promise<void> {
       if (observedEffort.value !== undefined) state.effort = observedEffort.value;
     } else if (typeof settings?.effortLevel === "string" && settings.effortLevel.length > 0) state.effort = settings.effortLevel;
     // Read after asynchronous getters so a completed/replaced turn cannot be re-published.
+    if (permissionMode?.sessionId === target.sessionId) state.permissionMode = permissionMode.mode;
     state.currentTurnConfiguration = currentTurnConfiguration;
     const encoded = JSON.stringify(state);
     if (!force && reportedState?.connection === target && reportedState.encoded === encoded) return;
@@ -642,14 +676,21 @@ async function submitNativePrompt($: Api, target: Connection, commandId: string,
     }
   }
   try {
+    if (commandId.startsWith("bot:")) {
+      workerPrompts.set(commandId, command.text);
+      if (workerPrompts.size > COMMAND_CACHE_LIMIT) workerPrompts.delete(workerPrompts.keys().next().value!);
+    }
     const result = await $.prompt.submit({ text: command.text, asUser: true });
     const denied = "drop" in result && typeof result.drop === "string";
+    if (denied) workerPrompts.delete(commandId);
+    else if (typeof result.text !== "string") throw new Error("prompt_unconfirmed");
     await finishCommand($, target, commandId, {
       type: "command.result", commandId, ok: !denied, status: denied ? "failure" : "success",
       ...(denied ? { error: clipText(result.drop, 4_000) } : {}),
       ...(command.messageId === undefined ? {} : { result: { messageId: command.messageId } }),
     });
   } catch (error) {
+    workerPrompts.delete(commandId);
     await finishCommand($, target, commandId, {
       type: "command.result", commandId, ok: false, status: "unconfirmed", error: errorText(error),
     });

@@ -156,6 +156,7 @@ import { isKimiId, kimiKindFromId, KIMI_DESKTOP_KIND, KIMI_KIND, KimiLaunchBlock
 import { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
 import { ClaudeHookBridge } from "./claude-hook-bridge.js";
 import { TerminalClaudeLauncher, type ClaudeLauncher } from "./claude-launcher.js";
+import { CLAUDE_AUTH_FAILURE, CLAUDE_LOCAL_WAIT } from "./claude-worker.js";
 import { ClaudeModsBridge } from "./claude-mods-bridge.js";
 import { claudeConfigDir } from "./claude-transcript.js";
 import { relayHttpBase } from "./config.js";
@@ -1115,6 +1116,13 @@ export class HostService {
         this.#unregisterClaudeRuntime(runtimeId, reason);
       },
       onEvent: (runtimeId, event) => this.#publishRuntimeEvent(runtimeId, event),
+      onWorkerEvidence: (runtimeId, claude) => {
+        if (claude.type === "failure" && claude.authentication) {
+          this.#notifications.outcome(runtimeId, { code: "claude.authentication", occurrenceId: claude.turnId ?? randomUUID(),
+            lifecycle: "outcome", scope: {}, severity: "error", message: CLAUDE_AUTH_FAILURE });
+        }
+        void this.#options.botManager?.observeRuntimeUpdate({ runtimeId, claude }).catch(() => undefined);
+      },
       onRejected: (reason, hello) => this.#recordClaudeRejection(reason, hello),
       // Native outcomes close the phone's copy of a Hook the TUI already answered.
       onToolFinished: (runtimeId, toolName, input, agentId, toolCallId) => this.#claudeBridge.resolveLocally(runtimeId, toolName, input, agentId, toolCallId),
@@ -1869,7 +1877,8 @@ export class HostService {
       }
       if (kind === "dsh") await this.#dsh.dsh.runtime?.assertProviderSwitchReady();
       if (kind === "claude" && [...new Set([...this.#claudeBridge.runtimeIds(), ...this.#claudeModsBridge.runtimeIds()])].some(id =>
-        this.#claudeModsBridge.statusOf(id) === "running" || this.#claudeBridge.pendingRequests(id).length > 0)) {
+        this.#claudeModsBridge.statusOf(id) === "running" || this.#claudeModsBridge.statusOf(id) === "waiting_local_interaction" ||
+        this.#claudeBridge.pendingRequests(id).length > 0)) {
         throw new ProviderError("Claude Code 正在工作或等待权限确认，请完成后再切换供应商");
       }
     } catch (error) { throw new ProviderError(error instanceof Error ? error.message : "Agent 正在工作"); }
@@ -3549,10 +3558,12 @@ export class HostService {
     }
   }
 
-  #botSendPrompt(runtimeId: string, text: string): boolean {
+  #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string): boolean {
     const clean = text.trimStart().startsWith("/") ? ` ${text}` : text;
-    const cid = `bot:${randomUUID()}`;
+    const cid = promptCommandId ?? `bot:${randomUUID()}`;
     const cmd = { type: "user_message" as const, text: clean, messageId: cid };
+    // The generic backend also returns handled for synchronous rejections.
+    if (runtimeId.startsWith("claude:")) return this.#claudeBackend.isReady() && this.#claudeModsBridge.sendCommand(runtimeId, cid, cmd) === "accepted";
     for (const b of this.#backends) {
       if (b.isReady() && b.ownsRuntime(runtimeId)) return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
     }
@@ -3619,7 +3630,7 @@ export class HostService {
     const firstPending = interactions ? Object.values(interactions).find(i => typeof i?.prompt === "string" && i.prompt.trim())?.prompt?.trim() ?? null : null;
     const status = !rt
       ? "offline" as const
-      : (this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || firstPending !== null
+      : (this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || firstPending !== null || rt.status === "waiting_local_interaction"
         ? "needs_you" as const
         : rt.status === "running"
           ? "running" as const
@@ -3629,7 +3640,7 @@ export class HostService {
       sessionId: rt?.sessionId ?? (scope?.kind === "agent" ? scope.key.sessionId : sessionId),
       agentKind: scope?.kind === "agent" ? scope.key.agentKind : null,
       status,
-      pendingPrompt: firstPending,
+      pendingPrompt: firstPending ?? (rt?.status === "waiting_local_interaction" && rt.runtimeId.startsWith("claude:") ? CLAUDE_LOCAL_WAIT : null),
       entries,
     };
   }
@@ -3765,7 +3776,7 @@ export class HostService {
             runtimeId: r.runtimeId,
             title: r.name || r.cwd,
             cwd: r.cwd,
-            status: r.status ?? "idle",
+            status: r.status === "waiting_local_interaction" ? "needs_you" : r.status ?? "idle",
           };
         }),
       listCatalogSessions: async () => {
@@ -3820,17 +3831,17 @@ export class HostService {
           r => (runtimeId && r.runtimeId === runtimeId) || (sessionId && r.sessionId === sessionId),
         );
         if (!rt) return "offline";
-        if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0) return "needs_you";
+        if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || rt.status === "waiting_local_interaction") return "needs_you";
         return rt.status === "running" ? "running" : "idle";
       },
-      sendPrompt: async ({ runtimeId, text }) => this.#botSendPrompt(runtimeId, text),
+      sendPrompt: async ({ runtimeId, text, promptCommandId }) => this.#botSendPrompt(runtimeId, text, promptCommandId),
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive }) => this.#botCloseRuntime(runtimeId, sessionId, agentKind, archive === true),
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision),
-      activateSession: async ({ target, purpose, prompt, configuration }) => {
+      activateSession: async ({ target, purpose, prompt, configuration, promptCommandId }) => {
         const kind = target.agentKind;
         const isWorkerPurpose = purpose !== "user";
         let backend = this.#backends.find(b => b.kind === kind && b.isReady());
@@ -3883,8 +3894,13 @@ export class HostService {
           if (isWorkerPurpose && act.sessionId) {
             this.#botWorkerSessions.add(act.sessionId);
           }
-          found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
-          if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
+          // Claude activation has already waited for the exact Mod hello. A
+          // second terminal in the same directory must never get this prompt.
+          found = kind === "claude"
+            ? act.sessionId && this.#claudeModsBridge.isOnline(`claude:${act.sessionId}`)
+              ? { sessionId: act.sessionId, runtimeId: `claude:${act.sessionId}` } : undefined
+            : await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
+          if (!found?.runtimeId) throw new BotError(kind === "claude" ? "Claude Code 未确认上线，首句未发送，请检查电脑端终端" : `${kind} 会话已激活但未能上线，请重试`);
           if (isWorkerPurpose) {
             this.#botWorkerRuntimes.add(found.runtimeId);
             if (found.sessionId) this.#botWorkerSessions.add(found.sessionId);
@@ -3906,11 +3922,15 @@ export class HostService {
             backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "thinking", args: configuration.thinking });
           }
         }
-        if (prompt && found.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
+        if (prompt && found.runtimeId && !this.#botSendPrompt(found.runtimeId, prompt, promptCommandId) && kind === "claude") {
+          throw new BotError("Claude Code 已连接，但首句未能提交，请检查电脑端");
+        }
         return {
           agentKind: kind,
           sessionId: found.sessionId ?? act.sessionId ?? null,
           runtimeId: found.runtimeId,
+          ...(kind === "claude" && this.#claudeModsBridge.statusOf(found.runtimeId) === "waiting_local_interaction"
+            ? { localWait: true } : {}),
         };
       },
       ensureForemanOnline: async (botId) => this.#botBackend?.ensureBotOnline(botId) ?? null,
@@ -3949,19 +3969,20 @@ export class HostService {
   #observeBotEvent(runtimeId: string, event: RuntimeEvent): void {
     const manager = this.#options.botManager;
     if (!manager) return;
-    if (event.type === "runtime.metadata") {
-      const st = event.metadata.status;
+    if (event.type === "runtime.metadata" || event.type === "runtime.status") {
+      const claude = runtimeId.startsWith("claude:");
+      if (claude && (this.#interactionIds.get(runtimeId)?.size ?? 0) > 0) return;
+      const st = event.type === "runtime.metadata" ? event.metadata.status : event.status;
+      // The Hook bridge also announces waiting just before its real request.
+      // Only the Mod can establish an independent native wait.
+      const localWait = claude && this.#claudeModsBridge.statusOf(runtimeId) === "waiting_local_interaction";
+      if (claude && st === "waiting_local_interaction" && !localWait) return;
       void manager.observeRuntimeUpdate({
         runtimeId,
-        sessionId: event.metadata.sessionId ?? null,
-        cwd: event.metadata.cwd,
-        ...(st === "waiting_local_interaction" ? { pendingPrompt: "等待确认" } : { status: st }),
+        ...(event.type === "runtime.metadata" ? { sessionId: event.metadata.sessionId ?? null, cwd: event.metadata.cwd } : {}),
+        ...(claude ? { localWait } : {}),
+        ...(st === "waiting_local_interaction" ? (claude ? {} : { pendingPrompt: "等待确认" }) : { status: st }),
       }).catch(() => undefined);
-      return;
-    }
-    if (event.type === "runtime.status") {
-      const st = event.status;
-      void manager.observeRuntimeUpdate(st === "waiting_local_interaction" ? { runtimeId, pendingPrompt: "等待确认" } : { runtimeId, status: st }).catch(() => undefined);
       return;
     }
     if (event.type === "interaction.requested") {
@@ -3972,7 +3993,8 @@ export class HostService {
     }
     if (event.type === "interaction.resolved" || event.type === "interaction.cancelled") {
       if ((this.#interactionIds.get(runtimeId)?.size ?? 0) === 0) {
-        void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: null }).catch(() => undefined);
+        void manager.observeRuntimeUpdate({ runtimeId, pendingPrompt: null,
+          ...(runtimeId.startsWith("claude:") ? { localWait: this.#claudeModsBridge.statusOf(runtimeId) === "waiting_local_interaction" } : {}) }).catch(() => undefined);
       }
       return;
     }
@@ -6461,18 +6483,7 @@ export class HostService {
     if (message.type === "runtime.online" || message.type === "runtime.offline") this.refreshHostFacts();
     if (message.type === "runtime.online") {
       message = { ...message, runtime: this.#stampRuntimeBotRole(message.runtime) };
-      const rt = message.runtime;
-      const st = rt.status;
-      void this.#options.botManager?.observeRuntimeUpdate({
-        runtimeId: rt.runtimeId,
-        sessionId: rt.sessionId ?? null,
-        cwd: rt.cwd,
-        ...(st === "waiting_local_interaction"
-          ? { pendingPrompt: "等待确认" }
-          : st === "idle" || st === "running" || st === "error"
-            ? { status: st }
-            : {}),
-      }).catch(() => undefined);
+      this.#observeBotEvent(message.runtime.runtimeId, { type: "runtime.metadata", metadata: message.runtime });
     }
     // Negotiated devices receive catalog identity alongside the unchanged wire
     // identity, not instead of it. A broadcast cannot share those bytes.

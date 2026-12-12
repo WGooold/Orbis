@@ -1417,13 +1417,15 @@ struct OrbisBotDecisionDock: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let pendingItem = store.botSnapshot?.items.first { $0.status == "needs_you" }
+        let pending = store.botSnapshot?.items.filter { $0.status == "needs_you" } ?? []
         let pendingGroup = store.botSnapshot?.collabGroups.first { $0.status == "draft" || $0.status == "needs_you" }
 
-        if let item = pendingItem {
+        if let item = pending.first(where: { $0.pendingAction != nil || $0.agentKind != "claude" }) {
             itemDecisionCard(item: item, palette: palette)
         } else if let group = pendingGroup {
             groupDecisionCard(group: group, palette: palette)
+        } else if let item = pending.first {
+            itemDecisionCard(item: item, palette: palette)
         }
     }
 
@@ -1431,12 +1433,14 @@ struct OrbisBotDecisionDock: View {
     private func itemDecisionCard(item: BotDispatchItemUi, palette: OrbisPalette) -> some View {
         let action = item.pendingAction
         let reqId = action?.requestId ?? "act-\(item.id)"
-        let promptText = (action?.prompt.isEmpty == false ? action?.prompt : item.pendingPrompt) ?? L10n.tr("等待确认")
+        let localWait = action == nil && item.agentKind == "claude"
+        let promptText = localWait ? L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
+            : ((action?.prompt.isEmpty == false ? action?.prompt : item.pendingPrompt) ?? L10n.tr("等待确认"))
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Circle().fill(palette.warning).frame(width: 8, height: 8)
-                Text(L10n.tr("待确认  {0}", item.title))
+                Text(localWait ? item.title : L10n.tr("待确认  {0}", item.title))
                     .font(.orbisLabel(.semibold))
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
@@ -1475,7 +1479,7 @@ struct OrbisBotDecisionDock: View {
                         .disabled(store.connection != .secured)
                     }
                 }
-            } else {
+            } else if !localWait {
                 HStack(spacing: 8) {
                     dockButton(L10n.tr("驳回"), tint: palette.error) {
                         store.respondHostBotAction(itemId: item.id, actionRequestId: reqId, decision: "reject")

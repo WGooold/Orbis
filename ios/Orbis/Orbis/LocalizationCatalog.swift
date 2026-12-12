@@ -2118,6 +2118,7 @@ enum LocalizationCatalog {
         "等待更多输出": "Waiting for more output",
         "等待电脑确认已超过 75 秒，权限设置尚未确认；请检查当前权限后再决定是否重试": "No confirmation after 75 seconds. Permissions remain unconfirmed. Check current permissions before retrying.",
         "等待电脑端交互": "Waiting for computer interaction",
+        "等待电脑端处理，请检查 Claude Code 终端": "Action needed on your computer. Check the Claude Code terminal.",
         "等待电脑连接": "Waiting for the computer to connect",
         "等待电脑连接 · 上次同步 {0}": "Waiting for computer · Last synced {0}",
         "等待确认": "Awaiting confirmation",

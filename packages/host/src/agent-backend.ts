@@ -343,8 +343,9 @@ export class ClaudeBackend implements AgentBackend {
   }
 
   async #confirmConfiguration(runtime: RuntimeMetadata, value: SessionConfigurationValues): Promise<void> {
-    const catalog = await this.sessionConfiguration(runtime.cwd);
-    const chosen = catalog.models.find(item => item.value === value.model);
+    const chosen = value.model === undefined ? undefined
+      : (await this.sessionConfiguration(runtime.cwd)).models.find(item => item.value === value.model);
+    const requireAuto = value.permissions?.mode === "auto";
     if (value.thinking !== undefined) {
       if (!this.#options.modsBridge.supportsTurnConfiguration(runtime.runtimeId)) throw new Error("请更新 Claude 的 Orbis 插件后确认思考深度；首句未发送");
       const accepted = this.#options.modsBridge.sendCommand(runtime.runtimeId, randomUUID(), { type: "slash", name: "effort", args: value.thinking });
@@ -353,13 +354,17 @@ export class ClaudeBackend implements AgentBackend {
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
       const current = this.#options.modsBridge.runtimeMetadata().find(item => item.runtimeId === runtime.runtimeId);
-      // Permissions were confirmed by the native CLI initialization with the same
-      // flags before opening this TUI. config.permissionMode only changes defaults.
-      if (current && (value.model === undefined || current.model?.id === value.model || chosen?.label.includes(`(${current.model?.id})`) === true)
+      // A provider may silently fall back in the interactive terminal even
+      // after passing preflight. Only a live classic Hook can confirm Auto.
+      const mode = this.#options.modsBridge.observedPermissionMode(runtime.runtimeId);
+      if (requireAuto && mode !== undefined && mode !== "auto") {
+        throw new Error("Claude Code 终端未启用所选 Auto Mode，首句未发送。请在电脑端检查供应商、模型和权限模式");
+      }
+      if (current && (!requireAuto || mode === "auto") && (value.model === undefined || current.model?.id === value.model || chosen?.label.includes(`(${current.model?.id})`) === true)
         && (value.thinking === undefined || current.thinkingLevel === value.thinking)) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    throw new Error("Claude 已打开，启动配置尚未确认；首句未发送，请核对当前会话");
+    throw new Error("Claude 已打开，启动配置尚未确认；首句未发送，请在电脑端核对当前会话");
   }
 
   dispatchCommand(runtimeId: string, commandId: string, command: RuntimeCommand): CommandDispatch {
@@ -533,7 +538,7 @@ export class ClaudeBackend implements AgentBackend {
     const runtime = await connected;
     if (runtime === undefined) {
       throw new ActivationError("spawn_failed", `已在电脑上打开 Claude Code，但 ${Math.round(timeoutMs / 1000)} 秒内没有连上 Orbis。`
-        + `目录授权已处理；请检查 Claude 登录状态、Orbis 插件加载或管理策略，并确认 Claude Code 为 ${CLAUDE_MIN_VERSION} 或更新版本。`);
+        + `首句未发送。请检查电脑端终端提示、Orbis 插件或管理策略，并确认 Claude Code 为 ${CLAUDE_MIN_VERSION} 或更新版本。`);
     }
     return runtime;
   }

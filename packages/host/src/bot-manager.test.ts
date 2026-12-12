@@ -464,3 +464,174 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     manager.dispose();
   });
 });
+
+// Never launch a real CLI: only the Pi faux provider and worker callbacks run.
+async function claudeDispatch(localWait = false) {
+  const root = await makeTempDir("orbis-bot-claude-");
+  const repoPath = join(root, "repo");
+  await initGitRepo(repoPath);
+  const { faux, resolver } = makeFauxResolver();
+  const manager = new BotManager(join(root, "state"), { modelResolver: resolver, autoReleaseMs: 0 });
+  const launches: Array<{ id: string; text: string }> = [];
+  const sendPrompt = vi.fn(async (input: { promptCommandId?: string }) => !!input.promptCommandId);
+  manager.attachHost({
+    availableAgents: () => ["claude"],
+    listSessions: async () => [],
+    activateSession: async ({ prompt, promptCommandId }) => {
+      launches.push({ id: promptCommandId!, text: prompt! });
+      return { agentKind: "claude", sessionId: `s-${launches.length}`, runtimeId: `claude:${launches.length}`, localWait };
+    },
+    sendPrompt,
+    runtimeStatus: () => "idle",
+  });
+  const dispatch = async (title: string, afterIds: string[]) => {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "claude", prompt: title, afterIds })]),
+      fauxAssistantMessage([fauxText("ok")]),
+    ]);
+    await manager.open({ prompt: title });
+  };
+  await dispatch("first", []);
+  const item = (await manager.read()).items[0]!;
+  await dispatch("next", [item.id]);
+  expect(launches).toHaveLength(1);
+  const commandId = launches[0]!.id;
+  expect(commandId).toMatch(/^bot:/u);
+  const token = /--token ([a-f0-9]+)/u.exec(launches[0]!.text)![1]!;
+  const read = async () => (await manager.read()).items.find(i => i.id === item.id)!;
+  const update = (event: Omit<Parameters<BotManager["observeRuntimeUpdate"]>[0], "runtimeId">) =>
+    manager.observeRuntimeUpdate({ runtimeId: item.runtimeId!, ...event });
+  const ask = () => manager.handleLoopbackRpc({ action: "worker-ask",
+    flags: { item: item.id, token, question: "Continue?", options: "Yes|No" } });
+  const report = () => manager.handleLoopbackRpc({ action: "worker-done",
+    flags: { item: item.id, token, outcome: "succeeded", summary: "verified report", verdict: "approve" } });
+  const start = () => update({ claude: { type: "started", commandId, turnId: "t" } });
+  const end = (answered = true) => update({ claude: { type: "finished", turnId: "t", answered } });
+  const submit = (result: "accepted" | "rejected" | "unconfirmed" = "accepted") =>
+    update({ claude: { type: "submitted", commandId, result } });
+  faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage([fauxText("noted")])));
+  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt };
+}
+
+describe("Claude interactive worker completion", () => {
+  it("fails a rejected first prompt even if no turn started and a receipt later says success", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit("rejected"); await w.submit(); await w.update({ status: "idle" });
+      expect((await w.read()).status).toBe("failed");
+      expect((await w.report()).ok).toBe(false);
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("does not lose an originating submit failure behind worker-ask", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.start(); expect((await w.ask()).ok).toBe(true);
+      await w.end(); expect((await w.read()).status).toBe("needs_you");
+      await w.submit("unconfirmed");
+      expect(await w.read()).toMatchObject({ status: "failed", pendingAction: null });
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("correlates a worker-ask reply with a fresh dispatch, never the old answer or error", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit(); await w.start(); expect((await w.ask()).ok).toBe(true); await w.end();
+      const item = await w.read();
+      const reply = await w.manager.respondPendingAction({ itemId: item.id,
+        actionRequestId: item.pendingAction!.requestId, decision: "select", optionId: "Yes" });
+      expect(reply.status).toBe("applied");
+      const commandId = w.sendPrompt.mock.calls[0]![0].promptCommandId!;
+      expect(commandId).toMatch(/^bot:/u);
+      expect(commandId).not.toBe(w.launches[0]!.id);
+      await w.update({ claude: { type: "failure", turnId: "t", authentication: false } });
+      await w.submit(); await w.end(); await w.update({ status: "idle", turnCompleted: true });
+      expect((await w.read()).status).toBe("running");
+      await w.update({ claude: { type: "started", commandId, turnId: "next" } });
+      await w.update({ claude: { type: "finished", turnId: "next", answered: true, summary: "matched" } });
+      expect(w.launches).toHaveLength(1);
+      await w.update({ claude: { type: "submitted", commandId, result: "accepted" } });
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "matched" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("does not infer execution from an old idle, a stale answer, background activity or just a queued receipt", async () => {
+    const w = await claudeDispatch();
+    try {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      try { await w.update({ status: "idle" }); } finally { clock.mockRestore(); }
+      await w.update({ status: "running" });
+      await w.submit();
+      await w.update({ claude: { type: "started", commandId: "bot:old", turnId: "t" } });
+      await w.end();
+      await w.update({ status: "idle", turnCompleted: true, lastAssistantSummary: "stale" });
+      expect(await w.read()).toMatchObject({ status: "running", summary: null });
+      await w.start();
+      await w.update({ claude: { type: "finished", turnId: "old", answered: true } });
+      expect(w.launches).toHaveLength(1);
+      await w.end();
+      expect((await w.read()).status).toBe("completed");
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("keeps a native wait non-actionable across a real request, late success and explicit report; resumes once", async () => {
+    const w = await claudeDispatch(true);
+    try {
+      const item = await w.read();
+      expect(item.status).toBe("needs_you");
+      expect(item.pendingPrompt).toContain("电脑端");
+      expect((await w.manager.respondPendingAction({ itemId: item.id, actionRequestId: "fake", decision: "approve_once" })).status).toBe("already_resolved");
+      expect(w.sendPrompt).not.toHaveBeenCalled();
+      await w.update({ localWait: false, status: "idle" });
+      expect((await w.read()).status).toBe("running");
+      await w.start();
+      await w.update({ localWait: true });
+      await w.update({ pendingPrompt: "Allow test?" });
+      const requestId = (await w.read()).pendingAction?.requestId;
+      expect(requestId).toBeTruthy();
+      await w.update({ localWait: true });
+      await w.update({ status: "idle", pendingPrompt: null, turnCompleted: true });
+      expect((await w.read()).pendingAction?.requestId).toBe(requestId);
+      await w.update({ localWait: true, pendingPrompt: null });
+      expect((await w.read()).pendingAction).toBeNull();
+      expect((await w.report()).ok).toBe(true);
+      await w.end(); await w.submit();
+      expect((await w.read()).status).toBe("needs_you");
+      expect(w.launches).toHaveLength(1);
+      await w.update({ localWait: false, status: "idle" });
+      await w.update({ status: "running" }); await w.update({ status: "idle" });
+      await w.report();
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "verified report" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it.each(["rejected", "unconfirmed", "auth", "aborted", "error"] as const)("never releases dependencies on %s even after worker-done or idle", async reason => {
+    const w = await claudeDispatch();
+    try {
+      await w.start();
+      expect((await w.report()).ok).toBe(true);
+      expect(w.launches).toHaveLength(1);
+      if (reason === "rejected" || reason === "unconfirmed") {
+        await w.end();
+        expect((await w.read()).status).toBe("running");
+        await w.submit(reason);
+      } else {
+        await w.submit();
+        if (reason === "auth") await w.update({ claude: { type: "failure", turnId: "t", authentication: true } });
+        else if (reason === "error") await w.update({ status: "error" });
+        else await w.end(false);
+      }
+      await w.update({ status: "idle", turnCompleted: true }); await w.submit(); await w.end();
+      expect((await w.report()).ok).toBe(false);
+      expect((await w.read()).status).toBe("failed");
+      if (reason === "auth") expect((await w.read()).summary).toContain("认证失败");
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
+  });
+});

@@ -74,7 +74,16 @@ export type ClaudeSessionState = {
   commands?: readonly { name: string; description?: string; source: string }[];
 };
 
+/** Host-only receipts and bounded worker answers; never forward prompts or native error details. */
+export type ClaudeWorkerEvidence =
+  | { type: "submitted"; commandId: string; result: "accepted" | "rejected" | "unconfirmed" }
+  | { type: "started"; commandId: string; turnId: string }
+  | { type: "finished"; turnId: string; answered: boolean; summary?: string }
+  | { type: "failure"; turnId?: string; authentication: boolean };
+
 export type ClaudeModsNativeEvent =
+  | { type: "session.activity"; status: "waiting" | "busy" | "idle"; waitingFor?: string }
+  | { type: "turn.failure"; turnId?: string; authentication: boolean }
   | { type: "tasks.snapshot"; tasks: AgentTaskInventory }
   | { type: "task.tool.finished"; agentId: string; toolCallId: string; toolName: string; arguments: unknown }
   | { type: "task.turn.finished"; agentId: string }
@@ -86,7 +95,7 @@ export type ClaudeModsNativeEvent =
   | { type: "compaction"; phase: "running" | "idle" | "failed" }
   | { type: "interactions.local" }
   | { type: "question.requested"; toolCallId: string; agentId?: string; questions: readonly unknown[] }
-  | { type: "turn.start"; turnId: string; startedAt?: number; turnIndex?: number }
+  | { type: "turn.start"; turnId: string; workerCommandId?: string; startedAt?: number; turnIndex?: number }
   | { type: "turn.step.chunks"; turnId: string; stepIndex: number; chunks: readonly { blockIndex: number; contentType: "text" | "thinking"; delta: string }[] }
   | { type: "turn.complete"; turnId: string; durationMs?: number; turnIndex?: number; answer?: string; reason?: string; isAborted?: boolean }
   | { type: "tool.started"; toolCallId: string; toolName: string; arguments: unknown }
@@ -123,12 +132,15 @@ type Session = {
   lastSeenAt: number;
   history: ClaudeSessionHistory;
   state: ClaudeSessionState;
+  nativeWaiting: boolean;
   facts: ClaudeTranscriptFacts;
   compaction: "running" | "idle" | "failed";
   tasks: AgentTaskInventory;
   tasksCheckedAt: number;
   published: { metadata: string; capabilities: string };
   activeTurn?: {
+    failed?: boolean;
+    worker?: boolean;
     turnId: string;
     startedAt: number;
     messages: Map<string, { blocks: Map<number, { type: "text" | "thinking"; text: string }> }>;
@@ -150,6 +162,7 @@ export type ClaudeModsBridgeOptions = {
   requiredCapabilities?: readonly ClaudeBridgeCapability[];
   onRuntimeOnline?: (runtime: RuntimeMetadata) => void;
   onRuntimeOffline?: (runtimeId: string, reason: string) => void;
+  onWorkerEvidence?: (runtimeId: string, evidence: ClaudeWorkerEvidence) => void;
   onEvent?: (runtimeId: string, event: RuntimeEvent) => void;
   /** HTTP turn hooks await Host capture before native continuation. */
   beforeFileChangeTurn?: (runtimeId: string, turnId: string, signal?: AbortSignal) => Promise<void>;
@@ -206,6 +219,8 @@ export class ClaudeModsBridge {
     // This is the first build verified to apply the classic Hook's session setMode reply.
     return session !== undefined && supportsClaudeMods(session.claudeVersion, "2.1.326") ? session.generation : undefined;
   }
+  /** Only classic Hook observations, not transcript history or the CLI probe. */
+  observedPermissionMode(runtimeId: string): string | undefined { return this.#sessions.get(runtimeId)?.state.permissionMode; }
   statusOf(runtimeId: string): RuntimeMetadata["status"] | undefined { return this.#sessions.get(runtimeId)?.runtime.status; }
   runtimeMetadata(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => session.runtime); }
   processIdentities(): ReadonlyMap<string, ClaudeProcessIdentity> {
@@ -315,6 +330,7 @@ export class ClaudeModsBridge {
       ...(parsed.launchId === undefined ? {} : { launchId: parsed.launchId }),
       runtime: { runtimeId, name: "Claude Code", cwd: parsed.cwd, status: retained?.runtime.status ?? "idle", sessionId: parsed.sessionId, hostname: localHostname() },
       instanceId: parsed.instanceId, claudeVersion: parsed.claudeVersion, bridgeVersion: parsed.bridgeVersion,
+      nativeWaiting: retained?.nativeWaiting ?? false,
       capabilities, generation, commands: new Map(), queueResults: new Map(retained?.queueResults),
       completedStops: new Map(), completedTurns: new Set(retained?.completedTurns),
       runningTools: new Map(retained?.runningTools), ...(retained?.activeTurn === undefined ? {} : { activeTurn: retained.activeTurn }),
@@ -361,13 +377,14 @@ export class ClaudeModsBridge {
       await this.#options.beforeFileChangeTurn?.(input.runtimeId, event.turnId, signal).catch(() => undefined);
       if (this.#sessions.get(input.runtimeId) !== session) return "stale";
     }
+    const failed = session.activeTurn?.failed;
     const accepted = this.receiveEvent(input.runtimeId, input.generation, input.event);
     if (accepted === "accepted" && event.type === "turn.complete") {
       const lost = (): void => this.#options.onFileChangeBoundaryLost?.(input.runtimeId as string, event.turnId);
       signal?.addEventListener("abort", lost, { once: true });
       try {
         await this.#options.afterFileChangeTurn?.(input.runtimeId, event.turnId,
-          event.isAborted ? "cancelled" : event.reason === "error" ? "failed" : "completed").catch(() => undefined);
+          event.isAborted || event.reason === "aborted" ? "cancelled" : failed || event.reason === "error" || event.reason === "refusal" ? "failed" : "completed").catch(() => undefined);
         if (signal?.aborted) lost();
       } finally { signal?.removeEventListener("abort", lost); }
     }
@@ -523,6 +540,21 @@ export class ClaudeModsBridge {
       void session.history.refresh().catch(() => undefined);
       return "accepted";
     }
+    if (parsed.type === "session.activity") {
+      if (!supportsClaudeMods(session.claudeVersion, "2.1.333")) return "invalid";
+      // Busy also includes background agents. Only a main-loop turn can start
+      // or finish work. An idle snapshot can clear a wait, not finish a turn.
+      session.nativeWaiting = parsed.status === "waiting";
+      this.#status(runtimeId, session.nativeWaiting ? "waiting_local_interaction" : session.activeTurn ? "running" : "idle");
+      return "accepted";
+    }
+    if (parsed.type === "turn.failure") {
+      if (parsed.turnId !== undefined && session.activeTurn?.turnId !== parsed.turnId) return "accepted";
+      if (session.activeTurn) session.activeTurn.failed = true;
+      this.#options.onWorkerEvidence?.(runtimeId, { type: "failure", authentication: parsed.authentication,
+        ...(parsed.turnId === undefined ? {} : { turnId: parsed.turnId }) });
+      return "accepted";
+    }
     if (parsed.type === "session.state") {
       const { currentTurnConfiguration, ...selected } = parsed.state;
       // SC87: a capable plugin's model + current-turn report is a full effort
@@ -564,15 +596,20 @@ export class ClaudeModsBridge {
     if (parsed.type === "turn.start") {
       if (session.activeTurn?.turnId === parsed.turnId || session.completedTurns.has(parsed.turnId)) return "accepted";
       const startedAt = finiteTime(parsed.startedAt) ?? Date.now();
-      session.activeTurn = { turnId: parsed.turnId, startedAt, messages: new Map(), messageIds: new Set(), completedSteps: new Set(), announced: [] };
+      session.activeTurn = { turnId: parsed.turnId, ...(parsed.workerCommandId ? { worker: true } : {}), startedAt, messages: new Map(), messageIds: new Set(), completedSteps: new Set(), announced: [] };
       session.state.currentTurnConfiguration = null;
-      this.#status(runtimeId, "running");
+      if (parsed.workerCommandId) this.#options.onWorkerEvidence?.(runtimeId, {
+        type: "started", commandId: parsed.workerCommandId, turnId: parsed.turnId,
+      });
+      if (!session.nativeWaiting) this.#status(runtimeId, "running");
     } else if (parsed.type === "turn.complete") {
       // A completion from an older native turn cannot finish or clear the current one.
       if (session.activeTurn?.turnId !== parsed.turnId) return "accepted";
       const stopCommandId = session.pendingStopId;
       delete session.pendingStopId;
-      this.#status(runtimeId, "idle");
+      const answered = !session.activeTurn.failed && parsed.reason === "answer" && !parsed.isAborted;
+      this.#options.onWorkerEvidence?.(runtimeId, { type: "finished", turnId: parsed.turnId, answered,
+        ...(answered && session.activeTurn.worker && parsed.answer ? { summary: parsed.answer.slice(0, 1024) } : {}) });
       if (stopCommandId !== undefined) {
         const stopped = parsed.isAborted === true;
         const event: RuntimeEvent = { type: "command.result", commandId: stopCommandId, ok: stopped,
@@ -595,6 +632,11 @@ export class ClaudeModsBridge {
       // A Mods callback or an HTTP response cannot claim that the turn stopped.
       if (pending === undefined || pending.command.type === "stop") return "invalid";
       if (parsed.status !== "pending") {
+        if (pending.command.type === "user_message" && parsed.commandId.startsWith("bot:")) {
+          this.#options.onWorkerEvidence?.(runtimeId, { type: "submitted", commandId: parsed.commandId,
+            result: parsed.status === "unconfirmed" ? "unconfirmed"
+              : parsed.ok && (parsed.status === "success" || parsed.status === undefined) ? "accepted" : "rejected" });
+        }
         session.commands.delete(parsed.commandId);
         if (session.pendingStopId === parsed.commandId) delete session.pendingStopId;
         if (pending.command.type === "user_message" && pending.command.messageId !== undefined) {
@@ -626,6 +668,7 @@ export class ClaudeModsBridge {
         }).catch(() => undefined);
       }
       delete session.activeTurn;
+      if (!session.nativeWaiting) this.#status(runtimeId, "idle");
       session.state.currentTurnConfiguration = null;
       this.#publishMetadata(runtimeId, session);
       session.runningTools.clear();
@@ -726,6 +769,9 @@ export class ClaudeModsBridge {
             error: "claude_bridge_disconnected_result_unknown",
           });
         }
+      }
+      if (command.type === "user_message" && commandId.startsWith("bot:")) {
+        this.#options.onWorkerEvidence?.(runtimeId, { type: "submitted", commandId, result: "unconfirmed" });
       }
       this.#options.onEvent?.(runtimeId, { type: "command.result", commandId, ok: false, status: "unconfirmed",
         error: "claude_bridge_disconnected_result_unknown" });
@@ -934,6 +980,13 @@ function parseNativeEvent(value: unknown): ClaudeModsNativeEvent | undefined {
         value.uuids.every(uuid => text(uuid, 256))) return { type: value.type, turnId: value.turnId, stepIndex, uuids: value.uuids as string[] };
     return undefined;
   }
+  if (value.type === "session.activity" && (value.status === "waiting" || value.status === "busy" || value.status === "idle")) {
+    return { type: value.type, status: value.status,
+      ...(value.status === "waiting" && text(value.waitingFor, 64) ? { waitingFor: value.waitingFor } : {}) };
+  }
+  if (value.type === "turn.failure" && typeof value.authentication === "boolean" && (value.turnId === undefined || text(value.turnId, 256))) {
+    return { type: value.type, authentication: value.authentication, ...(value.turnId ? { turnId: value.turnId } : {}) };
+  }
   if (value.type === "session.state") {
     const state = parseState(value.state);
     return state === undefined ? undefined : { type: value.type, state };
@@ -946,7 +999,7 @@ function parseNativeEvent(value: unknown): ClaudeModsNativeEvent | undefined {
   }
   if (value.type === "turn.start" && text(value.turnId, 256)) {
     const startedAt = finiteTime(value.startedAt); const turnIndex = integer(value.turnIndex);
-    return { type: value.type, turnId: value.turnId, ...(startedAt === undefined ? {} : { startedAt }), ...(turnIndex === undefined ? {} : { turnIndex }) };
+    return { type: value.type, turnId: value.turnId, ...(text(value.workerCommandId, 256) ? { workerCommandId: value.workerCommandId } : {}), ...(startedAt === undefined ? {} : { startedAt }), ...(turnIndex === undefined ? {} : { turnIndex }) };
   }
   if (value.type === "turn.complete" && text(value.turnId, 256)) {
     const durationMs = finiteTime(value.durationMs); const turnIndex = integer(value.turnIndex);
@@ -978,6 +1031,8 @@ function normalizeNativeEvent(native: ClaudeModsNativeEvent, session: Session): 
     case "session.append":
     case "turn.step.row":
     case "turn.step.finished":
+    case "session.activity":
+    case "turn.failure":
     case "session.state":
     case "tasks.snapshot":
     case "task.tool.finished":
@@ -1015,7 +1070,7 @@ function normalizeNativeEvent(native: ClaudeModsNativeEvent, session: Session): 
       events.push({ type: "turn.finished", turnId: native.turnId, startedAt,
         durationMs: native.durationMs ?? Math.max(0, Date.now() - startedAt),
         outcome: native.isAborted === true || native.reason === "aborted" ? "cancelled"
-          : native.reason === "error" ? "failed" : native.reason === "answer" ? "completed" : "unknown",
+          : active?.failed || native.reason === "error" || native.reason === "refusal" ? "failed" : native.reason === "answer" ? "completed" : "unknown",
         ...(native.turnIndex === undefined ? {} : { turnIndex: native.turnIndex }) });
       return events;
     }

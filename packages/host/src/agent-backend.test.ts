@@ -338,7 +338,19 @@ describe("ClaudeBackend directory, archive and phone-opened TUIs", () => {
     });
     await expect(backend.activate({ type: "new", cwd: repo })).resolves.toEqual({ sessionId: "fresh", spawnMode: "tui" });
     await expect(backend.activate({ type: "new", cwd: join(root, "missing") })).rejects.toMatchObject({ code: "cwd_missing" });
-    await expect(backend.activate({ type: "new", cwd: root })).rejects.toMatchObject({ code: "spawn_failed", message: expect.stringContaining("登录状态、Orbis 插件加载或管理策略") });
+    await expect(backend.activate({ type: "new", cwd: root })).rejects.toMatchObject({ code: "spawn_failed", message: expect.stringContaining("首句未发送。请检查电脑端终端提示") });
+  });
+
+  it.each(["auto", "default"])("checks explicit Auto Mode against the live TUI (%s), never the transcript", async permissionMode => {
+    const { backend, repo, mods } = await fixture(async (request, bridge) => {
+      const current = connect(bridge, "mode-session", request.launchId, request.cwd);
+      bridge.receiveEvent(current.runtimeId, current.generation, { type: "session.state", state: { permissionMode } });
+    });
+    try {
+      const activation = backend.activate({ type: "new", cwd: repo }, { configuration: { permissions: { mode: "auto" } } });
+      if (permissionMode === "auto") await expect(activation).resolves.toMatchObject({ sessionId: "mode-session" });
+      else await expect(activation).rejects.toThrow("未启用所选 Auto Mode，首句未发送");
+    } finally { mods.close(); }
   });
 
   // A late hello after timeout is an existing native session, never permission to create another.

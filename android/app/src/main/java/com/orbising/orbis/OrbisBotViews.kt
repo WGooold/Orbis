@@ -1712,10 +1712,12 @@ internal fun OrbisBotDecisionDock(
 ) {
     val snap = state.botSnapshot ?: return
     val palette = LocalOrbisPalette.current
-    val pendingItem = snap.items.firstOrNull { it.status == "needs_you" }
-    val actionableGroup = if (pendingItem == null) {
+    val pending = snap.items.filter { it.status == "needs_you" }
+    val actionableItem = pending.firstOrNull { it.pendingAction != null || it.agentKind != "claude" }
+    val actionableGroup = if (actionableItem == null) {
         snap.collabGroups.firstOrNull { it.status == "draft" || it.status == "needs_you" }
     } else null
+    val pendingItem = if (actionableGroup == null) actionableItem ?: pending.firstOrNull() else null
     if (pendingItem == null && actionableGroup == null) return
 
     if (pendingItem != null) {
@@ -1760,7 +1762,8 @@ internal fun OrbisBotDecisionDock(
                     }
                 }
                 Text(
-                    action?.prompt?.takeIf(String::isNotBlank)
+                    if (action == null && pendingItem.agentKind == "claude") L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
+                    else action?.prompt?.takeIf(String::isNotBlank)
                         ?: action?.title?.takeIf(String::isNotBlank)
                         ?: pendingItem.pendingPrompt?.takeIf(String::isNotBlank)
                         ?: L10n.tr("需要你确认下一步操作"),

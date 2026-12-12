@@ -8,6 +8,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AgentModelConsumerTest {
+    @Test fun claudeLocalWaitYieldsToApprovalsAndClearsOnResume() {
+        val runtime = initial().runtimes.getValue("runtime").copy(agentKind = "claude", status = "waiting_local_interaction")
+        val state = initial().copy(runtimes = mapOf("runtime" to runtime))
+        assertNotNull(state.interactionStatus("runtime"))
+        assertFalse(runtime.claudeLocalWait(hasRequests = true))
+        assertFalse(runtime.copy(status = "running").claudeLocalWait(hasRequests = false))
+        assertFalse(runtime.copy(status = "idle").claudeLocalWait(hasRequests = false))
+        assertNull(state.copy(e2eReady = false).interactionStatus("runtime"))
+    }
+
     private val reducer = RelayReducer()
     private fun initial() = RemoteState(hostId = "host", agentModelEpoch = "epoch", e2eReady = true,
         connection = RelayConnection.ONLINE, homeDirectoryReceived = true,

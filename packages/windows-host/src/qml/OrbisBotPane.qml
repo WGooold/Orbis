@@ -85,11 +85,16 @@ Item {
         return out
     }
     readonly property var primaryNeedsYouItem: {
+        let localWait = null
         for (let i = 0; i < dispatchItems.length; ++i) {
-            if (dispatchItems[i].status === "needs_you") return dispatchItems[i]
+            const item = dispatchItems[i]
+            if (item.status !== "needs_you") continue
+            if (item.agentKind !== "claude" || item.pendingAction) return item
+            if (!localWait) localWait = item
         }
-        return null
+        return localWait
     }
+    readonly property bool localClaudeWait: !!primaryNeedsYouItem && primaryNeedsYouItem.agentKind === "claude" && !primaryNeedsYouItem.pendingAction
     readonly property var filteredDispatchItems: {
         if (taskFilter === "all") return dispatchItems
         const out = []
@@ -184,7 +189,7 @@ Item {
 
     function statusText() {
         if (!liveEnabled) return "未启用"
-        if (needsYouCount > 0) return needsYouCount + " 个等待审批"
+        if (needsYouCount > 0) return needsYouCount + (localClaudeWait ? " 个等待处理" : " 个等待审批")
         if (runningCount > 0) return runningCount + " 项进行中"
         if (snapshot.status === "running") return "思考中"
         if (!liveModelReady) return "等待配置模型"
@@ -772,7 +777,7 @@ Item {
                             Layout.minimumWidth: 0
                             spacing: 3
                             Label {
-                                text: root.primaryNeedsYouItem ? ("待确认  " + (root.primaryNeedsYouItem.title || "")) : ""
+                                text: root.primaryNeedsYouItem ? ((root.localClaudeWait ? "等待电脑端处理  " : "待确认  ") + (root.primaryNeedsYouItem.title || "")) : ""
                                 color: Theme.ink
                                 font.pixelSize: Theme.body
                                 font.weight: Font.DemiBold
@@ -792,6 +797,7 @@ Item {
                     }
 
                     RowLayout {
+                        visible: !root.localClaudeWait
                         Layout.fillWidth: true
                         spacing: 8
                         Item { Layout.fillWidth: true }
