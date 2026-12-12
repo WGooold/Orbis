@@ -39,16 +39,32 @@ function inferredModalities(id: string): string[] {
   const tail = id.toLowerCase().replace(/\[[^\]]*\]/g, "").trim().split("/").at(-1)!;
   return textOnlyModels.includes(tail) ? ["text"] : ["text", "image"];
 }
-function catalogEntry(row: Obj, index: number, config: string): Obj {
-  const doc = parse(config); const route = object(object(doc.model_providers)[text(doc.model_provider)]);
+function catalogModel(row: Obj, doc: Obj) {
+  const route = object(object(doc.model_providers)[text(doc.model_provider)]);
   let host = "";
   try { host = new URL(text(route.base_url)).hostname; } catch { /* No vendor-specific template. */ }
   const isDeepseek = host === "deepseek.com" || host.endsWith(".deepseek.com");
   const id = text(row.model).trim();
   const vendor = isDeepseek ? deepseekCatalog.models.find(entry => text(entry.slug).toLowerCase() === id.toLowerCase()) ?? deepseekCatalog.models[0] : undefined;
+  const contextWindow = positive(row.contextWindow) ?? positive(vendor?.context_window) ?? positive(doc.model_context_window);
+  return { id, vendor, contextWindow };
+}
+/** The Bot shares Codex's catalog precedence, but can still fall back to a known Pi model. */
+export function codexContextWindows(settings: Obj) {
+  const doc = parse(text(settings.config));
+  const fallback = positive(doc.model_context_window);
+  const windows = new Map<string, number>();
+  for (const row of catalogSpecs(settings, true)) {
+    const { id, contextWindow } = catalogModel(row, doc);
+    if (contextWindow) windows.set(id, contextWindow);
+  }
+  return windows.size || fallback ? (id: string) => windows.get(id) ?? fallback : undefined;
+}
+function catalogEntry(row: Obj, index: number, config: string): Obj {
+  const { id, vendor, contextWindow: window } = catalogModel(row, parse(config));
   const result = structuredClone(vendor ?? nativeTemplate);
   const displayName = text(row.displayName) || (vendor ? text(vendor.display_name) : "") || id;
-  const contextWindow = positive(row.contextWindow) ?? (vendor ? positive(vendor.context_window) : undefined) ?? positive(doc.model_context_window) ?? 128000;
+  const contextWindow = window ?? 128000;
   Object.assign(result, { slug: id, display_name: displayName, description: displayName, context_window: contextWindow, max_context_window: contextWindow, priority: 1000 + index, additional_speed_tiers: [], service_tiers: [], availability_nux: null, upgrade: null });
   result.input_modalities = Array.isArray(row.inputModalities) && row.inputModalities.length ? row.inputModalities : vendor?.slug === id ? vendor.input_modalities : inferredModalities(id);
   if (typeof row.supportsParallelToolCalls === "boolean") result.supports_parallel_tool_calls = row.supportsParallelToolCalls;

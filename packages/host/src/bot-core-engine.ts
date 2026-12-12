@@ -4,10 +4,13 @@ import type {
   AgentMessage,
   AgentTool,
 } from "@earendil-works/pi-agent-core";
-import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import {
+  clampThinkingLevel, getCurrentSystemMessage, getSupportedThinkingLevels, isContextOverflow, isRecoverableLength,
+} from "@earendil-works/pi-ai";
 import type { Api, ImageContent, Model, Models } from "@earendil-works/pi-ai";
 import type { BotThinkingLevel } from "@orbis/protocol";
 import type { BotModelResolution, BotModelResolver } from "./bot-model-resolver.js";
+import { type BotCompaction, compactBotContext, rebaseCompaction } from "./bot-compaction.js";
 import { BotSessionStore } from "./bot-session-store.js";
 
 // Match Pi's session default, then let the actual stream model constrain it.
@@ -63,8 +66,9 @@ export class BotCoreEngine {
   private initPromise: Promise<BotModelResolution> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private readonly listeners = new Set<(event: BotCoreStreamEvent) => void>();
-  private running = false;
-  private abortRequested = false;
+  private runAbort: AbortController | null = null;
+  private compaction: BotCompaction | undefined;
+  private archivedTranscript: BotCoreTranscriptMessage[] = [];
   private forceNewSessionNextInit = false;
   private closed = false;
   private readonly authFailedProviders = new Set<string>();
@@ -93,7 +97,7 @@ export class BotCoreEngine {
   }
 
   isRunning(): boolean {
-    return this.running;
+    return this.runAbort !== null;
   }
 
   getSessionId(): string | null {
@@ -166,13 +170,13 @@ export class BotCoreEngine {
   async readPersistedTranscript(): Promise<BotCoreTranscriptMessage[]> {
     if (this.forceNewSessionNextInit) return [];
     if (this.agent) {
-      return this.extractTranscriptMessages(this.agent.state.messages);
+      return this.archivedTranscript.concat(this.extractTranscriptMessages(this.agent.state.messages));
     }
     try {
       const latest = await BotSessionStore.latest(this.options.sessionsRoot, this.options.cwd);
       if (!latest) return [];
       this.sessionId ??= latest.session.id;
-      return this.extractTranscriptMessages(latest.messages);
+      return this.extractTranscriptMessages(latest.archived.concat(latest.messages));
     } catch {
       return [];
     }
@@ -253,10 +257,12 @@ export class BotCoreEngine {
       this.unsubscribeEvents?.();
       this.unsubscribeEvents = null;
       this.session = session;
+      this.compaction = latest?.compaction;
+      this.archivedTranscript = this.extractTranscriptMessages(latest?.archived ?? []);
       this.sessionId = session.id;
       this.models = resolved.models;
 
-      const agent = new Agent({
+      const agent: Agent = new Agent({
         sessionId: this.sessionId,
         streamFn: (model, context, streamOptions) => {
           const activeModels = this.models ?? resolved.models;
@@ -270,12 +276,24 @@ export class BotCoreEngine {
         },
         // Pi 1.x derives its read-only system prompt from the transcript. Refresh only the
         // request copy, including after a tool changes skills, retaining Pi's tool declarations.
-        transformContext: async (messages) => {
+        transformContext: async (messages, signal) => {
           const content = await this.options.buildSystemPrompt();
-          const first = messages[0];
-          return first?.role === "system"
-            ? [{ ...first, content }, ...messages.slice(1)]
-            : [{ role: "system", content, timestamp: 0 }, ...messages];
+          const system = { ...getCurrentSystemMessage(messages), role: "system" as const, content, timestamp: 0 };
+          const log = messages.filter(m => m.role !== "system");
+          // Called for every request, including tool continuations. Agent keeps its own
+          // unmodified snapshot until the prompt's new messages are safely appended.
+          const next = await compactBotContext(agent, log, this.compaction, signal, { system });
+          signal?.throwIfAborted();
+          if (next) this.compaction = next;
+          if (!this.compaction) return [system, ...log];
+          const { summary, firstKept } = this.compaction;
+          const text = `The conversation history before this point was compacted into the following summary:\n<summary>\n${summary}\n</summary>`;
+          return [system, { role: "user", timestamp: 0, content: [{ type: "text", text }] }, ...log.slice(firstKept)];
+        },
+        // Core synthesizes failed tool results for a truncated tool call. Stop before
+        // it schedules another request so the same bounded recovery can handle it.
+        finishTurn: ({ message }) => {
+          if (isRecoverableLength(message, agent.state.model.maxTokens)) return { action: "end" };
         },
       });
 
@@ -307,15 +325,17 @@ export class BotCoreEngine {
       };
     }
 
-    const beforeCount = this.agent.state.messages.length;
-    this.running = true;
-    this.abortRequested = false;
+    if (this.runAbort) return { ok: false, text: "", outcome: "error", errorMessage: "agent_busy" };
+    const agent = this.agent;
+    const beforeCount = agent.state.messages.length;
+    const run = new AbortController();
+    this.runAbort = run;
     this.emit({ type: "turn_start" });
     try {
-      await this.agent.prompt(text, images);
+      await agent.prompt(text, images);
 
-      let newMessages = this.agent.state.messages.slice(beforeCount);
-      let err = this.agent.state.errorMessage;
+      let newMessages = agent.state.messages.slice(beforeCount);
+      let err = agent.state.errorMessage;
       let finalText = this.extractLastAssistantText(newMessages);
 
       // Transparent auto-mode auth failover: if an unpinned default provider fails immediately with 401/403/invalid token
@@ -323,7 +343,7 @@ export class BotCoreEngine {
       const authErrRe = /\b(401|403)\b|invalid[_\s-]?token|invalid[_\s-]?api[_\s-]?key|unauthorized|authentication[_\s-]?error/i;
       let attempts = 0;
       while (
-        !this.abortRequested &&
+        !run.signal.aborted &&
         !this.effectivePreferredModelId() &&
         !finalText &&
         err &&
@@ -336,18 +356,30 @@ export class BotCoreEngine {
         this.authFailedProviders.add(failedProvider);
         const candidates = await this.options.modelResolver.listCandidates();
         const nextCandidate = candidates.find((c) => !this.authFailedProviders.has(c.provider));
-        if (!nextCandidate) break;
+        if (!nextCandidate || run.signal.aborted) break;
         attempts += 1;
-        this.agent.state.messages.splice(beforeCount);
+        agent.state.messages.splice(beforeCount);
         await this.setModel(nextCandidate.model);
-        await this.agent.prompt(text, images);
-        newMessages = this.agent.state.messages.slice(beforeCount);
-        err = this.agent.state.errorMessage;
+        await agent.prompt(text, images);
+        newMessages = agent.state.messages.slice(beforeCount);
+        err = agent.state.errorMessage;
         finalText = this.extractLastAssistantText(newMessages);
       }
 
-      await this.persistMessages(newMessages);
-      if (this.abortRequested) {
+      if (await this.compactAfterRun(agent, newMessages, run.signal)) {
+        // One continuation, not another prompt: completed tools, their results and
+        // all user input are already in the snapshot. Do not recurse on failure.
+        await agent.continue();
+        newMessages = agent.state.messages.slice(beforeCount);
+        err = agent.state.errorMessage;
+        finalText = this.extractLastAssistantText(newMessages);
+        const retry = [...newMessages].reverse().find(m => m.role === "assistant");
+        if (retry && isRecoverableLength(retry, agent.state.model.maxTokens)) {
+          err ??= "Truncated response after one compact-and-retry attempt";
+        }
+      }
+      if (this.agent === agent) await this.persistMessages(agent, newMessages);
+      if (run.signal.aborted) {
         this.emit({ type: "turn_end", text: finalText, outcome: "aborted" });
         return { ok: false, text: finalText, outcome: "aborted" };
       }
@@ -360,12 +392,11 @@ export class BotCoreEngine {
       return { ok: true, text: finalText, outcome: "completed" };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      const outcome = this.abortRequested ? "aborted" : "error";
+      const outcome = run.signal.aborted ? "aborted" : "error";
       this.emit({ type: "turn_end", text: "", outcome, ...(outcome === "error" ? { errorMessage: msg } : {}) });
       return { ok: false, text: "", outcome, ...(outcome === "error" ? { errorMessage: msg } : {}) };
     } finally {
-      this.running = false;
-      this.abortRequested = false;
+      if (this.runAbort === run) this.runAbort = null;
     }
   }
 
@@ -384,7 +415,7 @@ export class BotCoreEngine {
 
   async abort(): Promise<void> {
     if (!this.agent) return;
-    this.abortRequested = true;
+    this.runAbort?.abort();
     this.agent.abort();
   }
 
@@ -392,14 +423,15 @@ export class BotCoreEngine {
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
     if (this.agent) {
-      this.abortRequested = true;
+      this.runAbort?.abort();
       this.agent.abort();
     }
     this.agent = null;
     this.session = null;
+    this.archivedTranscript = [];
+    this.compaction = undefined;
     this.sessionId = null;
-    this.running = false;
-    this.abortRequested = false;
+    this.runAbort = null;
     this.forceNewSessionNextInit = true;
   }
 
@@ -425,12 +457,14 @@ export class BotCoreEngine {
     this.unsubscribeEvents?.();
     this.unsubscribeEvents = null;
     if (this.agent) {
-      this.abortRequested = true;
+      this.runAbort?.abort();
       this.agent.abort();
     }
     this.agent = null;
     this.session = null;
-    this.running = false;
+    this.archivedTranscript = [];
+    this.compaction = undefined;
+    this.runAbort = null;
   }
 
   private buildUserMessage(text: string, images?: ImageContent[]): AgentMessage {
@@ -477,13 +511,42 @@ export class BotCoreEngine {
     return out;
   }
 
-  private async persistMessages(messages: readonly AgentMessage[]): Promise<void> {
+  /** Returns true only if a failed response was omitted and a fresh projection is ready. */
+  private async compactAfterRun(agent: Agent, messages: AgentMessage[], signal: AbortSignal): Promise<boolean> {
+    const last = [...messages].reverse().find(m => m.role === "assistant");
+    if (signal.aborted || !last || last.stopReason === "aborted") return false;
+    const { contextWindow, maxTokens } = agent.state.model;
+    const overflow = isContextOverflow(last, contextWindow);
+    const recovery = (overflow && last.stopReason !== "stop") || isRecoverableLength(last, maxTokens);
+    if (!recovery && last.stopReason === "error") return false;
+
+    // Include successful silent overflows, but exclude a failed response and any
+    // synthetic truncated-call results. Keep the original until summarization succeeds.
+    const end = recovery ? agent.state.messages.lastIndexOf(last) : agent.state.messages.length;
+    const log = agent.state.messages.slice(0, end).filter(m => m.role !== "system");
+    const next = await compactBotContext(agent, log, this.compaction, signal, { overflow, recovery });
+    if (!next || signal.aborted) return false;
+    this.compaction = next;
+    if (recovery) agent.state.messages.splice(end);
+    return recovery;
+  }
+
+  private async persistMessages(agent: Agent, messages: readonly AgentMessage[]): Promise<void> {
     if (!this.session || messages.length === 0) return;
+    const checkpoint = this.compaction;
     try {
-      await this.session.append(messages);
+      await this.session.append(messages, checkpoint);
     } catch {
-      // Best-effort durable transcript persistence; live turn result remains intact.
+      // A partial write leaves the on-disk cursor unknown. Don't append a checkpoint across a gap.
+      if (this.agent === agent) this.session = null;
+      return;
     }
+    if (this.agent !== agent || !checkpoint?.firstKept) return;
+    const system = getCurrentSystemMessage(agent.state.messages);
+    const log = agent.state.messages.filter(m => m.role !== "system");
+    this.archivedTranscript = this.archivedTranscript.concat(this.extractTranscriptMessages(log.slice(0, checkpoint.firstKept)));
+    agent.state.messages = [...(system ? [system] : []), ...log.slice(checkpoint.firstKept)];
+    this.compaction = rebaseCompaction(checkpoint);
   }
 
   private attachEventForwarder(agent: Agent): void {

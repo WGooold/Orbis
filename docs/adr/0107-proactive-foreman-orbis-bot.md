@@ -86,9 +86,10 @@
 
 ### 1. 基于 `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` 的进程内领班引擎（`BotCoreEngine`）
 
-1. **进程内按需懒加载运行核**：`@orbis/host` 直接依赖 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai`（与根锁文件同版本线，核对打包 Node 运行时满足引擎最低版本要求），由新增模块 `packages/host/src/bot-core-engine.ts` 按需动态加载并封装 `AgentHarness` 与 `JsonlSessionRepo`（持久化于 `<stateDir>/bot/sessions/`，显式注入 `NOOP_TELEMETRY_CONTEXT`，遵守 [ADR-0104](0104-host-memory-footprint-and-tray-resources.md) 桥接进程内存边界并在资源管理中归属 Host 核心）。
-   - 支持崩溃恢复（`suspended` 操作续跑）、自动上下文压缩（`CompactionSettings`）、忙时插话（`harness.steer`）与后台通知排队（`harness.followUp` / `harness.runWhenIdle`）。
-   - 通过 `harness.hooks.on("before_request")` 动态拼装最新系统提示词、`SOUL.md`、`MEMORY.md`（120 行围栏）、专题记忆索引与当前活跃任务快照，**不再往用户可见聊天消息中拼接 `[Orbis Bot 增量更新]` 文本块**。
+1. **进程内按需懒加载运行核**：`@orbis/host` 直接依赖 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai`（与根锁文件同版本线，核对打包 Node 运行时满足引擎最低版本要求），由 `packages/host/src/bot-core-engine.ts` 按需动态加载 `Agent`，通过 `BotSessionStore` 管理 Bot 独立的 v4 JSONL 会话（遵守 [ADR-0112](0112-orbis-bot-native-coding-tools-and-pi-isolation.md) 的 Pi CLI 隔离要求）。
+   - 支持崩溃恢复（`suspended` 操作续跑）、忙时插话（`agent.steer`）与后台通知排队（`agent.followUp`）。
+   - 沿用 Pi 1.10 的自动压缩：每次请求按当前供应商和模型解析窗口，优先采用供应商清单及其覆盖值，缺失时使用匹配的 Pi 内置模型窗口，仍未知才回退到 256,000 token。上下文超过窗口减 16,384 token 时摘要较早内容，按 20,000 token 预算保留近期消息，不拆散工具调用与结果。摘要检查点追加在原始消息之后，恢复时只向模型提供摘要和保留的消息，聊天记录仍完整可读。溢出后仅在压缩成功时从失败请求前续跑一次，不重新提交用户输入。
+   - 通过 `transformContext` 在每次请求前（含工具调用后）动态拼装最新系统提示词、`SOUL.md`、`MEMORY.md`（120 行围栏）、专题记忆索引与当前活跃任务快照，**不再往用户可见聊天消息中拼接 `[Orbis Bot 增量更新]` 文本块**。
 2. **纯内存强类型领班工具集与原生编码工具边界**（注：Bot 已由 [ADR-0112](0112-orbis-bot-native-coding-tools-and-pi-isolation.md) 扩展挂载 Orbis 自实现的 7 项受控本地编码工具 `read`/`edit`/`write`/`grep`/`find`/`ls`/`bash`，严格遵守 ADR-0111 目录沙箱且绝不依赖 `@earendil-works/pi-coding-agent` 或读写 `~/.pi/agent/*`；以下为领班编排 `HarnessTool` 清单）：
    - 感知与全机历史：`list_workspaces`、`search_history`、`read_session`、`look_around`
    - 纳管、派发与返工清场：
