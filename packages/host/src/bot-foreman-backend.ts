@@ -688,6 +688,12 @@ export class BotForemanBackend {
     const startedEvent: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt };
     session.source.observe(startedEvent);
     this.#send(session, startedEvent);
+    if (queued) {
+      // The turn now owns this input. Publish its live bubble before retiring the
+      // queue row, without waiting for the model to finish (or even stream).
+      session.source.flushPending();
+      this.#recordDelivery(session, queued, "delivered");
+    }
     this.#publishMetadata(session);
     this.#options.onBotStateChanged?.(session.botId);
 
@@ -858,12 +864,8 @@ export class BotForemanBackend {
       (status === "cancelled" && turn.assistant.content.length > 0) ||
       turn.assistant.content.length > 0;
 
-    if (turn.queued) {
-      this.#recordDelivery(
-        session,
-        turn.queued,
-        keepMessages ? "delivered" : status === "cancelled" ? "cancelled" : "rejected",
-      );
+    if (turn.queued && !keepMessages) {
+      this.#recordDelivery(session, turn.queued, status === "cancelled" ? "cancelled" : "rejected");
     }
 
     if (keepMessages) {
