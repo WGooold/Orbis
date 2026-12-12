@@ -21,13 +21,16 @@ const PROCESSING_LEASE_MS = 120_000;
 const DELIVERY_LEASE_MS = 60_000;
 /** ADR-0037 §4：写完字节之后等设备 applied 回执的上限。只对会回执的设备生效。 */
 const ACK_LEASE_MS = 30_000;
+/** 已支持回执的设备在未确认前连续换新 ID 重发相同 preview 时的合并节流窗口，防止客户端切页抖动把同一份快照连灌进拥塞链路。 */
+const PREVIEW_SUPERSEDE_COOLDOWN_MS = 2_000;
 // Unchanged adapters can still return their released 1 MiB format; reserve for
 // that path until a bounded history transaction explicitly supplies its limit.
 const RESERVED_BYTES = sessionSyncWireBytes(SESSION_SYNC_MAX_BYTES);
 type Stage = "queued" | "processing" | "sending" | "delivered" | "failed";
 type Task = {
   deviceId: string; runtimeId: string; commandId: string; command: SessionSyncRequest;
-  fingerprint: string; createdAt: number; lastDispatch: number; lastProgressAt: number;
+  fingerprint: string; semanticFingerprint: string; createdAt: number; notBefore: number;
+  lastDispatch: number; lastProgressAt: number;
   attempts: number; stage: Stage; backendId: string; reserved: number;
   /** 设备确认已 applied（ADR-0037 §4）；只有它能证明事务提交成功。 */
   acknowledged: boolean;
@@ -74,10 +77,11 @@ export class SessionSyncTasks {
   request(deviceId: string, runtimeId: string, commandId: string, command: SessionSyncRequest): void {
     this.#expire();
     const key = this.#key(deviceId, commandId);
-    const fingerprint = JSON.stringify([runtimeId, command.sessionId, command.syncId, command.range,
+    const semanticFingerprint = JSON.stringify([runtimeId, command.sessionId, command.range,
       command.knownLeafId ?? null, command.targetLeafId ?? null, command.beforeEntryId ?? null, command.maxEntries ?? SESSION_SYNC_DEFAULT_MAX_ENTRIES,
       command.knownState === undefined ? null : [command.knownState.epoch, command.knownState.seq, command.knownState.head.leafId],
       command.historyWindow === undefined ? null : [command.historyWindow.format, command.historyWindow.maxBytes, command.historyWindow.maxDeliveries]]);
+    const fingerprint = JSON.stringify([command.syncId, semanticFingerprint]);
     const existing = this.#tasks.get(key);
     const duplicateSync = [...this.#tasks.values()].find((task) => task.deviceId === deviceId &&
       task.command.syncId === command.syncId && task !== existing);
@@ -115,6 +119,25 @@ export class SessionSyncTasks {
       this.#rejectRequest(deviceId, runtimeId, commandId, command, "session_sync_path_unavailable", this.#closed ? "closed" : "path_unavailable");
       return;
     }
+    let notBefore = 0;
+    if (command.range === "preview" && this.#ackCapable.has(deviceId)) {
+      const superseded = [...this.#tasks.values()].filter((task) =>
+        task.deviceId === deviceId &&
+        task.runtimeId === runtimeId &&
+        task.command.sessionId === command.sessionId &&
+        task.command.range === "preview" &&
+        !task.acknowledged &&
+        task.stage !== "failed",
+      );
+      for (const prev of superseded) {
+        if (prev.semanticFingerprint === semanticFingerprint) {
+          const wireCooldown = prev.responseStarted ? prev.lastDispatch + PREVIEW_SUPERSEDE_COOLDOWN_MS : 0;
+          notBefore = Math.max(notBefore, prev.notBefore, wireCooldown);
+        }
+        this.#log(prev, "superseded", `by=${commandId}`);
+        this.#remove(prev);
+      }
+    }
     const records = [...this.#tasks.values()].filter((task) => task.deviceId === deviceId);
     if (records.filter((task) => this.#pending(task)).length >= MAX_PENDING) {
       this.#rejectRequest(deviceId, runtimeId, commandId, command, "session_sync_busy", "pending_limit");
@@ -129,9 +152,14 @@ export class SessionSyncTasks {
       this.#remove(retired);
     }
     const createdAt = this.#now();
-    this.#tasks.set(key, { deviceId, runtimeId, commandId, command: { ...command }, fingerprint,
-      createdAt, lastDispatch: 0, lastProgressAt: createdAt, attempts: 0, stage: "queued", backendId: "", reserved: 0,
-      acknowledged: false, responseStarted: false, baseline: false });
+    const task: Task = { deviceId, runtimeId, commandId, command: { ...command }, fingerprint, semanticFingerprint,
+      createdAt, notBefore, lastDispatch: 0, lastProgressAt: createdAt, attempts: 0, stage: "queued", backendId: "", reserved: 0,
+      acknowledged: false, responseStarted: false, baseline: false };
+    this.#tasks.set(key, task);
+    if (createdAt < notBefore) {
+      this.#notifyPending(task);
+      return;
+    }
     this.#schedule();
   }
 
@@ -332,7 +360,8 @@ export class SessionSyncTasks {
       if (this.#now() - task.lastProgressAt < ACK_LEASE_MS) continue;
       this.#fail(task, "session_sync_ack_timeout");
     }
-    const queued = [...this.#tasks.values()].filter((task) => task.stage === "queued")
+    const now = this.#now();
+    const queued = [...this.#tasks.values()].filter((task) => task.stage === "queued" && now >= task.notBefore)
       .sort((a, b) => Number(a.command.range === "catchup") - Number(b.command.range === "catchup"));
     for (const task of queued) {
       if (!this.#current(task)) continue;

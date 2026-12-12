@@ -506,9 +506,16 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Bot)
         }
     }
-    LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, addingHost, allDownloadsOpen, resourcesOpen, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
-        if (viewingBotWorkerOverlay &&
-            (homeTab != HomeTab.Bot || (state.selectedRuntimeId == null && state.selectedOfflineSessionId == null) || state.selectedRuntimeId == activeBotRuntime?.runtimeId)
+    val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
+    LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
+        if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
+                viewingBotWorkerOverlay = viewingBotWorkerOverlay,
+                isBotTab = homeTab == HomeTab.Bot,
+                activeBotRuntimeId = activeBotRuntime?.runtimeId,
+                selectedRuntimeId = state.selectedRuntimeId,
+                selectedOfflineSessionId = state.selectedOfflineSessionId,
+                hasPendingSessionActivation = hasPendingSessionActivation,
+            )
         ) {
             viewingBotWorkerOverlay = false
         }
@@ -532,6 +539,15 @@ internal fun RemoteApp(
         resourcesOpen = false
         viewingBotWorkerOverlay = true
         model.selectRuntime(rt.runtimeId)
+    }
+    fun openBotExternalSession(sessionId: String) {
+        val hostId = state.hostId ?: return
+        if (sessionId.isBlank()) return
+        cancelLaunchIntro()
+        allDownloadsOpen = false
+        resourcesOpen = false
+        viewingBotWorkerOverlay = true
+        model.openSession(hostId, sessionId)
     }
     fun openBotWorkerItem(item: BotDispatchItemUi) {
         cancelLaunchIntro()
@@ -652,6 +668,7 @@ internal fun RemoteApp(
                             onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
                             onOpenWorkerItem = ::openBotWorkerItem,
                             onOpenDirectRuntime = ::openDirectRuntime,
+                            onOpenExternalSession = ::openBotExternalSession,
                             onOpenDrawer = if (effectiveBotMode) { { rootScope.launch { compactDrawerState.open() } } } else null,
                             showDrawerButton = effectiveBotMode && !permanentDirectory,
                         )
@@ -969,7 +986,14 @@ internal fun RemoteApp(
                                     onDismissError = model::clearHostResourceError,
                                     onOpenSession = { rid ->
                                         resourcesOpen = false
-                                        homeTab = if (isSelectedBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)) HomeTab.Bot else HomeTab.Chat
+                                        val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
+                                        if (effectiveBotMode) {
+                                            viewingBotWorkerOverlay = !isBotMain
+                                            homeTab = HomeTab.Bot
+                                        } else {
+                                            viewingBotWorkerOverlay = false
+                                            homeTab = if (isBotMain) HomeTab.Bot else HomeTab.Chat
+                                        }
                                         model.selectRuntime(rid)
                                     },
                                 )

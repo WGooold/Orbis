@@ -468,4 +468,61 @@ describe("SessionSyncTasks", () => {
     h.time(300_000); h.manager.tick();
     expect(h.manager.stats("a").records).toBe(0);
   });
+
+  // 防止已支持 ACK 的客户端因切页抢占在短时间内连发全新 ID 的相同 preview 把拥塞链路灌爆；同时保证目标叶变更不进冷却。
+  it("coalesces rapid unacknowledged preview storms from an ack-capable device while keeping changed targets immediate", () => {
+    const h = harness(true);
+    // Prime ack capability for device "a".
+    h.manager.request("a", "other-runtime", "warmup", request("warmup-sync"));
+    h.manager.tick();
+    h.sends.at(-1)!.done(true);
+    h.manager.acknowledge("a", "warmup-sync", "applied");
+    const baselineSends = h.sends.length;
+
+    // 11 identical preview requests for "orbis-bot" within 3 seconds while downlink ACKs cannot return.
+    for (let i = 0; i < 11; i += 1) {
+      h.time(i * 280);
+      h.manager.request("a", "orbis-bot", `storm-cmd-${i}`, request(`storm-sync-${i}`));
+      h.manager.tick();
+      if (h.sends.length > baselineSends) h.sends.at(-1)!.done(true);
+    }
+
+    // Only the initial t=0 send and one post-2s window send occurred during 0..2800ms (instead of 11 full snapshots).
+    expect(h.sends.length - baselineSends).toBe(2);
+    expect(h.sendEvent).toHaveBeenCalledWith("a", "orbis-bot", expect.objectContaining({
+      type: "session.sync.pending", commandId: "storm-cmd-10", syncId: "storm-sync-10", stage: "queued",
+    }));
+
+    // Once the 2s cooldown after the second send elapses, the final storm-sync-10 dispatches and commits cleanly.
+    h.time(4_300);
+    h.manager.tick();
+    expect(h.sends.length - baselineSends).toBe(3);
+    expect(JSON.parse(h.sends.at(-1)!.payload.toString()).event.syncId).toBe("storm-sync-10");
+    h.sends.at(-1)!.done(true);
+    h.manager.acknowledge("a", "storm-sync-10", "applied");
+
+    // Superseded preview records were retired cleanly and never emit 30s ack_timeout failures.
+    h.time(60_000);
+    h.manager.tick();
+    expect(h.error).not.toHaveBeenCalled();
+
+    // A genuine target change (new targetLeafId) supersedes an unacknowledged preview immediately without 2s delay.
+    const asyncH = harness(false);
+    asyncH.manager.acknowledge("a", "prior", "applied");
+    asyncH.manager.request("a", "orbis-bot", "in-flight", request("sync-old"));
+    asyncH.manager.tick();
+    const oldBackendId = asyncH.dispatches[0]!.id;
+    asyncH.manager.request("a", "orbis-bot", "replaced-in-flight", request("sync-replaced"));
+    asyncH.manager.tick();
+    expect(asyncH.manager.handleEvent("orbis-bot", snapshot(oldBackendId))).toBe(true);
+    expect(asyncH.sends).toHaveLength(0);
+    asyncH.manager.handleEvent("orbis-bot", snapshot(asyncH.dispatches[1]!.id));
+    expect(asyncH.sends).toHaveLength(1);
+    asyncH.sends[0]!.done(true);
+
+    // Same timestamp, new targetLeafId -> dispatches immediately without waiting 2_000ms.
+    asyncH.manager.request("a", "orbis-bot", "branch-moved", { ...request("sync-new-leaf"), targetLeafId: "leaf-2" });
+    asyncH.manager.tick();
+    expect(asyncH.dispatches).toHaveLength(3);
+  });
 });

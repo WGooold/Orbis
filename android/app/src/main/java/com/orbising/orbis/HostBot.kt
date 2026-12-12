@@ -857,6 +857,21 @@ internal fun resolveBotTabRuntimeSelection(
     return BotTabSelectionAction(selectRuntimeId = null, applyRuntimeSelection = false, clearOfflineSession = false)
 }
 
+internal fun shouldRetainBotWorkerOverlay(
+    viewingBotWorkerOverlay: Boolean,
+    isBotTab: Boolean,
+    activeBotRuntimeId: String?,
+    selectedRuntimeId: String?,
+    selectedOfflineSessionId: String?,
+    hasPendingSessionActivation: Boolean = false,
+): Boolean {
+    if (!viewingBotWorkerOverlay || !isBotTab) return false
+    if (hasPendingSessionActivation) return true
+    if (selectedRuntimeId == null && selectedOfflineSessionId == null) return false
+    if (selectedRuntimeId != null && selectedRuntimeId == activeBotRuntimeId) return false
+    return true
+}
+
 internal fun nextBotAutoWokenSessionKey(
     currentKey: String?,
     e2eReady: Boolean,
