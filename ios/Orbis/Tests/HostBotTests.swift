@@ -4,6 +4,24 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test("Receipt recovery reaches the existing selection dock even with approval delegation")
+    func receiptSelection() throws {
+        let item: [String: Any] = ["id": "worker", "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
+            "status": "needs_you", "createdAt": 10, "updatedAt": 12,
+            "pendingAction": ["requestId": "receipt-1", "kind": "select", "title": "Check", "prompt": "尚未收到本轮有效回执。",
+                "options": [["id": "resubmit_receipt", "label": "重新提交回执", "tone": "primary"]]]]
+        let snap = try #require(parseHostBotSnapshot(["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot",
+            "status": "needs_you", "items": [item], "allowApprovalDelegation": true]))
+        #expect(snap.workbench.personalCount == 1)
+        let action = try #require(snap.workbench.visibleItems.first?.pendingAction)
+        let opt = try #require(action.options.first)
+        #expect(opt.label == "重新提交回执")
+        let msg = buildHostBotRespondMessage(protocolVersion: 19, requestId: "request", itemId: "worker",
+            actionRequestId: action.requestId, decision: "select", optionId: opt.id)
+        #expect(msg["actionRequestId"] as? String == "receipt-1")
+        #expect(msg["optionId"] as? String == "resubmit_receipt")
+    }
+
     @Test("Workbench entry highlights human decisions, not delegated permission prompts")
     func workbenchHint() throws {
         func item(_ id: String, _ kind: String) -> [String: Any] {
@@ -86,6 +104,18 @@ struct HostBotTests {
         let stale = try #require(parseHostBotSnapshot(raw)).workbench
         #expect(stale.items.map(\.id) == ["impl"])
         #expect(stale.groups.first?.status == "needs_you")
+
+        // An old Host can still send a cancelled group with a pending node and prior rounds.
+        var stopped = review
+        stopped["status"] = "cancelled"
+        raw["collabGroups"] = [stopped, graph, draft]
+        raw["items"] = workers + [item("old", "needs_you", "loop"), item("a", "needs_you", "graph"),
+            item("watch", "running", "loop", watched: true), item("orphan", "failed", "truncated")]
+        let afterStop = try #require(parseHostBotSnapshot(raw)).workbench
+        #expect(afterStop.groups.map(\.id) == ["graph", "draft"])
+        #expect(afterStop.items.map(\.id) == ["watch", "orphan"])
+        #expect(afterStop.visibleItems.map(\.id) == ["a", "watch", "orphan"])
+        #expect(afterStop.runningCount == 1 && afterStop.personalCount == 2 && afterStop.needsYouCount == 2)
     }
 
     @Test func decisionModeIsOptInAndCanBeRevoked() {

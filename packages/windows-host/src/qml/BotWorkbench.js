@@ -19,7 +19,7 @@ function project(items, groups, delegating) {
     for (const group of groups) {
         if (!group.groupId || byId.has(group.groupId)) continue
         const card = { group: group, members: [], status: group.status }
-        cards.push(card)
+        if (group.status !== "cancelled") cards.push(card)
         byId.set(group.groupId, card)
         for (const node of group.nodes || []) {
             if (!node.itemId) continue
@@ -29,6 +29,7 @@ function project(items, groups, delegating) {
     }
 
     const standalone = []
+    const visibleItems = []
     const runtimes = new Set()
     let watched = 0
     let hasSettledMember = false
@@ -36,6 +37,9 @@ function project(items, groups, delegating) {
         if (item.runtimeId) runtimes.add(item.runtimeId)
         // Never reassign a truncated group to another one on the strength of a stale node link.
         const owner = item.pipelineGroupId ? byId.get(item.pipelineGroupId) : legacyOwners.get(item.id)
+        // Older Hosts also send cancelled groups. Keep their ownership links, but not their dock actions.
+        if (item.origin !== "watched" && owner && owner.status === "cancelled") continue
+        visibleItems.push(item)
         if (item.origin === "watched" || !owner) {
             standalone.push(item)
             if (item.origin === "watched") ++watched
@@ -52,7 +56,7 @@ function project(items, groups, delegating) {
     }
     const entries = cards.concat(standalone)
     return {
-        groups: cards, items: standalone, runtimes: runtimes, watched: watched,
+        groups: cards, items: standalone, visibleItems: visibleItems, runtimes: runtimes, watched: watched,
         running: entries.filter(it => it.status === "running").length,
         personal: cards.filter(card => personalGroup(card, delegating)).length +
             standalone.filter(it => personalItem(it, delegating)).length,

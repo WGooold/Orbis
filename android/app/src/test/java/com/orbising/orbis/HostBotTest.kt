@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    // Recovery is a selection in the existing dock, not a delegable approval.
+    @Test
+    fun receiptSelectionReachesPersonalDockAndPreservesRequestIdentity() {
+        val snap = requireNotNull(parseHostBotSnapshot(Json.parseToJsonElement("""{
+            "revision":1,"name":"Bot","enabled":true,"homeDir":"/bot","status":"needs_you","allowApprovalDelegation":true,
+            "items":[{"id":"worker","title":"Check","agentKind":"codex","repoPath":"/repo","cwd":"/repo",
+                "status":"needs_you","createdAt":10,"updatedAt":12,"pendingAction":{
+                  "requestId":"receipt-1","kind":"select","title":"Check","prompt":"尚未收到本轮有效回执。",
+                  "options":[{"id":"resubmit_receipt","label":"重新提交回执","tone":"primary"}]}}]
+        }""").jsonObject))
+        assertEquals(1, snap.workbench.personalCount)
+        val action = requireNotNull(snap.workbench.visibleItems.single().pendingAction)
+        val option = action.options.single()
+        assertEquals("重新提交回执", option.label)
+        val msg = buildHostBotRespondPayload(19, "request", "worker", action.requestId, "select", option.id)
+        assertEquals("receipt-1", msg["actionRequestId"]?.jsonPrimitive?.content)
+        assertEquals("resubmit_receipt", msg["optionId"]?.jsonPrimitive?.content)
+    }
+
     private fun folderState(): RemoteState = RemoteState(
         hostId = "host-1", connection = RelayConnection.ONLINE, e2eReady = true,
         supportsSharedWorkspace = true, supportsHostBot = true,
@@ -234,6 +253,15 @@ class HostBotTest {
         assertEquals("impl", stale.items.single().id)
         assertEquals("needs_you", stale.groups.single().status)
         assertEquals(1, stale.needsYouCount)
+
+        // A cancelled owner still absorbs old rounds and legacy links, never a watch or an orphan.
+        val stopped = BotWorkbench(all + task("pending", "needs_you", "loop"), listOf(loop.copy(status = "cancelled"), race, draft))
+        assertEquals(listOf("race", "draft"), stopped.groups.map { it.group.groupId })
+        assertEquals(listOf("solo", "watch", "orphan"), stopped.items.map { it.id })
+        assertEquals(listOf("a", "b", "solo", "watch", "orphan"), stopped.visibleItems.map { it.id })
+        assertEquals(2, stopped.runningCount)
+        assertEquals(2, stopped.personalCount)
+        assertEquals(2, stopped.needsYouCount)
     }
 
     @Test fun decisionModeIsOptInAndCanBeRevoked() {
