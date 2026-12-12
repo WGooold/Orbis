@@ -462,6 +462,66 @@ class HostBotTest {
             hasBlockingOverlay = false,
         )
         assertFalse(workerLiveOverlay.applyRuntimeSelection)
+
+        // Blocking overlays (e.g. Normal Sessions overlay clearing selectedRuntimeId to null for new-session draft
+        // or returnFromChatOverlay) must never trigger underlay snap-back to activeBotRuntimeId.
+        val blockingSessionsOverlay = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "orbis-bot",
+            selectedRuntimeId = null,
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = true,
+        )
+        assertFalse(blockingSessionsOverlay.applyRuntimeSelection)
+        assertFalse(blockingSessionsOverlay.clearOfflineSession)
+
+        // Closing the blocking overlay cleanly restores activeBotRuntimeId once.
+        val overlayClosed = resolveBotTabRuntimeSelection(
+            isBotTab = true,
+            explicitTabSwitch = false,
+            activeBotRuntimeId = "orbis-bot",
+            selectedRuntimeId = null,
+            selectedOfflineSessionId = null,
+            viewingBotWorkerOverlay = false,
+            hasBlockingOverlay = false,
+        )
+        assertTrue(overlayClosed.applyRuntimeSelection)
+        assertEquals("orbis-bot", overlayClosed.selectRuntimeId)
+
+        // Offline worker/external session activation retains viewingBotWorkerOverlay while sessionActivateRequests /
+        // activatedSessionToOpen are in flight even before selectedRuntimeId leaves activeBotRuntimeId.
+        assertTrue(
+            shouldRetainBotWorkerOverlay(
+                viewingBotWorkerOverlay = true,
+                isBotTab = true,
+                activeBotRuntimeId = "orbis-bot",
+                selectedRuntimeId = "orbis-bot",
+                selectedOfflineSessionId = null,
+                hasPendingSessionActivation = true,
+            )
+        )
+        assertFalse(
+            shouldRetainBotWorkerOverlay(
+                viewingBotWorkerOverlay = true,
+                isBotTab = true,
+                activeBotRuntimeId = "orbis-bot",
+                selectedRuntimeId = "orbis-bot",
+                selectedOfflineSessionId = null,
+                hasPendingSessionActivation = false,
+            )
+        )
+        assertTrue(
+            shouldRetainBotWorkerOverlay(
+                viewingBotWorkerOverlay = true,
+                isBotTab = true,
+                activeBotRuntimeId = "orbis-bot",
+                selectedRuntimeId = "codex:worker-1",
+                selectedOfflineSessionId = null,
+                hasPendingSessionActivation = false,
+            )
+        )
     }
 
     @Test

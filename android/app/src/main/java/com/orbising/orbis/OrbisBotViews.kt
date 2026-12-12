@@ -2622,6 +2622,7 @@ internal fun OrbisBotWorkspaceScreen(
     @Suppress("UNUSED_PARAMETER") onOpenDownloads: () -> Unit,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
+    onOpenExternalSession: ((String) -> Unit)? = null,
     onOpenDrawer: (() -> Unit)? = null,
     showDrawerButton: Boolean = false,
 ) {
@@ -2664,7 +2665,10 @@ internal fun OrbisBotWorkspaceScreen(
                         onOpenExternalRuntime = { rid, sid ->
                             val rt = state.runtimes[rid]
                             if (rt != null) onOpenDirectRuntime(rt)
-                            else if (!sid.isNullOrBlank() && state.hostId != null) model.openSession(state.hostId, sid)
+                            else if (!sid.isNullOrBlank()) {
+                                if (onOpenExternalSession != null) onOpenExternalSession(sid)
+                                else if (state.hostId != null) model.openSession(state.hostId, sid)
+                            }
                         },
                         onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
                         onStopWorker = { itemId -> model.controlHostBot(action = "stop_worker", itemId = itemId) },
@@ -2688,15 +2692,8 @@ internal fun OrbisBotWorkspaceScreen(
             val botChipScrollState = rememberScrollState()
 
             if (effectiveBotRuntime != null) {
-                LaunchedEffect(effectiveBotRuntime.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId) {
-                    if (state.selectedOfflineSessionId == null &&
-                        (state.selectedRuntimeId == null ||
-                            (state.selectedRuntimeId != effectiveBotRuntime.runtimeId &&
-                                isSelectedAnyBotMainRuntime(state.selectedRuntimeId, effectiveBotRuntime.runtimeId, state.runtimes, snap)))
-                    ) {
-                        model.selectRuntime(effectiveBotRuntime.runtimeId)
-                    }
-                }
+                // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
+                // and worker sessions can clear or switch selectedRuntimeId without underlay ping-pong sync storms.
                 OrbisBotTheme {
                     ChatScreen(
                         state = state,

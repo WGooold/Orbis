@@ -1442,16 +1442,8 @@ internal class HostConnection(
                 refreshHostBot(bot.id)
             }
         }
-        val pairedDevice = device ?: return
-        val uncachedRuntimes = cur.runtimes.values.filter { rt ->
-            rt.sessionGraphSync &&
-                rt.runtimeId != cur.selectedRuntimeId &&
-                isAnyBotMainRuntime(rt, snap) &&
-                cur.conversations[rt.runtimeId]?.hasLiveSnapshot != true
-        }
-        if (uncachedRuntimes.isNotEmpty()) {
-            scheduleSessionGraphLoad(pairedDevice, uncachedRuntimes)
-        }
+        // Session graph sync is strictly owned by selectedRuntimeId (SessionReadOperations / loadSessionGraphsFor);
+        // scheduling unselected bot runtimes here only spins no-op IO coroutines on every incoming frame.
     }
     fun selectHostBot(botId: String) {
         val target = botId.trim().ifEmpty { "default" }
