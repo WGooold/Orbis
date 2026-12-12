@@ -232,6 +232,48 @@ class OrbisBotAndResourcesInstrumentedTest {
     @Test
     fun orbisBotCardAndSettingsSheetDark() = verifyOrbisBot(dark = true)
 
+    @Test
+    fun emptyWorkbenchNotificationsBotSwitchAndDraft() {
+        var request by mutableStateOf<Boolean?>(null)
+        var botId by mutableStateOf("first")
+        compose.setContent {
+            OrbisTheme {
+                BotWorkspacePages(
+                    botId = botId,
+                    requestedWorkbench = request,
+                    onPageRequestConsumed = { request = null },
+                    workbench = { onReturn ->
+                        OrbisBotLiveWorkbench(
+                            state = RemoteState(), onOpenItem = {}, onOpenExternalRuntime = { _, _ -> },
+                            onWatchSession = { _, _ -> }, onSettleItem = {}, onCleanupWorktree = {},
+                            onRespond = { _, _, _ -> }, onReturn = onReturn,
+                        )
+                    },
+                ) { onOpen ->
+                    var draft by androidx.compose.runtime.remember { mutableStateOf("") }
+                    androidx.compose.foundation.layout.Column {
+                        OrbisBotTopBar(state = RemoteState(), runtime = null, onOpenBotSettings = {}, onOpenWorkbench = onOpen)
+                        androidx.compose.material3.TextField(value = draft, onValueChange = { draft = it })
+                    }
+                }
+            }
+        }
+        val entry = compose.onNodeWithTag("orbis-bot-workbench-entry")
+        val empty = compose.onNodeWithTag("orbis-bot-workbench-empty")
+        compose.onNode(hasSetTextAction()).performTextInput("unsent")
+        entry.assertIsDisplayed().performClick()
+        empty.assertIsDisplayed()
+        compose.onNodeWithTag("orbis-bot-workbench-return").performClick()
+        compose.onNodeWithText("unsent").assertIsDisplayed()
+        compose.runOnIdle { request = true }
+        empty.assertIsDisplayed()
+        compose.runOnIdle { request = false }
+        entry.assertIsDisplayed().performClick()
+        empty.assertIsDisplayed()
+        compose.runOnIdle { botId = "second" }
+        entry.assertIsDisplayed()
+    }
+
     private fun verifyOrbisBot(dark: Boolean) {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "orbis-bot-$dark")
         val owner = ViewModelStore()
@@ -295,24 +337,27 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.setContent {
                 OrbisTheme(darkTheme = dark) {
                     Box(Modifier.fillMaxSize()) {
-                        androidx.compose.foundation.layout.Column {
+                        BotWorkspacePages(
+                            requestedWorkbench = null,
+                            onPageRequestConsumed = {},
+                            workbench = { onReturn ->
+                                OrbisBotLiveWorkbench(
+                                    state = state,
+                                    onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
+                                    onOpenExternalRuntime = { rid, _ -> openedRuntimes += rid },
+                                    onWatchSession = { _, _ -> },
+                                    onSettleItem = {},
+                                    onCleanupWorktree = {},
+                                    onRespond = { _, _, _ -> },
+                                    onReturn = onReturn,
+                                )
+                            },
+                        ) { onOpen ->
                             OrbisBotTopBar(
                                 state = state,
                                 runtime = runtimes["rt-bot"],
                                 onOpenBotSettings = { settingsOpen = true },
-                            )
-                            OrbisBotLiveWorkbench(
-                                state = state,
-                                onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
-                                onOpenExternalRuntime = { rid, _ -> openedRuntimes += rid },
-                                onWatchSession = { _, _ -> },
-                                onSettleItem = {},
-                                onCleanupWorktree = {},
-                            )
-                            OrbisBotDecisionDock(
-                                state = state,
-                                onRespond = { _, _, _ -> },
-                                onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
+                                onOpenWorkbench = onOpen,
                             )
                         }
                         if (settingsOpen) {
@@ -327,18 +372,34 @@ class OrbisBotAndResourcesInstrumentedTest {
                 }
             }
 
+            val entry = compose.onNodeWithTag("orbis-bot-workbench-entry")
+            val back = compose.onNodeWithTag("orbis-bot-workbench-return")
+            entry.assertIsDisplayed().assertHasClickAction()
+            compose.onNodeWithTag("orbis-bot-decision-dock").assertDoesNotExist()
+            if (InstrumentationRegistry.getInstrumentation()
+                    .targetContext.resources.configuration.smallestScreenWidthDp < 600) {
+                compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeRight() }
+                back.assertIsDisplayed()
+                compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeLeft() }
+                entry.assertIsDisplayed()
+            }
+            entry.performClick()
+            back.assertIsDisplayed()
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            entry.assertIsDisplayed().performClick()
             compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
             val headerNode = compose.onNodeWithTag("orbis-bot-workbench-header").assertIsDisplayed()
             assertTrue(headerNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
             compose.onNodeWithTag("orbis-bot-decision-dock").assertIsDisplayed()
             compose.onAllNodesWithText("修复 iOS 顶栏截断").assertCountEquals(2)
             compose.onAllNodesWithText("修复 iOS 顶栏截断").onFirst().assertIsDisplayed()
-            compose.onNodeWithText("补充 Android 回归用例").assertIsDisplayed()
+            compose.onNodeWithText("补充 Android 回归用例").performScrollTo().assertIsDisplayed()
             capture("orbis-bot-workbench-$suffix", wholeWindow = true)
 
-            compose.onNodeWithTag("orbis-bot-open-origin-item-approval").performClick()
+            compose.onNodeWithTag("orbis-bot-open-origin-item-approval").performScrollTo().performClick()
             compose.runOnIdle { assertEquals(listOf("rt-claude"), openedRuntimes) }
 
+            back.performClick()
             compose.onNodeWithTag("orbis-bot-settings").performClick()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
             compose.onNodeWithText("Bot 设置").assertIsDisplayed()

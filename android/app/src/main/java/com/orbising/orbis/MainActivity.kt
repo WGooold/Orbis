@@ -241,9 +241,12 @@ import kotlinx.serialization.json.JsonArray
 class MainActivity : ComponentActivity() {
     private val externalImports: ExternalImportViewModel by viewModels()
     private var openBotRequestToken by mutableIntStateOf(0)
+    private var openBotWorkbench by mutableStateOf(false)
 
     private fun consumeBotNotificationIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_BOT, false) == true) {
+            openBotWorkbench = intent.getBooleanExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH, false)
+            intent.removeExtra(InteractionNotifier.EXTRA_OPEN_WORKBENCH)
             intent.removeExtra(InteractionNotifier.EXTRA_OPEN_BOT)
             openBotRequestToken++
         }
@@ -305,7 +308,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
                         importCount = imports.batches.size, onOpenImports = externalImports::show,
-                        openBotRequestToken = openBotRequestToken)
+                        openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench)
                     if (imports.open) ExternalImportSheet(imports, externalImports, model)
                     state.changeViewer?.let { viewer ->
                         state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
@@ -366,6 +369,7 @@ internal fun RemoteApp(
     importCount: Int = 0,
     onOpenImports: () -> Unit = {},
     openBotRequestToken: Int = 0,
+    openBotWorkbench: Boolean = false,
 ) {
     val appContext = androidx.compose.ui.platform.LocalContext.current
     LaunchedEffect(appContext) { OrbisAppModeState.ensureLoaded(appContext) }
@@ -480,14 +484,15 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Chat)
         }
     }
-    var handledOpenBotToken by rememberSaveable { mutableIntStateOf(0) }
+    var handledOpenBotToken by remember { mutableIntStateOf(0) }
+    var requestedWorkbench by rememberSaveable { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(openBotRequestToken, botTabAvailable) {
-        if (openBotRequestToken > handledOpenBotToken) {
+        // Wait for capabilities on cold start, and consume each navigation intent only once.
+        if (botTabAvailable && openBotRequestToken > handledOpenBotToken) {
             handledOpenBotToken = openBotRequestToken
-            if (botTabAvailable) {
-                botSettingsOpen = false
-                switchRootTab(HomeTab.Bot)
-            }
+            requestedWorkbench = openBotWorkbench
+            botSettingsOpen = false
+            switchRootTab(HomeTab.Bot)
         }
     }
     LaunchedEffect(homeTab, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, addingHost, allDownloadsOpen, resourcesOpen) {
@@ -622,6 +627,8 @@ internal fun RemoteApp(
                             state = state,
                             model = model,
                             activeBotRuntime = activeBotRuntime,
+                            requestedWorkbench = requestedWorkbench,
+                            onPageRequestConsumed = { requestedWorkbench = null },
                             firstDraftSend = firstDraftSend,
                             onFirstDraftSend = { firstDraftSend = null },
                             onAbandonLaunch = { openNewSessionDraft(it) },
@@ -1944,8 +1951,7 @@ internal fun ChatScreen(
     overrideRuntimeId: String? = null,
     botChipScrollState: androidx.compose.foundation.ScrollState? = null,
     onOpenBotSettings: () -> Unit = {},
-    onOpenWorkerItem: (BotDispatchItemUi) -> Unit = {},
-    onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
+    onOpenWorkbench: () -> Unit = {},
     onBackOverride: (() -> Unit)? = null,
 ) {
     val runtimeId = overrideRuntimeId ?: state.selectedRuntimeId ?: return
@@ -2368,7 +2374,6 @@ internal fun ChatScreen(
     }
     var botFormationId by rememberSaveable(runtimeId, sessionId) { mutableStateOf(BotFormationPreset.Auto.id) }
     val botFormation = BotFormationPreset.entries.firstOrNull { it.id == botFormationId } ?: BotFormationPreset.Auto
-    var botCanvasGroupId by rememberSaveable(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     fun submitComposerMessage(delivery: String? = null) {
         showDeliveryChoices = false
         val outgoingText = if (isBotMainChat) applyBotFormationPrefix(botFormation, input) else input
@@ -2723,6 +2728,7 @@ internal fun ChatScreen(
                     chipScrollState = botChipScrollState,
                     onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
+                    onOpenWorkbench = onOpenWorkbench,
                     onToggleSharedWorkspace = if (state.supportsSharedWorkspace) {
                         {
                             sharedWorkspaceUnreadBadge = false
@@ -2735,27 +2741,6 @@ internal fun ChatScreen(
                     onSelectBot = { model.selectHostBot(it) },
                     onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
                 )
-                OrbisBotLiveWorkbench(
-                    state = state,
-                    onOpenItem = onOpenWorkerItem,
-                    onOpenExternalRuntime = { rid, sid ->
-                        val rt = state.runtimes[rid]
-                        if (rt != null) onOpenDirectRuntime(rt)
-                        else if (!sid.isNullOrBlank() && state.hostId != null) model.openSession(state.hostId, sid)
-                    },
-                    onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
-                    onSettleItem = { itemId -> model.controlHostBot(action = "settle_item", itemId = itemId) },
-                    onCleanupWorktree = { itemId -> model.controlHostBot(action = "cleanup_worktree", itemId = itemId) },
-                    onControlCollab = { action, groupId, nodeId, agentKind ->
-                        model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
-                    },
-                    onUpgradeItem = { action, itemId ->
-                        model.controlHostBot(action = action, itemId = itemId)
-                    },
-                    openCanvasGroupId = botCanvasGroupId,
-                    onOpenCanvasGroupChange = { botCanvasGroupId = it },
-                )
-                OrbisBotSettledArchiveBar(records = state.botSnapshot?.settledRecords.orEmpty())
             } else {
             TopAppBar(
                 title = {
@@ -2863,20 +2848,6 @@ internal fun ChatScreen(
             ) {
                 val feedbackGeometry = LocalFeedbackGeometry.current
                 Column(Modifier.onGloballyPositioned { feedbackGeometry.composerTop = it.boundsInWindow().top }) {
-                    if (isBotMainChat) {
-                        OrbisBotDecisionDock(
-                            state = state,
-                            onRespond = { item, decision, optionId ->
-                                val reqId = item.pendingAction?.requestId ?: return@OrbisBotDecisionDock
-                                model.respondHostBotAction(item.id, reqId, decision, optionId)
-                            },
-                            onOpenItem = onOpenWorkerItem,
-                            onControlCollab = { action, groupId, nodeId, agentKind ->
-                                model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
-                            },
-                            onInspectCollabGroup = { botCanvasGroupId = it },
-                        )
-                    }
                     runtime?.backgroundTasks?.takeIf { it.visible }?.let { tasks ->
                         androidx.compose.runtime.key(runtimeId, sessionId) { BackgroundTasksPanel(tasks) }
                     }

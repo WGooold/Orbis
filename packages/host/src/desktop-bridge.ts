@@ -172,6 +172,7 @@ input.on("line", line => {
         case "extensions.import": result = await runtime.importExtensions(p); break;
         case "extensions.resync": result = await runtime.resyncExtensions(p); break;
         case "bot.read": result = await runtime.readBot(p); break;
+        case "bot.item.preview": result = await runtime.readBotItemPreview(p); break;
         case "bot.create": result = await runtime.createBot(p); break;
         case "bot.delete": result = await runtime.deleteBot(p); break;
         case "bot.save": result = await runtime.saveBot(p); break;

@@ -267,8 +267,9 @@ struct OrbisBotStatusDot: View {
 func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
     guard let snap else { return L10n.tr("空闲") }
     if !snap.enabled { return L10n.tr("未启用") }
-    if snap.needsYouCount > 0 { return L10n.tr("{0} 项待确认", "\(snap.needsYouCount)") }
-    if snap.runningCount > 0 { return L10n.tr("进行中 {0} 项", "\(snap.runningCount)") }
+    let board = snap.workbench
+    if board.personalCount > 0 { return L10n.tr("待确认") }
+    if board.runningCount > 0 || board.needsYouCount > 0 { return L10n.tr("进行中") }
     if snap.status == "running" { return L10n.tr("正在思考") }
     if !snap.modelReady { return L10n.tr("等待配置模型") }
     if let extCount = snap.deskDigest?.externalSessions.count, extCount > 0 {
@@ -284,6 +285,7 @@ struct OrbisBotTopBar: View {
     @State private var modelConfigOpen = false
     let runtime: RuntimeSummary?
     let onOpenSettings: () -> Void
+    let onOpenWorkbench: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
@@ -291,11 +293,14 @@ struct OrbisBotTopBar: View {
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
+        let board = snap?.workbench
+        let personal = (board?.personalCount ?? 0) > 0
+        let count = board?.hintCount ?? 0
         let effectiveStatus: String = {
             if snap?.enabled == false { return "offline" }
-            if (snap?.needsYouCount ?? 0) > 0 || snap?.status == "needs_you" { return "needs_you" }
-            if (snap?.runningCount ?? 0) > 0 || snap?.status == "running" || runtime?.status == "running" { return "running" }
-            return runtime?.status ?? snap?.status ?? "idle"
+            if personal { return "needs_you" }
+            if (board?.runningCount ?? 0) > 0 || snap?.status == "running" || runtime?.status == "running" { return "running" }
+            return runtime?.status ?? (snap?.status == "needs_you" ? "idle" : snap?.status) ?? "idle"
         }()
         let canSwitchBots = snap != nil && !(snap?.bots.isEmpty ?? true)
         let otherBotNeedsAttention = snap?.bots.contains(where: { $0.id != snap?.botId && $0.needsYouCount > 0 }) == true
@@ -308,7 +313,26 @@ struct OrbisBotTopBar: View {
 
         VStack(spacing: 0) {
             OrbisHeader {
-                EmptyView()
+                Button(action: onOpenWorkbench) {
+                    Image(systemName: "rectangle.split.3x1")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(personal ? palette.warning : palette.accent)
+                        .frame(width: 44, height: 48)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .topTrailing) {
+                            if count > 0 {
+                                Text(count > 99 ? "99+" : String(count))
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
+                                    .foregroundStyle(personal ? palette.warning : palette.accent)
+                                    .background(palette.lift, in: Capsule())
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("打开工作台"))
+                .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
+                .accessibilityIdentifier("orbis-bot-workbench-entry")
             } title: {
                 HStack(spacing: 8) {
                     if canSwitchBots {
@@ -366,7 +390,7 @@ struct OrbisBotTopBar: View {
                             }())
                                 .font(.orbisCaption())
                                 .monospacedDigit()
-                                .foregroundStyle(((snap?.needsYouCount ?? 0) > 0 || snap?.status == "needs_you" || snap?.modelReady == false) ? palette.warning : palette.secondary)
+                                .foregroundStyle((personal || snap?.modelReady == false) ? palette.warning : palette.secondary)
                                 .lineLimit(1)
                         }
                         .frame(minHeight: 48, alignment: .leading)
@@ -378,7 +402,7 @@ struct OrbisBotTopBar: View {
                     .accessibilityIdentifier("orbis-bot-topbar-title")
                 }
             } trailing: {
-                if store.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                if store.activeConnection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
                     SharedWorkspaceHeaderButton(state: wsState, accent: palette.accent) {
                         wsState.toggle()
                     }
@@ -465,11 +489,14 @@ private struct OrbisBotSwitcherSheet: View {
                 VStack(spacing: 10) {
                     ForEach(bots) { item in
                         let selected = item.id == snap?.botId
-                        let itemSt = !item.enabled ? "offline" : (item.needsYouCount > 0 ? "needs_you" : (item.runningCount > 0 || item.status == "running" ? "running" : "idle"))
+                        let board = selected ? snap?.workbench : nil
+                        let pending = board?.needsYouCount ?? item.needsYouCount
+                        let running = board?.runningCount ?? item.runningCount
+                        let itemSt = !item.enabled ? "offline" : (pending > 0 ? "needs_you" : (running > 0 || item.status == "running" ? "running" : "idle"))
                         let itemSummary: String = {
                             if !item.enabled { return L10n.tr("已停用") }
-                            if item.needsYouCount > 0 { return L10n.tr("{0} 项待确认", item.needsYouCount) }
-                            if item.runningCount > 0 { return L10n.tr("{0} 项进行中", item.runningCount) }
+                            if pending > 0 { return L10n.tr("{0} 项待确认", pending) }
+                            if running > 0 { return L10n.tr("{0} 项进行中", running) }
                             if let scopeText = formatBotProjectScope(item.projectDirs) { return scopeText }
                             if let sp = item.specialty, !sp.isEmpty { return sp }
                             if item.status == "running" { return L10n.tr("处理中") }
@@ -487,12 +514,12 @@ private struct OrbisBotSwitcherSheet: View {
                                         .lineLimit(1)
                                     Text(itemSummary)
                                         .font(.orbisCaption())
-                                        .foregroundStyle(item.needsYouCount > 0 ? palette.warning : palette.secondary)
+                                        .foregroundStyle(pending > 0 ? palette.warning : palette.secondary)
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 4)
-                                if item.needsYouCount > 0 {
-                                    Text("\(item.needsYouCount)")
+                                if pending > 0 {
+                                    Text("\(pending)")
                                         .font(.caption2.weight(.bold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 6)
@@ -1025,192 +1052,134 @@ struct OrbisBotCoordinatorEmptyCards: View {
     }
 }
 
-private func hasPendingBotDecision(_ snap: HostBotSnapshotUi?) -> Bool {
-    guard let snap else { return false }
-    if snap.items.contains(where: { $0.status == "needs_you" }) { return true }
-    if snap.collabGroups.contains(where: { $0.status == "draft" || $0.status == "needs_you" }) { return true }
-    return false
+private func workbenchProgress(_ card: BotWorkbenchGroup) -> String {
+    let group = card.group
+    if card.status == "draft" { return L10n.tr("草案待确认，零 Token 预览") }
+    func stage(_ node: BotCollabNodeUi) -> String {
+        let status = node.status == "completed" && node.verdict == "request_changes" ? "rejected" : node.status
+        let label = status == "running" && node.role == "reviewer" ? L10n.tr("审查中") : collabNodeStatusDisplayName(status)
+        return AgentCatalog.botDisplayName(for: node.agentKind) + " " + label
+    }
+    var parts: [String] = []
+    if group.currentRound > 1 { parts.append(L10n.tr("第 {0} 轮", group.currentRound)) }
+    let sequence = card.sequence
+    if card.status == "needs_you", let pending = card.members.first(where: { $0.status == "needs_you" }) {
+        parts.append(AgentCatalog.botDisplayName(for: pending.agentKind) + " " + L10n.tr("待确认"))
+    } else if card.status != "running" {
+        if card.status == "needs_you" && group.nodes.contains(where: { $0.verdict == "request_changes" }) {
+            parts.append(L10n.tr("已驳回"))
+        }
+        parts.append(collabNodeStatusDisplayName(card.status))
+    } else if !sequence.isEmpty {
+        parts.append(sequence.map(stage).joined(separator: " → "))
+    } else {
+        let active = group.nodes.filter { $0.status == "running" || $0.status == "rejected" || $0.verdict == "request_changes" }
+        parts.append(active.isEmpty ? collabNodeStatusDisplayName(card.status) : active.prefix(2).map(stage).joined(separator: " + "))
+    }
+    return parts.joined(separator: " · ")
 }
 
-/// Plan A Top Live Workbench: sole live container for dispatched worktrees, watched external sessions, and computer sessions.
+/// Full-page management surface. One scroll owner for decisions, cards and the archive.
 struct OrbisBotLiveWorkbench: View {
     @ObservedObject var store: OrbisStore
     let onOpenItem: (BotDispatchItemUi) -> Void
     let onOpenExternalSession: (BotDeskSessionUi) -> Void
-    var requestedCanvasGroupId: Binding<String?>? = nil
+    let onReturn: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisReduceMotion) private var reduceMotion
-    @State private var expanded = false
-    @State private var lastNeedsYou = 0
+    @State private var expandedGroups: Set<String> = []
     @State private var activeCollabGroupId: String?
-    @State private var keyboardOpen = false
 
     var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
-        let items = snap?.items ?? []
-        let collabGroups = snap?.collabGroups ?? []
-        let unwatchedExternal = (snap?.deskDigest?.externalSessions ?? []).filter { !$0.watched }
-        if items.isEmpty && unwatchedExternal.isEmpty && collabGroups.isEmpty {
-            EmptyView()
-        } else {
-            let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-            let draftCount = collabGroups.filter { $0.status == "draft" }.count
-            let needsYou = (snap?.needsYouCount ?? 0) + collabGroups.filter { $0.status == "needs_you" || $0.status == "draft" }.count
-            let activeItems = items.filter { $0.status == "running" || $0.status == "needs_you" }
-            let reviewItems = items.filter { $0.status == "completed" || $0.status == "failed" }
-            let summaryText: String = {
-                if draftCount > 0 { return L10n.tr("{0} 个阵型草案待启动", "\(draftCount)") }
-                if needsYou > 0 { return L10n.tr("{0} 项待确认", "\(needsYou)") }
-                if !collabGroups.isEmpty {
-                    return L10n.tr("{0} 个协作组  {1} 项任务", "\(collabGroups.count)", "\(items.count)")
-                }
-                if !reviewItems.isEmpty && !activeItems.isEmpty {
-                    return L10n.tr("{0} 项进行中  {1} 项待验收", "\(activeItems.count)", "\(reviewItems.count)")
-                }
-                if !reviewItems.isEmpty { return L10n.tr("{0} 项待验收", "\(reviewItems.count)") }
-                if !activeItems.isEmpty { return L10n.tr("{0} 项进行中", "\(activeItems.count)") }
-                return L10n.tr("电脑运行会话 {0} 个", "\(unwatchedExternal.count)")
-            }()
-            let headerStatus: String = {
-                if needsYou > 0 { return "needs_you" }
-                if !activeItems.isEmpty || collabGroups.contains(where: { $0.status == "running" }) { return "running" }
-                if reviewItems.contains(where: { $0.status == "failed" }) || collabGroups.contains(where: { $0.status == "failed" }) { return "failed" }
-                if !reviewItems.isEmpty || collabGroups.contains(where: { $0.status == "completed" }) { return "completed" }
-                return "idle"
-            }()
-
-            VStack(spacing: 0) {
-                Button {
-                    withAnimation(reduceMotion ? nil : .orbisCollapse) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        OrbisBotStatusDot(status: headerStatus, palette: palette)
-                        Text(summaryText)
-                            .font(.orbisLabel(.semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(needsYou > 0 ? palette.warning : palette.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(L10n.tr(expanded ? "收起工作台" : "展开工作台"))
-                            .font(.orbisCaption(.medium))
-                            .foregroundStyle(palette.secondary)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(palette.secondary)
-                            .rotationEffect(.degrees(expanded ? 180 : 0))
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
+        let board = snap?.workbench ?? BotWorkbench(items: [], groups: [])
+        let delegating = snap?.allowApprovalDelegation == true
+        let runtimeIds = Set((snap?.items ?? []).compactMap(\.runtimeId))
+        let external = (snap?.deskDigest?.externalSessions ?? []).filter { !$0.watched && !runtimeIds.contains($0.runtimeId) }
+        VStack(spacing: 0) {
+            OrbisHeader {
+                EmptyView()
+            } title: {
+                Text(L10n.tr("工作台")).font(.orbisTitle()).accessibilityAddTraits(.isHeader)
+            } trailing: {
+                Button(action: onReturn) {
+                    Label(L10n.tr("返回聊天"), systemImage: "arrow.right")
+                        .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent).frame(minHeight: 48)
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("orbis-bot-workbench-header")
-
-                OrbisCollapse(expanded: expanded) {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if !collabGroups.isEmpty {
-                                Text(L10n.tr("多 Agent 协作组"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.secondary)
-                                    .padding(.horizontal, 4)
-                                ForEach(collabGroups) { group in
-                                    collabGroupCard(group, palette: palette)
-                                }
-                            }
-                            if !reviewItems.isEmpty {
-                                Text(L10n.tr("待验收"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.secondary)
-                                    .padding(.horizontal, 4)
-                                ForEach(reviewItems) { item in
-                                    workbenchItemRow(item, palette: palette)
-                                }
-                            }
-                            if !activeItems.isEmpty {
-                                Text(L10n.tr("进行中与已跟踪"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.secondary)
-                                    .padding(.horizontal, 4)
-                                ForEach(activeItems) { item in
-                                    workbenchItemRow(item, palette: palette)
-                                }
-                            }
-                            if !unwatchedExternal.isEmpty {
-                                Text(L10n.tr("电脑其他运行会话"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.secondary)
-                                    .padding(.horizontal, 4)
-                                ForEach(unwatchedExternal) { ext in
-                                    externalSessionRow(ext, palette: palette)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.bottom, 10)
-                    }
-                    .frame(maxHeight: keyboardOpen ? 120 : (hasPendingBotDecision(snap) ? 236 : 272))
-                }
+                .accessibilityIdentifier("orbis-bot-workbench-return")
             }
-            .neuSurface(inset: false, radius: 16, intensity: 0.45)
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(needsYou > 0 ? palette.warning.opacity(0.45) : palette.outline, lineWidth: 1)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
             .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("orbis-bot-task-strip")
-            #if canImport(UIKit)
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                keyboardOpen = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                keyboardOpen = false
-            }
-            #endif
-            .sheet(isPresented: Binding(
-                get: { activeCollabGroupId != nil },
-                set: {
-                    if !$0 {
-                        activeCollabGroupId = nil
-                        requestedCanvasGroupId?.wrappedValue = nil
+            .accessibilityIdentifier("orbis-bot-workbench-header")
+            Rectangle().fill(palette.outline).frame(height: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    OrbisBotDecisionDock(store: store, onOpenItem: onOpenItem,
+                                         onInspectCollabGroup: { activeCollabGroupId = $0 })
+                    VStack(alignment: .leading, spacing: 10) {
+                        if board.hintCount == 0 && external.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "rectangle.split.3x1").font(.title).foregroundStyle(palette.accent)
+                                Text(L10n.tr("暂无任务或跟踪会话")).font(.orbisBody(.semibold))
+                                Text(L10n.tr("从聊天派发任务，或在这里跟踪电脑会话。"))
+                                    .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                            }
+                            .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.vertical, 60)
+                            .accessibilityElement(children: .combine).accessibilityIdentifier("orbis-bot-workbench-empty")
+                        } else {
+                            Text(summary(board, external: external.count))
+                                .font(.orbisLabel(.semibold)).foregroundStyle(palette.secondary)
+                        }
+                        ForEach(board.items.filter { $0.needsPersonalDecision(delegating: delegating) }) { item in
+                            workbenchItemRow(item, palette: palette)
+                        }
+                        ForEach(board.groups.sorted { $0.needsPersonalDecision(delegating: delegating) && !$1.needsPersonalDecision(delegating: delegating) }) { card in
+                            collabGroupCard(card, palette: palette)
+                        }
+                        ForEach(board.items.filter { !$0.needsPersonalDecision(delegating: delegating) }) { item in
+                            workbenchItemRow(item, palette: palette)
+                        }
+                        if !external.isEmpty {
+                            Text(L10n.tr("电脑其他运行会话")).font(.orbisLabel(.semibold))
+                            ForEach(external) { ext in externalSessionRow(ext, palette: palette) }
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    OrbisBotSettledArchiveBar(records: snap?.settledRecords ?? [], palette: palette)
                 }
-            )) {
-                if let gid = activeCollabGroupId {
-                    OrbisBotCollabCanvasSheet(store: store, groupId: gid, onOpenNodeItem: onOpenItem)
-                }
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity).padding(.vertical, 12)
             }
-            .onAppear {
-                if needsYou > 0 || !reviewItems.isEmpty || !collabGroups.isEmpty { expanded = true }
-                lastNeedsYou = needsYou
-                if let ext = requestedCanvasGroupId?.wrappedValue, !ext.isEmpty {
-                    activeCollabGroupId = ext
-                }
-            }
-            .onChange(of: requestedCanvasGroupId?.wrappedValue) { _, next in
-                if let next, !next.isEmpty, activeCollabGroupId != next {
-                    activeCollabGroupId = next
-                }
-            }
-            .onChange(of: needsYou) { _, next in
-                if next > lastNeedsYou && next > 0 {
-                    withAnimation(reduceMotion ? nil : .orbisCollapse) { expanded = true }
-                }
-                lastNeedsYou = next
+            .accessibilityIdentifier("orbis-bot-task-strip")
+        }
+        .background(palette.base.ignoresSafeArea())
+        .accessibilityAction(.escape, onReturn)
+        .sheet(isPresented: Binding(get: { activeCollabGroupId != nil }, set: { if !$0 { activeCollabGroupId = nil } })) {
+            if let gid = activeCollabGroupId {
+                OrbisBotCollabCanvasSheet(store: store, groupId: gid, onOpenNodeItem: onOpenItem)
             }
         }
     }
 
+    private func summary(_ board: BotWorkbench, external: Int) -> String {
+        var parts: [String] = []
+        if !board.groups.isEmpty { parts.append(L10n.tr("{0} 个协作组", board.groups.count)) }
+        let dispatched = board.items.count - board.watchedCount
+        if dispatched > 0 { parts.append(L10n.tr("{0} 项任务", dispatched)) }
+        if board.watchedCount > 0 { parts.append(L10n.tr("{0} 项跟踪", board.watchedCount)) }
+        return parts.isEmpty ? L10n.tr("电脑运行会话 {0} 个", external) : parts.joined(separator: " · ")
+    }
+
     @ViewBuilder
-    private func collabGroupCard(_ group: BotCollabGroupUi, palette: OrbisPalette) -> some View {
+    private func collabGroupCard(_ card: BotWorkbenchGroup, palette: OrbisPalette) -> some View {
+        let group = card.group
         let doneCount = group.nodes.filter { $0.status == "completed" }.count
-        let hasLoop = group.mode == "review_loop" || group.edges.contains(where: { $0.kind == "review_feedback" })
+        let showingMembers = expandedGroups.contains(group.id)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                OrbisBotStatusDot(status: group.status == "draft" ? "needs_you" : group.status, palette: palette)
+                OrbisBotStatusDot(status: card.status == "draft" ? "needs_you" : card.status, palette: palette)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(group.title)
@@ -1229,18 +1198,37 @@ struct OrbisBotLiveWorkbench: View {
                             .monospacedDigit()
                             .foregroundStyle(palette.secondary)
                     }
-                    Text(group.status == "draft"
-                         ? L10n.tr("草案待确认，零 Token 预览")
-                         : (hasLoop
-                            ? L10n.tr("第 {0}/{1} 轮审查闭环", "\(group.currentRound)", "\(group.maxRounds)")
-                            : L10n.tr("{0} 个协作节点", "\(group.nodes.count)")))
+                    Text(workbenchProgress(card))
                         .font(.orbisCaption())
-                        .foregroundStyle(group.status == "draft" ? palette.accent : palette.secondary)
+                        .foregroundStyle(card.status == "needs_you" ? palette.warning : palette.secondary)
+                        .lineLimit(2)
+                    if let time = botWorkbenchTime(group.createdAt) {
+                        Text(time).font(.orbisCaption()).monospacedDigit().foregroundStyle(palette.secondary)
+                    }
                 }
             }
 
             OrbisBotCollabMiniStrip(group: group, palette: palette) {
                 activeCollabGroupId = group.groupId
+            }
+
+            if !card.members.isEmpty {
+                Button {
+                    if showingMembers { expandedGroups.remove(group.id) } else { expandedGroups.insert(group.id) }
+                } label: {
+                    Label(L10n.tr("节点任务（{0}）", card.members.count), systemImage: showingMembers ? "chevron.up" : "chevron.down")
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbis-bot-members-\(group.id)")
+                if showingMembers {
+                    ForEach(card.members) { item in
+                        workbenchItemRow(item, palette: palette, grouped: true)
+                    }
+                }
             }
 
             if group.status == "draft" {
@@ -1268,13 +1256,13 @@ struct OrbisBotLiveWorkbench: View {
     }
 
     @ViewBuilder
-    private func workbenchItemRow(_ item: BotDispatchItemUi, palette: OrbisPalette) -> some View {
+    private func workbenchItemRow(_ item: BotDispatchItemUi, palette: OrbisPalette, grouped: Bool = false) -> some View {
         let canOpen = (item.runtimeId != nil && store.runtimes.contains(where: { $0.runtimeId == item.runtimeId })) || (item.sessionId?.isEmpty == false)
         let isRunning = item.status == "running"
         let isNeedsYou = item.status == "needs_you"
-        let canUpgradeStandalone = item.status == "completed" && !item.isWatched && (item.pipelineGroupId ?? "").isEmpty
+        let canUpgradeStandalone = !grouped && item.status == "completed" && !item.isWatched && (item.pipelineGroupId ?? "").isEmpty
         let statusLine: String = {
-            if isNeedsYou { return item.pendingPrompt ?? L10n.tr("等待确认") }
+            if isNeedsYou { return grouped ? L10n.tr("待确认") : (item.pendingPrompt ?? L10n.tr("等待确认")) }
             if isRunning { return item.activitySummary ?? (item.isWatched ? L10n.tr("跟踪中") : L10n.tr("执行中")) }
             if let sum = item.summary, !sum.isEmpty { return sum }
             return AgentCatalog.botDisplayName(for: item.agentKind)
@@ -1306,6 +1294,14 @@ struct OrbisBotLiveWorkbench: View {
                             .font(.orbisCaption())
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
+                    }
+                    if grouped && (item.diffAdditions != nil || item.diffDeletions != nil) {
+                        Text("+\(item.diffAdditions ?? 0) / -\(item.diffDeletions ?? 0)")
+                            .font(.orbisCaption()).monospacedDigit()
+                            .foregroundStyle(palette.secondary)
+                    }
+                    if let time = botWorkbenchTime(item.createdAt, watched: item.isWatched) {
+                        Text(time).font(.orbisCaption()).monospacedDigit().foregroundStyle(palette.secondary)
                     }
                     Text(statusLine)
                         .font(.orbisCaption())
@@ -1417,8 +1413,13 @@ struct OrbisBotDecisionDock: View {
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
-        let pendingItem = store.botSnapshot?.items.first { $0.status == "needs_you" }
-        let pendingGroup = store.botSnapshot?.collabGroups.first { $0.status == "draft" || $0.status == "needs_you" }
+        let snap = store.botSnapshot
+        let delegating = snap?.allowApprovalDelegation == true
+        let pendingGroup = snap?.workbench.groups.first {
+            ($0.group.status == "draft" || $0.group.status == "needs_you") && $0.needsPersonalDecision(delegating: delegating)
+        }?.group
+        let pendingItem = snap?.items.first { $0.needsPersonalDecision(delegating: delegating) }
+            ?? (pendingGroup == nil ? snap?.items.first { $0.status == "needs_you" } : nil)
 
         if let item = pendingItem {
             itemDecisionCard(item: item, palette: palette)
@@ -1602,7 +1603,7 @@ private struct DecisionDockContainerModifier: ViewModifier {
     }
 }
 
-/// Lightweight single-line settled archive strip — settled items leave Top Workbench and rest as a single compact line.
+/// Keep the latest settled record accessible below the live cards.
 struct OrbisBotSettledArchiveBar: View {
     let records: [BotSettledRecordUi]
     let palette: OrbisPalette
@@ -1644,7 +1645,8 @@ struct OrbisBotWorkspaceView: View {
     @State private var coldInput = ""
     @State private var coldFormation: BotFormationPreset = .auto
     @State private var formationCoordinator = OrbisBotFormationCoordinator()
-    @State private var requestedCanvasGroupId: String?
+    @Binding var page: BotWorkspacePage?
+    @Environment(\.orbisReduceMotion) private var reduceMotion
     @FocusState private var coldFocused: Bool
 
     private var activeBotRuntime: RuntimeSummary? {
@@ -1665,61 +1667,97 @@ struct OrbisBotWorkspaceView: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder private var chatPage: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
         let rt = activeBotRuntime
         let selectedMatchesAnyBot = store.selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: snap) } ?? false
-        Group {
+        VStack(spacing: 0) {
+            OrbisBotTopBar(store: store, runtime: snap?.enabled == true ? rt : nil, onOpenSettings: {
+                store.refreshHostBot()
+                settingsOpen = true
+            }, onOpenWorkbench: { navigate(.workbench) })
             if let rt, snap?.enabled == true {
-                VStack(spacing: 0) {
-                    OrbisBotTopBar(
-                        store: store,
-                        runtime: rt,
-                        onOpenSettings: {
-                            store.refreshHostBot()
-                            settingsOpen = true
-                        }
-                    )
-                    OrbisBotLiveWorkbench(
-                        store: store,
-                        onOpenItem: onOpenWorkerItem,
-                        onOpenExternalSession: openExternalSession,
-                        requestedCanvasGroupId: $requestedCanvasGroupId
-                    )
-                    if let settled = snap?.settledRecords, !settled.isEmpty {
-                        OrbisBotSettledArchiveBar(records: settled, palette: palette)
-                    }
-                    if hasPendingBotDecision(snap) {
-                        OrbisBotDecisionDock(
-                            store: store,
-                            onOpenItem: onOpenWorkerItem,
-                            onInspectCollabGroup: { gid in requestedCanvasGroupId = gid }
-                        )
-                    }
-                    if (store.selectedRuntimeId == rt.runtimeId || selectedMatchesAnyBot),
-                       let chat = ChatView(
-                           model: store.chatScreens,
-                           onBack: {},
-                           onHistory: onHistory,
-                           onDownloads: onDownloads,
-                           onReturnToNewSession: {},
-                           customTopBar: AnyView(Color.clear.frame(height: 0))
-                       ) {
-                        chat
-                            .environment(\.orbisIsBotMainChat, true)
-                            .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
-                            .environment(\.orbisBotFormationCoordinator, formationCoordinator)
-                            .environment(\.openChatFilePreview, onOpenFilePreview)
-                            .id(store.chatScreens.navigation.target.pageIdentity)
-                    } else {
-                        Spacer(minLength: 0)
-                    }
+                if (store.selectedRuntimeId == rt.runtimeId || selectedMatchesAnyBot),
+                   let chat = ChatView(
+                       model: store.chatScreens,
+                       onBack: {},
+                       onHistory: onHistory,
+                       onDownloads: onDownloads,
+                       onReturnToNewSession: {},
+                       customTopBar: AnyView(Color.clear.frame(height: 0))
+                   ) {
+                    chat
+                        .environment(\.orbisIsBotMainChat, true)
+                        .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
+                        .environment(\.orbisBotFormationCoordinator, formationCoordinator)
+                        .environment(\.openChatFilePreview, onOpenFilePreview)
+                        .id(store.chatScreens.navigation.target.pageIdentity)
+                } else {
+                    Spacer(minLength: 0)
                 }
-                .background(palette.base.ignoresSafeArea())
             } else {
                 coldShell(palette: palette, snap: snap)
             }
+        }
+        .background(palette.base.ignoresSafeArea())
+    }
+
+    private func navigate(_ destination: BotWorkspacePage) {
+        withAnimation(reduceMotion ? nil : .orbisCollapse) { page = destination }
+    }
+
+    private var workbench: some View {
+        OrbisBotLiveWorkbench(store: store, onOpenItem: onOpenWorkerItem,
+                              onOpenExternalSession: openExternalSession, onReturn: { navigate(.chat) })
+            .id("\(store.selectedHostId ?? "")|\(store.botSnapshot?.botId ?? "")")
+            .accessibilityHidden(page != .workbench)
+    }
+
+    @ViewBuilder private var pages: some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            // Native paging leaves vertical transcript scrolls and nested horizontal content to UIKit.
+            GeometryReader { size in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) {
+                        workbench.frame(width: size.size.width, height: size.size.height).id(BotWorkspacePage.workbench)
+                        chatPage.frame(width: size.size.width, height: size.size.height).id(BotWorkspacePage.chat)
+                            .accessibilityHidden(page == .workbench)
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollIndicators(.hidden)
+                .scrollTargetBehavior(.paging)
+                .defaultScrollAnchor(.trailing)
+                .scrollPosition(id: $page, anchor: .center)
+            }
+        } else {
+            ZStack {
+                chatPage.opacity(page == .workbench ? 0 : 1).allowsHitTesting(page != .workbench)
+                    .accessibilityHidden(page == .workbench)
+                workbench.opacity(page == .workbench ? 1 : 0).allowsHitTesting(page == .workbench)
+            }
+        }
+    }
+
+    var body: some View {
+        let snap = store.botSnapshot
+        pages
+        .onChange(of: page, initial: true) { _, next in
+            if next == .workbench {
+                coldFocused = false
+                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            }
+        }
+        .onChange(of: store.selectedHostId) { _, _ in
+            coldInput = ""
+            coldFormation = .auto
+        }
+        .onChange(of: snap?.botId) { old, next in
+            guard let old, let next, next != old else { return }
+            page = .chat
+            coldInput = ""
+            coldFormation = .auto
         }
         .sheet(isPresented: $settingsOpen) {
             OrbisBotSettingsSheet(
@@ -1816,24 +1854,6 @@ struct OrbisBotWorkspaceView: View {
         ]
 
         VStack(spacing: 0) {
-            OrbisBotTopBar(
-                store: store,
-                runtime: nil,
-                onOpenSettings: {
-                    store.refreshHostBot()
-                    settingsOpen = true
-                }
-            )
-            OrbisBotLiveWorkbench(
-                store: store,
-                onOpenItem: onOpenWorkerItem,
-                onOpenExternalSession: openExternalSession,
-                requestedCanvasGroupId: $requestedCanvasGroupId
-            )
-            if let settled = snap?.settledRecords, !settled.isEmpty {
-                OrbisBotSettledArchiveBar(records: settled, palette: palette)
-            }
-
             if snap?.modelReady == false {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
@@ -1887,7 +1907,7 @@ struct OrbisBotWorkspaceView: View {
                                 .font(.orbisTitle())
                                 .foregroundStyle(palette.text)
                                 .multilineTextAlignment(.center)
-                            Text(L10n.tr("挑选协作阵型或直接派发任务，顶部工作台全程实时可视"))
+                            Text(L10n.tr("挑选协作阵型或直接派发任务，在工作台查看进度"))
                                 .font(.orbisCaption())
                                 .foregroundStyle(palette.secondary)
                                 .multilineTextAlignment(.center)
@@ -1922,14 +1942,6 @@ struct OrbisBotWorkspaceView: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 20)
-            }
-
-            if hasPendingBotDecision(snap) {
-                OrbisBotDecisionDock(
-                    store: store,
-                    onOpenItem: onOpenWorkerItem,
-                    onInspectCollabGroup: { gid in requestedCanvasGroupId = gid }
-                )
             }
 
             VStack(spacing: 0) {

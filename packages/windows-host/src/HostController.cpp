@@ -599,7 +599,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -644,6 +644,7 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
     }
     if (method.startsWith("bot.")) {
         if (method == "bot.read") return { "botRead", "正在读取 Bot 状态" };
+        if (method == "bot.item.preview") return { "botPreview", "正在读取原会话" };
         if (method == "bot.reset") return { "bot", "正在开启新 Bot 对话" };
         return { "bot", "正在保存 Bot 设置" };
     }
@@ -2247,6 +2248,7 @@ void HostController::selectBot(const QString &botId) {
             optimistic = m_hostBot;
             optimistic.insert(QStringLiteral("revision"), 0);
             optimistic.insert(QStringLiteral("items"), QVariantList{});
+            optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
@@ -2402,6 +2404,14 @@ void HostController::controlBot(const QString &action, const QString &itemId, co
         const auto msg = res.value("message").toString();
         if (!msg.isEmpty()) setMessage(msg);
     });
+}
+void HostController::readBotItemPreview(const QString &itemId, int generation) {
+    const auto botId = m_selectedBotId;
+    const int request = command("bot.item.preview", {{"botId", botId}, {"itemId", itemId}},
+        [this, botId, itemId, generation](const QJsonValue &value) {
+            if (m_selectedBotId == botId) emit botItemPreviewReady(generation, itemId, value.toObject().toVariantMap());
+        });
+    if (request < 0) emit botItemPreviewReady(generation, itemId, {});
 }
 void HostController::openBotPath(const QString &path) {
     const QString trimmed = path.trimmed();

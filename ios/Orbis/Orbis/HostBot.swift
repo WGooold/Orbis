@@ -125,6 +125,11 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     var pendingAction: BotPendingActionUi? = nil
 
     var isWatched: Bool { origin == "watched" }
+
+    // Delegation is a presentation hint only. Keep all approvals actionable on the board.
+    func needsPersonalDecision(delegating: Bool) -> Bool {
+        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+    }
 }
 
 struct BotCollabArtifactUi: Equatable, Identifiable {
@@ -265,6 +270,113 @@ struct BotSummaryUi: Equatable, Identifiable {
     let needsYouCount: Int
     let isDefault: Bool
     var projectDirs: [String] = []
+}
+
+// createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
+func botWorkbenchTime(_ createdAt: Int64, watched: Bool = false) -> String? {
+    guard createdAt > 0 else { return nil }
+    return L10n.tr(watched ? "开始跟踪于 {0}" : "创建于 {0}", sessionTimeTitle(createdAt, absoluteTime: true))
+}
+
+/// A display-only partition. Never filter the snapshot used by the canvas or decision dock.
+struct BotWorkbench {
+    let groups: [BotWorkbenchGroup]
+    let items: [BotDispatchItemUi]
+    let needsYouCount: Int
+    let runningCount: Int
+    let watchedCount: Int
+
+    let personalCount: Int
+    var hintCount: Int { personalCount > 0 ? personalCount : groups.count + items.count }
+
+    init(items: [BotDispatchItemUi], groups: [BotCollabGroupUi], delegating: Bool = false) {
+        var visible = Set<String>()
+        let unique = groups.filter { !$0.groupId.isEmpty && visible.insert($0.groupId).inserted }
+        var legacyOwners: [String: String] = [:]
+        for group in unique {
+            for id in group.nodes.compactMap(\.itemId) where !id.isEmpty {
+                // Conflicting legacy links are not enough evidence to hide a task.
+                if let owner = legacyOwners[id], owner != group.groupId { legacyOwners[id] = "" }
+                else { legacyOwners[id] = group.groupId }
+            }
+        }
+        var members: [String: [BotDispatchItemUi]] = [:]
+        var standalone: [BotDispatchItemUi] = []
+        for item in items {
+            // A missing explicit group may be outside the snapshot window. Do not reassign it.
+            let explicit = item.pipelineGroupId ?? ""
+            let owner = explicit.isEmpty ? legacyOwners[item.id] : explicit
+            if !item.isWatched, let owner, visible.contains(owner) {
+                members[owner, default: []].append(item)
+            } else {
+                standalone.append(item)
+            }
+        }
+        let cards = unique.map { BotWorkbenchGroup(group: $0, members: members[$0.id] ?? []) }
+        personalCount = cards.filter { $0.needsPersonalDecision(delegating: delegating) }.count
+            + standalone.filter { $0.needsPersonalDecision(delegating: delegating) }.count
+        self.groups = cards
+        self.items = standalone
+        watchedCount = standalone.filter(\.isWatched).count
+        let statuses = cards.map(\.status) + standalone.map(\.status)
+        needsYouCount = statuses.filter { $0 == "needs_you" || $0 == "draft" }.count
+        runningCount = statuses.filter { $0 == "running" }.count
+    }
+}
+
+struct BotWorkbenchGroup: Identifiable {
+    let group: BotCollabGroupUi
+    let members: [BotDispatchItemUi]
+    var id: String { group.id }
+    var status: String {
+        if group.status == "draft" { return "draft" }
+        if members.contains(where: { $0.status == "needs_you" }) ||
+            (group.status == "running" && group.nodes.contains(where: { $0.status == "needs_you" })) {
+            return "needs_you"
+        }
+        return group.status
+    }
+
+    func needsPersonalDecision(delegating: Bool) -> Bool {
+        if status == "draft" { return true }
+        guard status == "needs_you" else { return false }
+        let pending = members.filter { $0.status == "needs_you" }
+        // A node without a matching item (truncated snapshot) must not lose its signal.
+        return pending.isEmpty || pending.contains { $0.needsPersonalDecision(delegating: delegating) } ||
+            group.nodes.contains { node in
+                node.status == "needs_you" && !pending.contains { $0.id == node.itemId }
+            }
+    }
+
+    // Only show a sequence for a real dependency, never for two parallel contestants.
+    var sequence: [BotCollabNodeUi] {
+        guard group.nodes.count == 2 else { return [] }
+        let a = group.nodes[0], b = group.nodes[1]
+        if a.dependsOn.contains(b.nodeId) { return [b, a] }
+        if b.dependsOn.contains(a.nodeId) { return [a, b] }
+        return []
+    }
+}
+
+extension HostBotSnapshotUi {
+    var workbench: BotWorkbench { BotWorkbench(items: items, groups: collabGroups, delegating: allowApprovalDelegation) }
+}
+
+enum BotWorkspacePage: Hashable { case workbench, chat }
+
+// Notification targets have already passed the root pairing checks. Only route workers by exact IDs.
+struct BotWorkspaceOpen: Equatable {
+    let hostId: String
+    var sessionId: String? = nil
+    var runtimeId: String? = nil
+
+    func page(host: String?, snapshot: HostBotSnapshotUi?) -> BotWorkspacePage? {
+        guard host == hostId, let snapshot else { return nil }
+        let worker = snapshot.items.contains { item in
+            (sessionId != nil && item.sessionId == sessionId) || (runtimeId != nil && item.runtimeId == runtimeId)
+        }
+        return worker ? .workbench : .chat
+    }
 }
 
 struct HostBotSnapshotUi: Equatable {
@@ -642,7 +754,8 @@ func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapsh
 
 func botTabBadgeTone(_ snapshot: HostBotSnapshotUi?) -> String? {
     guard let snapshot, snapshot.enabled else { return nil }
-    if snapshot.needsYouCount > 0 || snapshot.status == "needs_you" { return "warning" }
+    let board = snapshot.workbench
+    if board.personalCount > 0 || (board.needsYouCount == 0 && (snapshot.needsYouCount > 0 || snapshot.status == "needs_you")) { return "warning" }
     if snapshot.runningCount > 0 || snapshot.status == "running" { return "running" }
     return nil
 }

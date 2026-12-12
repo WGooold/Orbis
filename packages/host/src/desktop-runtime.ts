@@ -2870,6 +2870,20 @@ export class DesktopRuntime {
 
   resetBotSession(input?: Record<string, unknown>) { return this.#bot.resetSession(typeof input?.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined); }
 
+  // Desktop-only read. Resolve the original session from this bot's snapshot, never from
+  // caller-provided runtime/session identifiers, paths, or an inferred title match.
+  async readBotItemPreview(input: Record<string, unknown>) {
+    const { botId, itemId } = input;
+    const service = this.#service;
+    if (!service || typeof botId !== "string" || !botId || typeof itemId !== "string" || !itemId) return null;
+    const manager = await this.#bot.getManager(botId);
+    if (manager.botId !== botId) return null;
+    const item = (await manager.read()).items.find(i => i.id === itemId);
+    if (!item || service !== this.#service) return null;
+    const preview = await service.previewBotItem(item);
+    return service === this.#service ? preview : null;
+  }
+
   dismissBotItem(input: Record<string, unknown>) {
     return this.#bot.dismissItem({
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),

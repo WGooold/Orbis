@@ -98,6 +98,7 @@ import {
   type AgentDisableReview,
   type AgentExtensionsSnapshot,
   type HostBotSnapshot,
+  type BotDispatchItem,
   type AgentKind,
   type HostProviderSummary,
   type AgentSessionSummary,
@@ -3606,6 +3607,20 @@ export class HostService {
       void archiveBackend?.setArchived?.(resolvedSessionId, true).catch(() => undefined);
     }
     return handled;
+  }
+
+  /** Local desktop reader only. A recycled runtime must never lead to a different conversation. */
+  async previewBotItem(item: BotDispatchItem) {
+    const live = item.runtimeId ? this.#agentFacts.scopeOf(item.runtimeId) : undefined;
+    const sessionId = item.sessionId ?? (live?.kind === "agent" ? live.key.sessionId : null);
+    if (!sessionId) return null;
+    const key = { hostId: this.#identity.hostId, agentKind: item.agentKind, sessionId };
+    if (live && (live.kind !== "agent" || agentKeyId(live.key) !== agentKeyId(key))) return null;
+    const messages = this.#conversationState.recentTranscript({ kind: "agent", key }, 20)
+      .filter(entry => entry.role !== "tool")
+      .map(({ role, text }) => ({ role, text: text.replace(/--token\s+\S+/g, "--token ***") }));
+    const diff = await this.#fileChanges.previewLatestDiff(key);
+    return { sessionId, messages, diff };
   }
 
   #botReadSessionOutput(runtimeId: string, sessionId: string | null, limit = 16) {

@@ -18,7 +18,7 @@
 export type DesktopCommandLane = "exclusive" | "lifecycle" | "background" | "install" | "agySetup" | "geminiMcp" | "resources" | "usage" | "githubStar" | "preempt";
 
 const LIFECYCLE = new Set(["start", "pair", "cancelPair"]);
-const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "bot.read", "geminiMcp.status"]);
+const BACKGROUND = new Set(["detect", "state.read", "state.range", "provider.check", "provider.models", "openclaw.config.read", "extensions.read", "extensions.mcp.get", "bot.read", "bot.item.preview", "geminiMcp.status"]);
 const INSTALL = new Set(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"]);
 const RESOURCES = new Set(["resources.read", "resources.action"]);
 const USAGE = new Set(["usage.read", "usage.sync"]);

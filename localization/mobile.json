@@ -2240,6 +2240,11 @@
   "审查闭环  第 {0}/{1} 轮": "Review Loop  Round {0}/{1}",
   "将移除该 Bot 的独立配置、准则与长期记忆目录，不影响电脑上的代码仓库与其他会话。": "Removes this bot's settings, instructions, and memory directory without affecting your repositories or other sessions.",
   "尚未配置总管大模型，顶部活态工作台与拍板能力仍可零消耗正常使用": "Foreman model is not configured yet; the live workbench and decision dock remain available at zero token cost",
+  "工作台": "Workbench",
+  "打开工作台": "Open workbench",
+  "暂无任务或跟踪会话": "No tasks or tracked sessions yet",
+  "从聊天派发任务，或在这里跟踪电脑会话。": "Send a task in chat or track a computer session here.",
+  "挑选协作阵型或直接派发任务，在工作台查看进度": "Pick a formation or send a task. Follow progress in the workbench.",
   "展开工作台": "Expand workbench",
   "工作台 {0} 项待确认": "Workbench · {0} awaiting confirmation",
   "工作台 任务 {0} 项": "Workbench · {0} tasks",
@@ -2453,5 +2458,12 @@
   "清空": "Clear",
   "协作阵型": "Formation",
   "取消协作阵型": "Clear formation",
-  "选择协作阵型": "Choose formation"
+  "选择协作阵型": "Choose formation",
+  "{0} 个协作组": "{0} groups",
+  "{0} 项任务": "{0} tasks",
+  "{0} 项跟踪": "{0} tracked",
+  "节点任务（{0}）": "Node tasks ({0})",
+  "审查中": "Reviewing",
+  "创建于 {0}": "Created {0}",
+  "开始跟踪于 {0}": "Tracking started {0}"
 }

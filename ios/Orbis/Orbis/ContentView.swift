@@ -41,6 +41,8 @@ private struct NavigationRoot: View, Equatable {
     @StateObject private var navigation = OrbisPageStack<AppPage>()
     @State private var homeSelecting = false
     @State private var rootTab: RootTab = .chat
+    @State private var botPage: BotWorkspacePage? = .chat
+    @State private var pendingBotOpen: BotWorkspaceOpen?
     @State private var displayedRoot: RootTab = .chat
     @State private var rootOpacity = 1.0
     @State private var rootOffset: CGFloat = 0
@@ -253,19 +255,29 @@ private struct NavigationRoot: View, Equatable {
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             switchRoot(next)
         }
-        .onChange(of: facts.selectedHostId) { _, _ in
+        .onChange(of: facts.selectedHostId) { _, host in
+            botPage = .chat
+            if pendingBotOpen?.hostId != host { pendingBotOpen = nil }
+            resolveBotOpen()
             LiveActivityCoordinator.shared.navigationSelectionChanged()
             store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat)
             store.hostState.setCatalogQuery(directoryState.networkQuery)
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
             overlay.dismissMenu()
         }
+        .onChange(of: facts.botSnapshot?.botId) { _, _ in resolveBotOpen() }
         .onChange(of: persistentDirectory) { _, visible in
             store.hostState.setCatalogVisible((drawerOpen || visible) && scenePhase == .active)
         }
         .onChange(of: facts.pairings) { _, _ in overlay.dismissMenu() }
+        .onChange(of: botPage) { _, next in
+            guard navigation.pages.isEmpty, displayedRoot == .bot else { return }
+            let chatting = next != .workbench && isEmbeddedBotSelection
+            store.setFeedbackPage(downloads: false, chat: chatting)
+            store.setHistoryWindowVisible(scenePhase == .active && chatting)
+        }
         .onChange(of: navigation.pages) { _, pages in
-            let embeddedBotChat = pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            let embeddedBotChat = pages.isEmpty && displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection
             store.setFeedbackPage(downloads: pages.last == .downloads, chat: pages.last == .chat || embeddedBotChat)
             store.setHistoryWindowVisible(scenePhase == .active && (pages.last == .chat || embeddedBotChat))
             overlay.dismissMenu()
@@ -321,6 +333,7 @@ private struct NavigationRoot: View, Equatable {
             guard store.pairings.contains(where: { $0.hostId == target.hostId }) else { return }
             if effectiveBotMode {
                 store.connect(hostId: target.hostId)
+                routeBotOpen(BotWorkspaceOpen(hostId: target.hostId, runtimeId: target.runtimeId))
                 selectRoot(.bot)
                 navigation.replace(with: [])
             } else {
@@ -339,6 +352,7 @@ private struct NavigationRoot: View, Equatable {
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             store.connect(hostId: target.hostId)
             if effectiveBotMode {
+                routeBotOpen(BotWorkspaceOpen(hostId: target.hostId, sessionId: target.sessionId))
                 selectRoot(.bot)
                 navigation.replace(with: [])
             } else {
@@ -353,7 +367,7 @@ private struct NavigationRoot: View, Equatable {
         }
         .task(id: scenePhase) {
             store.setFeedbackForeground(scenePhase == .active)
-            let embeddedBotChat = navigation.pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            let embeddedBotChat = navigation.pages.isEmpty && displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection
             store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat || embeddedBotChat)
             store.hostState.setCatalogQuery(directoryState.networkQuery)
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
@@ -478,7 +492,8 @@ private struct NavigationRoot: View, Equatable {
                             onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
                             onOpenFilePreview: { id in push(.filePreview(id)) },
                             onOpenWorkerItem: { item in openBotWorkerItem(item) },
-                            onOpenDirectRuntime: { rt in openRuntime(rt) }
+                            onOpenDirectRuntime: { rt in openRuntime(rt) },
+                            page: $botPage
                         )
                     }
                 }
@@ -602,7 +617,19 @@ private struct NavigationRoot: View, Equatable {
             store.selectRuntime(botRt.runtimeId)
         }
         rootTab = tab
-        store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || (navigation.pages.isEmpty && tab == .bot && isEmbeddedBotSelection)))
+        store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || (navigation.pages.isEmpty && tab == .bot && botPage != .workbench && isEmbeddedBotSelection)))
+    }
+
+    private func routeBotOpen(_ target: BotWorkspaceOpen) {
+        botPage = .chat
+        pendingBotOpen = target
+        resolveBotOpen()
+    }
+
+    private func resolveBotOpen() {
+        guard let page = pendingBotOpen?.page(host: facts.selectedHostId, snapshot: facts.botSnapshot) else { return }
+        botPage = page
+        pendingBotOpen = nil
     }
 
     private func openBotWorkerItem(_ item: BotDispatchItemUi) {

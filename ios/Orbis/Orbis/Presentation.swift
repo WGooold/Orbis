@@ -48,11 +48,12 @@ func matchesSessionProvider(_ session: SessionSummary, filter: String, current: 
 }
 
 /// Session list time in the app's own language: 今天 / 昨天 with a clock time, then a date.
-func sessionTimeTitle(_ milliseconds: Int64, now: Date = Date(), calendar: Calendar = .current) -> String {
+func sessionTimeTitle(_ milliseconds: Int64, now: Date = Date(), calendar: Calendar = .current, absoluteTime: Bool = false) -> String {
     let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
     let formatter = DateFormatter()
     formatter.locale = L10n.locale; formatter.calendar = calendar; formatter.timeZone = calendar.timeZone
-    if calendar.isDate(date, inSameDayAs: now) { formatter.dateFormat = L10n.tr("今天 HH:mm") }
+    if absoluteTime { formatter.dateFormat = L10n.tr("yyyy年M月d日") + " HH:mm" }
+    else if calendar.isDate(date, inSameDayAs: now) { formatter.dateFormat = L10n.tr("今天 HH:mm") }
     else if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { formatter.dateFormat = L10n.tr("昨天 HH:mm") }
     else if calendar.isDate(date, equalTo: now, toGranularity: .year) { formatter.dateFormat = L10n.tr("M月d日") }
     else { formatter.dateFormat = L10n.tr("yyyy年M月d日") }

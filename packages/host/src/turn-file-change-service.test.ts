@@ -49,6 +49,11 @@ describe("Host turn file changes", () => {
       preview: [{ path: "own.txt", additions: 1, deletions: 1 }] });
     expect(JSON.stringify(summaries)).not.toContain("external change");
     expect(JSON.stringify(summaries)).not.toContain("-before");
+    expect(await service.previewLatestDiff({ ...agent, sessionId: "unrelated" })).toBe("");
+    expect(await service.previewLatestDiff({ ...agent, agentKind: "claude" })).toBe("");
+    const preview = await service.previewLatestDiff(agent);
+    expect(preview).toContain("-before\n+after");
+    expect(preview).not.toContain("external change");
     await service.close(); service = new TurnFileChangeService(options()); await service.initialize();
     await service.request("phone", runtimeId, detail(summary));
     expect(events.at(-1)).toMatchObject({ type: "session.change.detail.page", text: expect.stringContaining("-before\n+after\n") });

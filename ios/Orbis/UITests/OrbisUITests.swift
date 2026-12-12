@@ -275,14 +275,26 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(botTab.isSelected)
             XCTAssertFalse(app.buttons["root-tab-chat"].exists, "Bot 模式下主导航应隐藏普通聊天入口")
 
-            let workbench = app.descendants(matching: .any)["orbis-bot-task-strip"].firstMatch
-            XCTAssertTrue(workbench.waitForExistence(timeout: 6), "顶部活态工作台应挂载在总管页上方")
-            let wbHeader = app.buttons["orbis-bot-workbench-header"]
-            XCTAssertTrue(wbHeader.waitForExistence(timeout: 4))
-            XCTAssertGreaterThanOrEqual(wbHeader.frame.height, 47.5)
+            let entry = app.buttons["orbis-bot-workbench-entry"]
+            let backToChat = app.buttons["orbis-bot-workbench-return"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 6))
+            XCTAssertTrue(entry.isHittable)
+            XCTAssertGreaterThanOrEqual(entry.frame.height, 44)
+            XCTAssertFalse(backToChat.exists)
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                app.swipeRight()
+                XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
+                settle()
+                app.swipeLeft()
+                XCTAssertTrue(entry.waitForExistence(timeout: 4))
+                settle()
+            }
+            entry.tap()
+            XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
+            XCTAssertGreaterThanOrEqual(backToChat.frame.height, 44)
 
             let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
-            XCTAssertTrue(dock.waitForExistence(timeout: 5), "吸底拍板坞应在待拍板时浮现于输入框上方")
+            XCTAssertTrue(dock.waitForExistence(timeout: 5), "人工审批应在工作台内优先显示")
             XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch.exists)
             settle()
             capture("orbis-bot-workbench-\(suffix)", app: app)
@@ -304,6 +316,8 @@ final class OrbisUITests: XCTestCase {
             }
             XCTAssertTrue(canvasSheet.waitForNonExistence(timeout: 4))
 
+            backToChat.tap()
+            XCTAssertTrue(entry.waitForExistence(timeout: 4))
             let settingsBtn = app.buttons["orbis-bot-settings"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4))
             settingsBtn.tap()
@@ -5955,67 +5969,41 @@ final class OrbisUITests: XCTestCase {
         sendBtn.tap()
 
         let canaryReply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "MALL_WEB_V2")).firstMatch
-        let workbenchHeader = app.buttons["orbis-bot-workbench-header"]
+        let entry = app.buttons["orbis-bot-workbench-entry"]
+        let backToChat = app.buttons["orbis-bot-workbench-return"]
         let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
         let settleBtn = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "orbis-bot-settle-")).firstMatch
         let leakedWakePrompt = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "[Orbis Bot")).firstMatch
 
         let liveDeadline = Date().addingTimeInterval(240)
-        var scrolledForCanary = false
-        while Date() < liveDeadline {
-            XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
+        // Chat and management now have separate accessibility trees. Check each on its own page.
+        XCTAssertTrue(entry.waitForExistence(timeout: 8))
+        entry.tap()
+        XCTAssertTrue(backToChat.waitForExistence(timeout: 5))
+        while Date() < liveDeadline && !settleBtn.exists {
             if dock.exists {
                 let approveOnce = dock.buttons.matching(NSPredicate(format: "label IN %@", ["批准一次", "允许一次", "允许", "Allow once"])).firstMatch
-                if approveOnce.exists && approveOnce.isHittable {
-                    approveOnce.tap()
-                    Thread.sleep(forTimeInterval: 1.0)
-                    continue
-                }
-            }
-            let generating = app.buttons["停止生成"].exists
-            if workbenchHeader.exists && !settleBtn.exists && !dock.exists && workbenchHeader.label.contains("展开") {
-                workbenchHeader.tap()
-                Thread.sleep(forTimeInterval: 0.6)
-            }
-            let hasCanary = canaryReply.exists
-            let hasSettle = settleBtn.exists
-            if hasCanary && hasSettle && !generating && !dock.exists {
-                break
-            }
-            if hasSettle && !hasCanary && !generating && !dock.exists && !scrolledForCanary {
-                let toBottom = app.buttons["回到底部"].firstMatch
-                if toBottom.exists && toBottom.isHittable {
-                    toBottom.tap()
-                } else {
-                    let transcript = app.collectionViews["chat-transcript-native"].firstMatch
-                    if transcript.exists {
-                        transcript.swipeUp()
-                    }
-                }
-                scrolledForCanary = true
+                if approveOnce.exists && approveOnce.isHittable { approveOnce.tap() }
             }
             Thread.sleep(forTimeInterval: 1.5)
         }
-
+        XCTAssertTrue(settleBtn.exists, "工作台应展示已完成任务的结项按钮")
+        backToChat.tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        let toBottom = app.buttons["回到底部"].firstMatch
+        if toBottom.exists && toBottom.isHittable { toBottom.tap() }
+        XCTAssertTrue(canaryReply.waitForExistence(timeout: 30), "真实 GPT 总管应在对话流汇报 web-app/App.tsx 中的 MALL_WEB_V2 常量")
         XCTAssertFalse(leakedWakePrompt.exists, "内部唤醒提示词绝不能泄漏为用户消息气泡")
-        XCTAssertTrue(workbenchHeader.exists, "真实 GPT Worker 应在 web-app 工作树完成执行并出现在顶部工作台")
-        if !settleBtn.exists && workbenchHeader.label.contains("展开") {
-            workbenchHeader.tap()
-            settle()
-        }
-        XCTAssertTrue(settleBtn.waitForExistence(timeout: 30), "展开顶部工作台后应展示已完成任务的结项按钮")
-        if !canaryReply.exists {
-            let transcript = app.collectionViews["chat-transcript-native"].firstMatch
-            if transcript.exists { transcript.swipeUp() }
-        }
-        XCTAssertTrue(canaryReply.waitForExistence(timeout: 15), "真实 GPT 总管应在对话流汇报 web-app/App.tsx 中的 MALL_WEB_V2 常量")
         saveShot("08-live-gpt-zero-path-boundary-session", app: app)
+        entry.tap()
+        XCTAssertTrue(settleBtn.waitForExistence(timeout: 5))
 
         // Screenshot 09: Settle completed item cleanly into single-line archive bar
         settleBtn.tap()
         let settledLine = app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch
-        XCTAssertTrue(settledLine.waitForExistence(timeout: 25), "结项后顶部工作台应收拢为单行归档记录")
+        XCTAssertTrue(settledLine.waitForExistence(timeout: 25), "工作台应保留单行归档记录")
         saveShot("09-live-gpt-settled-clean", app: app)
+        backToChat.tap()
 
         // Screenshot 10: Zero-config full-disk workspace (host.workspace.v1) opens directly on Project Bot's primary projectDir (api-server)
         let attachBtn = app.buttons["添加附件"].firstMatch

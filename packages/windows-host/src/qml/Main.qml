@@ -5,6 +5,7 @@ import Orbis.Host
 import "AgentCatalog.js" as AgentCatalog
 import "ProviderFlow.js" as ProviderFlow
 import "Motion.js" as Motion
+import "BotWorkbench.js" as Workbench
 
 ApplicationWindow {
     id: window
@@ -1609,22 +1610,24 @@ ApplicationWindow {
                     objectName: "page-button-7"
                     readonly property var botSnap: host && host.hostBot ? host.hostBot : ({})
                     readonly property bool botEnabled: botSnap.enabled !== false
-                    readonly property int botRunning: Number(botSnap.runningCount || 0)
-                    readonly property int botNeedsYou: Number(botSnap.needsYouCount || 0)
+                    readonly property var board: Workbench.project(botSnap.items || [], botSnap.collabGroups || [], botSnap.allowApprovalDelegation === true)
+                    readonly property int botRunning: board.running
+                    readonly property int botNeedsYou: board.personal
                     readonly property string botMascotState: !botEnabled ? "offline"
-                        : (botNeedsYou > 0 || botSnap.status === "needs_you") ? "needs_you"
+                        : botNeedsYou > 0 ? "needs_you"
                         : (botRunning > 0 || botSnap.status === "running") ? "running" : "idle"
                     readonly property string botStatusCaption: !botEnabled ? "未启用"
-                        : botNeedsYou > 0 ? (botNeedsYou + " 个等待审批")
+                        : botNeedsYou > 0 ? (botNeedsYou + " 项待确认")
                         : botRunning > 0 ? (botRunning + " 个运行中")
-                        : botSnap.status === "running" ? "运行中" : "空闲"
+                        : botSnap.status === "running" ? "运行中"
+                        : board.items.length + board.groups.length > 0 ? "工作台 · " + (board.items.length + board.groups.length) + " 项" : "空闲"
                     readonly property color botStatusColor: !botEnabled ? Theme.inkFaint
                         : botNeedsYou > 0 ? Theme.warning
                         : (botRunning > 0 || botSnap.status === "running") ? Theme.success : Theme.inkMuted
                     property real selectionProgress: window.page === 7 || down ? 1 : 0
                     Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                     Accessible.role: Accessible.PageTab
-                    Accessible.name: "Orbis Bot"
+                    Accessible.name: "Orbis Bot 工作台 · " + botStatusCaption
                     Accessible.selected: window.page === 7
                     Layout.fillWidth: true
                     Layout.bottomMargin: 6

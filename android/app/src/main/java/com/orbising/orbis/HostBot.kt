@@ -626,7 +626,8 @@ internal fun isBotOwnedSession(sessionId: String?, cwd: String?, snap: HostBotSn
 
 internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {
     if (snap == null || !snap.enabled) return null
-    if (snap.needsYouCount > 0 || snap.status == "needs_you") return "warning"
+    val board = snap.workbench
+    if (board.personalCount > 0 || (board.needsYouCount == 0 && (snap.needsYouCount > 0 || snap.status == "needs_you"))) return "warning"
     if (snap.runningCount > 0 || snap.status == "running") return "running"
     return null
 }

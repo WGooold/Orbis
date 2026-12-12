@@ -1,5 +1,12 @@
 package com.orbising.orbis
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import kotlinx.coroutines.launch
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.os.Build
@@ -87,14 +94,9 @@ internal fun OrbisBotTheme(
 internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
     if (snap == null) return L10n.tr("空闲")
     if (!snap.enabled) return L10n.tr("未启用")
-    if (snap.needsYouCount > 0) return L10n.tr("{0} 项待确认", snap.needsYouCount)
-    val watchedCount = snap.items.count { it.isWatched && (it.status == "running" || it.status == "needs_you") }
-    val dispatchedRunning = snap.items.count { !it.isWatched && it.status == "running" }
-    if (dispatchedRunning > 0 && watchedCount > 0) {
-        return L10n.tr("任务 {0} 项进行中 跟踪 {1} 项", dispatchedRunning, watchedCount)
-    }
-    if (dispatchedRunning > 0) return L10n.tr("任务 {0} 项进行中", dispatchedRunning)
-    if (watchedCount > 0) return L10n.tr("跟踪 {0} 个外部会话", watchedCount)
+    val board = snap.workbench
+    if (board.personalCount > 0) return L10n.tr("待确认")
+    if (board.runningCount > 0 || board.needsYouCount > 0) return L10n.tr("进行中")
     if (snap.status == "running") return L10n.tr("整理中")
     if (!snap.modelReady) return L10n.tr("等待配置模型")
     return L10n.tr("空闲")
@@ -478,6 +480,7 @@ internal fun OrbisBotTopBar(
     chipScrollState: androidx.compose.foundation.ScrollState? = null,
     onOpenModelConfig: (() -> Unit)? = null,
     onOpenBotSettings: () -> Unit,
+    onOpenWorkbench: () -> Unit,
     onToggleSharedWorkspace: (() -> Unit)? = null,
     sharedWorkspaceOpen: Boolean = false,
     sharedWorkspaceUnread: Boolean = false,
@@ -486,11 +489,14 @@ internal fun OrbisBotTopBar(
 ) {
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
+    val board = remember(snap?.items, snap?.collabGroups, snap?.allowApprovalDelegation) { snap?.workbench }
+    val personal = (board?.personalCount ?: 0) > 0
+    val count = board?.hintCount ?: 0
     val effectiveStatus = when {
         snap?.enabled == false -> "offline"
-        (snap?.needsYouCount ?: 0) > 0 || snap?.status == "needs_you" -> "needs_you"
-        (snap?.runningCount ?: 0) > 0 || snap?.status == "running" || runtime?.status == "running" -> "running"
-        else -> runtime?.status ?: snap?.status ?: "idle"
+        personal -> "needs_you"
+        (board?.runningCount ?: 0) > 0 || snap?.status == "running" || runtime?.status == "running" -> "running"
+        else -> runtime?.status ?: snap?.status?.takeUnless { it == "needs_you" } ?: "idle"
     }
     val resolvedModel = modelLabel ?: snap?.modelLabel
     val resolvedThinking = thinkingLevel ?: snap?.thinkingLevel
@@ -509,6 +515,28 @@ internal fun OrbisBotTopBar(
                 containerColor = Color.Transparent,
                 scrolledContainerColor = Color.Transparent,
             ),
+            navigationIcon = {
+                val hint = when {
+                    personal -> L10n.tr("工作台 {0} 项待确认", count)
+                    count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
+                    else -> L10n.tr("打开工作台")
+                }
+                val color = if (personal) palette.warning else palette.accent
+                Box(
+                    Modifier.size(RemoteUi.TouchTarget).testTag("orbis-bot-workbench-entry")
+                        .clickable(role = Role.Button, onClick = onOpenWorkbench),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(OrbisSymbols.AccountTree, contentDescription = hint, tint = color, modifier = Modifier.size(22.dp))
+                    if (count > 0) Text(
+                        if (count > 99) "99+" else count.toString(),
+                        modifier = Modifier.align(Alignment.TopEnd).clearAndSetSemantics {}
+                            .background(palette.material.lift, CircleShape).padding(horizontal = 5.dp),
+                        color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            },
             title = {
                 Row(
                     modifier = Modifier.heightIn(min = RemoteUi.TouchTarget),
@@ -696,12 +724,14 @@ internal fun OrbisBotTopBar(
                     ) {
                         snap.bots.forEach { item ->
                             val selected = item.id == snap.botId
-                            val itemSt = if (!item.enabled) "offline" else if (item.needsYouCount > 0) "needs_you" else if (item.runningCount > 0 || item.status == "running") "running" else "idle"
+                            val pending = if (selected && board != null) board.needsYouCount else item.needsYouCount
+                            val running = if (selected && board != null) board.runningCount else item.runningCount
+                            val itemSt = if (!item.enabled) "offline" else if (pending > 0) "needs_you" else if (running > 0 || item.status == "running") "running" else "idle"
                             val itemScope = formatBotProjectScope(item.projectDirs)
                             val itemSummary = when {
                                 !item.enabled -> L10n.tr("已停用")
-                                item.needsYouCount > 0 -> L10n.tr("{0} 项待确认", item.needsYouCount)
-                                item.runningCount > 0 -> L10n.tr("{0} 项进行中", item.runningCount)
+                                pending > 0 -> L10n.tr("{0} 项待确认", pending)
+                                running > 0 -> L10n.tr("{0} 项进行中", running)
                                 !itemScope.isNullOrBlank() -> itemScope
                                 !item.specialty.isNullOrBlank() -> item.specialty
                                 item.status == "running" -> L10n.tr("处理中")
@@ -749,15 +779,15 @@ internal fun OrbisBotTopBar(
                                         Text(
                                             itemSummary,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (item.needsYouCount > 0) palette.warning else palette.muted,
+                                            color = if (pending > 0) palette.warning else palette.muted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
-                                    if (item.needsYouCount > 0) {
+                                    if (pending > 0) {
                                         Surface(shape = CircleShape, color = palette.warning) {
                                             Text(
-                                                item.needsYouCount.toString(),
+                                                pending.toString(),
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Color.White,
@@ -863,11 +893,6 @@ internal fun OrbisBotTopBar(
     }
 }
 
-/**
- * Plan A — Top Live Workbench (`顶部活态工作台`).
- * Holds ALL unresolved `dispatched` worktrees, `watched` external sessions, and `deskDigest.externalSessions`.
- * Zero duplicate task cards ever enter the conversation stream below.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OrbisBotFormationIcon(
@@ -1171,25 +1196,22 @@ internal fun OrbisBotLiveWorkbench(
     onCleanupWorktree: (String) -> Unit,
     onControlCollab: (action: String, groupId: String, nodeId: String?, agentKind: String?) -> Unit = { _, _, _, _ -> },
     onUpgradeItem: (action: String, itemId: String) -> Unit = { _, _ -> },
-    openCanvasGroupId: String? = null,
-    onOpenCanvasGroupChange: ((String?) -> Unit)? = null,
+    onStopWorker: (String) -> Unit = {},
+    onRespond: (BotDispatchItemUi, String, String?) -> Unit,
+    onReturn: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val snap = state.botSnapshot ?: return
-    val items = snap.items
+    val snap = state.botSnapshot
+    val delegating = snap?.allowApprovalDelegation == true
+    val items = snap?.items.orEmpty() // Include all rounds when resolving canvas nodes.
+    val board = remember(items, snap?.collabGroups, delegating) { BotWorkbench(items, snap?.collabGroups.orEmpty(), delegating) }
     val watchedRuntimeIds = remember(items) { items.mapNotNull { it.runtimeId }.toSet() }
-    val unwatchedExternals = remember(snap.deskDigest, watchedRuntimeIds) {
-        snap.deskDigest?.externalSessions.orEmpty().filter { !it.watched && it.runtimeId !in watchedRuntimeIds }
+    val unwatchedExternals = remember(snap?.deskDigest, watchedRuntimeIds) {
+        snap?.deskDigest?.externalSessions.orEmpty().filter { !it.watched && it.runtimeId !in watchedRuntimeIds }
     }
-    val collabGroups = snap.collabGroups
-    if (items.isEmpty() && unwatchedExternals.isEmpty() && collabGroups.isEmpty()) return
-    var localCollabGroupId by rememberSaveable { mutableStateOf<String?>(null) }
-    val effectiveCollabGroupId = openCanvasGroupId ?: localCollabGroupId
-    fun setCanvasGroup(id: String?) {
-        localCollabGroupId = id
-        onOpenCanvasGroupChange?.invoke(id)
-    }
-    val activeCollabGroup = collabGroups.firstOrNull { it.groupId == effectiveCollabGroupId }
+    var canvasGroupId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun setCanvasGroup(id: String?) { canvasGroupId = id }
+    val activeCollabGroup = snap?.collabGroups?.firstOrNull { it.groupId == canvasGroupId }
     if (activeCollabGroup != null) {
         OrbisBottomSheet(onDismissRequest = { setCanvasGroup(null) }, maxHeightFraction = 0.88f) {
             OrbisBotCollabCanvasDialog(
@@ -1206,247 +1228,254 @@ internal fun OrbisBotLiveWorkbench(
     }
 
     val palette = LocalOrbisPalette.current
-    val hasDraftOrNeedsYouGroup = collabGroups.any { it.status == "draft" || it.status == "needs_you" }
-    var expanded by rememberSaveable { mutableStateOf(snap.needsYouCount > 0 || items.isNotEmpty() || hasDraftOrNeedsYouGroup) }
-    var lastNeedsYou by rememberSaveable { mutableIntStateOf(snap.needsYouCount) }
-    LaunchedEffect(snap.needsYouCount, hasDraftOrNeedsYouGroup) {
-        if ((snap.needsYouCount > lastNeedsYou && snap.needsYouCount > 0) || hasDraftOrNeedsYouGroup) {
-            expanded = true
-        }
-        lastNeedsYou = snap.needsYouCount
-    }
-
-    val dispatchedCount = items.count { !it.isWatched }
-    val watchedCount = items.count { it.isWatched }
+    val dispatchedCount = board.items.size - board.watchedCount
     val headerSummary = when {
-        snap.needsYouCount > 0 -> L10n.tr("工作台 {0} 项待确认", snap.needsYouCount)
-        collabGroups.isNotEmpty() -> L10n.tr("工作台 协作组 {0} 个 任务 {1} 项", collabGroups.size, dispatchedCount)
-        dispatchedCount > 0 && watchedCount > 0 -> L10n.tr("工作台 任务 {0} 项 跟踪 {1} 项", dispatchedCount, watchedCount)
-        dispatchedCount > 0 -> L10n.tr("工作台 任务 {0} 项", dispatchedCount)
-        watchedCount > 0 -> L10n.tr("工作台 跟踪 {0} 项", watchedCount)
-        else -> L10n.tr("电脑其他运行会话 {0} 个", unwatchedExternals.size)
+        board.groups.isEmpty() && board.items.isEmpty() -> L10n.tr("电脑运行会话 {0} 个", unwatchedExternals.size)
+        else -> buildList {
+            if (board.groups.isNotEmpty()) add(L10n.tr("{0} 个协作组", board.groups.size))
+            if (dispatchedCount > 0) add(L10n.tr("{0} 项任务", dispatchedCount))
+            if (board.watchedCount > 0) add(L10n.tr("{0} 项跟踪", board.watchedCount))
+        }.joinToString(" · ")
     }
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 180f else 0f,
-        animationSpec = tween(InteractionMotion.duration(InteractionMotion.Collapse)),
-        label = "bot-workbench-chevron",
-    )
-    val borderColor = if (snap.needsYouCount > 0) palette.warning.copy(alpha = 0.45f) else palette.hairline
-
-    NeumorphSurface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
-            .testTag("orbis-bot-live-workbench"),
-        shape = RoundedCornerShape(16.dp),
-        shadowScale = 0.35f,
-    ) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = RemoteUi.TouchTarget)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        role = Role.Button,
-                        onClickLabel = if (expanded) L10n.tr("收起工作台") else L10n.tr("展开工作台"),
-                    ) { expanded = !expanded }
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-                    .testTag("orbis-bot-workbench-header"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OrbisBotStatusDot(
-                    status = when {
-                        snap.needsYouCount > 0 -> "needs_you"
-                        items.any { it.status == "running" } || collabGroups.any { it.status == "running" } -> "running"
-                        items.any { it.status == "failed" } || collabGroups.any { it.status == "failed" } -> "failed"
-                        items.isNotEmpty() || collabGroups.isNotEmpty() -> "completed"
-                        else -> "idle"
-                    },
-                    palette = palette,
-                )
-                Text(
-                    headerSummary,
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (snap.needsYouCount > 0) palette.warning else palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Icon(
-                    OrbisSymbols.KeyboardArrowDown,
-                    contentDescription = if (expanded) L10n.tr("收起工作台") else L10n.tr("展开工作台"),
-                    tint = palette.muted,
-                    modifier = Modifier.size(18.dp).rotate(chevronRotation),
-                )
-            }
-
-            OrbisCollapse(expanded = expanded) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 290.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    collabGroups.forEach { group ->
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(palette.material.lift)
-                                .border(
-                                    1.dp,
-                                    if (group.status == "draft") palette.accent.copy(alpha = 0.5f) else palette.hairline,
-                                    RoundedCornerShape(12.dp),
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("orbis-bot-collab-group-${group.groupId}"),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+    Column(modifier.fillMaxSize().background(palette.material.base).testTag("orbis-bot-live-workbench")) {
+        TopAppBar(
+            modifier = Modifier.testTag("orbis-bot-workbench-header"),
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+            title = { Text(L10n.tr("工作台"), style = MaterialTheme.typography.titleLarge) },
+            actions = {
+                TextButton(onClick = onReturn, modifier = Modifier.heightIn(min = RemoteUi.TouchTarget)
+                    .testTag("orbis-bot-workbench-return")) {
+                    Text(L10n.tr("返回聊天"), color = palette.accent)
+                }
+            },
+        )
+        HorizontalDivider(color = palette.hairline)
+        Column(
+            Modifier.weight(1f).align(Alignment.CenterHorizontally).widthIn(max = 760.dp).fillMaxWidth()
+                .verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OrbisBotDecisionDock(state, onRespond, onOpenItem, onControlCollab, ::setCanvasGroup)
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 60.dp).testTag("orbis-bot-workbench-empty"),
+                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(OrbisSymbols.AccountTree, contentDescription = null, tint = palette.accent, modifier = Modifier.size(32.dp))
+                        Text(L10n.tr("暂无任务或跟踪会话"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
+                        Text(L10n.tr("从聊天派发任务，或在这里跟踪电脑会话。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                    }
+                } else {
+                    Text(headerSummary, style = MaterialTheme.typography.labelLarge, color = palette.muted)
+                }
+                val renderItem: @Composable (BotDispatchItemUi, Boolean) -> Unit = { item, grouped ->
+                    OrbisBotWorkbenchItemRow(
+                        grouped = grouped,
+                        state = state,
+                        item = item,
+                        palette = palette,
+                        onOpen = { onOpenItem(item) },
+                        onUnwatch = { item.runtimeId?.let { onWatchSession(it, false) } },
+                        onSettle = { onSettleItem(item.id) },
+                        onStop = { onStopWorker(item.id) },
+                        onCleanupWorktree = { onCleanupWorktree(item.id) },
+                        onUpgrade = { act -> onUpgradeItem(act, item.id) },
+                    )
+                }
+                val (pending, other) = board.items.partition { it.needsPersonalDecision(delegating) }
+                pending.forEach { item -> renderItem(item, false) }
+                board.groups.sortedByDescending { it.needsPersonalDecision(delegating) }.forEach { card ->
+                    val group = card.group
+                    var showingMembers by rememberSaveable(group.groupId) { mutableStateOf(false) }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.material.lift)
+                            .border(
+                                1.dp,
+                                if (group.status == "draft") palette.accent.copy(alpha = 0.5f) else palette.hairline,
+                                RoundedCornerShape(12.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("orbis-bot-collab-group-${group.groupId}"),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            Text(
+                                collabModeDisplayName(group.mode),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(palette.accentSoft)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                            Text(
+                                group.title,
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                collabNodeStatusDisplayName(card.status),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = collabStatusColor(card.status, palette),
+                            )
+                        }
+                        Text(
+                            workbenchProgress(card),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (card.status == "needs_you") palette.warning else palette.muted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        botWorkbenchTime(group.createdAt)?.let { time ->
+                            Text(time, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+                        }
+                        OrbisBotCollabMiniStrip(
+                            group = group,
+                            palette = palette,
+                            onOpenCanvas = { setCanvasGroup(group.groupId) },
+                        )
+                        if (card.members.isNotEmpty()) {
+                            NeumorphTextButton(
+                                text = L10n.tr("节点任务（{0}）", card.members.size) + " · " + L10n.tr(if (showingMembers) "收起" else "展开"),
+                                onClick = { showingMembers = !showingMembers },
+                                dismissOnClick = false,
+                                modifier = Modifier.testTag("orbis-bot-members-${group.groupId}"),
+                            )
+                            if (showingMembers) card.members.forEach { item -> renderItem(item, true) }
+                        }
+                        if (group.status == "draft") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    collabModeDisplayName(group.mode),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.accent,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(palette.accentSoft)
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
-                                Text(
-                                    group.title,
-                                    modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    collabNodeStatusDisplayName(group.status),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = collabStatusColor(group.status, palette),
-                                )
-                            }
-                            OrbisBotCollabMiniStrip(
-                                group = group,
-                                palette = palette,
-                                onOpenCanvas = { setCanvasGroup(group.groupId) },
-                            )
-                            if (group.status == "draft") {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    NeumorphTextButton(
-                                        text = L10n.tr("调整阵型"),
-                                        onClick = { setCanvasGroup(group.groupId) },
-                                        dismissOnClick = false,
-                                    )
-                                    NeumorphTextButton(
-                                        text = L10n.tr("开始执行"),
-                                        onClick = { onControlCollab("start_collab_group", group.groupId, null, null) },
-                                        enabled = state.e2eReady && !state.botBusy,
-                                        filled = true,
-                                        dismissOnClick = false,
-                                        modifier = Modifier.testTag("orbis-bot-workbench-start-${group.groupId}"),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    items.forEach { item ->
-                        OrbisBotWorkbenchItemRow(
-                            state = state,
-                            item = item,
-                            palette = palette,
-                            onOpen = { onOpenItem(item) },
-                            onUnwatch = { item.runtimeId?.let { onWatchSession(it, false) } },
-                            onSettle = { onSettleItem(item.id) },
-                            onCleanupWorktree = { onCleanupWorktree(item.id) },
-                            onUpgrade = { act -> onUpgradeItem(act, item.id) },
-                        )
-                    }
-
-                    if (unwatchedExternals.isNotEmpty()) {
-                        Text(
-                            L10n.tr("电脑其他运行会话（{0}）", unwatchedExternals.size),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.muted,
-                            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-                        )
-                        unwatchedExternals.forEach { ext ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = RemoteUi.TouchTarget)
-                                    .background(palette.material.lift, RoundedCornerShape(12.dp))
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                                    .testTag("orbis-bot-external-${ext.runtimeId}"),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable(role = Role.Button) { onOpenExternalRuntime(ext.runtimeId, ext.sessionId) },
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        ext.title,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.ink,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        botShortRepoName(ext.cwd),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = palette.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
                                 NeumorphTextButton(
-                                    text = L10n.tr("加入跟踪"),
-                                    onClick = { onWatchSession(ext.runtimeId, true) },
-                                    enabled = state.e2eReady && !state.botBusy,
+                                    text = L10n.tr("调整阵型"),
+                                    onClick = { setCanvasGroup(group.groupId) },
                                     dismissOnClick = false,
-                                    modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
+                                )
+                                NeumorphTextButton(
+                                    text = L10n.tr("开始执行"),
+                                    onClick = { onControlCollab("start_collab_group", group.groupId, null, null) },
+                                    enabled = state.e2eReady && !state.botBusy,
+                                    filled = true,
+                                    dismissOnClick = false,
+                                    modifier = Modifier.testTag("orbis-bot-workbench-start-${group.groupId}"),
                                 )
                             }
                         }
                     }
                 }
+                other.forEach { item -> renderItem(item, false) }
+
+                if (unwatchedExternals.isNotEmpty()) {
+                    Text(
+                        L10n.tr("电脑其他运行会话（{0}）", unwatchedExternals.size),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.muted,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                    )
+                    unwatchedExternals.forEach { ext ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = RemoteUi.TouchTarget)
+                                .background(palette.material.lift, RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .testTag("orbis-bot-external-${ext.runtimeId}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(role = Role.Button) { onOpenExternalRuntime(ext.runtimeId, ext.sessionId) },
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    ext.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    botShortRepoName(ext.cwd),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            NeumorphTextButton(
+                                text = L10n.tr("加入跟踪"),
+                                onClick = { onWatchSession(ext.runtimeId, true) },
+                                enabled = state.e2eReady && !state.botBusy,
+                                dismissOnClick = false,
+                                modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
+                            )
+                        }
+                    }
+                }
             }
+            OrbisBotSettledArchiveBar(records = snap?.settledRecords.orEmpty())
         }
     }
 }
 
+private fun workbenchProgress(card: BotWorkbenchGroup): String {
+    val group = card.group
+    fun stage(node: BotCollabNodeUi): String {
+        val status = if (node.status == "completed" && node.verdict == "request_changes") "rejected" else node.status
+        val label = if (status == "running" && node.role == "reviewer") L10n.tr("审查中") else collabNodeStatusDisplayName(status)
+        return AgentCatalog.botDisplayName(node.agentKind) + " " + label
+    }
+    val pending = card.members.firstOrNull { it.status == "needs_you" }
+    val sequence = card.sequence
+    val active = group.nodes.filter { it.status == "running" || it.status == "rejected" || it.verdict == "request_changes" }
+    val progress = when {
+        card.status == "draft" -> L10n.tr("草案待确认，零 Token 预览")
+        pending != null -> AgentCatalog.botDisplayName(pending.agentKind) + " " + L10n.tr("待确认")
+        card.status != "running" -> collabNodeStatusDisplayName(card.status)
+        sequence.isNotEmpty() -> sequence.joinToString(" → ", transform = ::stage)
+        active.isNotEmpty() -> active.take(2).joinToString(" + ", transform = ::stage)
+        else -> collabNodeStatusDisplayName(card.status)
+    }
+    return buildList {
+        add("${group.nodes.count { it.status == "completed" }}/${group.nodes.size}")
+        if (group.currentRound > 1) add(L10n.tr("第 {0} 轮", group.currentRound))
+        if (card.status == "needs_you" && pending == null && group.nodes.any { it.verdict == "request_changes" }) {
+            add(L10n.tr("已驳回"))
+        }
+        add(progress)
+    }.joinToString(" · ")
+}
+
 @Composable
 private fun OrbisBotWorkbenchItemRow(
+    grouped: Boolean,
     state: RemoteState,
     item: BotDispatchItemUi,
     palette: OrbisPalette,
     onOpen: () -> Unit,
     onUnwatch: () -> Unit,
     onSettle: () -> Unit,
+    onStop: () -> Unit,
     onCleanupWorktree: () -> Unit,
     onUpgrade: (String) -> Unit = {},
 ) {
@@ -1465,6 +1494,7 @@ private fun OrbisBotWorkbenchItemRow(
         else -> palette.accent
     }
     val detailLine = when {
+        grouped && item.status == "needs_you" -> AgentCatalog.botDisplayName(item.agentKind)
         item.status == "needs_you" -> item.pendingAction?.title ?: item.pendingPrompt ?: L10n.tr("等待你的确认")
         !item.activitySummary.isNullOrBlank() -> item.activitySummary
         !item.summary.isNullOrBlank() -> item.summary
@@ -1534,6 +1564,9 @@ private fun OrbisBotWorkbenchItemRow(
             )
         }
 
+        botWorkbenchTime(item.createdAt, item.isWatched)?.let { time ->
+            Text(time, style = MaterialTheme.typography.labelSmall, color = palette.muted)
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -1571,27 +1604,16 @@ private fun OrbisBotWorkbenchItemRow(
                     modifier = Modifier.testTag("orbis-bot-open-origin-${item.id}"),
                 )
             }
-            if (item.isWatched) {
-                if (item.status == "running" && !item.runtimeId.isNullOrBlank()) {
+            if (item.status == "running") {
+                if (!item.isWatched || !item.runtimeId.isNullOrBlank()) {
                     NeumorphTextButton(
-                        text = L10n.tr("取消跟踪"),
-                        onClick = onUnwatch,
-                        enabled = state.e2eReady && !state.botBusy,
+                        text = if (item.isWatched) L10n.tr("取消跟踪") else L10n.tr("停止"),
+                        onClick = if (item.isWatched) onUnwatch else onStop,
                         dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-unwatch-${item.id}"),
-                    )
-                } else {
-                    NeumorphTextButton(
-                        text = L10n.tr("确认结项"),
-                        onClick = onSettle,
-                        enabled = state.e2eReady && !state.botBusy,
-                        filled = item.status == "completed",
-                        dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-settle-${item.id}"),
                     )
                 }
-            } else {
-                if (item.status == "completed" && item.pipelineGroupId.isNullOrBlank()) {
+            } else if (item.status == "completed" || item.status == "failed") {
+                if (!grouped && !item.isWatched && item.status == "completed" && item.pipelineGroupId.isNullOrBlank()) {
                     NeumorphTextButton(
                         text = L10n.tr("找人审查"),
                         onClick = { onUpgrade("upgrade_item_review") },
@@ -1607,9 +1629,13 @@ private fun OrbisBotWorkbenchItemRow(
                         modifier = Modifier.testTag("orbis-bot-upgrade-compare-${item.id}"),
                     )
                 }
-                val canCleanup = !item.worktreeCleaned && (item.status == "completed" || item.status == "failed")
+                val canCleanup = !item.isWatched && !item.worktreeCleaned
                 NeumorphTextButton(
-                    text = if (canCleanup) L10n.tr("合并并结项") else L10n.tr("结项归档"),
+                    text = when {
+                        item.isWatched -> L10n.tr("确认结项")
+                        canCleanup -> L10n.tr("合并并结项")
+                        else -> L10n.tr("结项归档")
+                    },
                     onClick = { if (canCleanup) onCleanupWorktree() else onSettle() },
                     enabled = state.e2eReady && !state.botBusy,
                     filled = item.status == "completed",
@@ -1712,10 +1738,11 @@ internal fun OrbisBotDecisionDock(
 ) {
     val snap = state.botSnapshot ?: return
     val palette = LocalOrbisPalette.current
-    val pendingItem = snap.items.firstOrNull { it.status == "needs_you" }
-    val actionableGroup = if (pendingItem == null) {
-        snap.collabGroups.firstOrNull { it.status == "draft" || it.status == "needs_you" }
-    } else null
+    val actionableGroup = snap.workbench.groups.firstOrNull {
+        (it.group.status == "draft" || it.group.status == "needs_you") && it.needsPersonalDecision(snap.allowApprovalDelegation)
+    }?.group
+    val pendingItem = snap.items.firstOrNull { it.needsPersonalDecision(snap.allowApprovalDelegation) }
+        ?: if (actionableGroup == null) snap.items.firstOrNull { it.status == "needs_you" } else null
     if (pendingItem == null && actionableGroup == null) return
 
     if (pendingItem != null) {
@@ -1950,11 +1977,62 @@ internal fun OrbisBotDecisionDock(
     }
 }
 
+/** Both pages stay composed: switching pages must not replace a draft or reset either scroll owner. */
+@Composable
+internal fun BotWorkspacePages(
+    botId: String? = null,
+    requestedWorkbench: Boolean?,
+    onPageRequestConsumed: () -> Unit,
+    workbench: @Composable (onReturn: () -> Unit) -> Unit,
+    chat: @Composable (onOpen: () -> Unit) -> Unit,
+) {
+    val pager = rememberPagerState(initialPage = if (requestedWorkbench == true) 0 else 1, pageCount = { 2 })
+    val focus = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
+    val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
+    fun navigate(page: Int) {
+        if (page == 0) focus.clearFocus(force = true)
+        scope.launch { pager.animateScrollToPage(page) }
+    }
+    var pageOwner by rememberSaveable { mutableStateOf(botId) }
+    LaunchedEffect(requestedWorkbench, botId) {
+        if (requestedWorkbench != null) {
+            pager.scrollToPage(if (requestedWorkbench) 0 else 1)
+            onPageRequestConsumed()
+        } else if (pageOwner != null && botId != null && pageOwner != botId) {
+            pager.scrollToPage(1)
+        }
+        if (botId != null) pageOwner = botId
+    }
+    LaunchedEffect(pager.currentPage) {
+        if (pager.currentPage == 0) focus.clearFocus(force = true)
+    }
+    val active = LocalPageActive.current
+    BackHandler(enabled = active && pager.currentPage == 0) { navigate(1) }
+    HorizontalPager(
+        state = pager, beyondViewportPageCount = 1, userScrollEnabled = phone,
+        modifier = Modifier.fillMaxSize().testTag("orbis-bot-pages"),
+    ) { index ->
+        val visible = pager.currentPage == index
+        CompositionLocalProvider(LocalPageActive provides (active && visible)) {
+            Box(if (visible) Modifier.fillMaxSize() else Modifier.fillMaxSize().clearAndSetSemantics {}) {
+                if (index == 0) {
+                    key(botId) { workbench { navigate(1) } }
+                } else {
+                    chat { navigate(0) }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun OrbisBotWorkspaceScreen(
     state: RemoteState,
     model: RemoteViewModel,
     activeBotRuntime: RuntimeSummary?,
+    requestedWorkbench: Boolean? = null,
+    onPageRequestConsumed: () -> Unit = {},
     firstDraftSend: FirstDraftSend? = null,
     onFirstDraftSend: () -> Unit = {},
     onAbandonLaunch: (String) -> Unit = {},
@@ -1963,15 +2041,8 @@ internal fun OrbisBotWorkspaceScreen(
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
 ) {
-    val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
     var autoWokenSessionKey by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf<String?>(null) }
-    var directiveInput by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf("") }
-    var selectedFormationId by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf(BotFormationPreset.Auto.id) }
-    val selectedFormation = BotFormationPreset.entries.firstOrNull { it.id == selectedFormationId } ?: BotFormationPreset.Auto
-    var requestedCanvasGroupId by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf<String?>(null) }
-    val coldInputFocusRequester = remember { FocusRequester() }
-
     LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot, snap == null) {
         if (state.e2eReady && state.supportsHostBot && snap == null) {
             model.refreshHostBot()
@@ -1996,35 +2067,89 @@ internal fun OrbisBotWorkspaceScreen(
     val effectiveBotRuntime = remember(activeBotRuntime, state.runtimes, snap) {
         activeBotRuntime ?: resolveEffectiveBotRuntime(state.runtimes, snap)
     }
-    val botChipScrollState = rememberScrollState()
+    key(state.hostId) {
+        BotWorkspacePages(
+            botId = snap?.botId,
+            requestedWorkbench = requestedWorkbench,
+            onPageRequestConsumed = onPageRequestConsumed,
+            workbench = { onReturn ->
+                OrbisBotTheme {
+                    OrbisBotLiveWorkbench(
+                        state = state,
+                        onOpenItem = onOpenWorkerItem,
+                        onOpenExternalRuntime = { rid, sid ->
+                            val rt = state.runtimes[rid]
+                            if (rt != null) onOpenDirectRuntime(rt)
+                            else if (!sid.isNullOrBlank() && state.hostId != null) model.openSession(state.hostId, sid)
+                        },
+                        onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
+                        onStopWorker = { itemId -> model.controlHostBot(action = "stop_worker", itemId = itemId) },
+                        onSettleItem = { itemId -> model.controlHostBot(action = "settle_item", itemId = itemId) },
+                        onCleanupWorktree = { itemId -> model.controlHostBot(action = "cleanup_worktree", itemId = itemId) },
+                        onControlCollab = { action, groupId, nodeId, agentKind ->
+                            model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
+                        },
+                        onUpgradeItem = { action, itemId ->
+                            model.controlHostBot(action = action, itemId = itemId)
+                        },
+                        onRespond = { item, decision, optionId ->
+                            val reqId = item.pendingAction?.requestId ?: return@OrbisBotLiveWorkbench
+                            model.respondHostBotAction(item.id, reqId, decision, optionId)
+                        },
+                        onReturn = onReturn,
+                    )
+                }
+            },
+        ) { onOpenWorkbench ->
+            val botChipScrollState = rememberScrollState()
 
-    if (effectiveBotRuntime != null) {
-        LaunchedEffect(effectiveBotRuntime.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId) {
-            if (state.selectedOfflineSessionId == null &&
-                (state.selectedRuntimeId == null ||
-                    (state.selectedRuntimeId != effectiveBotRuntime.runtimeId &&
-                        isSelectedAnyBotMainRuntime(state.selectedRuntimeId, effectiveBotRuntime.runtimeId, state.runtimes, snap)))
-            ) {
-                model.selectRuntime(effectiveBotRuntime.runtimeId)
+            if (effectiveBotRuntime != null) {
+                LaunchedEffect(effectiveBotRuntime.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId) {
+                    if (state.selectedOfflineSessionId == null &&
+                        (state.selectedRuntimeId == null ||
+                            (state.selectedRuntimeId != effectiveBotRuntime.runtimeId &&
+                                isSelectedAnyBotMainRuntime(state.selectedRuntimeId, effectiveBotRuntime.runtimeId, state.runtimes, snap)))
+                    ) {
+                        model.selectRuntime(effectiveBotRuntime.runtimeId)
+                    }
+                }
+                OrbisBotTheme {
+                    ChatScreen(
+                        state = state,
+                        model = model,
+                        firstDraftSend = firstDraftSend,
+                        onFirstDraftSend = onFirstDraftSend,
+                        onAbandonLaunch = onAbandonLaunch,
+                        isBotMainChat = true,
+                        overrideRuntimeId = effectiveBotRuntime.runtimeId,
+                        botChipScrollState = botChipScrollState,
+                        onOpenBotSettings = onOpenBotSettings,
+                        onOpenWorkbench = onOpenWorkbench,
+                    )
+                }
+                return@BotWorkspacePages
             }
+
+            OrbisBotColdChat(state, model, activeBotRuntime, autoWokenSessionKey, onOpenBotSettings, onOpenWorkbench)
         }
-        OrbisBotTheme {
-            ChatScreen(
-                state = state,
-                model = model,
-                firstDraftSend = firstDraftSend,
-                onFirstDraftSend = onFirstDraftSend,
-                onAbandonLaunch = onAbandonLaunch,
-                isBotMainChat = true,
-                overrideRuntimeId = effectiveBotRuntime.runtimeId,
-                botChipScrollState = botChipScrollState,
-                onOpenBotSettings = onOpenBotSettings,
-                onOpenWorkerItem = onOpenWorkerItem,
-                onOpenDirectRuntime = onOpenDirectRuntime,
-            )
-        }
-        return
     }
+}
+
+@Composable
+private fun OrbisBotColdChat(
+    state: RemoteState,
+    model: RemoteViewModel,
+    activeBotRuntime: RuntimeSummary?,
+    autoWokenSessionKey: String?,
+    onOpenBotSettings: () -> Unit,
+    onOpenWorkbench: () -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val snap = state.botSnapshot
+    var directiveInput by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf("") }
+    var selectedFormationId by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf(BotFormationPreset.Auto.id) }
+    val selectedFormation = BotFormationPreset.entries.firstOrNull { it.id == selectedFormationId } ?: BotFormationPreset.Auto
+    val coldInputFocusRequester = remember { FocusRequester() }
 
     fun issueDirective(overrideText: String? = null) {
         val rawTrimmed = (overrideText ?: directiveInput).trim()
@@ -2052,33 +2177,13 @@ internal fun OrbisBotWorkspaceScreen(
                 Column {
                     OrbisBotTopBar(
                         state = state,
+                        onOpenWorkbench = onOpenWorkbench,
                         runtime = activeBotRuntime,
                         model = model,
                         onOpenBotSettings = onOpenBotSettings,
                         onSelectBot = { model.selectHostBot(it) },
                         onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
                     )
-                    OrbisBotLiveWorkbench(
-                        state = state,
-                        onOpenItem = onOpenWorkerItem,
-                        onOpenExternalRuntime = { rid, sid ->
-                            val rt = state.runtimes[rid]
-                            if (rt != null) onOpenDirectRuntime(rt)
-                            else if (!sid.isNullOrBlank() && state.hostId != null) model.openSession(state.hostId, sid)
-                        },
-                        onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
-                        onSettleItem = { itemId -> model.controlHostBot(action = "settle_item", itemId = itemId) },
-                        onCleanupWorktree = { itemId -> model.controlHostBot(action = "cleanup_worktree", itemId = itemId) },
-                        onControlCollab = { action, groupId, nodeId, agentKind ->
-                            model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
-                        },
-                        onUpgradeItem = { action, itemId ->
-                            model.controlHostBot(action = action, itemId = itemId)
-                        },
-                        openCanvasGroupId = requestedCanvasGroupId,
-                        onOpenCanvasGroupChange = { requestedCanvasGroupId = it },
-                    )
-                    OrbisBotSettledArchiveBar(records = snap?.settledRecords.orEmpty())
                 }
             },
             bottomBar = {
@@ -2087,18 +2192,6 @@ internal fun OrbisBotWorkspaceScreen(
                     color = MaterialTheme.colorScheme.surface,
                 ) {
                     Column {
-                        OrbisBotDecisionDock(
-                            state = state,
-                            onRespond = { item, decision, optionId ->
-                                val reqId = item.pendingAction?.requestId ?: return@OrbisBotDecisionDock
-                                model.respondHostBotAction(item.id, reqId, decision, optionId)
-                            },
-                            onOpenItem = onOpenWorkerItem,
-                            onControlCollab = { action, groupId, nodeId, agentKind ->
-                                model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
-                            },
-                            onInspectCollabGroup = { requestedCanvasGroupId = it },
-                        )
                         val coldComposerEnabled = state.e2eReady && !state.botBusy && snap?.enabled != false
                         Box(
                             modifier = Modifier

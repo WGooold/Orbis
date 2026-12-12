@@ -4888,11 +4888,11 @@ internal class HostConnection(
         }
         if (effectiveBotMode && snap != null) {
             val prevNeedsKeys = previous.botSnapshot?.items.orEmpty()
-                .filter { it.status == "needs_you" }
+                .filter { it.needsPersonalDecision(previous.botSnapshot?.allowApprovalDelegation == true) }
                 .map { "${it.id}:${it.pendingAction?.requestId ?: it.pendingPrompt.orEmpty()}" }
                 .toSet()
             for (item in snap.items) {
-                if (item.status != "needs_you") continue
+                if (!item.needsPersonalDecision(snap.allowApprovalDelegation)) continue
                 val reqKey = item.pendingAction?.requestId ?: item.pendingPrompt.orEmpty()
                 if ("${item.id}:$reqKey" !in prevNeedsKeys) {
                     val summary = item.pendingAction?.title?.takeIf(String::isNotBlank)

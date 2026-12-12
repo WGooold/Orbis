@@ -4,6 +4,90 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test("Workbench entry highlights human decisions, not delegated permission prompts")
+    func workbenchHint() throws {
+        func item(_ id: String, _ kind: String) -> [String: Any] {
+            ["id": id, "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
+             "status": "needs_you", "pipelineGroupId": "g", "createdAt": 10, "updatedAt": 12,
+             "pendingAction": ["requestId": id, "kind": kind, "title": "Check"]]
+        }
+        let permissions = [item("a", "approval"), item("b", "approval")]
+        var raw: [String: Any] = ["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot", "status": "needs_you",
+            "items": permissions, "allowApprovalDelegation": true, "collabGroups": [
+                ["groupId": "g", "title": "pair", "mode": "review_loop", "status": "needs_you", "nodes": []],
+                ["groupId": "h", "title": "parallel", "mode": "race", "status": "running", "nodes": []]]]
+        let snap = try #require(parseHostBotSnapshot(raw))
+        #expect(snap.workbench.personalCount == 0 && snap.workbench.hintCount == 2)
+        #expect(snap.workbench.needsYouCount == 1 && snap.workbench.groups.first?.members.count == 2)
+        #expect(botTabBadgeTone(snap) != "warning")
+        raw["items"] = permissions + [item("question", "worker_ask")]
+        let ask = try #require(parseHostBotSnapshot(raw))
+        #expect(ask.workbench.personalCount == 1 && ask.workbench.hintCount == 1)
+        #expect(botTabBadgeTone(ask) == "warning")
+        raw["items"] = permissions
+        raw["allowApprovalDelegation"] = false
+        #expect(try #require(parseHostBotSnapshot(raw)).workbench.personalCount == 1)
+        #expect(BotWorkbench(items: [], groups: []).hintCount == 0)
+    }
+
+    @Test("Workbench labels only real creation or watch times, including older dates")
+    func workbenchCreationTime() throws {
+        let date = try #require(Calendar.current.date(from: DateComponents(year: 2024, month: 2, day: 3, hour: 9, minute: 7)))
+        let created = Int64(date.timeIntervalSince1970 * 1000)
+        let label = try #require(botWorkbenchTime(created))
+        #expect(label.contains("2024") && label.hasSuffix("09:07"))
+        #expect(botWorkbenchTime(created, watched: true) != label)
+        #expect(botWorkbenchTime(0) == nil && botWorkbenchTime(-1) == nil)
+    }
+
+    @Test("Workbench counts cards, not node tasks, and keeps all worker rounds addressable")
+    func groupedWorkbench() throws {
+        func item(_ id: String, _ status: String, _ owner: String? = nil, watched: Bool = false) -> [String: Any] {
+            var row: [String: Any] = ["id": id, "title": "same", "repoPath": "/repo", "cwd": "/repo",
+                "agentKind": "codex", "status": status, "origin": watched ? "watched" : "dispatched"]
+            if let owner { row["pipelineGroupId"] = owner }
+            return row
+        }
+        let review: [String: Any] = ["groupId": "loop", "title": "same", "mode": "review_loop", "status": "running",
+            "nodes": [["nodeId": "write", "itemId": "impl", "title": "same", "role": "implementer",
+                       "agentKind": "codex", "status": "completed"],
+                      ["nodeId": "read", "itemId": "review", "title": "same", "role": "reviewer",
+                       "agentKind": "claude", "status": "running", "dependsOn": ["write"]]]]
+        let workers = [item("impl", "completed"), item("review", "running", "loop")]
+        var raw: [String: Any] = ["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot", "status": "running",
+                                  "items": workers, "collabGroups": [review]]
+        let one = try #require(parseHostBotSnapshot(raw)).workbench
+        #expect(one.groups.count == 1 && one.items.isEmpty)
+        #expect(one.groups.first?.sequence.map(\.agentKind) == ["codex", "claude"])
+        #expect(one.runningCount == 1 && one.needsYouCount == 0)
+
+        var graph = review
+        graph["groupId"] = "graph"
+        graph["mode"] = "graph"
+        graph["nodes"] = []
+        graph["status"] = "needs_you"
+        var draft = graph
+        draft["groupId"] = "draft"
+        draft["status"] = "draft"
+        raw["collabGroups"] = [review, graph, draft, graph]
+        raw["items"] = workers + [item("old", "failed", "loop"), item("a", "needs_you", "graph"),
+            item("b", "needs_you", "graph"), item("solo", "running"), item("watch", "running", "loop", watched: true),
+            item("orphan", "failed", "truncated")]
+        raw["needsYouCount"] = 5
+        let snapshot = try #require(parseHostBotSnapshot(raw))
+        let mixed = snapshot.workbench
+        #expect(mixed.groups.map(\.id) == ["loop", "graph", "draft"])
+        #expect(mixed.items.map(\.id) == ["solo", "watch", "orphan"])
+        #expect(mixed.watchedCount == 1 && mixed.runningCount == 3 && mixed.needsYouCount == 2)
+        #expect(mixed.groups.first?.members.map(\.id) == ["impl", "review", "old"])
+        #expect(snapshot.items.first { $0.status == "needs_you" }?.id == "a")
+        #expect(snapshot.items.count == 8 && snapshot.needsYouCount == 5)
+        raw["items"] = [item("impl", "running", "missing"), item("review", "needs_you", "loop")]
+        let stale = try #require(parseHostBotSnapshot(raw)).workbench
+        #expect(stale.items.map(\.id) == ["impl"])
+        #expect(stale.groups.first?.status == "needs_you")
+    }
+
     private final class Storage: SecureStorage {
         var hosts = [HostPairing(
             hostId: "host-1",
@@ -141,6 +225,13 @@ struct HostBotTests {
         #expect(botTabBadgeTone(snap) == "warning")
         #expect(snap?.deskDigest?.externalSessions.count == 1)
         #expect(snap?.settledRecords.count == 1)
+        let worker = BotWorkspaceOpen(hostId: "host-1", sessionId: "s-worker-1")
+        #expect(worker.page(host: "host-1", snapshot: nil) == nil)
+        #expect(worker.page(host: "other", snapshot: snap) == nil)
+        #expect(worker.page(host: "host-1", snapshot: snap) == .workbench)
+        #expect(BotWorkspaceOpen(hostId: "host-1", runtimeId: "rt-worker-1").page(host: "host-1", snapshot: snap) == .workbench)
+        #expect(BotWorkspaceOpen(hostId: "host-1", sessionId: "main").page(host: "host-1", snapshot: snap) == .chat)
+        #expect(BotWorkspaceOpen(hostId: "host-1").page(host: "host-1", snapshot: snap) == .chat)
         #expect(snap?.items.first?.pendingAction?.requestId == "act-1")
         #expect(snap?.items.first?.round == 2)
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)

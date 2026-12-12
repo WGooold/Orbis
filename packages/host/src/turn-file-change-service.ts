@@ -330,6 +330,40 @@ export class TurnFileChangeService {
       await this.#prune();
     } finally { this.#comparing--; this.#comparisonWaiters.shift()?.(); }
   }
+  /** Bounded desktop preview of the latest captured change set. Never diff the live directory:
+   * several workers may share it, and it may no longer contain this session's edits. */
+  async previewLatestDiff(agent: AgentKey): Promise<string> {
+    await this.initialize();
+    const id = agentKeyId(agent);
+    const latest = [...this.#records.values()].filter(record => !record.expired &&
+      agentKeyId(record.summary.agent) === id && this.#durable.get(record.summary.changeSetId)?.state === "ready" &&
+      record.files.length > 0).sort((a, b) => b.summary.startedAt - a.summary.startedAt)[0];
+    if (!latest || this.#closed || this.#inFlight.size >= 4) return "";
+    // Share the global read budget and protect the immutable set against eviction while reading.
+    const token = {};
+    this.#inFlight.set(token, { deviceId: "desktop", owner: "desktop-preview", comparison: comparisonId(latest, latest.files[0]!) });
+    try {
+      const limit = 32 * 1024;
+      let text = "";
+      for (const file of latest.files.slice(0, 8)) {
+        const patch = file.metadata.detail === "available" ? await this.#readPatch(file).catch(() => undefined) : undefined;
+        if (this.#closed || latest.expired) return "";
+        text += (patch ?? `${file.metadata.path} · 无可用文本 Diff`) + "\n";
+        if (text.length > limit) return text.slice(0, limit) + "\n…";
+      }
+      return latest.files.length > 8 ? text + "…" : text;
+    } finally { this.#inFlight.delete(token); }
+  }
+
+  async #readPatch(file: Comparison, cancelled?: () => boolean): Promise<string | undefined> {
+    const directory = this.#options.directory;
+    if (file.nativeDiff) return readCapturedText(directory, file.nativeDiff);
+    if (!file.index) return undefined;
+    const [before, after] = await Promise.all([readCapturedText(directory, file.before), readCapturedText(directory, file.after)]);
+    if (cancelled?.() || before === undefined || after === undefined) return undefined;
+    return renderTurnDiff(file.metadata.path, before, after, file.index, !!file.before, !!file.after);
+  }
+
   async request(deviceId: string, runtimeId: string, request: TurnChangesRequest): Promise<void> {
     if (this.#closed) return;
     if (request.type === "session.change.detail.cancel") {
@@ -411,23 +445,15 @@ export class TurnFileChangeService {
     this.#requests.set(owner, { runtimeId, token }); this.#inFlight.set(token, { deviceId, owner, comparison: key });
     try {
       let bytes = this.#rendered.get(key);
-      if (!bytes && file.nativeDiff) {
-        const text = await readCapturedText(this.#options.directory, file.nativeDiff);
-        if (text === undefined) throw error("expired");
-        bytes = Buffer.from(text, "utf8");
-        while (this.#renderedBytes + bytes.length > 16 * 1024 * 1024 && this.#rendered.size) {
-          const first = this.#rendered.keys().next().value!; this.#renderedBytes -= this.#rendered.get(first)!.length; this.#rendered.delete(first);
-        }
-        if (bytes.length <= 16 * 1024 * 1024) { this.#rendered.set(key, bytes); this.#renderedBytes += bytes.length; }
-      }
       if (!bytes) {
-        const [before, after] = await Promise.all([readCapturedText(this.#options.directory, file.before), readCapturedText(this.#options.directory, file.after)]);
-        if (this.#requests.get(owner)?.token !== token || this.#closed) return;
-        if (before === undefined || after === undefined) throw error("expired");
+        const cancelled = () => this.#requests.get(owner)?.token !== token || this.#closed;
+        const patch = await this.#readPatch(file, cancelled);
+        if (cancelled()) return;
+        if (patch === undefined) throw error("expired");
         // Another permitted reader may have completed this exact immutable comparison while we read.
         bytes = this.#rendered.get(key);
         if (!bytes) {
-          bytes = Buffer.from(renderTurnDiff(file.metadata.path, before, after, file.index!, !!file.before, !!file.after), "utf8");
+          bytes = Buffer.from(patch, "utf8");
           while (this.#renderedBytes + bytes.length > 16 * 1024 * 1024 && this.#rendered.size) {
             const first = this.#rendered.keys().next().value!; this.#renderedBytes -= this.#rendered.get(first)!.length; this.#rendered.delete(first);
           }

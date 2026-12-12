@@ -314,6 +314,10 @@ class Adr0111LiveProjectBotInstrumentedTest {
                 // If macOS Seatbelt sandbox prompts 0-Token Decision Dock approval for loopback report-result, approve via live UI
                 val pendingApproval = st.botSnapshot?.items?.firstOrNull { it.pendingAction != null }
                 if (pendingApproval != null && !st.botBusy) {
+                    if (compose.onAllNodesWithTag("orbis-bot-workbench-entry").fetchSemanticsNodes().isNotEmpty()) {
+                        compose.onNodeWithTag("orbis-bot-workbench-entry").performClick()
+                        compose.waitForIdle()
+                    }
                     val inDock = hasAnyAncestor(hasTestTag("orbis-bot-decision-dock"))
                     val approveMatcher = inDock and (
                         hasTestTag("orbis-bot-dock-approve") or
@@ -352,13 +356,13 @@ class Adr0111LiveProjectBotInstrumentedTest {
                 completedItemId != null,
             )
             compose.waitForIdle()
-            if (compose.onAllNodesWithContentDescription("展开工作台", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()) {
-                compose.onNodeWithTag("orbis-bot-workbench-header").performClick()
-                compose.waitForIdle()
+            if (compose.onAllNodesWithTag("orbis-bot-workbench-return").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("orbis-bot-workbench-return").performClick()
             }
-            compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-settle-$completedItemId").assertIsDisplayed()
             compose.onAllNodesWithText("MALL_WEB_V2", substring = true).onFirst().assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-workbench-entry").performClick()
+            compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-settle-$completedItemId").performScrollTo().assertIsDisplayed()
             capture("08-android-live-gpt-zero-path-boundary-session")
 
             // Step 09: Settle completed item cleanly into single-line archive bar
@@ -369,6 +373,7 @@ class Adr0111LiveProjectBotInstrumentedTest {
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settled-archive").assertIsDisplayed()
             capture("09-android-live-gpt-settled-clean")
+            compose.onNodeWithTag("orbis-bot-workbench-return").performClick()
 
             compose.runOnIdle { focusManager?.clearFocus(force = true) }
             compose.waitForIdle()

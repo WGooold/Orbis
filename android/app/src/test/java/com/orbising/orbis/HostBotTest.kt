@@ -6,6 +6,75 @@ import org.junit.Test
 
 class HostBotTest {
     @Test
+    fun workbenchHintPrioritizesPeopleNotDelegatedPermissions() {
+        val permission = BotDispatchItemUi(
+            id = "a", title = "check", repoPath = "/repo", cwd = "/repo", agentKind = "codex",
+            status = "needs_you", pipelineGroupId = "g", pendingAction = BotPendingActionUi("p", "approval", "check"),
+        )
+        val group = BotCollabGroupUi("g", "pair", "review_loop", "needs_you")
+        val other = permission.copy(id = "solo", pipelineGroupId = null, status = "running", pendingAction = null)
+        val tasks = listOf(permission, permission.copy(id = "b"), other)
+        val delegated = BotWorkbench(tasks, listOf(group), delegating = true)
+        assertEquals(0, delegated.personalCount)
+        assertEquals(2, delegated.hintCount)
+        assertEquals(1, delegated.needsYouCount)
+        assertEquals(2, delegated.groups.single().members.size)
+        assertEquals(1, BotWorkbench(tasks, listOf(group)).hintCount)
+        val ask = permission.copy(id = "ask", pendingAction = BotPendingActionUi("q", "worker_ask", "question"))
+        assertEquals(1, BotWorkbench(tasks + ask, listOf(group), delegating = true).personalCount)
+        assertTrue(permission.copy(pendingAction = null).needsPersonalDecision(true))
+        assertTrue(permission.copy(origin = "watched").needsPersonalDecision(true))
+        assertEquals(0, BotWorkbench(emptyList(), emptyList()).hintCount)
+    }
+
+    @Test
+    fun workbenchLabelsOnlyRealCreationOrWatchTimesIncludingOlderDates() {
+        val created = java.time.LocalDateTime.of(2024, 2, 3, 9, 7)
+            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val label = requireNotNull(botWorkbenchTime(created))
+        assertTrue(label.contains("2024") && label.endsWith("09:07"))
+        assertNotEquals(label, botWorkbenchTime(created, watched = true))
+        assertNull(botWorkbenchTime(0))
+        assertNull(botWorkbenchTime(-1))
+    }
+
+    @Test
+    fun workbenchGroupsAllRoundsButRetainsStandaloneWatchedAndOrphanItems() {
+        fun task(id: String, status: String, group: String? = null) = BotDispatchItemUi(
+            id = id, title = "same", repoPath = "/repo", cwd = "/repo", agentKind = "codex",
+            status = status, pipelineGroupId = group,
+        )
+        val write = BotCollabNodeUi("write", "impl", "same", "implementer", "codex", "completed")
+        val read = BotCollabNodeUi("read", "review", "same", "reviewer", "claude", "running", dependsOn = listOf("write"))
+        val loop = BotCollabGroupUi("loop", "same", "review_loop", "running", nodes = listOf(read, write))
+        val workers = listOf(task("impl", "completed"), task("review", "running", "loop"))
+        val one = BotWorkbench(workers, listOf(loop))
+        assertTrue(one.items.isEmpty())
+        assertEquals(listOf(write, read), one.groups.single().sequence)
+        assertEquals(1, one.runningCount)
+        val race = BotCollabGroupUi("race", "same", "race", "needs_you")
+        val draft = BotCollabGroupUi("draft", "same", "dag", "draft")
+        val all = workers + listOf(
+            task("old", "failed", "loop"), task("a", "needs_you", "race"), task("b", "needs_you", "race"),
+            task("solo", "running"), task("watch", "running", "loop").copy(origin = "watched"),
+            task("orphan", "failed", "truncated"),
+        )
+        val mixed = BotWorkbench(all, listOf(loop, race, draft, race))
+        assertEquals(listOf("loop", "race", "draft"), mixed.groups.map { it.group.groupId })
+        assertEquals(listOf("solo", "watch", "orphan"), mixed.items.map { it.id })
+        assertEquals(listOf("impl", "review", "old"), mixed.groups.first().members.map { it.id })
+        assertEquals(1, mixed.watchedCount)
+        assertEquals(3, mixed.runningCount)
+        assertEquals(2, mixed.needsYouCount)
+        assertEquals("a", all.first { it.status == "needs_you" }.id)
+        assertEquals(8, all.size)
+        val stale = BotWorkbench(listOf(task("impl", "running", "missing"), task("review", "needs_you", "loop")), listOf(loop))
+        assertEquals("impl", stale.items.single().id)
+        assertEquals("needs_you", stale.groups.single().status)
+        assertEquals(1, stale.needsYouCount)
+    }
+
+    @Test
     fun negotiatesHostBotV2ParsesLiveWorkbenchAndKeepsWatchedSessionsNonInvasive() {
         val legacyHost = buildJsonObject {
             put("type", "device.ready")

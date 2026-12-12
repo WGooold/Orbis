@@ -196,11 +196,13 @@ internal fun sessionTimeText(
     millis: Long,
     now: Long = System.currentTimeMillis(),
     zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    absoluteTime: Boolean = false,
 ): String {
     val time = java.time.Instant.ofEpochMilli(millis).atZone(zone)
     val today = java.time.Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
     val day = time.toLocalDate()
     val pattern = when {
+        absoluteTime -> L10n.tr("yyyy年M月d日") + " HH:mm"
         day == today -> L10n.tr("今天 HH:mm")
         day == today.minusDays(1) -> L10n.tr("昨天 HH:mm")
         day.year == today.year -> L10n.tr("M月d日")

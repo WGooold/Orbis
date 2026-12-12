@@ -361,6 +361,7 @@ public:
     Q_INVOKABLE void watchBotSession(const QString &runtimeId, bool watch = true);
     Q_INVOKABLE void respondBotAction(const QString &itemId, const QString &actionRequestId, const QString &decision, const QString &optionId = {}, const QString &note = {});
     Q_INVOKABLE void controlBot(const QString &action, const QString &itemId = {}, const QString &memoryEntry = {}, bool force = false, const QString &groupId = {}, const QString &nodeId = {});
+    Q_INVOKABLE void readBotItemPreview(const QString &itemId, int generation);
     Q_INVOKABLE void openBotPath(const QString &path);
     Q_INVOKABLE QString pickBotWorktreeRoot(const QString &currentPath = {});
     Q_INVOKABLE QVariantList pickBotDirectories(const QString &currentPath = {});
@@ -440,6 +441,7 @@ signals:
     void extensionMcpLoaded(const QVariantMap &detail);
     void extensionSaved(const QString &kind);
     void hostBotChanged();
+    void botItemPreviewReady(int generation, const QString &itemId, const QVariantMap &preview);
     void selectedBotIdChanged();
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();
