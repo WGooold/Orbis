@@ -733,6 +733,9 @@ internal fun RemoteState.withInteractionResponseError(runtimeId: String, request
     )))
 }
 
+internal fun RuntimeSummary.claudeLocalWait(hasRequests: Boolean): Boolean =
+    agentKind == "claude" && status == "waiting_local_interaction" && !hasRequests
+
 internal data class InteractionStatus(val text: String, val pending: Boolean, val requestId: String?)
 
 /** 原位短状态：账本中未结算的回答，或尚未过期的结果。 */
@@ -742,6 +745,8 @@ internal fun RemoteState.interactionStatus(runtimeId: String, now: Long = System
     return OperationKinds.respondStatus(ledger, runtimeId, excluding = terminal)
         ?: interactionOutcomes[runtimeId]?.takeIf { now < it.expiresAt && it.requestId?.let(terminal::contains) != true }
             ?.let { InteractionStatus(it.text, false, it.requestId) }
+        ?: if (e2eReady && runtimes[runtimeId]?.claudeLocalWait(!conversations[runtimeId]?.interactions.isNullOrEmpty()) == true)
+            InteractionStatus(L10n.tr("等待电脑端处理，请检查 Claude Code 终端"), false, null) else null
 }
 
 /**

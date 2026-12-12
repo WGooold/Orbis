@@ -4,6 +4,103 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test("Workbench entry highlights human decisions, not delegated permission prompts")
+    func workbenchHint() throws {
+        func item(_ id: String, _ kind: String) -> [String: Any] {
+            ["id": id, "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
+             "status": "needs_you", "pipelineGroupId": "g", "createdAt": 10, "updatedAt": 12,
+             "pendingAction": ["requestId": id, "kind": kind, "title": "Check"]]
+        }
+        let permissions = [item("a", "approval"), item("b", "approval")]
+        var raw: [String: Any] = ["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot", "status": "needs_you",
+            "items": permissions, "allowApprovalDelegation": true, "collabGroups": [
+                ["groupId": "g", "title": "pair", "mode": "review_loop", "status": "needs_you", "nodes": []],
+                ["groupId": "h", "title": "parallel", "mode": "race", "status": "running", "nodes": []]]]
+        let snap = try #require(parseHostBotSnapshot(raw))
+        #expect(snap.workbench.personalCount == 0 && snap.workbench.hintCount == 2)
+        #expect(snap.workbench.needsYouCount == 1 && snap.workbench.groups.first?.members.count == 2)
+        #expect(botTabBadgeTone(snap) != "warning")
+        raw["items"] = permissions + [item("question", "worker_ask")]
+        let ask = try #require(parseHostBotSnapshot(raw))
+        #expect(ask.workbench.personalCount == 1 && ask.workbench.hintCount == 1)
+        #expect(botTabBadgeTone(ask) == "warning")
+        raw["items"] = permissions
+        raw["allowApprovalDelegation"] = false
+        #expect(try #require(parseHostBotSnapshot(raw)).workbench.personalCount == 1)
+        #expect(BotWorkbench(items: [], groups: []).hintCount == 0)
+    }
+
+    @Test("Workbench labels only real creation or watch times, including older dates")
+    func workbenchCreationTime() throws {
+        let date = try #require(Calendar.current.date(from: DateComponents(year: 2024, month: 2, day: 3, hour: 9, minute: 7)))
+        let created = Int64(date.timeIntervalSince1970 * 1000)
+        let label = try #require(botWorkbenchTime(created))
+        #expect(label.contains("2024") && label.hasSuffix("09:07"))
+        #expect(botWorkbenchTime(created, watched: true) != label)
+        #expect(botWorkbenchTime(0) == nil && botWorkbenchTime(-1) == nil)
+    }
+
+    @Test("Workbench counts cards, not node tasks, and keeps all worker rounds addressable")
+    func groupedWorkbench() throws {
+        func item(_ id: String, _ status: String, _ owner: String? = nil, watched: Bool = false) -> [String: Any] {
+            var row: [String: Any] = ["id": id, "title": "same", "repoPath": "/repo", "cwd": "/repo",
+                "agentKind": "codex", "status": status, "origin": watched ? "watched" : "dispatched"]
+            if let owner { row["pipelineGroupId"] = owner }
+            return row
+        }
+        let review: [String: Any] = ["groupId": "loop", "title": "same", "mode": "review_loop", "status": "running",
+            "nodes": [["nodeId": "write", "itemId": "impl", "title": "same", "role": "implementer",
+                       "agentKind": "codex", "status": "completed"],
+                      ["nodeId": "read", "itemId": "review", "title": "same", "role": "reviewer",
+                       "agentKind": "claude", "status": "running", "dependsOn": ["write"]]]]
+        let workers = [item("impl", "completed"), item("review", "running", "loop")]
+        var raw: [String: Any] = ["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot", "status": "running",
+                                  "items": workers, "collabGroups": [review]]
+        let one = try #require(parseHostBotSnapshot(raw)).workbench
+        #expect(one.groups.count == 1 && one.items.isEmpty)
+        #expect(one.groups.first?.sequence.map(\.agentKind) == ["codex", "claude"])
+        #expect(one.runningCount == 1 && one.needsYouCount == 0)
+
+        var graph = review
+        graph["groupId"] = "graph"
+        graph["mode"] = "graph"
+        graph["nodes"] = []
+        graph["status"] = "needs_you"
+        var draft = graph
+        draft["groupId"] = "draft"
+        draft["status"] = "draft"
+        raw["collabGroups"] = [review, graph, draft, graph]
+        raw["items"] = workers + [item("old", "failed", "loop"), item("a", "needs_you", "graph"),
+            item("b", "needs_you", "graph"), item("solo", "running"), item("watch", "running", "loop", watched: true),
+            item("orphan", "failed", "truncated")]
+        raw["needsYouCount"] = 5
+        let snapshot = try #require(parseHostBotSnapshot(raw))
+        let mixed = snapshot.workbench
+        #expect(mixed.groups.map(\.id) == ["loop", "graph", "draft"])
+        #expect(mixed.items.map(\.id) == ["solo", "watch", "orphan"])
+        #expect(mixed.watchedCount == 1 && mixed.runningCount == 3 && mixed.needsYouCount == 2)
+        #expect(mixed.groups.first?.members.map(\.id) == ["impl", "review", "old"])
+        #expect(snapshot.items.first { $0.status == "needs_you" }?.id == "a")
+        #expect(snapshot.items.count == 8 && snapshot.needsYouCount == 5)
+        raw["items"] = [item("impl", "running", "missing"), item("review", "needs_you", "loop")]
+        let stale = try #require(parseHostBotSnapshot(raw)).workbench
+        #expect(stale.items.map(\.id) == ["impl"])
+        #expect(stale.groups.first?.status == "needs_you")
+    }
+
+    @Test func decisionModeIsOptInAndCanBeRevoked() {
+        var data: [String: Any] = ["name":"Test", "revision":7, "enabled":true, "status":"idle", "homeDir":"/bot", "allowApprovalDelegation":true]
+        #expect(parseHostBotSnapshot(data)?.decisionMode == nil)
+        for mode in ["smart", "full", "manual"] {
+            data["decisionMode"] = mode
+            #expect(parseHostBotSnapshot(data)?.decisionMode == mode)
+            let patch = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: "d", expectedRevision: 7, decisionMode: mode, botId: "other")
+            #expect(patch["decisionMode"] as? String == mode)
+            #expect(patch["botId"] as? String == "other")
+            #expect(patch["allowApprovalDelegation"] == nil)
+        }
+    }
+
     private final class Storage: SecureStorage {
         var hosts = [HostPairing(
             hostId: "host-1",
@@ -21,6 +118,7 @@ struct HostBotTests {
     @MainActor
     private final class Transport: OrbisTransport {
         var sent: [[String: Any]] = []
+        var sendSucceeds = true
         var drain: (() async -> Void)?
         var receive: (([String: Any], String?) -> Void)?
         var state: ((ConnectionState, String?) -> Void)?
@@ -35,7 +133,7 @@ struct HostBotTests {
         func disconnect() {}
         func send(_ object: [String: Any]) -> Bool {
             sent.append(object)
-            return true
+            return sendSucceeds
         }
         func emit(_ object: [String: Any], channel: String? = "ctl") async {
             receive?(object, channel)
@@ -120,7 +218,7 @@ struct HostBotTests {
                     "id": "item-1", "title": "修复界面", "repoPath": "/repo", "cwd": "/wt/fix",
                     "agentKind": "codex", "sessionId": "s-worker-1", "runtimeId": "rt-worker-1",
                     "status": "needs_you", "pendingPrompt": "确认提交", "origin": "dispatched",
-                    "round": 2,
+                    "activityLog": ["已派发", "仅本次"], "round": 2,
                     "pendingAction": [
                         "requestId": "act-1", "kind": "approval", "title": "修改文件",
                         "prompt": "允许修改视图文件", "options": [["id": "approve_once", "label": "批准一次", "tone": "primary"]],
@@ -141,8 +239,17 @@ struct HostBotTests {
         #expect(botTabBadgeTone(snap) == "warning")
         #expect(snap?.deskDigest?.externalSessions.count == 1)
         #expect(snap?.settledRecords.count == 1)
+        let worker = BotWorkspaceOpen(hostId: "host-1", sessionId: "s-worker-1")
+        #expect(worker.page(host: "host-1", snapshot: nil) == nil)
+        #expect(worker.page(host: "other", snapshot: snap) == nil)
+        #expect(worker.page(host: "host-1", snapshot: snap) == .workbench)
+        #expect(BotWorkspaceOpen(hostId: "host-1", runtimeId: "rt-worker-1").page(host: "host-1", snapshot: snap) == .workbench)
+        #expect(BotWorkspaceOpen(hostId: "host-1", sessionId: "main").page(host: "host-1", snapshot: snap) == .chat)
+        #expect(BotWorkspaceOpen(hostId: "host-1").page(host: "host-1", snapshot: snap) == .chat)
         #expect(snap?.items.first?.pendingAction?.requestId == "act-1")
         #expect(snap?.items.first?.round == 2)
+        #expect(snap?.items.first?.activityLog == ["已派发", "仅本次"])
+        #expect(snap?.items.last?.activityLog.isEmpty == true)
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)
@@ -298,6 +405,25 @@ struct HostBotTests {
         let orderedInBotMode = ExternalImportChoice.ordered([normalChoice, botChoice], recent: normalChoice.destination.target, preferBot: true)
         #expect(orderedInBotMode.first?.first?.isBotMain == true)
         _ = dummyHost
+    }
+
+    @Test("Codex worker presets are optional, opaque and explicitly resettable")
+    func workerPermissions() {
+        var raw = Self.makeSnapshotRaw()
+        #expect(parseHostBotSnapshot(raw)?.codexWorkerPermissionSettings.isEmpty == true)
+        raw["codexWorkerPermissionSettings"] = [["id": "sandbox", "label": "Files", "currentValue": "saved",
+            "options": [["value": "saved", "label": "Saved"], ["value": "", "label": "Default"]]]]
+        let snap = parseHostBotSnapshot(raw)
+        #expect(snap?.codexWorkerPermissions == ["sandbox": "saved"])
+        func patch(_ values: [String: String]?) -> [String: String]? {
+            buildHostBotConfigureMessage(protocolVersion: 1, requestId: "worker", expectedRevision: 1,
+                codexWorkerPermissions: values)["codexWorkerPermissions"] as? [String: String]
+        }
+        #expect(patch(nil) == nil)
+        #expect(patch(["sandbox": ""]) == [:])
+        #expect(patch(["sandbox": "dangerFullAccess", "approvals": ""]) == ["sandbox": "dangerFullAccess"])
+        #expect(patch(["sandbox": "readOnly"]) == ["sandbox": "readOnly"])
+        #expect(patch(["sandbox": "saved", "network": ""]) == ["sandbox": "saved"])
     }
 
     @Test("Parses Pi Core availableModels and serializes botModelAutoSentinel as NSNull")
@@ -797,5 +923,245 @@ struct HostBotTests {
         )
         #expect(switchedBackToUnrestricted?.botId == "default")
         #expect(switchedBackToUnrestricted?.projectDirs == [])
+    }
+}
+
+extension HostBotTests {
+    @Test("Workspace requires a live Bot and absolute Host folder; duplicates and limits are not additions")
+    func workspaceBotFolderTarget() throws {
+        var raw = Self.makeSnapshotRaw(runtimeId: "orbis-bot")
+        raw["botId"] = "default"
+        func target(_ path: String, _ runtime: String = "orbis-bot") -> BotFolderTarget? {
+            BotFolderTarget(hostId: "host-1", runtimeId: runtime, snapshot: parseHostBotSnapshot(raw), currentPath: path)
+        }
+        #expect(target("/app") == nil) // old Host without projectDirs
+        raw["projectDirs"] = [String]()
+        raw["botId"] = " "
+        #expect(target("/app") == nil)
+        raw["botId"] = "default"
+        let initial = try #require(target("/app"))
+        #expect(BotFolderSave(target: initial, path: "/app").confirmation.contains(L10n.tr("当前负责全部工作区。添加后，负责范围将缩小为仅此目录。")))
+        for bad in ["", ":drives:", "relative", "C:relative", "/a/../b", "/a ", "/a\0b"] { #expect(target(bad) == nil) }
+        #expect(target("/app", "pi-session") == nil)
+        #expect(target("/app", "orbis-bot:other") == nil)
+        raw["projectDirs"] = ["/src", #"C:\Dev\Api\"#, #"\\share\team\app"#]
+        let active = try #require(target("/app"))
+        #expect(active.disabledReason("/src/") != nil)
+        #expect(active.disabledReason("/SRC") == nil)
+        #expect(active.disabledReason("c:/dev/api") != nil)
+        #expect(active.disabledReason(#"\\SHARE\team\App"#) != nil)
+        raw["projectDirs"] = (0..<16).map { "/dir-\($0)" }
+        #expect(target("/app")?.disabledReason("/app") != nil)
+        raw["enabled"] = false
+        #expect(target("/app") == nil)
+    }
+
+    @Test("Folder-only configure revalidates the selection, handles conflict and never switches back on late response")
+    @MainActor
+    func workspaceBotFolderReceipts() async throws {
+        let (store, transport, rawSnapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        var raw = rawSnapshot
+        let runtime = "orbis-bot:dev"
+        #expect(host.botFolderTarget(runtimeId: runtime) == nil)
+        host.listSharedWorkspace(path: "/projects")
+        #expect(host.botFolderTarget(runtimeId: runtime) == nil)
+        let req = try #require(transport.sent.last { $0["type"] as? String == "host.shared_workspace.list" })
+        await transport.emit(["type": "host.shared_workspace.list.result", "requestId": req["requestId"]!, "ok": true,
+                              "path": "/projects", "entries": [["path": "/projects/shared", "name": "shared", "kind": "directory"],
+                                                               ["path": "/projects/file", "name": "file", "kind": "file"]]])
+        let target = try #require(host.botFolderTarget(runtimeId: runtime))
+        #expect(!host.addBotFolder(BotFolderSave(target: target, path: "/projects/file")))
+        #expect(!host.addBotFolder(BotFolderSave(target: target, path: "/injected")))
+        transport.sendSucceeds = false
+        #expect(host.addBotFolder(BotFolderSave(target: target, path: "/projects/shared")))
+        #expect(host.botFolderSave?.feedback == L10n.tr("负责目录保存失败，请重试"))
+        #expect(host.botSnapshot?.projectDirs == ["/api", "/web"])
+        transport.sendSucceeds = true
+        let save = BotFolderSave(target: target, path: "/projects/shared")
+        #expect(host.addBotFolder(save))
+        #expect(!host.addBotFolder(save))
+        let outgoing = try #require(transport.sent.last)
+        #expect(Set(outgoing.keys) == ["type", "botId", "projectDirs", "expectedRevision", "requestId", "protocolVersion"])
+        #expect(outgoing["botId"] as? String == "dev")
+        #expect(outgoing["expectedRevision"] as? Int == 3)
+        #expect(outgoing["projectDirs"] as? [String] == ["/api", "/web", "/projects/shared"])
+        #expect(host.botSnapshot?.projectDirs == ["/api", "/web"])
+        raw["revision"] = 4
+        raw["projectDirs"] = ["/api", "/web", "/extra"]
+        await transport.emit(["type": "host.bot.result", "requestId": save.id, "status": "conflict", "message": "changed", "snapshot": raw])
+        #expect(host.botFolderSave?.feedback == "changed")
+        #expect(host.botSnapshot?.projectDirs.last == "/extra")
+        #expect(!host.addBotFolder(save))
+        let retry = BotFolderSave(target: try #require(host.botFolderTarget(runtimeId: runtime)), path: "/projects/shared")
+        #expect(host.addBotFolder(retry))
+        raw["revision"] = 5
+        raw["projectDirs"] = retry.dirs
+        await transport.emit(["type": "host.bot.result", "requestId": retry.id, "status": "applied", "snapshot": raw])
+        #expect(host.botFolderSave?.feedback == L10n.tr("已添加到此 Bot 的负责目录"))
+        #expect(host.botSnapshot?.projectDirs == retry.dirs)
+        #expect(host.sharedWorkspaceCurrentPath == "/projects")
+        let addParent = BotFolderSave(target: try #require(host.botFolderTarget(runtimeId: runtime)), path: "/projects")
+        #expect(host.addBotFolder(addParent))
+        await transport.emit(["type": "protocol.error", "requestId": addParent.id, "code": "agent_feature_required", "message": "denied"])
+        #expect(host.botFolderSave?.feedback == "denied")
+        let timedOut = BotFolderSave(target: addParent.target, path: addParent.path)
+        let normalTimeout = host.botControlTimeoutNanoseconds
+        host.botControlTimeoutNanoseconds = 5_000_000
+        #expect(host.addBotFolder(timedOut))
+        host.botControlTimeoutNanoseconds = normalTimeout
+        for _ in 0..<50 where host.botFolderSave?.pending == true {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(host.botFolderSave?.feedback == L10n.tr("未收到保存确认，请刷新后核对负责目录"))
+        #expect(transport.sent.last?["type"] as? String == "host.bot.read")
+        #expect(host.botSnapshot?.projectDirs == retry.dirs)
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        let stale = BotFolderSave(target: addParent.target, path: addParent.path)
+        #expect(host.addBotFolder(stale))
+        var old = raw
+        old["projectDirs"] = stale.dirs
+        await transport.emit(["type": "host.bot.result", "requestId": stale.id, "status": "applied", "snapshot": old])
+        #expect(host.botSnapshot?.projectDirs == retry.dirs)
+        #expect(host.botFolderSave?.feedback != L10n.tr("已添加到此 Bot 的负责目录"))
+        let late = BotFolderSave(target: addParent.target, path: addParent.path)
+        #expect(host.addBotFolder(late))
+        host.selectHostBot("default")
+        var other = Self.makeSnapshotRaw(runtimeId: "orbis-bot")
+        other["botId"] = "default"
+        other["projectDirs"] = [String]()
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": other])
+        raw["revision"] = 6
+        raw["projectDirs"] = late.dirs
+        await transport.emit(["type": "host.bot.result", "requestId": late.id, "status": "applied", "snapshot": raw])
+        #expect(host.selectedBotId == "default")
+        #expect(host.botSnapshot?.projectDirs == [])
+        #expect(!host.addBotFolder(late))
+    }
+
+    @MainActor
+    private func workspaceFixture() async -> (OrbisStore, Transport, [String: Any]) {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+                              "modelEpoch": "epoch-1", "runtimes": [], "dshDesktop": NSNull(),
+                              "hostFeatures": ["device.features", hostBotFeature, hostSharedWorkspaceFeature],
+                              "deviceFeatures": [hostBotFeature, hostSharedWorkspaceFeature]])
+        var raw = Self.makeSnapshotRaw(runtimeId: "orbis-bot:dev")
+        raw["botId"] = "dev"
+        raw["projectDirs"] = ["/api", "/web"]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        return (store, transport, raw)
+    }
+
+    @Test("Workspace listings accept a pending ID exactly once, never after replacement or timeout")
+    @MainActor
+    func workspaceListOrdering() async throws {
+        let (store, transport, _) = await workspaceFixture()
+        let host = store.activeConnection
+        let runtime = "orbis-bot:dev"
+        func list(_ path: String) throws -> String {
+            host.listSharedWorkspace(path: path)
+            return try #require(transport.sent.last?["requestId"] as? String)
+        }
+        func reply(_ id: String?, _ path: String, ok: Bool = true) async {
+            var message: [String: Any] = ["type": "host.shared_workspace.list.result", "ok": ok,
+                                          "path": path, "entries": []]
+            if let id { message["requestId"] = id }
+            await transport.emit(message)
+        }
+        let a = try list("/A")
+        let b = try list("/B")
+        await reply(a, "/A")
+        await reply(nil, "/no-id")
+        #expect(host.sharedWorkspaceLoading)
+        #expect(host.botFolderTarget(runtimeId: runtime) == nil)
+        await reply(b, "/B")
+        let target = try #require(host.botFolderTarget(runtimeId: runtime))
+        #expect(target.currentPath == "/B")
+        await reply(a, "/A")
+        await reply(b, "/duplicate", ok: false)
+        #expect(host.sharedWorkspaceCurrentPath == "/B")
+        #expect(host.botFolderTarget(runtimeId: runtime) == target)
+        host.sharedWorkspaceListTimeout = .milliseconds(5)
+        let c = try list("/C")
+        for _ in 0..<50 where host.sharedWorkspaceLoading { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!host.sharedWorkspaceLoading)
+        await reply(c, "/late")
+        #expect(host.sharedWorkspaceCurrentPath == "/C")
+        #expect(host.botFolderTarget(runtimeId: runtime) == nil)
+    }
+
+    @Test("A new connection accepts the Host's restored lower revision, but not a stale live read")
+    @MainActor
+    func workspaceRestoredRevision() async throws {
+        let (store, transport, _) = await workspaceFixture()
+        let host = store.activeConnection
+        var raw = Self.makeSnapshotRaw(runtimeId: "orbis-bot")
+        raw["botId"] = "default"
+        raw["projectDirs"] = ["/original"]
+        raw["revision"] = 9
+        host.selectHostBot("default")
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        #expect(host.botSnapshot?.revision == 9)
+        raw["revision"] = 2
+        raw["projectDirs"] = ["/restored"]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        #expect(host.botSnapshot?.revision == 9)
+        transport.state?(.offline, nil)
+        transport.state?(.connecting, nil)
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+                              "modelEpoch": "epoch-2", "runtimes": [], "dshDesktop": NSNull(),
+                              "hostFeatures": ["device.features", hostBotFeature, hostSharedWorkspaceFeature],
+                              "deviceFeatures": [hostBotFeature, hostSharedWorkspaceFeature]])
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        #expect(host.botSnapshot?.revision == 2)
+        #expect(host.botSnapshot?.projectDirs == ["/restored"])
+    }
+
+    @Test("Forward UNC needs Windows host evidence; Unix double slash remains case sensitive")
+    func workspaceForwardUNCReceipt() throws {
+        var raw = Self.makeSnapshotRaw(runtimeId: "orbis-bot")
+        raw["botId"] = "default"
+        raw["projectDirs"] = ["//Server/Share", "//Server/Other/Team"]
+        func target(_ path: String) -> BotFolderTarget? {
+            BotFolderTarget(hostId: "host-1", runtimeId: "orbis-bot", snapshot: parseHostBotSnapshot(raw), currentPath: path)
+        }
+        raw["homeDir"] = #"C:\Users\bot"#
+        let windows = try #require(target("//Server/New"))
+        let save = BotFolderSave(target: windows, path: windows.currentPath)
+        #expect(windows.disabledReason(#"\\SERVER\share\"#) != nil)
+        #expect(save.matchesScope([#"\\server\share\"#, #"\\Server\Other\Team"#, #"\\Server\New\"#]))
+        #expect(!save.matchesScope(["/Server/Share", "//Server/Other/Team", "//Server/New"]))
+        #expect(target("//server") == nil)
+        raw["homeDir"] = "/home/bot"
+        let unix = try #require(target("//Server/New"))
+        let unixSave = BotFolderSave(target: unix, path: unix.currentPath)
+        #expect(unix.disabledReason("/server/share") == nil)
+        #expect(unixSave.matchesScope(["/Server/Share", "/Server/Other/Team", "/Server/New"]))
+        #expect(!unixSave.matchesScope([#"\\Server\Share"#, "/Server/Other/Team", "/Server/New"]))
+    }
+
+    @Test("A Windows Host can normalize a stored slash path and a UNC root on save")
+    @MainActor
+    func workspaceNormalizedWindowsReceipt() async throws {
+        let (store, transport, snapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        var raw = snapshot
+        raw["projectDirs"] = ["C:/Team/api", "//server/legacy"]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+        let path = #"\\server\share"#
+        host.listSharedWorkspace(path: path)
+        let id = try #require(transport.sent.last?["requestId"] as? String)
+        await transport.emit(["type": "host.shared_workspace.list.result", "requestId": id, "ok": true, "path": path, "entries": []])
+        let target = try #require(host.botFolderTarget(runtimeId: "orbis-bot:dev"))
+        let save = BotFolderSave(target: target, path: path)
+        #expect(host.addBotFolder(save))
+        raw["revision"] = target.revision + 1
+        raw["projectDirs"] = [#"C:\Team\api"#, #"\\server\legacy\"#, #"\\server\share\"#]
+        await transport.emit(["type": "host.bot.result", "requestId": save.id, "status": "applied", "snapshot": raw])
+        #expect(host.botFolderSave?.feedback == L10n.tr("已添加到此 Bot 的负责目录"))
+        #expect(host.botSnapshot?.projectDirs == raw["projectDirs"] as? [String])
     }
 }

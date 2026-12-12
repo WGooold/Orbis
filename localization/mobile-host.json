@@ -1,5 +1,12 @@
 {
   "exact": {
+    "完全访问（受项目限制，不启用）": "Full access (blocked by project scope)",
+    "完全访问（默认预设）": "Full access (default preset)",
+    "受项目或引擎策略限制，实际只读": "Limited by project or engine policy: read-only",
+    "受项目或引擎策略限制，实际为工作区可写": "Limited by project or engine policy: workspace write",
+    "跟随原生默认": "Use native default",
+    "沿用同目录新建设置": "Use saved new-session setting",
+    "仅使用此后端、供应商和工作目录已保存的选项；没有记录时跟随原生默认。": "Only use the setting saved for this backend, provider, and working directory. Otherwise use the native default.",
     "工具审批": "Tool approvals",
     "逐次确认": "Ask each time",
     "自动批准编辑": "Auto-approve edits",

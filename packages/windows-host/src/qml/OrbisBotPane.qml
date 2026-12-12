@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import Orbis.Host
 import "AgentCatalog.js" as AgentCatalog
 import "BotAvatarCatalog.js" as BotAvatarCatalog
+import "BotWorkbench.js" as Workbench
 
 Item {
     id: root
@@ -14,6 +15,12 @@ Item {
     readonly property var dispatchItems: snapshot.items || []
     readonly property var collabGroups: snapshot.collabGroups || []
     property string activeCollabGroupId: ""
+    // Repeater delegates are recreated on every live snapshot, even while a worker is running.
+    property var expandedGroupIds: []
+    onLiveBotIdChanged: {
+        expandedGroupIds = []
+        activeCollabGroupId = ""
+    }
     readonly property var activeCollabGroup: {
         for (let i = 0; i < collabGroups.length; ++i) {
             if (collabGroups[i].groupId === activeCollabGroupId) return collabGroups[i]
@@ -42,67 +49,46 @@ Item {
     readonly property string liveSpecialty: snapshot.specialty || "全部工作区"
     readonly property string liveAvatarId: snapshot.avatarId || "mochi"
     readonly property string liveHomeDir: snapshot.homeDir || ""
+    readonly property string liveDecisionMode: snapshot.decisionMode || "manual"
+    readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
+    readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
     readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
     readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
     readonly property bool liveDocsReady: snapshot.soul !== undefined || snapshot.memory !== undefined
     readonly property string liveModelId: snapshot.modelId ? String(snapshot.modelId) : ""
     readonly property string liveModelLabel: snapshot.modelLabel ? String(snapshot.modelLabel) : ""
     readonly property bool liveModelReady: snapshot.modelReady !== false
-    readonly property string liveThinkingLevel: snapshot.thinkingLevel ? String(snapshot.thinkingLevel) : "medium"
+    readonly property string liveThinkingLevel: snapshot.thinkingLevel || ""
+    readonly property var supportedThinkingLevels: liveModelReady ? (snapshot.supportedThinkingLevels || []) : []
     readonly property var availableModels: snapshot.availableModels || []
 
     property string loadedBotId: ""
     property int loadedRevision: -1
 
-    readonly property int runningCount: {
-        let count = 0
-        for (let i = 0; i < dispatchItems.length; ++i) {
-            if (dispatchItems[i].status === "running") count++
-        }
-        return Math.max(count, Number(snapshot.runningCount || 0))
-    }
-    readonly property int needsYouCount: {
-        let count = 0
-        for (let i = 0; i < dispatchItems.length; ++i) {
-            if (dispatchItems[i].status === "needs_you") count++
-        }
-        return Math.max(count, Number(snapshot.needsYouCount || 0))
-    }
-    readonly property int completedCount: {
-        let count = 0
-        for (let i = 0; i < dispatchItems.length; ++i) {
-            const st = dispatchItems[i].status
-            if (st === "completed" || st === "failed") count++
-        }
-        return count
-    }
-    readonly property var unwatchedExternalSessions: {
-        const out = []
-        for (let i = 0; i < externalSessions.length; ++i) {
-            if (!externalSessions[i].watched) out.push(externalSessions[i])
-        }
-        return out
+    readonly property var workbench: Workbench.project(dispatchItems, collabGroups, liveDelegation)
+    readonly property int runningCount: workbench.running
+    readonly property int needsYouCount: workbench.pending
+    readonly property int completedCount: workbench.completed
+    readonly property var unwatchedExternalSessions: externalSessions.filter(it => !it.watched && !workbench.runtimes.has(it.runtimeId))
+    readonly property var filteredExternalSessions: taskFilter === "done" ? [] : unwatchedExternalSessions
+    readonly property var filteredCollabGroups: Workbench.filter(workbench.groups, taskFilter)
+    readonly property var filteredDispatchItems: Workbench.filter(workbench.items, taskFilter)
+    readonly property bool workbenchEmpty: !workbench.items.length && !workbench.groups.length && !unwatchedExternalSessions.length
+    readonly property string workbenchSummary: {
+        const parts = []
+        const dispatched = workbench.items.length - workbench.watched
+        if (workbench.groups.length) parts.push(workbench.groups.length + " 个协作组")
+        if (dispatched) parts.push(dispatched + " 项任务")
+        if (workbench.watched) parts.push(workbench.watched + " 项跟踪")
+        return parts.join(" · ")
     }
     readonly property var primaryNeedsYouItem: {
-        for (let i = 0; i < dispatchItems.length; ++i) {
-            if (dispatchItems[i].status === "needs_you") return dispatchItems[i]
-        }
-        return null
+        return dispatchItems.find(it => Workbench.personalItem(it, liveDelegation) && (it.agentKind !== "claude" || it.pendingAction)) ||
+            dispatchItems.find(it => Workbench.personalItem(it, liveDelegation)) ||
+            dispatchItems.find(it => it.status === "needs_you") || null
     }
-    readonly property var filteredDispatchItems: {
-        if (taskFilter === "all") return dispatchItems
-        const out = []
-        for (let i = 0; i < dispatchItems.length; ++i) {
-            const st = dispatchItems[i].status
-            const isActive = st === "running" || st === "needs_you"
-            if ((taskFilter === "active" && isActive) || (taskFilter === "done" && !isActive)) {
-                out.push(dispatchItems[i])
-            }
-        }
-        return out
-    }
-
+    readonly property bool localClaudeWait: !!primaryNeedsYouItem && primaryNeedsYouItem.agentKind === "claude" && !primaryNeedsYouItem.pendingAction
     implicitHeight: studioGrid.implicitHeight
     Layout.fillWidth: true
 
@@ -136,6 +122,16 @@ Item {
         controller.saveBot(payload)
     }
 
+    function saveWorkerPermission(id, value) {
+        if (loadedBotId !== liveBotId || reading) return
+        const values = {}
+        for (const setting of workerPermissionSettings) {
+            const selected = setting.id === id ? value : setting.currentValue
+            if (selected) values[setting.id] = selected
+        }
+        savePatch({ codexWorkerPermissions: values })
+    }
+
     function effectiveBotStatus(enabledFlag, st, runCnt, needCnt) {
         if (enabledFlag === false) return "offline"
         if (needCnt > 0 || st === "needs_you") return "needs_you"
@@ -144,9 +140,8 @@ Item {
     }
 
     function thinkingLabel(level) {
-        if (level === "low") return "敏捷"
-        if (level === "high") return "深入"
-        return "均衡"
+        const labels = { off: "关闭", minimal: "极简", low: "敏捷", medium: "均衡", high: "深入", xhigh: "超深", max: "最大" }
+        return labels[level] || level
     }
 
     function heroModelSummary() {
@@ -164,7 +159,7 @@ Item {
             }
             if (!base) base = liveModelLabel || liveModelId
         }
-        return base + " · " + thinkingLabel(liveThinkingLevel)
+        return liveThinkingLevel ? base + " · " + thinkingLabel(liveThinkingLevel) : base
     }
 
     function currentModelSummary() {
@@ -184,7 +179,7 @@ Item {
 
     function statusText() {
         if (!liveEnabled) return "未启用"
-        if (needsYouCount > 0) return needsYouCount + " 个等待审批"
+        if (needsYouCount > 0) return needsYouCount + (localClaudeWait ? " 个等待处理" : " 个等待审批")
         if (runningCount > 0) return runningCount + " 项进行中"
         if (snapshot.status === "running") return "思考中"
         if (!liveModelReady) return "等待配置模型"
@@ -201,8 +196,8 @@ Item {
 
     function rosterSubtitle(bot) {
         if (bot.enabled === false) return "已暂停"
-        const need = Number(bot.needsYouCount || 0)
-        const run = Number(bot.runningCount || 0)
+        const need = bot.id === root.liveBotId ? root.needsYouCount : Number(bot.needsYouCount || 0)
+        const run = bot.id === root.liveBotId ? root.runningCount : Number(bot.runningCount || 0)
         if (need > 0) return need + " 项待确认"
         if (run > 0) return run + " 项进行中"
         if (bot.specialty && String(bot.specialty).trim().length > 0) return String(bot.specialty).trim()
@@ -359,8 +354,8 @@ Item {
                             required property var modelData
                             readonly property string itemBotId: modelData.id || "default"
                             readonly property bool selected: itemBotId === root.liveBotId
-                            readonly property int pendingCount: Number(modelData.needsYouCount || 0)
-                            readonly property int activeCount: Number(modelData.runningCount || 0)
+                            readonly property int pendingCount: itemBotId === root.liveBotId ? root.needsYouCount : Number(modelData.needsYouCount || 0)
+                            readonly property int activeCount: itemBotId === root.liveBotId ? root.runningCount : Number(modelData.runningCount || 0)
                             readonly property string itemStatus: root.effectiveBotStatus(modelData.enabled, modelData.status, activeCount, pendingCount)
                             objectName: "botChip_" + itemBotId
                             Layout.fillWidth: true
@@ -772,7 +767,7 @@ Item {
                             Layout.minimumWidth: 0
                             spacing: 3
                             Label {
-                                text: root.primaryNeedsYouItem ? ("待确认  " + (root.primaryNeedsYouItem.title || "")) : ""
+                                text: root.primaryNeedsYouItem ? ((root.localClaudeWait ? "等待电脑端处理  " : "待确认  ") + (root.primaryNeedsYouItem.title || "")) : ""
                                 color: Theme.ink
                                 font.pixelSize: Theme.body
                                 font.weight: Font.DemiBold
@@ -792,12 +787,13 @@ Item {
                     }
 
                     RowLayout {
+                        visible: !root.localClaudeWait
                         Layout.fillWidth: true
                         spacing: 8
                         Item { Layout.fillWidth: true }
                         ActionButton {
                             objectName: "dockRejectBtn"
-                            text: "驳回"
+                            text: root.deliveryPending ? "停止托管" : "驳回"
                             compact: true
                             pill: true
                             implicitHeight: 34
@@ -812,7 +808,7 @@ Item {
                         }
                         ActionButton {
                             objectName: "dockApproveBtn"
-                            text: "批准一次"
+                            text: root.deliveryPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
                             primary: true
                             compact: true
                             pill: true
@@ -896,7 +892,7 @@ Item {
 
                         ActionButton {
                             objectName: "clearCompletedBotBtn"
-                            visible: root.completedCount > 0
+                            visible: root.workbench.canClear && root.taskFilter !== "active"
                             text: "清理已就绪"
                             compact: true
                             pill: true
@@ -907,18 +903,31 @@ Item {
                         }
                     }
 
+                    Label {
+                        objectName: "botWorkbenchSummary"
+                        text: root.workbenchSummary
+                        visible: text.length > 0
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                    }
+
                     // Collaboration groups
                     Repeater {
-                        model: root.collabGroups
+                        model: root.filteredCollabGroups
                         delegate: Rectangle {
+                            id: groupCard
                             required property var modelData
-                            objectName: "botCollabGroup_" + (modelData.groupId || "")
+                            readonly property var group: modelData.group
+                            readonly property bool showingMembers: root.expandedGroupIds.includes(group.groupId)
+                            objectName: "botCollabGroup_" + (groupCard.group.groupId || "")
                             Layout.fillWidth: true
                             implicitHeight: collabCol.implicitHeight + 28
                             radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
                             color: Theme.surfaceTop
                             border.width: 1
-                            border.color: modelData.status === "needs_you" ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
+                            border.color: (modelData.status === "needs_you" || modelData.status === "draft") ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
 
                             ColumnLayout {
                                 id: collabCol
@@ -937,14 +946,14 @@ Item {
                                         Label {
                                             id: modeLbl
                                             anchors.centerIn: parent
-                                            text: modelData.mode === "dag" ? "并行分治" : (modelData.mode === "review_loop" ? "审查闭环" : "多方案并行")
+                                            text: groupCard.group.mode === "dag" ? "并行分治" : (groupCard.group.mode === "review_loop" ? "审查闭环" : (groupCard.group.mode === "race" ? "多方案并行" : "自由编排"))
                                             color: Theme.accent
                                             font.pixelSize: Theme.caption
                                             font.weight: Font.DemiBold
                                         }
                                     }
                                     Label {
-                                        text: modelData.title || ""
+                                        text: groupCard.group.title || ""
                                         color: Theme.ink
                                         font.pixelSize: Theme.body
                                         font.weight: Font.DemiBold
@@ -952,13 +961,59 @@ Item {
                                         Layout.fillWidth: true
                                     }
                                     ActionButton {
-                                        objectName: "openCollabCanvasBtn_" + (modelData.groupId || "")
+                                        objectName: "startCollabGroup_" + groupCard.group.groupId
+                                        visible: groupCard.group.status === "draft"
+                                        enabled: !root.busyWrite
+                                        text: "开始执行"
+                                        compact: true
+                                        pill: true
+                                        primary: true
+                                        implicitHeight: 30
+                                        font.pixelSize: Theme.caption
+                                        onClicked: root.controller.controlBot("start_collab_group", "", "", false, groupCard.group.groupId, "")
+                                    }
+                                    ActionButton {
+                                        objectName: "openCollabCanvasBtn_" + (groupCard.group.groupId || "")
                                         text: "拓扑画布"
                                         compact: true
                                         pill: true
                                         implicitHeight: 30
                                         font.pixelSize: Theme.caption
-                                        onClicked: root.activeCollabGroupId = modelData.groupId
+                                        onClicked: root.activeCollabGroupId = groupCard.group.groupId
+                                    }
+                                }
+
+                                Label {
+                                    objectName: "botGroupTime_" + groupCard.group.groupId
+                                    text: Workbench.creationTime(groupCard.group.createdAt, false)
+                                    visible: text.length > 0
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        objectName: "botGroupProgress_" + groupCard.group.groupId
+                                        Layout.fillWidth: true
+                                        text: Workbench.progress(groupCard.modelData, root.agentDisplayName)
+                                        color: groupCard.modelData.status === "needs_you" ? Theme.warning : Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    ActionButton {
+                                        objectName: "botMembers_" + groupCard.group.groupId
+                                        visible: groupCard.modelData.members.length > 0
+                                        text: (groupCard.showingMembers ? "收起" : "展开") + "节点任务（" + groupCard.modelData.members.length + "）"
+                                        compact: true
+                                        pill: true
+                                        implicitHeight: 30
+                                        font.pixelSize: Theme.caption
+                                        onClicked: {
+                                            const gid = groupCard.group.groupId
+                                            root.expandedGroupIds = groupCard.showingMembers
+                                                ? root.expandedGroupIds.filter(id => id !== gid)
+                                                : root.expandedGroupIds.concat([gid])
+                                        }
                                     }
                                 }
 
@@ -966,7 +1021,7 @@ Item {
                                     Layout.fillWidth: true
                                     spacing: 6
                                     Repeater {
-                                        model: modelData.nodes || []
+                                        model: groupCard.group.nodes || []
                                         delegate: Rectangle {
                                             required property var modelData
                                             implicitHeight: 26
@@ -997,13 +1052,18 @@ Item {
                                         }
                                     }
                                 }
+                                Repeater {
+                                    model: groupCard.showingMembers ? groupCard.modelData.members : []
+                                    delegate: workbenchItemRow
+                                }
                             }
                         }
                     }
 
                     // Friendly Empty State
                     ColumnLayout {
-                        visible: root.collabGroups.length === 0 && root.filteredDispatchItems.length === 0 && root.unwatchedExternalSessions.length === 0
+                        objectName: "botWorkbenchEmpty"
+                        visible: !root.filteredCollabGroups.length && !root.filteredDispatchItems.length && !root.filteredExternalSessions.length
                         Layout.fillWidth: true
                         Layout.topMargin: 20
                         Layout.bottomMargin: 20
@@ -1022,7 +1082,7 @@ Item {
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
-                            text: root.dispatchItems.length === 0
+                            text: root.workbenchEmpty
                                 ? (root.liveName + " 准备就绪")
                                 : "当前筛选下暂无事项"
                             color: Theme.ink
@@ -1034,7 +1094,7 @@ Item {
                             Layout.fillWidth: true
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.WordWrap
-                            text: root.dispatchItems.length === 0
+                            text: root.workbenchEmpty
                                 ? "派发跨仓库任务或跟踪电脑会话后，进展与审批将在此汇总"
                                 : "切换上方筛选查看其他状态的任务"
                             color: Theme.inkMuted
@@ -1045,13 +1105,18 @@ Item {
                     // Dispatched & Watched Items
                     Repeater {
                         model: root.filteredDispatchItems
-                        delegate: Rectangle {
+                        delegate: workbenchItemRow
+                    }
+                    Component {
+                        id: workbenchItemRow
+                        Rectangle {
                             required property var modelData
                             readonly property bool isWatched: modelData.origin === "watched"
                             readonly property bool needsYou: modelData.status === "needs_you"
                             readonly property bool isRunningItem: modelData.status === "running"
-                            readonly property bool hasPrompt: Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
-                            readonly property bool hasSummary: Boolean(modelData.summary && String(modelData.summary).trim().length > 0)
+                            readonly property bool hasPrompt: (!root.primaryNeedsYouItem || root.primaryNeedsYouItem.id !== modelData.id) && Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
+                            readonly property string itemSummary: String((isRunningItem && !isWatched && modelData.activitySummary) || modelData.summary || "")
+                            readonly property bool hasSummary: itemSummary.trim().length > 0
                             objectName: "botItem_" + (modelData.id || "")
                             Layout.fillWidth: true
                             implicitHeight: itemCol.implicitHeight + 28
@@ -1131,7 +1196,11 @@ Item {
                                         }
 
                                         Label {
-                                            text: root.agentDisplayName(modelData.agentKind) + "  " + (modelData.branch || root.shortPath(modelData.cwd || ""))
+                                            text: root.agentDisplayName(modelData.agentKind)
+                                                  + (modelData.round > 1 ? " · 第 " + modelData.round + " 轮" : "")
+                                                  + "  " + (modelData.branch || root.shortPath(modelData.cwd || ""))
+                                                  + (modelData.diffAdditions != null || modelData.diffDeletions != null
+                                                     ? "  +" + (modelData.diffAdditions || 0) + " / -" + (modelData.diffDeletions || 0) : "")
                                             color: Theme.inkMuted
                                             font.family: "monospace"
                                             font.pixelSize: Theme.caption
@@ -1189,6 +1258,22 @@ Item {
                                     }
                                 }
 
+                                Label {
+                                    objectName: "botItemTime_" + modelData.id
+                                    text: Workbench.creationTime(modelData.createdAt, isWatched)
+                                    visible: text.length > 0
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                }
+                                ActionButton {
+                                    objectName: "botOrigin_" + modelData.id
+                                    visible: Boolean(modelData.sessionId || modelData.runtimeId)
+                                    text: "查看原会话与 Diff"
+                                    compact: true
+                                    enabled: root.controller && root.controller.bridgeReady
+                                    onClicked: itemPreview.showItem(modelData)
+                                }
+
                                 Rectangle {
                                     visible: hasPrompt
                                     Layout.fillWidth: true
@@ -1218,9 +1303,26 @@ Item {
                                     }
                                 }
 
+                                ActionButton {
+                                    id: activityToggle
+                                    readonly property var lines: modelData && modelData.activityLog || []
+                                    property bool expanded: false
+                                    visible: lines.length > 0
+                                    text: (expanded ? "▾ " : "▸ ") + "任务活动"
+                                    onClicked: expanded = !expanded
+                                }
+                                Label {
+                                    visible: activityToggle.visible && activityToggle.expanded
+                                    text: Array.prototype.join.call(activityToggle.lines, "\n")
+                                    textFormat: Text.PlainText
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
                                 Label {
                                     visible: hasSummary && !hasPrompt
-                                    text: String(modelData.summary || "")
+                                    text: itemSummary
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.label
                                     wrapMode: Text.WordWrap
@@ -1232,7 +1334,7 @@ Item {
 
                     // External unwatched sessions
                     ColumnLayout {
-                        visible: root.unwatchedExternalSessions.length > 0
+                        visible: root.filteredExternalSessions.length > 0
                         Layout.fillWidth: true
                         Layout.topMargin: 6
                         spacing: 8
@@ -1245,7 +1347,7 @@ Item {
                         }
 
                         Repeater {
-                            model: root.unwatchedExternalSessions
+                            model: root.filteredExternalSessions
                             delegate: Rectangle {
                                 required property var modelData
                                 objectName: "extSession_" + (modelData.runtimeId || "")
@@ -1329,7 +1431,8 @@ Item {
                                     text: (modelData.title || "") + "  " + (modelData.summary || "已结项")
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.caption
-                                    elide: Text.ElideRight
+                                    wrapMode: Text.Wrap
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                 }
                             }
@@ -1624,6 +1727,78 @@ Item {
                         confirmResetPopup.close()
                         root.controller.resetBotSession()
                     }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: itemPreview
+        objectName: "botItemPreview"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min((parent ? parent.width : 800) - 40, 680)
+        height: Math.min((parent ? parent.height : 640) - 40, 560)
+        padding: 20
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -14; margin: 14
+            cornerRadius: Theme.radiusLg; floatsOverModal: true
+        }
+        property int generation: 0
+        property string botId: ""
+        property string itemId: ""
+        property string sessionId: ""
+        property string content: ""
+        function showItem(item) {
+            ++generation
+            botId = root.liveBotId
+            itemId = item.id
+            sessionId = item.sessionId || ""
+            content = "正在读取原会话…"
+            open()
+            root.controller.readBotItemPreview(itemId, generation)
+        }
+        onClosed: { ++generation; content = ""; itemId = ""; sessionId = "" }
+        Connections {
+            target: root.controller
+            function onHostBotChanged() {
+                if (itemPreview.visible && (itemPreview.botId !== root.liveBotId || !root.dispatchItems.some(
+                    it => it.id === itemPreview.itemId && (it.sessionId || "") === itemPreview.sessionId))) itemPreview.close()
+            }
+            function onBotItemPreviewReady(generation, itemId, preview) {
+                if (itemPreview.generation !== generation || itemPreview.itemId !== itemId || itemPreview.botId !== root.liveBotId) return
+                if (itemPreview.sessionId && preview.sessionId !== itemPreview.sessionId) {
+                    itemPreview.content = "原会话暂不可用"
+                    return
+                }
+                const messages = (preview.messages || []).map(m => (m.role === "user" ? "用户" : "助手") + "\n" + m.text)
+                itemPreview.content = (itemPreview.sessionId || preview.sessionId || "") + "\n\n"
+                    + (messages.join("\n\n") || "暂无可预览的会话消息")
+                    + "\n\n最近一次已记录的 Diff（预览）\n" + (preview.diff || "暂无可用的 Diff")
+            }
+        }
+        contentItem: ColumnLayout {
+            spacing: 12
+            RowLayout {
+                Label { text: "原会话 · 近期消息与 Diff"; color: Theme.ink; font.pixelSize: Theme.title; Layout.fillWidth: true }
+                ActionButton { text: "关闭"; compact: true; onClicked: itemPreview.close() }
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                contentWidth: availableWidth
+                clip: true
+                TextArea {
+                    text: itemPreview.content
+                    textFormat: TextEdit.PlainText
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.Wrap
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    background: null
                 }
             }
         }
@@ -2609,12 +2784,62 @@ Item {
                     }
                 }
 
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: root.supportedThinkingLevels.length > 0
+                    spacing: 6
+
+                    Label {
+                        text: "思考深度"
+                        color: Theme.ink
+                        font.pixelSize: Theme.label
+                        font.weight: Font.Medium
+                    }
+
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Repeater {
+                            model: root.supportedThinkingLevels
+                            delegate: AbstractButton {
+                                required property string modelData
+                                readonly property bool selected: root.liveThinkingLevel === modelData
+                                objectName: "botThinkingBtn_" + modelData
+                                Accessible.name: root.thinkingLabel(modelData) + " (" + modelData + ")"
+                                ToolTip.text: modelData
+                                ToolTip.visible: hovered
+                                implicitHeight: 30
+                                implicitWidth: Theme.capsuleWidth(30, thinkLbl.implicitWidth, false, false, 0, 0)
+                                padding: 0
+                                hoverEnabled: true
+                                enabled: root.supportedThinkingLevels.length > 1 && !root.busyWrite && root.loadedRevision >= 0
+                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData })
+                                background: Rectangle {
+                                    radius: 15
+                                    color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    border.width: 1
+                                    border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
+                                }
+                                contentItem: Label {
+                                    id: thinkLbl
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: root.thinkingLabel(modelData)
+                                    color: parent.selected ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: parent.selected ? Font.DemiBold : Font.Normal
+                                }
+                            }
+                        }
+                    }
+                }
+
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 10
 
                     Label {
-                        text: "思考深度"
+                        text: "交付决策"
                         color: Theme.ink
                         font.pixelSize: Theme.label
                         font.weight: Font.Medium
@@ -2626,20 +2851,20 @@ Item {
                         spacing: 6
                         Repeater {
                             model: [
-                                { id: "low", label: "敏捷" },
-                                { id: "medium", label: "均衡" },
-                                { id: "high", label: "深入" }
+                                { id: "manual", label: "人工决策" },
+                                { id: "smart", label: "智能托管" },
+                                { id: "full", label: "全程托管" }
                             ]
                             delegate: AbstractButton {
                                 required property var modelData
-                                readonly property bool selected: root.liveThinkingLevel === modelData.id
-                                objectName: "botThinkingBtn_" + modelData.id
+                                readonly property bool selected: root.liveDecisionMode === modelData.id
+                                objectName: "botDecisionBtn_" + modelData.id
                                 implicitHeight: 30
-                                implicitWidth: Theme.capsuleWidth(30, thinkLbl.implicitWidth, false, false, 0, 0)
+                                implicitWidth: Theme.capsuleWidth(30, decisionLbl.implicitWidth, false, false, 0, 0)
                                 padding: 0
                                 hoverEnabled: true
-                                enabled: !root.busyWrite && root.loadedRevision >= 0
-                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData.id })
+                                enabled: !root.busyWrite && root.loadedRevision >= 0 && (modelData.id === "manual" || root.liveProjectDirs.length > 0)
+                                onClicked: if (!selected) root.savePatch({ decisionMode: modelData.id })
                                 background: Rectangle {
                                     radius: 15
                                     color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
@@ -2647,7 +2872,7 @@ Item {
                                     border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
                                 }
                                 contentItem: Label {
-                                    id: thinkLbl
+                                    id: decisionLbl
                                     horizontalAlignment: Text.AlignHCenter
                                     verticalAlignment: Text.AlignVCenter
                                     text: modelData.label
@@ -2659,6 +2884,13 @@ Item {
                         }
                     }
                 }
+                Label {
+                    Layout.fillWidth: true
+                    text: (root.liveProjectDirs.length ? "" : "请先绑定项目仓库。") + "人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。 在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
+                }
             }
 
             Rectangle {
@@ -2666,6 +2898,63 @@ Item {
                 height: 1
                 color: Theme.hairline
                 opacity: 0.65
+            }
+
+            ColumnLayout {
+                objectName: "botCodexWorkerPermissions"
+                Layout.fillWidth: true
+                visible: root.workerPermissionSettings.length > 0
+                spacing: 8
+                Label {
+                    text: "Codex 子会话权限"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.Medium
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: "新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
+                }
+                Repeater {
+                    model: root.workerPermissionSettings
+                    delegate: RowLayout {
+                        id: permissionRow
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            text: permissionRow.modelData.label
+                            color: Theme.ink
+                            font.pixelSize: Theme.caption
+                            wrapMode: Text.WordWrap
+                        }
+                        ComboBox {
+                            objectName: "botCodexPermission-" + permissionRow.modelData.id
+                            Layout.preferredWidth: 200
+                            Accessible.name: permissionRow.modelData.label
+                            enabled: !root.busyWrite && root.loadedRevision >= 0 && !permissionRow.modelData.disabledReason
+                            model: permissionRow.modelData.options
+                            textRole: "label"
+                            valueRole: "value"
+                            currentIndex: {
+                                const options = permissionRow.modelData.options
+                                for (let i = 0; i < options.length; ++i) {
+                                    if (options[i].value === permissionRow.modelData.currentValue) return i
+                                }
+                                return -1
+                            }
+                            ToolTip.visible: hovered && ToolTip.text.length > 0
+                            ToolTip.text: permissionRow.modelData.disabledReason || (currentIndex >= 0 ? model[currentIndex].description || "" : "")
+                            onActivated: function(index) {
+                                root.saveWorkerPermission(permissionRow.modelData.id, model[index].value)
+                            }
+                        }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.hairline; opacity: 0.65 }
             }
 
             RowLayout {

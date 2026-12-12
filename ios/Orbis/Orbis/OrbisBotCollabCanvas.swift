@@ -418,7 +418,10 @@ struct OrbisBotCollabCanvasSheet: View {
                 }
             }
 
-            if let detail = node.summary ?? node.activitySummary, !detail.isEmpty {
+            BotActivityLog(lines: node.activityLog).id(node.nodeId)
+
+            let currentActivity = node.status == "running" ? node.activitySummary : nil
+            if let detail = currentActivity ?? node.summary ?? node.activitySummary, !detail.isEmpty {
                 Text(detail)
                     .font(.orbisCaption())
                     .foregroundStyle(palette.secondary)

@@ -309,6 +309,13 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     });
     expect(byDefault.group.repoPath).toBe(apiDir);
 
+    // The scope is per bot. A legacy folder edit must not transfer full delegation.
+    const grant = await fleet.configure({ botId: projectBotId, expectedRevision: (await fleet.read(projectBotId)).revision, decisionMode: "full" });
+    expect(grant.snapshot.decisionMode).toBe("full");
+    const peers = await fleet.read("default");
+    expect(peers.decisionMode).toBe("manual");
+    expect(peers.bots?.find(b => b.id === projectBotId)?.decisionMode).toBe("full");
+
     // 6. Dynamically reconfiguring projectDirs updates scope & summary
     const reconfigured = await fleet.configure({
       botId: projectBotId,
@@ -317,7 +324,41 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     });
     expect(reconfigured.status).toBe("applied");
     expect(reconfigured.snapshot.projectDirs).toEqual([webDir]);
+    expect(reconfigured.snapshot.decisionMode).toBe("manual");
     expect(reconfigured.snapshot.specialty).toBe("web-app");
+
+    const edit = { botId: projectBotId, expectedRevision: reconfigured.snapshot.revision };
+    const before = reconfigured.snapshot;
+    const notDir = join(rootDir, "not-a-directory");
+    await writeFile(notDir, "not a directory");
+    for (const bad of [notDir, join(rootDir, "missing"), ":drives:", "relative", ""]) {
+      expect((await fleet.configure({ ...edit, projectDirs: [webDir, bad] })).status).toBe("error");
+    }
+    expect((await projMgr.configure({ projectDirs: [] }, { actor: "bot" })).status).toBe("error");
+    expect((await projMgr.configure({ worktreeRoot: otherSecretDir }, { actor: "bot" })).status).toBe("error");
+    expect((await fleet.read(projectBotId)).projectDirs).toEqual([webDir]);
+    const added = await fleet.configure({ ...edit, projectDirs: [webDir, otherSecretDir, otherSecretDir] });
+    expect(added.status).toBe("applied");
+    expect(added.snapshot).toMatchObject({
+      projectDirs: [webDir, otherSecretDir], worktreeRoot: before.worktreeRoot,
+      name: before.name, memory: before.memory, soul: before.soul,
+    });
+    expect(added.snapshot.deskDigest?.externalSessions.map(s => s.runtimeId)).toEqual(["claude:other"]);
+    expect((await fleet.configure({ ...edit, projectDirs: [apiDir] })).status).toBe("conflict");
+    expect((await fleet.read("default")).projectDirs).toEqual([]);
+    fleet.dispose();
+    const restored = new BotFleetManager(stateDir);
+    expect((await restored.read(projectBotId)).projectDirs).toEqual([webDir, otherSecretDir]);
+    restored.dispose();
+  });
+
+  it("does not let two concurrent folder additions overwrite each other at the same revision", async () => {
+    const root = await makeTempDir();
+    const fleet = new BotFleetManager(join(root, "state"));
+    const { revision } = await fleet.read();
+    const results = await Promise.all([root, join(root, "state")].map(dir =>
+      fleet.configure({ botId: "default", expectedRevision: revision, projectDirs: [dir] })));
+    expect(results.map(r => r.status).sort()).toEqual(["applied", "conflict"]);
 
     fleet.dispose();
   });

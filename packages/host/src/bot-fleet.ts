@@ -213,6 +213,7 @@ export class BotFleetManager {
       modelLabel: snap.modelLabel ?? null,
       modelReady: snap.modelReady,
       thinkingLevel: snap.thinkingLevel,
+      decisionMode: snap.decisionMode,
       allowApprovalDelegation: snap.allowApprovalDelegation,
       runningCount: snap.runningCount,
       needsYouCount: snap.needsYouCount,
@@ -359,26 +360,28 @@ export class BotFleetManager {
       avatarId,
       ...(initialSoul ? { initialSoul } : {}),
     });
+    // Do not register a partially configured bot when the requested model rejects a level.
+    const configured = await manager.configure({
+      name: requestedName,
+      avatarColor,
+      avatarId,
+      ...(initialSoul ? { soul: initialSoul } : {}),
+      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
+      allowApprovalDelegation:
+        input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
+      ...(projectDirs.length > 0 ? { projectDirs } : {}),
+    }, { defaultThinkingLevel: tpl?.defaultThinkingLevel ?? "medium" });
+    if (configured.status === "error") {
+      manager.dispose();
+      return { ...configured, snapshot: await this.read(ORBIS_DEFAULT_BOT_ID) };
+    }
     if (this.#callbacks) {
       manager.attachHost(this.#wrapCallbacks(botId, this.#callbacks));
     }
     this.#managers.set(botId, manager);
     this.#registry.bots.push({ id: botId, createdAt: Date.now(), avatarColor, avatarId });
     await writeAtomicJson(this.#registryPath, this.#registry);
-
-    await manager.ensureHome();
-    await manager.configure({
-      name: requestedName,
-      avatarColor,
-      avatarId,
-      ...(initialSoul ? { soul: initialSoul } : {}),
-      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
-      thinkingLevel: input.thinkingLevel ?? tpl?.defaultThinkingLevel ?? "medium",
-      allowApprovalDelegation:
-        input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
-      ...(projectDirs.length > 0 ? { projectDirs } : {}),
-    });
-
     await this.#callbacks?.ensureForemanOnline?.(botId).catch(() => null);
     const snapshot = await this.read(botId);
     this.#emit(snapshot);
@@ -431,10 +434,11 @@ export class BotFleetManager {
 
   async configure(
     patch: Parameters<BotManager["configure"]>[0] & { botId?: string },
+    options?: Parameters<BotManager["configure"]>[1],
   ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
     const { botId, ...rest } = patch;
     const manager = await this.getManager(botId);
-    const res = await manager.configure(rest);
+    const res = await manager.configure(rest, options);
     const enriched = await this.enrichSnapshot(res.snapshot);
     if (res.status === "applied") this.#emit(enriched);
     return { ...res, snapshot: enriched };
@@ -523,6 +527,10 @@ export class BotFleetManager {
     return false;
   }
 
+  observeWorkerActivity(...args: Parameters<BotManager["observeWorkerActivity"]>) {
+    for (const manager of this.#managers.values()) manager.observeWorkerActivity(...args);
+  }
+
   async observeRuntimeUpdate(
     update: Parameters<BotManager["observeRuntimeUpdate"]>[0],
   ): Promise<void> {
@@ -577,7 +585,7 @@ export class BotFleetManager {
         await targetManager.ensureHome();
         const cfg = await targetManager.readIdentityConfig();
         await targetManager.coreEngine.setThinkingLevel(cfg.thinkingLevel);
-        const res = await targetManager.coreEngine.prompt(
+        const res = await targetManager.promptFromBackground(
           `[来自协作 Bot「${senderId}」的委派请求]\n${delegatedPrompt}`,
         );
         if (!res.ok) {
@@ -669,6 +677,7 @@ export class BotFleetManager {
     const botRootDirs = new Set<string>([join(this.#stateDir, "bot"), this.#botsDir]);
     return {
       ...callbacks,
+      deliverySessions: callbacks.listSessions,
       listSessions: async () => {
         const [sessions, peerTargets, allTargets] = await Promise.all([
           callbacks.listSessions(),

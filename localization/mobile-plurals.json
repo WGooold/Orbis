@@ -48,5 +48,7 @@
   "还有 {0} 个文件": "{0} more file",
   "审查打回上限 {0} 轮": "Max {0} rework round",
   "{0} 个阵型草案待启动": "{0} formation draft ready",
-  "共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动": "{0} collaboration node in 0-token preview; open canvas to swap models or start now"
+  "共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动": "{0} collaboration node in 0-token preview; open canvas to swap models or start now",
+  "{0} 个协作组": "{0} group",
+  "{0} 项任务": "{0} task"
 }

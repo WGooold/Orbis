@@ -58,6 +58,7 @@ internal fun parseBotCollabGroups(arr: JsonArray?): List<BotCollabGroupUi> = arr
             branch = n["branch"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             cwd = n["cwd"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             round = n["round"]?.jsonPrimitive?.intOrNull ?: 1,
+            activityLog = parseBotActivity(n),
             activitySummary = n["activitySummary"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             summary = n["summary"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             diffAdditions = n["diffAdditions"]?.jsonPrimitive?.intOrNull,
@@ -591,7 +592,9 @@ internal fun OrbisBotCollabCanvasDialog(
                     }
                 }
 
-                val detail = selectedNode.summary ?: selectedNode.activitySummary
+                BotActivityLog(selectedNode.nodeId, selectedNode.activityLog, palette.muted)
+                val detail = if (selectedNode.status == "running") selectedNode.activitySummary ?: selectedNode.summary
+                    else selectedNode.summary ?: selectedNode.activitySummary
                 if (!detail.isNullOrBlank()) {
                     Text(
                         detail,

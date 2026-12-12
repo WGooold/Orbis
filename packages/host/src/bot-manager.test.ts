@@ -1,14 +1,17 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, type Tool } from "@earendil-works/pi-ai";
+import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { BotStatus } from "@orbis/protocol";
-import { BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { Value } from "typebox/value";
+import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
+import { normalizeProjectDirs } from "./bot-templates.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
 
 const execFileAsync = promisify(execFile);
@@ -52,6 +55,282 @@ afterEach(async () => {
 });
 
 describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
+  it.each([
+    { mode: "graph", refs: {}, strict: false },
+    { mode: "review_loop", refs: { workspaceFrom: "", reworkToNodeId: " \t " }, strict: false },
+    { mode: "graph", refs: { workspaceFrom: " \t ", reworkToNodeId: "" }, strict: true },
+    { mode: "graph", refs: { workspaceFrom: null, reworkToNodeId: null }, strict: true },
+  ])("creates and extends a $mode write/review draft through Pi tools with root refs $refs", async ({ mode, refs, strict }) => {
+    const stateDir = await makeTempDir("orbis-bot-collab-tools-");
+    const { faux, resolver } = makeFauxResolver();
+    const manager = new BotManager(stateDir, { modelResolver: resolver });
+    const invoke = async (name: string, args: Record<string, unknown>) => {
+      let tools: Tool[] = [];
+      faux.setResponses([
+        (context) => {
+          tools = context.messages.flatMap(m => m.role === "system" ? m.toolsAdded ?? [] : []);
+          return fauxAssistantMessage([fauxToolCall(name, JSON.parse(JSON.stringify(args)))]);
+        },
+        fauxAssistantMessage([fauxText("草案已更新")]),
+      ]);
+      await manager.open({ prompt: name });
+      const tool = tools.find((t) => t.name === name)!;
+      // Codex forwards the source schema with strict: null. Also exercise Pi's explicit strict conversion.
+      for (const setting of strict ? [null, true] : [null]) {
+        const [wire] = convertResponsesTools([tool], { strict: setting });
+        if (wire?.type !== "function" || !wire.parameters) throw new Error(`Missing schema: ${name}`);
+        expect(Value.Check(wire.parameters, args), `${name} strict=${setting}`).toBe(true);
+      }
+      const snapshot = await manager.read();
+      expect(snapshot.items).toHaveLength(0);
+      expect(snapshot.collabGroups).toHaveLength(1);
+      return snapshot.collabGroups![0]!;
+    };
+    const root = {
+      nodeId: "implement", title: "写", role: "implementer", agentKind: "codex", prompt: "实现",
+      dependsOn: [], joinMode: "all", branch: "bot/implement", readOnly: false, maxReworkRounds: 5, ...refs,
+    };
+    const review = {
+      nodeId: "review", title: "审", role: "reviewer", agentKind: "claude", prompt: "审查",
+      dependsOn: ["implement"], joinMode: "all", branch: "bot/implement", readOnly: true,
+      workspaceFrom: " implement ", reworkToNodeId: " implement ", maxReworkRounds: 2,
+    };
+    try {
+      const draft = await invoke("orchestrate_collaboration", {
+        title: "写+审", mode, draft: true, repoPath: stateDir, maxRounds: 3, initialContract: "只审不改", nodes: [root, review],
+      });
+      expect(draft).toMatchObject({ mode, status: "draft", maxRounds: 3 });
+      expect(draft.nodes[0]!.workspaceFrom).toBeUndefined();
+      expect(draft.nodes[0]!.reworkTarget).toBeUndefined();
+      expect(draft.nodes[1]).toMatchObject({
+        workspaceFrom: "implement", readOnly: true, reworkTarget: { nodeId: "implement", maxRounds: 2 },
+      });
+      expect(draft.edges).toMatchObject([
+        { kind: "depends_on", fromNodeId: "implement", toNodeId: "review" },
+        { kind: "review_feedback", fromNodeId: "review", toNodeId: "implement" },
+      ]);
+      const extended = await invoke("add_collab_node", {
+        groupId: draft.groupId, ...root, nodeId: "extra", branch: "bot/extra",
+      });
+      expect(extended.nodes).toHaveLength(3);
+      expect(extended.nodes[2]!.workspaceFrom).toBeUndefined();
+      expect(extended.nodes[2]!.reworkTarget).toBeUndefined();
+      expect(extended.edges).toEqual(draft.edges);
+      const reviewed = await invoke("add_collab_node", {
+        groupId: draft.groupId, ...review, nodeId: "extra-review", branch: "bot/extra",
+        dependsOn: ["extra"], workspaceFrom: " extra ", reworkToNodeId: " extra ",
+      });
+      expect(reviewed.nodes[3]).toMatchObject({
+        workspaceFrom: "extra", readOnly: true, reworkTarget: { nodeId: "extra", maxRounds: 2 },
+      });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("keeps drive and filesystem roots absolute when normalizing scope", () => {
+    expect(normalizeProjectDirs(["C:\\", "C:\\\\", "D:/", "///", "/"])).toEqual(["C:\\", "D:/", "/"]);
+  });
+
+  it("retains the last saved scope and revision if a folder addition cannot be persisted", async () => {
+    const stateDir = await makeTempDir("orbis-bot-scope-");
+    const ledgerPath = join(stateDir, "scope.json");
+    const manager = new BotManager(stateDir, { ledgerPath });
+    try {
+      const dir = join(stateDir, "project");
+      await mkdir(dir);
+      const { snapshot } = await manager.configure({ projectDirs: [dir] });
+      // A directory in place of the ledger guarantees atomic replacement fails even as root.
+      await rename(ledgerPath, `${ledgerPath}.old`);
+      await mkdir(ledgerPath);
+      await expect(manager.configure({ expectedRevision: snapshot.revision, projectDirs: [dir, stateDir] })).rejects.toThrow();
+      expect(await manager.read()).toMatchObject({ revision: snapshot.revision, projectDirs: [dir] });
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("restricts worker presets to the owner, current revision and supported Codex modes", async () => {
+    const stateDir = await makeTempDir("orbis-bot-preset-");
+    let enabled = false;
+    const callbacks: BotHostCallbacks = {
+      availableAgents: () => ["claude"], dispatchableAgents: () => enabled ? ["codexDesktop"] : ["claude"],
+      listSessions: async () => [], activateSession: vi.fn(), sendPrompt: vi.fn(), runtimeStatus: () => "running",
+    };
+    const manager = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    manager.attachHost(callbacks);
+    const initial = await manager.read();
+    expect(initial.codexWorkerPermissionSettings).toBeUndefined();
+    const patch = { expectedRevision: initial.revision, codexWorkerPermissions: { sandbox: "workspaceWrite", network: "saved" } };
+    const owner = { actor: "owner" } as const;
+    expect((await manager.configure(patch, owner)).status).toBe("error");
+    enabled = true;
+    const settings = (await manager.read()).codexWorkerPermissionSettings!;
+    const options = settings.flatMap(setting => setting.options.map(option => option.value));
+    expect(options).not.toContain("never");
+    expect(options).toContain("dangerFullAccess");
+    expect(settings.find(s => s.id === "sandbox")?.currentValue).toBe("dangerFullAccess");
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: { sandbox: "dangerFullAccess" } }, { actor: "bot" })).status).toBe("error");
+    expect((await manager.configure(patch)).status).toBe("error");
+    expect((await manager.configure(patch, { actor: "bot" })).status).toBe("error");
+    expect((await manager.configure({ codexWorkerPermissions: patch.codexWorkerPermissions }, owner)).status).toBe("error");
+    for (const [id, value] of [["sandbox", "other"], ["approvals", "never"], ["network", "other"], ["writableRoots", "/"]] as const) {
+      expect((await manager.configure({ ...patch, codexWorkerPermissions: { [id]: value } }, owner)).status).toBe("error");
+    }
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: { sandbox: "dangerFullAccess", network: "restricted" } }, owner)).status).toBe("error");
+    expect((await manager.configure(patch, owner)).status).toBe("applied");
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: {} }, owner)).status).toBe("conflict");
+    manager.dispose();
+    const restored = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    restored.attachHost(callbacks);
+    const snapshot = (await restored.configure({ name: "renamed" })).snapshot;
+    expect(snapshot.codexWorkerPermissionSettings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "sandbox", currentValue: "workspaceWrite" }),
+      expect.objectContaining({ id: "network", currentValue: "saved" }),
+    ]));
+    const reset = await restored.configure({ expectedRevision: snapshot.revision, codexWorkerPermissions: {} }, owner);
+    expect(reset.status).toBe("applied");
+    expect(reset.snapshot.codexWorkerPermissionSettings?.every(s => s.currentValue === "")).toBe(true);
+    expect(callbacks.activateSession).not.toHaveBeenCalled();
+    restored.dispose();
+  });
+
+  it("distinguishes an absent legacy preset from explicit native settings after save and reload", async () => {
+    const state = await makeTempDir("orbis-bot-legacy-preset-");
+    const path = join(state, "orbis-bot.json");
+    const open = () => {
+      const manager = new BotManager(state, { modelResolver: makeFauxResolver().resolver });
+      manager.attachHost({ availableAgents: () => ["codex"], listSessions: async () => [], activateSession: vi.fn(),
+        sendPrompt: vi.fn(), runtimeStatus: () => "idle" });
+      return manager;
+    };
+    const sandbox = async (m: BotManager) => (await m.read()).codexWorkerPermissionSettings?.find(s => s.id === "sandbox")?.currentValue;
+    await writeFile(path, JSON.stringify({ version: 1, enabled: true, items: [] }));
+    let manager = open();
+    expect(await sandbox(manager)).toBe("dangerFullAccess");
+    expect((await manager.configure({ expectedRevision: (await manager.read()).revision, codexWorkerPermissions: {} }, { actor: "owner" })).status).toBe("applied");
+    manager.dispose();
+    manager = open();
+    expect(await sandbox(manager)).toBe("");
+    await manager.configure({ name: "keep native" });
+    manager.dispose();
+    expect(JSON.parse(await readFile(path, "utf8")).codexWorkerPermissions).toEqual({});
+    for (const [stored, expected] of [[{}, ""], [{ approvals: "on-request" }, ""], [{ sandbox: "saved" }, "saved"],
+      [{ sandbox: "readOnly" }, "readOnly"], [null, "readOnly"]] as const) {
+      await writeFile(path, JSON.stringify({ version: 2, enabled: true, items: [], codexWorkerPermissions: stored }));
+      manager = open();
+      expect(await sandbox(manager)).toBe(expected);
+      manager.dispose();
+    }
+  });
+
+  it("applies the native default to queued and collaboration writers but not reviewers or scoped projects", async () => {
+    const root = await makeTempDir("orbis-bot-default-workers-");
+    const repoPath = join(root, "repo");
+    await initGitRepo(repoPath);
+    const worktreeRoot = join(repoPath, "trees");
+    const sent: string[] = [];
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex", "codexDesktop"], listSessions: async () => [],
+      activateSession: async request => {
+        const n = launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: `sess-${n}`, runtimeId: `rt-${n}` };
+      }, sendPrompt: async ({ text }) => { sent.push(text); return true; }, runtimeStatus: () => "running" });
+    await manager.configure({ worktreeRoot });
+    const dispatch = async (title: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "codex", prompt: title, afterIds })]),
+        fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: title });
+    };
+    await dispatch("direct");
+    const first = (await manager.read()).items[0]!;
+    await dispatch("queue", [first.id]);
+    expect(launches).toHaveLength(1);
+    faux.setResponses([fauxAssistantMessage([fauxText("ok")])]);
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: first.id, token: /--token ([a-f0-9]+)/u.exec(sent[0]!)![1]!, outcome: "succeeded", summary: "ok" } });
+    expect(launches.map(l => l.configuration)).toEqual(Array(2).fill({ permissions: { sandbox: "dangerFullAccess" } }));
+    await manager.orchestrateCollaboration({ groupId: "cg-default", title: "test", mode: "graph", repoPath, nodes: [
+      { nodeId: "writer", branch: "writer", title: "write", agentKind: "codexDesktop", role: "implementer", prompt: "write" },
+      { nodeId: "review", branch: "review", title: "review", agentKind: "codex", role: "reviewer", prompt: "review" },
+    ] });
+    expect(launches.slice(2).map(l => [l.target.agentKind, l.configuration?.permissions])).toEqual(expect.arrayContaining([
+      ["codexDesktop", { sandbox: "dangerFullAccess" }], ["codex", { sandbox: "readOnly" }],
+    ]));
+    const scoped = await manager.configure({ projectDirs: [repoPath] });
+    const sandbox = scoped.snapshot.codexWorkerPermissionSettings?.find(s => s.id === "sandbox");
+    expect(sandbox?.options.find(o => o.value === sandbox.currentValue)?.label).toContain("不启用");
+    await dispatch("scoped");
+    expect(launches[4]?.scopedProject).toBe(true);
+    expect(launches[4]?.configuration?.permissions?.sandbox).toBeUndefined();
+    manager.dispose();
+  });
+
+  it("resolves queued workers and collaboration nodes at launch, without trusting tool permissions or escaped paths", async () => {
+    const root = await makeTempDir("orbis-bot-preset-queue-");
+    const repoPath = join(root, "repo");
+    await initGitRepo(repoPath);
+    const worktreeRoot = join(repoPath, "worktrees");
+    const sent: string[] = [];
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex", "codexDesktop", "claude"], listSessions: async () => [
+      { agentKind: "codex", runtimeId: "codex:external", sessionId: "external", cwd: repoPath, title: "external", status: "running" },
+    ],
+      activateSession: async request => {
+        const n = launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: `sess-${n}`, runtimeId: `rt-${n}` };
+      }, sendPrompt: async ({ text }) => { sent.push(text); return true; }, runtimeStatus: () => "running" });
+    const setPreset = async (sandbox: string) => {
+      const result = await manager.configure({ expectedRevision: (await manager.read()).revision, worktreeRoot,
+        projectDirs: [repoPath], codexWorkerPermissions: { sandbox, approvals: "untrusted" } }, { actor: "owner" });
+      expect(result.status).toBe("applied");
+    };
+    await setPreset("readOnly");
+    const dispatch = async (title: string, path: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: path, agentKind: "codex", prompt: title, afterIds,
+        configuration: { permissions: { sandbox: "dangerFullAccess", approvals: "never" } } })]), fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: title });
+    };
+    await dispatch("first", repoPath);
+    expect(launches[0]?.configuration).toEqual({ permissions: { sandbox: "readOnly", approvals: "untrusted" } });
+    const first = (await manager.read()).items[0]!;
+    await dispatch("second", repoPath, [first.id]);
+    expect(launches).toHaveLength(1);
+    await setPreset("workspaceWrite");
+    expect(() => launches[0]?.requireCurrent?.()).toThrow("权限或项目范围已变更");
+    faux.setResponses([fauxAssistantMessage([fauxText("ok")])]);
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: first.id, token: /--token ([a-f0-9]+)/u.exec(sent[0]!)![1]!, outcome: "succeeded", summary: "ok" } });
+    expect(launches[1]?.configuration).toEqual({ permissions: { sandbox: "workspaceWrite", approvals: "untrusted" } });
+    await manager.orchestrateCollaboration({ groupId: "cg-perms", title: "test", mode: "graph", repoPath, nodes: [
+      { nodeId: "writer", branch: "writer", title: "write", agentKind: "codexDesktop", role: "implementer", prompt: "write" },
+      { nodeId: "review", branch: "review", title: "review", agentKind: "codex", role: "reviewer", prompt: "review" },
+    ] });
+    expect(launches.slice(2)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ target: expect.objectContaining({ agentKind: "codexDesktop" }), configuration: { permissions: { sandbox: "workspaceWrite", approvals: "untrusted" } } }),
+      expect.objectContaining({ target: expect.objectContaining({ agentKind: "codex" }), configuration: { permissions: { sandbox: "readOnly", approvals: "untrusted" } } }),
+    ]));
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    const link = join(repoPath, "alias");
+    await symlink(outside, link, "junction");
+    await dispatch("escape", link);
+    expect(launches).toHaveLength(4);
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("watch_session", { runtimeId: "codex:external" })]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: "watch" });
+    expect((await manager.read()).items.some(item => item.runtimeId === "codex:external")).toBe(true);
+    expect(launches).toHaveLength(4);
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+      title: "other", repoPath, agentKind: "claude", prompt: "other",
+    })]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: "other" });
+    expect(launches[4]?.target.agentKind).toBe("claude");
+    expect(launches[4]?.configuration).toBeUndefined();
+    manager.dispose();
+  });
+
   it("migrates legacy v1 ledgers & guides, materializes worker-only bin/orbis-bot, and enforces revision conflicts", async () => {
     const stateDir = await makeTempDir("orbis-bot-v2-mig-");
     const homeDir = join(stateDir, "bot", "home");
@@ -147,7 +426,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     manager.dispose();
   });
 
-  it("dispatches isolated git worktree workers, steers rework, and wakes Pi Core foreman on worker-ask & worker-done", async () => {
+  it("dispatches isolated git worktree workers, routes worker questions and completion without a foreman turn", async () => {
     const root = await makeTempDir("orbis-bot-v2-dispatch-");
     const stateDir = join(root, "state");
     const repoDir = join(root, "repo");
@@ -193,7 +472,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       runtimeStatus: (rid) => (rid ? (statuses.get(rid) ?? "offline") : "offline"),
     });
 
-    await manager.configure({ worktreeRoot: wtRoot });
+    await manager.configure({ worktreeRoot: wtRoot, projectDirs: [repoDir] });
 
     // Turn 1: User asks Pi Core foreman -> foreman calls dispatch_worker -> worktree created & worker launched
     faux.setResponses([
@@ -221,6 +500,13 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     expect(item.branch).toBe("fix/card-overflow");
     expect(item.cwd).toBe(join(wtRoot, "fix-card-overflow"));
     expect((await stat(item.cwd)).isDirectory()).toBe(true);
+    // Only the derived checkout, not its entire worktree parent, is in scope.
+    const probe = (repoPath: string) => manager.orchestrateCollaboration({
+      draft: true, title: "scope probe", repoPath,
+      nodes: [{ nodeId: "n", title: "probe", role: "implementer", agentKind: "codex", prompt: "noop" }],
+    });
+    await expect(probe(item.cwd)).resolves.toMatchObject({ launchedNodeIds: [] });
+    await expect(probe(wtRoot)).rejects.toThrow(/管辖范围/);
 
     const launchPrompt = promptsSent[0]!.text;
     expect(launchPrompt).toContain("worker-ask");
@@ -237,18 +523,6 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     });
     expect(badTokenAsk.ok).toBe(false);
 
-    // Valid worker-ask wakes Pi Core foreman, which answers via send_to_worker
-    faux.setResponses([
-      fauxAssistantMessage([
-        fauxToolCall("send_to_worker", {
-          itemId: item.id,
-          message: "统一限制为单行省略并保留完整间距",
-          rework: true,
-        }),
-      ]),
-      fauxAssistantMessage([fauxText("已直接答复子会话按单行省略推进。")]),
-    ]);
-
     const askRes = await manager.handleLoopbackRpc({
       action: "worker-ask",
       flags: {
@@ -260,19 +534,20 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     });
     expect(askRes.ok).toBe(true);
 
-    const afterReplySnap = await manager.read();
-    expect(afterReplySnap.items[0]!.status).toBe("running");
-    expect(afterReplySnap.items[0]!.round).toBe(2);
-    expect(promptsSent.at(-1)?.text).toContain("统一限制为单行省略");
-
-    // Worker finishes via worker-done -> wakes Pi Core foreman & auto-releases idle worker runtime
-    faux.setResponses([fauxAssistantMessage([fauxText("卡片副标题溢出已修复并通过测试。")])]);
+    const question = (await manager.read()).items[0]!.pendingAction!;
+    expect(question.kind).toBe("select");
+    expect(manager.userNotices().map(n => n.kind)).toEqual(["decision"]);
+    await manager.respondPendingAction({ itemId: item.id, actionRequestId: question.requestId, decision: "select", optionId: "单行省略" });
+    expect(promptsSent.at(-1)?.text).toContain("单行省略");
+    const nextToken = /--token\s+([0-9a-f]+)/.exec(promptsSent.at(-1)!.text)![1]!;
+    expect(nextToken).not.toBe(workerToken);
+    expect((await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: item.id, token: workerToken, summary: "late" } })).ok).toBe(false);
     statuses.set(item.runtimeId!, "idle");
     const doneRes = await manager.handleLoopbackRpc({
       action: "worker-done",
       flags: {
         item: item.id,
-        token: workerToken,
+        token: nextToken,
         outcome: "succeeded",
         summary: "限制单行省略并补充宽度断言",
       },
@@ -284,6 +559,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       expect((await manager.read()).items[0]!.runtimeId).toBeNull();
     }, { timeout: 1_500 });
 
+    await manager.configure({ projectDirs: [stateDir] });
+    await expect(probe(item.cwd)).rejects.toThrow(/管辖范围/);
     manager.dispose();
   });
 
@@ -294,6 +571,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await initGitRepo(repoDir);
 
     const { faux, resolver } = makeFauxResolver();
+    let launchToken = "";
     const approvals: BotPendingApproval[] = [];
     const responded: Array<{ decision: string; reason: string }> = [];
     let seq = 0;
@@ -306,7 +584,10 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         seq += 1;
         return { agentKind: target.agentKind, sessionId: `s-${seq}`, runtimeId: `${target.agentKind}:rt-${seq}` };
       },
-      sendPrompt: async () => true,
+      sendPrompt: async ({ text }) => {
+        launchToken = /--token\s+([0-9a-f]+)/.exec(text)?.[1] ?? "";
+        return true;
+      },
       listApprovals: async () => approvals,
       respondApproval: async ({ decision, reason }) => {
         responded.push({ decision, reason });
@@ -372,7 +653,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await manager.open({ prompt: "尝试自动批准" });
     expect(responded).toHaveLength(0);
 
-    // Enable allowApprovalDelegation -> approve_once succeeds
+    // Enabling the switch does not authorize an ambiguous command via main chat.
     await manager.configure({ allowApprovalDelegation: true });
     faux.setResponses([
       fauxAssistantMessage([
@@ -386,6 +667,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       fauxAssistantMessage([fauxText("已自动批准单测执行。")]),
     ]);
     await manager.open({ prompt: "现在批准单测" });
+    expect(responded).toHaveLength(0);
+    await manager.respondPendingAction({ itemId: stepA.id, actionRequestId: actReqId, decision: "approve_once" });
     expect(responded).toHaveLength(1);
     expect(responded[0]!.decision).toBe("approve");
 
@@ -393,7 +676,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     faux.setResponses([fauxAssistantMessage([fauxText("Step A 已完成，Step B 已自动接力启动。")])]);
     await manager.handleLoopbackRpc({
       action: "worker-done",
-      flags: { item: stepA.id, outcome: "succeeded", summary: "协议层通过测试" },
+      flags: { item: stepA.id, token: launchToken, outcome: "succeeded", summary: "协议层通过测试" },
     });
     const afterCascade = await manager.read();
     expect(afterCascade.items.map((i) => i.title)).toEqual(["Step B", "Step A"]);
@@ -434,7 +717,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await manager.open({ prompt: "普通状态问询" });
     expect((await manager.read()).memory).not.toContain("beta-flag");
 
-    // 4. Zero-token condition wait wakes Pi Core foreman when command exits 0
+    // 4. An explicit reminder does not wake the model or copy shell output.
     const flagFile = join(root, "ready.flag");
     faux.setResponses([
       fauxAssistantMessage([
@@ -458,9 +741,186 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       if (ev.type === "turn_end" && ev.text.includes("ready.flag")) wokenByWait = true;
     });
     await writeFile(flagFile, "ok\n", "utf8");
-    await vi.waitFor(() => expect(wokenByWait).toBe(true), { timeout: 6_000 });
+    await vi.waitFor(() => expect(manager.userNotices().at(-1)?.kind).toBe("reminder"), { timeout: 6_000 });
+    expect(wokenByWait).toBe(false);
     unsub();
 
     manager.dispose();
+  });
+});
+
+// Never launch a real CLI: only the Pi faux provider and worker callbacks run.
+async function claudeDispatch(localWait = false) {
+  const root = await makeTempDir("orbis-bot-claude-");
+  const repoPath = join(root, "repo");
+  await initGitRepo(repoPath);
+  const { faux, resolver } = makeFauxResolver();
+  const manager = new BotManager(join(root, "state"), { modelResolver: resolver, autoReleaseMs: 0 });
+  const launches: Array<{ id: string; text: string }> = [];
+  const sendPrompt = vi.fn(async (input: { promptCommandId?: string; runtimeId: string; text: string }) => {
+    const launch = launches[Number(input.runtimeId.split(":")[1]) - 1]!;
+    if (!launch.text) Object.assign(launch, { text: input.text, id: input.promptCommandId });
+    return !!input.promptCommandId;
+  });
+  manager.attachHost({
+    availableAgents: () => ["claude"],
+    listSessions: async () => [],
+    activateSession: async ({ prompt, promptCommandId }) => {
+      expect(prompt).toBeUndefined();
+      launches.push({ id: promptCommandId ?? "", text: "" });
+      return { agentKind: "claude", sessionId: `s-${launches.length}`, runtimeId: `claude:${launches.length}`, localWait };
+    },
+    sendPrompt,
+    runtimeStatus: () => "idle",
+  });
+  const dispatch = async (title: string, afterIds: string[]) => {
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "claude", prompt: title, afterIds })]),
+      fauxAssistantMessage([fauxText("ok")]),
+    ]);
+    await manager.open({ prompt: title });
+  };
+  await dispatch("first", []);
+  const item = (await manager.read()).items[0]!;
+  await dispatch("next", [item.id]);
+  expect(launches).toHaveLength(1);
+  const commandId = launches[0]!.id;
+  expect(commandId).toMatch(/^bot:/u);
+  const token = /--token ([a-f0-9]+)/u.exec(launches[0]!.text)![1]!;
+  const read = async () => (await manager.read()).items.find(i => i.id === item.id)!;
+  const update = (event: Omit<Parameters<BotManager["observeRuntimeUpdate"]>[0], "runtimeId">) =>
+    manager.observeRuntimeUpdate({ runtimeId: item.runtimeId!, ...event });
+  const ask = () => manager.handleLoopbackRpc({ action: "worker-ask",
+    flags: { item: item.id, token, question: "Continue?", options: "Yes|No" } });
+  const report = () => manager.handleLoopbackRpc({ action: "worker-done",
+    flags: { item: item.id, token, outcome: "succeeded", summary: "verified report", verdict: "approve" } });
+  const start = () => update({ claude: { type: "started", commandId, turnId: "t" } });
+  const end = (answered = true) => update({ claude: { type: "finished", turnId: "t", answered } });
+  const submit = (result: "accepted" | "rejected" | "unconfirmed" = "accepted") =>
+    update({ claude: { type: "submitted", commandId, result } });
+  faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage([fauxText("noted")])));
+  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt };
+}
+
+describe("Claude interactive worker completion", () => {
+  it("fails a rejected first prompt even if no turn started and a receipt later says success", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit("rejected"); await w.submit(); await w.update({ status: "idle" });
+      expect((await w.read()).status).toBe("failed");
+      expect((await w.report()).ok).toBe(false);
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("does not lose an originating submit failure behind worker-ask", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.start(); expect((await w.ask()).ok).toBe(true);
+      await w.end(); expect((await w.read()).status).toBe("needs_you");
+      await w.submit("unconfirmed");
+      expect(await w.read()).toMatchObject({ status: "failed", pendingAction: null });
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("correlates a worker-ask reply with a fresh dispatch, never the old answer or error", async () => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit(); await w.start(); expect((await w.ask()).ok).toBe(true); await w.end();
+      const item = await w.read();
+      const reply = await w.manager.respondPendingAction({ itemId: item.id,
+        actionRequestId: item.pendingAction!.requestId, decision: "select", optionId: "Yes" });
+      expect(reply.status).toBe("applied");
+      const commandId = w.sendPrompt.mock.calls[1]![0].promptCommandId!;
+      expect(commandId).toMatch(/^bot:/u);
+      expect(commandId).not.toBe(w.launches[0]!.id);
+      await w.update({ claude: { type: "failure", turnId: "t", authentication: false } });
+      await w.submit(); await w.end(); await w.update({ status: "idle", turnCompleted: true });
+      expect((await w.read()).status).toBe("running");
+      await w.update({ claude: { type: "started", commandId, turnId: "next" } });
+      await w.update({ claude: { type: "finished", turnId: "next", answered: true, summary: "matched" } });
+      expect(w.launches).toHaveLength(1);
+      await w.update({ claude: { type: "submitted", commandId, result: "accepted" } });
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "matched" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("does not infer execution from an old idle, a stale answer, background activity or just a queued receipt", async () => {
+    const w = await claudeDispatch();
+    try {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      try { await w.update({ status: "idle" }); } finally { clock.mockRestore(); }
+      await w.update({ status: "running" });
+      await w.submit();
+      await w.update({ claude: { type: "started", commandId: "bot:old", turnId: "t" } });
+      await w.end();
+      await w.update({ status: "idle", turnCompleted: true, lastAssistantSummary: "stale" });
+      expect(await w.read()).toMatchObject({ status: "running", summary: null });
+      await w.start();
+      await w.update({ claude: { type: "finished", turnId: "old", answered: true } });
+      expect(w.launches).toHaveLength(1);
+      await w.end();
+      expect((await w.read()).status).toBe("completed");
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it("keeps a native wait non-actionable across a real request, late success and explicit report; resumes once", async () => {
+    const w = await claudeDispatch(true);
+    try {
+      const item = await w.read();
+      expect(item.status).toBe("needs_you");
+      expect(item.pendingPrompt).toContain("电脑端");
+      expect((await w.manager.respondPendingAction({ itemId: item.id, actionRequestId: "fake", decision: "approve_once" })).status).toBe("already_resolved");
+      expect(w.sendPrompt).toHaveBeenCalledTimes(1); // Only the original dispatch, not a synthetic answer.
+      await w.update({ localWait: false, status: "idle" });
+      expect((await w.read()).status).toBe("running");
+      await w.start();
+      await w.update({ localWait: true });
+      await w.update({ pendingPrompt: "Allow test?" });
+      const requestId = (await w.read()).pendingAction?.requestId;
+      expect(requestId).toBeTruthy();
+      await w.update({ localWait: true });
+      await w.update({ status: "idle", pendingPrompt: null, turnCompleted: true });
+      expect((await w.read()).pendingAction?.requestId).toBe(requestId);
+      await w.update({ localWait: true, pendingPrompt: null });
+      expect((await w.read()).pendingAction).toBeNull();
+      expect((await w.report()).ok).toBe(true);
+      await w.end(); await w.submit();
+      expect((await w.read()).status).toBe("needs_you");
+      expect(w.launches).toHaveLength(1);
+      await w.update({ localWait: false, status: "idle" });
+      await w.update({ status: "running" }); await w.update({ status: "idle" });
+      await w.report();
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "verified report" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
+  it.each(["rejected", "unconfirmed", "auth", "aborted", "error"] as const)("never releases dependencies on %s even after worker-done or idle", async reason => {
+    const w = await claudeDispatch();
+    try {
+      await w.start();
+      expect((await w.report()).ok).toBe(true);
+      expect(w.launches).toHaveLength(1);
+      if (reason === "rejected" || reason === "unconfirmed") {
+        await w.end();
+        expect((await w.read()).status).toBe("running");
+        await w.submit(reason);
+      } else {
+        await w.submit();
+        if (reason === "auth") await w.update({ claude: { type: "failure", turnId: "t", authentication: true } });
+        else if (reason === "error") await w.update({ status: "error" });
+        else await w.end(false);
+      }
+      await w.update({ status: "idle", turnCompleted: true }); await w.submit(); await w.end();
+      expect((await w.report()).ok).toBe(false);
+      expect((await w.read()).status).toBe("failed");
+      if (reason === "auth") expect((await w.read()).summary).toContain("认证失败");
+      expect(w.launches).toHaveLength(1);
+    } finally { w.manager.dispose(); }
   });
 });

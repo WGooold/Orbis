@@ -1,4 +1,4 @@
-import type { RuntimePermissions, RuntimeSlashCommand } from "@orbis/protocol";
+import type { RuntimePermissions, RuntimeSlashCommand, SessionConfigurationCatalog } from "@orbis/protocol";
 import { object } from "./codex-interactions.js";
 
 /** SC85: confirm the selected next-turn setting from Codex's saved settings.
@@ -36,6 +36,33 @@ export const CODEX_PERMISSION_COMMANDS: readonly RuntimeSlashCommand[] = [
     { value: "auto_review", label: "自动审查", description: "由 Codex 自动审查风险并决定是否允许。" },
   ] } },
 ];
+
+export function codexPermissionSettings(values: Record<string, string>): SessionConfigurationCatalog["permissions"] {
+  return CODEX_PERMISSION_COMMANDS.map(command => ({ id: command.name, label: command.description ?? command.name,
+    ...(values[command.name] === undefined ? {} : { currentValue: values[command.name] }),
+    options: (command.argument?.options ?? []).map(item => ({ ...item })) }));
+}
+
+/** Only an absent preference uses the product default. An explicit {} is the
+ * original "follow native" choice. Never derive an approval policy from sandbox. */
+export const DEFAULT_CODEX_WORKER_PERMISSIONS = { sandbox: "dangerFullAccess" } as const;
+export const SAVED_CODEX_PERMISSION = "saved";
+export function codexWorkerPermissionSettings(values: Record<string, string> = DEFAULT_CODEX_WORKER_PERMISSIONS, scopedProject = false): SessionConfigurationCatalog["permissions"] {
+  return codexPermissionSettings(values).map(setting => ({ ...setting, currentValue: setting.currentValue ?? "",
+    options: [
+      { value: "", label: "跟随原生默认" },
+      { value: SAVED_CODEX_PERMISSION, label: "沿用同目录新建设置", description: "仅使用此后端、供应商和工作目录已保存的选项；没有记录时跟随原生默认。" },
+      ...setting.options.filter(option => option.value !== "never").map(option =>
+        option.value === "dangerFullAccess" ? { ...option, label: scopedProject ? "完全访问（受项目限制，不启用）" : "完全访问（默认预设）" } : option),
+    ],
+  }));
+}
+
+export function validCodexWorkerPermissions(values: Record<string, string>, allowSaved: boolean): boolean {
+  const settings = codexWorkerPermissionSettings({});
+  return Object.entries(values).every(([id, value]) => value !== "" && (allowSaved || value !== SAVED_CODEX_PERMISSION)
+    && settings.some(setting => setting.id === id && setting.options.some(option => option.value === value)));
+}
 
 /** Change one setting at a time; retain unprojected filesystem restrictions when changing network. */
 export function codexPermissionUpdate(name: string, value: string, settings: unknown): Record<string, unknown> {

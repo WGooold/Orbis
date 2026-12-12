@@ -419,6 +419,73 @@ fun parseSharedWorkspaceRoots(raw: JsonObject): List<SharedWorkspaceRootUi> {
     }
 }
 
+// The request ID and the listing are a single state transition under HostConnection's
+// writer lock. A timeout, newer navigation or duplicate receipt can only win once.
+internal fun RemoteState.expireSharedWorkspaceList(requestId: String): RemoteState {
+    if (requestId != sharedWorkspaceListReqId) return this
+    return copy(
+        sharedWorkspaceListReqId = null,
+        listedWorkspacePath = null,
+        sharedWorkspaceLoading = false,
+        sharedWorkspaceLoadingMore = false,
+        sharedWorkspaceError = if (sharedWorkspaceEntries.isEmpty()) L10n.tr("请求响应较慢，点击重试") else sharedWorkspaceError,
+    )
+}
+
+internal fun RemoteState.finishSharedWorkspaceList(message: JsonObject): RemoteState {
+    val id = (message["requestId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    if (id.isNullOrEmpty() || id != sharedWorkspaceListReqId) return this
+    val listedPath = (message["path"] as? JsonPrimitive)?.contentOrNull
+    val path = listedPath ?: sharedWorkspaceCurrentPath
+    val parent = (message["parentPath"] as? JsonPrimitive)?.contentOrNull
+    val offset = (message["offset"] as? JsonPrimitive)?.intOrNull ?: 0
+    if ((message["ok"] as? JsonPrimitive)?.booleanOrNull != true) {
+        val failed = copy(
+            sharedWorkspaceListReqId = null,
+            listedWorkspacePath = null,
+            sharedWorkspaceLoading = false,
+            sharedWorkspaceLoadingMore = false,
+            sharedWorkspaceError = (message["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("目录不可读"),
+        )
+        return if (offset > 0) failed else failed.copy(
+            sharedWorkspaceCurrentPath = path.ifEmpty { sharedWorkspaceCurrentPath },
+            sharedWorkspaceParentPath = parent,
+            sharedWorkspaceEntries = emptyList(),
+            sharedWorkspaceTruncated = false,
+            sharedWorkspaceTotalEntries = null,
+        )
+    }
+    val entries = parseSharedWorkspaceEntries(message)
+    val query = (message["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+    val truncated = (message["truncated"] as? JsonPrimitive)?.booleanOrNull ?: false
+    val total = (message["totalEntries"] as? JsonPrimitive)?.intOrNull
+    val merged = if (offset > 0 && path == sharedWorkspaceCurrentPath) {
+        val seen = sharedWorkspaceEntries.mapTo(HashSet()) { it.path }
+        sharedWorkspaceEntries + entries.filter { seen.add(it.path) }
+    } else entries
+    val cache = if (query.isEmpty() && path.isNotEmpty()) {
+        val map = LinkedHashMap(sharedWorkspaceDirectoryCache)
+        val key = sharedWorkspaceDirCacheKey(path)
+        map.remove(key)
+        map[key] = SharedWorkspaceDirectorySnapshot(path, parent, merged, truncated, total)
+        while (map.size > 24) map.remove(map.keys.first())
+        map
+    } else sharedWorkspaceDirectoryCache
+    return copy(
+        sharedWorkspaceListReqId = null,
+        listedWorkspacePath = listedPath,
+        sharedWorkspaceCurrentPath = path,
+        sharedWorkspaceParentPath = parent,
+        sharedWorkspaceEntries = merged,
+        sharedWorkspaceTruncated = truncated,
+        sharedWorkspaceTotalEntries = total,
+        sharedWorkspaceDirectoryCache = cache,
+        sharedWorkspaceLoading = false,
+        sharedWorkspaceLoadingMore = false,
+        sharedWorkspaceError = null,
+    )
+}
+
 fun parseSharedWorkspaceEntries(raw: JsonObject): List<SharedWorkspaceEntryUi> {
     val arr = raw["entries"] as? JsonArray ?: return emptyList()
     return arr.mapNotNull { elem ->
@@ -702,6 +769,10 @@ fun SharedWorkspaceSheetContent(
     parentPath: String? = null,
     sessionCwd: String = "",
     sessionCwds: List<String> = emptyList(),
+    botRuntimeId: String? = null,
+    botFolderTarget: BotFolderTarget? = null,
+    botFolderSave: BotFolderSave? = null,
+    onAddBotFolder: (BotFolderSave) -> Boolean = { false },
     loading: Boolean,
     loadingMore: Boolean = false,
     appliedSearchQuery: String = "",
@@ -772,7 +843,11 @@ fun SharedWorkspaceSheetContent(
     var hasUnreadReply by remember { mutableStateOf(false) }
     var wasWorking by remember { mutableStateOf(isAgentWorking) }
     var lastMessageCount by remember { mutableIntStateOf(messageCount) }
-    var lastObservedSessionCwd by remember { mutableStateOf(sessionCwd.trim()) }
+    // Binding the first project changes sessionCwd but must not navigate away from the listing.
+    val workspaceOwner = botRuntimeId ?: sessionCwd.trim()
+    var lastWorkspaceOwner by remember { mutableStateOf(workspaceOwner) }
+    var folderToAdd by remember(hostId, botRuntimeId, currentPath) { mutableStateOf<BotFolderSave?>(null) }
+    var submittedFolderId by remember(hostId, botRuntimeId) { mutableStateOf<String?>(null) }
 
     val canWriteCurrentDirectory = currentPath.isNotBlank() && currentPath != SHARED_WORKSPACE_DRIVES_PATH
     val isCurrentPathFavorited = currentPath.isNotBlank() && currentPath in favoritePaths
@@ -781,6 +856,32 @@ fun SharedWorkspaceSheetContent(
         lastToastText = message
         feedbackToast = message
         toastNonce++
+    }
+
+    folderToAdd?.let { save ->
+        NeumorphDialog(
+            onDismissRequest = { folderToAdd = null },
+            title = { Text(L10n.tr("添加到此 Bot 的负责目录")) },
+            text = { Text(save.confirmation) },
+            dismissButton = { NeumorphTextButton(L10n.tr("取消"), { folderToAdd = null }) },
+            confirmButton = {
+                NeumorphTextButton(L10n.tr("确认添加"), onClick = {
+                    folderToAdd = null
+                    if (save.target == botFolderTarget && onAddBotFolder(save)) {
+                        submittedFolderId = save.id
+                        showToast(L10n.tr("正在保存负责目录…"))
+                    } else {
+                        showToast(L10n.tr("Bot 或目录已变化，请重新确认"))
+                    }
+                }, modifier = Modifier.testTag("workspace-confirm-bot-folder"))
+            },
+        )
+    }
+    LaunchedEffect(botFolderSave, submittedFolderId) {
+        if (botFolderSave != null && botFolderSave.id == submittedFolderId && botFolderSave.feedback != null) {
+            submittedFolderId = null
+            showToast(botFolderSave.feedback)
+        }
     }
 
     fun toggleFavorite(path: String, displayName: String = sharedWorkspaceFolderDisplayName(path)) {
@@ -915,10 +1016,11 @@ fun SharedWorkspaceSheetContent(
         }
     }
 
-    LaunchedEffect(sessionCwd) {
+    LaunchedEffect(workspaceOwner) {
+        if (workspaceOwner == lastWorkspaceOwner) return@LaunchedEffect
+        lastWorkspaceOwner = workspaceOwner
         val next = sessionCwd.trim()
-        if (next.isNotEmpty() && next != lastObservedSessionCwd) {
-            lastObservedSessionCwd = next
+        if (next.isNotEmpty()) {
             onClosePreview()
             onClearHighlight()
             onListDirectory(next)
@@ -1809,8 +1911,8 @@ fun SharedWorkspaceSheetContent(
                         Box {
                             NeumorphIconButton(
                                 onClick = { uploadMenuOpen = true },
-                                icon = Icons.Rounded.Upload,
-                                contentDescription = L10n.tr("上传到当前目录"),
+                                icon = if (botRuntimeId == null) Icons.Rounded.Upload else OrbisSymbols.MoreHoriz,
+                                contentDescription = if (botRuntimeId == null) L10n.tr("上传到当前目录") else L10n.tr("目录操作"),
                                 tint = accent,
                                 enabled = !mutating,
                                 compact = true,
@@ -1819,6 +1921,10 @@ fun SharedWorkspaceSheetContent(
                                 expanded = uploadMenuOpen,
                                 onDismissRequest = { uploadMenuOpen = false },
                             ) {
+                                BotFolderMenuItem(botFolderTarget, currentPath) {
+                                    uploadMenuOpen = false
+                                    folderToAdd = it
+                                }
                                 NeumorphMenuItem(
                                     text = { Text(L10n.tr("上传照片")) },
                                     onClick = {
@@ -2219,6 +2325,8 @@ fun SharedWorkspaceSheetContent(
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
+                                                botFolderTarget = botFolderTarget,
+                                                onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
                                                 onInsertReference = {
                                                     onInsertReference(entry.path)
@@ -2268,6 +2376,8 @@ fun SharedWorkspaceSheetContent(
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
+                                                botFolderTarget = botFolderTarget,
+                                                onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
                                                 onInsertReference = {
                                                     onInsertReference(entry.path)
@@ -2346,6 +2456,17 @@ private fun sharedEntrySubtitle(entry: SharedWorkspaceEntryUi): String {
 }
 
 @Composable
+private fun BotFolderMenuItem(target: BotFolderTarget?, path: String, onChoose: (BotFolderSave) -> Unit) {
+    if (target == null) return
+    val reason = target.disabledReason(path)
+    NeumorphMenuItem(
+        text = { Text(reason ?: L10n.tr("添加到此 Bot 的负责目录"), Modifier.testTag("workspace-assign-bot-folder")) },
+        enabled = reason == null,
+        onClick = { onChoose(BotFolderSave(target, path)) },
+    )
+}
+
+@Composable
 private fun SharedWorkspaceGridCard(
     entry: SharedWorkspaceEntryUi,
     canRename: Boolean,
@@ -2354,6 +2475,8 @@ private fun SharedWorkspaceGridCard(
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    botFolderTarget: BotFolderTarget?,
+    onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
     onInsertReference: () -> Unit,
     onStartRename: () -> Unit,
@@ -2456,6 +2579,10 @@ private fun SharedWorkspaceGridCard(
                     },
                 )
             } else {
+                BotFolderMenuItem(botFolderTarget, entry.path) {
+                    menuOpen = false
+                    onChooseBotFolder(it)
+                }
                 NeumorphMenuItem(
                     text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
                     onClick = {
@@ -2493,6 +2620,8 @@ private fun SharedWorkspaceListRow(
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    botFolderTarget: BotFolderTarget?,
+    onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
     onInsertReference: () -> Unit,
     onStartRename: () -> Unit,
@@ -2618,6 +2747,10 @@ private fun SharedWorkspaceListRow(
                     },
                 )
             } else {
+                BotFolderMenuItem(botFolderTarget, entry.path) {
+                    menuOpen = false
+                    onChooseBotFolder(it)
+                }
                 NeumorphMenuItem(
                     text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
                     onClick = {

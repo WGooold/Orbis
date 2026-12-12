@@ -22,10 +22,11 @@
  * Codex reasoning 的原生 itemId 可能跨回合复用；Orbis 用 turnId 和 itemId
  * 生成条目与消息 ID。其余项目仍直接使用原生 ID。
  */
+import { isReadOperation } from "./bot-background-events.js";
 import { agentPowerShellScript } from "./agent-command.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { open, readdir, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -85,7 +86,7 @@ import { CODEX_STARTUP_ARGS, prepareCodexWorkspace, codexWorkspaceTrustKey } fro
 import { localHostname } from "./sessions.js";
 import { codexDecline, object, prepareCodexInteraction, type CodexInteraction } from "./codex-interactions.js";
 import { CodexAsyncInputs, codexAsyncQuestionText, codexQuestionReplyText } from "./codex-async-input.js";
-import { CODEX_PERMISSION_COMMANDS, codexErrorMessage, codexPermissionSelectionMatches, codexPermissionUpdate, codexPermissions } from "./codex-permissions.js";
+import { CODEX_PERMISSION_COMMANDS, codexPermissionSettings, codexErrorMessage, codexPermissionSelectionMatches, codexPermissionUpdate, codexPermissions } from "./codex-permissions.js";
 import { codexPermissionManagement } from "./permission-management.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { CodexClientRefreshCoordinator, FileCodexRefreshJournal, type CodexRefreshResult } from "./codex-client-refresh.js";
@@ -1369,6 +1370,25 @@ export class CodexRuntime implements AgentBackend {
     return this.#started;
   }
 
+  delegableRead(runtimeId: string, requestId: string) {
+    const pending = this.#approvals.get(requestId);
+    if (!pending || pending.submitted || this.runtimeIdFor(pending.threadId) !== runtimeId ||
+        pending.serverRequest.method !== "item/commandExecution/requestApproval") return undefined;
+    // Never infer authority from the human-facing preview, reason or a worker label.
+    const params = object(pending.serverRequest.params);
+    const request = pending.interaction.request;
+    if (request.kind !== "select" || request.expiresAt <= Date.now() ||
+        params.threadId !== pending.threadId || typeof params.cwd !== "string" || !isReadOperation(params.command) ||
+        Object.keys(params).some(k => params[k] != null && ![
+          "threadId", "turnId", "itemId", "approvalId", "command", "cwd", "reason", "availableDecisions", "commandActions",
+        ].includes(k))) return undefined;
+    const decisions = params.availableDecisions;
+    if (decisions != null && !Array.isArray(decisions)) return undefined;
+    const index = Array.isArray(decisions) ? decisions.indexOf("accept") : 0;
+    if (index < 0 || request.options[index]?.label !== "允许一次") return undefined;
+    return { operation: params.command, cwd: params.cwd, once: String(index) };
+  }
+
   /** 裸 `codex` 与 `codex:<threadId>` 都归本后端。 */
   ownsRuntime(runtimeId: string): boolean {
     return runtimeId === this.runtimeId || runtimeId.startsWith(`${this.runtimeId}:`);
@@ -1447,9 +1467,7 @@ export class CodexRuntime implements AgentBackend {
       ...(cache.byId.get(item.value)?.defaultReasoningEffort === undefined ? {} : { defaultThinking: cache.byId.get(item.value)!.defaultReasoningEffort! }) }));
     return { binding, defaults: { ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }), permissions: permissionValues }, models,
-      permissions: CODEX_PERMISSION_COMMANDS.map(command => ({ id: command.name, label: command.description ?? command.name,
-        ...(permissionValues[command.name] === undefined ? {} : { currentValue: permissionValues[command.name]! }),
-        options: (command.argument?.options ?? []).map(item => ({ ...item })) })) };
+      permissions: codexPermissionSettings(permissionValues) };
   }
 
   #configurationStart(selection: SessionConfigurationValues): Record<string, unknown> {
@@ -1473,12 +1491,15 @@ export class CodexRuntime implements AgentBackend {
       throw new Error("Codex 返回的启动配置与所选值不一致，首句未发送");
   }
 
-  async #configureLaunch(id: string, selection: SessionConfigurationValues, initial: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async #configureLaunch(id: string, selection: SessionConfigurationValues, initial: Record<string, unknown>, preserveNativeSandbox = false): Promise<Record<string, unknown>> {
     try { this.#confirmConfiguration(selection, initial); return initial; } catch { /* Apply only to the recorded thread. */ }
     const patch: Record<string, unknown> = { ...(selection.model === undefined ? {} : { model: selection.model }),
       ...(selection.thinking === undefined ? {} : { effort: selection.thinking }) };
     let settings = initial;
     for (const [name, value] of Object.entries(selection.permissions ?? {})) {
+      // A Bot full-access request is creation-only. Never retry it as a settings
+      // write, including when an unrelated approval or model setting differs.
+      if (preserveNativeSandbox && name === "sandbox") continue;
       const field = codexPermissionUpdate(name, value, settings);
       Object.assign(patch, field); settings = { ...settings, ...field };
     }
@@ -1756,12 +1777,38 @@ export class CodexRuntime implements AgentBackend {
     context?.requireCurrent?.();
     if (needsTerminalTrust && target.type === "new") await prepareCodexWorkspace(this.#server, target.cwd);
     const method = target.type === "resume" ? "thread/resume" : "thread/start";
-    const selection = context?.configuration;
+    const newWorker = target.type === "new" && context?.deviceId === "host:bot";
+    let selection = context?.configuration;
+    const wantsFull = newWorker && selection?.permissions?.sandbox === "dangerFullAccess";
+    let requestFull = false;
+    let allowedModes: unknown[] | undefined;
+    if (wantsFull) {
+      // Read the same app-server's effective MDM/requirements allowlist before creation.
+      // A failed or unsupported policy read is not consent to unrestricted access.
+      if (!context?.requireRestrictedSandbox) {
+        const response = await this.#server.request("configRequirements/read", {}, 5_000).catch(() => null);
+        const requirements = object(response).requirements;
+        const policy = object(requirements);
+        if (Array.isArray(policy.allowedSandboxModes)) allowedModes = policy.allowedSandboxModes;
+        requestFull = requirements === null || (typeof requirements === "object" && !Array.isArray(requirements)
+          && (policy.allowedSandboxModes == null || allowedModes?.includes("danger-full-access") === true)
+          && policy.network == null);
+      }
+      if (!requestFull) {
+        const permissions = { ...selection?.permissions };
+        delete permissions.sandbox;
+        selection = { ...selection, permissions };
+      }
+    }
     const initial = selection === undefined ? {} : this.#configurationStart(selection);
     const params = target.type === "resume" ? { threadId: target.sessionId }
       : { cwd: target.cwd, ...initial, config: { ...object(initial.config), [codexWorkspaceTrustKey(target.cwd)]: "trusted" } };
     context?.requireCurrent?.();
-    let result = (await this.#requestWriter(method, params, target.type === "resume", context)) as {
+    let result = (await this.#requestWriter(method, params, target.type === "resume", context).catch(error => {
+      if (!requestFull) throw error;
+      // No second thread/start: a lost response is not evidence of non-creation.
+      throw new Error(`Codex 未确认完全访问，首句未发送。请改选受限模式：${describeError(error)}`);
+    })) as {
       thread?: Record<string, unknown>;
       model?: unknown;
       modelProvider?: unknown;
@@ -1775,6 +1822,15 @@ export class CodexRuntime implements AgentBackend {
     if (target.type === "resume" && target.sessionId !== id) throw new ActivationError("session_not_found", "Codex 未恢复请求中的原生会话");
     if (isCodexSubagentSource(threadJson?.source, threadJson?.parentThreadId)) {
       throw new ActivationError("session_not_found", "不属于 Codex 的用户会话");
+    }
+    if (newWorker) {
+      // Reject aliases of existing or passively attached threads *before* any settings write.
+      if ((cwd !== target.cwd && await realpath(cwd) !== await realpath(target.cwd))
+        || this.#threads.has(id) || this.#desktopClientProtected.has(id)
+        || (Array.isArray(threadJson?.turns) && threadJson.turns.length > 0)) {
+        throw new ActivationError("session_not_found", "Codex 未返回指定目录下的新子会话，首句未发送");
+      }
+      context.requireCurrent?.();
     }
     // thread/resume is the first title authority. Some Desktop/app-server builds
     // omit name from that snapshot; make one exact per-thread read before falling
@@ -1795,7 +1851,26 @@ export class CodexRuntime implements AgentBackend {
     // failed configuration can then resume this ID without passive discovery.
     if (desktop && target.type === "new") this.#rememberDesktopThread(id);
     await context?.onCreated?.({ sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode });
-    if (selection !== undefined) result = await this.#configureLaunch(id, selection, object(result));
+    if (newWorker) context.requireCurrent?.();
+    let workerPermissionNotice: string | undefined;
+    const verifyNativeSandbox = wantsFull || (newWorker && context.requireRestrictedSandbox === true && !selection?.permissions?.sandbox);
+    if (verifyNativeSandbox) {
+      // A managed backend may accept thread/start but narrow the sandbox. Keep
+      // the exact native policy, not a reconstructed set of filesystem roots.
+      const native = this.#effectiveSettings.get(id) ?? object(result);
+      const sandbox = codexPermissions(native)?.sandbox;
+      if (sandbox === "readOnly" || sandbox === "workspaceWrite") {
+        if (allowedModes && !allowedModes.includes(sandbox === "readOnly" ? "read-only" : "workspace-write")) {
+          throw new Error("Codex 返回的沙箱不符合管理员要求，首句未发送");
+        }
+        workerPermissionNotice = sandbox === "readOnly" ? "受项目或引擎策略限制，实际只读" : "受项目或引擎策略限制，实际为工作区可写";
+        selection = { ...selection, permissions: { ...selection?.permissions, sandbox } };
+      } else if (!requestFull || sandbox !== "dangerFullAccess") {
+        throw new Error("Codex 未确认符合项目或引擎策略的沙箱，首句未发送");
+      }
+      result = { ...result, ...native };
+    }
+    if (selection !== undefined) result = await this.#configureLaunch(id, selection, object(result), verifyNativeSandbox);
     if (existing !== undefined && !this.#isCurrentReconcile(existing, existingGeneration!)) {
       // A native turn/revert observed while resume was pending owns the newer projection.
       await this.#waitForReconcile(existing);
@@ -1842,8 +1917,14 @@ export class CodexRuntime implements AgentBackend {
       }
       throw error;
     }
+    if (newWorker && selection) {
+      // A native settings notification during hydration can supersede thread/start.
+      context.requireCurrent?.();
+      this.#confirmConfiguration(selection, this.#effectiveSettings.get(id) ?? object(result));
+    }
     this.#options.log?.(`Codex 会话已激活：${id}（cwd=${cwd}）`);
-    return { sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode };
+    return { sessionId: this.#publicSessionId(id), spawnMode: actualSpawnMode,
+      ...(workerPermissionNotice ? { workerPermissionNotice } : {}) };
   }
 
   #activationSpawnMode(requested: SpawnMode | undefined, legacyCodexSpawn: boolean): "tui" | "headless" {

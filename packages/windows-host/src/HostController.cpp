@@ -599,7 +599,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -644,6 +644,7 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
     }
     if (method.startsWith("bot.")) {
         if (method == "bot.read") return { "botRead", "正在读取 Bot 状态" };
+        if (method == "bot.item.preview") return { "botPreview", "正在读取原会话" };
         if (method == "bot.reset") return { "bot", "正在开启新 Bot 对话" };
         return { "bot", "正在保存 Bot 设置" };
     }
@@ -859,6 +860,13 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
         else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
         else if (event == "hostBot") { applyHostBot(line.value("snapshot").toObject()); }
+        else if (event == "botChanged") {
+            // Provider updates carry the default bot. A pinned or secondary bot
+            // needs its own refreshed model and level set, not the default's.
+            const auto snapshot = line.value("snapshot").toObject();
+            if (snapshot.value("botId").toString("default") == m_selectedBotId) applyHostBot(snapshot);
+            else loadBot(m_selectedBotId);
+        }
         else if (event == "status") {
             const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
             m_devices = projected.devices;
@@ -2247,9 +2255,15 @@ void HostController::selectBot(const QString &botId) {
             optimistic = m_hostBot;
             optimistic.insert(QStringLiteral("revision"), 0);
             optimistic.insert(QStringLiteral("items"), QVariantList{});
+            optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
+            optimistic.remove(QStringLiteral("supportedThinkingLevels"));
+            optimistic.remove(QStringLiteral("modelId"));
+            optimistic.insert(QStringLiteral("modelLabel"), matchedSummary.value(QStringLiteral("modelLabel")));
+            optimistic.insert(QStringLiteral("thinkingLevel"), matchedSummary.value(QStringLiteral("thinkingLevel")));
+            optimistic.remove(QStringLiteral("codexWorkerPermissionSettings"));
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
         }
@@ -2275,6 +2289,7 @@ void HostController::selectBot(const QString &botId) {
                 if (matchedSummary.contains(QStringLiteral("needsYouCount"))) optimistic.insert(QStringLiteral("needsYouCount"), matchedSummary.value(QStringLiteral("needsYouCount")));
                 if (matchedSummary.contains(QStringLiteral("isDefault"))) optimistic.insert(QStringLiteral("isDefault"), matchedSummary.value(QStringLiteral("isDefault")));
                 if (matchedSummary.contains(QStringLiteral("specialty"))) optimistic.insert(QStringLiteral("specialty"), matchedSummary.value(QStringLiteral("specialty")));
+                if (matchedSummary.contains(QStringLiteral("decisionMode"))) optimistic.insert(QStringLiteral("decisionMode"), matchedSummary.value(QStringLiteral("decisionMode")));
                 if (matchedSummary.contains(QStringLiteral("allowApprovalDelegation"))) optimistic.insert(QStringLiteral("allowApprovalDelegation"), matchedSummary.value(QStringLiteral("allowApprovalDelegation")));
                 if (matchedSummary.contains(QStringLiteral("projectDirs"))) optimistic.insert(QStringLiteral("projectDirs"), matchedSummary.value(QStringLiteral("projectDirs")));
             }
@@ -2402,6 +2417,14 @@ void HostController::controlBot(const QString &action, const QString &itemId, co
         const auto msg = res.value("message").toString();
         if (!msg.isEmpty()) setMessage(msg);
     });
+}
+void HostController::readBotItemPreview(const QString &itemId, int generation) {
+    const auto botId = m_selectedBotId;
+    const int request = command("bot.item.preview", {{"botId", botId}, {"itemId", itemId}},
+        [this, botId, itemId, generation](const QJsonValue &value) {
+            if (m_selectedBotId == botId) emit botItemPreviewReady(generation, itemId, value.toObject().toVariantMap());
+        });
+    if (request < 0) emit botItemPreviewReady(generation, itemId, {});
 }
 void HostController::openBotPath(const QString &path) {
     const QString trimmed = path.trimmed();

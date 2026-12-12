@@ -201,6 +201,24 @@ export class AgentStateFacts {
     return this.#registry.endScope(this.#scope(session));
   }
 
+  /** Read the current producer facts only. Unknown task inventory isn't evidence of work. */
+  hasKnownWorkerWait(runtimeId: string, sessionId: string | null, turnId?: string): boolean {
+    const session = this.#sessionFor(runtimeId);
+    if (!session) return false;
+    if (sessionId && session.sessionId !== sessionId) return true;
+    if (session.status === "waiting_local_interaction" || session.interactions.size) return true;
+    if (session.fresh.has("delivery")) {
+      for (const entry of session.queue.values()) if (entry.state === "accepted") return true;
+    }
+    for (const phase of [session.activity?.retry, session.activity?.compaction]) {
+      if (phase && phase !== "unavailable" && phase.phase === "running" &&
+          (!turnId || !phase.turnId || turnId === phase.turnId)) return true;
+    }
+    const tasks = session.tasks;
+    return tasks?.availability === "ready" &&
+      tasks.items.some(t => t.status === "pending" || t.status === "running" || t.status === "waiting");
+  }
+
   scopeOf(runtimeId: string): StateScope | undefined {
     const session = this.#sessionFor(runtimeId);
     return session === undefined ? undefined : this.#scope(session);

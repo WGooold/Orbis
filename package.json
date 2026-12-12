@@ -21,8 +21,8 @@
     "load:report": "node scripts/load/report.mjs"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^0.84.4",
-    "@earendil-works/pi-tui": "^0.84.4",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@earendil-works/pi-tui": "^1.10.0",
     "@eslint/js": "^9.39.1",
     "@types/node": "^22.15.0",
     "@types/ws": "^8.18.1",

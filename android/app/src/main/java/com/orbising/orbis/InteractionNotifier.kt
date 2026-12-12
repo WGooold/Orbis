@@ -26,10 +26,11 @@ class InteractionNotifier(private val context: Context) {
         ))
     }
 
-    private fun buildMainPendingIntent(requestCode: Int, openBot: Boolean): PendingIntent {
+    private fun buildMainPendingIntent(requestCode: Int, openBot: Boolean, workbench: Boolean = false): PendingIntent {
         val launchIntent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .apply {
+                if (workbench) putExtra(EXTRA_OPEN_WORKBENCH, true)
                 if (openBot) putExtra(EXTRA_OPEN_BOT, true)
             }
         return PendingIntent.getActivity(
@@ -70,7 +71,7 @@ class InteractionNotifier(private val context: Context) {
             return
         }
         val tag = "bot-needs-you:$itemId:$requestId"
-        val intent = buildMainPendingIntent(tag.hashCode(), openBot = true)
+        val intent = buildMainPendingIntent(tag.hashCode(), openBot = true, workbench = true)
         val notification = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_orbis)
             .setContentTitle(botName)
@@ -82,6 +83,7 @@ class InteractionNotifier(private val context: Context) {
     }
 
     companion object {
+        const val EXTRA_OPEN_WORKBENCH = "com.orbising.orbis.EXTRA_OPEN_WORKBENCH"
         const val EXTRA_OPEN_BOT = "com.orbising.orbis.EXTRA_OPEN_BOT"
         // Stable Android channel ID preserves the user's existing notification settings.
         private const val CHANNEL_ID = "pi_remote_interactions"

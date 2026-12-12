@@ -27,6 +27,51 @@ function online(bridge: ClaudeModsBridge, input: unknown = hello()) {
 }
 
 describe("ClaudeModsBridge", () => {
+  it("keeps native waits separate from configuration, approvals and turn boundaries", () => {
+    const events: RuntimeEvent[] = [];
+    const evidence: unknown[] = [];
+    const bridge = bridgeWith({ onEvent: (_, e) => events.push(e), onWorkerEvidence: (_, e) => evidence.push(e) });
+    const { runtimeId, generation } = online(bridge, hello({ claudeVersion: "2.1.346" }));
+    const send = (event: unknown) => expect(bridge.receiveEvent(runtimeId, generation, event)).toBe("accepted");
+    try {
+      send({ type: "session.activity", status: "waiting", waitingFor: "dialog open" });
+      send({ type: "session.state", state: { model: "sonnet" } });
+      expect(bridge.statusOf(runtimeId)).toBe("waiting_local_interaction");
+      expect(bridge.runtimeMetadata()[0]?.status).toBe("waiting_local_interaction");
+      expect(bridge.receiveEvent(runtimeId, "old", { type: "session.activity", status: "idle" })).toBe("stale");
+      send({ type: "session.activity", status: "idle" });
+      expect(bridge.statusOf(runtimeId)).toBe("idle");
+      expect(bridge.sendCommand(runtimeId, "bot:1", { type: "user_message", text: "work" })).toBe("accepted");
+      send({ type: "turn.start", turnId: "t", workerCommandId: "bot:1" });
+      send({ type: "session.activity", status: "waiting", waitingFor: "permission prompt" });
+      send({ type: "session.activity", status: "idle" });
+      expect(bridge.statusOf(runtimeId)).toBe("running");
+      send({ type: "turn.failure", turnId: "t", authentication: true });
+      send({ type: "turn.complete", turnId: "t", reason: "answer" });
+      send({ type: "command.result", commandId: "bot:1", ok: true, status: "success" });
+      expect(evidence).toEqual([{ type: "started", turnId: "t", commandId: "bot:1" },
+        { type: "failure", turnId: "t", authentication: true }, { type: "finished", turnId: "t", answered: false },
+        { type: "submitted", commandId: "bot:1", result: "accepted" }]);
+      expect(events.some(e => e.type === "interaction.requested")).toBe(false);
+    } finally { bridge.close(); }
+  });
+
+  it("ignores unsupported activity and retires a disconnected worker submit without replay", () => {
+    const evidence: unknown[] = [];
+    const bridge = bridgeWith({ onWorkerEvidence: (_, e) => evidence.push(e) });
+    try {
+      const first = online(bridge);
+      expect(bridge.receiveEvent(first.runtimeId, first.generation, { type: "session.activity", status: "waiting" })).toBe("invalid");
+      expect(bridge.statusOf(first.runtimeId)).toBe("idle");
+      expect(bridge.sendCommand(first.runtimeId, "bot:lost", { type: "user_message", text: "first" })).toBe("accepted");
+      bridge.disconnect(first.runtimeId);
+      const next = online(bridge);
+      expect(bridge.receiveEvent(first.runtimeId, first.generation, { type: "command.result", commandId: "bot:lost", ok: true })).toBe("stale");
+      expect(bridge.poll(next.runtimeId, next.generation)).toMatchObject({ commands: [] });
+      expect(evidence).toEqual([{ type: "submitted", commandId: "bot:lost", result: "unconfirmed" }]);
+    } finally { bridge.close(); }
+  });
+
   // SC87: keep idle effort after a reply, but never retain it across an explicit
   // full snapshot that no longer confirms it. Old plugins still send partial states.
   it.each([false, true])("clears omitted effort only with snapshot capability: %s", capable => {

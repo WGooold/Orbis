@@ -20,7 +20,7 @@ private enum RootTab: String, CaseIterable {
     }
 }
 
-private enum AppPage: Hashable { case chat, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
+private enum AppPage: Hashable { case chat, sessions, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
 
 /// The legacy Hub may still publish for other pages; this wrapper does no page construction.
 struct ContentView: View {
@@ -41,6 +41,8 @@ private struct NavigationRoot: View, Equatable {
     @StateObject private var navigation = OrbisPageStack<AppPage>()
     @State private var homeSelecting = false
     @State private var rootTab: RootTab = .chat
+    @State private var botPage: BotWorkspacePage? = .chat
+    @State private var pendingBotOpen: BotWorkspaceOpen?
     @State private var displayedRoot: RootTab = .chat
     @State private var rootOpacity = 1.0
     @State private var rootOffset: CGFloat = 0
@@ -85,7 +87,7 @@ private struct NavigationRoot: View, Equatable {
         case .chat: return .chat
         case .history: return .history
         case nil: return .root
-        case .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
+        case .sessions, .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
         }
     }
 
@@ -171,7 +173,7 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty && !effectiveBotMode,
+                                        hasHost: !facts.pairings.isEmpty,
                                         edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == .chat && !effectiveBotMode && !facts.pairings.isEmpty && !facts.pairing,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
@@ -219,7 +221,9 @@ private struct NavigationRoot: View, Equatable {
                     switch action {
                     case .pair: push(.pairing)
                     case .reconnect: store.reconnectSelectedHost()
-                    case .settings: selectRoot(.settings); navigation.replace(with: [])
+                    case .settings:
+                        if effectiveBotMode { push(.status) }
+                        else { selectRoot(.settings); navigation.replace(with: []) }
                     case .update: AppUpdateCoordinator.shared.performOneClickUpdate { openURL($0) }
                     case .restoreDraft:
                         LiveActivityCoordinator.shared.cancelQueuedOpen()
@@ -253,37 +257,52 @@ private struct NavigationRoot: View, Equatable {
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             switchRoot(next)
         }
-        .onChange(of: facts.selectedHostId) { _, _ in
+        .onChange(of: facts.selectedHostId) { _, host in
+            botPage = .chat
+            if pendingBotOpen?.hostId != host { pendingBotOpen = nil }
+            resolveBotOpen()
             LiveActivityCoordinator.shared.navigationSelectionChanged()
             store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat)
             store.hostState.setCatalogQuery(directoryState.networkQuery)
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
             overlay.dismissMenu()
         }
+        .onChange(of: facts.botSnapshot?.botId) { _, _ in resolveBotOpen() }
         .onChange(of: persistentDirectory) { _, visible in
             store.hostState.setCatalogVisible((drawerOpen || visible) && scenePhase == .active)
         }
         .onChange(of: facts.pairings) { _, _ in overlay.dismissMenu() }
+        .onChange(of: botPage) { _, next in
+            guard navigation.pages.isEmpty, displayedRoot == .bot else { return }
+            let chatting = next != .workbench && isEmbeddedBotSelection
+            store.setFeedbackPage(downloads: false, chat: chatting)
+            store.setHistoryWindowVisible(scenePhase == .active && chatting)
+        }
         .onChange(of: navigation.pages) { _, pages in
-            let embeddedBotChat = pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            let embeddedBotChat = pages.isEmpty && displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection
             store.setFeedbackPage(downloads: pages.last == .downloads, chat: pages.last == .chat || embeddedBotChat)
             store.setHistoryWindowVisible(scenePhase == .active && (pages.last == .chat || embeddedBotChat))
             overlay.dismissMenu()
             // ADR-0049 §6.8：离开启动页不取消启动，成功后也不把用户拉回。
             if !pages.contains(.chat) && !embeddedBotChat {
                 store.stopFollowingLaunch()
-                if rootTab == .bot, let botRt = activeBotMainRuntime, store.selectedRuntimeId != botRt.runtimeId {
+                if pages.isEmpty && rootTab == .bot, let botRt = activeBotMainRuntime, store.selectedRuntimeId != botRt.runtimeId {
                     store.selectRuntime(botRt.runtimeId)
                 }
             }
         }
-        .onChange(of: effectiveBotMode, initial: true) { wasBotMode, botMode in
+        .onChange(of: effectiveBotMode, initial: true) { _, botMode in
             if botMode {
-                if rootTab == .chat && navigation.pages.isEmpty {
+                if rootTab != .bot {
                     selectRoot(.bot)
                 }
-            } else if (wasBotMode || !showBotTab) && rootTab == .bot {
-                selectRoot(.chat)
+            } else {
+                if navigation.pages.contains(.sessions) {
+                    navigation.replace(with: [])
+                }
+                if rootTab == .bot {
+                    selectRoot(.chat)
+                }
             }
         }
         .onChange(of: drawerOpen) { _, open in
@@ -298,7 +317,7 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: facts.activationRevision) { _, _ in
             setDrawer(false); newSessionOpen = false
             if facts.runtime != nil && !(rootTab == .bot && isEmbeddedBotSelection) {
-                navigation.replace(with: [.chat])
+                navigation.replace(with: navigation.pages.contains(.sessions) ? [.sessions, .chat] : [.chat])
             }
         }
         .onChange(of: facts.selectedRuntimeId) { old, next in
@@ -321,6 +340,7 @@ private struct NavigationRoot: View, Equatable {
             guard store.pairings.contains(where: { $0.hostId == target.hostId }) else { return }
             if effectiveBotMode {
                 store.connect(hostId: target.hostId)
+                routeBotOpen(BotWorkspaceOpen(hostId: target.hostId, runtimeId: target.runtimeId))
                 selectRoot(.bot)
                 navigation.replace(with: [])
             } else {
@@ -339,6 +359,7 @@ private struct NavigationRoot: View, Equatable {
             LiveActivityCoordinator.shared.cancelQueuedOpen()
             store.connect(hostId: target.hostId)
             if effectiveBotMode {
+                routeBotOpen(BotWorkspaceOpen(hostId: target.hostId, sessionId: target.sessionId))
                 selectRoot(.bot)
                 navigation.replace(with: [])
             } else {
@@ -353,7 +374,7 @@ private struct NavigationRoot: View, Equatable {
         }
         .task(id: scenePhase) {
             store.setFeedbackForeground(scenePhase == .active)
-            let embeddedBotChat = navigation.pages.isEmpty && displayedRoot == .bot && isEmbeddedBotSelection
+            let embeddedBotChat = navigation.pages.isEmpty && displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection
             store.setFeedbackPage(downloads: navigation.pages.last == .downloads, chat: navigation.pages.last == .chat || embeddedBotChat)
             store.hostState.setCatalogQuery(directoryState.networkQuery)
             store.hostState.setCatalogVisible((drawerOpen || persistentDirectory) && scenePhase == .active)
@@ -436,7 +457,7 @@ private struct NavigationRoot: View, Equatable {
     }
 
     private var visibleRootTabs: [RootTab] {
-        effectiveBotMode ? [.bot, .providers, .settings] : (showBotTab ? [.chat, .bot, .providers, .settings] : [.chat, .providers, .settings])
+        effectiveBotMode ? [.bot, .providers, .settings] : [.chat, .providers, .settings]
     }
 
     private var activeBotMainRuntime: RuntimeSummary? {
@@ -470,7 +491,7 @@ private struct NavigationRoot: View, Equatable {
                 if !effectiveBotMode {
                     rootContent(.chat) { home }
                 }
-                if showBotTab {
+                if effectiveBotMode {
                     rootContent(.bot) {
                         OrbisBotWorkspaceView(
                             store: store,
@@ -478,16 +499,21 @@ private struct NavigationRoot: View, Equatable {
                             onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
                             onOpenFilePreview: { id in push(.filePreview(id)) },
                             onOpenWorkerItem: { item in openBotWorkerItem(item) },
-                            onOpenDirectRuntime: { rt in openRuntime(rt) }
+                            onOpenDirectRuntime: { rt in openRuntime(rt) },
+                            onOpenDrawer: effectiveBotMode ? { setDrawer(!drawerOpen) } : nil,
+                            showDrawerButton: effectiveBotMode && !persistentDirectory,
+                            page: $botPage
                         )
                     }
                 }
-                rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(primaryHomeTab) }) }
-                rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
+                if !effectiveBotMode {
+                    rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(primaryHomeTab) }) }
+                    rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
+                }
             }
             .orbisConfigureVerticalTabBar()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if !homeSelecting && !(newSessionOpen && displayedRoot == .chat) && !usesSystemVerticalBar { HStack(spacing: 12) {
+            if !effectiveBotMode && !homeSelecting && !(newSessionOpen && displayedRoot == .chat) && !usesSystemVerticalBar { HStack(spacing: 12) {
                 ForEach(visibleRootTabs, id: \.self) { tab in
                     OrbisMotionButton {
                         guard tab != rootTab else { return }
@@ -531,6 +557,8 @@ private struct NavigationRoot: View, Equatable {
 
     @ViewBuilder private func pageView(_ page: AppPage) -> some View {
         switch page {
+        case .sessions:
+            sessionsPage
         case .chat:
             let entry = navigation.entries.last(where: { $0.page == .chat })?.id
             if facts.runtime != nil,
@@ -554,12 +582,40 @@ private struct NavigationRoot: View, Equatable {
         }
     }
 
+    private var sessionsPage: some View {
+        HomeView(store: store, updates: store.homeUpdates, pageCovered: navigation.pages.last != .sessions,
+                 draftOpen: newSessionOpen, draftCwd: newSessionCwd, draftCloseRequest: draftCloseRequest, onDraft: {
+            LiveActivityCoordinator.shared.cancelQueuedOpen()
+            if newSessionOpen {
+                draftCloseRequest += 1
+            } else {
+                store.stopFollowingLaunch()
+                withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
+            }
+        }, onDraftCancelled: { retained in
+            withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = false }
+            if retained { store.presentFeedback(.toast, L10n.tr("草稿已保留"), action: .restoreDraft) }
+        }, onDraftSubmitted: { _, origin in
+            LiveActivityCoordinator.shared.cancelQueuedOpen()
+            if store.selectedRuntime != nil {
+                navigation.replace(with: [.sessions, .chat], entrance: .expand(origin)) { newSessionOpen = false }
+            } else {
+                newSessionOpen = false
+            }
+        }, onSelection: { _ in }, onBack: back, onDirectory: {}, onSettings: { push(.status) },
+                 onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
+                 onOpenRuntime: { hostId, runtime in
+                     store.selectHost(hostId)
+                     openRuntime(runtime)
+                 })
+    }
+
     private func rootContent<Content: View>(_ tab: RootTab, @ViewBuilder content: () -> Content) -> some View {
         let active = displayedRoot == tab
         // On real Duo (`hasVerticalEdge == true`), keep the shared vertical sidebar and
         // navigation bar visibility constant across pushes so the system bar and status
         // bar never switch axis or reflow safe areas mid-transition.
-        let tabBarVisible = usesSystemVerticalBar && (hasVerticalEdge || (!homeSelecting && navigation.pages.isEmpty && !drawerOpen))
+        let tabBarVisible = !effectiveBotMode && usesSystemVerticalBar && (hasVerticalEdge || (!homeSelecting && navigation.pages.isEmpty && !drawerOpen))
         let navBarVisible = usesSystemVerticalBar
         // The page host already withdraws a covered root; a tab only narrows that further.
         return NavigationStack {
@@ -602,7 +658,19 @@ private struct NavigationRoot: View, Equatable {
             store.selectRuntime(botRt.runtimeId)
         }
         rootTab = tab
-        store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || (navigation.pages.isEmpty && tab == .bot && isEmbeddedBotSelection)))
+        store.setHistoryWindowVisible(scenePhase == .active && (navigation.pages.last == .chat || (navigation.pages.isEmpty && tab == .bot && botPage != .workbench && isEmbeddedBotSelection)))
+    }
+
+    private func routeBotOpen(_ target: BotWorkspaceOpen) {
+        botPage = .chat
+        pendingBotOpen = target
+        resolveBotOpen()
+    }
+
+    private func resolveBotOpen() {
+        guard let page = pendingBotOpen?.page(host: facts.selectedHostId, snapshot: facts.botSnapshot) else { return }
+        botPage = page
+        pendingBotOpen = nil
     }
 
     private func openBotWorkerItem(_ item: BotDispatchItemUi) {
@@ -663,36 +731,58 @@ private struct NavigationRoot: View, Equatable {
                  }).equatable()
     }
 
-    private var drawer: some View {
-        SessionDrawerView(store: store, updates: store.directoryUpdates, renderedState: directoryState, state: $directoryState, onClose: { setDrawer(false) },
-                          onOpenSession: { session in
-                              if session.archived != true, let runtime = store.runtimes.first(where: { $0.directorySessionId == session.sessionId }) { openRuntime(runtime) }
-                              else if store.connection == .secured, session.sessionId.hasPrefix("codex-history:"),
-                                      !store.activeConnection.cachedSessionIds.contains(session.sessionId), session.archived != true {
-                                  let modes = store.activeConnection.codexResumeModes(session)
-                                  if modes.count == 1 { store.activate(session, codexLaunchMode: modes[0]); setDrawer(false) }
-                                  else if !modes.isEmpty {
-                                      overlay.showDialog(L10n.tr("启动方式"), actions: modes.map { mode in
-                                          OrbisDialogAction(title: mode.title) { store.activate(session, codexLaunchMode: mode); setDrawer(false) }
-                                      } + [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)])
-                                  } else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
-                              }
-                              else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
-                              else {
-                                  overlay.showDialog(L10n.tr("本机尚无缓存"), actions: [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)] + (store.connection == .secured ? [OrbisDialogAction(title: L10n.tr("在电脑继续会话")) { store.activate(session) }] : []))
-                              }
-                          },
-                          onOpenHistory: { session in
-                              if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
-                          },
-                          onNewSession: { cwd in
-                              navigation.replace(with: [])
-                              newSessionCwd = cwd; setDrawer(false); selectRoot(.chat)
-                              store.stopFollowingLaunch()
-                              withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
-                          }, onAddHost: { setDrawer(false); push(.pairing) },
-                          onProviders: { selectRoot(.providers); navigation.replace(with: []); setDrawer(false) },
-                          onUnpair: { confirmUnpair($0) }).equatable()
+    @ViewBuilder private var drawer: some View {
+        if effectiveBotMode {
+            OrbisBotDrawerView(
+                store: store,
+                persistent: persistentDirectory,
+                onClose: { setDrawer(false) },
+                onSelectBot: { botId in
+                    store.selectHostBot(botId)
+                    setDrawer(false)
+                },
+                onCreateBot: { name, avatarId, dirs in
+                    store.createHostBot(name: name, avatarId: avatarId, projectDirs: dirs)
+                    setDrawer(false)
+                },
+                onAddHost: { setDrawer(false); push(.pairing) },
+                onUnpair: { confirmUnpair($0) },
+                onOpenRuntime: { rt in setDrawer(false); openRuntime(rt) },
+                onOpenSessions: { setDrawer(false); push(.sessions) },
+                onOpenProviders: { setDrawer(false); push(.providers) },
+                onOpenSettings: { setDrawer(false); push(.status) }
+            )
+        } else {
+            SessionDrawerView(store: store, updates: store.directoryUpdates, renderedState: directoryState, state: $directoryState, onClose: { setDrawer(false) },
+                              onOpenSession: { session in
+                                  if session.archived != true, let runtime = store.runtimes.first(where: { $0.directorySessionId == session.sessionId }) { openRuntime(runtime) }
+                                  else if store.connection == .secured, session.sessionId.hasPrefix("codex-history:"),
+                                          !store.activeConnection.cachedSessionIds.contains(session.sessionId), session.archived != true {
+                                      let modes = store.activeConnection.codexResumeModes(session)
+                                      if modes.count == 1 { store.activate(session, codexLaunchMode: modes[0]); setDrawer(false) }
+                                      else if !modes.isEmpty {
+                                          overlay.showDialog(L10n.tr("启动方式"), actions: modes.map { mode in
+                                              OrbisDialogAction(title: mode.title) { store.activate(session, codexLaunchMode: mode); setDrawer(false) }
+                                          } + [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)])
+                                      } else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
+                                  }
+                                  else if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
+                                  else {
+                                      overlay.showDialog(L10n.tr("本机尚无缓存"), actions: [OrbisDialogAction(title: L10n.tr("返回"), role: .cancel)] + (store.connection == .secured ? [OrbisDialogAction(title: L10n.tr("在电脑继续会话")) { store.activate(session) }] : []))
+                                  }
+                              },
+                              onOpenHistory: { session in
+                                  if openCachedSession(session) { setDrawer(false); navigation.replace(with: [.chat]) }
+                              },
+                              onNewSession: { cwd in
+                                  navigation.replace(with: [])
+                                  newSessionCwd = cwd; setDrawer(false); selectRoot(.chat)
+                                  store.stopFollowingLaunch()
+                                  withAnimation(reduceMotion ? nil : .orbisCollapse) { newSessionOpen = true }
+                              }, onAddHost: { setDrawer(false); push(.pairing) },
+                              onProviders: { selectRoot(.providers); navigation.replace(with: []); setDrawer(false) },
+                              onUnpair: { confirmUnpair($0) }).equatable()
+        }
     }
 
     private func openRecoveredSessionDraft(from entry: UUID?) {
@@ -725,7 +815,8 @@ private struct NavigationRoot: View, Equatable {
         #if DEBUG
         ChatSchedulingTrace.pageOpenRequested(target: runtime.runtimeId)
         #endif
-        store.selectRuntime(runtime.runtimeId); setDrawer(false); navigation.replace(with: [.chat])
+        store.selectRuntime(runtime.runtimeId); setDrawer(false)
+        navigation.replace(with: navigation.pages.contains(.sessions) ? [.sessions, .chat] : [.chat])
     }
     /// OI-08: after a confirmed import the user can continue in that exact Session; nothing else is selected for them.
     private func openImportedSession(_ target: ExternalImportTarget) {
@@ -1034,7 +1125,8 @@ struct HomeView: View, Equatable {
     var pageCovered = false
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.draftOpen == rhs.draftOpen && lhs.draftCwd == rhs.draftCwd &&
-            lhs.draftCloseRequest == rhs.draftCloseRequest && lhs.pageCovered == rhs.pageCovered
+            lhs.draftCloseRequest == rhs.draftCloseRequest && lhs.pageCovered == rhs.pageCovered &&
+            (lhs.onBack == nil) == (rhs.onBack == nil)
     }
 
     @EnvironmentObject private var overlay: OrbisOverlay
@@ -1071,6 +1163,7 @@ struct HomeView: View, Equatable {
     var onDraftCancelled: (Bool) -> Void = { _ in }
     var onDraftSubmitted: (HostConnection.LaunchState, CGRect) -> Void = { _, _ in }
     var onSelection: (Bool) -> Void = { _ in }
+    var onBack: (() -> Void)? = nil
     let onDirectory: () -> Void
     let onSettings: () -> Void
     let onDownloads: () -> Void
@@ -1085,13 +1178,23 @@ struct HomeView: View, Equatable {
     private var homeHeader: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle) ?? .mist)
         return OrbisHeader {
-            OrbisIconButton(symbol: selecting ? "xmark" : "line.3.horizontal",
-                            label: selecting ? L10n.tr("退出多选") : L10n.tr("打开会话目录"), morphFrom: "line.3.horizontal") {
-                if selecting { selectedRuntimeIds = [] } else { onDirectory() }
+            if let onBack {
+                OrbisIconButton(symbol: selecting ? "xmark" : "arrow.left",
+                                label: selecting ? L10n.tr("退出多选") : L10n.tr("返回"), morphFrom: "arrow.left") {
+                    if selecting { selectedRuntimeIds = [] } else { onBack() }
+                }
+            } else {
+                OrbisIconButton(symbol: selecting ? "xmark" : "line.3.horizontal",
+                                label: selecting ? L10n.tr("退出多选") : L10n.tr("打开会话目录"), morphFrom: "line.3.horizontal") {
+                    if selecting { selectedRuntimeIds = [] } else { onDirectory() }
+                }
             }
         } title: {
             if selecting {
                 OrbisMotionText(L10n.tr("已选择 {0} 项", selectedRuntimeIds.count)).font(.orbisTitle())
+            } else if onBack != nil {
+                Text(L10n.tr("普通会话")).font(.orbisTitle())
+                    .foregroundStyle(palette.text)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Orbis").font(.orbisTitle())
@@ -1154,6 +1257,7 @@ struct HomeView: View, Equatable {
                 draftOpen: draftOpen,
                 canCloseSelected: store.connection == .secured,
                 palette: palette,
+                onBack: onBack,
                 onExitSelection: { selectedRuntimeIds = [] },
                 onDirectory: onDirectory,
                 onDownloads: onDownloads,
@@ -1217,7 +1321,9 @@ struct HomeView: View, Equatable {
                     } else if presentedCards(host).isEmpty {
                         OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("暂无在线会话"))
                             .frame(minHeight: 180).accessibilityIdentifier("home-session-empty")
-                        OrbisActionButton(title: L10n.tr("查看会话目录"), symbol: "folder", action: onDirectory)
+                        if onBack == nil {
+                            OrbisActionButton(title: L10n.tr("查看会话目录"), symbol: "folder", action: onDirectory)
+                        }
                     }
                 }
             }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
@@ -1704,6 +1810,7 @@ private struct HomeSystemToolbarModifier: ViewModifier {
     let draftOpen: Bool
     let canCloseSelected: Bool
     let palette: OrbisPalette
+    let onBack: (() -> Void)?
     let onExitSelection: () -> Void
     let onDirectory: () -> Void
     let onDownloads: () -> Void
@@ -1726,7 +1833,10 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                                     .axisBehavior(.verticalPreferred)
                                     .visibilityPriority(.high)
                             } else {
-                                if !persistentDirectory {
+                                if let onBack {
+                                    ToolbarItem(placement: .topBarLeading) { backButton(onBack) }
+                                        .axisBehavior(.verticalPreferred)
+                                } else if !persistentDirectory {
                                     ToolbarItem(placement: .topBarLeading) { directoryButton }
                                         .axisBehavior(.verticalPreferred)
                                 }
@@ -1762,7 +1872,9 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                         ToolbarItem(placement: .topBarLeading) { exitSelectionButton }
                         ToolbarItem(placement: .topBarTrailing) { closeSelectedButton }
                     } else {
-                        if !persistentDirectory {
+                        if let onBack {
+                            ToolbarItem(placement: .topBarLeading) { backButton(onBack) }
+                        } else if !persistentDirectory {
                             ToolbarItem(placement: .topBarLeading) { directoryButton }
                         }
                         ToolbarItem(placement: .topBarTrailing) { ExternalImportInboxButton(native: true) }
@@ -1777,6 +1889,9 @@ private struct HomeSystemToolbarModifier: ViewModifier {
         if selecting {
             OrbisMotionText(L10n.tr("已选择 {0} 项", selectedCount))
                 .font(.orbisTitle())
+                .foregroundStyle(palette.text)
+        } else if onBack != nil {
+            Text(L10n.tr("普通会话")).font(.orbisBody(.semibold))
                 .foregroundStyle(palette.text)
         } else {
             VStack(spacing: 0) {
@@ -1795,6 +1910,13 @@ private struct HomeSystemToolbarModifier: ViewModifier {
             Label(L10n.tr("退出多选"), systemImage: "xmark")
         }
         .accessibilityLabel(L10n.tr("退出多选"))
+    }
+
+    private func backButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(L10n.tr("返回"), systemImage: "arrow.left")
+        }
+        .accessibilityLabel(L10n.tr("返回"))
     }
 
     private var directoryButton: some View {

@@ -2,7 +2,7 @@
 
 - 日期：2026-12-04
 - 状态：Proposed（实施中）
-- 关联：[ADR-0028](0028-host-notification-lifecycle.md)、[ADR-0049](0049-optimistic-send-and-source-reconciliation.md)、[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0052](0052-turn-file-changes-and-on-demand-diff.md)、[ADR-0055](0055-agent-input-lifecycle-and-state-coverage.md)、[ADR-0060](0060-mobile-relay-history-performance.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0071](0071-apns-wake-notifications.md)、[ADR-0085](0085-external-share-and-document-import.md)、[ADR-0102](0102-host-resident-orbis-bot.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0105](0105-provider-lifecycle-curated-presets-and-uiux.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)、[ADR-0110](0110-orthogonal-multi-agent-orchestration-and-progressive-ux.md)、[ADR-0111](0111-project-scoped-multi-bot-and-directory-boundaries.md)
+- 关联：[ADR-0028](0028-host-notification-lifecycle.md)、[ADR-0049](0049-optimistic-send-and-source-reconciliation.md)、[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0052](0052-turn-file-changes-and-on-demand-diff.md)、[ADR-0055](0055-agent-input-lifecycle-and-state-coverage.md)、[ADR-0060](0060-mobile-relay-history-performance.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0071](0071-apns-wake-notifications.md)、[ADR-0085](0085-external-share-and-document-import.md)、[ADR-0102](0102-host-resident-orbis-bot.md)、[ADR-0104](0104-host-memory-footprint-and-tray-resources.md)、[ADR-0105](0105-provider-lifecycle-curated-presets-and-uiux.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)、[ADR-0110](0110-orthogonal-multi-agent-orchestration-and-progressive-ux.md)、[ADR-0111](0111-project-scoped-multi-bot-and-directory-boundaries.md)、[ADR-0112](0112-orbis-bot-native-coding-tools-and-pi-isolation.md)
 
 ## 背景与定位收敛
 
@@ -89,7 +89,7 @@
 1. **进程内按需懒加载运行核**：`@orbis/host` 直接依赖 `@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai`（与根锁文件同版本线，核对打包 Node 运行时满足引擎最低版本要求），由新增模块 `packages/host/src/bot-core-engine.ts` 按需动态加载并封装 `AgentHarness` 与 `JsonlSessionRepo`（持久化于 `<stateDir>/bot/sessions/`，显式注入 `NOOP_TELEMETRY_CONTEXT`，遵守 [ADR-0104](0104-host-memory-footprint-and-tray-resources.md) 桥接进程内存边界并在资源管理中归属 Host 核心）。
    - 支持崩溃恢复（`suspended` 操作续跑）、自动上下文压缩（`CompactionSettings`）、忙时插话（`harness.steer`）与后台通知排队（`harness.followUp` / `harness.runWhenIdle`）。
    - 通过 `harness.hooks.on("before_request")` 动态拼装最新系统提示词、`SOUL.md`、`MEMORY.md`（120 行围栏）、专题记忆索引与当前活跃任务快照，**不再往用户可见聊天消息中拼接 `[Orbis Bot 增量更新]` 文本块**。
-2. **纯内存强类型领班工具集（无 `bash`、无改码工具）**：使用 TypeBox Schema 定义并向 `AgentHarness` 注册专职 `HarnessTool`：
+2. **纯内存强类型领班工具集与原生编码工具边界**（注：Bot 已由 [ADR-0112](0112-orbis-bot-native-coding-tools-and-pi-isolation.md) 扩展挂载 Orbis 自实现的 7 项受控本地编码工具 `read`/`edit`/`write`/`grep`/`find`/`ls`/`bash`，严格遵守 ADR-0111 目录沙箱且绝不依赖 `@earendil-works/pi-coding-agent` 或读写 `~/.pi/agent/*`；以下为领班编排 `HarnessTool` 清单）：
    - 感知与全机历史：`list_workspaces`、`search_history`、`read_session`、`look_around`
    - 纳管、派发与返工清场：
      - `watch_session` / `unwatch_session` / `resume_session`
@@ -159,6 +159,12 @@
    - **三级渐进信息密度**：① 顶部脉冲条合并呈现（如 `1 个协作组进行中  并行 2/3`）；② 展开顶部活态工作台后，整组折叠为单张**协作组卡**，展示模式胶囊、进度摘要与**内嵌微缩拓扑带**（节点状态圆点 + 简化连线/回环指示，绝不把所有子节点铺满工作台，也不往对话流插卡）；③ 点击微缩拓扑带或「打开拓扑画布」，在手机端弹出 S67 全高上滑画布 Sheet、在桌面端展开右侧/浮层交互画布。
    - **确定性分层排布与节点检视器**：由于采用受控 DAG + 有界回环，三端（SwiftUI `Canvas` / Jetpack Compose `Canvas` / Qt Quick `Canvas`）按 `layer` 确定性分层排布（桌面横向泳道、手机竖向层级自适应），无乱线交叉；活跃传递连线以虚线脉冲标示，审查打回以底部回环弧线叠加当前轮次胶囊（如 `打回修订 第 2 轮`）。点选任意节点即在画布下方联动刷新**节点检视器**（展示所属引擎、分支/worktree、Diff 增删行数、交接包摘要），支持一键「打开原会话」「看 Diff」「急停/重跑」或「采用此方案」。
 
+#### Codex 子会话启动权限（ADR-0072）
+
+- 手机或桌面端 **Bot 设置 → Codex 子会话权限** 按 Bot 保存，仅能由用户经 `host.bot.configure` 或桌面设置提交当前修订。无可派发的 Codex 后端时不展示。字段缺省保留，空对象清除；不向领班工具、协作图或工人 RPC 开放。与运行中的单次审批代办相互独立。
+- 新派单、排队接力和协作节点在实际启动时取当前预设；每项可跟随原生默认（初始行为）、指定受支持的原生值，或显式沿用同一 Codex 来源、供应商绑定和实际工作目录下保存的新建设置。无记录不覆盖；工作树不回退到父仓库；不继承模型或思考档位。不提供完全访问或关闭审批，已保存值不适用时拒绝启动。应用预设时只读节点限制为只读。
+- Host 沿用原生启动配置校验与确认，确认前不发送首句；不修改既有、恢复或旁路盯守的会话，也不写全局配置。
+
 ### 5. 跨版本协议兼容契约（严格遵循 ADR-0064）
 
 1. 保持 `PROTOCOL_VERSION = 19` 与 `"host.bot.v1"` 严格对象（`z.strictObject`）兼容：对仅声明 `"host.bot.v1"` 的已发版客户端，Host 裁剪掉全部 v2 新增字段（含 `collabGroups`），并在 `HostBotActivatedTarget`、底层 `RuntimeSummary` 与 `v1` 快照上为 `runtimeId = "orbis-bot"` 提供始终可见的合法兼容 `agentKind` 回填（如 `"pi"`，且不受设备端单引擎拨盘停用屏蔽），确保旧客户端激活、同步与收流不断流，同时忽略旧端 `configure.agentKind` 入参。
@@ -183,7 +189,7 @@
 ## 代码指针
 
 - 协议层：`packages/protocol/src/host-bot.ts`、`packages/protocol/src/host-bot.test.ts`
-- Host 核心、`Pi Core` 引擎与协作编排：`packages/host/package.json`、`packages/host/src/bot-core-engine.ts`（`AgentHarness` 进程内运行核）、`packages/host/src/bot-model-resolver.ts`（`ProviderManager` -> `pi-ai` 凭据桥接与降级）、`packages/host/src/bot-tools.ts`（领班 `HarnessTool` 集与协作建图工具）、`packages/host/src/bot-collab.ts`（受控 DAG / 有界审查回环 / 赛马择优调度与共享交接包）、`packages/host/src/bot-history.ts`（全 Agent 离线历史与两阶段现场脉冲）、`packages/host/src/bot-manager.ts`、`packages/host/src/bot-memory.ts`、`packages/host/src/bot-power.ts`、`packages/host/src/bot-background-scheduler.ts`、`packages/host/src/bot-preamble.ts`、`packages/host/src/live-activity.ts`、`packages/host/src/push-wake.ts`、`packages/host/src/device-agent-visibility.ts`、`packages/host/src/host-service.ts`
+- Host 核心、`Pi Core` 引擎与协作编排：`packages/host/package.json`、`packages/host/src/bot-core-engine.ts`（`AgentHarness` 进程内运行核）、`packages/host/src/bot-coding-tools.ts`（Orbis 原生内置编码工具与 Pi 隔离环境，见 [ADR-0112](0112-orbis-bot-native-coding-tools-and-pi-isolation.md)）、`packages/host/src/bot-model-resolver.ts`（`ProviderManager` -> `pi-ai` 凭据桥接与降级）、`packages/host/src/bot-tools.ts`（领班 `HarnessTool` 集与协作建图工具）、`packages/host/src/bot-collab.ts`（受控 DAG / 有界审查回环 / 赛马择优调度与共享交接包）、`packages/host/src/bot-history.ts`（全 Agent 离线历史与两阶段现场脉冲）、`packages/host/src/bot-manager.ts`、`packages/host/src/bot-memory.ts`、`packages/host/src/bot-power.ts`、`packages/host/src/bot-background-scheduler.ts`、`packages/host/src/bot-preamble.ts`、`packages/host/src/live-activity.ts`、`packages/host/src/push-wake.ts`、`packages/host/src/device-agent-visibility.ts`、`packages/host/src/host-service.ts`
 - 桌面端：`packages/windows-host/src/qml/OrbisBotPane.qml`、`packages/windows-host/src/qml/OrbisBotCollabCanvas.qml`、`packages/windows-host/src/qml/OrbisBotMascot.qml`、`packages/windows-host/src/qml/Main.qml`
 - iOS 客户端：`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`、`ios/Orbis/Orbis/OrbisBotCollabCanvas.swift`、`ios/Orbis/Orbis/OrbisStore.swift`、`ios/Orbis/Orbis/ChatView.swift`、`ios/Orbis/Orbis/ExternalImport.swift`、`ios/Orbis/Tests/HostBotTests.swift`
 - Android 客户端：`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotCollabCanvas.kt`、`android/app/src/main/java/com/orbising/orbis/MainActivity.kt`、`android/app/src/main/java/com/orbising/orbis/ExternalImport.kt`、`android/app/src/test/java/com/orbising/orbis/HostBotTest.kt`

@@ -118,6 +118,7 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     var pipelineGroupId: String? = nil
     var round: Int = 1
     var worktreeCleaned: Bool = false
+    var activityLog: [String] = []
     var activitySummary: String? = nil
     var changedFilesCount: Int? = nil
     var diffAdditions: Int? = nil
@@ -125,6 +126,11 @@ struct BotDispatchItemUi: Equatable, Identifiable {
     var pendingAction: BotPendingActionUi? = nil
 
     var isWatched: Bool { origin == "watched" }
+
+    // Delegation is a presentation hint only. Keep all approvals actionable on the board.
+    func needsPersonalDecision(delegating: Bool) -> Bool {
+        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+    }
 }
 
 struct BotCollabArtifactUi: Equatable, Identifiable {
@@ -151,6 +157,7 @@ struct BotCollabNodeUi: Equatable, Identifiable {
     let branch: String?
     let cwd: String?
     let round: Int
+    var activityLog: [String] = []
     let activitySummary: String?
     let summary: String?
     let diffAdditions: Int?
@@ -250,6 +257,11 @@ struct BotTemplateUi: Equatable, Identifiable {
     let defaultSoul: String
 }
 
+private func parseDecisionMode(_ value: Any?) -> String? {
+    guard let mode = value as? String, ["manual", "smart", "full"].contains(mode) else { return nil }
+    return mode
+}
+
 struct BotSummaryUi: Equatable, Identifiable {
     let id: String
     let name: String
@@ -264,7 +276,115 @@ struct BotSummaryUi: Equatable, Identifiable {
     let runningCount: Int
     let needsYouCount: Int
     let isDefault: Bool
+    var decisionMode: String? = nil
     var projectDirs: [String] = []
+}
+
+// createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
+func botWorkbenchTime(_ createdAt: Int64, watched: Bool = false) -> String? {
+    guard createdAt > 0 else { return nil }
+    return L10n.tr(watched ? "开始跟踪于 {0}" : "创建于 {0}", sessionTimeTitle(createdAt, absoluteTime: true))
+}
+
+/// A display-only partition. Never filter the snapshot used by the canvas or decision dock.
+struct BotWorkbench {
+    let groups: [BotWorkbenchGroup]
+    let items: [BotDispatchItemUi]
+    let needsYouCount: Int
+    let runningCount: Int
+    let watchedCount: Int
+
+    let personalCount: Int
+    var hintCount: Int { personalCount > 0 ? personalCount : groups.count + items.count }
+
+    init(items: [BotDispatchItemUi], groups: [BotCollabGroupUi], delegating: Bool = false) {
+        var visible = Set<String>()
+        let unique = groups.filter { !$0.groupId.isEmpty && visible.insert($0.groupId).inserted }
+        var legacyOwners: [String: String] = [:]
+        for group in unique {
+            for id in group.nodes.compactMap(\.itemId) where !id.isEmpty {
+                // Conflicting legacy links are not enough evidence to hide a task.
+                if let owner = legacyOwners[id], owner != group.groupId { legacyOwners[id] = "" }
+                else { legacyOwners[id] = group.groupId }
+            }
+        }
+        var members: [String: [BotDispatchItemUi]] = [:]
+        var standalone: [BotDispatchItemUi] = []
+        for item in items {
+            // A missing explicit group may be outside the snapshot window. Do not reassign it.
+            let explicit = item.pipelineGroupId ?? ""
+            let owner = explicit.isEmpty ? legacyOwners[item.id] : explicit
+            if !item.isWatched, let owner, visible.contains(owner) {
+                members[owner, default: []].append(item)
+            } else {
+                standalone.append(item)
+            }
+        }
+        let cards = unique.map { BotWorkbenchGroup(group: $0, members: members[$0.id] ?? []) }
+        personalCount = cards.filter { $0.needsPersonalDecision(delegating: delegating) }.count
+            + standalone.filter { $0.needsPersonalDecision(delegating: delegating) }.count
+        self.groups = cards
+        self.items = standalone
+        watchedCount = standalone.filter(\.isWatched).count
+        let statuses = cards.map(\.status) + standalone.map(\.status)
+        needsYouCount = statuses.filter { $0 == "needs_you" || $0 == "draft" }.count
+        runningCount = statuses.filter { $0 == "running" }.count
+    }
+}
+
+struct BotWorkbenchGroup: Identifiable {
+    let group: BotCollabGroupUi
+    let members: [BotDispatchItemUi]
+    var id: String { group.id }
+    var status: String {
+        if group.status == "draft" { return "draft" }
+        if members.contains(where: { $0.status == "needs_you" }) ||
+            (group.status == "running" && group.nodes.contains(where: { $0.status == "needs_you" })) {
+            return "needs_you"
+        }
+        return group.status
+    }
+
+    func needsPersonalDecision(delegating: Bool) -> Bool {
+        if status == "draft" { return true }
+        guard status == "needs_you" else { return false }
+        let pending = members.filter { $0.status == "needs_you" }
+        // A node without a matching item (truncated snapshot) must not lose its signal.
+        return pending.isEmpty || pending.contains { $0.needsPersonalDecision(delegating: delegating) } ||
+            group.nodes.contains { node in
+                node.status == "needs_you" && !pending.contains { $0.id == node.itemId }
+            }
+    }
+
+    // Only show a sequence for a real dependency, never for two parallel contestants.
+    var sequence: [BotCollabNodeUi] {
+        guard group.nodes.count == 2 else { return [] }
+        let a = group.nodes[0], b = group.nodes[1]
+        if a.dependsOn.contains(b.nodeId) { return [b, a] }
+        if b.dependsOn.contains(a.nodeId) { return [a, b] }
+        return []
+    }
+}
+
+extension HostBotSnapshotUi {
+    var workbench: BotWorkbench { BotWorkbench(items: items, groups: collabGroups, delegating: allowApprovalDelegation) }
+}
+
+enum BotWorkspacePage: Hashable { case workbench, chat }
+
+// Notification targets have already passed the root pairing checks. Only route workers by exact IDs.
+struct BotWorkspaceOpen: Equatable {
+    let hostId: String
+    var sessionId: String? = nil
+    var runtimeId: String? = nil
+
+    func page(host: String?, snapshot: HostBotSnapshotUi?) -> BotWorkspacePage? {
+        guard host == hostId, let snapshot else { return nil }
+        let worker = snapshot.items.contains { item in
+            (sessionId != nil && item.sessionId == sessionId) || (runtimeId != nil && item.runtimeId == runtimeId)
+        }
+        return worker ? .workbench : .chat
+    }
 }
 
 struct HostBotSnapshotUi: Equatable {
@@ -301,10 +421,16 @@ struct HostBotSnapshotUi: Equatable {
     var isDefault: Bool = true
     var bots: [BotSummaryUi] = []
     var templates: [BotTemplateUi] = []
+    var decisionMode: String? = nil
     var projectDirs: [String] = []
+    var hasProjectDirs = false
     var knownDirectories: [String] = []
     var modelId: String? = nil
     var availableModels: [BotModelOptionUi] = []
+    var codexWorkerPermissionSettings: [PermissionManagement.Setting] = []
+    var codexWorkerPermissions: [String: String] {
+        codexWorkerPermissionSettings.reduce(into: [:]) { $0[$1.id] = $1.currentValue ?? "" }
+    }
 }
 
 let botModelAutoSentinel = "__auto__"
@@ -394,6 +520,9 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
           let name = raw["name"] as? String,
           let homeDir = raw["homeDir"] as? String,
           let status = raw["status"] as? String else { return nil }
+    let explicitBotId = (raw["botId"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    let rawDirs = raw["projectDirs"] as? [String]
+    let dirs = rawDirs?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
     let sessionId = raw["sessionId"] as? String
     let runtimeId = raw["runtimeId"] as? String
     let items: [BotDispatchItemUi] = (raw["items"] as? [[String: Any]] ?? []).compactMap { row in
@@ -410,6 +539,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
             pipelineGroupId: row["pipelineGroupId"] as? String,
             round: asInt64Bot(row["round"]).map(Int.init) ?? 1,
             worktreeCleaned: row["worktreeCleaned"] as? Bool ?? false,
+            activityLog: Array((row["activityLog"] as? [String] ?? []).suffix(12)),
             activitySummary: row["activitySummary"] as? String,
             changedFilesCount: asInt64Bot(row["changedFilesCount"]).map(Int.init),
             diffAdditions: asInt64Bot(row["diffAdditions"]).map(Int.init),
@@ -465,17 +595,23 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         deskDigest: parseBotDeskDigest(raw["deskDigest"] as? [String: Any]),
         settledRecords: settled,
         collabGroups: parseBotCollabGroups(raw["collabGroups"] as? [[String: Any]]),
-        botId: (raw["botId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (raw["botId"] as! String) : "default",
+        botId: explicitBotId ?? "default",
         specialty: raw["specialty"] as? String,
         avatarColor: raw["avatarColor"] as? String,
         avatarId: raw["avatarId"] as? String,
-        isDefault: raw["isDefault"] as? Bool ?? ((raw["botId"] as? String ?? "default") == "default"),
+        isDefault: raw["isDefault"] as? Bool ?? ((explicitBotId ?? "default") == "default"),
         bots: parseBotSummaries(raw["bots"] as? [[String: Any]]),
         templates: parseBotTemplates(raw["templates"] as? [[String: Any]]),
-        projectDirs: (raw["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
+        decisionMode: parseDecisionMode(raw["decisionMode"]),
+        projectDirs: dirs,
+        hasProjectDirs: explicitBotId != nil && rawDirs?.count == dirs.count,
         knownDirectories: (raw["knownDirectories"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         modelId: (raw["modelId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-        availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]])
+        availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]]),
+        codexWorkerPermissionSettings: (raw["codexWorkerPermissionSettings"] as? [[String: Any]]).flatMap {
+            guard let data = try? JSONSerialization.data(withJSONObject: $0) else { return nil }
+            return try? JSONDecoder().decode([PermissionManagement.Setting].self, from: data)
+        } ?? []
     )
 }
 
@@ -526,6 +662,7 @@ private func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
             runningCount: (row["runningCount"] as? NSNumber)?.intValue ?? 0,
             needsYouCount: (row["needsYouCount"] as? NSNumber)?.intValue ?? 0,
             isDefault: row["isDefault"] as? Bool ?? (id == "default"),
+            decisionMode: parseDecisionMode(row["decisionMode"]),
             projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
         )
     }
@@ -642,7 +779,8 @@ func isBotOwnedSession(sessionId: String?, cwd: String?, snapshot: HostBotSnapsh
 
 func botTabBadgeTone(_ snapshot: HostBotSnapshotUi?) -> String? {
     guard let snapshot, snapshot.enabled else { return nil }
-    if snapshot.needsYouCount > 0 || snapshot.status == "needs_you" { return "warning" }
+    let board = snapshot.workbench
+    if board.personalCount > 0 || (board.needsYouCount == 0 && (snapshot.needsYouCount > 0 || snapshot.status == "needs_you")) { return "warning" }
     if snapshot.runningCount > 0 || snapshot.status == "running" { return "running" }
     return nil
 }
@@ -686,6 +824,7 @@ func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: St
 func buildHostBotConfigureMessage(
     protocolVersion: Int, requestId: String, expectedRevision: Int,
     soul: String? = nil, memory: String? = nil,
+    decisionMode: String? = nil,
     allowApprovalDelegation: Bool? = nil,
     autoTidyUp: Bool? = nil,
     lookAroundEnabled: Bool? = nil,
@@ -694,12 +833,15 @@ func buildHostBotConfigureMessage(
     thinkingLevel: String? = nil,
     avatarId: String? = nil,
     projectDirs: [String]? = nil,
-    botId: String? = nil
+    botId: String? = nil,
+    codexWorkerPermissions: [String: String]? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
     if let botId, !botId.isEmpty { m["botId"] = botId }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
+    if let codexWorkerPermissions { m["codexWorkerPermissions"] = codexWorkerPermissions.filter { !$0.value.isEmpty } }
+    if let mode = parseDecisionMode(decisionMode) { m["decisionMode"] = mode }
     if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }
     if let autoTidyUp { m["autoTidyUp"] = autoTidyUp }
     if let lookAroundEnabled { m["lookAroundEnabled"] = lookAroundEnabled }
@@ -842,6 +984,7 @@ func parseBotCollabGroups(_ rawList: [[String: Any]]?) -> [BotCollabGroupUi] {
                 branch: n["branch"] as? String,
                 cwd: n["cwd"] as? String,
                 round: asInt64Bot(n["round"]).map(Int.init) ?? 1,
+                activityLog: Array((n["activityLog"] as? [String] ?? []).suffix(12)),
                 activitySummary: n["activitySummary"] as? String,
                 summary: n["summary"] as? String,
                 diffAdditions: asInt64Bot(n["diffAdditions"]).map(Int.init),
@@ -983,10 +1126,12 @@ func projectOptimisticBotSnapshot(
         isDefault: summary?.isDefault ?? (target == "default"),
         bots: curSnap.bots,
         templates: curSnap.templates.isEmpty ? (cached?.templates ?? []) : curSnap.templates,
+        decisionMode: summary?.decisionMode ?? cached?.decisionMode,
         projectDirs: summary != nil ? summary!.projectDirs : (cached?.projectDirs ?? []),
         knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
         modelId: cached?.modelId,
-        availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels
+        availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels,
+        codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? []
     )
 }
 
@@ -1003,4 +1148,85 @@ func formatBotProjectScope(_ dirs: [String]) -> String? {
     if cleaned.count == 1 { return botPathBasename(cleaned[0]) }
     if cleaned.count == 2 { return "\(botPathBasename(cleaned[0])) · \(botPathBasename(cleaned[1]))" }
     return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), "\(cleaned.count)")
+}
+
+/// Freeze the host, Bot and ordered scope while the user reviews the exact folder.
+/// A missing scope on a legacy/optimistic snapshot is NOT an empty (all workspaces) scope.
+struct BotFolderTarget: Equatable {
+    let hostId: String
+    let runtimeId: String
+    let botId: String
+    let name: String
+    let revision: Int
+    let dirs: [String]
+    let currentPath: String
+    private let windowsHost: Bool
+
+    init?(hostId: String?, runtimeId: String?, snapshot: HostBotSnapshotUi?, currentPath: String) {
+        guard let hostId, !hostId.isEmpty, let snapshot, snapshot.enabled, snapshot.hasProjectDirs,
+              !snapshot.botId.isEmpty, snapshot.isDefault == (snapshot.botId == "default"),
+              let runtimeId, runtimeId == canonicalBotRuntimeId(snapshot.botId),
+              snapshot.runtimeId == nil || snapshot.runtimeId == runtimeId else { return nil }
+        windowsHost = Self.windowsAbsolute(snapshot.homeDir) || Self.windowsAbsolute(currentPath)
+        self.hostId = hostId
+        self.runtimeId = runtimeId
+        botId = snapshot.botId
+        name = snapshot.name
+        revision = snapshot.revision
+        dirs = snapshot.projectDirs
+        self.currentPath = currentPath
+        guard pathKey(currentPath) != nil else { return nil }
+    }
+
+    // A leading // alone is ambiguous: on Unix it is an ordinary absolute path.
+    private static func windowsAbsolute(_ path: String) -> Bool {
+        path.hasPrefix(#"\\"#) || path.range(of: #"^[a-zA-Z]:[\\/]"#, options: .regularExpression) != nil
+    }
+
+    // Compare Host paths, not local file URLs. Never rewrite the spelling sent to the Host.
+    func pathKey(_ path: String) -> String? {
+        guard !path.isEmpty, path.utf16.count <= 4096, !path.contains("\0"),
+              path == path.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let unc = path.hasPrefix(#"\\"#) || (windowsHost && path.hasPrefix("//"))
+        let windows = unc || Self.windowsAbsolute(path)
+        guard windows || path.hasPrefix("/") else { return nil }
+        let value = windows ? path.replacingOccurrences(of: "\\", with: "/").lowercased() : path
+        let parts = value.split(separator: "/")
+        guard !parts.contains("."), !parts.contains("..") else { return nil }
+        if unc && (parts.count < 2 || value.hasPrefix("///") || parts.first == "?") { return nil }
+        return (unc ? "unc:" : windows ? "win:" : "/") + parts.joined(separator: "/")
+    }
+
+    func disabledReason(_ path: String) -> String? {
+        guard let key = pathKey(path) else { return L10n.tr("目录不可读") }
+        if dirs.contains(where: { pathKey($0) == key }) { return L10n.tr("已是负责目录") }
+        if dirs.count >= 16 { return L10n.tr("负责目录已达 16 个") }
+        return nil
+    }
+}
+
+struct BotFolderSave: Equatable, Identifiable {
+    let id = "host-bot:scope:" + UUID().uuidString
+    let target: BotFolderTarget
+    let path: String
+    var feedback: String?
+    var pending: Bool { feedback == nil }
+    var dirs: [String] { target.dirs + [path] }
+
+    // Windows resolves slash spelling and adds a trailing separator to UNC roots.
+    // Compare each position, but keep the Host's original strings in the snapshot.
+    func matchesScope(_ actual: [String]) -> Bool {
+        let expected = dirs
+        return actual.count == expected.count && zip(expected, actual).allSatisfy { lhs, rhs in
+            guard let key = target.pathKey(lhs) else { return false }
+            return key == target.pathKey(rhs)
+        }
+    }
+
+    var confirmation: String {
+        let note = target.dirs.isEmpty
+            ? L10n.tr("当前负责全部工作区。添加后，负责范围将缩小为仅此目录。")
+            : L10n.tr("将保留已有负责目录，并加入以下目录。")
+        return "\(target.name) (\(target.botId))\n\n\(note)\n\n\(path)"
+    }
 }

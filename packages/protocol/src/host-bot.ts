@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AgentKindSchema } from "./agent-kind.js";
+import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } from "./session-configuration.js";
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
@@ -55,6 +56,9 @@ export function isBotRuntimeId(runtimeId?: string | null): boolean {
   return parseBotIdFromRuntimeId(runtimeId) !== null;
 }
 
+export const BotDecisionModeSchema = z.enum(["manual", "smart", "full"]);
+export type BotDecisionMode = z.infer<typeof BotDecisionModeSchema>;
+
 export const BotRevisionSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export type BotRevision = z.infer<typeof BotRevisionSchema>;
 
@@ -67,7 +71,7 @@ export type BotDispatchItemStatus = z.infer<typeof BotDispatchItemStatusSchema>;
 export const BotItemOriginSchema = z.enum(["dispatched", "watched"]);
 export type BotItemOrigin = z.infer<typeof BotItemOriginSchema>;
 
-export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
+export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type BotThinkingLevel = z.infer<typeof BotThinkingLevelSchema>;
 
 const RequestIdSchema = z.string().min(1).max(128);
@@ -127,6 +131,13 @@ export const BotDeskDigestSchema = z.strictObject({
 export type BotDeskDigest = z.infer<typeof BotDeskDigestSchema>;
 
 export const BotSettledRecordSchema = z.strictObject({
+  // A reviewed read-only result can unblock a planned successor, never prove a merge.
+  finding: z.strictObject({ base: z.string().max(64), source: z.string().max(192) }).optional(),
+  // Host-created only. A legacy settlement or worker summary is not a merge receipt.
+  delivery: z.strictObject({
+    target: z.literal("main"), base: z.string().max(64), head: z.string().max(64), commit: z.string().max(64),
+    checks: z.string().max(256), review: z.string().max(256),
+  }).optional(),
   id: NonEmptyIdSchema,
   origin: BotItemOriginSchema,
   title: z.string().min(1).max(256),
@@ -156,6 +167,7 @@ export const BotDispatchItemSchema = z.strictObject({
   pipelineStageTotal: z.number().int().min(1).max(32).optional(),
   round: z.number().int().min(1).max(99).optional(),
   worktreeCleaned: z.boolean().optional(),
+  activityLog: z.array(z.string().max(96)).max(12).optional(),
   activitySummary: z.string().max(256).nullable().optional(),
   changedFilesCount: z.number().int().nonnegative().max(100_000).optional(),
   diffAdditions: z.number().int().nonnegative().max(10_000_000).optional(),
@@ -231,6 +243,7 @@ export const BotCollabNodeSchema = z.strictObject({
   branch: z.string().min(1).max(256).nullable(),
   cwd: z.string().min(1).max(4096).nullable(),
   round: z.number().int().min(1).max(99),
+  activityLog: z.array(z.string().max(96)).max(12).optional(),
   activitySummary: z.string().max(256).nullable(),
   summary: z.string().max(1024).nullable(),
   diffAdditions: z.number().int().nonnegative().max(10_000_000).optional(),
@@ -292,6 +305,7 @@ export const BotTemplateSchema = z.strictObject({
 export type BotTemplate = z.infer<typeof BotTemplateSchema>;
 
 export const BotSummarySchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   id: BotIdSchema,
   name: z.string().min(1).max(128),
   specialty: z.string().max(200).nullable().optional(),
@@ -315,6 +329,7 @@ export const BotSummarySchema = z.strictObject({
 export type BotSummary = z.infer<typeof BotSummarySchema>;
 
 export const HostBotSnapshotSchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   botId: BotIdSchema.optional(),
   specialty: z.string().max(200).nullable().optional(),
   avatarColor: z.string().max(32).nullable().optional(),
@@ -346,6 +361,9 @@ export const HostBotSnapshotSchema = z.strictObject({
   modelLabel: z.string().max(160).nullable().optional(),
   modelReady: z.boolean().optional(),
   availableModels: z.array(BotModelOptionSchema).max(128).optional(),
+  supportedThinkingLevels: z.array(BotThinkingLevelSchema).max(BotThinkingLevelSchema.options.length).optional(),
+  /** Missing on older Hosts and when neither Codex source is launchable. */
+  codexWorkerPermissionSettings: SessionConfigurationCatalogSchema.shape.permissions.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   deskDigest: BotDeskDigestSchema.nullable().optional(),
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
@@ -394,8 +412,15 @@ export const HostBotOpenSchema = z.strictObject({
 });
 export type HostBotOpen = z.infer<typeof HostBotOpenSchema>;
 
+/** Omission retains the Bot preset. An absent stored preset requests full access; {} explicitly follows native settings. Only the owner settings path accepts it. */
+export const BotCodexPermissionsSchema = SessionConfigurationValuesSchema.shape.permissions.unwrap()
+  .refine(values => Object.keys(values).length <= 4 && Object.keys(values).every(id =>
+    ["sandbox", "network", "approvals", "approval-reviewer"].includes(id)), "Unknown Codex worker permission");
+
 export const HostBotConfigureSchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   type: z.literal("host.bot.configure"),
+  codexWorkerPermissions: BotCodexPermissionsSchema.optional(),
   requestId: RequestIdSchema,
   botId: BotIdSchema.optional(),
   expectedRevision: BotRevisionSchema,

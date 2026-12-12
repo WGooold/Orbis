@@ -1,0 +1,82 @@
+package com.orbising.orbis
+
+// createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
+internal fun botWorkbenchTime(createdAt: Long, watched: Boolean = false): String? {
+    if (createdAt <= 0) return null
+    return L10n.tr(if (watched) "开始跟踪于 {0}" else "创建于 {0}", sessionTimeText(createdAt, absoluteTime = true))
+}
+
+// A delegated permission prompt remains actionable; only the personal alert is suppressed.
+internal fun BotDispatchItemUi.needsPersonalDecision(delegating: Boolean): Boolean =
+    status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+
+internal val HostBotSnapshotUi.workbench: BotWorkbench
+    get() = BotWorkbench(items, collabGroups, allowApprovalDelegation)
+
+/** Presentation only: the canvas and decision dock still resolve the entire snapshot. */
+internal class BotWorkbench(items: List<BotDispatchItemUi>, groups: List<BotCollabGroupUi>, delegating: Boolean = false) {
+    val groups: List<BotWorkbenchGroup>
+    val items: List<BotDispatchItemUi>
+    val needsYouCount: Int
+    val personalCount: Int
+    val hintCount: Int get() = if (personalCount > 0) personalCount else groups.size + items.size
+    val runningCount: Int
+    val watchedCount: Int
+
+    init {
+        val visible = groups.filter { it.groupId.isNotEmpty() }.distinctBy { it.groupId }
+        val members = visible.associate { it.groupId to mutableListOf<BotDispatchItemUi>() }
+        val legacyOwners = mutableMapOf<String, String>()
+        for (group in visible) {
+            for (node in group.nodes) {
+                val id = node.itemId?.takeIf { it.isNotEmpty() } ?: continue
+                // Ambiguous legacy links must not hide an independent task.
+                val previous = legacyOwners[id]
+                legacyOwners[id] = if (previous == null || previous == group.groupId) group.groupId else ""
+            }
+        }
+        this.items = items.filter { item ->
+            // An explicit group outside the snapshot window wins over any stale node link.
+            val owner = item.pipelineGroupId?.takeIf { it.isNotEmpty() } ?: legacyOwners[item.id]
+            val bucket = if (item.isWatched) null else members[owner]
+            bucket?.add(item)
+            bucket == null
+        }
+        this.groups = visible.map { BotWorkbenchGroup(it, members.getValue(it.groupId)) }
+        watchedCount = this.items.count { it.isWatched }
+        val statuses = this.groups.map { it.status } + this.items.map { it.status }
+        needsYouCount = statuses.count { it == "needs_you" || it == "draft" }
+        personalCount = this.groups.count { it.needsPersonalDecision(delegating) } +
+            this.items.count { it.needsPersonalDecision(delegating) }
+        runningCount = statuses.count { it == "running" }
+    }
+}
+
+internal class BotWorkbenchGroup(val group: BotCollabGroupUi, val members: List<BotDispatchItemUi>) {
+    val status = when {
+        group.status == "draft" -> "draft"
+        members.any { it.status == "needs_you" } ||
+            (group.status == "running" && group.nodes.any { it.status == "needs_you" }) -> "needs_you"
+        else -> group.status
+    }
+
+    fun needsPersonalDecision(delegating: Boolean): Boolean {
+        if (status == "draft") return true
+        if (status != "needs_you") return false
+        val pending = members.filter { it.status == "needs_you" }
+        return pending.isEmpty() || pending.any { it.needsPersonalDecision(delegating) } ||
+            group.nodes.any { node -> node.status == "needs_you" && pending.none { it.id == node.itemId } }
+    }
+
+    // Parallel candidates must not be shown as consecutive steps.
+    val sequence: List<BotCollabNodeUi>
+        get() {
+            if (group.nodes.size != 2) return emptyList()
+            val (a, b) = group.nodes
+            return when {
+                b.nodeId in a.dependsOn -> listOf(b, a)
+                a.nodeId in b.dependsOn -> listOf(a, b)
+                else -> emptyList()
+            }
+        }
+}

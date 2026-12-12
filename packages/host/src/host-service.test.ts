@@ -6529,7 +6529,7 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
     await device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
     const until = async (predicate: (message: Record<string, unknown>) => boolean, label: string) => {
       for (let i = 0; i < 80; i++) {
-        const message = await device!.receiveMessage().catch((error: unknown) => { throw new Error(`Waiting for ${label}`, { cause: error }); }) as Record<string, unknown>;
+        const message = await device!.receiveMessage(true).catch((error: unknown) => { throw new Error(`Waiting for ${label}`, { cause: error }); }) as Record<string, unknown>;
         if (predicate(message)) return message;
       }
       throw new Error(`Expected ${label}`);
@@ -6548,7 +6548,7 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
       return await response.json() as Record<string, unknown>;
     };
     const hello = await post("/v1/claude/mods/hello", { type: "hello", instanceId: "tui-1", sessionId: "live-session", cwd: stateDir,
-      claudeVersion: "2.1.326", bridgeVersion: "4", interactive: true, configDir: config,
+      claudeVersion: "2.1.346", bridgeVersion: "4", interactive: true, configDir: config,
       capabilities: ["prompt.submit", "turn.abort", "session.append", "turn.start", "turn.complete", "turn.step.delta", "tool.call", "turn.step.identity", "agent.list"] });
     expect(hello).toMatchObject({ ok: true, runtimeId: "claude:live-session" });
     const generation = hello.generation as string;
@@ -6568,6 +6568,20 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
     }
     for (const domain of homeDomains) expect(domain).toMatchObject({ availability: "ready", completeness: "complete" });
     expect(homeDomains.find(domain => domain.domain === "interactions")?.value).toEqual({});
+    for (const [status, phase] of [["waiting", "waiting_local_interaction"], ["idle", "idle"]] as const) {
+      expect(await event({ type: "session.activity", status })).toEqual({ result: "accepted" });
+      const requestId = `claude-${status}`;
+      device.sendPayload(Buffer.from(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION,
+        requestId, scope: "agent", runtimeId: "claude:live-session", sessionId: "live-session", agentKind: "claude",
+        subscribe: true, domains: ["execution"] })));
+      const part = await until(m => m.type === "agent.state.snapshot" && m.requestId === requestId, requestId);
+      expect(part.domains).toMatchObject([{ domain: "execution", value: { phase, waitingFor: [] } }]);
+    }
+    await event({ type: "turn.failure", authentication: true, error_details: "must not leak" });
+    device.sendPayload(Buffer.from(JSON.stringify({ type: "notification.sync", protocolVersion: PROTOCOL_VERSION, runtimeId: "claude:live-session" })));
+    const notices = await until(m => m.type === "notification.snapshot" && m.runtimeId === "claude:live-session"
+      && JSON.stringify(m.notifications).includes("claude.authentication"), "authentication failure");
+    expect(JSON.stringify(notices)).not.toContain("must not leak");
 
     expect(await event({ type: "session.state", state: { model: "claude-opus-5-5", modelName: "Opus 5.5", modelOptions: ["sonnet", "opus"],
       context: { tokens: 1000, window: 200000, percent: 0.5 }, commands: [{ name: "compact", description: "Free up context", source: "builtin" }] } }))
@@ -6614,8 +6628,15 @@ describe("Claude Code TUI 接线（ADR-0033）", () => {
     const waiting = await until(message => message.runtimeId === "claude:live-session" &&
       (message.event as RuntimeEvent | undefined)?.type === "runtime.metadata" &&
       (message.event as Extract<RuntimeEvent, { type: "runtime.metadata" }>).metadata.status === "waiting_local_interaction", "hook metadata");
+    await event({ type: "session.activity", status: "waiting", waitingFor: "permission prompt" });
+    device.sendPayload(Buffer.from(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION,
+      requestId: "one-request", scope: "agent", runtimeId: "claude:live-session", sessionId: "live-session", agentKind: "claude",
+      subscribe: true, domains: ["execution"] })));
+    const pending = await until(m => m.type === "agent.state.snapshot" && m.requestId === "one-request", "one real approval");
+    expect(pending.domains).toMatchObject([{ value: { phase: "waiting_local_interaction", waitingFor: [expect.any(String)] } }]);
     await event({ type: "interactions.local" });
     await hookReply;
+    await event({ type: "session.activity", status: "busy" });
     expect(waiting).toMatchObject({ event: { metadata: { sessionGraphSync: true } } });
 
 

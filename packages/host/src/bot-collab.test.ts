@@ -150,6 +150,28 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     expect(unlocked).toEqual(["b"]);
   });
 
+  it.each(["workspaceFrom", "reworkTarget"])("normalizes blank %s but still requires a real ancestor on create and append", (field) => {
+    const node = { title: "节点", role: "implementer", agentKind: "codex", prompt: "实现" } as const;
+    const input = { groupId: "cg-refs", title: "引用", repoPath: "/tmp/orbis", draft: true };
+    const ref = (id: string) =>
+      field === "workspaceFrom" ? { workspaceFrom: id } : { reworkTarget: { nodeId: id, maxRounds: 5 } };
+    const root = { ...node, nodeId: "root", ...ref("  ") };
+    const peer = { ...node, nodeId: "peer", dependsOn: ["root"] };
+    const check = { ...node, nodeId: "check", dependsOn: ["root"] };
+    const tail = { ...node, nodeId: "tail", dependsOn: ["check"] };
+    const rec = createCollabGroup({ ...input, nodes: [root, peer] });
+    expect(rec.group.nodes[0]).not.toHaveProperty(field);
+    for (const id of ["check", "peer", "missing", "tail", "null"]) {
+      const invalid = { ...check, ...ref(` ${id} `) };
+      const message = `${field} '${id}' on node 'check' must reference an upstream ancestor`;
+      expect(() => createCollabGroup({ ...input, nodes: [root, peer, invalid, tail] })).toThrow(message);
+      expect(() => addNodeToCollabGroup(rec, invalid)).toThrow(message);
+    }
+    expect(rec.group.nodes).toHaveLength(2);
+    expect(addNodeToCollabGroup(rec, { ...check, ...ref("") })).not.toHaveProperty(field);
+    expect(addNodeToCollabGroup(rec, { ...tail, ...ref(" root ") })).toHaveProperty(field);
+  });
+
   it("runs bounded review_loop rework on request_changes and escalates to needs_you at maxRounds", () => {
     const rec = createCollabGroup({
       groupId: "cg-loop-1",
@@ -175,6 +197,11 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
 
     // Round 1 reviewer requests changes -> auto rework round 2
     rec.group.nodes[1]!.status = "running";
+    const noVerdict = structuredClone(rec);
+    const unconfirmed = applyNodeOutcome(noVerdict, "rev", { status: "completed", summary: "verdict=approve", now: 2199 });
+    expect(unconfirmed.needsEscalation).toBe(true);
+    expect(noVerdict.group.status).toBe("needs_you");
+    expect(noVerdict.group.nodes[1]!.verdict).toBeNull();
     const r1Rev = applyNodeOutcome(rec, "rev", {
       status: "completed",
       verdict: "request_changes",
@@ -525,6 +552,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     });
     await manager.configure({ enabled: true, worktreeRoot: path.join(rootDir, "worktrees") });
 
+    let idle = false;
     const launchedRuntimes: Array<{ runtimeId: string; sessionId: string; cwd: string }> = [];
     let seq = 0;
     manager.attachHost({
@@ -549,7 +577,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
         return { agentKind: target.agentKind, sessionId, runtimeId };
       },
       sendPrompt: async () => true,
-      runtimeStatus: () => "running",
+      runtimeStatus: () => idle ? "idle" : "running",
     });
 
     await manager.orchestrateCollaboration({
@@ -594,6 +622,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     expect(runningGroup.nodes.find((n) => n.nodeId === "mul")?.status).toBe("running");
     expect(runningGroup.nodes.find((n) => n.nodeId === "div")?.status).toBe("running");
 
+    idle = true;
     // Once real turn completion arrives, nodes settle to completed cleanly
     for (const rt of launchedRuntimes) {
       await manager.observeRuntimeUpdate({
@@ -604,6 +633,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
         lastAssistantSummary: `已完成 ${path.basename(rt.cwd)}`,
       });
     }
+    expect(manager.userNotices().map(n => [n.kind, n.subject])).toEqual([["result", "cg-preturn-idle"]]);
     const snapDone = await manager.read();
     const doneGroup = snapDone.collabGroups![0]!;
     expect(doneGroup.status).toBe("completed");

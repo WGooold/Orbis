@@ -9,7 +9,9 @@ import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSe
 import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
+  BotCodexPermissionsSchema,
   AgentKindSchema,
+  BotThinkingLevelSchema,
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
   ManagedSkillTargetSchema,
@@ -2807,7 +2809,7 @@ export class DesktopRuntime {
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
       ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
       ...(input.modelId === null || typeof input.modelId === "string" ? { modelId: input.modelId } : {}),
-      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: BotThinkingLevelSchema.parse(input.thinkingLevel) } : {}),
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
@@ -2829,11 +2831,13 @@ export class DesktopRuntime {
 
   async saveBot(input: Record<string, unknown>) {
     const res = await this.#bot.configure({
+      ...(input.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: BotCodexPermissionsSchema.parse(input.codexWorkerPermissions) }),
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
       ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
       ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(input.decisionMode !== undefined ? { decisionMode: input.decisionMode as import("@orbis/protocol").BotDecisionMode } : {}),
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(typeof input.autoTidyUp === "boolean" ? { autoTidyUp: input.autoTidyUp } : {}),
       ...(typeof input.lookAroundEnabled === "boolean" ? { lookAroundEnabled: input.lookAroundEnabled } : {}),
@@ -2845,9 +2849,9 @@ export class DesktopRuntime {
       ...(input.modelId === null || typeof input.modelId === "string"
         ? { modelId: typeof input.modelId === "string" ? (input.modelId.trim() || null) : null }
         : {}),
-      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: BotThinkingLevelSchema.parse(input.thinkingLevel) } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
-    });
+    }, { actor: "owner" });
     if (
       res.status === "applied" &&
       (input.name !== undefined || input.avatarId !== undefined || input.enabled !== undefined || input.projectDirs !== undefined)
@@ -2869,6 +2873,20 @@ export class DesktopRuntime {
   }
 
   resetBotSession(input?: Record<string, unknown>) { return this.#bot.resetSession(typeof input?.botId === "string" && input.botId.trim() ? input.botId.trim() : undefined); }
+
+  // Desktop-only read. Resolve the original session from this bot's snapshot, never from
+  // caller-provided runtime/session identifiers, paths, or an inferred title match.
+  async readBotItemPreview(input: Record<string, unknown>) {
+    const { botId, itemId } = input;
+    const service = this.#service;
+    if (!service || typeof botId !== "string" || !botId || typeof itemId !== "string" || !itemId) return null;
+    const manager = await this.#bot.getManager(botId);
+    if (manager.botId !== botId) return null;
+    const item = (await manager.read()).items.find(i => i.id === itemId);
+    if (!item || service !== this.#service) return null;
+    const preview = await service.previewBotItem(item);
+    return service === this.#service ? preview : null;
+  }
 
   dismissBotItem(input: Record<string, unknown>) {
     return this.#bot.dismissItem({

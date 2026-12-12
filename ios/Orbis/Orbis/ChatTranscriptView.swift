@@ -737,12 +737,6 @@ private struct BotInitialSyncAwareEmptyView: View {
                             .font(.orbisCaption())
                             .foregroundStyle(p.secondary)
                     }
-                    if !syncingUnconfirmed, let coord = formationCoordinator {
-                        OrbisBotCoordinatorEmptyCards(coordinator: coord) {
-                            onFocusComposer()
-                        }
-                        .frame(maxWidth: 440)
-                    }
                 }
                 .padding(24)
             } else {

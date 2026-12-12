@@ -20,6 +20,12 @@ class ReplyCompletionTest {
         assertEquals("turn",confirmedReplyCompletions(before,after).single().turn)
     }
 
+    @Test fun workerCompletionDoesNotDuplicateTheBotResult() {
+        val before = active()
+        val after = finished(before).copy(runtimes = before.runtimes.mapValues { it.value.copy(botRole = "worker") })
+        assertTrue(confirmedReplyCompletions(before, after).isEmpty())
+    }
+
     @Test fun exactCompletionNotifiesOnceAndItsReceiptsSurviveReplayAndRestart() {
         val before = active(); val after = finished(before)
         val notice = confirmedReplyCompletions(before,after).single()

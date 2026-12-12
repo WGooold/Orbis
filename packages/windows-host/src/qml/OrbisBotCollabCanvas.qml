@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import Orbis.Host
 import "AgentCatalog.js" as AgentCatalog
+import "BotWorkbench.js" as Workbench
 
 Popup {
     id: root
@@ -32,6 +33,12 @@ Popup {
         return nodes.length > 0 ? nodes[0] : null
     }
 
+    // A worker question belongs in the decision dock, not in the review override flow.
+    readonly property bool canOverrideReview: !!group && group.status === "needs_you" && !!selectedNode
+        && selectedNode.status === "needs_you" && (selectedNode.role === "reviewer" || !!selectedNode.reworkTarget?.nodeId)
+    readonly property bool canPickWinner: !!group && group.status === "needs_you"
+        && Workbench.canPickWinner(group, selectedNode)
+
     onClosed: root.closeRequested()
 
     onGroupChanged: {
@@ -51,15 +58,6 @@ Popup {
         if (mode === "review_loop") return "审查闭环"
         if (mode === "race") return "多方案并行"
         return "协作编排"
-    }
-
-    function statusLabel(st) {
-        if (st === "completed") return "已完成"
-        if (st === "running") return "执行中"
-        if (st === "needs_you") return "待确认"
-        if (st === "failed") return "失败"
-        if (st === "skipped") return "已跳过"
-        return "排队中"
     }
 
     function statusColor(st) {
@@ -212,7 +210,7 @@ Popup {
                             }
                         }
                         Label {
-                            text: AgentCatalog.botDisplayName(nodeObj.agentKind || "codex") + "  " + root.statusLabel(nodeObj.status)
+                            text: AgentCatalog.botDisplayName(nodeObj.agentKind || "codex") + "  " + Workbench.statusLabel(nodeObj.status)
                             font.pixelSize: 12
                             color: Theme.inkMuted
                             elide: Text.ElideRight
@@ -256,7 +254,7 @@ Popup {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: root.selectedNode ? root.statusLabel(root.selectedNode.status) : ""
+                        text: root.selectedNode ? Workbench.statusLabel(root.selectedNode.status) : ""
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
                         color: root.selectedNode ? root.statusColor(root.selectedNode.status) : Theme.inkMuted
@@ -271,8 +269,26 @@ Popup {
                     elide: Text.ElideRight
                 }
 
+                ActionButton {
+                    id: activityToggle
+                    readonly property var lines: root.selectedNode && root.selectedNode.activityLog || []
+                    property bool expanded: false
+                    visible: lines.length > 0
+                    text: (expanded ? "▾ " : "▸ ") + "任务活动"
+                    onClicked: expanded = !expanded
+                }
                 Label {
-                    text: root.selectedNode ? (root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
+                    visible: activityToggle.visible && activityToggle.expanded
+                    text: Array.prototype.join.call(activityToggle.lines, "\n")
+                    textFormat: Text.PlainText
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    text: root.selectedNode ? ((root.selectedNode.status === "running" && root.selectedNode.activitySummary)
+                        || root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
                     font.pixelSize: 12
                     color: Theme.inkMuted
                     wrapMode: Text.WordWrap
@@ -284,7 +300,8 @@ Popup {
                 RowLayout {
                     spacing: 8
                     ActionButton {
-                        visible: root.group && root.group.mode === "race" && root.selectedNode && root.selectedNode.role === "contestant" && !root.group.winnerNodeId
+                        objectName: "botPickWinner"
+                        visible: root.canPickWinner
                         text: "采用此方案"
                         primary: true
                         implicitHeight: 40
@@ -292,12 +309,13 @@ Popup {
                         onClicked: root.controlRequested("select_race_winner", root.group.groupId, root.selectedNode.nodeId)
                     }
                     ActionButton {
-                        visible: root.group && root.group.mode === "review_loop" && root.group.status === "needs_you"
+                        objectName: "botOverrideReview"
+                        visible: root.canOverrideReview
                         text: "强制通过审查"
                         primary: true
                         implicitHeight: 40
                         enabled: root.connected
-                        onClicked: root.controlRequested("approve_review_override", root.group.groupId, "")
+                        onClicked: root.controlRequested("approve_review_override", root.group.groupId, root.selectedNode.nodeId)
                     }
                     ActionButton {
                         visible: root.group && (root.group.status === "running" || root.group.status === "needs_you")

@@ -1,3 +1,4 @@
+#include <QDateTime>
 #include "../HostController.h"
 #include "../NeuSurface.h"
 #include <QApplication>
@@ -234,9 +235,26 @@ private slots:
         auto *delegationBtn = findVisualItem(settingsPopupContent, "toggleBotDelegationBtn");
         auto *lookAroundBtn = findVisualItem(settingsPopupContent, "toggleBotLookAroundBtn");
         auto *openDirBtn = findVisualItem(settingsPopupContent, "openBotDirBtn");
-        auto *thinkingMedBtn = findVisualItem(settingsPopupContent, "botThinkingBtn_medium");
         auto *closeBotSettingsBtn = findVisualItem(settingsPopupContent, "closeBotSettingsBtn");
-        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && thinkingMedBtn && thinkingMedBtn->isVisible() && closeBotSettingsBtn);
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && closeBotSettingsBtn);
+        const auto original = QJsonObject::fromVariantMap(controller.hostBot());
+        auto modelSnapshot = original;
+        modelSnapshot["modelReady"] = true;
+        modelSnapshot["supportedThinkingLevels"] = QJsonArray{"minimal", "high", "xhigh", "max"};
+        modelSnapshot["thinkingLevel"] = "max";
+        controller.applyHostBot(modelSnapshot);
+        QTRY_VERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_max"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_max")->property("selected").toBool());
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_minimal")->isVisible());
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_xhigh")->isVisible());
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_medium"));
+        modelSnapshot["supportedThinkingLevels"] = QJsonArray{"off"};
+        modelSnapshot["thinkingLevel"] = "off";
+        controller.applyHostBot(modelSnapshot);
+        QTRY_VERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_off"));
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_off")->isEnabled());
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_max"));
+        controller.applyHostBot(original);
         if (!shotDir.isEmpty()) {
             QDir().mkpath(shotDir);
             QTest::qWait(120);
@@ -249,6 +267,10 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > r2 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
+        QCOMPARE(controller.hostBot().value("decisionMode").toString(), QString("manual"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_manual"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_smart"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_full"));
 
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), false);
         {
@@ -374,6 +396,10 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeAddDir && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 3);
+        for (const auto &mode : {QString("smart"), QString("full"), QString("manual")}) {
+            controller.saveBot({{"decisionMode", mode}});
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("decisionMode").toString() == mode && !controller.busy(), 10000);
+        }
         QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_2") != nullptr);
 
@@ -575,6 +601,28 @@ private slots:
         QTRY_VERIFY(statusLabel && modelSelectBtn && modelSelectBtn->isVisible() && clearBtn && clearBtn->isVisible() && decisionDock && decisionDock->isVisible() && watchBtn && watchBtn->isVisible() && settledRow && settledRow->isVisible());
         QCOMPARE(statusLabel->property("text").toString(), QString("1 个等待审批"));
 
+        auto *reject = findVisualItem(botPane, "dockRejectBtn");
+        QTRY_VERIFY(reject && reject->isVisible());
+        auto waiting = liveSnap;
+        auto items = waiting.value("items").toArray();
+        auto worker = items.at(0).toObject();
+        worker.insert("agentKind", "claude");
+        worker.insert("pendingPrompt", "等待电脑端处理，请检查 Claude Code 终端");
+        items.replace(0, worker);
+        waiting.insert("items", items);
+        waiting.insert("revision", liveSnap.value("revision").toInt() + 1);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", waiting}});
+        QTRY_VERIFY(decisionDock->isVisible() && !reject->isVisible());
+        worker.insert("pendingAction", QJsonObject{{"requestId", "r"}, {"prompt", "确认？"}});
+        worker.insert("id", "another-worker");
+        items.append(worker); // A native wait must not cover another worker's approval.
+        waiting.insert("items", items);
+        waiting.insert("revision", liveSnap.value("revision").toInt() + 2);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", waiting}});
+        QTRY_VERIFY(reject->isVisible());
+        liveSnap.insert("revision", liveSnap.value("revision").toInt() + 3);
+        controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
+
         QTest::qWait(150);
         if (!shotDir.isEmpty()) {
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-02-bot-pane-light.png"));
@@ -602,6 +650,149 @@ private slots:
         if (!shotDir.isEmpty()) {
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-03-bot-pane-dark.png"));
         }
+
+        // Keep the real pane, but feed snapshots directly: no worker, approval or cleanup commands are sent.
+        const auto created = QDateTime(QDate(2024, 2, 3), QTime(9, 7)).toMSecsSinceEpoch();
+        const auto task = [created](const QString &id, const QString &status, const QString &owner = {}) {
+            QJsonObject item{{"id", id}, {"title", "same"}, {"cwd", "/repo"}, {"status", status},
+                             {"agentKind", "codex"}, {"sessionId", "session-" + id}};
+            item.insert("updatedAt", created + 3600000);
+            if (id != "orphan") item.insert("createdAt", created);
+            if (!owner.isEmpty()) item.insert("pipelineGroupId", owner);
+            return item;
+        };
+        const QJsonObject write{{"nodeId", "write"}, {"itemId", "impl"}, {"title", "Implementation"},
+                                {"role", "implementer"}, {"agentKind", "codex"}, {"status", "completed"}};
+        const QJsonObject review{{"nodeId", "read"}, {"itemId", "review"}, {"title", "Review"},
+                                 {"role", "reviewer"}, {"agentKind", "claude"}, {"status", "running"},
+                                 {"dependsOn", QJsonArray{"write"}}};
+        const QJsonObject loop{{"groupId", "loop"}, {"title", "same"}, {"mode", "review_loop"},
+                               {"createdAt", created}, {"updatedAt", created + 3600000},
+                               {"status", "running"}, {"nodes", QJsonArray{review, write}}, {"currentRound", 2}};
+        const auto inject = [&](const QJsonArray &groups, const QJsonArray &items) {
+            liveSnap.insert("revision", liveSnap.value("revision").toInt() + 1);
+            liveSnap.insert("collabGroups", groups);
+            liveSnap.insert("items", items);
+            liveSnap.insert("runningCount", 9);
+            liveSnap.insert("needsYouCount", 6);
+            liveSnap.insert("deskDigest", QJsonObject{});
+            controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
+        };
+        const auto find = [botPane](const QString &name) { return findVisualItem(botPane, name); };
+        const QJsonArray workers{task("impl", "completed"), task("review", "running", "loop")};
+        inject({loop}, workers);
+        auto *spotlight = findVisualItem(window->contentItem(), "page-button-7");
+        QVERIFY(spotlight);
+        QTRY_COMPARE(spotlight->property("botRunning").toInt(), 1);
+        QCOMPARE(spotlight->property("botNeedsYou").toInt(), 0);
+        auto approval = task("review", "needs_you", "loop");
+        approval.insert("pendingAction", QJsonObject{{"kind", "approval"}, {"requestId", "permission"}});
+        liveSnap.insert("allowApprovalDelegation", true);
+        inject({loop}, {task("impl", "completed"), approval});
+        QTRY_COMPARE(botPane->property("needsYouCount").toInt(), 1);
+        QCOMPARE(spotlight->property("botNeedsYou").toInt(), 0);
+        QVERIFY(decisionDock->isVisible());
+        approval.insert("pendingAction", QJsonObject{{"kind", "worker_ask"}, {"requestId", "question"}});
+        inject({loop}, {task("impl", "completed"), approval});
+        QTRY_COMPARE(spotlight->property("botNeedsYou").toInt(), 1);
+        liveSnap.insert("allowApprovalDelegation", false);
+        inject({loop}, workers);
+        QTRY_VERIFY(find("botCollabGroup_loop"));
+        QVERIFY(!find("botItem_impl") && !find("botItem_review"));
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("1 个协作组"));
+        QCOMPARE(botPane->property("runningCount").toInt(), 1);
+        QCOMPARE(botPane->property("needsYouCount").toInt(), 0);
+        QCOMPARE(botPane->property("completedCount").toInt(), 0);
+        QVERIFY(!clearBtn->isVisible() && !decisionDock->isVisible());
+        auto *progress = find("botGroupProgress_loop");
+        QVERIFY(progress);
+        const auto text = progress->property("text").toString();
+        QVERIFY2(text.contains("1/2") && text.contains("第 2 轮") && text.contains("已完成 → ") && text.contains("审查中"), qPrintable(text));
+        const QString createdLabel = "创建于 2024-02-03 09:07";
+        QVERIFY(find("botGroupTime_loop") && find("botGroupTime_loop")->isVisible());
+        QCOMPARE(find("botGroupTime_loop")->property("text").toString(), createdLabel);
+        QVERIFY(find("botMembers_loop"));
+        QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
+        QTRY_VERIFY(find("botItem_impl") && find("stopBotItem_review") && find("botOrigin_review"));
+        QVERIFY(find("botItemTime_impl") && find("botItemTime_review"));
+        QCOMPARE(find("botItemTime_impl")->property("text").toString(), createdLabel);
+        QCOMPARE(find("botItemTime_review")->property("text").toString(), createdLabel);
+        QCOMPARE(controller.hostBot().value("items").toList().size(), 2);
+        inject({loop}, workers);
+        QTRY_VERIFY(find("botItem_impl") && find("botOrigin_review"));
+        QVERIFY(QMetaObject::invokeMethod(find("botOrigin_review"), "clicked"));
+        auto *preview = botPane->findChild<QObject *>("botItemPreview");
+        QVERIFY(preview);
+        QTRY_VERIFY(preview->property("opened").toBool() && !controller.activityKinds().contains("botPreview"));
+        const auto generation = preview->property("generation").toInt();
+        const QVariantMap output{{"sessionId", "session-review"}, {"diff", "+only-review"},
+            {"messages", QVariantList{QVariantMap{{"role", "assistant"}, {"text", "Review approved"}}}}};
+        emit controller.botItemPreviewReady(generation - 1, "review", output);
+        QVERIFY(!preview->property("content").toString().contains("+only-review"));
+        emit controller.botItemPreviewReady(generation, "review", output);
+        QVERIFY(preview->property("content").toString().contains("+only-review"));
+        QVERIFY(preview->property("content").toString().contains("Review approved"));
+        QVERIFY(QMetaObject::invokeMethod(preview, "close"));
+        QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
+        botPane->setProperty("taskFilter", "done");
+        QTRY_VERIFY(!find("botCollabGroup_loop") && !find("botItem_impl"));
+        QVERIFY(find("botWorkbenchEmpty")->isVisible());
+
+        QJsonArray mixed = workers;
+        auto watch = task("watch", "running", "loop");
+        watch.insert("origin", "watched");
+        mixed.append(watch);
+        mixed.append(task("solo", "running"));
+        mixed.append(task("old", "failed", "loop"));
+        mixed.append(task("orphan", "failed", "truncated"));
+        mixed.append(task("a", "needs_you", "graph"));
+        mixed.append(task("b", "needs_you", "graph"));
+        const QJsonObject graph{{"groupId", "graph"}, {"title", "same"}, {"mode", "graph"}, {"status", "needs_you"}};
+        const QJsonObject draft{{"groupId", "draft"}, {"title", "same"}, {"mode", "dag"}, {"status", "draft"}};
+        const QJsonObject race{{"groupId", "race"}, {"title", "same"}, {"mode", "race"}, {"status", "cancelled"}};
+        inject({loop, graph, draft, race, graph}, mixed);
+        QTRY_VERIFY(find("botCollabGroup_race") && find("botItem_orphan"));
+        QVERIFY(find("botItemTime_orphan") && !find("botItemTime_orphan")->isVisible());
+        QVERIFY(find("botGroupTime_race") && !find("botGroupTime_race")->isVisible());
+        QVERIFY(!find("botCollabGroup_graph") && !find("botItem_old") && !find("botItem_watch"));
+        QVERIFY(!find("botWorkbenchEmpty")->isVisible() && decisionDock->isVisible());
+        QCOMPARE(botPane->property("runningCount").toInt(), 3);
+        QCOMPARE(botPane->property("needsYouCount").toInt(), 2);
+        QCOMPARE(botPane->property("completedCount").toInt(), 2);
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("4 个协作组 · 2 项任务 · 1 项跟踪"));
+        botPane->setProperty("taskFilter", "active");
+        QTRY_VERIFY(find("botCollabGroup_graph") && find("startCollabGroup_draft") && find("botCollabGroup_loop"));
+        QVERIFY(find("botItem_solo") && find("botItem_watch") && !find("botItem_orphan"));
+        QVERIFY(find("botItemTime_solo") && find("botItemTime_watch"));
+        QCOMPARE(find("botItemTime_solo")->property("text").toString(), createdLabel);
+        QCOMPARE(find("botItemTime_watch")->property("text").toString(), QString("开始跟踪于 2024-02-03 09:07"));
+        QVERIFY(!find("botCollabGroup_race") && !find("botItem_a") && !find("botItem_b"));
+        QVERIFY(find("dockApproveBtn")->isVisible() && find("dockRejectBtn")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
+        QTRY_VERIFY(find("botItem_old"));
+        QCOMPARE(controller.hostBot().value("items").toList().size(), mixed.size());
+
+        // Generic graphs can have a pending choice and an escalated review at the same time.
+        auto escalated = review;
+        escalated.insert("status", "needs_you");
+        auto pendingGraph = graph;
+        pendingGraph.insert("nodes", QJsonArray{write, escalated,
+            QJsonObject{{"nodeId", "other"}, {"title", "Other"}, {"status", "failed"}},
+            QJsonObject{{"nodeId", "gate"}, {"title", "Pick"}, {"status", "queued"},
+                        {"joinMode", "pick_one"}, {"dependsOn", QJsonArray{"write", "other"}}}});
+        inject({pendingGraph}, {task("impl", "completed", "graph"), task("review", "needs_you", "graph")});
+        QTRY_VERIFY(find("openCollabCanvasBtn_graph"));
+        QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_graph"), "clicked"));
+        auto *canvas = botPane->findChild<QObject *>("orbisBotCollabCanvasModal");
+        QVERIFY(canvas);
+        QTRY_VERIFY(canvas->property("opened").toBool());
+        canvas->setProperty("selectedNodeId", "write");
+        QTRY_VERIFY(canvas->property("canPickWinner").toBool() && !canvas->property("canOverrideReview").toBool());
+        canvas->setProperty("selectedNodeId", "other");
+        QVERIFY(!canvas->property("canPickWinner").toBool());
+        canvas->setProperty("selectedNodeId", "read");
+        QTRY_VERIFY(canvas->property("canOverrideReview").toBool() && !canvas->property("canPickWinner").toBool());
+        QVERIFY(QMetaObject::invokeMethod(canvas, "close"));
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
