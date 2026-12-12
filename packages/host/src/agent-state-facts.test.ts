@@ -38,6 +38,24 @@ const read = <T>(registry: AgentStateRegistry, domain: StateDomain, sessionId = 
   registry.read<T>(scope(sessionId, agentKind), domain);
 
 describe("AgentStateFacts 运行 / 模型 / 上下文", () => {
+  // BOT-ARCHIVE-01: losing the live runtime must not make a queue, approval or child safe to archive.
+  it("keeps outstanding work as a session-specific archive veto across disconnects", () => {
+    for (const event of [queued("q"), queued("u", "unconfirmed"),
+      { type: "interaction.requested", request: request("a") },
+      { type: "execution.tasks", tasks: { availability: "ready", truncated: false,
+        items: [{ id: "child", title: "Review", kind: "subagent", status: "waiting" }] } },
+      { type: "runtime.status", status: "running" },
+    ] satisfies RuntimeEvent[]) {
+      const { facts } = setup();
+      facts.observe("codex:r1", metadata());
+      expect(facts.hasUnfinishedSession("codex", "s1")).toBe(false);
+      facts.observe("codex:r1", event);
+      facts.runtimeOffline("codex:r1", "disconnected");
+      expect(facts.hasUnfinishedSession("codex", "s1")).toBe(true);
+      expect(facts.hasUnfinishedSession("pi", "s1")).toBe(false);
+    }
+  });
+
   // S33 / SC52: all backends use the same task domain; partial evidence updates known
   // children even before metadata arrives and never fabricates completion.
   it.each(["codex", "codexDesktop", "dsh", "pi", "claude"] as const)("%s shares task reconciliation independent of main phase", agentKind => {

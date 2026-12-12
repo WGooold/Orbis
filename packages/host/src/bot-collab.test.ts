@@ -446,6 +446,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     const callbacks: BotForemanToolCallbacks = {
       listWorkspaces: ok,
       searchHistory: ok,
+      setSessionsArchived: ok,
       readSession: ok,
       lookAround: ok,
       watchSession: ok,

@@ -1789,6 +1789,46 @@ describe("CodexRuntime", () => {
     h.server.onExit?.(0);
   });
 
+  // BOT-ARCHIVE-01: only an exact, unloaded native thread with verified child tasks is eligible.
+  it.each([[true, false], [false, false], [true, true], [false, true]] as const)(
+    "checks native state and scope before bot archive (archived=%s, desktop=%s)", async (archived, desktop) => {
+      const h = makeHarness({ desktop, taskRegistry: [] });
+      if (desktop) h.runtime.seedDesktopThreads(["th-1"]);
+      h.runtime.markStarted();
+      if (desktop) {
+        await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/loaded/list", {}));
+        h.resolveNext({ data: [] });
+      }
+      const guard = vi.fn();
+      const result = h.runtime.setArchived(desktop ? "codex-desktop:th-1" : "th-1", archived, guard);
+      await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/read", { threadId: "th-1" }));
+      const path = `/test/${archived ? "sessions" : "archived_sessions"}/rollout.jsonl`;
+      h.resolveNext({ thread: { id: "th-1", path, cwd: "/project", status: { type: "notLoaded" } } });
+      await vi.waitFor(() => expect(h.requests).toHaveBeenLastCalledWith(archived ? "thread/archive" : "thread/unarchive", { threadId: "th-1" }));
+      expect(guard).toHaveBeenCalledWith("/project");
+      h.resolveNext({});
+      await result;
+      expect(h.runtime.directoryEntries()).toEqual([]);
+      expect(h.requests.mock.calls.map(([method]) => method)).not.toContain("thread/resume");
+      h.server.onExit?.(0);
+    });
+
+  it("vetoes loaded threads, outstanding tasks and unavailable child inventory for bot archive", async () => {
+    for (const options of [{}, { taskRegistry: [{ id: "child", parentThreadId: "th-1", status: { type: "active" } }] }]) {
+      const h = makeHarness(options);
+      h.runtime.markStarted();
+      await expect(h.runtime.setArchived("th-1", true, vi.fn())).rejects.toMatchObject({ code: "session_busy" });
+      expect(h.requests.mock.calls.map(([method]) => method)).not.toContain("thread/archive");
+    }
+    const h = makeHarness({ taskRegistry: [] });
+    h.runtime.markStarted();
+    const result = h.runtime.setArchived("th-1", true, vi.fn());
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/read", { threadId: "th-1" }));
+    h.resolveNext({ thread: { id: "th-1", path: "/test/sessions/a.jsonl", cwd: "/project", status: { type: "idle" } } });
+    await expect(result).rejects.toMatchObject({ code: "session_busy" });
+    expect(h.requests.mock.calls.map(([method]) => method)).not.toContain("thread/archive");
+  });
+
   it("archive state follows native success; retries and external notifications preserve the same session", async () => {
     const h = makeHarness();
     h.runtime.markStarted();

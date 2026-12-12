@@ -30,6 +30,7 @@ function createStubToolCallbacks(overrides: Partial<BotForemanToolCallbacks> = {
   return {
     listWorkspaces: vi.fn(async () => [{ repoPath: "/tmp/orbis", name: "orbis", branch: "main", dirtyCount: 1 }]),
     searchHistory: vi.fn(async () => []),
+    setSessionsArchived: vi.fn(async () => ({ results: [] })),
     readSession: vi.fn(async () => ({ session: null, messages: [], truncated: false })),
     lookAround: vi.fn(async () => ({ activeCount: 1 })),
     watchSession: vi.fn(async (a) => ok(a)),

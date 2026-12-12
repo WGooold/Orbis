@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mergeAgentTaskInventory } from "./agent-tasks.js";
+import { hasActiveAgentTasks, mergeAgentTaskInventory } from "./agent-tasks.js";
 
 import {
   type AgentCapabilityItem, type AgentContextState, type AgentDeliveryItem, type AgentExecutionState,
@@ -206,6 +206,10 @@ export class AgentStateFacts {
     const session = this.#sessionFor(runtimeId);
     if (!session) return false;
     if (sessionId && session.sessionId !== sessionId) return true;
+    return this.#hasKnownWait(session, turnId);
+  }
+
+  #hasKnownWait(session: SessionFacts, turnId?: string): boolean {
     if (session.status === "waiting_local_interaction" || session.interactions.size) return true;
     if (session.fresh.has("delivery")) {
       for (const entry of session.queue.values()) if (entry.state === "accepted") return true;
@@ -217,6 +221,16 @@ export class AgentStateFacts {
     const tasks = session.tasks;
     return tasks?.availability === "ready" &&
       tasks.items.some(t => t.status === "pending" || t.status === "running" || t.status === "waiting");
+  }
+
+  /** BOT-ARCHIVE-01: a disconnected source does not settle outstanding work. */
+  hasUnfinishedSession(agentKind: AgentKind, sessionId: string): boolean {
+    const session = this.#sessions.get(agentKind + "\u0000" + sessionId);
+    if (!session) return false;
+    return session.status !== "idle" || this.#hasKnownWait(session) ||
+      Boolean(session.turn && (!session.turn.outcome || session.turn.outcome === "unknown")) ||
+      [...session.queue.values()].some(item => ["accepted", "unconfirmed", "not_cancelable"].includes(item.state)) ||
+      hasActiveAgentTasks(session.tasks);
   }
 
   scopeOf(runtimeId: string): StateScope | undefined {

@@ -60,6 +60,29 @@ describe("ClaudeSessionCatalog", () => {
 });
 
 describe("ClaudeArchiveStore", () => {
+  // BOT-ARCHIVE-01: a failed commit must not become a false success on catalog readback or retry.
+  it("keeps the previous archive index after a failed write and serializes retries", async () => {
+    const path = join(await temp(), "claude-archive.json");
+    const store = new ClaudeArchiveStore(path);
+    await store.set("a", true);
+    const blocked = `${path}.${process.pid}.tmp`;
+    await mkdir(blocked);
+    await expect(store.set("b", true)).rejects.toThrow();
+    expect([...await store.archived()]).toEqual(["a"]);
+    await rm(blocked, { recursive: true });
+    await Promise.all([store.set("b", true), store.set("a", false)]);
+    expect([...await new ClaudeArchiveStore(path).archived()]).toEqual(["b"]);
+  });
+
+  it("does not overwrite an unreadable index using an earlier snapshot", async () => {
+    const path = join(await temp(), "claude-archive.json");
+    const store = new ClaudeArchiveStore(path);
+    await store.set("a", true);
+    await writeFile(path, "invalid");
+    await expect(store.set("b", true)).rejects.toThrow();
+    expect(await readFile(path, "utf8")).toBe("invalid");
+  });
+
   it("persists archived Session ids without touching transcripts", async () => {
     const dir = await temp();
     const path = join(dir, "state", "claude-archive.json");

@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
+  AgentKindSchema,
   BotThinkingLevelSchema,
   BotCodexPermissionsSchema,
   ORBIS_DEFAULT_BOT_ID,
@@ -71,7 +72,7 @@ import {
 } from "./bot-collab.js";
 import { createBotCodingTools } from "./bot-coding-tools.js";
 import { BotCoreEngine, botThinkingState } from "./bot-core-engine.js";
-import { BotHistoryService, type BotHistorySessionRecord } from "./bot-history.js";
+import { BotHistoryService, type BotArchiveOutcome, type BotHistorySessionRecord, type BotSessionTarget } from "./bot-history.js";
 import {
   READD_GUARD_WINDOW_MS,
   TIDY_UP_OPS_MAX_LOSS,
@@ -100,6 +101,7 @@ import {
 import { extractSoulSpecialty, formatProjectScopeSummary, normalizeProjectDirs, pathBasename } from "./bot-templates.js";
 import {
   createBotForemanTools,
+  MAX_BOT_ARCHIVE_BATCH,
   type BotForemanCollabNodeToolInput,
   type BotForemanToolCallbacks,
 } from "./bot-tools.js";
@@ -320,6 +322,7 @@ export type BotHostCallbacks = {
   listSessions: () => Promise<readonly BotSessionSummary[]>;
   deliverySessions?: () => Promise<readonly BotSessionSummary[]>;
   listCatalogSessions?: () => Promise<readonly BotHistorySessionRecord[]>;
+  setSessionArchived?: (target: BotSessionTarget, archived: boolean, inScope: (cwd: string) => boolean) => Promise<BotArchiveOutcome>;
   listKnownDirectories?: () => Promise<readonly string[]>;
   activateSession: (params: {
     target:
@@ -505,7 +508,8 @@ export class BotManager {
             limit: maxMessages,
           })
           .catch(() => null);
-        if (!out) return [];
+        if (!out || out.runtimeId !== session.runtimeId || out.sessionId !== session.sessionId ||
+            (out.agentKind && out.agentKind !== session.agentKind)) return [];
         return out.entries.map((e) => ({
           role: e.role === "tool" ? ("system" as const) : e.role,
           text: e.text,
@@ -1148,7 +1152,7 @@ export class BotManager {
     return changed;
   }
 
-  async ownedTargetSet(): Promise<{ homeDir: string; runtimeIds: string[]; sessionIds: string[] }> {
+  async ownedTargetSet(includeWatches = false): Promise<{ homeDir: string; runtimeIds: string[]; sessionIds: string[] }> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const runtimeIds = new Set<string>([this.runtimeId]);
     const sessionIds = new Set<string>([this.runtimeId]);
@@ -1156,8 +1160,10 @@ export class BotManager {
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
     for (const rid of internal.retiredBotRuntimeIds) if (rid) runtimeIds.add(rid);
     for (const sid of internal.retiredBotSessionIds) if (sid) sessionIds.add(sid);
-    for (const item of ledger.items) {
-      if (item.origin !== "watched") {
+    // Watches are not owned workers. Include even quarantined watches only as
+    // a veto for ordinary-session changes, never to hide them from the catalog.
+    for (const item of includeWatches ? [...ledger.items, ...this.#pendingWatches.keys()] : ledger.items) {
+      if (includeWatches || item.origin !== "watched") {
         if (item.runtimeId) runtimeIds.add(item.runtimeId);
         if (item.sessionId) sessionIds.add(item.sessionId);
       }
@@ -1169,8 +1175,8 @@ export class BotManager {
     };
   }
 
-  async collectOwnedTargets(): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
-    const owned = await this.ownedTargetSet();
+  async collectOwnedTargets(includeWatches = false): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
+    const owned = await this.ownedTargetSet(includeWatches);
     return {
       homeDirs: [owned.homeDir],
       runtimeIds: owned.runtimeIds,
@@ -1871,7 +1877,11 @@ export class BotManager {
       if (!this.#isPathWithinProjectScope(c.cwd, ledger)) continue;
       if ((c.runtimeId && retiredRt.has(c.runtimeId)) || retiredSess.has(c.sessionId)) continue;
       const key = `${c.agentKind}:${c.sessionId}`;
-      if (!byKey.has(key)) {
+      const live = byKey.get(key);
+      if (live) {
+        if (c.archived !== undefined) live.archived = c.archived;
+        live.firstMessage ??= c.firstMessage;
+      } else {
         const repoPath = c.repoPath ?? (await this.#normalizeRepoDirectory(c.cwd));
         byKey.set(key, { ...c, repoPath });
       }
@@ -1949,22 +1959,57 @@ export class BotManager {
         return { count: hits.length, sessions: hits };
       },
 
-      readSession: async ({ sessionId, maxMessages, maxBytes }) => {
+      setSessionsArchived: async ({ sessions, archived }) => {
+        if (typeof archived !== "boolean" || !Array.isArray(sessions) || !sessions.length || sessions.length > MAX_BOT_ARCHIVE_BATCH) {
+          throw new BotError(`请指定归档状态和 1–${MAX_BOT_ARCHIVE_BATCH} 个会话`);
+        }
+        const cb = this.#callbacks;
+        const ledger = await this.#loadLedger();
+        await this.#ledgerTail;
+        const dirs = ledger.projectDirs;
+        const results = [];
+        for (const target of sessions) {
+          const { agentKind, sessionId } = target ?? {};
+          let outcome: BotArchiveOutcome;
+          if (!AgentKindSchema.safeParse(agentKind).success || typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 256) {
+            outcome = { status: "skipped", reason: "缺少明确的 agentKind 和 sessionId" };
+          } else if (!cb?.setSessionArchived || this.#disposed || this.#callbacks !== cb || !ledger.enabled || dirs !== ledger.projectDirs) {
+            outcome = { status: "skipped", reason: "归档能力不可用或 Bot 权限已变化" };
+          } else {
+            // The Host supplies the native cwd inside the session lane, never a tool argument.
+            const tail = this.#ledgerTail;
+            await tail;
+            const inScope = (cwd: string) => !this.#disposed && this.#callbacks === cb && ledger.enabled &&
+              dirs === ledger.projectDirs && tail === this.#ledgerTail && this.#isPathWithinProjectScope(cwd, ledger);
+            try {
+              outcome = await cb.setSessionArchived({ agentKind, sessionId }, archived, inScope);
+            } catch {
+              outcome = { status: "failed", reason: "归档请求异常，结果未确认，请重新检索" };
+            }
+          }
+          results.push({ agentKind, sessionId, ...outcome });
+        }
+        return { archived, results };
+      },
+
+      readSession: async ({ sessionId, agentKind, maxMessages, maxBytes }) => {
         const ledger = await this.#loadLedger();
         const cb = this.#callbacks;
         const limit = Math.max(1, Math.min(50, maxMessages ?? 20));
         const matchedItem = ledger.items.find(
-          (i) => i.id === sessionId || i.runtimeId === sessionId || i.sessionId === sessionId,
+          (i) => agentKind ? i.agentKind === agentKind && i.sessionId === sessionId
+            : i.id === sessionId || i.runtimeId === sessionId || i.sessionId === sessionId,
         );
         const liveSessions = cb ? await cb.listSessions().catch(() => []) : [];
         const matchedLive = liveSessions.find(
-          (s) => s.runtimeId === (matchedItem?.runtimeId ?? sessionId) || s.sessionId === (matchedItem?.sessionId ?? sessionId),
+          (s) => agentKind ? s.agentKind === agentKind && s.sessionId === sessionId
+            : s.runtimeId === (matchedItem?.runtimeId ?? sessionId) || s.sessionId === (matchedItem?.sessionId ?? sessionId),
         );
         if ((matchedItem && !this.#canManageItem(ledger, matchedItem)) ||
             (matchedLive && !this.#isPathWithinProjectScope(matchedLive.cwd, ledger))) {
           return { error: "会话不在当前项目 Bot 的管辖范围内" };
         }
-        const targetRuntime = matchedItem?.runtimeId ?? matchedLive?.runtimeId ?? null;
+        const targetRuntime = agentKind ? matchedLive?.runtimeId : matchedItem?.runtimeId ?? matchedLive?.runtimeId ?? null;
         const targetSession = matchedItem?.sessionId ?? matchedLive?.sessionId ?? sessionId;
         if (targetRuntime && cb?.readSessionOutput) {
           const out = await cb.readSessionOutput({
@@ -1972,7 +2017,8 @@ export class BotManager {
             sessionId: targetSession,
             limit,
           });
-          if (out && out.entries.length > 0) {
+          if (out && out.entries.length > 0 && (!agentKind || (out.runtimeId === targetRuntime &&
+              out.sessionId === targetSession && (!out.agentKind || out.agentKind === agentKind)))) {
             return {
               sessionId: targetSession,
               runtimeId: targetRuntime,
@@ -1984,6 +2030,7 @@ export class BotManager {
           }
         }
         const historical = await this.#historyService.readSession(targetSession ?? sessionId, {
+          ...(agentKind ? { agentKind } : {}),
           ...(maxMessages !== undefined ? { maxMessages } : {}),
           ...(maxBytes !== undefined ? { maxBytes } : {}),
         });

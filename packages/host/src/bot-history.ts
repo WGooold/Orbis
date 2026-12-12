@@ -21,6 +21,8 @@ export interface BotHistorySessionRecord {
   firstMessage: string | null;
   modifiedAt: number;
   online: boolean;
+  /** Only catalog-backed history has a confirmed archive state. */
+  archived?: boolean;
   status: "running" | "idle" | "needs_you";
   transcriptPath?: string | null;
 }
@@ -35,8 +37,16 @@ export interface BotHistorySearchQuery {
   query?: string;
   repoPath?: string;
   agentKind?: AgentKind;
+  archived?: boolean;
+  offset?: number;
   limit?: number;
 }
+
+export type BotSessionTarget = Pick<BotHistorySessionRecord, "agentKind" | "sessionId">;
+export type BotArchiveOutcome = {
+  status: "changed" | "unchanged" | "skipped" | "failed";
+  reason: string;
+};
 
 export interface BotHistoryProvider {
   listSessions(): Promise<BotHistorySessionRecord[]> | BotHistorySessionRecord[];
@@ -140,11 +150,13 @@ export class BotHistoryService {
     const sessions = await this.provider.listSessions();
     const q = (params.query ?? "").trim().toLowerCase();
     const repoFilter = (params.repoPath ?? "").trim();
+    const offset = Math.max(0, params.offset ?? 0);
     const limit = Math.min(50, Math.max(1, params.limit ?? 20));
 
     return sessions
       .filter((s) => {
         if (params.agentKind && s.agentKind !== params.agentKind) return false;
+        if (params.archived !== undefined && s.archived !== params.archived) return false;
         if (repoFilter && s.repoPath !== repoFilter && s.cwd !== repoFilter && !s.cwd.startsWith(repoFilter + path.sep)) {
           return false;
         }
@@ -153,15 +165,17 @@ export class BotHistoryService {
         return haystack.includes(q);
       })
       .sort((a, b) => b.modifiedAt - a.modifiedAt)
-      .slice(0, limit);
+      .slice(offset, offset + limit);
   }
 
   async readSession(
     sessionId: string,
-    options?: { maxMessages?: number; maxBytes?: number },
+    options?: { agentKind?: AgentKind; maxMessages?: number; maxBytes?: number },
   ): Promise<{ session: BotHistorySessionRecord | null; messages: BotHistoryMessage[]; truncated: boolean }> {
     const sessions = await this.provider.listSessions();
-    const found = sessions.find((s) => s.sessionId === sessionId || s.runtimeId === sessionId) ?? null;
+    const found = sessions.find((s) => options?.agentKind
+      ? s.agentKind === options.agentKind && s.sessionId === sessionId
+      : s.sessionId === sessionId || s.runtimeId === sessionId) ?? null;
     if (!found) {
       return { session: null, messages: [], truncated: false };
     }

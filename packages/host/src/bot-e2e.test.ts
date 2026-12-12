@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -27,7 +27,7 @@ import {
   type EnvelopeV2,
 } from "@orbis/protocol";
 import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
-import { PiBackend } from "./agent-backend.js";
+import { ClaudeBackend, PiBackend } from "./agent-backend.js";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -35,6 +35,7 @@ import type { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
 import { ExtensionManager } from "./extension-manager.js";
 import { HostService } from "./host-service.js";
+import { piArchiveRoot } from "./session-archive.js";
 
 const hub = vi.hoisted(() => ({
   hostSocket: undefined as (EventEmitter & { send: (t: string) => void }) | undefined,
@@ -262,6 +263,159 @@ afterEach(async () => {
 });
 
 describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
+  // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
+  it("archives and restores ordinary sessions by exact identity with per-item confirmation and no launch", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-archive-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host"), cwd = join(root, "project"), other = join(root, "project-other");
+    const sessionsRoot = join(root, "sessions"), configDir = join(root, "claude");
+    const file = (id: string, archived = false) => join(archived ? piArchiveRoot(sessionsRoot) : sessionsRoot, "group", `${id}.jsonl`);
+    for (const dir of [stateDir, cwd, other, join(sessionsRoot, "group"), join(configDir, "projects", "repo")]) {
+      await mkdir(dir, { recursive: true });
+    }
+    await symlink(other, join(cwd, "escape"), "junction");
+    const save = async (id: string, directory = cwd) => writeFile(file(id),
+      JSON.stringify({ type: "session", version: 3, id, cwd: directory, name: "shared title" }) + "\n");
+    for (const id of ["one", "two", "busy", "wait", "idle", "lost", "error", "worker", "moved"]) await save(id);
+    await save("outside", other);
+    await save("link", join(cwd, "escape"));
+    const original = await readFile(file("one"), "utf8");
+    await writeFile(join(configDir, "projects", "repo", "one.jsonl"), JSON.stringify({ type: "user", uuid: "u", cwd,
+      message: { content: "separate Claude session" } }) + "\n");
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [cwd] });
+    const owned = await bot.collectOwnedTargets();
+    const protect = vi.spyOn(bot, "collectOwnedTargets").mockResolvedValue({ ...owned, sessionIds: [...owned.sessionIds, "worker"] });
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, { version: 1, devices: [{ deviceId: "archive-phone",
+      devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk),
+      label: "Phone", createdAt: 1, revoked: false }] });
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot,
+      claude: { configDir }, openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot });
+    await activeHost.start();
+    const phone = new MemoryPhone("archive-phone", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor(m => m.type === "device.ready");
+    const local = vi.spyOn(activeHost, "localRuntimes", "get").mockReturnValue([
+      { name: "busy", cwd, runtimeId: "p1", sessionId: "busy", status: "running" },
+      { name: "wait", cwd, runtimeId: "p2", sessionId: "wait", status: "waiting_local_interaction" },
+      { name: "idle", cwd, runtimeId: "p3", sessionId: "idle", status: "idle" },
+    ]);
+    const activate = vi.spyOn(PiBackend.prototype, "activate"), send = vi.spyOn(PiBackend.prototype, "dispatchCommand");
+    const claude = vi.spyOn(ClaudeBackend.prototype, "setArchived");
+    const native = PiBackend.prototype.setArchived;
+    const archive = vi.spyOn(PiBackend.prototype, "setArchived").mockImplementation(async function (this: PiBackend, id, archived, guard) {
+      if (id === "lost") return; // A successful send with no native state change is not success.
+      if (id === "error") throw new Error("native error");
+      return native.call(this, id, archived, guard);
+    });
+    const invoke = async (name: string, args: Parameters<typeof fauxToolCall>[1]) => {
+      let result: unknown;
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+        const last = context.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") result = JSON.parse(last.content[0].text);
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.open({ prompt: name });
+      await vi.waitFor(() => expect(result).toBeDefined(), { timeout: 3000 });
+      return result;
+    };
+    const pi = (sessionId: string) => ({ agentKind: "pi", sessionId });
+    const set = (archived: boolean, ...ids: string[]) => invoke("set_sessions_archived", { archived, sessions: ids.map(pi) });
+    try {
+      const found = await invoke("search_history", { archived: false, query: "shared title" });
+      expect(found).toMatchObject({ sessions: expect.arrayContaining([expect.objectContaining(pi("one"))]) });
+      expect(JSON.stringify(found)).not.toContain(other);
+      await save("moved", other); // stale, formerly in-scope catalog hit
+      const blocked = ["outside", "link", "moved", "worker", "orbis-bot", "busy", "wait", "idle", "shared title"];
+      expect(await set(true, ...blocked, "lost", "one", "one", "error", "two")).toMatchObject({ results: [
+        ...blocked.map(sessionId => ({ sessionId, status: "skipped", reason: expect.any(String) })),
+        { status: "failed" }, { status: "changed" }, { status: "unchanged" }, { status: "failed" }, { status: "changed" },
+      ] });
+      expect(archive.mock.calls.map(([id]) => id)).toEqual(["lost", "one", "error", "two"]);
+      expect(claude).not.toHaveBeenCalled();
+      expect(await readFile(file("one", true), "utf8")).toBe(original);
+      expect(await phone.waitFor(m => m.type === "session.archive.changed")).toMatchObject({ ...pi("one"), archived: true });
+      phone.send({ type: "session.list", requestId: "catalog" });
+      expect(await phone.waitFor(m => m.requestId === "catalog")).toMatchObject({ sessions: expect.arrayContaining([
+        expect.objectContaining({ ...pi("one"), archived: true }), expect.objectContaining({ sessionId: "one", agentKind: "claude", archived: false }),
+      ]) });
+      expect(await invoke("search_history", { archived: true, agentKind: "pi" })).toMatchObject({ count: 2 });
+      expect(await invoke("search_history", { archived: true, agentKind: "pi", offset: 1, limit: 1 })).toMatchObject({ count: 1 });
+      expect(await invoke("search_history", { archived: true, agentKind: "pi", offset: 2 })).toMatchObject({ count: 0 });
+      expect(await invoke("read_session", pi("one"))).toMatchObject({ session: { ...pi("one"), archived: true } });
+      expect(await set(false, "one", "one")).toMatchObject({ results: [{ status: "changed" }, { status: "unchanged" }] });
+      expect(await readFile(file("one"), "utf8")).toBe(original);
+      expect(await phone.waitFor(m => m.type === "session.archive.changed" && m.archived === false)).toMatchObject(pi("one"));
+      expect(await invoke("search_history", { archived: true })).toMatchObject({ sessions: [{ ...pi("two"), archived: true }] });
+      for (const archived of [true, false]) {
+        const target = { agentKind: "claude", sessionId: "one" };
+        expect(await invoke("set_sessions_archived", { archived, sessions: [target] })).toMatchObject({ results: [{ status: "changed" }] });
+        expect(await invoke("read_session", target)).toMatchObject({ session: { ...target, archived, firstMessage: "separate Claude session" } });
+      }
+      // The Claude display catalog hides duplicate IDs. Neither copy may authorize a global index change.
+      await mkdir(join(configDir, "projects", "other"));
+      await writeFile(join(configDir, "projects", "other", "one.jsonl"), JSON.stringify({ type: "user", cwd: other, message: { content: "outside" } }));
+      expect(await invoke("set_sessions_archived", { archived: true, sessions: [{ agentKind: "claude", sessionId: "one" }] }))
+        .toMatchObject({ results: [{ status: "skipped" }] });
+      expect(claude).toHaveBeenCalledTimes(2);
+      expect(await invoke("set_sessions_archived", { archived: true, sessions: [{ agentKind: "hermes", sessionId: "missing" }] }))
+        .toMatchObject({ results: [{ status: "skipped", reason: expect.stringContaining("不支持") }] });
+      expect(activate).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of [protect, local, activate, send, claude, archive]) spy.mockRestore();
+      bot.dispose();
+    }
+  });
+
+  // BOT-ARCHIVE-01: Bot and device operations serialize by native identity. A stale project grant
+  // must not survive the backend's async lookup, even when the visible catalog is still cached.
+  it("serializes bot archive with restore and rechecks project scope before the Pi file move", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-archive-race-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "repo"), other = join(stateDir, "other"), sessionsRoot = join(stateDir, "pi");
+    const file = join(sessionsRoot, "group", "test.jsonl");
+    await Promise.all([mkdir(cwd), mkdir(other), mkdir(join(sessionsRoot, "group"), { recursive: true })]);
+    const target = { agentKind: "pi", sessionId: "test" } as const;
+    const content = JSON.stringify({ type: "session", version: 3, id: target.sessionId, cwd }) + "\n";
+    await writeFile(file, content);
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [cwd] });
+    const attach = vi.spyOn(bot, "attachHost");
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot,
+      openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot });
+    await activeHost.start();
+    const set = attach.mock.calls[0]![0]!.setSessionArchived!;
+    const native = PiBackend.prototype.setArchived;
+    const write = vi.spyOn(PiBackend.prototype, "setArchived");
+    try {
+      const results = await Promise.all([set(target, true, () => true), set(target, false, () => true)]);
+      expect(results.map(r => r.status)).toEqual(["changed", "changed"]);
+      expect(await readFile(file, "utf8")).toBe(content);
+      write.mockImplementationOnce(async function (this: PiBackend, id, archived, guard) {
+        await bot.configure({ projectDirs: [other] });
+        return native.call(this, id, archived, guard);
+      });
+      let result = "";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("set_sessions_archived", { archived: true, sessions: [target] })]), context => {
+        result = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.open({ prompt: "archive" });
+      await vi.waitFor(() => expect(result).toContain("skipped"));
+      expect(write).toHaveBeenCalledTimes(3);
+      expect(await readFile(file, "utf8")).toBe(content);
+    } finally {
+      write.mockRestore();
+      attach.mockRestore();
+      bot.dispose();
+    }
+  });
+
   it("binds bot launches and failed-start cleanup to the new native identity, never another runtime in that cwd", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-launch-"));
     tempDirs.push(stateDir);

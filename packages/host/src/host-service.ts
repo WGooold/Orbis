@@ -11,8 +11,8 @@
  */
 import { homedir, hostname } from "node:os";
 import { constants, realpathSync } from "node:fs";
-import { access, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, normalize } from "node:path";
+import { access, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { isAbsolute, join, normalize, sep } from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { createProcessToolContentStore, type ToolContentStore } from "@orbis/runtime-bridge";
@@ -29,7 +29,8 @@ import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
-import { BotError, BotWorkerStartupError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { BotError, BotWorkerStartupError, type BotHostCallbacks, type BotManager, type BotPendingApproval } from "./bot-manager.js";
+import type { BotArchiveOutcome, BotSessionTarget } from "./bot-history.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
@@ -3624,9 +3625,8 @@ export class HostService {
   }
 
   #botReadSessionOutput(runtimeId: string, sessionId: string | null, limit = 16) {
-    const rt = this.#runtimesSnapshot().find(
-      r => r.runtimeId === runtimeId || (sessionId !== null && r.sessionId === sessionId),
-    );
+    const live = this.#runtimesSnapshot();
+    const rt = live.find(r => r.runtimeId === runtimeId) ?? live.find(r => sessionId !== null && r.sessionId === sessionId);
     const effectiveRuntimeId = rt?.runtimeId ?? runtimeId;
     const scope = this.#agentFacts.scopeOf(effectiveRuntimeId);
     const entries = scope ? this.#conversationState.recentTranscript(scope, limit) : [];
@@ -3763,6 +3763,10 @@ export class HostService {
     if (this.#options.extensionManager) {
       manager.attachExtensions(this.#options.extensionManager);
     }
+    const orderedActivation = (activate: BotHostCallbacks["activateSession"]): BotHostCallbacks["activateSession"] =>
+      params => params.target.type === "resume"
+        ? this.#sessionLanes.run([sessionLane(params.target.sessionId)], () => activate(params))
+        : activate(params);
     manager.attachHost({
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
@@ -3794,6 +3798,7 @@ export class HostService {
             status: r.status === "waiting_local_interaction" ? "needs_you" : r.status ?? "idle",
           };
         }),
+      setSessionArchived: (target, archived, inScope) => this.#archiveBotSession(target, archived, inScope),
       listCatalogSessions: async () => {
         const catalog = await this.#catalogWithCache().catch(() => ({ sessions: [] as AgentSessionSummary[] }));
         return catalog.sessions
@@ -3807,6 +3812,7 @@ export class HostService {
             title: s.name || s.firstMessage || s.cwd,
             firstMessage: s.firstMessage ?? null,
             modifiedAt: s.modifiedAt,
+            ...(s.archived !== undefined ? { archived: s.archived } : {}),
             online: false,
             status: "idle" as const,
             transcriptPath: null,
@@ -3876,7 +3882,7 @@ export class HostService {
         this.#wakeDevices(notice.kind === "result" ? "task-completed" : "approval-requested",
           createHash("sha256").update(notice.id).digest("hex"), runtimeId, runtimeId);
       },
-      activateSession: async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, scopedProject, requireCurrent }) => {
+      activateSession: orderedActivation(async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, scopedProject, requireCurrent }) => {
         const kind = target.agentKind;
         const codexWorker = purpose === "worker" && target.type === "new" && isCodexKind(kind);
         const current = this.#sourceCurrent(kind);
@@ -4041,7 +4047,7 @@ export class HostService {
           ...(kind === "claude" && this.#claudeModsBridge.statusOf(found.runtimeId) === "waiting_local_interaction"
             ? { localWait: true } : {}),
         };
-      },
+      }),
       ensureForemanOnline: async (botId) => this.#botBackend?.ensureBotOnline(botId) ?? null,
       submitForemanPrompt: async (botId, promptText, opts) =>
         (await this.#botBackend?.submitPrompt(botId, promptText, opts)) ?? false,
@@ -5855,6 +5861,105 @@ export class HostService {
     this.#sendActivated(deviceId, requestId, selected.kind, activated, id);
   }
 
+  /** BOT-ARCHIVE-01. Search results are hints only. Read both sides directly;
+   * the shared catalog cache intentionally merges duplicate IDs and partial scans. */
+  async #archiveBotSession({ agentKind, sessionId }: BotSessionTarget, archived: boolean,
+    inScope: (cwd: string) => boolean): Promise<BotArchiveOutcome> {
+    const skip = (reason: string): BotArchiveOutcome => ({ status: "skipped", reason });
+    const manager = this.#options.botManager;
+    const backend = this.#backends.find(b => b.kind === agentKind);
+    // Only these adapters can recheck native identity and busy state at the write boundary.
+    if (!manager || !(backend instanceof PiBackend || backend instanceof ClaudeBackend || backend instanceof CodexRuntime)) {
+      return skip("后端不支持安全核验归档");
+    }
+    if (isBotRuntimeId(sessionId) || isCodexHistoryId(sessionId as unknown)) return skip("不是普通会话目录身份");
+    const current = this.#sourceCurrent(agentKind);
+    const store = backend instanceof CodexRuntime ? backend.historyStore : undefined;
+    const available = () => current() && !this.#disabledSources.has(agentKind) && this.#backends.includes(backend) &&
+      backend.isReady() && (!(backend instanceof CodexRuntime) || backend.historyStore === store);
+    if (!available()) return skip("后端未就绪或已停用");
+    const identities = new Set([sessionId]);
+    if (backend instanceof CodexRuntime) {
+      const native = backend.nativeHistoryId(sessionId);
+      identities.add(native);
+      identities.add(this.#codexHistory.id(backend.historyStore, native));
+      for (const runtime of this.#codexRuntimes(store)) identities.add(runtime.legacySessionIdFor(native));
+    }
+    const lookup = async () => {
+      if (backend instanceof ClaudeBackend) return backend.archiveState(sessionId);
+      const [active, hidden] = await Promise.all([backend.catalog(false), backend.catalog(true)]);
+      const matches = [...active, ...hidden].filter(s => s.sessionId === sessionId);
+      const row = matches[0];
+      return matches.length === 1 && row?.agentKind === agentKind && row.archived === hidden.includes(row) ? row : undefined;
+    };
+    return this.#sessionLanes.run([...identities].map(sessionLane), async () => {
+      if (!available()) return skip("后端已变化");
+      const before = await lookup().catch(() => undefined);
+      if (!before || !isAbsolute(before.cwd)) return skip("会话不存在、身份冲突或无法核对目录");
+      const [cwd, directory, protectedTargets] = await Promise.all([
+        realpath(before.cwd).catch(() => undefined), stat(before.cwd).catch(() => undefined),
+        manager.collectOwnedTargets(true).catch(() => undefined),
+      ]);
+      if (!cwd || !directory?.isDirectory() || !protectedTargets || !inScope(cwd)) return skip("超出项目范围或无法核对归属");
+      const botDirs = [join(this.#stateDir, "bot"), join(this.#stateDir, "bots"), ...protectedTargets.homeDirs];
+      const roots = await Promise.all(botDirs.map(dir => realpath(dir).catch(() => dir)));
+      if (roots.some(root => cwd === root || cwd.startsWith(root + sep)) ||
+          [...protectedTargets.sessionIds, ...protectedTargets.runtimeIds].some(id => identities.has(id))) {
+        return skip("Bot、派单或跟踪中的会话受保护");
+      }
+      const guard = (nativeCwd: string) => {
+        let currentCwd: string;
+        try { currentCwd = realpathSync(nativeCwd); }
+        catch { throw new SessionArchiveError("session_conflict", "无法确认会话当前目录"); }
+        if (!available() || nativeCwd !== before.cwd || currentCwd !== cwd || !inScope(cwd)) {
+          throw new SessionArchiveError("session_conflict", "会话归属、权限或后端已变化");
+        }
+        // Even idle attachments may own a writer. Never detach one on the Bot's behalf.
+        if (this.#runtimesSnapshot().some(r => identities.has(r.sessionId ?? r.runtimeId) || identities.has(r.runtimeId)) ||
+            [...identities].some(id => this.#botWorkerSessions.has(id) || this.#botWorkerRuntimes.has(id) ||
+              this.#agentFacts.hasUnfinishedSession(agentKind, id) ||
+              (backend instanceof CodexRuntime && this.#agentFacts.hasUnfinishedSession(agentKind === "codex" ? "codexDesktop" : "codex", id)))) {
+          throw new SessionArchiveError("session_busy", "会话在线、受保护或仍有未完成事项");
+        }
+      };
+      try {
+        guard(before.cwd);
+        if (before.archived === archived) return { status: "unchanged", reason: archived ? "已经归档" : "未归档" };
+        if (backend instanceof CodexRuntime) {
+          const peers = this.#codexRuntimes(store).filter(peer => peer !== backend);
+          const unloaded = await Promise.all(peers.map(peer => peer.confirmsNotLoaded(backend.nativeHistoryId(sessionId))));
+          if (!unloaded.every(Boolean)) return skip("无法确认其他 Codex 连接未打开此会话");
+        }
+        guard(before.cwd);
+        await this.#setArchived(backend, sessionId, archived, guard);
+      } catch (error) {
+        if (error instanceof SessionArchiveError) return skip(error.message);
+        return { status: "failed", reason: "后端归档操作失败，结果未确认" };
+      }
+      const after = await lookup().catch(() => undefined);
+      if (!available() || after?.cwd !== before.cwd || after.archived !== archived) {
+        return { status: "failed", reason: "目录回读未确认目标状态，请重新检索" };
+      }
+      this.#publishSessionArchive(backend, sessionId, archived);
+      return { status: "changed", reason: archived ? "已核验归档" : "已核验取消归档，未启动" };
+    });
+  }
+
+  async #setArchived(backend: AgentBackend, sessionId: string, archived: boolean, guard?: (cwd: string) => void): Promise<void> {
+    try {
+      await backend.setArchived(sessionId, archived, guard);
+    } finally {
+      // Even a failed native call can unload a thread or leave a completed file move.
+      this.#invalidateCatalog();
+    }
+  }
+
+  #publishSessionArchive(backend: AgentBackend, sessionId: string, archived: boolean, requester?: { deviceId: string; requestId: string }): void {
+    if (backend instanceof CodexRuntime) this.#publishCodexArchive(backend, backend.nativeHistoryId(sessionId), archived, requester);
+    else this.#broadcastDeviceMessage({ type: "session.archive.changed", agentKind: backend.kind, sessionId, archived,
+      ...(requester ? { requestId: requester.requestId } : {}) });
+  }
+
   /** §8 的四个请求。所有失败都走 `protocol.error` 并带回 `requestId`，不静默吞。 */
   async #handleSessionRequest(
     deviceId: string,
@@ -5914,17 +6019,8 @@ export class HostService {
       if (message.type === "session.archive") {
         const backend = this.#backends.find((candidate) => candidate.kind === message.agentKind && candidate.isReady());
         if (backend === undefined) throw new ActivationError("agent_unsupported", "对应的 agent 后端未就绪");
-        try {
-          await backend.setArchived(message.sessionId, message.archived);
-        } finally {
-          // Even a failed native call can unload a thread or leave a completed file move.
-          this.#invalidateCatalog();
-        }
-        if (backend instanceof CodexRuntime) this.#publishCodexArchive(backend, backend.nativeHistoryId(message.sessionId), message.archived, { deviceId, requestId });
-        else this.#broadcastDeviceMessage({
-          type: "session.archive.changed", requestId,
-          agentKind: message.agentKind, sessionId: message.sessionId, archived: message.archived,
-        });
+        await this.#setArchived(backend, message.sessionId, message.archived);
+        this.#publishSessionArchive(backend, message.sessionId, message.archived, { deviceId, requestId });
         return;
       }
       if (message.type === "session.list") {

@@ -36,7 +36,7 @@ async function moveWithoutReplacement(source: string, destination: string, asser
 export async function setPiSessionArchived(
   sessionId: string,
   archived: boolean,
-  options: { root?: string; assertIdle: () => void },
+  options: { root?: string; assertIdle: () => void; requireCurrent?: ((cwd: string) => void) | undefined },
 ): Promise<void> {
   const root = options.root ?? defaultPiSessionsRoot();
   const archiveRoot = piArchiveRoot(root);
@@ -46,12 +46,19 @@ export async function setPiSessionArchived(
   const sourceFile = source.files.get(sessionId);
   const targetFile = target.files.get(sessionId);
   if (sourceFile === undefined) {
-    if (targetFile !== undefined) return; // Desired state already reached (e.g. lost response).
+    if (targetFile !== undefined && !options.requireCurrent) return; // Desired state already reached (e.g. lost response).
     throw new SessionArchiveError("session_not_found", "找不到这个 Pi 会话");
   }
   const destination = join(toRoot, relative(fromRoot, sourceFile));
   if (targetFile !== undefined && targetFile !== destination) {
     throw new SessionArchiveError("session_conflict", "目标目录已有同 ID 的另一个会话，未移动文件");
   }
-  await moveWithoutReplacement(sourceFile, destination, options.assertIdle);
+  const matches = source.sessions.filter(row => row.sessionId === sessionId);
+  if (options.requireCurrent && (matches.length !== 1 || targetFile !== undefined)) {
+    throw new SessionArchiveError("session_conflict", "无法唯一核对 Pi 会话");
+  }
+  await moveWithoutReplacement(sourceFile, destination, () => {
+    options.assertIdle();
+    options.requireCurrent?.(matches[0]!.cwd);
+  });
 }

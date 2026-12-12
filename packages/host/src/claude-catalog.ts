@@ -30,25 +30,39 @@ export class ClaudeSessionCatalog {
   readonly #cache = new Map<string, Cached>();
 
   /** Newest first, at most 2000; a missing config or projects directory is an empty list. */
-  async scan(configDirs: readonly string[]): Promise<ClaudeSessionFile[]> {
+  async scan(configDirs: readonly string[], uniqueId?: string): Promise<ClaudeSessionFile[]> {
     const candidates: { path: string; sessionId: string; mtimeMs: number; size: number }[] = [];
     for (const configDir of new Set(configDirs)) {
       const projects = join(configDir, "projects");
       let names: string[];
-      try { names = await readdir(projects); } catch { continue; }
+      try { names = await readdir(projects); } catch (error) {
+        if (uniqueId !== undefined && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        continue;
+      }
       for (const name of names) {
         let files: string[];
-        try { files = await readdir(join(projects, name)); } catch { continue; }
+        try { files = await readdir(join(projects, name)); } catch (error) {
+          if (uniqueId !== undefined && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+          continue;
+        }
         for (const file of files) {
           const sessionId = SESSION_FILE.exec(file)?.[1];
-          if (sessionId === undefined) continue;
+          if (sessionId === undefined || (uniqueId !== undefined && sessionId !== uniqueId)) continue;
           const path = join(projects, name, file);
           try {
             const info = await stat(path);
             if (info.isFile()) candidates.push({ path, sessionId, mtimeMs: info.mtimeMs, size: info.size });
-          } catch { /* removed while scanning */ }
+          } catch (error) { if (uniqueId !== undefined) throw error; }
         }
       }
+    }
+    // The display catalog deduplicates IDs. A Bot write affects every copy of an ID,
+    // so require one native transcript and re-read its ownership without the display cache.
+    if (uniqueId !== undefined) {
+      const entry = candidates[0];
+      if (!entry || candidates.length !== 1) return [];
+      const file = await readSessionFile(entry.path, uniqueId, entry.size, entry.mtimeMs);
+      return file ? [file] : [];
     }
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const sessions: ClaudeSessionFile[] = [];
@@ -184,37 +198,38 @@ function userText(message: unknown): string | undefined {
  */
 export class ClaudeArchiveStore {
   readonly #path: string;
-  #ids: Set<string> | undefined;
   #write: Promise<void> = Promise.resolve();
 
   constructor(path: string) { this.#path = path; }
 
-  async archived(): Promise<ReadonlySet<string>> { return await this.#load(); }
+  async archived(): Promise<ReadonlySet<string>> {
+    try {
+      const parsed: unknown = JSON.parse(await readFile(this.#path, "utf8"));
+      const list = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>).sessionIds : undefined;
+      if (!Array.isArray(list) || !list.every(id => typeof id === "string" && SESSION_FILE.test(`${id}.jsonl`))) {
+        throw new Error("Claude 归档索引无法核对");
+      }
+      return new Set<string>(list);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+      throw error;
+    }
+  }
 
-  async set(sessionId: string, archived: boolean): Promise<void> {
-    const ids = await this.#load();
-    if (archived === ids.has(sessionId)) return;
-    if (archived) ids.add(sessionId); else ids.delete(sessionId);
-    const content = `${JSON.stringify({ version: 1, sessionIds: [...ids].sort() })}\n`;
+  async set(sessionId: string, archived: boolean, requireCurrent?: () => void): Promise<void> {
+    // A failed write must not appear as a confirmed change in the next catalog read.
     const write = this.#write.then(async () => {
+      const ids = new Set(await this.archived());
+      if (archived === ids.has(sessionId)) return;
+      if (archived) ids.add(sessionId); else ids.delete(sessionId);
+      const content = `${JSON.stringify({ version: 1, sessionIds: [...ids].sort() })}\n`;
       await mkdir(dirname(this.#path), { recursive: true });
       const temporary = `${this.#path}.${process.pid}.tmp`;
       await writeFile(temporary, content, { mode: 0o600 });
+      requireCurrent?.();
       await rename(temporary, this.#path);
     });
     this.#write = write.catch(() => undefined);
     await write;
-  }
-
-  async #load(): Promise<Set<string>> {
-    if (this.#ids !== undefined) return this.#ids;
-    let ids: string[] = [];
-    try {
-      const parsed: unknown = JSON.parse(await readFile(this.#path, "utf8"));
-      const list = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>).sessionIds : undefined;
-      if (Array.isArray(list)) ids = list.filter((id): id is string => typeof id === "string" && SESSION_FILE.test(`${id}.jsonl`));
-    } catch { /* absent or unreadable: nothing archived */ }
-    this.#ids ??= new Set(ids);
-    return this.#ids;
   }
 }

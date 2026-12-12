@@ -1657,7 +1657,7 @@ export class CodexRuntime implements AgentBackend {
       .map((entry) => ({ ...entry, archived }));
   }
 
-  async setArchived(sessionId: string, archived: boolean): Promise<void> {
+  async setArchived(sessionId: string, archived: boolean, guard?: (cwd: string) => void): Promise<void> {
     if (isDesktopAppServer(this.#server)) {
       if (!sessionId.startsWith(`${CODEX_DESKTOP_RUNTIME_ID}:`) || !this.#desktopKnown.has(this.#nativeSessionId(sessionId))) {
         throw new SessionArchiveError("session_not_found", "不属于 Codex Desktop 的会话");
@@ -1665,31 +1665,45 @@ export class CodexRuntime implements AgentBackend {
     } else if (this.#desktopKnown.has(sessionId)) {
       throw new SessionArchiveError("session_not_found", "此会话属于 Codex Desktop");
     }
-    return this.setNativeArchived(this.#nativeSessionId(sessionId), archived);
+    return this.setNativeArchived(this.#nativeSessionId(sessionId), archived, undefined, guard);
   }
 
-  async setNativeArchived(sessionId: string, archived: boolean, requireCurrent?: () => void): Promise<void> {
+  async setNativeArchived(sessionId: string, archived: boolean, requireCurrent?: () => void, guard?: (cwd: string) => void): Promise<void> {
     const thread = this.#threads.get(sessionId);
     if (thread !== undefined && (this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
     }
     // Read the native path, including archived sessions, to make a repeated desired-state request safe.
     const server = this.#server;
-    const before = await server.request("thread/read", { threadId: sessionId }) as {
-      thread?: { id?: string; path?: string; status?: { type?: string } };
-    };
-    if (before.thread?.status?.type === "active") {
+    if (guard) {
+      const tasks = await new CodexAgentTasks(sessionId).reconcile(() => this.#taskRegistry(server).read(sessionId));
+      if (tasks?.availability !== "ready" || hasActiveAgentTasks(tasks)) {
+        throw new SessionArchiveError("session_busy", "Codex 子任务未完结或无法核对");
+      }
+    }
+    const before = object(object(await server.request("thread/read", { threadId: sessionId })).thread);
+    const status = object(before.status).type;
+    if (status === "active") {
       throw new SessionArchiveError("session_busy", "请等待 Codex 完成当前任务后再归档");
     }
-    const path = before.thread?.path;
-    if (path === undefined) throw new SessionArchiveError("session_not_found", "会话尚未保存，无法归档");
-    const wasArchived = path.split(/[\\/]/).includes("archived_sessions");
-    if (requireCurrent && before.thread?.id !== sessionId) throw new SessionArchiveError("session_not_found", "无法核对 Codex 原生会话");
+    const path = before.path;
+    if (typeof path !== "string" || !path) throw new SessionArchiveError("session_not_found", "会话尚未保存，无法归档");
+    const directories = path.split(/[\\/]/);
+    const wasArchived = directories.includes("archived_sessions");
+    if ((requireCurrent || guard) && before.id !== sessionId) throw new SessionArchiveError("session_not_found", "无法核对 Codex 原生会话");
+    if (guard) {
+      if (this.#server !== server || this.#threads.has(sessionId) || status !== "notLoaded" || wasArchived === archived ||
+          (!wasArchived && !directories.includes("sessions")) ||
+          typeof before.cwd !== "string" || before.ephemeral === true || isCodexSubagentSource(before.source, before.parentThreadId)) {
+        throw new SessionArchiveError("session_busy", "Codex 会话仍已加载、状态变化或身份无法核对");
+      }
+      guard(before.cwd);
+    }
     requireCurrent?.();
     if (wasArchived !== archived) {
       await server.request(archived ? "thread/archive" : "thread/unarchive", { threadId: sessionId });
     }
-    if (archived) this.#deactivateThread(sessionId, "会话已归档");
+    if (archived && !guard) this.#deactivateThread(sessionId, "会话已归档");
   }
 
   /**
@@ -3405,16 +3419,20 @@ export class CodexRuntime implements AgentBackend {
     return tracked;
   }
 
-  #checkTaskRegistry(thread: ThreadState): Promise<void> {
-    const pending = this.#taskChecks.get(thread);
-    if (pending) return pending;
-    const server = this.#server;
+  #taskRegistry(server: CodexAppServer): CodexTaskRegistry {
     let registry = this.#taskRegistries.get(server);
     if (!registry) {
       registry = new CodexTaskRegistry((method, params) => server.request(method, params));
       this.#taskRegistries.set(server, registry);
     }
-    const checking = thread.tasks.reconcile(() => registry!.read(thread.id)).then(tasks => {
+    return registry;
+  }
+
+  #checkTaskRegistry(thread: ThreadState): Promise<void> {
+    const pending = this.#taskChecks.get(thread);
+    if (pending) return pending;
+    const server = this.#server;
+    const checking = thread.tasks.reconcile(() => this.#taskRegistry(server).read(thread.id)).then(tasks => {
       if (tasks && this.#server === server && this.#threads.get(thread.id) === thread) this.#emit(thread.id, { type: "execution.tasks", tasks });
     }).finally(() => this.#taskChecks.delete(thread));
     this.#taskChecks.set(thread, checking);

@@ -99,7 +99,7 @@ export interface AgentBackend {
   sessionConfiguration?(cwd: string): Promise<SessionConfigurationCatalog>;
   findLaunch?(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined;
   recoverLaunch?(marker: string, cwd: string, binding: string): Promise<string | undefined>;
-  setArchived(sessionId: string, archived: boolean): Promise<void>;
+  setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void>;
   /**
    * 激活一个会话。不归本后端的会话抛 `ActivationError("session_not_found")`，
    * 其余错误（cwd_missing / spawn_failed 等）原样上抛。
@@ -162,8 +162,9 @@ export class PiBackend implements AgentBackend {
     return scan.sessions.map((entry) => ({ ...entry, archived }));
   }
 
-  async setArchived(sessionId: string, archived: boolean): Promise<void> {
+  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void> {
     await setPiSessionArchived(sessionId, archived, {
+      requireCurrent,
       ...(this.#options.sessionsRoot === undefined ? {} : { root: this.#options.sessionsRoot }),
       assertIdle: () => {
         if (this.#options.sessionIsOnline?.(sessionId) ||
@@ -309,16 +310,24 @@ export class ClaudeBackend implements AgentBackend {
     }));
   }
 
-  async setArchived(sessionId: string, archived: boolean): Promise<void> {
+  async archiveState(sessionId: string): Promise<{ cwd: string; archived: boolean } | undefined> {
+    const { catalog, archive } = this.#options;
+    if (!catalog || !archive) return undefined;
+    const [[file], ids] = await Promise.all([catalog.scan(this.#configDirs(), sessionId), archive.archived()]);
+    return file && { cwd: file.cwd, archived: ids.has(sessionId) };
+  }
+
+  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void> {
     const archive = this.#options.archive;
     if (archive === undefined || this.#options.catalog === undefined) throw new SessionArchiveError("session_not_found", "Claude Code 会话目录不可用");
-    if (await this.#options.catalog.find(sessionId, this.#configDirs()) === undefined) {
+    const file = requireCurrent ? await this.archiveState(sessionId) : await this.#options.catalog.find(sessionId, this.#configDirs());
+    if (file === undefined) {
       throw new SessionArchiveError("session_not_found", "找不到这个 Claude Code 会话");
     }
     if (this.#options.runtimeIds().includes(`claude:${sessionId}`)) {
       throw new SessionArchiveError("session_busy", "请先在电脑上退出这个 Claude Code 会话，再进行归档或恢复");
     }
-    await archive.set(sessionId, archived);
+    await archive.set(sessionId, archived, () => requireCurrent?.(file.cwd));
   }
 
   async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {

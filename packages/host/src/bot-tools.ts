@@ -1,6 +1,9 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind, BotCollabJoinMode, BotCollabMode, BotCollabRole } from "@orbis/protocol";
 import Type from "typebox";
+import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
+
+export const MAX_BOT_ARCHIVE_BATCH = 20;
 
 export interface BotForemanCollabNodeToolInput {
   nodeId: string;
@@ -24,8 +27,9 @@ export interface BotForemanCollabNodeToolInput {
 export interface BotForemanToolCallbacks {
   // 1. Sensing & cross-agent history
   listWorkspaces(args: { refreshGit?: boolean; limit?: number }): Promise<unknown>;
-  searchHistory(args: { query?: string; repoPath?: string; agentKind?: AgentKind; limit?: number }): Promise<unknown>;
-  readSession(args: { sessionId: string; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
+  searchHistory(args: BotHistorySearchQuery): Promise<unknown>;
+  readSession(args: { sessionId: string; agentKind?: AgentKind; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
+  setSessionsArchived(args: { sessions: BotSessionTarget[]; archived: boolean }): Promise<unknown>;
   lookAround(): Promise<unknown>;
 
   // 2. Watch, dispatch, pipeline, steer, rework
@@ -222,27 +226,43 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "search_history",
       "检索跨 Agent 历史会话",
-      "跨 Claude、Codex、Pi、DSH 等编码 Agent 离线历史搜索会话标题、首句与工作目录。",
+      "跨 Agent 搜索会话标题、首句、目录和 ID，按最近更新排序。archived=true 只查已归档，false 只查已确认未归档，省略查全部；offset 翻页。",
       Type.Object({
         query: Type.Optional(Type.String()),
         repoPath: Type.Optional(Type.String()),
         agentKind: Type.Optional(AgentKindUnion),
+        archived: Type.Optional(Type.Boolean()),
+        offset: Type.Optional(Type.Integer({ minimum: 0 })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
       }),
-      (args: { query?: string; repoPath?: string; agentKind?: AgentKind; limit?: number }) => cb.searchHistory(args),
+      (args: BotHistorySearchQuery) => cb.searchHistory(args),
       "safe",
     ),
     makeTool(
       "read_session",
       "读取会话尾部记录",
-      "有界读取指定在线或离线编码会话的最近消息摘要（受 64KB 与条数限制）。",
+      "读取会话近期消息，建议传检索到的 agentKind 和 sessionId。离线可能只有目录摘要，空消息不表示工作完成。",
       Type.Object({
         sessionId: Type.String({ minLength: 1 }),
+        agentKind: Type.Optional(AgentKindUnion),
         maxMessages: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
         maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: 65536 })),
       }),
-      (args: { sessionId: string; maxMessages?: number; maxBytes?: number }) => cb.readSession(args),
+      (args: Parameters<BotForemanToolCallbacks["readSession"]>[0]) => cb.readSession(args),
       "safe",
+    ),
+    makeTool(
+      "set_sessions_archived",
+      "归档或还原普通会话",
+      "仅按用户委托，用 search_history 返回的准确身份逐项归档（archived=true）或取消归档（false，不启动）。只处理可核验的离线普通会话，逐项返回 changed、unchanged、skipped 或 failed 及原因。",
+      Type.Object({
+        archived: Type.Boolean(),
+        sessions: Type.Array(Type.Object({
+          agentKind: AgentKindUnion,
+          sessionId: Type.String({ minLength: 1, maxLength: 256 }),
+        }), { minItems: 1, maxItems: MAX_BOT_ARCHIVE_BATCH }),
+      }),
+      (args: Parameters<BotForemanToolCallbacks["setSessionsArchived"]>[0]) => cb.setSessionsArchived(args),
     ),
     makeTool(
       "look_around",
