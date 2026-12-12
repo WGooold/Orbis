@@ -3571,7 +3571,8 @@ export class BotManager {
       const shouldRemove = input.clearCompleted
         ? item.status === "completed" || item.status === "failed"
         : Boolean(input.itemId && item.id === input.itemId);
-      const isolated = item.origin !== "watched" && (item.pipelineGroupId || !item.cwd || item.cwd !== item.repoPath);
+      // A stale group id alone does not imply a live owner or a separate worktree.
+      const isolated = item.origin !== "watched" && (this.#collabOwner(ledger, item) || !item.cwd || item.cwd !== item.repoPath);
       if (shouldRemove && !isolated && !this.#delivery(ledger, item.id)) {
         if (item.origin !== "watched" && !(await this.#closeDispatchedRuntime(item, { archive: true }))) {
           continue;
@@ -5835,6 +5836,10 @@ export class BotManager {
       }
       try {
         if (input.action === "start_collab_group") {
+          // Recheck the current scope before mutating a draft created under an older scope.
+          if (!this.#isPathWithinProjectScope(record.group.repoPath, ledger)) {
+            return { status: "error", message: "协作组已不在当前管辖范围内", snapshot: await this.read() };
+          }
           startCollabGroup(record, now);
           await this.#launchReadyCollabNodes(ledger, internal, record);
           await this.#groupNotice(ledger, record.group);
