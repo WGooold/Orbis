@@ -249,6 +249,7 @@ type ThreadState = {
   id: string;
   cwd: string;
   name: string | undefined;
+  spawnMode: "tui" | "headless";
   /** 条目图（回放给 session.sync）。 */
   entries: RemoteSessionEntry[];
   historyError?: string;
@@ -282,6 +283,7 @@ type ThreadState = {
   queue: QueuedTurn[];
   queueResults: Map<string, Extract<RuntimeEvent, { type: "message.queued" }>>;
   closing?: boolean;
+  closingInterruptPromise?: Promise<unknown>;
   sessionChanging?: boolean;
   compactStartPending?: boolean;
   compactStartTimer?: ReturnType<typeof setTimeout>;
@@ -769,11 +771,12 @@ export class CodexRuntime implements AgentBackend {
   nativeHistoryId(sessionId: string): string { return this.#nativeSessionId(sessionId); }
 
   /** 新建 ThreadState（三处构造点共用，避免漏字段）。 */
-  #newThreadState(id: string, cwd: string, overrides?: Partial<Pick<ThreadState, "name" | "model" | "effort">>): ThreadState {
+  #newThreadState(id: string, cwd: string, overrides?: Partial<Pick<ThreadState, "name" | "model" | "effort" | "spawnMode">>): ThreadState {
     return {
       id,
       cwd,
       name: overrides?.name,
+      spawnMode: overrides?.spawnMode ?? (isDesktopAppServer(this.#server) ? "headless" : "tui"),
       entries: [],
       itemOrder: [],
       committedItemCount: 0,
@@ -1882,8 +1885,10 @@ export class CodexRuntime implements AgentBackend {
     const thread: ThreadState = existing ?? this.#newThreadState(id, cwd, {
       name: codexObservedThreadName(threadJson ?? {}),
       model: typeof result.model === "string" ? result.model : undefined,
+      spawnMode: actualSpawnMode,
     });
     thread.cwd = cwd;
+    if (actualSpawnMode === "tui") thread.spawnMode = "tui";
     // A missing name is not a rename-to-empty. Preserve the last native title
     // until an explicit thread/name/updated clear notification arrives.
     if (nativeName !== undefined) thread.name = nativeName;
@@ -2111,6 +2116,7 @@ export class CodexRuntime implements AgentBackend {
     void (async () => {
       try { await thread.tuiAttachPromise; } catch { /* The subscription may still have succeeded. */ }
       if (thread.permissionRecoveryPromise) await thread.permissionRecoveryPromise;
+      if (thread.closingInterruptPromise) await thread.closingInterruptPromise;
       if (!this.#threads.has(threadId)) await this.#server.request("thread/unsubscribe", { threadId });
     })().catch(error => {
       this.#options.log?.(`Codex 会话解除订阅失败（thread=${threadId}）：${describeError(error)}`);
@@ -3551,10 +3557,13 @@ export class CodexRuntime implements AgentBackend {
     if (typeof id !== "string" || typeof cwd !== "string") {
       throw new Error("app-server 的 thread/fork 响应缺少 thread.id/cwd");
     }
+    const spawnMode = this.#options.headless === true || isDesktopAppServer(this.#server)
+      || orbisEnvironment(process.env, "CODEX_HEAD") === "0" ? "headless" : "tui";
     const forked: ThreadState = this.#newThreadState(id, cwd, {
       name: codexObservedThreadName(result.thread ?? {}),
       model: typeof result.model === "string" ? result.model : thread.model,
       effort: thread.effort,
+      spawnMode,
     });
     forked.modelProvider = typeof result.modelProvider === "string" ? result.modelProvider : thread.modelProvider;
     forked.permissions = codexPermissions(result);
@@ -3570,8 +3579,6 @@ export class CodexRuntime implements AgentBackend {
     forked.sourceReady = forked.historyError === undefined;
     this.#publishMetadataEvent(forked);
 
-    const spawnMode = this.#options.headless === true || isDesktopAppServer(this.#server)
-      || orbisEnvironment(process.env, "CODEX_HEAD") === "0" ? "headless" : "tui";
     await this.#openHeadWindow(id, cwd, spawnMode);
     return { sessionId: this.#publicSessionId(id), spawnMode };
   }
@@ -3597,6 +3604,18 @@ export class CodexRuntime implements AgentBackend {
       return;
     }
     const windowKey = this.#windowKeyByThread.get(thread.id);
+    if (thread.spawnMode === "headless" && windowKey === undefined && !this.#headWindows.has(thread.id)) {
+      if (thread.turnInProgress && thread.turnId !== undefined) {
+        thread.closingInterruptPromise = this.#server
+          .request("turn/interrupt", { threadId: thread.id, turnId: thread.turnId })
+          .catch((error: unknown) => {
+            this.#options.log?.(`关闭无头 Codex 会话前中断回合失败（thread=${thread.id}）：${describeError(error)}`);
+          });
+      }
+      this.#commandResult(thread.id, commandId, true, undefined, "success");
+      this.#deactivateThread(thread.id, "无头 Codex 会话已关闭");
+      return;
+    }
     const window = windowKey === undefined ? undefined : this.#terminalConnections.get(windowKey);
     if (!window || windowKey === undefined || window.connection.selectionPending
       || (window.connection.selectedThreadId ?? window.expectedThreadId) !== thread.id) {
@@ -3801,7 +3820,8 @@ export class CodexRuntime implements AgentBackend {
     // The same native thread can be displayed in two TUIs. Do not take another
     // live window's close target away from its card.
     if (otherKey !== undefined && otherKey !== key) return;
-    const thread = existing ?? this.#newThreadState(threadId, cwd, { name: codexObservedThreadName(snapshot) });
+    const thread = existing ?? this.#newThreadState(threadId, cwd, { name: codexObservedThreadName(snapshot), spawnMode: "tui" });
+    thread.spawnMode = "tui";
     this.#threads.set(threadId, thread);
     this.#trackHeadWindow(threadId, key, false);
     this.#headWindowSeen.add(key);

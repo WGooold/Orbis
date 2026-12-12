@@ -1063,6 +1063,40 @@ export class BotManager {
     await this.#reconcileBotDiskAfterTurn(ledger);
   }
 
+  async #closeDispatchedRuntime(
+    item: BotDispatchItem,
+    options?: { archive?: boolean },
+  ): Promise<boolean> {
+    if (item.origin === "watched") return false;
+    this.#cancelAutoRelease(item.id);
+    if (!item.runtimeId && !item.sessionId) return true;
+    const cb = this.#callbacks;
+    if (!cb?.closeRuntime) return true;
+    const before = cb.runtimeStatus(item.runtimeId, item.sessionId);
+    if (!item.runtimeId && before === "offline") {
+      if (options?.archive && item.sessionId) {
+        await cb
+          .closeRuntime({
+            runtimeId: "",
+            agentKind: item.agentKind,
+            sessionId: item.sessionId,
+            archive: true,
+          })
+          .catch(() => false);
+      }
+      return true;
+    }
+    const closed = await cb
+      .closeRuntime({
+        runtimeId: item.runtimeId ?? "",
+        agentKind: item.agentKind,
+        sessionId: item.sessionId,
+        ...(options?.archive ? { archive: true } : {}),
+      })
+      .catch(() => false);
+    return closed || before === "offline" || cb.runtimeStatus(item.runtimeId, item.sessionId) === "offline";
+  }
+
   #retireDispatchedItems(internal: { retiredBotRuntimeIds: string[]; retiredBotSessionIds: string[] }, items: readonly BotDispatchItem[]): boolean {
     let changed = false;
     const rtSet = new Set(internal.retiredBotRuntimeIds);
@@ -2528,8 +2562,12 @@ export class BotManager {
     const now = Date.now();
     for (const item of ledger.items) {
       const meta = internal.itemMeta[item.id];
-      if (!this.#delivery(ledger, item.id) && item.runtimeId && meta?.autoReleaseAt && !meta.keepOpen && !this.#autoReleaseTimers.has(item.id)) {
-        this.#scheduleAutoRelease(item.id, Math.max(50, meta.autoReleaseAt - now));
+      if (!this.#delivery(ledger, item.id) && item.origin !== "watched" && item.runtimeId && !meta?.keepOpen && !this.#autoReleaseTimers.has(item.id)) {
+        if (meta?.autoReleaseAt) {
+          this.#scheduleAutoRelease(item.id, Math.max(50, meta.autoReleaseAt - now));
+        } else if (this.#autoReleaseMs > 0 && (item.status === "completed" || item.status === "failed")) {
+          this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+        }
       }
     }
     for (const w of internal.waits) {
@@ -2568,7 +2606,7 @@ export class BotManager {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const item = ledger.items.find((i) => i.id === itemId);
     const meta = internal.itemMeta[itemId];
-    if (!item || this.#delivery(ledger, item.id) || item.origin === "watched" || !item.runtimeId || !meta || meta.keepOpen || !meta.reportedOutcome) {
+    if (!item || this.#delivery(ledger, item.id) || item.origin === "watched" || !item.runtimeId || meta?.keepOpen) {
       if (meta?.autoReleaseAt) {
         delete meta.autoReleaseAt;
         await this.#saveInternalState(internal);
@@ -2578,12 +2616,14 @@ export class BotManager {
     if (item.status !== "completed" && item.status !== "failed") return;
     const rtStatus = cb.runtimeStatus(item.runtimeId, item.sessionId);
     if (rtStatus === "running" || rtStatus === "needs_you") {
-      meta.autoReleaseAt = Date.now() + this.#autoReleaseMs;
-      await this.#saveInternalState(internal);
+      if (meta) {
+        meta.autoReleaseAt = Date.now() + this.#autoReleaseMs;
+        await this.#saveInternalState(internal);
+      }
       this.#scheduleAutoRelease(itemId, this.#autoReleaseMs);
       return;
     }
-    if (rtStatus === "idle") {
+    if (rtStatus !== "offline") {
       const closed = await cb
         .closeRuntime({
           runtimeId: item.runtimeId,
@@ -2591,12 +2631,16 @@ export class BotManager {
           sessionId: item.sessionId,
         })
         .catch(() => false);
-      if (!closed) return;
+      if (!closed && cb.runtimeStatus(item.runtimeId, item.sessionId) !== "offline") return;
     }
     item.runtimeId = null;
     item.updatedAt = Date.now();
-    delete meta.autoReleaseAt;
-    await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    if (meta?.autoReleaseAt) {
+      delete meta.autoReleaseAt;
+      await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    } else {
+      await this.#saveLedger(ledger);
+    }
     this.#notify(await this.read());
   }
 
@@ -3413,6 +3457,9 @@ export class BotManager {
         ? item.status === "completed" || item.status === "failed"
         : Boolean(input.itemId && item.id === input.itemId);
       if (shouldRemove && (!this.#delivery(ledger, item.id) || (ledger.deliveries[item.id]?.phase === "stopped" && !item.pipelineGroupId))) {
+        if (item.origin !== "watched" && !(await this.#closeDispatchedRuntime(item, { archive: true }))) {
+          continue;
+        }
         this.#stopEdges(item, internal);
         delete ledger.deliveries[item.id];
         removedIds.add(item.id);
@@ -4085,7 +4132,7 @@ export class BotManager {
     }
     let registered = false;
     try {
-      const { delivery: sent } = await this.#queueLedgerWrite(async () => {
+      const { delivery: sent, droppedToClose } = await this.#queueLedgerWrite(async () => {
         requireCurrent();
         if (ledger.items.some(i => i.id === item.id)) throw new BotError("任务已登记");
         const dropped = ledger.items.slice(MAX_ITEMS - 1);
@@ -4116,11 +4163,19 @@ export class BotManager {
           await this.#saveInternalState(internal);
           throw err;
         }
+        const droppedToClose: BotDispatchItem[] = [];
         if (dropped.length) {
-          this.#retireDispatchedItems(internal, dropped);
+          const alreadyOffline = dropped.filter(old =>
+            old.origin === "watched" || (!old.runtimeId && !old.sessionId) || cb.runtimeStatus(old.runtimeId, old.sessionId) === "offline",
+          );
+          this.#retireDispatchedItems(internal, alreadyOffline);
           for (const old of dropped) {
+            this.#stopEdges(old, internal);
             this.#cancelAutoRelease(old.id);
             delete internal.itemMeta[old.id];
+            if (old.origin !== "watched" && (old.runtimeId || old.sessionId)) {
+              droppedToClose.push({ ...old });
+            }
           }
           await this.#saveInternalState(internal);
         }
@@ -4128,8 +4183,20 @@ export class BotManager {
         if (!this.#canManageItem(ledger, item)) throw new BotError("工人目录不在管辖范围内");
         // The Host validates identity/cwd and hands off synchronously. Return the
         // promise boxed: never hold the ledger queue waiting on a Host callback.
-        return { delivery: cb.sendPrompt({ runtimeId, agentKind, sessionId, expectedCwd: targetCwd, text: deliveredPrompt, ...(promptCommandId ? { promptCommandId } : {}) }) };
+        return {
+          delivery: cb.sendPrompt({ runtimeId, agentKind, sessionId, expectedCwd: targetCwd, text: deliveredPrompt, ...(promptCommandId ? { promptCommandId } : {}) }),
+          droppedToClose,
+        };
       });
+      for (const old of droppedToClose) {
+        if (await this.#closeDispatchedRuntime(old, { archive: true })) {
+          await this.#queueLedgerWrite(async () => {
+            if (this.#retireDispatchedItems(internal, [old])) {
+              await this.#saveInternalState(internal);
+            }
+          });
+        }
+      }
       if (!(await sent)) throw new BotError("工人任务未能送达");
       return item;
     } catch (error) {
@@ -5000,11 +5067,24 @@ export class BotManager {
       await this.#publish(ledger, "blocked", item.id, meta.turnId ?? String(item.round), `任务 ${item.id} 未返回结论，请检查子会话。`);
       return;
     }
+    const now = Date.now();
     item.status = failed ? "failed" : "completed";
     item.pendingPrompt = null;
     item.summary = summary?.trim().slice(0, 1024) ?? null;
     ledger.settling = item.id;
     recordActivity(item, failed ? "执行失败" : "回合结束");
+    const autoReleaseAt =
+      item.origin !== "watched" &&
+      !this.#delivery(ledger, item.id) &&
+      !meta.keepOpen &&
+      this.#autoReleaseMs > 0 &&
+      item.runtimeId
+        ? now + this.#autoReleaseMs
+        : undefined;
+    if (autoReleaseAt !== undefined) {
+      meta.autoReleaseAt = autoReleaseAt;
+      this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+    }
     await this.#commitEvent(ledger, internal, item);
     await appendJournalEntry(this.#homeDir, { ...item, summary: null }).catch(() => false);
     await this.#settled(ledger, internal, item, null);
@@ -5477,8 +5557,16 @@ export class BotManager {
       if (managed?.pair) {
         if (input.action === "cleanup_collab_group" && managed.phase === "stopped" && record.group.status === "cancelled" && !input.force) {
           const retired = ledger.items.filter(i => i.pipelineGroupId === record.group.groupId);
+          for (const member of retired) {
+            if (!(await this.#closeDispatchedRuntime(member, { archive: true }))) {
+              return { status: "error", message: "未能关闭协作组后台子会话，请稍后重试", snapshot: await this.read() };
+            }
+          }
+          for (const member of retired) {
+            this.#stopEdges(member, internal);
+            delete internal.itemMeta[member.id];
+          }
           this.#retireDispatchedItems(internal, retired);
-          for (const member of retired) delete internal.itemMeta[member.id];
           ledger.items = ledger.items.filter(i => !retired.includes(i));
           delete ledger.deliveries[record.group.groupId];
           groups.splice(gIdx, 1);
@@ -5642,21 +5730,10 @@ export class BotManager {
             if (n.cwd && n.cwd !== record.group.repoPath) {
               uniqueWorktrees.add(n.cwd);
             }
-            const linked = n.itemId ? ledger.items.find((i) => i.id === n.itemId) : undefined;
-            if (linked?.runtimeId) {
-              await this.#callbacks
-                ?.closeRuntime?.({
-                  runtimeId: linked.runtimeId,
-                  agentKind: linked.agentKind,
-                  sessionId: linked.sessionId,
-                })
-                .catch(() => undefined);
-            }
           }
-          let cleanedAny = false;
-          for (const wt of uniqueWorktrees) {
-            try {
-              if (!input.force) {
+          if (!input.force) {
+            for (const wt of uniqueWorktrees) {
+              try {
                 const { stdout } = await execFileAsync("git", ["-C", wt, "status", "--porcelain"]);
                 if (stdout.trim().length > 0) {
                   return {
@@ -5665,7 +5742,31 @@ export class BotManager {
                     snapshot: await this.read(),
                   };
                 }
+              } catch {
+                // Ignore already-removed worktrees during group cleanup preflight.
               }
+            }
+          }
+
+          const linkedIds = new Set(
+            record.group.nodes.map((n) => n.itemId).filter((id): id is string => Boolean(id)),
+          );
+          const removedCollabItems = ledger.items.filter(
+            (i) => linkedIds.has(i.id) || i.pipelineGroupId === record.group.groupId,
+          );
+          for (const member of removedCollabItems) {
+            if (!(await this.#closeDispatchedRuntime(member, { archive: true }))) {
+              return {
+                status: "error",
+                message: "未能关闭协作组后台子会话，请稍后重试",
+                snapshot: await this.read(),
+              };
+            }
+          }
+
+          let cleanedAny = false;
+          for (const wt of uniqueWorktrees) {
+            try {
               await execFileAsync("git", [
                 "-C",
                 record.group.repoPath,
@@ -5680,17 +5781,13 @@ export class BotManager {
             }
           }
 
-          const linkedIds = new Set(
-            record.group.nodes.map((n) => n.itemId).filter((id): id is string => Boolean(id)),
-          );
-          const removedCollabItems = ledger.items.filter(
-            (i) => linkedIds.has(i.id) || i.pipelineGroupId === record.group.groupId,
-          );
           if (removedCollabItems.length > 0) {
-            const internal = await this.#loadInternalState();
-            if (this.#retireDispatchedItems(internal, removedCollabItems)) {
-              await this.#saveInternalState(internal);
+            for (const member of removedCollabItems) {
+              this.#stopEdges(member, internal);
+              delete internal.itemMeta[member.id];
             }
+            this.#retireDispatchedItems(internal, removedCollabItems);
+            await this.#saveInternalState(internal);
           }
           ledger.items = ledger.items.filter(
             (i) => !linkedIds.has(i.id) && i.pipelineGroupId !== record.group.groupId,
@@ -5920,15 +6017,12 @@ export class BotManager {
 
     if (input.action === "settle_item" || input.action === "cleanup_worktree") {
       let cleaned = false;
-      if (
-        input.action === "cleanup_worktree" &&
-        item.origin !== "watched" &&
-        item.cwd &&
-        item.repoPath &&
-        item.cwd !== item.repoPath
-      ) {
-        try {
-          if (!input.force) {
+      if (item.origin !== "watched") {
+        const hasSeparateWorktree =
+          input.action === "cleanup_worktree" &&
+          Boolean(item.cwd && item.repoPath && item.cwd !== item.repoPath);
+        if (hasSeparateWorktree && !input.force) {
+          try {
             const { stdout } = await execFileAsync("git", ["-C", item.cwd, "status", "--porcelain"]);
             if (stdout.trim().length > 0) {
               return {
@@ -5937,35 +6031,50 @@ export class BotManager {
                 snapshot: await this.read(),
               };
             }
+          } catch (err) {
+            return {
+              status: "error",
+              message: err instanceof Error ? err.message : "清理工作树失败",
+              snapshot: await this.read(),
+            };
           }
-          if (item.runtimeId || item.sessionId) {
-            await this.#callbacks
-              ?.closeRuntime?.({
-                runtimeId: item.runtimeId ?? "",
-                agentKind: item.agentKind,
-                sessionId: item.sessionId,
-                archive: true,
-              })
-              .catch(() => undefined);
-          }
-          await execFileAsync("git", [
-            "-C",
-            item.repoPath,
-            "worktree",
-            "remove",
-            ...(input.force ? ["--force"] : []),
-            item.cwd,
-          ]);
-          cleaned = true;
-        } catch (err) {
+        }
+        const closed = await this.#closeDispatchedRuntime(item, { archive: true });
+        if (!closed) {
           return {
             status: "error",
-            message: err instanceof Error ? err.message : "清理工作树失败",
+            message: "未能关闭后台子会话，请稍后重试",
             snapshot: await this.read(),
           };
         }
+        if (hasSeparateWorktree) {
+          try {
+            await execFileAsync("git", [
+              "-C",
+              item.repoPath,
+              "worktree",
+              "remove",
+              ...(input.force ? ["--force"] : []),
+              item.cwd,
+            ]);
+            cleaned = true;
+          } catch (err) {
+            if (item.runtimeId) {
+              item.runtimeId = null;
+              item.updatedAt = now;
+              await this.#saveLedger(ledger);
+            }
+            return {
+              status: "error",
+              message: err instanceof Error ? err.message : "清理工作树失败",
+              snapshot: await this.read(),
+            };
+          }
+        }
       }
 
+      this.#stopEdges(item, internal);
+      this.#cancelAutoRelease(item.id);
       const settledRecord: BotSettledRecord = {
         id: item.id,
         origin: item.origin ?? "dispatched",
@@ -5978,12 +6087,9 @@ export class BotManager {
         settledAt: now,
         ...(cleaned ? { worktreeCleaned: true } : {}),
       };
-      {
-        const internal = await this.#loadInternalState();
-        if (this.#retireDispatchedItems(internal, [item])) {
-          await this.#saveInternalState(internal);
-        }
-      }
+      delete internal.itemMeta[item.id];
+      this.#retireDispatchedItems(internal, [item]);
+      await this.#saveInternalState(internal);
       ledger.items = ledger.items.filter(current => current !== item);
       ledger.settledRecords = [...(ledger.settledRecords ?? []), settledRecord].slice(-64);
       await this.#saveLedger(ledger);

@@ -4126,6 +4126,39 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
     h.server.onExit?.(0);
   });
 
+  // 无头子会话没有绑定本机 TUI 窗口，/quit 必须直接卸载会话（若仍在运行先发 turn/interrupt，再发 thread/unsubscribe），不能报终端缺失错误残留后台。
+  it("closes a headless worker thread on /quit, interrupts an active turn first, and unsubscribes on app-server", async () => {
+    const openHeadWindow = vi.fn();
+    const h = makeHarness({ endpoint: "ws://127.0.0.1:9996", openHeadWindow });
+    h.runtime.markStarted();
+    const removed: Array<{ reason: string; runtimes: unknown[] }> = [];
+    h.runtime.onOffline = (reason, runtimes) => { removed.push({ reason, runtimes }); };
+
+    const activating = h.runtime.activate(
+      { type: "new", cwd: "D:/repo" },
+      { deviceId: "host:bot", spawnMode: "headless" },
+    );
+    h.resolveNext({ thread: { id: "th-headless-bot", cwd: "D:/repo", turns: [] } });
+    await expect(activating).resolves.toMatchObject({ sessionId: "th-headless-bot", spawnMode: "headless" });
+    expect(openHeadWindow).not.toHaveBeenCalled();
+
+    h.notify("turn/started", { threadId: "th-headless-bot", turn: { id: "t-active" } });
+    expect(h.runtime.directoryEntries()).toMatchObject([{ runtimeId: "codex:th-headless-bot", status: "running" }]);
+
+    expect(h.runtime.dispatchCommand("codex:th-headless-bot", "bot:close:1", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+    expect(h.runtime.directoryEntries()).toEqual([]);
+    expect(h.runtime.activeThreadIds()).toEqual([]);
+    expect(removed).toHaveLength(1);
+    expect(removed[0]!.runtimes[0]).toMatchObject({ runtimeId: "codex:th-headless-bot" });
+    expect(h.events).toContainEqual({ type: "command.result", commandId: "bot:close:1", ok: true, status: "success" });
+
+    expect(h.requests).toHaveBeenCalledWith("turn/interrupt", { threadId: "th-headless-bot", turnId: "t-active" });
+    expect(h.requests).not.toHaveBeenCalledWith("thread/unsubscribe", { threadId: "th-headless-bot" });
+    h.resolveNext({});
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/unsubscribe", { threadId: "th-headless-bot" }));
+    h.server.onExit?.(0);
+  });
+
   it("fires onCatalogChange only on persistent session changes rather than transient status or token updates", async () => {
     const h = makeHarness();
     const metadataChanges = vi.fn();

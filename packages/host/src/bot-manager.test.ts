@@ -924,3 +924,228 @@ describe("Claude interactive worker completion", () => {
     } finally { w.manager.dispose(); }
   });
 });
+
+describe("Bot headless worker runtime retirement and auto-release", () => {
+  // 结项、同目录清理、移除卡片与清除已完成时必须先关闭派发的无头 runtime；关闭失败且仍在线时保留工作台跟踪，外部观察会话则不误关。
+  it("closes headless worker runtimes on settle_item, same-repo cleanup_worktree, dismissItem, and clearCompleted while preserving tracking on close failure", async () => {
+    const root = await makeTempDir("orbis-bot-headless-retire-");
+    const stateDir = join(root, "state");
+    const repoDir = join(root, "repo");
+    await initGitRepo(repoDir);
+
+    const { faux, resolver } = makeFauxResolver();
+    const statuses = new Map<string, BotStatus>();
+    const closeCalls: Array<{ runtimeId: string; sessionId: string | null; archive?: boolean }> = [];
+    let allowClose = true;
+    let seq = 0;
+
+    const externalWatch = {
+      agentKind: "codex" as const,
+      sessionId: "ext-sess-1",
+      runtimeId: "codex:ext-sess-1",
+      title: "外部手动会话",
+      cwd: repoDir,
+      status: "idle",
+    };
+    statuses.set(externalWatch.runtimeId, "idle");
+
+    const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
+    manager.attachHost({
+      availableAgents: () => ["codex"],
+      dispatchableAgents: () => ["codex"],
+      listSessions: async () =>
+        [...statuses.entries()]
+          .filter(([, st]) => st !== "offline")
+          .map(([runtimeId, status]) =>
+            runtimeId === externalWatch.runtimeId
+              ? { ...externalWatch, status }
+              : {
+                  agentKind: "codex" as const,
+                  sessionId: runtimeId.slice("codex:".length),
+                  runtimeId,
+                  title: runtimeId,
+                  cwd: repoDir,
+                  status,
+                },
+          ),
+      listKnownDirectories: async () => [repoDir],
+      activateSession: async ({ target }) => {
+        seq += 1;
+        const sessionId = `headless-${seq}`;
+        const runtimeId = `${target.agentKind}:${sessionId}`;
+        statuses.set(runtimeId, "running");
+        return { agentKind: target.agentKind, sessionId, runtimeId };
+      },
+      sendPrompt: async ({ runtimeId }) => {
+        statuses.set(runtimeId, "idle");
+        return true;
+      },
+      closeRuntime: async ({ runtimeId, sessionId, archive }) => {
+        closeCalls.push({ runtimeId, sessionId, ...(archive !== undefined ? { archive } : {}) });
+        if (!allowClose) return false;
+        if (runtimeId) statuses.set(runtimeId, "offline");
+        return true;
+      },
+      runtimeStatus: (rid) => (rid ? (statuses.get(rid) ?? "offline") : "offline"),
+    });
+
+    try {
+      await manager.configure({ projectDirs: [repoDir] });
+
+      const dispatchSameRepo = async (title: string) => {
+        faux.setResponses([
+          fauxAssistantMessage([
+            fauxToolCall("dispatch_worker", {
+              title,
+              repoPath: repoDir,
+              inheritCwd: repoDir,
+              agentKind: "codex",
+              prompt: `执行 ${title}`,
+            }),
+          ]),
+          fauxAssistantMessage([fauxText("已派发。")]),
+        ]);
+        await manager.open({ prompt: title });
+        const item = (await manager.read()).items[0]!;
+        await manager.observeRuntimeUpdate({
+          runtimeId: item.runtimeId!,
+          turnId: `t-${item.id}`,
+          turnCompleted: true,
+          status: "idle",
+          lastAssistantSummary: `${title} 完成`,
+        });
+        const completed = (await manager.read()).items.find((i) => i.id === item.id)!;
+        expect(completed.status).toBe("completed");
+        return completed;
+      };
+
+      // 1) 关闭失败时拒绝摘除跟踪或拉黑隐身
+      const item1 = await dispatchSameRepo("任务一");
+      expect(item1.cwd).toBe(repoDir);
+      allowClose = false;
+      const failedSettle = await manager.handleControl({ action: "settle_item", itemId: item1.id });
+      expect(failedSettle.status).toBe("error");
+      expect(failedSettle.snapshot.items.map((i) => i.id)).toContain(item1.id);
+
+      const failedDismiss = await manager.dismissItem({ itemId: item1.id });
+      expect(failedDismiss.status).toBe("unchanged");
+      expect(failedDismiss.snapshot.items.map((i) => i.id)).toContain(item1.id);
+
+      // 2) settle_item 正常关闭后台无头 runtime 并结项
+      allowClose = true;
+      closeCalls.length = 0;
+      const settled = await manager.handleControl({ action: "settle_item", itemId: item1.id });
+      expect(settled.status).toBe("applied");
+      expect(closeCalls).toEqual([{ runtimeId: item1.runtimeId!, sessionId: item1.sessionId, archive: true }]);
+      expect(statuses.get(item1.runtimeId!)).toBe("offline");
+      expect(settled.snapshot.items.find((i) => i.id === item1.id)).toBeUndefined();
+      expect((settled.snapshot.settledRecords ?? []).map((r) => r.id)).toContain(item1.id);
+
+      // 3) 主仓同目录 cleanup_worktree 同样关闭后台无头 runtime
+      const item2 = await dispatchSameRepo("任务二");
+      closeCalls.length = 0;
+      const cleanedSameRepo = await manager.handleControl({ action: "cleanup_worktree", itemId: item2.id });
+      expect(cleanedSameRepo.status).toBe("applied");
+      expect(closeCalls).toEqual([{ runtimeId: item2.runtimeId!, sessionId: item2.sessionId, archive: true }]);
+      expect(statuses.get(item2.runtimeId!)).toBe("offline");
+
+      // 4) dismissItem / clearCompleted 关闭派发无头会话，但不关闭外部 watched 会话
+      const item3 = await dispatchSameRepo("任务三");
+      const item4 = await dispatchSameRepo("任务四");
+      const watchedRes = await manager.watchExternalSession({ runtimeId: externalWatch.runtimeId, watch: true });
+      expect(watchedRes.status).toBe("applied");
+      const watchedItem = watchedRes.snapshot.items.find((i) => i.origin === "watched")!;
+
+      closeCalls.length = 0;
+      const dismissedOne = await manager.dismissItem({ itemId: item3.id });
+      expect(dismissedOne.status).toBe("applied");
+      expect(closeCalls).toEqual([{ runtimeId: item3.runtimeId!, sessionId: item3.sessionId, archive: true }]);
+      expect(statuses.get(item3.runtimeId!)).toBe("offline");
+
+      closeCalls.length = 0;
+      const dismissedWatch = await manager.dismissItem({ itemId: watchedItem.id });
+      expect(dismissedWatch.status).toBe("applied");
+      expect(closeCalls).toEqual([]);
+      expect(statuses.get(externalWatch.runtimeId)).toBe("idle");
+
+      const cleared = await manager.dismissItem({ clearCompleted: true });
+      expect(cleared.status).toBe("applied");
+      expect(closeCalls).toEqual([{ runtimeId: item4.runtimeId!, sessionId: item4.sessionId, archive: true }]);
+      expect(statuses.get(item4.runtimeId!)).toBe("offline");
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  // 未调用 worker-done RPC、仅通过回合完成进入 completed 终态的无头子会话，也必须在 autoReleaseMs 到期后自动关闭后台 runtime。
+  it("auto-releases headless worker runtimes after observed turn completion without worker-done RPC", async () => {
+    const root = await makeTempDir("orbis-bot-headless-autorelease-");
+    const stateDir = join(root, "state");
+    const repoDir = join(root, "repo");
+    await initGitRepo(repoDir);
+
+    const { faux, resolver } = makeFauxResolver();
+    const statuses = new Map<string, BotStatus>();
+    const closedRuntimes: string[] = [];
+
+    const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 40 });
+    manager.attachHost({
+      availableAgents: () => ["codex"],
+      dispatchableAgents: () => ["codex"],
+      listSessions: async () => [],
+      listKnownDirectories: async () => [repoDir],
+      activateSession: async ({ target }) => {
+        const sessionId = "auto-sess-1";
+        const runtimeId = `${target.agentKind}:${sessionId}`;
+        statuses.set(runtimeId, "running");
+        return { agentKind: target.agentKind, sessionId, runtimeId };
+      },
+      sendPrompt: async () => true,
+      closeRuntime: async ({ runtimeId }) => {
+        closedRuntimes.push(runtimeId);
+        statuses.set(runtimeId, "offline");
+        return true;
+      },
+      runtimeStatus: (rid) => (rid ? (statuses.get(rid) ?? "offline") : "offline"),
+    });
+
+    try {
+      await manager.configure({ projectDirs: [repoDir] });
+      faux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("dispatch_worker", {
+            title: "无头回合自动释放",
+            repoPath: repoDir,
+            inheritCwd: repoDir,
+            agentKind: "codex",
+            prompt: "只跑一轮直接结束",
+          }),
+        ]),
+        fauxAssistantMessage([fauxText("已派发。")]),
+      ]);
+      await manager.open({ prompt: "开始" });
+      const item = (await manager.read()).items[0]!;
+      const runtimeId = item.runtimeId!;
+
+      await manager.observeRuntimeUpdate({ runtimeId, turnId: "turn-1", turnStarted: true, status: "running" });
+      statuses.set(runtimeId, "idle");
+      await manager.observeRuntimeUpdate({
+        runtimeId,
+        turnId: "turn-1",
+        turnCompleted: true,
+        status: "idle",
+        lastAssistantSummary: "已完成检查，无须后续操作",
+      });
+
+      await vi.waitFor(async () => {
+        const current = (await manager.read()).items[0]!;
+        expect(current.status).toBe("completed");
+        expect(current.runtimeId).toBeNull();
+      }, { timeout: 6_000 });
+      expect(closedRuntimes).toEqual([runtimeId]);
+      expect(statuses.get(runtimeId)).toBe("offline");
+    } finally {
+      manager.dispose();
+    }
+  });
+});
