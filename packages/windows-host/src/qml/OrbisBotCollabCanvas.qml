@@ -48,7 +48,7 @@ Popup {
             }
             if (!opened) open()
             graphCanvas.requestPaint()
-        } else if (opened) {
+        } else if (visible) {
             close()
         }
     }
@@ -325,7 +325,7 @@ Popup {
                         onClicked: root.controlRequested("stop_collab_group", root.group.groupId, "")
                     }
                     ActionButton {
-                        visible: root.group && (root.group.status === "completed" || root.group.status === "failed" || root.group.status === "cancelled")
+                        visible: root.group && (root.group.status === "completed" || root.group.status === "failed")
                         text: "合并并清理"
                         primary: true
                         implicitHeight: 40

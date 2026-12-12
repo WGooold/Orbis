@@ -1179,6 +1179,9 @@ struct OrbisBotLiveWorkbench: View {
         }
         .background(palette.base.ignoresSafeArea())
         .accessibilityAction(.escape, onReturn)
+        .onChange(of: board.groups.map(\.id)) { _, ids in
+            if let id = activeCollabGroupId, !ids.contains(id) { activeCollabGroupId = nil }
+        }
         .sheet(isPresented: Binding(get: { activeCollabGroupId != nil }, set: { if !$0 { activeCollabGroupId = nil } })) {
             if let gid = activeCollabGroupId {
                 OrbisBotCollabCanvasSheet(store: store, groupId: gid, onOpenNodeItem: onOpenItem)
@@ -1440,13 +1443,14 @@ struct OrbisBotDecisionDock: View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
         let delegating = snap?.allowApprovalDelegation == true
-        let pendingGroup = snap?.workbench.groups.first {
+        let board = snap?.workbench
+        let pendingGroup = board?.groups.first {
             ($0.group.status == "draft" || $0.group.status == "needs_you") && $0.needsPersonalDecision(delegating: delegating)
         }?.group
-        let pendingItem = snap?.items.first { $0.needsPersonalDecision(delegating: delegating) }
-            ?? (pendingGroup == nil ? snap?.items.first { $0.status == "needs_you" } : nil)
+        let pendingItem = board?.visibleItems.first { $0.needsPersonalDecision(delegating: delegating) }
+            ?? (pendingGroup == nil ? board?.visibleItems.first { $0.status == "needs_you" } : nil)
 
-        let remainingCount = max(0, (snap?.workbench.personalCount ?? 0) - 1)
+        let remainingCount = max(0, (board?.personalCount ?? 0) - 1)
         if let item = pendingItem {
             itemDecisionCard(item: item, remainingCount: remainingCount, palette: palette)
         } else if let group = pendingGroup {

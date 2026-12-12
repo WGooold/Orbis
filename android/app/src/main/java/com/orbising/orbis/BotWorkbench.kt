@@ -13,10 +13,11 @@ internal fun BotDispatchItemUi.needsPersonalDecision(delegating: Boolean): Boole
 internal val HostBotSnapshotUi.workbench: BotWorkbench
     get() = BotWorkbench(items, collabGroups, allowApprovalDelegation)
 
-/** Presentation only: the canvas and decision dock still resolve the entire snapshot. */
+/** Resolve ownership before hiding cancelled groups, including old rounds from older Hosts. */
 internal class BotWorkbench(items: List<BotDispatchItemUi>, groups: List<BotCollabGroupUi>, delegating: Boolean = false) {
     val groups: List<BotWorkbenchGroup>
     val items: List<BotDispatchItemUi>
+    val visibleItems: List<BotDispatchItemUi>
     val needsYouCount: Int
     val personalCount: Int
     val hintCount: Int get() = if (personalCount > 0) personalCount else groups.size + items.size
@@ -24,10 +25,10 @@ internal class BotWorkbench(items: List<BotDispatchItemUi>, groups: List<BotColl
     val watchedCount: Int
 
     init {
-        val visible = groups.filter { it.groupId.isNotEmpty() }.distinctBy { it.groupId }
-        val members = visible.associate { it.groupId to mutableListOf<BotDispatchItemUi>() }
+        val unique = groups.filter { it.groupId.isNotEmpty() }.distinctBy { it.groupId }
+        val members = unique.associate { it.groupId to mutableListOf<BotDispatchItemUi>() }
         val legacyOwners = mutableMapOf<String, String>()
-        for (group in visible) {
+        for (group in unique) {
             for (node in group.nodes) {
                 val id = node.itemId?.takeIf { it.isNotEmpty() } ?: continue
                 // Ambiguous legacy links must not hide an independent task.
@@ -35,14 +36,18 @@ internal class BotWorkbench(items: List<BotDispatchItemUi>, groups: List<BotColl
                 legacyOwners[id] = if (previous == null || previous == group.groupId) group.groupId else ""
             }
         }
-        this.items = items.filter { item ->
+        val cancelled = unique.filter { it.status == "cancelled" }.mapTo(mutableSetOf()) { it.groupId }
+        val standalone = mutableListOf<BotDispatchItemUi>()
+        visibleItems = items.filter { item ->
             // An explicit group outside the snapshot window wins over any stale node link.
             val owner = item.pipelineGroupId?.takeIf { it.isNotEmpty() } ?: legacyOwners[item.id]
             val bucket = if (item.isWatched) null else members[owner]
-            bucket?.add(item)
-            bucket == null
+            if (bucket != null && owner in cancelled) return@filter false
+            (bucket ?: standalone).add(item)
+            true
         }
-        this.groups = visible.map { BotWorkbenchGroup(it, members.getValue(it.groupId)) }
+        this.items = standalone
+        this.groups = unique.filterNot { it.groupId in cancelled }.map { BotWorkbenchGroup(it, members.getValue(it.groupId)) }
         watchedCount = this.items.count { it.isWatched }
         val statuses = this.groups.map { it.status } + this.items.map { it.status }
         needsYouCount = statuses.count { it == "needs_you" || it == "draft" }

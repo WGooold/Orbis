@@ -12,22 +12,24 @@ Item {
     required property var controller
     signal openProvidersRequested()
     readonly property var snapshot: controller && controller.hostBot ? controller.hostBot : ({})
-    readonly property var dispatchItems: snapshot.items || []
-    readonly property var collabGroups: snapshot.collabGroups || []
+    readonly property var dispatchItems: workbench.visibleItems
     property string activeCollabGroupId: ""
     // Repeater delegates are recreated on every live snapshot, even while a worker is running.
     property var expandedGroupIds: []
+    property var expandedSettlementIds: []
     onLiveBotIdChanged: {
         expandedGroupIds = []
+        expandedSettlementIds = []
         activeCollabGroupId = ""
     }
     readonly property var activeCollabGroup: {
-        for (let i = 0; i < collabGroups.length; ++i) {
-            if (collabGroups[i].groupId === activeCollabGroupId) return collabGroups[i]
+        for (const card of workbench.groups) {
+            if (card.group.groupId === activeCollabGroupId) return card.group
         }
         return null
     }
-    readonly property var settledRecords: snapshot.settledRecords || []
+    readonly property var settledRecords: (snapshot.settledRecords || []).slice().sort(
+        (a, b) => (b.settledAt || 0) - (a.settledAt || 0))
     readonly property var deskDigest: snapshot.deskDigest || ({})
     readonly property var externalSessions: deskDigest.externalSessions || []
     readonly property var activityKinds: controller ? (controller.activityKinds || []) : []
@@ -50,6 +52,8 @@ Item {
     readonly property string liveAvatarId: snapshot.avatarId || "mochi"
     readonly property string liveHomeDir: snapshot.homeDir || ""
     readonly property string liveDecisionMode: snapshot.decisionMode || "manual"
+    readonly property bool receiptPending: Boolean(primaryNeedsYouItem?.pendingAction?.requestId?.startsWith("receipt-")
+        && primaryNeedsYouItem.pendingAction.options?.[0]?.id === "resubmit_receipt")
     readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
@@ -66,7 +70,7 @@ Item {
     property string loadedBotId: ""
     property int loadedRevision: -1
 
-    readonly property var workbench: Workbench.project(dispatchItems, collabGroups, liveDelegation)
+    readonly property var workbench: Workbench.project(snapshot.items || [], snapshot.collabGroups || [], liveDelegation)
     readonly property int runningCount: workbench.running
     readonly property int needsYouCount: workbench.pending
     readonly property int completedCount: workbench.completed
@@ -793,6 +797,7 @@ Item {
                         Item { Layout.fillWidth: true }
                         ActionButton {
                             objectName: "dockRejectBtn"
+                            visible: !root.receiptPending
                             text: root.deliveryPending ? "停止托管" : "驳回"
                             compact: true
                             pill: true
@@ -808,7 +813,7 @@ Item {
                         }
                         ActionButton {
                             objectName: "dockApproveBtn"
-                            text: root.deliveryPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
+                            text: root.receiptPending || root.deliveryPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
                             primary: true
                             compact: true
                             pill: true
@@ -819,7 +824,10 @@ Item {
                                 const it = root.primaryNeedsYouItem
                                 if (!it) return
                                 const reqId = (it.pendingAction && it.pendingAction.requestId) ? it.pendingAction.requestId : ("act-" + it.id)
-                                root.controller.respondBotAction(it.id, reqId, "approve_once", "", "")
+                                if (root.receiptPending)
+                                    root.controller.respondBotAction(it.id, reqId, "select", it.pendingAction.options[0].id, "")
+                                else
+                                    root.controller.respondBotAction(it.id, reqId, "approve_once", "", "")
                             }
                         }
                     }
@@ -1405,7 +1413,8 @@ Item {
                         visible: root.settledRecords.length > 0
                         Layout.fillWidth: true
                         Layout.topMargin: 4
-                        spacing: 6
+                        Layout.minimumWidth: 0
+                        spacing: 8
 
                         Label {
                             text: "近期结项记录"
@@ -1416,24 +1425,112 @@ Item {
 
                         Repeater {
                             model: root.settledRecords
-                            delegate: RowLayout {
+                            delegate: Rectangle {
+                                id: receipt
                                 required property var modelData
-                                objectName: "settledRow_" + (modelData.id || "")
+                                readonly property string key: modelData.id || ""
+                                readonly property bool expanded: root.expandedSettlementIds.includes(key)
+                                readonly property string summary: modelData.summary || ""
+                                objectName: "settledRow_" + key
                                 Layout.fillWidth: true
-                                spacing: 8
-                                SymbolIcon {
-                                    name: "check"
-                                    color: Theme.success
-                                    Layout.preferredWidth: 14
-                                    Layout.preferredHeight: 14
-                                }
-                                Label {
-                                    text: (modelData.title || "") + "  " + (modelData.summary || "已结项")
-                                    color: Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                    wrapMode: Text.Wrap
-                                    textFormat: Text.PlainText
-                                    Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                implicitHeight: receiptContent.implicitHeight + 20
+                                radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
+                                color: Theme.surfaceTop
+                                border.color: Theme.hairline
+
+                                ColumnLayout {
+                                    id: receiptContent
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 5
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 3
+                                            Label {
+                                                objectName: "settledTitle_" + receipt.key
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                text: receipt.modelData.title || receipt.key
+                                                textFormat: Text.PlainText
+                                                color: Theme.ink
+                                                font.pixelSize: Theme.body
+                                                font.weight: Font.DemiBold
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: receipt.expanded ? 2147483647 : 1
+                                                elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
+                                            }
+                                            Label {
+                                                objectName: "settledMeta_" + receipt.key
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                text: {
+                                                    const r = receipt.modelData
+                                                    const fields = [r.delivery ? "已合并" : r.finding ? "调研结论" : "已结项"]
+                                                    if (r.worktreeCleaned === true) fields.push("工作树已清理")
+                                                    const date = new Date(Number(r.settledAt))
+                                                    if (r.settledAt > 0 && isFinite(date.getTime()))
+                                                        fields.push(Qt.formatDateTime(date, "yyyy-MM-dd hh:mm"))
+                                                    return fields.join(" · ")
+                                                }
+                                                textFormat: Text.PlainText
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                        ActionButton {
+                                            objectName: "settledToggle_" + receipt.key
+                                            text: receipt.expanded ? "收起" : "展开"
+                                            compact: true
+                                            pill: true
+                                            implicitHeight: 28
+                                            font.pixelSize: Theme.caption
+                                            onClicked: root.expandedSettlementIds = receipt.expanded
+                                                ? root.expandedSettlementIds.filter(id => id !== receipt.key)
+                                                : root.expandedSettlementIds.concat([receipt.key])
+                                        }
+                                    }
+                                    Label {
+                                        objectName: "settledSummary_" + receipt.key
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        visible: receipt.summary.trim().length > 0
+                                        text: receipt.summary
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.body
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        maximumLineCount: receipt.expanded ? 2147483647 : 2
+                                        elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
+                                    }
+                                    Label {
+                                        objectName: "settledDetails_" + receipt.key
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        visible: receipt.expanded
+                                        text: {
+                                            if (!receipt.expanded) return ""
+                                            const r = receipt.modelData
+                                            const fields = [receipt.key]
+                                            if (r.delivery) {
+                                                const d = r.delivery
+                                                fields.push(d.target + "@" + d.commit, d.base + " → " + d.head, d.checks, d.review)
+                                            } else if (r.finding) {
+                                                fields.push(r.finding.source + " @ " + r.finding.base)
+                                            }
+                                            return fields.filter(Boolean).join("\n")
+                                        }
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                    }
                                 }
                             }
                         }

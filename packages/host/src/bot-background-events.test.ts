@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { botRuntimeId, type RuntimeEvent, type BotDispatchItem } from "@orbis/protocol";
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry } from "./agent-state-registry.js";
@@ -378,6 +378,164 @@ describe("worker edge debounce", () => {
     };
     return { ...f, status, edge, advance: (ms: number) => tick(f.manager, ms) };
   }
+
+  function resubmit(item: BotDispatchItem) {
+    return { itemId: item.id, actionRequestId: item.pendingAction!.requestId, decision: "select" as const, optionId: "resubmit_receipt" };
+  }
+
+  // A worker can call the CLI as soon as the Host hands off the prompt, before sendPrompt returns.
+  it("publishes the follow-up credential before handoff and keeps the first valid result", async () => {
+    const f = await fixture();
+    let stored = false;
+    let early!: ReturnType<BotManager["handleLoopbackRpc"]>;
+    f.callbacks.sendPrompt = async ({ text }) => {
+      const token = /--token (\w+)/.exec(text)?.[1];
+      stored = !!token && JSON.parse(await readFile(f.internalStatePath, "utf8")).itemMeta["item-A"].workerToken === token;
+      early = f.manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, token, summary: "current" } });
+      await new Promise(resolve => setImmediate(resolve));
+      return true;
+    };
+    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("已送达")]);
+    await f.manager.open({ prompt: "继续检查" });
+    expect(stored).toBe(true);
+    expect((await early).ok).toBe(true);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(false);
+    expect((await f.manager.handleLoopbackRpc({ ...f.done, action: "worker-ask", flags: { ...f.done.flags, question: "旧问题" } })).ok).toBe(false);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: "current", round: 2 });
+  });
+
+  // An unsent follow-up did not transfer ownership of this round.
+  it("does not revoke the current receipt when a follow-up cannot be sent", async () => {
+    const f = await fixture();
+    f.send.mockResolvedValue(false);
+    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("未送达")]);
+    await f.manager.open({ prompt: "继续检查" });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(await readFile(f.internalStatePath, "utf8")).itemMeta["item-A"].workerToken === f.done.flags.token).toBe(true);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
+    expect((await f.manager.read()).items[0]?.status).toBe("completed");
+  });
+
+  // Upgrading must give an old idle card an action, without changing its actual result.
+  it("restores a pre-retry idle card and accepts an immediate, truthful failure only once", async () => {
+    const f = await fixture();
+    await f.manager.dispose();
+    const ledger = JSON.parse(await readFile(f.ledgerPath, "utf8"));
+    Object.assign(ledger.items[0], { status: "needs_you", pendingPrompt: "本轮没有有效回执，请检查子会话", pendingAction: null });
+    await writeFile(f.ledgerPath, JSON.stringify(ledger));
+    const state = JSON.parse(await readFile(f.internalStatePath, "utf8"));
+    Object.assign(state.itemMeta["item-A"], { inferredIdle: true, turnId: "original" });
+    await writeFile(f.internalStatePath, JSON.stringify(state));
+    f.callbacks.runtimeStatus = () => "idle";
+    const manager = await f.start();
+    const item = (await manager.read()).items[0]!;
+    const action = resubmit(item);
+    expect((await manager.respondPendingAction(action)).status).toBe("applied");
+    expect((await manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, outcome: "failed", summary: `未完成 ${f.done.flags.token}` } })).ok).toBe(true);
+    await manager.handleLoopbackRpc(f.done);
+    await manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, status: "idle", turnCompleted: true, turnId: "original" });
+    const snap = await manager.read();
+    expect(snap.items[0]).toMatchObject({ status: "failed", summary: "未完成 [redacted]", pendingAction: null });
+    expect(snap.needsYouCount).toBe(0);
+    expect((await manager.respondPendingAction(action)).status).toBe("already_resolved");
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+
+  // Worker output is untrusted, even if the RPC itself is authorized.
+  it("never puts echoed credentials in the user question or options", async () => {
+    const f = await fixture();
+    const token = f.done.flags.token;
+    const result = await f.manager.handleLoopbackRpc({ action: "worker-ask", flags: {
+      item: f.done.flags.item, token, question: `无法交卷 ${token}`, options: `检查 --token ${token}|暂停`,
+    } });
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify([result, await f.manager.read()]).includes(token)).toBe(false);
+  });
+
+  // Empty idle is a request for evidence, never a settlement. A retry is not a new task or grant.
+  it("requests only the original receipt once and requires a real report even after a prose reply", async () => {
+    const f = await setup();
+    await f.edge("running", { turnStarted: true, turnId: "first" });
+    await f.edge("idle");
+    await f.advance(3000);
+    const item = (await f.manager.read()).items[0]!;
+    expect(item.pendingAction?.options).toMatchObject([{ id: "resubmit_receipt", label: "重新提交回执" }]);
+    const action = resubmit(item);
+    expect((await f.manager.respondPendingAction({ ...action, decision: "approve_once" })).status).not.toBe("applied");
+    const send = vi.fn<BotHostCallbacks["sendPrompt"]>(async () => true);
+    f.callbacks.sendPrompt = send;
+    expect((await f.manager.respondPendingAction(action)).status).toBe("applied");
+    expect((await f.manager.respondPendingAction(action)).status).toBe("already_resolved");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(f.activate).not.toHaveBeenCalled();
+    const sent = send.mock.calls[0]![0];
+    expect(sent).toMatchObject({ runtimeId: f.runtimeId, sessionId: f.id, expectedCwd: f.root });
+    expect(sent.text.includes(`--token ${f.done.flags.token}`)).toBe(true);
+    expect(sent.text).toMatch(/仅补交/);
+    expect(sent.text).not.toContain("worker-ask");
+    await f.edge("idle", { turnId: "first", turnCompleted: true });
+    await f.edge("running", { turnId: "retry", turnStarted: true });
+    await f.edge("idle", { turnId: "retry", turnCompleted: true, lastAssistantSummary: "声称已完成" });
+    await f.advance(3000);
+    const again = (await f.manager.read()).items[0]!;
+    expect(again.status).toBe("needs_you");
+    expect(again.pendingAction?.requestId).not.toBe(action.actionRequestId);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
+    await f.manager.handleLoopbackRpc(f.done);
+    await f.edge("idle", { turnId: "retry", turnCompleted: true });
+    await f.advance(5000);
+    const snap = await f.manager.read();
+    expect(snap.items[0]).toMatchObject({ status: "completed", pendingAction: null, pendingPrompt: null });
+    expect(snap.needsYouCount).toBe(0);
+    expect(JSON.stringify(snap)).not.toContain(f.done.flags.token);
+    expect(f.notices.filter(n => n.kind === "result")).toHaveLength(1);
+  });
+
+  // Even a handoff accepted by the transport may never produce a native turn.
+  it("reoffers the action after an idle handoff with no events without resending", async () => {
+    const f = await setup();
+    await f.edge("running", { turnStarted: true, turnId: "first" });
+    await f.edge("idle");
+    await f.advance(3000);
+    const item = (await f.manager.read()).items[0]!;
+    const action = resubmit(item);
+    expect((await f.manager.respondPendingAction(action)).status).toBe("applied");
+    await f.advance(3000);
+    const again = (await f.manager.read()).items[0]!;
+    expect(again.status).toBe("needs_you");
+    expect(again.pendingAction?.options[0]?.id).toBe("resubmit_receipt");
+    expect(again.pendingAction?.requestId).not.toBe(action.actionRequestId);
+    await f.advance(60000);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.notices.some(n => n.kind === "result")).toBe(false);
+  });
+
+  // Malformed authenticated data differs from an unknown sender or a failed handoff.
+  it("keeps failed receipt sends actionable and never lets an invalid credential change the card", async () => {
+    const f = await setup();
+    await f.edge("running", { turnStarted: true, turnId: "t" });
+    const bad = { ...f.done, flags: { ...f.done.flags, outcome: "unknown" } };
+    expect((await f.manager.handleLoopbackRpc(bad)).ok).toBe(false);
+    await f.edge("idle", { turnCompleted: true, lastAssistantSummary: "not proof" });
+    await f.advance(3000);
+    const item = (await f.manager.read()).items[0]!;
+    expect(item.pendingPrompt).toContain("格式");
+    const prior = JSON.stringify(item);
+    expect((await f.manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, token: "wrong" } })).ok).toBe(false);
+    expect(JSON.stringify((await f.manager.read()).items[0])).toBe(prior);
+    f.send.mockResolvedValue(false);
+    const action = resubmit(item);
+    const res = await f.manager.respondPendingAction(action);
+    expect(res.status).toBe("error");
+    expect(res.snapshot.items[0]?.pendingPrompt).toContain("未送达");
+    expect(res.snapshot.items[0]?.status).toBe("needs_you");
+    expect((await f.manager.respondPendingAction(action)).status).toBe("already_resolved");
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.notices.some(n => n.kind === "result")).toBe(false);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
+    expect((await f.manager.read()).needsYouCount).toBe(0);
+  });
 
   it("ignores startup idle, checks 2999/3000 ms from the first edge and never infers success from text", async () => {
     const f = await setup();
