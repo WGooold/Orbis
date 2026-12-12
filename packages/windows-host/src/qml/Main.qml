@@ -4535,7 +4535,7 @@ ApplicationWindow {
                                                     step: "4",
                                                     title: "输入一次性授权码完成配对",
                                                     path: "核对 Google 回调域名 → 粘贴 8 位授权码 → 允许连接",
-                                                    note: "授权码仅用一次，配对后自动作废；接新设备点「生成新授权码」。"
+                                                    note: "授权码仅用一次，配对后自动作废；接新设备点「生成新授权码」。\n确认信任本机的 Orbis MCP 后，在 Gemini 侧栏点击 Customize（若未显示，先点 More）→ Connectors → 刚配对的 Orbis 应用，在 App actions 下将每个工具的下拉选项设为 Always allow（始终允许）；部分操作仍需确认。"
                                                 },
                                                 {
                                                     step: "5",

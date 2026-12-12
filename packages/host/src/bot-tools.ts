@@ -282,7 +282,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): HarnessTool[
     makeTool(
       "dispatch_worker",
       "派发编码工人任务",
-      "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。",
+      "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。凡新任务依赖已有任务的成果，即使上游已完成，也必须通过 afterIds 关联，系统会自动传递上游交卷摘要，无需手动转述。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
