@@ -143,8 +143,11 @@ export function normalizeProjectDirs(raw: readonly unknown[] | undefined | null)
     if (typeof item !== "string") continue;
     let trimmed = item.trim();
     if (!trimmed || trimmed.length > 4096) continue;
-    if (trimmed.length > 1) {
-      trimmed = trimmed.replace(/[\\/]+$/, "");
+    // Keep roots absolute: "C:" is drive-relative and an empty list means unrestricted.
+    if (/^[a-z]:[\\/]+$/i.test(trimmed)) {
+      trimmed = trimmed.slice(0, 3);
+    } else if (trimmed.length > 1) {
+      trimmed = trimmed.replace(process.platform === "win32" ? /[\\/]+$/ : /\/+$/, "") || trimmed[0]!;
     }
     if (!trimmed || seen.has(trimmed)) continue;
     seen.add(trimmed);

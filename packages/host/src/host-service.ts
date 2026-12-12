@@ -10,7 +10,7 @@
  * 会话目录聚合、进程激活能力（`browse` / L1 / L2）见 `sessions.ts` / `spawner.ts`（spec §8）。
  */
 import { homedir, hostname } from "node:os";
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { access, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
@@ -29,7 +29,7 @@ import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
-import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { BotError, BotWorkerStartupError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { ORBIS_DEFAULT_BOT_ID, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
@@ -423,7 +423,6 @@ export class HostService {
   readonly #botBackend: BotForemanBackend | undefined;
   readonly #botWorkerRuntimes = new Set<string>();
   readonly #botWorkerSessions = new Set<string>();
-  readonly #inFlightBotWorkers = new Set<{ readonly beforeIds: ReadonlySet<string>; readonly cwd: string }>();
   readonly #fileChanges: TurnFileChangeService;
   readonly #fileChangeTurns: TurnChangeCoordinator;
   readonly #changeSubscribers = new Map<string, { runtimeId: string; agentId: string }>();
@@ -2029,17 +2028,6 @@ export class HostService {
     return this.#options.botManager !== undefined && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT) === true;
   }
 
-  #claimInFlightBotWorker(runtime: RuntimeMetadata): boolean {
-    for (const pending of this.#inFlightBotWorkers) {
-      if (!pending.beforeIds.has(runtime.runtimeId) && runtime.cwd === pending.cwd) {
-        this.#botWorkerRuntimes.add(runtime.runtimeId);
-        if (runtime.sessionId) this.#botWorkerSessions.add(runtime.sessionId);
-        return true;
-      }
-    }
-    return false;
-  }
-
   #isBotWorkerRuntime(runtimeId: string, sessionId?: string): boolean {
     if (this.#botWorkerRuntimes.has(runtimeId)) return true;
     if (sessionId && this.#botWorkerSessions.has(sessionId)) {
@@ -2073,7 +2061,7 @@ export class HostService {
     if (isBotRuntimeId(runtime.runtimeId) || (runtime.sessionId !== undefined && isBotRuntimeId(runtime.sessionId))) {
       return { ...runtime, botRole: "foreman" };
     }
-    if (this.#isBotWorkerRuntime(runtime.runtimeId, runtime.sessionId) || this.#claimInFlightBotWorker(runtime)) {
+    if (this.#isBotWorkerRuntime(runtime.runtimeId, runtime.sessionId)) {
       if (runtime.sessionId) this.#botWorkerSessions.add(runtime.sessionId);
       return { ...runtime, botRole: "worker" };
     }
@@ -3823,14 +3811,27 @@ export class HostService {
         if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0) return "needs_you";
         return rt.status === "running" ? "running" : "idle";
       },
-      sendPrompt: async ({ runtimeId, text }) => this.#botSendPrompt(runtimeId, text),
+      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd }) => {
+        if (expectedCwd !== undefined) {
+          const live = this.#freshWorkerRuntime(runtimeId, sessionId, agentKind);
+          if (!live?.cwd) return false;
+          if (normalize(live.cwd) !== normalize(expectedCwd)) {
+            try { if (realpathSync(live.cwd) !== realpathSync(expectedCwd)) return false; }
+            catch { return false; }
+          }
+        }
+        return this.#botSendPrompt(runtimeId, text);
+      },
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
-      closeRuntime: async ({ runtimeId, agentKind, sessionId, archive }) => this.#botCloseRuntime(runtimeId, sessionId, agentKind, archive === true),
+      closeRuntime: async ({ runtimeId, agentKind, sessionId, archive, freshWorkerOnly }) => {
+        if (freshWorkerOnly && !this.#freshWorkerRuntime(runtimeId, sessionId, agentKind)) return false;
+        return this.#botCloseRuntime(runtimeId, sessionId, agentKind, !freshWorkerOnly && archive === true);
+      },
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision),
-      activateSession: async ({ target, purpose, prompt, configuration }) => {
+      activateSession: async ({ target, purpose, prompt, configuration, requireCurrent }) => {
         const kind = target.agentKind;
         const isWorkerPurpose = purpose !== "user";
         let backend = this.#backends.find(b => b.kind === kind && b.isReady());
@@ -3848,42 +3849,50 @@ export class HostService {
           backend = this.#backends.find(b => b.kind === kind && b.isReady());
         }
         if (!backend || !backend.isReady()) throw new BotError(`${kind} 后端尚未就绪`);
-        const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
+        const freshWorker = isWorkerPurpose && target.type === "new";
+        if (freshWorker && prompt) throw new BotError("新工人必须先登记再交付任务");
+        const before = this.#runtimesSnapshot();
+        const beforeIds = new Set(before.map(r => r.runtimeId));
         const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
-        const effectiveSpawnMode = kind === "claude" ? "tui" : "headless";
         const activateConfiguration = kind === AGY_KIND ? undefined : configuration;
-        const inFlightToken = isWorkerPurpose && target.type === "new" ? { beforeIds, cwd: target.cwd } : undefined;
-        if (isWorkerPurpose && target.type === "resume") {
-          this.#botWorkerSessions.add(target.sessionId);
-        }
-        if (inFlightToken) this.#inFlightBotWorkers.add(inFlightToken);
-        let act: { sessionId?: string };
-        let found: { runtimeId: string; sessionId: string | null } | undefined;
+        if (isWorkerPurpose && target.type === "resume") this.#botWorkerSessions.add(target.sessionId);
+        let createdId: string | undefined;
+        const recordCreation = (id: string | undefined) => {
+          if (!freshWorker) return;
+          if (!id || isBotRuntimeId(id) || before.some(r => r.sessionId === id) || (createdId && createdId !== id)) {
+            throw new BotError("后端未返回独立的新工人会话");
+          }
+          createdId = id;
+          this.#botWorkerSessions.add(id);
+        };
+        const context: AgentActivateContext = {
+          deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: kind === "claude" ? "tui" : "headless",
+          ...(activateConfiguration ? { configuration: activateConfiguration } : {}),
+          ...(requireCurrent ? { requireCurrent } : {}),
+          ...(freshWorker ? { onCreated: async ({ sessionId }) => recordCreation(sessionId) } : {}),
+        };
+        let act: BackendActivation;
+        let found: RuntimeMetadata | undefined;
         try {
+          requireCurrent?.();
           try {
-            act = await backend.activate(
-              activateTarget,
-              { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
-            );
+            act = await backend.activate(activateTarget, context);
           } catch (firstErr) {
-            if (kind === "hermes" || kind === OPENCODE_KIND) {
-              await new Promise(r => setTimeout(r, 650));
-              await this.#ensureSharedAgent(kind, () => !this.#serviceClosed);
-              const retryBackend = this.#backends.find(b => b.kind === kind && b.isReady());
-              if (!retryBackend) throw firstErr;
-              backend = retryBackend;
-              act = await backend.activate(
-                activateTarget,
-                { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
-              );
-            } else {
-              throw firstErr;
-            }
+            // Never retry a launch that already produced a native identity.
+            if (createdId || (kind !== "hermes" && kind !== OPENCODE_KIND)) throw firstErr;
+            await new Promise(r => setTimeout(r, 650));
+            await this.#ensureSharedAgent(kind, () => !this.#serviceClosed);
+            const retryBackend = this.#backends.find(b => b.kind === kind && b.isReady());
+            if (!retryBackend) throw firstErr;
+            backend = retryBackend;
+            requireCurrent?.();
+            act = await backend.activate(activateTarget, context);
           }
-          if (isWorkerPurpose && act.sessionId) {
-            this.#botWorkerSessions.add(act.sessionId);
-          }
-          found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
+          recordCreation(act.sessionId);
+          const sessionId = act.sessionId ?? (target.type === "resume" ? target.sessionId : undefined);
+          // A newly observed runtime in the same directory may belong to the user.
+          // Neither delivery nor cleanup is permitted on a cwd-only match.
+          if (sessionId) found = await this.#waitForBotRuntime(backend, sessionId, freshWorker ? beforeIds : undefined);
           if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
           if (isWorkerPurpose) {
             this.#botWorkerRuntimes.add(found.runtimeId);
@@ -3895,16 +3904,27 @@ export class HostService {
             }
           }
           this.#invalidateCatalog();
-        } finally {
-          if (inFlightToken) this.#inFlightBotWorkers.delete(inFlightToken);
-        }
-        if (kind === AGY_KIND && configuration) {
-          if (configuration.model) {
-            backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "model", args: configuration.model });
+          if (kind === AGY_KIND && configuration) {
+            if (configuration.model) {
+              backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "model", args: configuration.model });
+            }
+            if (configuration.thinking) {
+              backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "thinking", args: configuration.thinking });
+            }
           }
-          if (configuration.thinking) {
-            backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "thinking", args: configuration.thinking });
+        } catch (error) {
+          // Some backends report creation before applying startup configuration.
+          // On failure close only that fresh attachment, never a user session.
+          if (createdId) {
+            const owner = backend;
+            const idle = this.#runtimesSnapshot().find(r => r.sessionId === createdId &&
+              !beforeIds.has(r.runtimeId) && owner.ownsRuntime(r.runtimeId));
+            let closed = false;
+            try { closed = !!idle && this.#botCloseRuntime(idle.runtimeId, createdId, kind); }
+            catch (closeError) { throw new BotWorkerStartupError(createdId, idle?.runtimeId ?? null, closeError); }
+            if (!closed) throw new BotWorkerStartupError(createdId, idle?.runtimeId ?? null, error);
           }
+          throw error;
         }
         if (prompt && found.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
         return {
@@ -3930,17 +3950,17 @@ export class HostService {
     });
   }
 
-  async #waitForBotRuntime(
-    beforeIds: ReadonlySet<string>,
-    sessionId: string | undefined,
-    cwd: string | undefined,
-  ): Promise<{ runtimeId: string; sessionId: string | null } | undefined> {
+  #freshWorkerRuntime(runtimeId: string, sessionId: string | null, kind: AgentKind | null): RuntimeMetadata | undefined {
+    if (!sessionId || !this.#botWorkerSessions.has(sessionId) || !this.#botWorkerRuntimes.has(runtimeId)) return undefined;
+    if (!this.#backends.some(b => b.kind === kind && b.ownsRuntime(runtimeId))) return undefined;
+    return this.#runtimesSnapshot().find(r => r.runtimeId === runtimeId && r.sessionId === sessionId);
+  }
+
+  async #waitForBotRuntime(backend: AgentBackend, sessionId: string, beforeIds?: ReadonlySet<string>): Promise<RuntimeMetadata | undefined> {
     for (let attempt = 0; attempt < 200; attempt += 1) {
-      const hit = this.#runtimesSnapshot().find(
-        r => (sessionId !== undefined && r.sessionId === sessionId) || (!beforeIds.has(r.runtimeId) && cwd !== undefined && r.cwd === cwd),
-      );
-      if (hit) return { runtimeId: hit.runtimeId, sessionId: hit.sessionId ?? sessionId ?? null };
-      if (sessionId === undefined && cwd === undefined) break;
+      const hit = this.#runtimesSnapshot().find(r => r.sessionId === sessionId && backend.ownsRuntime(r.runtimeId));
+      if (hit && beforeIds?.has(hit.runtimeId)) throw new BotError("不能复用已有运行时作为新工人");
+      if (hit) return hit;
       await new Promise(r => setTimeout(r, 50));
     }
     return undefined;
@@ -4072,6 +4092,9 @@ export class HostService {
         return;
       }
       if (message.type === "host.bot.configure") {
+        if (!(manager instanceof BotFleetManager) && targetBotId && targetBotId !== manager.botId) {
+          throw new BotError(`未找到 Bot: ${targetBotId}`);
+        }
         const res = await manager.configure({
           ...(targetBotId ? { botId: targetBotId } : {}),
           expectedRevision: message.expectedRevision,

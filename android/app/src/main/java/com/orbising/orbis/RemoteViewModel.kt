@@ -357,6 +357,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
     fun refreshHostResources() = active()?.refreshHostResources()
     fun refreshHostBot() = active()?.refreshHostBot()
+    fun addBotFolder(save: BotFolderSave): Boolean = active()?.takeIf { it.hostId == save.target.hostId }?.addBotFolder(save) == true
     fun selectHostBot(botId: String) = active()?.selectHostBot(botId)
     fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) = active()?.createHostBot(name, templateId, soul, avatarColor, avatarId, projectDirs)
     fun deleteHostBot(botId: String) = active()?.deleteHostBot(botId)

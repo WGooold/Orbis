@@ -5,6 +5,168 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    private fun folderState(): RemoteState = RemoteState(
+        hostId = "host-1", connection = RelayConnection.ONLINE, e2eReady = true,
+        supportsSharedWorkspace = true, supportsHostBot = true,
+        botSnapshot = HostBotSnapshotUi(
+            botId = "dev", isDefault = false, runtimeId = "orbis-bot:dev", revision = 4,
+            name = "Development", projectDirs = listOf("/api", "/web"), hasProjectDirs = true,
+        ),
+        listedWorkspacePath = "/projects", sharedWorkspaceCurrentPath = "/projects",
+        sharedWorkspaceEntries = listOf(
+            SharedWorkspaceEntryUi("lib", "/projects/lib", "directory", 0, 0, null, "none", null),
+            SharedWorkspaceEntryUi("file", "/projects/file", "file", 0, 0, null, "none", null),
+        ),
+    )
+
+    @Test
+    fun folderActionRequiresConfirmedListingAndLiveBotAndOnlyAppendsOneDirectory() {
+        val state = folderState()
+        val runtimeId = "orbis-bot:dev"
+        val target = requireNotNull(state.botFolderTarget(runtimeId))
+        val save = BotFolderSave(target, "/projects/lib")
+        val payload = requireNotNull(state.botFolderPayload(save, "dev"))
+        assertEquals(setOf("type", "requestId", "protocolVersion", "expectedRevision", "projectDirs", "botId"), payload.keys)
+        assertEquals("host.bot.configure", payload.getValue("type").jsonPrimitive.content)
+        assertEquals("dev", payload.getValue("botId").jsonPrimitive.content)
+        assertEquals(4, payload.getValue("expectedRevision").jsonPrimitive.int)
+        assertEquals(listOf("/api", "/web", "/projects/lib"), payload.getValue("projectDirs").jsonArray.map { it.jsonPrimitive.content })
+        assertNotNull(state.botFolderPayload(BotFolderSave(target, "/projects"), "dev"))
+        assertNull(state.botFolderPayload(save.copy(path = "/projects/file"), "dev"))
+        assertNull(state.botFolderPayload(save.copy(path = "/injected"), "dev"))
+        assertNull(state.botFolderPayload(save, "default"))
+        assertNull(state.botFolderTarget("pi-user"))
+        assertNull(state.botFolderTarget("orbis-bot"))
+        val bot = requireNotNull(state.botSnapshot)
+        listOf(
+            state.copy(hostId = "other"), state.copy(e2eReady = false), state.copy(supportsHostBot = false),
+            state.copy(connection = RelayConnection.OFFLINE),
+            state.copy(supportsSharedWorkspace = false), state.copy(sharedWorkspaceLoading = true),
+            state.copy(listedWorkspacePath = null), state.copy(sharedWorkspaceError = "denied"),
+            state.copy(botSnapshot = bot.copy(enabled = false)), state.copy(botSnapshot = bot.copy(hasProjectDirs = false)),
+            state.copy(botSnapshot = bot.copy(revision = 5)), state.copy(botFolderSave = save),
+        ).forEach { assertNull(it.botFolderPayload(save, "dev")) }
+        listOf("", ":drives:", "relative", "C:relative", "/a/../b", "/a ", "/a\u0000b").forEach {
+            assertNull(state.copy(sharedWorkspaceCurrentPath = it, listedWorkspacePath = it).botFolderTarget(runtimeId))
+        }
+        assertNotNull(target.disabledReason("/api/"))
+        assertNull(target.disabledReason("/API"))
+        val win = target.copy(dirs = listOf("C:\\Dev\\Api\\", "\\\\share\\team\\app"))
+        assertNotNull(win.disabledReason("c:/dev/api"))
+        assertNotNull(win.disabledReason("\\\\SHARE\\team\\App"))
+        assertNotNull(target.copy(dirs = List(16) { "/$it" }).disabledReason("/projects"))
+        val all = state.copy(botSnapshot = bot.copy(runtimeId = "orbis-bot", botId = "default", isDefault = true, projectDirs = emptyList(), revision = 0))
+        val first = BotFolderSave(requireNotNull(all.botFolderTarget("orbis-bot")), "/projects")
+        assertTrue(first.confirmation.contains(L10n.tr("当前负责全部工作区。添加后，负责范围将缩小为仅此目录。")))
+        assertNotNull(all.botFolderPayload(first, "default"))
+    }
+
+    @Test
+    fun workspaceListOnlyAcceptsItsLiveRequestOnceAndDoesNotReviveExpiredFolders() {
+        val runtime = "orbis-bot:dev"
+        fun RemoteState.start(id: String) = copy(sharedWorkspaceListReqId = id, sharedWorkspaceLoading = true,
+            listedWorkspacePath = null, sharedWorkspaceCurrentPath = "/$id")
+        fun RemoteState.reply(id: String?, path: String, ok: Boolean = true) = finishSharedWorkspaceList(buildJsonObject {
+            if (id != null) put("requestId", id)
+            put("path", path); put("ok", ok)
+            putJsonArray("entries") {
+                addJsonObject { put("name", "lib"); put("path", "$path/lib"); put("kind", "directory") }
+            }
+        })
+        val pending = folderState().start("A").start("B")
+        assertSame(pending, pending.reply("A", "/A"))
+        assertSame(pending, pending.expireSharedWorkspaceList("A"))
+        assertSame(pending, pending.reply(null, "/missing"))
+        assertNull(pending.botFolderTarget(runtime))
+        val current = pending.reply("B", "/B")
+        assertEquals("/B", current.botFolderTarget(runtime)?.currentPath)
+        assertEquals("/B/lib", current.sharedWorkspaceEntries.single().path)
+        assertSame(current, current.reply("A", "/A"))
+        assertSame(current, current.reply("B", "/repeat", ok = false))
+        assertSame(current, current.expireSharedWorkspaceList("B"))
+        val failed = current.start("C").reply("C", "/C", ok = false)
+        assertSame(failed, failed.reply("C", "/late"))
+        assertNull(failed.botFolderTarget(runtime))
+        val expired = current.start("D").expireSharedWorkspaceList("D")
+        assertFalse(expired.sharedWorkspaceLoading)
+        assertSame(expired, expired.reply("D", "/late"))
+        assertNull(expired.botFolderTarget(runtime))
+    }
+
+    @Test
+    fun forwardUNCNeedsWindowsHostAndUnixDoubleSlashKeepsCase() {
+        val state = folderState()
+        fun target(home: String, path: String = "//Server/New"): BotFolderTarget? {
+            val snapshot = requireNotNull(state.botSnapshot).copy(homeDir = home,
+                projectDirs = listOf("//Server/Share", "//Server/Other/Team"))
+            return state.copy(botSnapshot = snapshot, sharedWorkspaceCurrentPath = path, listedWorkspacePath = path)
+                .botFolderTarget(snapshot.runtimeId)
+        }
+        val windows = requireNotNull(target("C:\\Users\\bot"))
+        val save = BotFolderSave(windows, windows.currentPath)
+        assertNotNull(windows.disabledReason("\\\\SERVER\\share\\"))
+        assertTrue(save.matchesScope(listOf("\\\\server\\share\\", "\\\\Server\\Other\\Team", "\\\\Server\\New\\")))
+        assertFalse(save.matchesScope(listOf("/Server/Share", "//Server/Other/Team", "//Server/New")))
+        assertNull(target("C:\\Users\\bot", "//server"))
+        val unix = requireNotNull(target("/home/bot"))
+        val unixSave = BotFolderSave(unix, unix.currentPath)
+        assertNull(unix.disabledReason("/server/share"))
+        assertTrue(unixSave.matchesScope(listOf("/Server/Share", "/Server/Other/Team", "/Server/New")))
+        assertFalse(unixSave.matchesScope(listOf("\\\\Server\\Share", "/Server/Other/Team", "/Server/New")))
+    }
+
+    @Test
+    fun normalizedWindowsFolderReceiptPreservesHostSpelling() {
+        val state = folderState()
+        val raw = requireNotNull(state.botSnapshot).copy(projectDirs = listOf("C:/Team/api", "//server/legacy"))
+        val path = "\\\\server\\share"
+        val windows = state.copy(botSnapshot = raw, sharedWorkspaceCurrentPath = path, listedWorkspacePath = path)
+        val save = BotFolderSave(requireNotNull(windows.botFolderTarget(raw.runtimeId)), path)
+        val applied = raw.copy(revision = 5, projectDirs = listOf("C:\\Team\\api", "\\\\server\\legacy\\", "\\\\server\\share\\"))
+        val next = windows.copy(botFolderSave = save).finishBotFolderSave(save.id, "dev", "applied", applied)
+        assertEquals(L10n.tr("已添加到此 Bot 的负责目录"), next.botFolderSave?.feedback)
+        assertEquals(applied.projectDirs, next.botSnapshot?.projectDirs)
+    }
+
+    @Test
+    fun folderReceiptIsRequestScopedAndCannotSwitchBotOrNavigate() {
+        val state = folderState()
+        val save = BotFolderSave(requireNotNull(state.botFolderTarget("orbis-bot:dev")), "/projects/lib")
+        val pending = state.copy(botFolderSave = save)
+        fun receipt(status: String, current: RemoteState = pending, selected: String = "dev", id: String = save.id): HostBotWireReduction {
+            val msg = buildJsonObject {
+                put("type", "host.bot.result"); put("requestId", id); put("status", status); put("message", "changed")
+                putJsonObject("snapshot") {
+                    put("botId", "dev"); put("enabled", true); put("revision", 5); put("name", "Development")
+                    put("projectDirs", JsonArray(save.dirs.map(::JsonPrimitive)))
+                }
+            }
+            return requireNotNull(reduceHostBotWireMessage(current, msg, "other-request", "failure", selected))
+        }
+        val newer = requireNotNull(state.botSnapshot).copy(revision = 6, projectDirs = listOf("/new"))
+        val stale = receipt("applied", pending.copy(botSnapshot = newer)).nextState
+        assertEquals(newer, stale.botSnapshot)
+        assertNotEquals(L10n.tr("已添加到此 Bot 的负责目录"), stale.botFolderSave?.feedback)
+        val applied = receipt("applied")
+        assertEquals(save.dirs, applied.nextState.botSnapshot?.projectDirs)
+        assertEquals("/projects", applied.nextState.sharedWorkspaceCurrentPath)
+        assertEquals(L10n.tr("已添加到此 Bot 的负责目录"), applied.nextState.botFolderSave?.feedback)
+        assertEquals("other-request", applied.nextPendingReqId)
+        assertNull(applied.selectRuntimeId)
+        assertEquals("changed", receipt("conflict").nextState.botFolderSave?.feedback)
+        assertEquals("changed", receipt("error").nextState.botFolderSave?.feedback)
+        assertSame(pending, receipt("applied", id = BOT_FOLDER_REQUEST_PREFIX + "old").nextState)
+        val switched = pending.copy(botSnapshot = HostBotSnapshotUi())
+        val late = receipt("applied", switched, "default")
+        assertEquals("default", late.nextState.botSnapshot?.botId)
+        assertEquals("default", late.nextSelectedBotId)
+        assertEquals(save.dirs, late.nextState.botSnapshotsById["dev"]?.projectDirs)
+        assertNull(late.selectRuntimeId)
+        val rejected = pending.finishBotFolderSave(save.id, "dev", error = "denied")
+        assertEquals("denied", rejected.botFolderSave?.feedback)
+        assertEquals(state.botSnapshot, rejected.botSnapshot)
+    }
+
     @Test
     fun negotiatesHostBotV2ParsesLiveWorkbenchAndKeepsWatchedSessionsNonInvasive() {
         val legacyHost = buildJsonObject {
@@ -931,6 +1093,12 @@ class HostBotTest {
                 """.trimIndent()
             ).jsonObject
         )!!
+        assertTrue(parsed.hasProjectDirs)
+        val blank = parseHostBotSnapshot(buildJsonObject {
+            put("revision", 5); put("enabled", true); put("name", "Orbis Bot"); put("botId", " ")
+            put("isDefault", true); put("projectDirs", JsonArray(emptyList()))
+        })
+        assertFalse(requireNotNull(blank).hasProjectDirs)
         assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app", "/Users/dev/other-repo"), parsed.knownDirectories)
         assertEquals(listOf("/Users/dev/api-server", "/Users/dev/web-app"), parsed.bots.last().projectDirs)
 

@@ -302,6 +302,7 @@ struct HostBotSnapshotUi: Equatable {
     var bots: [BotSummaryUi] = []
     var templates: [BotTemplateUi] = []
     var projectDirs: [String] = []
+    var hasProjectDirs = false
     var knownDirectories: [String] = []
     var modelId: String? = nil
     var availableModels: [BotModelOptionUi] = []
@@ -394,6 +395,9 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
           let name = raw["name"] as? String,
           let homeDir = raw["homeDir"] as? String,
           let status = raw["status"] as? String else { return nil }
+    let explicitBotId = (raw["botId"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+    let rawDirs = raw["projectDirs"] as? [String]
+    let dirs = rawDirs?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
     let sessionId = raw["sessionId"] as? String
     let runtimeId = raw["runtimeId"] as? String
     let items: [BotDispatchItemUi] = (raw["items"] as? [[String: Any]] ?? []).compactMap { row in
@@ -465,14 +469,15 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         deskDigest: parseBotDeskDigest(raw["deskDigest"] as? [String: Any]),
         settledRecords: settled,
         collabGroups: parseBotCollabGroups(raw["collabGroups"] as? [[String: Any]]),
-        botId: (raw["botId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (raw["botId"] as! String) : "default",
+        botId: explicitBotId ?? "default",
         specialty: raw["specialty"] as? String,
         avatarColor: raw["avatarColor"] as? String,
         avatarId: raw["avatarId"] as? String,
-        isDefault: raw["isDefault"] as? Bool ?? ((raw["botId"] as? String ?? "default") == "default"),
+        isDefault: raw["isDefault"] as? Bool ?? ((explicitBotId ?? "default") == "default"),
         bots: parseBotSummaries(raw["bots"] as? [[String: Any]]),
         templates: parseBotTemplates(raw["templates"] as? [[String: Any]]),
-        projectDirs: (raw["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
+        projectDirs: dirs,
+        hasProjectDirs: explicitBotId != nil && rawDirs?.count == dirs.count,
         knownDirectories: (raw["knownDirectories"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         modelId: (raw["modelId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
         availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]])
@@ -1003,4 +1008,85 @@ func formatBotProjectScope(_ dirs: [String]) -> String? {
     if cleaned.count == 1 { return botPathBasename(cleaned[0]) }
     if cleaned.count == 2 { return "\(botPathBasename(cleaned[0])) · \(botPathBasename(cleaned[1]))" }
     return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), "\(cleaned.count)")
+}
+
+/// Freeze the host, Bot and ordered scope while the user reviews the exact folder.
+/// A missing scope on a legacy/optimistic snapshot is NOT an empty (all workspaces) scope.
+struct BotFolderTarget: Equatable {
+    let hostId: String
+    let runtimeId: String
+    let botId: String
+    let name: String
+    let revision: Int
+    let dirs: [String]
+    let currentPath: String
+    private let windowsHost: Bool
+
+    init?(hostId: String?, runtimeId: String?, snapshot: HostBotSnapshotUi?, currentPath: String) {
+        guard let hostId, !hostId.isEmpty, let snapshot, snapshot.enabled, snapshot.hasProjectDirs,
+              !snapshot.botId.isEmpty, snapshot.isDefault == (snapshot.botId == "default"),
+              let runtimeId, runtimeId == canonicalBotRuntimeId(snapshot.botId),
+              snapshot.runtimeId == nil || snapshot.runtimeId == runtimeId else { return nil }
+        windowsHost = Self.windowsAbsolute(snapshot.homeDir) || Self.windowsAbsolute(currentPath)
+        self.hostId = hostId
+        self.runtimeId = runtimeId
+        botId = snapshot.botId
+        name = snapshot.name
+        revision = snapshot.revision
+        dirs = snapshot.projectDirs
+        self.currentPath = currentPath
+        guard pathKey(currentPath) != nil else { return nil }
+    }
+
+    // A leading // alone is ambiguous: on Unix it is an ordinary absolute path.
+    private static func windowsAbsolute(_ path: String) -> Bool {
+        path.hasPrefix(#"\\"#) || path.range(of: #"^[a-zA-Z]:[\\/]"#, options: .regularExpression) != nil
+    }
+
+    // Compare Host paths, not local file URLs. Never rewrite the spelling sent to the Host.
+    func pathKey(_ path: String) -> String? {
+        guard !path.isEmpty, path.utf16.count <= 4096, !path.contains("\0"),
+              path == path.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let unc = path.hasPrefix(#"\\"#) || (windowsHost && path.hasPrefix("//"))
+        let windows = unc || Self.windowsAbsolute(path)
+        guard windows || path.hasPrefix("/") else { return nil }
+        let value = windows ? path.replacingOccurrences(of: "\\", with: "/").lowercased() : path
+        let parts = value.split(separator: "/")
+        guard !parts.contains("."), !parts.contains("..") else { return nil }
+        if unc && (parts.count < 2 || value.hasPrefix("///") || parts.first == "?") { return nil }
+        return (unc ? "unc:" : windows ? "win:" : "/") + parts.joined(separator: "/")
+    }
+
+    func disabledReason(_ path: String) -> String? {
+        guard let key = pathKey(path) else { return L10n.tr("目录不可读") }
+        if dirs.contains(where: { pathKey($0) == key }) { return L10n.tr("已是负责目录") }
+        if dirs.count >= 16 { return L10n.tr("负责目录已达 16 个") }
+        return nil
+    }
+}
+
+struct BotFolderSave: Equatable, Identifiable {
+    let id = "host-bot:scope:" + UUID().uuidString
+    let target: BotFolderTarget
+    let path: String
+    var feedback: String?
+    var pending: Bool { feedback == nil }
+    var dirs: [String] { target.dirs + [path] }
+
+    // Windows resolves slash spelling and adds a trailing separator to UNC roots.
+    // Compare each position, but keep the Host's original strings in the snapshot.
+    func matchesScope(_ actual: [String]) -> Bool {
+        let expected = dirs
+        return actual.count == expected.count && zip(expected, actual).allSatisfy { lhs, rhs in
+            guard let key = target.pathKey(lhs) else { return false }
+            return key == target.pathKey(rhs)
+        }
+    }
+
+    var confirmation: String {
+        let note = target.dirs.isEmpty
+            ? L10n.tr("当前负责全部工作区。添加后，负责范围将缩小为仅此目录。")
+            : L10n.tr("将保留已有负责目录，并加入以下目录。")
+        return "\(target.name) (\(target.botId))\n\n\(note)\n\n\(path)"
+    }
 }

@@ -267,6 +267,7 @@ data class HostBotSnapshotUi(
     val bots: List<BotSummaryUi> = emptyList(),
     val templates: List<BotTemplateUi> = emptyList(),
     val projectDirs: List<String> = emptyList(),
+    val hasProjectDirs: Boolean = false,
     val knownDirectories: List<String> = emptyList(),
     val modelId: String? = null,
     val availableModels: List<BotModelOptionUi> = emptyList(),
@@ -353,6 +354,9 @@ private fun parseBotDeskDigest(obj: JsonObject?): BotDeskDigestUi? {
 
 internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
     val revision = obj["revision"]?.jsonPrimitive?.intOrNull ?: return null
+    val explicitBotId = (obj["botId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+    val rawDirs = obj["projectDirs"] as? JsonArray
+    val dirs = rawDirs.orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
     val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: return null
     val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return null
     val homeDir = obj["homeDir"]?.jsonPrimitive?.contentOrNull ?: ""
@@ -442,14 +446,15 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         deskDigest = parseBotDeskDigest(obj["deskDigest"] as? JsonObject),
         settledRecords = settled,
         collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
-        botId = obj["botId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "default",
+        botId = explicitBotId ?: "default",
         specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarId = obj["avatarId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
-        isDefault = obj["isDefault"]?.jsonPrimitive?.booleanOrNull ?: ((obj["botId"]?.jsonPrimitive?.contentOrNull ?: "default") == "default"),
+        isDefault = obj["isDefault"]?.jsonPrimitive?.booleanOrNull ?: ((explicitBotId ?: "default") == "default"),
         bots = parseBotSummaries(obj["bots"] as? JsonArray),
         templates = parseBotTemplates(obj["templates"] as? JsonArray),
-        projectDirs = (obj["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+        projectDirs = dirs,
+        hasProjectDirs = explicitBotId != null && rawDirs?.size == dirs.size,
         knownDirectories = (obj["knownDirectories"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
         modelId = obj["modelId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
         availableModels = parseBotModelOptions(obj["availableModels"] as? JsonArray),
@@ -894,6 +899,7 @@ internal fun projectOptimisticBotSelection(
         needsYouCount = targetSummary?.needsYouCount ?: cached?.needsYouCount ?: 0,
         bots = curSnap.bots,
         templates = if (curSnap.templates.isNotEmpty()) curSnap.templates else base.templates,
+        hasProjectDirs = false, // Wait for the actual snapshot/revision, not the optimistic summary.
         projectDirs = targetSummary?.projectDirs ?: cached?.projectDirs.orEmpty(),
         knownDirectories = if (curSnap.knownDirectories.isNotEmpty()) curSnap.knownDirectories else base.knownDirectories,
         availableModels = if (curSnap.availableModels.isNotEmpty()) curSnap.availableModels else base.availableModels,
@@ -951,6 +957,9 @@ internal fun reduceHostBotWireMessage(
             val curSnap = current.botSnapshot
             val prevCached = current.botSnapshotsById[parsed.botId]
             val cachedEntry = if (prevCached != null && parsed.revision < prevCached.revision && prevCached.revision > 0) prevCached else parsed
+            if (parsed.botId == selectedBotId && cachedEntry !== parsed) {
+                return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
+            }
             val updatedCache = current.botSnapshotsById + (parsed.botId to cachedEntry)
 
             // Push broadcast, background fleet prefetch, or out-of-order read response for a non-selected bot:
@@ -1017,6 +1026,10 @@ internal fun reduceHostBotWireMessage(
             val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
             val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+            if (reqId != null && reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
+                val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
+                return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
+            }
             val actObj = incomingMessage["activated"] as? JsonObject
             val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
             val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError) else null
@@ -1101,4 +1114,115 @@ internal fun formatBotProjectScope(dirs: List<String>): String? {
     if (cleaned.size == 1) return botPathBasename(cleaned[0])
     if (cleaned.size == 2) return "${botPathBasename(cleaned[0])} · ${botPathBasename(cleaned[1])}"
     return L10n.tr("{0} · {1} 等 {2} 个目录", botPathBasename(cleaned[0]), botPathBasename(cleaned[1]), cleaned.size.toString())
+}
+
+// Compare paths in the Host's namespace, without interpreting them as Android files.
+private val windowsDrive = Regex("^[A-Za-z]:[\\\\/]")
+// A leading // alone is ambiguous: on Unix it is an ordinary absolute path.
+private fun windowsAbsolute(path: String) = path.startsWith("\\\\") || windowsDrive.containsMatchIn(path)
+
+data class BotFolderTarget(
+    val hostId: String,
+    val runtimeId: String,
+    val botId: String,
+    val name: String,
+    val revision: Int,
+    val dirs: List<String>,
+    val currentPath: String,
+    private val windowsHost: Boolean,
+) {
+    internal fun pathKey(path: String): String? {
+        if (path.isEmpty() || path.length > 4096 || path != path.trim() || '\u0000' in path) return null
+        val unc = path.startsWith("\\\\") || (windowsHost && path.startsWith("//"))
+        val windows = unc || windowsDrive.containsMatchIn(path)
+        if (!windows && !path.startsWith('/')) return null
+        val value = if (windows) path.replace('\\', '/').lowercase() else path
+        val parts = value.split('/').filter { it.isNotEmpty() }
+        if (parts.any { it == "." || it == ".." }) return null
+        if (unc && (parts.size < 2 || value.startsWith("///") || parts.first() == "?")) return null
+        return (if (unc) "unc:" else if (windows) "win:" else "/") + parts.joinToString("/")
+    }
+
+    fun disabledReason(path: String): String? {
+        val key = pathKey(path) ?: return L10n.tr("目录不可读")
+        if (dirs.any { pathKey(it) == key }) return L10n.tr("已是负责目录")
+        if (dirs.size >= 16) return L10n.tr("负责目录已达 16 个")
+        return null
+    }
+}
+
+internal const val BOT_FOLDER_REQUEST_PREFIX = "host-bot:scope:"
+
+data class BotFolderSave(
+    val target: BotFolderTarget,
+    val path: String,
+    val id: String = BOT_FOLDER_REQUEST_PREFIX + UUID.randomUUID(),
+    val feedback: String? = null,
+) {
+    val pending get() = feedback == null
+    val dirs get() = target.dirs + path
+
+    // Windows resolves slash spelling and adds a trailing separator to UNC roots.
+    // Compare each position, but keep the Host's original strings in the snapshot.
+    fun matchesScope(actual: List<String>): Boolean {
+        val expected = dirs
+        return expected.size == actual.size && expected.indices.all {
+            val key = target.pathKey(expected[it])
+            key != null && key == target.pathKey(actual[it])
+        }
+    }
+
+    val confirmation: String get() {
+        val note = if (target.dirs.isEmpty()) L10n.tr("当前负责全部工作区。添加后，负责范围将缩小为仅此目录。")
+            else L10n.tr("将保留已有负责目录，并加入以下目录。")
+        return "${target.name} (${target.botId})\n\n$note\n\n$path"
+    }
+}
+
+internal fun RemoteState.botFolderTarget(runtimeId: String?): BotFolderTarget? {
+    val snap = botSnapshot ?: return null
+    val host = hostId?.takeIf { it.isNotBlank() } ?: return null
+    if (connection != RelayConnection.ONLINE || !e2eReady || !supportsHostBot || !supportsSharedWorkspace ||
+        botBusy || botFolderSave?.pending == true ||
+        sharedWorkspaceLoading || sharedWorkspaceMutating || sharedWorkspaceError != null ||
+        listedWorkspacePath != sharedWorkspaceCurrentPath ||
+        !snap.enabled || !snap.hasProjectDirs || snap.botId.isBlank() || snap.isDefault != (snap.botId == "default") ||
+        runtimeId == null || runtimeId != canonicalBotRuntimeId(snap.botId) ||
+        (snap.runtimeId != null && snap.runtimeId != runtimeId)) return null
+    return BotFolderTarget(host, runtimeId, snap.botId, snap.name, snap.revision, snap.projectDirs,
+        sharedWorkspaceCurrentPath, windowsAbsolute(snap.homeDir) || windowsAbsolute(sharedWorkspaceCurrentPath))
+        .takeIf { it.pathKey(sharedWorkspaceCurrentPath) != null }
+}
+
+internal fun RemoteState.botFolderPayload(save: BotFolderSave, selectedBotId: String): JsonObject? {
+    val target = save.target
+    if (!save.pending || target.botId != selectedBotId || botFolderTarget(target.runtimeId) != target ||
+        target.disabledReason(save.path) != null || (save.path != sharedWorkspaceCurrentPath &&
+            sharedWorkspaceEntries.none { it.isDirectory && it.path == save.path })) return null
+    return buildHostBotConfigurePayload(PROTOCOL_VERSION, target.revision, save.id, projectDirs = save.dirs, botId = target.botId)
+}
+
+// A folder receipt updates the original Bot, never the user's current runtime or an unrelated request.
+internal fun RemoteState.finishBotFolderSave(
+    id: String, selectedBotId: String, status: String? = null, snapshot: HostBotSnapshotUi? = null, error: String? = null,
+): RemoteState {
+    val save = botFolderSave?.takeIf { it.pending && it.id == id } ?: return this
+    val target = save.target
+    // A broadcast/read can arrive ahead of the receipt. Never roll back or claim a stale save.
+    val latest = maxOf(botSnapshotsById[target.botId]?.revision ?: 0,
+        botSnapshot?.takeIf { it.botId == target.botId }?.revision ?: 0)
+    val result = snapshot?.takeIf {
+        it.botId == target.botId && it.hasProjectDirs && it.revision > target.revision && it.revision >= latest
+    }
+    val success = (status == "applied" || status == "unchanged") && result != null && save.matchesScope(result.projectDirs)
+    val feedback = if (success) L10n.tr("已添加到此 Bot 的负责目录")
+        else error?.takeIf { it.isNotBlank() } ?: L10n.tr("负责目录保存失败，请重试")
+    val next = copy(botFolderSave = save.copy(feedback = feedback))
+    if (result == null) return next
+    val active = when {
+        selectedBotId == target.botId -> result
+        result.bots.isNotEmpty() -> botSnapshot?.copy(bots = result.bots)
+        else -> botSnapshot
+    }
+    return next.copy(botSnapshot = active, botSnapshotsById = botSnapshotsById + (target.botId to result))
 }

@@ -1007,6 +1007,9 @@ final class HostConnection: ObservableObject {
     }
     @Published private(set) var botBusy = false
     @Published private(set) var botError: String? = nil
+    @Published private(set) var botFolderSave: BotFolderSave?
+    private var botFolderTimeout: Task<Void, Never>?
+    private var listedWorkspacePath: String?
     private var botPendingRequestId: String?
     private var botRequestTimeout: Task<Void, Never>?
     var botOpenTimeoutNanoseconds: UInt64 = 35_000_000_000
@@ -1041,6 +1044,7 @@ final class HostConnection: ObservableObject {
     private var sharedWorkspaceThumbnailQueue: [(key: String, path: String)] = []
     private var sharedWorkspaceRootsReqId: String?
     private var sharedWorkspaceListReqId: String?
+    var sharedWorkspaceListTimeout: Duration = .seconds(10)
     private var sharedWorkspaceReadReqId: String?
     private var sharedWorkspaceMutateReqId: String?
     private func resetHostResources() {
@@ -1077,6 +1081,12 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceMutateReqId = nil
         supportsHostBot = false
         selectedBotId = "default"
+        botFolderTimeout?.cancel()
+        botFolderSave = nil
+        listedWorkspacePath = nil
+        // Revisions only order snapshots within a connection. The Host can restart
+        // from a backup with lower revisions while the phone is disconnected.
+        botSnapshotsById.removeAll()
         botSnapshot = nil
         botBusy = false
         botError = nil
@@ -4294,6 +4304,10 @@ final class HostConnection: ObservableObject {
             resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
+        if let requestId, requestId.hasPrefix("host-bot:scope:") {
+            finishBotFolderSave(requestId, error: detail)
+            return true
+        }
         if let requestId, (requestId == botPendingRequestId || requestId.hasPrefix("host-bot")) {
             if requestId == botPendingRequestId {
                 botRequestTimeout?.cancel()
@@ -4735,7 +4749,7 @@ final class HostConnection: ObservableObject {
             guard channel != nil else { return }
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
                 if let prevCached = botSnapshotsById[parsed.botId], prevCached.revision > 0, parsed.revision < prevCached.revision {
-                    // Keep newer cached revision
+                    if parsed.botId == selectedBotId { return } // Late read after a confirmed edit.
                 } else {
                     botSnapshotsById[parsed.botId] = parsed
                 }
@@ -4788,6 +4802,12 @@ final class HostConnection: ObservableObject {
             guard channel != nil else { return }
             let previousBot = botSnapshot
             let reqId = message["requestId"] as? String ?? ""
+            if reqId.hasPrefix("host-bot:scope:") {
+                finishBotFolderSave(reqId, status: message["status"] as? String,
+                                    snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot),
+                                    error: message["message"] as? String)
+                return
+            }
             if reqId == botPendingRequestId || botPendingRequestId == nil {
                 botRequestTimeout?.cancel()
                 botRequestTimeout = nil
@@ -4864,18 +4884,14 @@ final class HostConnection: ObservableObject {
                 sharedWorkspaceRoots = parseSharedWorkspaceRoots(message)
             }
         case "host.shared_workspace.list.result":
-            guard channel != nil else { return }
-            let reqId = message["requestId"] as? String ?? ""
-            if let active = sharedWorkspaceListReqId, !reqId.isEmpty, reqId != active {
-                return
-            }
-            if reqId == sharedWorkspaceListReqId {
-                sharedWorkspaceListReqId = nil
-            }
+            guard channel != nil, let reqId = message["requestId"] as? String,
+                  !reqId.isEmpty, reqId == sharedWorkspaceListReqId else { return }
+            sharedWorkspaceListReqId = nil
             sharedWorkspaceLoading = false
             sharedWorkspaceLoadingMore = false
             let ok = message["ok"] as? Bool ?? false
             let resolvedPath = message["path"] as? String ?? sharedWorkspaceCurrentPath
+            listedWorkspacePath = ok ? message["path"] as? String : nil
             let parentPath = message["parentPath"] as? String
             let responseOffset = swOptionalInt(message["offset"]) ?? 0
             if ok {
@@ -5973,6 +5989,7 @@ final class HostConnection: ObservableObject {
         let safeOffset = max(0, offset)
         let folderChanged = !trimmedPath.isEmpty && sharedWorkspaceCurrentPath != trimmedPath
         let isAppend = safeOffset > 0 && !folderChanged
+        listedWorkspacePath = nil
         if folderChanged {
             sharedWorkspaceThumbnailQueue.removeAll()
         }
@@ -6020,8 +6037,8 @@ final class HostConnection: ObservableObject {
             }
             return
         }
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(10))
+        Task { [weak self, timeout = sharedWorkspaceListTimeout] in
+            try? await Task.sleep(for: timeout)
             guard let self, self.connectionGeneration == generation, self.sharedWorkspaceListReqId == requestId else { return }
             self.sharedWorkspaceListReqId = nil
             self.sharedWorkspaceLoading = false
@@ -6394,6 +6411,66 @@ final class HostConnection: ObservableObject {
             return
         }
         scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    func botFolderTarget(runtimeId: String?) -> BotFolderTarget? {
+        guard connection == .secured, supportsHostBot, supportsSharedWorkspace, !botBusy,
+              botFolderSave?.pending != true, selectedBotId == botSnapshot?.botId,
+              !sharedWorkspaceLoading, !sharedWorkspaceMutating, sharedWorkspaceError == nil,
+              listedWorkspacePath == sharedWorkspaceCurrentPath else { return nil }
+        return BotFolderTarget(hostId: selectedHostId, runtimeId: runtimeId, snapshot: botSnapshot,
+                               currentPath: sharedWorkspaceCurrentPath)
+    }
+
+    @discardableResult
+    func addBotFolder(_ save: BotFolderSave) -> Bool {
+        let target = save.target
+        guard save.pending, botFolderTarget(runtimeId: target.runtimeId) == target,
+              target.disabledReason(save.path) == nil,
+              save.path == sharedWorkspaceCurrentPath || sharedWorkspaceEntries.contains(where: { $0.isDirectory && $0.path == save.path })
+        else { return false }
+        botFolderSave = save
+        let payload = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: save.id,
+                                                   expectedRevision: target.revision, projectDirs: save.dirs, botId: target.botId)
+        guard transport.send(payload) else {
+            finishBotFolderSave(save.id)
+            return true
+        }
+        botFolderTimeout = Task { [weak self, timeout = botControlTimeoutNanoseconds] in
+            do { try await Task.sleep(nanoseconds: timeout) } catch { return }
+            guard let self, self.botFolderSave?.id == save.id, self.botFolderSave?.pending == true else { return }
+            self.finishBotFolderSave(save.id, error: L10n.tr("未收到保存确认，请刷新后核对负责目录"))
+            if self.selectedBotId == target.botId { self.refreshHostBot(botId: target.botId) }
+        }
+        return true
+    }
+
+    // Unlike open/create, a scope receipt must never select a runtime or switch back to the old Bot.
+    private func finishBotFolderSave(_ id: String, status: String? = nil, snapshot: HostBotSnapshotUi? = nil, error: String? = nil) {
+        guard var save = botFolderSave, save.id == id, save.pending else { return }
+        botFolderTimeout?.cancel()
+        botFolderTimeout = nil
+        let target = save.target
+        // A broadcast/read can arrive ahead of the receipt. Never roll back or claim a stale save.
+        let latest = max(botSnapshotsById[target.botId]?.revision ?? 0,
+                         botSnapshot?.botId == target.botId ? (botSnapshot?.revision ?? 0) : 0)
+        let result = snapshot.flatMap {
+            $0.botId == target.botId && $0.hasProjectDirs && $0.revision > target.revision && $0.revision >= latest ? $0 : nil
+        }
+        if let result {
+            botSnapshotsById[target.botId] = result
+            if selectedBotId == target.botId {
+                botSnapshot = result
+            } else if !result.bots.isEmpty {
+                botSnapshot?.bots = result.bots
+            }
+        }
+        if (status == "applied" || status == "unchanged"), let result, save.matchesScope(result.projectDirs) {
+            save.feedback = L10n.tr("已添加到此 Bot 的负责目录")
+        } else {
+            save.feedback = error?.isEmpty == false ? error : L10n.tr("负责目录保存失败，请重试")
+        }
+        botFolderSave = save
     }
 
     func resetHostBotSession() {

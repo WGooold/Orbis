@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +9,7 @@ import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@ear
 import type { BotStatus } from "@orbis/protocol";
 import { BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
+import { normalizeProjectDirs } from "./bot-templates.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
 
 const execFileAsync = promisify(execFile);
@@ -52,6 +53,28 @@ afterEach(async () => {
 });
 
 describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
+  it("keeps drive and filesystem roots absolute when normalizing scope", () => {
+    expect(normalizeProjectDirs(["C:\\", "C:\\\\", "D:/", "///", "/"])).toEqual(["C:\\", "D:/", "/"]);
+  });
+
+  it("retains the last saved scope and revision if a folder addition cannot be persisted", async () => {
+    const stateDir = await makeTempDir("orbis-bot-scope-");
+    const ledgerPath = join(stateDir, "scope.json");
+    const manager = new BotManager(stateDir, { ledgerPath });
+    try {
+      const dir = join(stateDir, "project");
+      await mkdir(dir);
+      const { snapshot } = await manager.configure({ projectDirs: [dir] });
+      // A directory in place of the ledger guarantees atomic replacement fails even as root.
+      await rename(ledgerPath, `${ledgerPath}.old`);
+      await mkdir(ledgerPath);
+      await expect(manager.configure({ expectedRevision: snapshot.revision, projectDirs: [dir, stateDir] })).rejects.toThrow();
+      expect(await manager.read()).toMatchObject({ revision: snapshot.revision, projectDirs: [dir] });
+    } finally {
+      manager.dispose();
+    }
+  });
+
   it("migrates legacy v1 ledgers & guides, materializes worker-only bin/orbis-bot, and enforces revision conflicts", async () => {
     const stateDir = await makeTempDir("orbis-bot-v2-mig-");
     const homeDir = join(stateDir, "bot", "home");
@@ -193,7 +216,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       runtimeStatus: (rid) => (rid ? (statuses.get(rid) ?? "offline") : "offline"),
     });
 
-    await manager.configure({ worktreeRoot: wtRoot });
+    await manager.configure({ worktreeRoot: wtRoot, projectDirs: [repoDir] });
 
     // Turn 1: User asks Pi Core foreman -> foreman calls dispatch_worker -> worktree created & worker launched
     faux.setResponses([
@@ -221,6 +244,13 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     expect(item.branch).toBe("fix/card-overflow");
     expect(item.cwd).toBe(join(wtRoot, "fix-card-overflow"));
     expect((await stat(item.cwd)).isDirectory()).toBe(true);
+    // Only the derived checkout, not its entire worktree parent, is in scope.
+    const probe = (repoPath: string) => manager.orchestrateCollaboration({
+      draft: true, title: "scope probe", repoPath,
+      nodes: [{ nodeId: "n", title: "probe", role: "implementer", agentKind: "codex", prompt: "noop" }],
+    });
+    await expect(probe(item.cwd)).resolves.toMatchObject({ launchedNodeIds: [] });
+    await expect(probe(wtRoot)).rejects.toThrow(/管辖范围/);
 
     const launchPrompt = promptsSent[0]!.text;
     expect(launchPrompt).toContain("worker-ask");
@@ -284,6 +314,8 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       expect((await manager.read()).items[0]!.runtimeId).toBeNull();
     }, { timeout: 1_500 });
 
+    await manager.configure({ projectDirs: [stateDir] });
+    await expect(probe(item.cwd)).rejects.toThrow(/管辖范围/);
     manager.dispose();
   });
 

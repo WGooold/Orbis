@@ -27,6 +27,7 @@ import {
   type EnvelopeV2,
 } from "@orbis/protocol";
 import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
+import { PiBackend } from "./agent-backend.js";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -259,6 +260,71 @@ afterEach(async () => {
 });
 
 describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
+  it("binds bot launches and failed-start cleanup to the new native identity, never another runtime in that cwd", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-launch-"));
+    tempDirs.push(stateDir);
+    const bot = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    const attach = vi.spyOn(bot, "attachHost");
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, botManager: bot,
+      sessionsRoot: join(stateDir, "pi"), loopback: false, lan: false, reconnect: false,
+    });
+    await activeHost.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    const cwd = join(stateDir, "project");
+    const create = (id: string) => ({ runtimeId: "rt-" + id, sessionId: id, cwd, name: id, status: "idle" as const });
+    const sessions = [create("existing")];
+    const local = vi.spyOn(activeHost, "localRuntimes", "get").mockReturnValue(sessions);
+    const owns = vi.spyOn(PiBackend.prototype, "ownsRuntime").mockImplementation(id => sessions.some(r => r.runtimeId === id));
+    const activate = vi.spyOn(PiBackend.prototype, "activate");
+    const dispatch = vi.spyOn(PiBackend.prototype, "dispatchCommand").mockReturnValue("handled");
+    const params = { target: { type: "new", agentKind: "pi", cwd }, purpose: "worker" } as const;
+    try {
+      await expect(callbacks.activateSession({ ...params, requireCurrent: () => { throw new Error("revoked"); } })).rejects.toThrow("revoked");
+      expect(activate).not.toHaveBeenCalled();
+      activate.mockResolvedValueOnce({ sessionId: "existing", spawnMode: "headless" });
+      await expect(callbacks.activateSession(params)).rejects.toThrow(/独立/);
+      expect(dispatch).not.toHaveBeenCalled();
+      activate.mockImplementationOnce(async (_, ctx) => {
+        sessions.push(create("user"), create("failed"));
+        await ctx?.onCreated?.({ sessionId: "failed", spawnMode: "headless" });
+        throw new Error("configuration failed");
+      });
+      await expect(callbacks.activateSession(params)).rejects.toThrow("configuration failed");
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith("rt-failed", expect.any(String), expect.objectContaining({ type: "slash.execute", name: "quit" }));
+      dispatch.mockClear();
+      activate.mockImplementationOnce(async (_, ctx) => {
+        await ctx?.onCreated?.({ sessionId: "unattached", spawnMode: "headless" });
+        throw new Error("attachment failed");
+      });
+      await expect(callbacks.activateSession(params)).rejects.toMatchObject({ sessionId: "unattached", runtimeId: null });
+      expect(dispatch).not.toHaveBeenCalled();
+      const worker = create("actual");
+      activate.mockImplementationOnce(async (_, ctx) => {
+        ctx?.requireCurrent?.();
+        sessions.push(create("same-cwd"), worker);
+        return { sessionId: "actual", spawnMode: "headless" };
+      });
+      const check = vi.fn();
+      const launched = await callbacks.activateSession({ ...params, requireCurrent: check });
+      expect(check).toHaveBeenCalledTimes(2);
+      expect(launched.runtimeId).toBe(worker.runtimeId);
+      expect(dispatch).not.toHaveBeenCalled();
+      const send = () => callbacks.sendPrompt({ ...launched, sessionId: "actual", text: "task", expectedCwd: cwd });
+      worker.cwd = stateDir;
+      expect(await send()).toBe(false);
+      worker.cwd = cwd;
+      expect(await send()).toBe(true);
+      worker.sessionId = "reused";
+      expect(await send()).toBe(false);
+      expect(await callbacks.closeRuntime?.({ ...launched, freshWorkerOnly: true })).toBe(false);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith("rt-actual", expect.any(String), expect.objectContaining({ type: "user_message", text: "task" }));
+    } finally {
+      for (const spy of [local, owns, activate, dispatch, attach]) spy.mockRestore();
+      bot.dispose();
+    }
+  });
+
   it("gates host.bot.* on HOST_FEATURE_BOT, warms up orbis-bot on Pi Core even when external pi CLI is disabled, and discovers cold-start repos", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-e2e-"));
     tempDirs.push(root);
@@ -330,6 +396,11 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       code: "agent_feature_required",
     });
 
+    oldPhone.send({ type: "host.bot.configure", requestId: "old-scope", botId: "default", expectedRevision: 0, projectDirs: [sharedRepoDir] });
+    expect(await oldPhone.waitFor(m => m["requestId"] === "old-scope")).toMatchObject({
+      type: "protocol.error", code: "agent_feature_required",
+    });
+
     const newPhone = new MemoryPhone("dev-new", identity.hostId, psk2);
     await newPhone.openHandshake();
     await newPhone.waitFor((m) => m.type === "device.ready");
@@ -384,6 +455,15 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(botResourceSessions[0]?.cwd).toBe("/");
     expect(botResourceSessions[0]?.terminateMode).toBe("session");
     expect(botResourceSessions[0]?.canTerminate).toBe(true);
+
+    expect(res1.snapshot.projectDirs).toEqual([]);
+    newPhone.send({ type: "host.bot.configure", requestId: "scope-wrong", botId: "another", expectedRevision: res1.snapshot.revision, projectDirs: [sharedRepoDir] });
+    expect(await newPhone.waitFor(m => m["requestId"] === "scope-wrong")).toMatchObject({ type: "protocol.error" });
+    newPhone.send({ type: "host.bot.configure", requestId: "scope", botId: "default", expectedRevision: res1.snapshot.revision, projectDirs: [sharedRepoDir] });
+    expect(await newPhone.waitFor(m => m["requestId"] === "scope")).toMatchObject({
+      type: "host.bot.result", status: "applied",
+      snapshot: { botId: "default", projectDirs: [sharedRepoDir], memory: res1.snapshot.memory, name: res1.snapshot.name },
+    });
 
     const closeRes = await activeHost.executeResourceAction("res-act-1", {
       kind: "terminate_session",

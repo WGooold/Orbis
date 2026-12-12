@@ -530,6 +530,7 @@ struct SharedWorkspaceSheetView: View {
     let runtimeStatus: String
     let sessionCwd: String
     let sessionCwds: [String]
+    let botRuntimeId: String?
     @Binding var fullScreen: Bool
     var isDockedSplit: Bool
     let onQuickAsk: (String) -> Void
@@ -543,6 +544,7 @@ struct SharedWorkspaceSheetView: View {
         runtimeStatus: String,
         sessionCwd: String = "",
         sessionCwds: [String] = [],
+        botRuntimeId: String? = nil,
         fullScreen: Binding<Bool>,
         isDockedSplit: Bool = false,
         onQuickAsk: @escaping (String) -> Void,
@@ -556,6 +558,7 @@ struct SharedWorkspaceSheetView: View {
         self.runtimeStatus = runtimeStatus
         self.sessionCwd = sessionCwd
         self.sessionCwds = sessionCwds
+        self.botRuntimeId = botRuntimeId
         self._fullScreen = fullScreen
         self.isDockedSplit = isDockedSplit
         self.onQuickAsk = onQuickAsk
@@ -588,6 +591,8 @@ struct SharedWorkspaceSheetView: View {
     @State private var loadedLocalPath: String?
 
     // Path Jump, Favorites, Upload & Rename states
+    @State private var folderToAdd: BotFolderSave?
+    @State private var submittedFolderId: String?
     @State private var favoritePaths: [String] = []
     @State private var pathJumpEditing = false
     @State private var pathJumpDraft = ""
@@ -629,7 +634,9 @@ struct SharedWorkspaceSheetView: View {
     private var quickPills: [WorkspaceQuickPill] {
         var list: [WorkspaceQuickPill] = []
         var seen = Set<String>()
-        let cleanedCwds = sessionCwds
+        // This sheet observes the connection directly, including while its presenting chat is idle.
+        let visibleDirs = botRuntimeId == nil ? sessionCwds : (connection.botSnapshot?.projectDirs ?? [])
+        let cleanedCwds = visibleDirs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         if !cleanedCwds.isEmpty {
@@ -715,14 +722,35 @@ struct SharedWorkspaceSheetView: View {
                 connection.listSharedWorkspace(path: target)
             }
         }
-        .onChange(of: sessionCwd) { oldCwd, newCwd in
-            let next = newCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.isEmpty, next != oldCwd else { return }
+        .alert(item: $folderToAdd) { save in
+            Alert(title: Text(L10n.tr("添加到此 Bot 的负责目录")), message: Text(verbatim: save.confirmation),
+                  primaryButton: .default(Text(L10n.tr("确认添加"))) {
+                      guard botRuntimeId == save.target.runtimeId, connection.addBotFolder(save) else {
+                          showTransientFeedback(L10n.tr("Bot 或目录已变化，请重新确认"))
+                          return
+                      }
+                      submittedFolderId = save.id
+                      showTransientFeedback(connection.botFolderSave?.feedback ?? L10n.tr("正在保存负责目录…"))
+                  }, secondaryButton: .cancel(Text(L10n.tr("取消"))))
+        }
+        .onChange(of: connection.botFolderSave) { _, receipt in
+            guard let receipt, receipt.id == submittedFolderId, let feedback = receipt.feedback,
+                  receipt.target.runtimeId == botRuntimeId, receipt.target.botId == connection.selectedBotId else { return }
+            submittedFolderId = nil
+            showTransientFeedback(feedback)
+        }
+        // A first assignment changes projectDirs.first, not the user's browsing location.
+        .onChange(of: botRuntimeId ?? sessionCwd) { _, _ in
+            folderToAdd = nil
+            submittedFolderId = nil
+            let next = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !next.isEmpty else { return }
             connection.clearSharedWorkspacePreview()
             connection.clearSharedWorkspaceHighlight()
             connection.listSharedWorkspace(path: next)
         }
         .onChange(of: currentPath) { _, _ in
+            folderToAdd = nil
             searchText = ""
             hadRemoteSearch = false
             renamingEntryPath = nil
@@ -910,6 +938,7 @@ struct SharedWorkspaceSheetView: View {
 
                 if canWriteCurrentDirectory {
                     Menu {
+                        botFolderAction(path: currentPath)
                         Button {
                             uploadPhotoOpen = true
                         } label: {
@@ -921,7 +950,7 @@ struct SharedWorkspaceSheetView: View {
                             Label(L10n.tr("上传文件"), systemImage: "doc.badge.plus")
                         }
                     } label: {
-                        Image(systemName: "square.and.arrow.up")
+                        Image(systemName: botRuntimeId == nil ? "square.and.arrow.up" : "ellipsis")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(accent)
                             .frame(width: 36, height: 36)
@@ -929,7 +958,7 @@ struct SharedWorkspaceSheetView: View {
                             .frame(width: 48, height: 48)
                     }
                     .disabled(connection.sharedWorkspaceMutating)
-                    .accessibilityLabel(L10n.tr("上传到当前目录"))
+                    .accessibilityLabel(botRuntimeId == nil ? L10n.tr("上传到当前目录") : L10n.tr("目录操作"))
                 }
 
 
@@ -1255,6 +1284,20 @@ struct SharedWorkspaceSheetView: View {
     }
 
     @ViewBuilder
+    private func botFolderAction(path: String) -> some View {
+        if let target = connection.botFolderTarget(runtimeId: botRuntimeId) {
+            let reason = target.disabledReason(path)
+            Button {
+                folderToAdd = BotFolderSave(target: target, path: path)
+            } label: {
+                Label(reason ?? L10n.tr("添加到此 Bot 的负责目录"), systemImage: "folder.badge.plus")
+            }
+            .disabled(reason != nil)
+            .accessibilityIdentifier("workspace-assign-bot-folder")
+        }
+    }
+
+    @ViewBuilder
     private func entryContextMenu(entry: SharedWorkspaceEntryUi) -> some View {
         if !entry.isDirectory {
             Button {
@@ -1263,6 +1306,7 @@ struct SharedWorkspaceSheetView: View {
                 Label(L10n.tr("直接预览"), systemImage: "eye")
             }
         } else {
+            botFolderAction(path: entry.path)
             let pinned = favoritePaths.contains(entry.path)
             Button {
                 toggleFavorite(path: entry.path, displayName: entry.name)

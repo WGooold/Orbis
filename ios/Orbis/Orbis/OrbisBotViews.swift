@@ -378,7 +378,7 @@ struct OrbisBotTopBar: View {
                     .accessibilityIdentifier("orbis-bot-topbar-title")
                 }
             } trailing: {
-                if store.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
+                if store.activeConnection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
                     SharedWorkspaceHeaderButton(state: wsState, accent: palette.accent) {
                         wsState.toggle()
                     }
