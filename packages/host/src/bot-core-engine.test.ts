@@ -2,10 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createModels, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { contentText, createModels, getCurrentSystemPrompt, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BotCoreEngine } from "./bot-core-engine.js";
 import { BotHistoryService, type BotHistorySessionRecord } from "./bot-history.js";
+import { BotSessionStore } from "./bot-session-store.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { createBotForemanTools, type BotForemanToolCallbacks } from "./bot-tools.js";
 
@@ -237,5 +238,223 @@ describe("ADR-0107 Phase 1 core modules (BotModelResolver, BotHistoryService, Bo
     expect(events).toContain("turn_end");
 
     await engine.close();
+  });
+});
+
+describe("Bot Pi auto-compaction", () => {
+  const user = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+  const recent = "recent:" + "r".repeat(80_000); // crosses Pi's 20k-token suffix budget
+  const overflow = () => fauxAssistantMessage("", {
+    stopReason: "error", errorMessage: "prompt is too long: 129000 tokens > 128000 maximum",
+  });
+  const inputs = (ctx: TranscriptContext) => ctx.messages.filter(m => m.role === "user").map(m => contentText(m.content));
+
+  async function fixture(contextWindow = 128_000, toolOutput = "tool output") {
+    const cwd = await makeTempDir("orbis-bot-compaction-");
+    const sessionsRoot = path.join(cwd, "sessions");
+    const session = await BotSessionStore.create(sessionsRoot, cwd);
+    const faux = fauxProvider({ provider: "test", models: [{ id: "bot", contextWindow }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const lookAround = vi.fn(async () => toolOutput);
+    const events: string[] = [];
+    const open = () => new BotCoreEngine({
+      cwd, sessionsRoot, modelResolver: new BotModelResolver({ modelsFactory: () => models }),
+      tools: createBotForemanTools(createStubToolCallbacks({ lookAround })),
+      buildSystemPrompt: () => `dynamic:${lookAround.mock.calls.length}`,
+      onEvent: e => events.push(e.type),
+    });
+    return { session, faux, models, open, lookAround, events, latest: () => BotSessionStore.latest(sessionsRoot, cwd) };
+  }
+
+  it("leaves a short chat alone", async () => {
+    const { open, faux, latest } = await fixture();
+    const engine = open();
+    faux.setResponses([fauxAssistantMessage("hello")]);
+    expect((await engine.prompt("hi")).text).toBe("hello");
+    expect(faux.state.callCount).toBe(1);
+    expect((await latest())?.compaction).toBeUndefined();
+    await engine.close();
+  });
+
+  it("uses the new provider's window on the next request in the same session", async () => {
+    const { session, open, faux, models, latest } = await fixture(128_000);
+    // Faux computes real prompt usage from the input (about 55k tokens here).
+    await session.append([user("a".repeat(140_000)), fauxAssistantMessage("old"), user(recent), fauxAssistantMessage("ok")]);
+    const engine = open();
+    faux.setResponses([fauxAssistantMessage("fits")]);
+    expect((await engine.prompt("first")).text).toBe("fits");
+    expect((await latest())?.compaction).toBeUndefined();
+
+    const narrow = fauxProvider({ provider: "narrow", models: [{ id: "bot", contextWindow: 64_000 }] });
+    models.deleteProvider("test");
+    models.setProvider(narrow.provider);
+    narrow.setResponses([fauxAssistantMessage("narrow checkpoint"), fauxAssistantMessage("done")]);
+    expect((await engine.prompt("next")).text).toBe("done");
+    expect((await latest())?.compaction?.summary).toBe("narrow checkpoint");
+    expect(faux.state.callCount).toBe(1);
+    expect(narrow.state.callCount).toBe(2);
+    await engine.close();
+  });
+
+  it.each([false, true])("uses the strict window minus 16384 threshold with trailing input (over: %s)", async over => {
+    const { session, open, faux, latest } = await fixture(64_000);
+    const last = fauxAssistantMessage("recent answer");
+    // The next user message costs one estimated token. Include cached tokens when totalTokens is absent/zero.
+    last.usage = { ...last.usage, input: 40_000, cacheRead: 64_000 - 16_384 - 40_000 - (over ? 0 : 1) };
+    await session.append([user("archived"), fauxAssistantMessage("old answer"), user(recent), last]);
+    const engine = open();
+    const seen: TranscriptContext[] = [];
+    faux.setResponses([...(over ? [fauxAssistantMessage("checkpoint")] : []), ctx => {
+      seen.push(ctx);
+      return fauxAssistantMessage("done");
+    }]);
+    expect((await engine.prompt("next")).text).toBe("done");
+    expect(faux.state.callCount).toBe(over ? 2 : 1);
+    const input = inputs(seen[0]!);
+    expect(input[0]).toContain(over ? "<summary>\ncheckpoint" : "archived");
+    expect(input.slice(1)).toEqual([recent, "next"]);
+    expect((await latest())?.compaction?.summary).toBe(over ? "checkpoint" : undefined);
+    await engine.close();
+  });
+
+  it("persists the reduced context but not summary chat bubbles, and updates a checkpoint across restarts", async () => {
+    const { session, open, faux, latest } = await fixture(64_000);
+    const old = "archived:" + "o".repeat(120_000);
+    await session.append([user(old), fauxAssistantMessage("old answer"), user(recent), fauxAssistantMessage("recent answer")]);
+    const requests: TranscriptContext[] = [];
+    const responses = ["first checkpoint", "done", "resumed", "updated checkpoint", "done again", "after restart"];
+    faux.setResponses(responses.map(text => ctx => {
+      requests.push(ctx);
+      return fauxAssistantMessage(text);
+    }));
+    const engine = open();
+    expect((await engine.prompt("next")).text).toBe("done");
+    expect(getCurrentTools(requests[0]!.messages)).toEqual([]);
+    expect(inputs(requests[0]!)[0]).toContain("archived:");
+    expect(inputs(requests[0]!)[0]).not.toContain("recent:");
+    expect(inputs(requests[1]!)).toEqual([expect.stringContaining("first checkpoint"), recent, "next"]);
+    const history = await engine.readPersistedTranscript();
+    expect(history.map(m => m.text)).toEqual([old, "old answer", recent, "recent answer", "next", "done"]);
+    await engine.close();
+    const resumed = open();
+    expect(await resumed.readPersistedTranscript()).toEqual(history);
+    expect((await resumed.prompt("resume")).text).toBe("resumed");
+    expect(inputs(requests[2]!)).toEqual([expect.stringContaining("first checkpoint"), recent, "next", "resume"]);
+    expect(getCurrentSystemPrompt(requests[2]!.messages)).toBe("dynamic:0");
+    const large = "l".repeat(120_000);
+    expect((await resumed.prompt(large)).text).toBe("done again");
+    expect(inputs(requests[3]!)[0]).toContain("<previous-summary>\nfirst checkpoint");
+    expect(inputs(requests[3]!)[0]).not.toContain("archived:");
+    await resumed.close();
+    const again = open();
+    expect((await again.prompt("last")).text).toBe("after restart");
+    expect(inputs(requests[5]!)).toEqual([expect.stringContaining("updated checkpoint"), large, "last"]);
+    expect((await again.readPersistedTranscript()).map(m => m.text)).toEqual([
+      ...history.map(m => m.text), "resume", "resumed", large, "done again", "last", "after restart",
+    ]);
+    expect((await latest())?.messages).toHaveLength(4);
+    await again.close();
+  });
+
+  it.each([false, true])("recovers an actual overflow only once without replaying the tool (repeat: %s)", async repeat => {
+    const { session, open, faux, lookAround, events, latest } = await fixture();
+    await session.append([user("archived"), fauxAssistantMessage("old"), user(recent), fauxAssistantMessage("ok")]);
+    const engine = open();
+    const retry: TranscriptContext[] = [];
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("look_around", {}, { id: "one" })), overflow(),
+      fauxAssistantMessage("checkpoint"), ctx => {
+        retry.push(ctx);
+        return repeat ? overflow() : fauxAssistantMessage("recovered");
+      },
+    ]);
+    const result = await engine.prompt("check");
+    expect(result.outcome).toBe(repeat ? "error" : "completed");
+    expect(faux.state.callCount).toBe(4);
+    expect(lookAround).toHaveBeenCalledOnce();
+    expect(events.filter(e => e === "turn_start" || e === "turn_end")).toEqual(["turn_start", "turn_end"]);
+    expect(inputs(retry[0]!)).toEqual([expect.stringContaining("checkpoint"), recent, "check"]);
+    expect(getCurrentSystemPrompt(retry[0]!.messages)).toBe("dynamic:1");
+    expect(retry[0]!.messages.slice(-2)).toMatchObject([
+      { role: "assistant", content: [{ type: "toolCall", id: "one" }] }, { role: "toolResult", toolCallId: "one" },
+    ]);
+    const log = (await latest())!.messages;
+    expect(log.map(m => m.role)).toEqual(["user", "assistant", "user", "assistant", "toolResult", "assistant"]);
+    expect(log.filter(m => m.role === "user" && contentText(m.content) === "check")).toHaveLength(1);
+    await engine.close();
+  });
+
+  it("checks the window between tool steps and retains the call/result pair and dynamic tools", async () => {
+    const { open, faux, lookAround, latest } = await fixture(64_000, "x".repeat(200_000));
+    const engine = open();
+    const requests: TranscriptContext[] = [];
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("look_around", {})),
+      ctx => { requests.push(ctx); return fauxAssistantMessage("split request"); },
+      ctx => { requests.push(ctx); return fauxAssistantMessage("finished"); },
+      ctx => { requests.push(ctx); return fauxAssistantMessage("finished checkpoint"); },
+    ]);
+    expect((await engine.prompt("inspect")).text).toBe("finished");
+    expect(lookAround).toHaveBeenCalledOnce();
+    expect(inputs(requests[0]!)[0]).toContain("[User]: inspect");
+    expect(getCurrentTools(requests[0]!.messages)).toEqual([]);
+    expect(getCurrentSystemPrompt(requests[1]!.messages)).toBe("dynamic:1");
+    expect(getCurrentTools(requests[1]!.messages).some(t => t.name === "look_around")).toBe(true);
+    expect(inputs(requests[1]!)).toEqual([expect.stringContaining("split request")]);
+    expect(requests[1]!.messages.map(m => m.role)).toEqual(["system", "user", "assistant", "toolResult"]);
+    // The final usage still includes the large result. Post-run compaction can now archive the pair.
+    expect(inputs(requests[2]!)[0]).toContain("split request");
+    expect(inputs(requests[2]!)[0]).toContain("[truncated]");
+    const saved = (await latest())!;
+    expect(saved.archived.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
+    expect(saved.messages.map(m => m.role)).toEqual(["assistant"]);
+    expect(saved.compaction?.summary).toBe("finished checkpoint");
+    expect((await engine.readPersistedTranscript()).map(m => m.text)).toEqual(["inspect", "finished"]);
+    await engine.close();
+  });
+
+  it("handles a recoverable length stop on a single oversized input without appending it twice", async () => {
+    const { open, faux, latest } = await fixture();
+    const engine = open();
+    const requests: TranscriptContext[] = [];
+    faux.setResponses([
+      fauxAssistantMessage("", { stopReason: "length" }),
+      ctx => { requests.push(ctx); return fauxAssistantMessage("large request"); },
+      ctx => { requests.push(ctx); return fauxAssistantMessage("success"); },
+    ]);
+    expect((await engine.prompt(recent)).text).toBe("success");
+    expect(inputs(requests[0]!)[0]).toContain("recent:");
+    expect(inputs(requests[1]!)).toEqual([expect.stringContaining("large request")]);
+    expect((await latest())!.archived).toHaveLength(1);
+    expect((await open().readPersistedTranscript()).map(m => m.text)).toEqual([recent, "success"]);
+    await engine.close();
+  });
+
+  it("does not retry when there is nothing to compact", async () => {
+    const { open, faux } = await fixture();
+    const engine = open();
+    faux.setResponses([overflow()]);
+    expect((await engine.prompt("ask")).outcome).toBe("error");
+    expect(faux.state.callCount).toBe(1);
+    await engine.close();
+  });
+
+  it.each(["error", "abort"])("preserves history after summary %s", async mode => {
+    const { session, open, faux, latest } = await fixture();
+    await session.append([user("archived"), fauxAssistantMessage("old"), user(recent)]);
+    const engine = open();
+    let signal: AbortSignal | undefined;
+    faux.setResponses([overflow(), async (_ctx, options) => {
+      signal = options?.signal;
+      if (mode === "abort") await engine.abort();
+      return mode === "abort" ? fauxAssistantMessage("discard") : fauxAssistantMessage("partial", { stopReason: "length" });
+    }]);
+    expect((await engine.prompt("next")).outcome).toBe(mode === "abort" ? "aborted" : "error");
+    expect(signal?.aborted).toBe(mode === "abort");
+    expect(faux.state.callCount).toBe(2);
+    expect((await latest())?.compaction).toBeUndefined();
+    await engine.close();
+    expect((await open().readPersistedTranscript()).map(m => m.text)).toEqual(["archived", "old", recent, "next"]);
   });
 });

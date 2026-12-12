@@ -22,10 +22,10 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
     const profiles: Record<string, ProviderProfile> = {
       codex: {
         kind: "codex", id: "relay", name: "Relay", config: {
-          config: 'model = "custom"\nmodel_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
+          config: 'model = "custom"\nmodel_context_window = 96000\nmodel_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
           auth: { OPENAI_API_KEY: "test" },
           modelCatalog: [
-            { model: "custom", reasoningLevels: ["none", "low", "xhigh"] },
+            { model: "custom", contextWindow: 262144, reasoningLevels: ["none", "low", "xhigh"] },
             { model: "basic", reasoningLevels: ["none"] },
           ],
         },
@@ -41,6 +41,7 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
         baseURL: https://relay.example/v1
         models:
           - id: deep
+            contextWindow: 1048576
             reasoningEfforts: { off: null, high: high, max: top }
           - id: basic
             reasoningEfforts: false
@@ -63,6 +64,60 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
       "orbis-dsh/deep": ["off", "high", "max"], "orbis-dsh/basic": ["off"],
     });
     expect(candidates.find((c) => c.id === "deep")?.model.thinkingLevelMap?.max).toBe("top");
+    expect(Object.fromEntries(candidates.map(({ provider, id, model }) => [`${provider}/${id}`, model.contextWindow]))).toMatchObject({
+      "orbis-codex/custom": 262144, "orbis-codex/basic": 96000,
+      "orbis-dsh/deep": 1048576, "orbis-dsh/basic": 256000,
+    });
+  });
+
+  it("keeps native context windows separate even for identical model IDs", async () => {
+    const profiles: Record<string, ProviderProfile> = {
+      pi: { kind: "pi", id: "relay", name: "Pi", config: {
+        [KEY_FIELD]: "test", models: [{ id: "shared", contextWindow: 128000, maxTokens: 8000 }],
+        modelOverrides: { shared: { contextWindow: 64000, maxTokens: 4096 } },
+      } },
+      opencode: { kind: "opencode", id: "relay", name: "OpenCode", config: {
+        options: { [KEY_FIELD]: "test" }, models: { shared: { limit: { context: 196608, output: 8192 } } },
+      } },
+      openclaw: { kind: "openclaw", id: "relay", name: "OpenClaw", config: {
+        [KEY_FIELD]: "test", models: [{ id: "shared", contextWindow: 256000 }],
+      } },
+      hermes: { kind: "hermes", id: "relay", name: "Hermes", config: {
+        api_key: "test", models: { shared: { context_length: 32768 } },
+      } },
+      kimiCode: { kind: "kimiCode", id: "relay", name: "Kimi", config: {
+        provider: { api_key: "test" }, models: { alias: { model: "shared", max_context_size: 262144, max_output_size: 32768 } },
+      } },
+    };
+    const providers = {
+      list: async (kind: string) => profiles[kind] ? [{ id: "relay", enabled: true }] : [],
+      get: async (kind: string) => profiles[kind],
+      activeDefaultModel: async () => "shared",
+    } as unknown as ProviderManager;
+    const resolver = new BotModelResolver({ providers, botAuthPath: null, piAgentDir: "", claudeConfigDir: "" });
+    const candidates = await resolver.listCandidates();
+    expect(Object.fromEntries(candidates.map(({ provider, id, model }) => [`${provider}/${id}`, model]))).toMatchObject({
+      "orbis-pi/shared": { contextWindow: 64000, maxTokens: 4096 },
+      "orbis-opencode/shared": { contextWindow: 196608, maxTokens: 8192 },
+      "orbis-openclaw/shared": { contextWindow: 256000 },
+      "orbis-hermes/shared": { contextWindow: 32768 },
+      "orbis-kimiCode/shared": { contextWindow: 262144, maxTokens: 32768 },
+    });
+  });
+
+  it("applies the Codex catalog and TOML window to OAuth without replacing its model channel", async () => {
+    const providers = {
+      list: async (kind: string) => kind === "codex" ? [{ id: "official", enabled: true }] : [],
+      get: async () => ({ kind: "codex", id: "official", name: "Codex", config: {
+        config: 'model = "gpt-6.2-astra"\nmodel_context_window = 96000\n',
+        modelCatalog: [{ model: "gpt-6.2-astra", contextWindow: 64000 }],
+        auth: { tokens: { access_token: "test", refresh_token: "test" } },
+      } }),
+    } as unknown as ProviderManager;
+    const resolver = new BotModelResolver({ providers, botAuthPath: null, piAgentDir: "", claudeConfigDir: "" });
+    const candidates = (await resolver.listCandidates()).filter(c => c.provider === "openai-codex");
+    expect(candidates.find(c => c.id === "gpt-6.2-astra")?.model.contextWindow).toBe(64000);
+    expect(candidates.find(c => c.id !== "gpt-6.2-astra")?.model.contextWindow).toBe(96000);
   });
 
   it("reads ~/.pi/agent files strictly read-only as fallback and keeps Bot auth isolated in botAuthPath", async () => {
@@ -261,6 +316,9 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
     expect(pinned.status).toBe("applied");
     expect(pinned.snapshot.modelId).toBe("orbis-claude-direct-2/claude-opus-4-6");
     const native = autoResolved.models.getModel("anthropic", "claude-opus-4-6")!;
+    expect(autoResolved.models.getModel("orbis-claude-direct-2", native.id)).toMatchObject({
+      contextWindow: native.contextWindow, maxTokens: native.maxTokens,
+    });
     expect(pinned.snapshot.supportedThinkingLevels).toEqual(getSupportedThinkingLevels(native));
     expect(pinned.snapshot.supportedThinkingLevels).toContain("max");
 

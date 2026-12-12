@@ -43,6 +43,8 @@ export interface PersistedCollabNodeMeta {
 }
 
 export interface PersistedCollabGroupRecord {
+  /** Stopping is not cancellation until the Host confirms all owned runtimes closed. */
+  stopPending?: boolean;
   group: BotCollabGroup;
   nodeMeta: Record<string, PersistedCollabNodeMeta>;
 }

@@ -137,9 +137,10 @@ struct OrbisBotCollabCanvasSheet: View {
     @Environment(\.orbisAppearance) private var appearance
     @State private var selectedNodeId: String = ""
 
-    private var group: BotCollabGroupUi? {
-        store.botSnapshot?.collabGroups.first(where: { $0.groupId == groupId })
+    private var groupCard: BotWorkbenchGroup? {
+        store.botSnapshot?.workbench.groups.first(where: { $0.id == groupId })
     }
+    private var group: BotCollabGroupUi? { groupCard?.group }
 
     private var candidateAgents: [String] {
         let base = (store.botSnapshot?.availableAgents ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -342,7 +343,7 @@ struct OrbisBotCollabCanvasSheet: View {
 
     @ViewBuilder
     private func nodeInspectorCard(group: BotCollabGroupUi, node: BotCollabNodeUi, palette: OrbisPalette) -> some View {
-        let linkedItem = node.itemId.flatMap { id in store.botSnapshot?.items.first(where: { $0.id == id }) }
+        let linkedItem = node.itemId.flatMap { id in groupCard?.members.first(where: { $0.id == id }) }
         let canSwapAgent = group.status == "draft" || node.status == "queued"
         let alreadyHasReviewer = group.nodes.contains {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)

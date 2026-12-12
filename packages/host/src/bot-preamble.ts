@@ -94,6 +94,15 @@ function shellQuotePath(rawPath: string): string {
   return `'${rawPath.replace(/'/g, "'\\''")}'`;
 }
 
+export function renderWorkerReceiptPrompt(binPath: string, itemId: string, workerToken: string): string {
+  return [
+    `[Orbis Bot — 仅补交任务 ${itemId} 本轮回执]`,
+    "只根据本轮已有的真实结果交卷一次。不要重新施工、测试、修改文件或使用旧指令。未完成或无法确认时如实报告 failed；审查任务保留实际 verdict。",
+    `仅执行一次：\`${shellQuotePath(binPath)} worker-done --item ${itemId} --token ${workerToken} --outcome <succeeded|failed> [--verdict <approve|request_changes>] --summary "<真实结果、验证及限制>"\`。`,
+    "不输出凭据；请求若被拒绝，仅说明错误类别，不重复尝试。",
+  ].join("\n");
+}
+
 export function renderWorkerDispatchPrompt(input: {
   itemId: string;
   binPath: string;
@@ -116,6 +125,7 @@ export function renderWorkerDispatchPrompt(input: {
   return [
     `[Orbis Bot 子会话契约 — 任务 ${input.itemId}]`,
     `你是电脑常驻总管派发的独立编码子会话（工作目录：${input.targetCwd}）。`,
+    "只使用本条指令中的本轮回执凭据，不复用历史命令，不在摘要或回复中输出凭据。",
     `1. 不自行合并或清理工作树，不转交此类选择题。遇到需求歧义或阻塞需上游拍板时，执行：\`${cli} worker-ask --item ${input.itemId} --token ${input.workerToken} --question "<一句话问题>" [--options "选项A|选项B"]\`，随后立即结束当前回合等待回复。`,
     `2. 完成任务或确认无法继续时，执行：\`${cli} worker-done --item ${input.itemId} --token ${input.workerToken} --outcome <succeeded|failed> [--verdict <approve|request_changes>] --summary "<核心改动与验证结果>"\` 交卷。`,
     "3. 严禁修改工作目录之外的其他仓库或删除 Git Worktree。",

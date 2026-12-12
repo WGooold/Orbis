@@ -43,7 +43,7 @@ Popup {
             }
             if (!opened) open()
             graphCanvas.requestPaint()
-        } else if (opened) {
+        } else if (visible) {
             close()
         }
     }

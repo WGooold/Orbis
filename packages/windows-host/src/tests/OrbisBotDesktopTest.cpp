@@ -679,6 +679,18 @@ private slots:
             controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
         };
         const auto find = [botPane](const QString &name) { return findVisualItem(botPane, name); };
+        // A request for an existing worker receipt is a selection, never permission to approve/reject.
+        auto missing = task("worker", "needs_you");
+        missing.insert("pendingAction", QJsonObject{{"kind", "select"}, {"requestId", "receipt-1"},
+            {"prompt", "尚未收到本轮有效回执。"}, {"options", QJsonArray{QJsonObject{
+                {"id", "resubmit_receipt"}, {"label", "重新提交回执"}, {"tone", "primary"}}}}});
+        inject({}, {missing});
+        QTRY_VERIFY(decisionDock->isVisible() && !find("dockRejectBtn")->isVisible());
+        QVERIFY(find("dockApproveBtn")->isVisible());
+        QCOMPARE(find("dockApproveBtn")->property("text").toString(), QString("重新提交回执"));
+        inject({}, {task("worker", "completed")});
+        QTRY_VERIFY(!decisionDock->isVisible());
+
         const QJsonArray workers{task("impl", "completed"), task("review", "running", "loop")};
         inject({loop}, workers);
         auto *spotlight = findVisualItem(window->contentItem(), "page-button-7");
@@ -751,15 +763,15 @@ private slots:
         const QJsonObject draft{{"groupId", "draft"}, {"title", "same"}, {"mode", "dag"}, {"status", "draft"}};
         const QJsonObject race{{"groupId", "race"}, {"title", "same"}, {"mode", "race"}, {"status", "cancelled"}};
         inject({loop, graph, draft, race, graph}, mixed);
-        QTRY_VERIFY(find("botCollabGroup_race") && find("botItem_orphan"));
+        QTRY_VERIFY(!find("botCollabGroup_race") && find("botItem_orphan"));
         QVERIFY(find("botItemTime_orphan") && !find("botItemTime_orphan")->isVisible());
-        QVERIFY(find("botGroupTime_race") && !find("botGroupTime_race")->isVisible());
+        QVERIFY(!find("botGroupTime_race"));
         QVERIFY(!find("botCollabGroup_graph") && !find("botItem_old") && !find("botItem_watch"));
         QVERIFY(!find("botWorkbenchEmpty")->isVisible() && decisionDock->isVisible());
         QCOMPARE(botPane->property("runningCount").toInt(), 3);
         QCOMPARE(botPane->property("needsYouCount").toInt(), 2);
-        QCOMPARE(botPane->property("completedCount").toInt(), 2);
-        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("4 个协作组 · 2 项任务 · 1 项跟踪"));
+        QCOMPARE(botPane->property("completedCount").toInt(), 1);
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("3 个协作组 · 2 项任务 · 1 项跟踪"));
         botPane->setProperty("taskFilter", "active");
         QTRY_VERIFY(find("botCollabGroup_graph") && find("startCollabGroup_draft") && find("botCollabGroup_loop"));
         QVERIFY(find("botItem_solo") && find("botItem_watch") && !find("botItem_orphan"));
@@ -789,7 +801,71 @@ private slots:
         QVERIFY(!canvas->findChild<QObject *>("botPickWinner"));
         QVERIFY(!canvas->findChild<QObject *>("botOverrideReview"));
         QVERIFY(!find("settleBotItem_impl"));
-        QVERIFY(QMetaObject::invokeMethod(canvas, "close"));
+        // A remote cancellation must close an already-open canvas, even from an older Host
+        // that still sends stale node, question and previous-round rows.
+        pendingGraph.insert("status", "cancelled");
+        botPane->setProperty("taskFilter", "all");
+        inject({pendingGraph}, {task("impl", "completed"), task("review", "needs_you", "graph"), task("old", "failed", "graph")});
+        QTRY_VERIFY(!canvas->property("visible").toBool() && botPane->property("activeCollabGroupId").toString().isEmpty());
+        QTRY_VERIFY(botPane->property("workbenchEmpty").toBool() && !decisionDock->isVisible());
+        QCOMPARE(botPane->property("completedCount").toInt(), 0);
+        QCOMPARE(spotlight->property("botNeedsYou").toInt(), 0);
+        QVERIFY(!find("botCollabGroup_graph") && !find("botItem_impl") && !find("botItem_review") && !find("botItem_old"));
+
+        // Unsorted records at narrow width: compare actual layout positions and text bounds,
+        // not just the presence of a delegate. Expansion follows the id through a refresh.
+        const QString title = QString("修复界面标题与状态栏重叠").repeated(12);
+        const QString summary = "<b>第一行</b>\n" + QString("长中文摘要").repeated(18) + "\n/repo/" + QString(240, 'a') + "\n末行";
+        const QJsonObject recent{{"id", "recent"}, {"title", title}, {"summary", summary}, {"settledAt", created + 60000},
+            {"delivery", QJsonObject{{"target", "main"}, {"commit", "abc"}, {"base", "def"}, {"head", "abc"},
+                                     {"checks", "检查通过"}, {"review", "已复核"}}}};
+        const QJsonObject empty{{"id", "empty"}, {"title", "空摘要"}, {"summary", ""}, {"settledAt", 0}};
+        const QJsonObject finding{{"id", "note"}, {"title", "定位记录"}, {"summary", "线索"}, {"settledAt", created},
+            {"finding", QJsonObject{{"base", "123"}, {"source", "/repo/src/a.ts:6"}}}};
+        liveSnap.insert("settledRecords", QJsonArray{empty, recent, finding});
+        window->resize(820, 720);
+        inject({}, {});
+        QTRY_VERIFY(find("settledRow_recent") && find("settledRow_empty") && find("settledRow_note"));
+        const auto rowsFit = [&] {
+            auto *first = find("settledRow_recent");
+            auto *second = find("settledRow_note");
+            auto *last = find("settledRow_empty");
+            if (!first || !second || !last || first->width() < 100 || first->height() <= 0 ||
+                first->y() + first->height() >= second->y() || second->y() + second->height() >= last->y()) return false;
+            qreal bottom = 0;
+            for (const auto &key : {"Title", "Meta", "Summary", "Details"}) {
+                auto *label = find(QString("settled%1_recent").arg(key));
+                if (!label) return false;
+                if (!label->isVisible()) continue;
+                const auto pos = label->mapToItem(first, QPointF{});
+                if (pos.y() < bottom || pos.x() < 0 || pos.x() + label->width() > first->width() ||
+                    label->property("paintedWidth").toReal() > label->width() + 1 ||
+                    label->property("paintedHeight").toReal() > label->height() + 1) return false;
+                bottom = pos.y() + label->height();
+            }
+            return bottom > 0 && bottom <= first->height();
+        };
+        QTRY_VERIFY(rowsFit());
+        QCOMPARE(find("settledTitle_recent")->property("text").toString(), title);
+        QCOMPARE(find("settledMeta_recent")->property("text").toString(), QString("已合并 · 2024-02-03 09:08"));
+        QCOMPARE(find("settledMeta_note")->property("text").toString(), QString("调研结论 · 2024-02-03 09:07"));
+        QCOMPARE(find("settledMeta_empty")->property("text").toString(), QString("已结项"));
+        QVERIFY(!find("settledSummary_empty")->isVisible());
+        auto *summaryLabel = find("settledSummary_recent");
+        QCOMPARE(summaryLabel->property("text").toString(), summary);
+        QCOMPARE(summaryLabel->property("lineCount").toInt(), 2);
+        QVERIFY(summaryLabel->property("truncated").toBool());
+        const auto collapsedHeight = find("settledRow_recent")->height();
+        QVERIFY(QMetaObject::invokeMethod(find("settledToggle_recent"), "clicked"));
+        QTRY_VERIFY(find("settledRow_recent")->height() > collapsedHeight && rowsFit());
+        QVERIFY(!summaryLabel->property("truncated").toBool() && summaryLabel->property("lineCount").toInt() > 3);
+        QVERIFY(!find("settledTitle_recent")->property("truncated").toBool());
+        QVERIFY(find("settledDetails_recent")->property("text").toString().contains("main@abc"));
+        inject({}, {});
+        QTRY_VERIFY(find("settledDetails_recent") && find("settledDetails_recent")->isVisible() && rowsFit());
+        QVERIFY(!find("settledDetails_note")->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(find("settledToggle_recent"), "clicked"));
+        QTRY_VERIFY(find("settledRow_recent")->height() == collapsedHeight && rowsFit());
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();

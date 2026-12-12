@@ -123,6 +123,32 @@ it("waits for idle, independently reviews actual content, settles once, safely r
   expect((await f.done(item)).ok).toBe(false);
 });
 
+// Receiving idle first must not reject a late authenticated report, or bypass independent verification.
+it.each([false, true])("accepts only the current managed receipt after idle (requested retry: %s)", async retry => {
+  const f = await fixture("full");
+  const item = await f.dispatch();
+  const head = await change(item.cwd);
+  await f.idle(item);
+  const action = (await f.manager.read()).items[0]!.pendingAction!;
+  expect(action.options[0]?.id).toBe("resubmit_receipt");
+  if (retry) {
+    const token = f.token(item);
+    const res = await f.manager.respondPendingAction({ itemId: item.id, actionRequestId: action.requestId,
+      decision: "select", optionId: action.options[0]!.id });
+    expect(res.status).toBe("applied");
+    expect(res.snapshot.settledRecords).toEqual([]);
+    expect(f.token(item) === token).toBe(true);
+    expect(f.launches).toHaveLength(1);
+  }
+  expect((await f.done(item, "wrong")).ok).toBe(false);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  f.faux.setResponses([verdict()]);
+  expect((await f.done(item)).ok).toBe(true);
+  await f.idle(item);
+  expect((await f.done(item)).ok).toBe(false);
+  expect((await f.manager.read()).settledRecords).toMatchObject([{ delivery: { head } }]);
+});
+
 it.each(["dirty", "moved", "conflict", "missing-test", "stale-review", "revoke", "bad-review", "sensitive", "idle-only"])('refuses %s and preserves work', async kind => {
   const f = await fixture("full");
   const i = await f.dispatch();
@@ -222,10 +248,16 @@ it("checks the exact baseline test and re-reviews a corrected submission without
   const first = await change(item.cwd, "app.js", "// first pass");
   const token = f.token(item);
   f.faux.setResponses([verdict("routine", "rework"), verdict()]);
+  const firstTurn = { runtimeId: item.runtimeId!, turnId: "before-rework" };
+  await f.manager.observeRuntimeUpdate({ ...firstTurn, status: "running", turnStarted: true });
   await f.done(item);
   await f.idle(item);
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(base);
   expect(f.token(item)).not.toBe(token);
+  // A late turn.finished from round one must not open a receipt action on round two.
+  f.statuses.set(item.runtimeId!, "idle");
+  await f.manager.observeRuntimeUpdate({ ...firstTurn, status: "idle", turnCompleted: true });
+  expect((await f.manager.read()).items[0]).toMatchObject({ status: "running", round: 2 });
   const head = await change(item.cwd, "app.js", "// second pass");
   await f.done(item);
   await f.idle(item);
@@ -308,8 +340,11 @@ it("resolves a wording choice but never approves an operation from worker-ask", 
     token, item: i.id, question, options: "左对齐|右对齐",
   } });
   f.faux.setResponses([fauxAssistantMessage('{"choice":1}'), fauxAssistantMessage('{"choice":0}')]);
+  const turn = { runtimeId: i.runtimeId!, turnId: "question" };
+  await f.manager.observeRuntimeUpdate({ ...turn, status: "running", turnStarted: true });
   expect((await ask("标题如何对齐？")).ok).toBe(true);
-  await f.idle(i);
+  f.statuses.set(i.runtimeId!, "idle");
+  await f.manager.observeRuntimeUpdate({ ...turn, status: "idle", turnCompleted: true });
   const sent = f.prompts.get(i.runtimeId!);
   expect(sent).toContain("右对齐");
   expect((await f.manager.read()).items[0]?.status).toBe("running");
@@ -591,6 +626,36 @@ it("reuses a writer and reviewer with fresh credentials and settles once after c
   expect(f.statuses.size).toBe(2);
 });
 
+// A failed close must remain recoverable, not disappear with the stopped grant or release dependents.
+it("keeps an unconfirmed stop on the board and retires the whole pair only after retry", async () => {
+  const f = await fixture("full");
+  const writer = await writeReview(f);
+  await f.dispatch("后续", [writer.id]);
+  const close = f.cb.closeRuntime!;
+  f.cb.closeRuntime = async () => false;
+  const stop = { action: "stop_collab_group", groupId: writer.id } as const;
+  const refused = await f.manager.handleControl(stop);
+  expect(refused.status).toBe("error");
+  expect(refused.snapshot.collabGroups?.[0]?.status).toBe("needs_you");
+  expect(refused.snapshot.items.some(i => i.id === writer.id)).toBe(true);
+  expect((await f.done(writer)).ok).toBe(false);
+  await f.manager.dispose();
+  const restored = f.makeManager();
+  await restored.warmup();
+  await restored.dismissItem({ itemId: writer.id });
+  expect((await restored.read()).collabGroups?.[0]?.status).toBe("needs_you");
+  delete f.cb.closeRuntime;
+  expect((await restored.handleControl(stop)).status).toBe("error");
+  f.cb.closeRuntime = close;
+  const res = await restored.handleControl(stop);
+  expect(res.status).toBe("applied");
+  expect(res.snapshot.collabGroups).toEqual([]);
+  expect(res.snapshot.items).toMatchObject([{ title: "后续", status: "failed" }]);
+  expect(res.snapshot.settledRecords).toEqual([]);
+  expect(f.launches).toHaveLength(1);
+  expect((await stat(writer.cwd)).isDirectory()).toBe(true);
+});
+
 it.each(["stale", "idle", "reject", "stop", "revoked", "dirty"])("keeps the whole pair and refuses unsafe group delivery: %s", async kind => {
   const f = await fixture("full");
   const writer = await writeReview(f);
@@ -609,7 +674,24 @@ it.each(["stale", "idle", "reject", "stop", "revoked", "dirty"])("keeps the whol
   await f.idle(peer);
   const snapshot = await f.manager.read();
   expect(snapshot.settledRecords).toEqual([]);
-  expect(snapshot.items.some(i => i.status === (kind === "stop" ? "failed" : "needs_you"))).toBe(true);
+  if (kind === "stop") {
+    // The pair is stopped, not delivered: both identities stay owned, neither becomes a failed solo card.
+    expect(snapshot.items).toEqual([]);
+    expect(snapshot.collabGroups).toEqual([]);
+    expect(snapshot.managedSessionIds).toEqual(expect.arrayContaining([writer.sessionId, peer.sessionId]));
+    expect(snapshot.runningCount + snapshot.needsYouCount).toBe(0);
+    expect(await f.manager.buildSystemPrompt()).not.toContain(writer.id);
+    const disk = JSON.parse(await readFile(join(f.state, "orbis-bot.json"), "utf8"));
+    expect(disk.deliveries[writer.id]).toMatchObject({ phase: "stopped", pair: { reviewerId: peer.id } });
+    expect(disk.collabGroups[0].group.status).toBe("cancelled");
+    await f.manager.dispose();
+    const restored = f.makeManager();
+    await restored.warmup();
+    expect(await restored.read()).toMatchObject({ items: [], collabGroups: [], settledRecords: [] });
+  } else {
+    expect(snapshot.items.some(i => i.status === "needs_you")).toBe(true);
+    expect(snapshot.collabGroups).toHaveLength(1);
+  }
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
   expect((await stat(writer.cwd)).isDirectory()).toBe(true);
 });

@@ -12,6 +12,7 @@ import { Value } from "typebox/value";
 import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { normalizeProjectDirs } from "./bot-templates.js";
+import { createCollabGroup } from "./bot-collab.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
 
 const execFileAsync = promisify(execFile);
@@ -55,6 +56,109 @@ afterEach(async () => {
 });
 
 describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
+  // A legacy Host persisted cancelled groups with stale pending workers. Resolve ownership
+  // before filtering: do not promote their workers to solo cards or hide unrelated sessions.
+  it("projects cancelled history out of counts, the preamble and restored work without losing the ledger", async () => {
+    const root = await makeTempDir("orbis-bot-cancelled-");
+    const file = join(root, "orbis-bot.json");
+    const { resolver } = makeFauxResolver();
+    const make = () => new BotManager(root, { modelResolver: resolver });
+    const group = (groupId: string, status: string, links: string[]) => {
+      const record = createCollabGroup({ groupId, title: groupId, repoPath: root, mode: "graph",
+        nodes: links.map(nodeId => ({ nodeId, title: nodeId, role: "implementer", agentKind: "codex", prompt: nodeId })) });
+      for (const n of record.group.nodes) n.itemId = n.nodeId;
+      return { ...record, group: { ...record.group, status } };
+    };
+    const worker = (id: string, status: string, pipelineGroupId?: string) => ({ id, title: id, status, pipelineGroupId,
+      cwd: root, repoPath: root, agentKind: "codex", branch: null, runtimeId: `rt-${id}`, sessionId: `s-${id}`,
+      createdAt: 1, updatedAt: 2, summary: null, pendingPrompt: null });
+    const items = [worker("legacy", "needs_you"), worker("previous", "running", "gone"), worker("final", "completed", "gone"),
+      worker("explicit", "failed", "missing"), worker("ambiguous", "needs_you"), worker("solo", "failed"),
+      { ...worker("watch", "running", "gone"), origin: "watched" }];
+    const collabGroups = [group("gone", "cancelled", ["legacy", "explicit", "ambiguous", "watch"]),
+      group("decision", "needs_you", ["ambiguous"]), group("failure", "failed", ["x"]), group("draft", "draft", ["y"])];
+    const settledRecords = [{ id: "receipt", origin: "dispatched", title: "history", summary: "old", settledAt: 10 }];
+    await writeFile(file, JSON.stringify({ version: 2, items, collabGroups, settledRecords }));
+    const manager = make();
+    const snap = await manager.read();
+    expect(snap.items.map(i => i.id)).toEqual(["explicit", "ambiguous", "solo", "watch"]);
+    expect(snap.collabGroups?.map(g => g.groupId)).toEqual(["decision", "failure", "draft"]);
+    expect(snap.runningCount).toBe(1);
+    expect(snap.needsYouCount).toBe(2);
+    expect(snap.managedRuntimeIds).toContain("rt-previous");
+    const prompt = await manager.buildSystemPrompt();
+    expect(prompt).not.toMatch(/gone\(graph:|legacy \(codex|previous \(codex|final \(codex/);
+    expect(prompt).toContain("decision(graph:needs_you)");
+    expect(prompt).toContain("solo (codex, failed");
+    expect((await manager.handleControl({ action: "retry_collab_node", groupId: "gone", nodeId: "legacy" })).status).toBe("already_resolved");
+    expect((await manager.handleControl({ action: "cleanup_collab_group", groupId: "gone" })).status).toBe("already_resolved");
+    await manager.dismissItem({ clearCompleted: true });
+    await manager.dispose();
+    const disk = JSON.parse(await readFile(file, "utf8"));
+    expect(disk.collabGroups).toContainEqual(collabGroups[0]);
+    expect(disk.items).toEqual(expect.arrayContaining(items.slice(0, 3).map(i => expect.objectContaining({ id: i.id }))));
+    const restored = make();
+    expect((await restored.read()).items.map(i => i.id)).toEqual(["ambiguous", "watch"]);
+    expect((await restored.read()).settledRecords).toEqual(settledRecords);
+    await restored.dispose();
+  });
+
+  it("stops every round of a manual review loop, including a question, without accepting or deleting its work", async () => {
+    const root = await makeTempDir("orbis-bot-manual-stop-");
+    const repo = join(root, "repo");
+    await initGitRepo(repo);
+    const { resolver } = makeFauxResolver();
+    const manager = new BotManager(root, { modelResolver: resolver });
+    const close = vi.fn(async () => true);
+    let prompt = "";
+    manager.attachHost({ availableAgents: () => ["codex"], listSessions: async () => [], runtimeStatus: () => "running",
+      activateSession: async () => ({ runtimeId: "rt", sessionId: "ss", agentKind: "codex" }),
+      closeRuntime: close, sendPrompt: async request => { prompt = request.text; return true; } });
+    const groupId = "cg-stop-review";
+    const { snapshot } = await manager.orchestrateCollaboration({ groupId, title: "写审组", mode: "review_loop", repoPath: repo,
+      nodes: [{ nodeId: "a", title: "实现", agentKind: "codex", role: "implementer", prompt: "实现" },
+        { nodeId: "b", title: "审查", agentKind: "codex", role: "reviewer", dependsOn: ["a"], prompt: "审查" }] });
+    const item = snapshot.items[0]!;
+    const flags = { item: item.id, token: prompt.match(/--token (\w+)/)?.[1], question: "继续吗？" };
+    expect((await manager.handleLoopbackRpc({ action: "worker-ask", flags })).ok).toBe(true);
+    await writeFile(join(item.cwd, "local.txt"), "keep");
+    const result = await manager.handleControl({ action: "stop_collab_group", groupId });
+    expect(result.status).toBe("applied");
+    expect(result.snapshot).toMatchObject({ items: [], collabGroups: [], settledRecords: [], runningCount: 0, needsYouCount: 0 });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect((await manager.handleLoopbackRpc({ action: "worker-done", flags: { ...flags, outcome: "succeeded" } })).ok).toBe(false);
+    await manager.observeRuntimeUpdate({ runtimeId: "rt", sessionId: "ss", status: "running" });
+    expect((await manager.read()).items).toEqual([]);
+    expect(await manager.buildSystemPrompt()).not.toContain(groupId);
+    expect(await readFile(join(item.cwd, "local.txt"), "utf8")).toBe("keep");
+    await manager.dispose();
+  });
+
+  // A pending prompt can report failure *after* its registered session has been cancelled.
+  it("does not recreate a standalone failure card on late dispatch failure after cancellation", async () => {
+    const root = await makeTempDir("orbis-bot-stop-race-");
+    const repo = join(root, "repo");
+    await initGitRepo(repo);
+    const { resolver } = makeFauxResolver();
+    const manager = new BotManager(root, { modelResolver: resolver });
+    let finish!: (ok: boolean) => void;
+    const dispatched = new Promise<void>(resolve => {
+      manager.attachHost({ availableAgents: () => ["codex"], listSessions: async () => [], runtimeStatus: () => "running",
+        activateSession: async () => ({ runtimeId: "rt", sessionId: "ss", agentKind: "codex" }),
+        closeRuntime: async () => true, sendPrompt: () => new Promise<boolean>(done => { finish = done; resolve(); }) });
+    });
+    const groupId = "cg-cancel-race";
+    const launch = manager.orchestrateCollaboration({ groupId, title: "执行", mode: "graph", repoPath: repo,
+      nodes: [{ nodeId: "a", title: "实现", agentKind: "codex", role: "implementer", prompt: "实现" }] });
+    await dispatched;
+    const result = await manager.handleControl({ action: "stop_collab_group", groupId });
+    expect(result.status).toBe("applied");
+    finish(false);
+    await expect(launch).rejects.toThrow("未能送达");
+    expect(await manager.read()).toMatchObject({ items: [], collabGroups: [], settledRecords: [] });
+    await manager.dispose();
+  });
+
   it.each([
     { mode: "graph", refs: {}, strict: false },
     { mode: "review_loop", refs: { workspaceFrom: "", reworkToNodeId: " \t " }, strict: false },

@@ -290,6 +290,7 @@ func botWorkbenchTime(_ createdAt: Int64, watched: Bool = false) -> String? {
 struct BotWorkbench {
     let groups: [BotWorkbenchGroup]
     let items: [BotDispatchItemUi]
+    let visibleItems: [BotDispatchItemUi]
     let needsYouCount: Int
     let runningCount: Int
     let watchedCount: Int
@@ -308,6 +309,9 @@ struct BotWorkbench {
                 else { legacyOwners[id] = group.groupId }
             }
         }
+        // Keep cancelled owners in the index until all legacy links and older rounds are resolved.
+        let cancelled = Set(unique.filter { $0.status == "cancelled" }.map(\.groupId))
+        var visibleItems: [BotDispatchItemUi] = []
         var members: [String: [BotDispatchItemUi]] = [:]
         var standalone: [BotDispatchItemUi] = []
         for item in items {
@@ -315,12 +319,15 @@ struct BotWorkbench {
             let explicit = item.pipelineGroupId ?? ""
             let owner = explicit.isEmpty ? legacyOwners[item.id] : explicit
             if !item.isWatched, let owner, visible.contains(owner) {
+                if cancelled.contains(owner) { continue }
                 members[owner, default: []].append(item)
             } else {
                 standalone.append(item)
             }
+            visibleItems.append(item)
         }
-        let cards = unique.map { BotWorkbenchGroup(group: $0, members: members[$0.id] ?? []) }
+        self.visibleItems = visibleItems
+        let cards = unique.filter { !cancelled.contains($0.groupId) }.map { BotWorkbenchGroup(group: $0, members: members[$0.id] ?? []) }
         personalCount = cards.filter { $0.needsPersonalDecision(delegating: delegating) }.count
             + standalone.filter { $0.needsPersonalDecision(delegating: delegating) }.count
         self.groups = cards

@@ -1763,12 +1763,15 @@ internal fun OrbisBotLiveWorkbench(
     }
     var canvasGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     fun setCanvasGroup(id: String?) { canvasGroupId = id }
-    val activeCollabGroup = snap?.collabGroups?.firstOrNull { it.groupId == canvasGroupId }
-    if (activeCollabGroup != null) {
+    val activeCollabGroup = board.groups.firstOrNull { it.group.groupId == canvasGroupId }?.group
+    LaunchedEffect(canvasGroupId, activeCollabGroup?.groupId) {
+        if (canvasGroupId != null && activeCollabGroup == null) setCanvasGroup(null)
+    }
+    if (activeCollabGroup != null && snap != null) {
         OrbisBottomSheet(onDismissRequest = { setCanvasGroup(null) }, maxHeightFraction = 0.88f) {
             OrbisBotCollabCanvasDialog(
                 group = activeCollabGroup,
-                items = items,
+                items = board.visibleItems,
                 availableAgents = snap.availableAgents,
                 connected = state.e2eReady,
                 palette = LocalOrbisPalette.current,
@@ -2275,13 +2278,14 @@ internal fun OrbisBotDecisionDock(
 ) {
     val snap = state.botSnapshot ?: return
     val palette = LocalOrbisPalette.current
-    val actionableGroup = snap.workbench.groups.firstOrNull {
+    val board = snap.workbench
+    val actionableGroup = board.groups.firstOrNull {
         (it.group.status == "draft" || it.group.status == "needs_you") && it.needsPersonalDecision(snap.allowApprovalDelegation)
     }?.group
-    val pendingItem = snap.items.firstOrNull { it.needsPersonalDecision(snap.allowApprovalDelegation) }
-        ?: if (actionableGroup == null) snap.items.firstOrNull { it.status == "needs_you" } else null
+    val pendingItem = board.visibleItems.firstOrNull { it.needsPersonalDecision(snap.allowApprovalDelegation) }
+        ?: if (actionableGroup == null) board.visibleItems.firstOrNull { it.status == "needs_you" } else null
     if (pendingItem == null && actionableGroup == null) return
-    val pendingCount = snap.workbench.personalCount
+    val pendingCount = board.personalCount
 
     if (pendingItem != null) {
         val action = pendingItem.pendingAction
