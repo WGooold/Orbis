@@ -398,10 +398,13 @@ export class BotForemanBackend {
     this.onOffline?.(this.#metadata(session), reason);
   }
 
+  // Provenance is a Host fact, never inferred from a prefix in model text.
+  readonly #backgroundCommands = new WeakSet<PromptCommand>();
+
   async submitPrompt(
     botId: string,
     promptText: string,
-    options?: { displayText?: string; delivery?: DeliveryMode },
+    options?: { displayText?: string; delivery?: DeliveryMode; directOwner?: boolean },
   ): Promise<boolean> {
     const online = await this.ensureBotOnline(botId);
     if (!online) return false;
@@ -417,6 +420,7 @@ export class BotForemanBackend {
       ...(options?.delivery ? { delivery: options.delivery } : {}),
     };
 
+    if (!options?.directOwner) this.#backgroundCommands.add(syntheticCommand);
     if (session.turn || session.queue.length > 0) {
       const item: QueuedMessage = {
         id: syntheticCommand.messageId!,
@@ -708,10 +712,10 @@ export class BotForemanBackend {
 
       const config = await session.manager.readIdentityConfig();
       await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
-      const res = await session.manager.coreEngine.prompt(
-        promptWithAttachments,
-        images.length > 0 ? images : undefined,
-      );
+      const attachments = images.length > 0 ? images : undefined;
+      const res = isInternalSystemWake || this.#backgroundCommands.has(command)
+        ? await session.manager.promptFromBackground(promptWithAttachments, attachments)
+        : await session.manager.promptFromOwner(command.text, promptWithAttachments, attachments);
 
       session.modelInfo = session.manager.coreEngine.getActiveModelInfo();
       session.thinkingLevel = config.thinkingLevel;

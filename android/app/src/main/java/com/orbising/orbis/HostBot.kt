@@ -215,6 +215,9 @@ data class BotTemplateUi(
     val defaultSoul: String,
 )
 
+private fun decisionModeOf(obj: JsonObject): String? =
+    (obj["decisionMode"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in setOf("manual", "smart", "full") }
+
 data class BotSummaryUi(
     val id: String,
     val name: String,
@@ -229,6 +232,7 @@ data class BotSummaryUi(
     val runningCount: Int = 0,
     val needsYouCount: Int = 0,
     val isDefault: Boolean = false,
+    val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
 )
 
@@ -266,6 +270,7 @@ data class HostBotSnapshotUi(
     val isDefault: Boolean = true,
     val bots: List<BotSummaryUi> = emptyList(),
     val templates: List<BotTemplateUi> = emptyList(),
+    val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
     val knownDirectories: List<String> = emptyList(),
     val modelId: String? = null,
@@ -449,6 +454,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         isDefault = obj["isDefault"]?.jsonPrimitive?.booleanOrNull ?: ((obj["botId"]?.jsonPrimitive?.contentOrNull ?: "default") == "default"),
         bots = parseBotSummaries(obj["bots"] as? JsonArray),
         templates = parseBotTemplates(obj["templates"] as? JsonArray),
+        decisionMode = decisionModeOf(obj),
         projectDirs = (obj["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
         knownDirectories = (obj["knownDirectories"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
         modelId = obj["modelId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
@@ -512,6 +518,7 @@ private fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
             runningCount = o["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
             needsYouCount = o["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
             isDefault = o["isDefault"]?.jsonPrimitive?.booleanOrNull ?: (id == "default"),
+            decisionMode = decisionModeOf(o),
             projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
         )
     }
@@ -656,12 +663,13 @@ internal fun buildHostBotConfigurePayload(
     allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null,
     lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null,
     modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null,
-    projectDirs: List<String>? = null, botId: String? = null,
+    projectDirs: List<String>? = null, botId: String? = null, decisionMode: String? = null,
 ): JsonObject = buildJsonObject {
     if (!botId.isNullOrBlank()) put("botId", botId)
     put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev)
     if (soul != null) put("soul", soul)
     if (memory != null) put("memory", memory)
+    if (decisionMode in setOf("manual", "smart", "full")) put("decisionMode", decisionMode)
     if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation)
     if (autoTidyUp != null) put("autoTidyUp", autoTidyUp)
     if (lookAroundEnabled != null) put("lookAroundEnabled", lookAroundEnabled)
@@ -894,6 +902,7 @@ internal fun projectOptimisticBotSelection(
         needsYouCount = targetSummary?.needsYouCount ?: cached?.needsYouCount ?: 0,
         bots = curSnap.bots,
         templates = if (curSnap.templates.isNotEmpty()) curSnap.templates else base.templates,
+        decisionMode = targetSummary?.decisionMode ?: cached?.decisionMode,
         projectDirs = targetSummary?.projectDirs ?: cached?.projectDirs.orEmpty(),
         knownDirectories = if (curSnap.knownDirectories.isNotEmpty()) curSnap.knownDirectories else base.knownDirectories,
         availableModels = if (curSnap.availableModels.isNotEmpty()) curSnap.availableModels else base.availableModels,

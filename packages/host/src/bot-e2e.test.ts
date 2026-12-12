@@ -354,6 +354,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const snap1 = RelayToDeviceMessageSchema.parse(await newPhone.waitFor((m) => m["requestId"] === "r1"));
     if (snap1.type !== "host.bot.snapshot") throw new Error("expected snapshot");
     expect(snap1.snapshot.name).toBe("Orbis Bot");
+    expect(snap1.snapshot.decisionMode).toBe("manual");
     expect(snap1.snapshot.runtimeId).toBe("orbis-bot");
     expect(snap1.snapshot.sessionId).toBe("orbis-bot");
     expect(snap1.snapshot.deskDigest?.recentWorkspaces.some((w) => w.repoPath.endsWith("/workspace-alpha"))).toBe(true);
@@ -362,6 +363,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       type: "host.bot.configure",
       requestId: "c1",
       expectedRevision: snap1.snapshot.revision,
+      decisionMode: "smart",
+      projectDirs: [sharedRepoDir],
       name: "电脑总管",
       memory: "- 2026-12-07: 主仓库 /Volumes/WD1TB/Orbis/orbis\n",
     });
@@ -369,6 +372,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     if (res1.type !== "host.bot.result") throw new Error("expected result");
     expect(res1.status).toBe("applied");
     expect(res1.snapshot.name).toBe("电脑总管");
+    expect(res1.snapshot.decisionMode).toBe("smart");
+    newPhone.send({ type: "host.bot.configure", requestId: "revoke", expectedRevision: res1.snapshot.revision, projectDirs: [], decisionMode: "manual" });
+    const revoked = RelayToDeviceMessageSchema.parse(await newPhone.waitFor(m => m["requestId"] === "revoke"));
+    expect(revoked).toMatchObject({ type: "host.bot.result", status: "applied", snapshot: { decisionMode: "manual" } });
 
     // Resource Manager integration: active in-process Bot Foreman appears under dedicated "Orbis Bot" local group without PID double-counting and can be closed cleanly
     const resSnap = await activeHost.readResources(true);

@@ -309,6 +309,13 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     });
     expect(byDefault.group.repoPath).toBe(apiDir);
 
+    // The scope is per bot. A legacy folder edit must not transfer full delegation.
+    const grant = await fleet.configure({ botId: projectBotId, expectedRevision: (await fleet.read(projectBotId)).revision, decisionMode: "full" });
+    expect(grant.snapshot.decisionMode).toBe("full");
+    const peers = await fleet.read("default");
+    expect(peers.decisionMode).toBe("manual");
+    expect(peers.bots?.find(b => b.id === projectBotId)?.decisionMode).toBe("full");
+
     // 6. Dynamically reconfiguring projectDirs updates scope & summary
     const reconfigured = await fleet.configure({
       botId: projectBotId,
@@ -317,6 +324,7 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     });
     expect(reconfigured.status).toBe("applied");
     expect(reconfigured.snapshot.projectDirs).toEqual([webDir]);
+    expect(reconfigured.snapshot.decisionMode).toBe("manual");
     expect(reconfigured.snapshot.specialty).toBe("web-app");
 
     fleet.dispose();

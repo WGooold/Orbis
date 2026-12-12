@@ -2275,6 +2275,7 @@ void HostController::selectBot(const QString &botId) {
                 if (matchedSummary.contains(QStringLiteral("needsYouCount"))) optimistic.insert(QStringLiteral("needsYouCount"), matchedSummary.value(QStringLiteral("needsYouCount")));
                 if (matchedSummary.contains(QStringLiteral("isDefault"))) optimistic.insert(QStringLiteral("isDefault"), matchedSummary.value(QStringLiteral("isDefault")));
                 if (matchedSummary.contains(QStringLiteral("specialty"))) optimistic.insert(QStringLiteral("specialty"), matchedSummary.value(QStringLiteral("specialty")));
+                if (matchedSummary.contains(QStringLiteral("decisionMode"))) optimistic.insert(QStringLiteral("decisionMode"), matchedSummary.value(QStringLiteral("decisionMode")));
                 if (matchedSummary.contains(QStringLiteral("allowApprovalDelegation"))) optimistic.insert(QStringLiteral("allowApprovalDelegation"), matchedSummary.value(QStringLiteral("allowApprovalDelegation")));
                 if (matchedSummary.contains(QStringLiteral("projectDirs"))) optimistic.insert(QStringLiteral("projectDirs"), matchedSummary.value(QStringLiteral("projectDirs")));
             }

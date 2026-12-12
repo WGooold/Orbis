@@ -2834,6 +2834,7 @@ export class DesktopRuntime {
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
       ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
       ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(input.decisionMode !== undefined ? { decisionMode: input.decisionMode as import("@orbis/protocol").BotDecisionMode } : {}),
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(typeof input.autoTidyUp === "boolean" ? { autoTidyUp: input.autoTidyUp } : {}),
       ...(typeof input.lookAroundEnabled === "boolean" ? { lookAroundEnabled: input.lookAroundEnabled } : {}),

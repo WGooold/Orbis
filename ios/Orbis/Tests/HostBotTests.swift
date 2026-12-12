@@ -4,6 +4,19 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test func decisionModeIsOptInAndCanBeRevoked() {
+        var data: [String: Any] = ["name":"Test", "revision":7, "enabled":true, "status":"idle", "homeDir":"/bot", "allowApprovalDelegation":true]
+        #expect(parseHostBotSnapshot(data)?.decisionMode == nil)
+        for mode in ["smart", "full", "manual"] {
+            data["decisionMode"] = mode
+            #expect(parseHostBotSnapshot(data)?.decisionMode == mode)
+            let patch = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: "d", expectedRevision: 7, decisionMode: mode, botId: "other")
+            #expect(patch["decisionMode"] as? String == mode)
+            #expect(patch["botId"] as? String == "other")
+            #expect(patch["allowApprovalDelegation"] == nil)
+        }
+    }
+
     private final class Storage: SecureStorage {
         var hosts = [HostPairing(
             hostId: "host-1",

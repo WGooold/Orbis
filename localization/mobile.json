@@ -1,4 +1,12 @@
 {
+  "交付决策": "Delivery decisions",
+  "人工决策": "Manual",
+  "智能托管": "Smart",
+  "全程托管": "Full",
+  "人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。": "Manual never auto-merges. Smart asks about significant changes. Full asks when it cannot proceed safely.",
+  "在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。": "On local main in linked repos, single tasks and writer–reviewer pairs merge and close after review and checks, without user sign-off. In Full, send “接管 task-ID 合入本地 main” to adopt an eligible active task. Only clean dedicated worktrees are removed. No command approval, privilege changes, push or deployment. Switch to Manual to revoke.",
+  "请先绑定项目仓库。": "Link a project repository first.",
+  "命令代批与交付决策相互独立": "Command approvals are separate from delivery decisions",
   "正在读取设置…": "Loading settings…",
   "隐私": "Privacy",
   "设备使用统计": "Device usage sharing",

@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    @Test fun decisionModeIsOptInAndCanBeRevoked() {
+        val legacy = buildJsonObject { put("name", "test"); put("revision", 7); put("enabled", true); put("allowApprovalDelegation", true) }
+        assertNull(parseHostBotSnapshot(legacy)!!.decisionMode)
+        for (mode in listOf("smart", "full", "manual")) {
+            assertEquals(mode, parseHostBotSnapshot(JsonObject(legacy + ("decisionMode" to JsonPrimitive(mode))))!!.decisionMode)
+            val patch = buildHostBotConfigurePayload(19, 7, "d", decisionMode = mode, botId = "other")
+            assertEquals(mode, patch["decisionMode"]?.jsonPrimitive?.content)
+            assertEquals("other", patch["botId"]?.jsonPrimitive?.content)
+            assertNull(patch["allowApprovalDelegation"])
+        }
+    }
+
     @Test
     fun negotiatesHostBotV2ParsesLiveWorkbenchAndKeepsWatchedSessionsNonInvasive() {
         val legacyHost = buildJsonObject {

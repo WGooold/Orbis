@@ -55,6 +55,9 @@ export function isBotRuntimeId(runtimeId?: string | null): boolean {
   return parseBotIdFromRuntimeId(runtimeId) !== null;
 }
 
+export const BotDecisionModeSchema = z.enum(["manual", "smart", "full"]);
+export type BotDecisionMode = z.infer<typeof BotDecisionModeSchema>;
+
 export const BotRevisionSchema = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 export type BotRevision = z.infer<typeof BotRevisionSchema>;
 
@@ -127,6 +130,13 @@ export const BotDeskDigestSchema = z.strictObject({
 export type BotDeskDigest = z.infer<typeof BotDeskDigestSchema>;
 
 export const BotSettledRecordSchema = z.strictObject({
+  // A reviewed read-only result can unblock a planned successor, never prove a merge.
+  finding: z.strictObject({ base: z.string().max(64), source: z.string().max(192) }).optional(),
+  // Host-created only. A legacy settlement or worker summary is not a merge receipt.
+  delivery: z.strictObject({
+    target: z.literal("main"), base: z.string().max(64), head: z.string().max(64), commit: z.string().max(64),
+    checks: z.string().max(256), review: z.string().max(256),
+  }).optional(),
   id: NonEmptyIdSchema,
   origin: BotItemOriginSchema,
   title: z.string().min(1).max(256),
@@ -292,6 +302,7 @@ export const BotTemplateSchema = z.strictObject({
 export type BotTemplate = z.infer<typeof BotTemplateSchema>;
 
 export const BotSummarySchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   id: BotIdSchema,
   name: z.string().min(1).max(128),
   specialty: z.string().max(200).nullable().optional(),
@@ -315,6 +326,7 @@ export const BotSummarySchema = z.strictObject({
 export type BotSummary = z.infer<typeof BotSummarySchema>;
 
 export const HostBotSnapshotSchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   botId: BotIdSchema.optional(),
   specialty: z.string().max(200).nullable().optional(),
   avatarColor: z.string().max(32).nullable().optional(),
@@ -395,6 +407,7 @@ export const HostBotOpenSchema = z.strictObject({
 export type HostBotOpen = z.infer<typeof HostBotOpenSchema>;
 
 export const HostBotConfigureSchema = z.strictObject({
+  decisionMode: BotDecisionModeSchema.optional(),
   type: z.literal("host.bot.configure"),
   requestId: RequestIdSchema,
   botId: BotIdSchema.optional(),

@@ -213,6 +213,7 @@ export class BotFleetManager {
       modelLabel: snap.modelLabel ?? null,
       modelReady: snap.modelReady,
       thinkingLevel: snap.thinkingLevel,
+      decisionMode: snap.decisionMode,
       allowApprovalDelegation: snap.allowApprovalDelegation,
       runningCount: snap.runningCount,
       needsYouCount: snap.needsYouCount,
@@ -577,7 +578,7 @@ export class BotFleetManager {
         await targetManager.ensureHome();
         const cfg = await targetManager.readIdentityConfig();
         await targetManager.coreEngine.setThinkingLevel(cfg.thinkingLevel);
-        const res = await targetManager.coreEngine.prompt(
+        const res = await targetManager.promptFromBackground(
           `[来自协作 Bot「${senderId}」的委派请求]\n${delegatedPrompt}`,
         );
         if (!res.ok) {
@@ -669,6 +670,7 @@ export class BotFleetManager {
     const botRootDirs = new Set<string>([join(this.#stateDir, "bot"), this.#botsDir]);
     return {
       ...callbacks,
+      deliverySessions: callbacks.listSessions,
       listSessions: async () => {
         const [sessions, peerTargets, allTargets] = await Promise.all([
           callbacks.listSessions(),

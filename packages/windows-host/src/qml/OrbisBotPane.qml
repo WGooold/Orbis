@@ -42,6 +42,8 @@ Item {
     readonly property string liveSpecialty: snapshot.specialty || "全部工作区"
     readonly property string liveAvatarId: snapshot.avatarId || "mochi"
     readonly property string liveHomeDir: snapshot.homeDir || ""
+    readonly property string liveDecisionMode: snapshot.decisionMode || "manual"
+    readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
     readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
@@ -797,7 +799,7 @@ Item {
                         Item { Layout.fillWidth: true }
                         ActionButton {
                             objectName: "dockRejectBtn"
-                            text: "驳回"
+                            text: root.deliveryPending ? "停止托管" : "驳回"
                             compact: true
                             pill: true
                             implicitHeight: 34
@@ -812,7 +814,7 @@ Item {
                         }
                         ActionButton {
                             objectName: "dockApproveBtn"
-                            text: "批准一次"
+                            text: root.deliveryPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
                             primary: true
                             compact: true
                             pill: true
@@ -1329,7 +1331,8 @@ Item {
                                     text: (modelData.title || "") + "  " + (modelData.summary || "已结项")
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.caption
-                                    elide: Text.ElideRight
+                                    wrapMode: Text.Wrap
+                                    textFormat: Text.PlainText
                                     Layout.fillWidth: true
                                 }
                             }
@@ -2658,6 +2661,64 @@ Item {
                             }
                         }
                     }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    Label {
+                        text: "交付决策"
+                        color: Theme.ink
+                        font.pixelSize: Theme.label
+                        font.weight: Font.Medium
+                    }
+
+                    Item { Layout.fillWidth: true }
+
+                    RowLayout {
+                        spacing: 6
+                        Repeater {
+                            model: [
+                                { id: "manual", label: "人工决策" },
+                                { id: "smart", label: "智能托管" },
+                                { id: "full", label: "全程托管" }
+                            ]
+                            delegate: AbstractButton {
+                                required property var modelData
+                                readonly property bool selected: root.liveDecisionMode === modelData.id
+                                objectName: "botDecisionBtn_" + modelData.id
+                                implicitHeight: 30
+                                implicitWidth: Theme.capsuleWidth(30, decisionLbl.implicitWidth, false, false, 0, 0)
+                                padding: 0
+                                hoverEnabled: true
+                                enabled: !root.busyWrite && root.loadedRevision >= 0 && (modelData.id === "manual" || root.liveProjectDirs.length > 0)
+                                onClicked: if (!selected) root.savePatch({ decisionMode: modelData.id })
+                                background: Rectangle {
+                                    radius: 15
+                                    color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    border.width: 1
+                                    border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
+                                }
+                                contentItem: Label {
+                                    id: decisionLbl
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: modelData.label
+                                    color: parent.selected ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: parent.selected ? Font.DemiBold : Font.Normal
+                                }
+                            }
+                        }
+                    }
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: (root.liveProjectDirs.length ? "" : "请先绑定项目仓库。") + "人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。 在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
                 }
             }
 

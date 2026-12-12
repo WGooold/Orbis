@@ -249,6 +249,10 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > r2 && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("allowApprovalDelegation").toBool(), true);
+        QCOMPARE(controller.hostBot().value("decisionMode").toString(), QString("manual"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_manual"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_smart"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botDecisionBtn_full"));
 
         QCOMPARE(controller.hostBot().value("lookAroundEnabled").toBool(), false);
         {
@@ -374,6 +378,10 @@ private slots:
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("revision", -1).toInt() > revBeforeAddDir && !controller.busy(), 10000);
         }
         QCOMPARE(controller.hostBot().value("projectDirs").toList().size(), 3);
+        for (const auto &mode : {QString("smart"), QString("full"), QString("manual")}) {
+            controller.saveBot({{"decisionMode", mode}});
+            QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("decisionMode").toString() == mode && !controller.busy(), 10000);
+        }
         QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_2") != nullptr);
 

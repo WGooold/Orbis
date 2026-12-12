@@ -250,6 +250,11 @@ struct BotTemplateUi: Equatable, Identifiable {
     let defaultSoul: String
 }
 
+private func parseDecisionMode(_ value: Any?) -> String? {
+    guard let mode = value as? String, ["manual", "smart", "full"].contains(mode) else { return nil }
+    return mode
+}
+
 struct BotSummaryUi: Equatable, Identifiable {
     let id: String
     let name: String
@@ -264,6 +269,7 @@ struct BotSummaryUi: Equatable, Identifiable {
     let runningCount: Int
     let needsYouCount: Int
     let isDefault: Bool
+    var decisionMode: String? = nil
     var projectDirs: [String] = []
 }
 
@@ -301,6 +307,7 @@ struct HostBotSnapshotUi: Equatable {
     var isDefault: Bool = true
     var bots: [BotSummaryUi] = []
     var templates: [BotTemplateUi] = []
+    var decisionMode: String? = nil
     var projectDirs: [String] = []
     var knownDirectories: [String] = []
     var modelId: String? = nil
@@ -472,6 +479,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         isDefault: raw["isDefault"] as? Bool ?? ((raw["botId"] as? String ?? "default") == "default"),
         bots: parseBotSummaries(raw["bots"] as? [[String: Any]]),
         templates: parseBotTemplates(raw["templates"] as? [[String: Any]]),
+        decisionMode: parseDecisionMode(raw["decisionMode"]),
         projectDirs: (raw["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         knownDirectories: (raw["knownDirectories"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         modelId: (raw["modelId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
@@ -526,6 +534,7 @@ private func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
             runningCount: (row["runningCount"] as? NSNumber)?.intValue ?? 0,
             needsYouCount: (row["needsYouCount"] as? NSNumber)?.intValue ?? 0,
             isDefault: row["isDefault"] as? Bool ?? (id == "default"),
+            decisionMode: parseDecisionMode(row["decisionMode"]),
             projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
         )
     }
@@ -686,6 +695,7 @@ func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: St
 func buildHostBotConfigureMessage(
     protocolVersion: Int, requestId: String, expectedRevision: Int,
     soul: String? = nil, memory: String? = nil,
+    decisionMode: String? = nil,
     allowApprovalDelegation: Bool? = nil,
     autoTidyUp: Bool? = nil,
     lookAroundEnabled: Bool? = nil,
@@ -700,6 +710,7 @@ func buildHostBotConfigureMessage(
     if let botId, !botId.isEmpty { m["botId"] = botId }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
+    if let mode = parseDecisionMode(decisionMode) { m["decisionMode"] = mode }
     if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }
     if let autoTidyUp { m["autoTidyUp"] = autoTidyUp }
     if let lookAroundEnabled { m["lookAroundEnabled"] = lookAroundEnabled }
@@ -983,6 +994,7 @@ func projectOptimisticBotSnapshot(
         isDefault: summary?.isDefault ?? (target == "default"),
         bots: curSnap.bots,
         templates: curSnap.templates.isEmpty ? (cached?.templates ?? []) : curSnap.templates,
+        decisionMode: summary?.decisionMode ?? cached?.decisionMode,
         projectDirs: summary != nil ? summary!.projectDirs : (cached?.projectDirs ?? []),
         knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
         modelId: cached?.modelId,

@@ -1633,7 +1633,7 @@ internal fun OrbisBotSettledArchiveBar(
     if (records.isEmpty()) return
     val palette = LocalOrbisPalette.current
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val latest = records.first()
+    val latest = records.last()
 
     Column(
         modifier = modifier
@@ -1656,7 +1656,7 @@ internal fun OrbisBotSettledArchiveBar(
             Icon(OrbisSymbols.CheckCircleFill, contentDescription = null, tint = palette.muted, modifier = Modifier.size(14.dp))
             Text(
                 buildString {
-                    append(if (latest.origin == "watched") L10n.tr("已确认结项") else L10n.tr("已合并结项"))
+                    append(L10n.tr("已确认结项"))
                     append("  ")
                     append(latest.title)
                     if (records.size > 1) append("  ").append(L10n.tr("共 {0} 条", records.size))
@@ -1674,12 +1674,12 @@ internal fun OrbisBotSettledArchiveBar(
                 modifier = Modifier.size(16.dp).rotate(if (expanded) 180f else 0f),
             )
         }
-        OrbisCollapse(expanded = expanded && records.size > 1) {
+        OrbisCollapse(expanded = expanded) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                records.take(6).forEach { rec ->
+                records.takeLast(6).asReversed().forEach { rec ->
                     Text(
                         buildString {
                             append(if (rec.origin == "watched") "[${L10n.tr("跟踪")}] " else "[${L10n.tr("任务")}] ")
@@ -1688,8 +1688,7 @@ internal fun OrbisBotSettledArchiveBar(
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+
                     )
                 }
             }
@@ -2384,6 +2383,7 @@ internal fun OrbisBotSettingsSheet(
     var selectedAvatarId by rememberSaveable { mutableStateOf("mochi") }
     var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var memoryText by rememberSaveable { mutableStateOf("") }
+    var decisionMode by rememberSaveable { mutableStateOf("manual") }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
     var autoTidyUp by rememberSaveable { mutableStateOf(true) }
     var lookAroundEnabled by rememberSaveable { mutableStateOf(false) }
@@ -2410,6 +2410,7 @@ internal fun OrbisBotSettingsSheet(
                 memoryText = snap.memory
                 selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
                 editedProjectDirs = snap.projectDirs
+                decisionMode = snap.decisionMode ?: "manual"
                 allowApprovalDelegation = snap.allowApprovalDelegation
                 autoTidyUp = snap.autoTidyUp
                 lookAroundEnabled = snap.lookAroundEnabled
@@ -2543,6 +2544,22 @@ internal fun OrbisBotSettingsSheet(
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     ) {
+                        if (snap?.decisionMode != null) {
+                            Text(L10n.tr("交付决策"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                listOf("manual" to L10n.tr("人工决策"), "smart" to L10n.tr("智能托管"), "full" to L10n.tr("全程托管")).forEach { (key, label) ->
+                                    NeumorphTextButton(label, { decisionMode = key },
+                                        modifier = Modifier.weight(1f).testTag("orbis-bot-decision-$key"),
+                                        enabled = state.e2eReady && !state.botBusy, filled = decisionMode == key, dismissOnClick = false)
+                                }
+                            }
+                            Text(L10n.tr("人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                            Text(L10n.tr("在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                            if (editedProjectDirs.isEmpty() && decisionMode != "manual") {
+                                Text(L10n.tr("请先绑定项目仓库。"), style = MaterialTheme.typography.labelMedium, color = palette.ink)
+                            }
+                            Box(Modifier.fillMaxWidth().padding(vertical = 6.dp).height(1.dp).background(palette.hairline.copy(alpha = 0.6f)))
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget).padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -2550,7 +2567,7 @@ internal fun OrbisBotSettingsSheet(
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(L10n.tr("允许自动审批低风险权限"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
-                                Text(L10n.tr("高风险命令与关键决策仍需手动确认"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                Text(L10n.tr("命令代批与交付决策相互独立"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
                             }
                             NeumorphSwitch(
                                 checked = allowApprovalDelegation,
@@ -2660,6 +2677,7 @@ internal fun OrbisBotSettingsSheet(
                                 rev = it.revision,
                                 soul = soulText,
                                 mem = memoryText,
+                                decisionMode = it.decisionMode?.let { decisionMode },
                                 allowApprovalDelegation = allowApprovalDelegation,
                                 autoTidyUp = autoTidyUp,
                                 lookAroundEnabled = lookAroundEnabled,
@@ -2669,7 +2687,8 @@ internal fun OrbisBotSettingsSheet(
                         }
                     },
                     modifier = Modifier.testTag("orbis-bot-save"),
-                    enabled = state.e2eReady && !state.botBusy && snap != null,
+                    enabled = state.e2eReady && !state.botBusy && snap != null && snap.revision == loadedRevision && snap.botId == loadedBotId &&
+                        (decisionMode == "manual" || editedProjectDirs.isNotEmpty()),
                     filled = true,
                     dismissOnClick = false,
                 )

@@ -4078,6 +4078,7 @@ export class HostService {
           ...(message.avatarColor !== undefined ? { avatarColor: message.avatarColor } : {}),
           ...(message.avatarId !== undefined ? { avatarId: message.avatarId } : {}),
           ...(message.enabled !== undefined ? { enabled: message.enabled } : {}),
+          ...(message.decisionMode !== undefined ? { decisionMode: message.decisionMode } : {}),
           ...(message.allowApprovalDelegation !== undefined ? { allowApprovalDelegation: message.allowApprovalDelegation } : {}),
           ...(message.autoTidyUp !== undefined ? { autoTidyUp: message.autoTidyUp } : {}),
           ...(message.lookAroundEnabled !== undefined ? { lookAroundEnabled: message.lookAroundEnabled } : {}),

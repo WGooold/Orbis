@@ -1607,23 +1607,25 @@ struct OrbisBotSettledArchiveBar: View {
     let records: [BotSettledRecordUi]
     let palette: OrbisPalette
 
+    @State private var expanded = false
+
     var body: some View {
         if let latest = records.last {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.success)
-                Text("\(latest.title)  \(latest.summary)")
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.secondary)
+            DisclosureGroup(isExpanded: $expanded) {
+                ForEach(records.suffix(6).reversed(), id: \.id) { record in
+                    Text("\(record.title)  \(record.summary)")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled).padding(.vertical, 4)
+                }
+            } label: {
+                Label("\(latest.title)  \(latest.summary)", systemImage: "checkmark.circle.fill")
                     .lineLimit(1)
-                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .font(.orbisCaption()).foregroundStyle(palette.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 8)
             .neuSurface(inset: true, radius: 10, intensity: 0.3)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 2)
+            .padding(.horizontal, 16).padding(.vertical, 2)
             .accessibilityIdentifier("orbis-bot-settled-line")
         }
     }
@@ -2093,6 +2095,7 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
+    @State private var decisionMode = "manual"
     @State private var allowDelegation = false
     @State private var soulText: String = ""
     @State private var selectedAvatarId: String = "mochi"
@@ -2167,6 +2170,24 @@ struct OrbisBotSettingsSheet: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("orbis-bot-open-direct-sessions")
 
+                    if snap?.decisionMode != nil {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L10n.tr("交付决策")).font(.orbisBody(.semibold))
+                            Picker(L10n.tr("交付决策"), selection: $decisionMode) {
+                                Text(L10n.tr("人工决策")).tag("manual")
+                                Text(L10n.tr("智能托管")).tag("smart")
+                                Text(L10n.tr("全程托管")).tag("full")
+                            }
+                            .pickerStyle(.segmented)
+                            .accessibilityIdentifier("orbis-bot-decision-mode")
+                            Text(L10n.tr("人工不自动合并；智能遇重大事项先问；全程在授权内推进，不能安全完成时再问。")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                            Text(L10n.tr("在绑定仓库的本地 main，单任务和写审组经审查、测试后自动合并结项，无需体验确认。全程可发「接管 任务编号 合入本地 main」接管合格在途任务。仅清理干净的专属临时树，不含命令代批、提权、推送或部署。切回人工可撤回。")).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                            if editedProjectDirs.isEmpty && decisionMode != "manual" {
+                                Text(L10n.tr("请先绑定项目仓库。")).font(.orbisCaption()).foregroundStyle(palette.warning)
+                            }
+                        }
+                    }
+
                     Toggle(isOn: $allowDelegation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("允许自动审批低风险权限"))
@@ -2212,11 +2233,12 @@ struct OrbisBotSettingsSheet: View {
                         .accessibilityIdentifier("orbis-bot-reset")
 
                         Button {
-                            guard let rev = snap?.revision else { return }
+                            guard let rev = snap?.revision, loadedRevision == rev, loadedBotId == snap?.botId else { return }
                             pendingSaveFromRevision = rev
                             store.configureHostBot(
                                 expectedRevision: rev,
                                 soul: soulText,
+                                decisionMode: snap?.decisionMode == nil ? nil : decisionMode,
                                 allowApprovalDelegation: allowDelegation,
                                 avatarId: selectedAvatarId,
                                 projectDirs: editedProjectDirs
@@ -2226,7 +2248,7 @@ struct OrbisBotSettingsSheet: View {
                                 .padding(.horizontal, 20).frame(minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
                         }
                         .buttonStyle(.plain)
-                        .disabled(store.botBusy || snap == nil)
+                        .disabled(store.botBusy || snap == nil || (decisionMode != "manual" && editedProjectDirs.isEmpty))
                         .accessibilityIdentifier("orbis-bot-save")
                     }
                 }
@@ -2268,6 +2290,7 @@ struct OrbisBotSettingsSheet: View {
         pendingSaveFromRevision = nil
         loadedBotId = snap.botId
         loadedRevision = snap.revision
+        decisionMode = snap.decisionMode ?? "manual"
         allowDelegation = snap.allowApprovalDelegation
         soulText = snap.soul
         selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
