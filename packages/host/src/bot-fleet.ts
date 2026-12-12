@@ -431,10 +431,11 @@ export class BotFleetManager {
 
   async configure(
     patch: Parameters<BotManager["configure"]>[0] & { botId?: string },
+    options?: Parameters<BotManager["configure"]>[1],
   ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
     const { botId, ...rest } = patch;
     const manager = await this.getManager(botId);
-    const res = await manager.configure(rest);
+    const res = await manager.configure(rest, options);
     const enriched = await this.enrichSnapshot(res.snapshot);
     if (res.status === "applied") this.#emit(enriched);
     return { ...res, snapshot: enriched };

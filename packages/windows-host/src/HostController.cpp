@@ -2250,6 +2250,7 @@ void HostController::selectBot(const QString &botId) {
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
+            optimistic.remove(QStringLiteral("codexWorkerPermissionSettings"));
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
         }

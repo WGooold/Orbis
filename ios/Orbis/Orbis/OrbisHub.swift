@@ -458,8 +458,8 @@ final class OrbisStore: ObservableObject {
     }
     func deleteHostBot(_ botId: String) { activeConnection.deleteHostBot(botId) }
     func openHostBot(prompt: String? = nil, completion: ((String?) -> Void)? = nil) { activeConnection.openHostBot(prompt: prompt, completion: completion) }
-    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
-        activeConnection.configureHostBot(expectedRevision: expectedRevision, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs)
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil) {
+        activeConnection.configureHostBot(expectedRevision: expectedRevision, soul: soul, memory: memory, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, codexWorkerPermissions: codexWorkerPermissions)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) { activeConnection.dismissHostBotItem(itemId: itemId, clearCompleted: clearCompleted) }

@@ -35,6 +35,8 @@ export type AgentActivateTarget =
   | { type: "resume"; sessionId: string };
 
 export type BackendActivation = {
+  /** Actual native restriction observed instead of a requested Bot preset. */
+  workerPermissionNotice?: string;
   sessionId?: string;
   spawnMode: "tui" | "headless";
   pid?: number;
@@ -53,6 +55,8 @@ export type AgentActivateContext = {
   requireCurrent?: () => void;
   deviceId?: string;
   launchId?: string;
+  /** New Codex worker only: a scoped project or policy requires native confinement. */
+  requireRestrictedSandbox?: boolean;
   /** Claude's preallocated native identity, durably recorded before terminal launch. */
   expectedSessionId?: string;
   /** Opaque marker reserved in the launch ledger before Kimi creates a session. */

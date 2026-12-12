@@ -300,6 +300,25 @@ struct HostBotTests {
         _ = dummyHost
     }
 
+    @Test("Codex worker presets are optional, opaque and explicitly resettable")
+    func workerPermissions() {
+        var raw = Self.makeSnapshotRaw()
+        #expect(parseHostBotSnapshot(raw)?.codexWorkerPermissionSettings.isEmpty == true)
+        raw["codexWorkerPermissionSettings"] = [["id": "sandbox", "label": "Files", "currentValue": "saved",
+            "options": [["value": "saved", "label": "Saved"], ["value": "", "label": "Default"]]]]
+        let snap = parseHostBotSnapshot(raw)
+        #expect(snap?.codexWorkerPermissions == ["sandbox": "saved"])
+        func patch(_ values: [String: String]?) -> [String: String]? {
+            buildHostBotConfigureMessage(protocolVersion: 1, requestId: "worker", expectedRevision: 1,
+                codexWorkerPermissions: values)["codexWorkerPermissions"] as? [String: String]
+        }
+        #expect(patch(nil) == nil)
+        #expect(patch(["sandbox": ""]) == [:])
+        #expect(patch(["sandbox": "dangerFullAccess", "approvals": ""]) == ["sandbox": "dangerFullAccess"])
+        #expect(patch(["sandbox": "readOnly"]) == ["sandbox": "readOnly"])
+        #expect(patch(["sandbox": "saved", "network": ""]) == ["sandbox": "saved"])
+    }
+
     @Test("Parses Pi Core availableModels and serializes botModelAutoSentinel as NSNull")
     func piCoreModelOptionsParseAndAutoResetSerializesNull() {
         let snap = parseHostBotSnapshot([

@@ -305,6 +305,10 @@ struct HostBotSnapshotUi: Equatable {
     var knownDirectories: [String] = []
     var modelId: String? = nil
     var availableModels: [BotModelOptionUi] = []
+    var codexWorkerPermissionSettings: [PermissionManagement.Setting] = []
+    var codexWorkerPermissions: [String: String] {
+        codexWorkerPermissionSettings.reduce(into: [:]) { $0[$1.id] = $1.currentValue ?? "" }
+    }
 }
 
 let botModelAutoSentinel = "__auto__"
@@ -475,7 +479,11 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         projectDirs: (raw["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         knownDirectories: (raw["knownDirectories"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
         modelId: (raw["modelId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-        availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]])
+        availableModels: parseBotModelOptions(raw["availableModels"] as? [[String: Any]]),
+        codexWorkerPermissionSettings: (raw["codexWorkerPermissionSettings"] as? [[String: Any]]).flatMap {
+            guard let data = try? JSONSerialization.data(withJSONObject: $0) else { return nil }
+            return try? JSONDecoder().decode([PermissionManagement.Setting].self, from: data)
+        } ?? []
     )
 }
 
@@ -694,12 +702,14 @@ func buildHostBotConfigureMessage(
     thinkingLevel: String? = nil,
     avatarId: String? = nil,
     projectDirs: [String]? = nil,
-    botId: String? = nil
+    botId: String? = nil,
+    codexWorkerPermissions: [String: String]? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
     if let botId, !botId.isEmpty { m["botId"] = botId }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
+    if let codexWorkerPermissions { m["codexWorkerPermissions"] = codexWorkerPermissions.filter { !$0.value.isEmpty } }
     if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }
     if let autoTidyUp { m["autoTidyUp"] = autoTidyUp }
     if let lookAroundEnabled { m["lookAroundEnabled"] = lookAroundEnabled }
@@ -986,7 +996,8 @@ func projectOptimisticBotSnapshot(
         projectDirs: summary != nil ? summary!.projectDirs : (cached?.projectDirs ?? []),
         knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
         modelId: cached?.modelId,
-        availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels
+        availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels,
+        codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? []
     )
 }
 

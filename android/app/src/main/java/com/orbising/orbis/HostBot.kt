@@ -270,7 +270,11 @@ data class HostBotSnapshotUi(
     val knownDirectories: List<String> = emptyList(),
     val modelId: String? = null,
     val availableModels: List<BotModelOptionUi> = emptyList(),
-)
+    val codexWorkerPermissionSettings: List<RuntimePermissionSetting> = emptyList(),
+) {
+    val codexWorkerPermissions: Map<String, String> get() = codexWorkerPermissionSettings
+        .associate { it.id to it.currentValue.orEmpty() }
+}
 
 internal const val BOT_MODEL_AUTO_SENTINEL = "__auto__"
 
@@ -453,6 +457,9 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         knownDirectories = (obj["knownDirectories"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
         modelId = obj["modelId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
         availableModels = parseBotModelOptions(obj["availableModels"] as? JsonArray),
+        codexWorkerPermissionSettings = (obj["codexWorkerPermissionSettings"] as? JsonArray)?.let {
+            runCatching { Json.decodeFromJsonElement<List<RuntimePermissionSetting>>(it) }.getOrNull()
+        }.orEmpty(),
     )
 }
 
@@ -657,8 +664,12 @@ internal fun buildHostBotConfigurePayload(
     lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null,
     modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null,
     projectDirs: List<String>? = null, botId: String? = null,
+    codexWorkerPermissions: Map<String, String>? = null,
 ): JsonObject = buildJsonObject {
     if (!botId.isNullOrBlank()) put("botId", botId)
+    if (codexWorkerPermissions != null) put("codexWorkerPermissions", buildJsonObject {
+        codexWorkerPermissions.forEach { (id, value) -> if (value.isNotEmpty()) put(id, value) }
+    })
     put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev)
     if (soul != null) put("soul", soul)
     if (memory != null) put("memory", memory)
@@ -873,6 +884,7 @@ internal fun projectOptimisticBotSelection(
         ?: resolvedRid
     val base = cached ?: curSnap.copy(
         revision = 0,
+        codexWorkerPermissionSettings = emptyList(),
         items = emptyList(),
         settledRecords = emptyList(),
         collabGroups = emptyList(),

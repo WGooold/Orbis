@@ -32,6 +32,7 @@ import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { ORBIS_DEFAULT_BOT_ID, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
+import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
@@ -3830,8 +3831,15 @@ export class HostService {
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision),
-      activateSession: async ({ target, purpose, prompt, configuration }) => {
+      activateSession: async ({ target, purpose, prompt, configuration, savedCodexPermissionIds, scopedProject, requireCurrent }) => {
         const kind = target.agentKind;
+        const codexWorker = purpose === "worker" && target.type === "new" && isCodexKind(kind);
+        const current = this.#sourceCurrent(kind);
+        const checkLaunch = () => {
+          requireCurrent?.();
+          if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
+        };
+        if (codexWorker) checkLaunch();
         const isWorkerPurpose = purpose !== "user";
         let backend = this.#backends.find(b => b.kind === kind && b.isReady());
         if (!backend && (kind === "codex" || kind === "codexDesktop")) {
@@ -3851,19 +3859,71 @@ export class HostService {
         const beforeIds = new Set(this.#runtimesSnapshot().map(r => r.runtimeId));
         const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
         const effectiveSpawnMode = kind === "claude" ? "tui" : "headless";
-        const activateConfiguration = kind === AGY_KIND ? undefined : configuration;
-        const inFlightToken = isWorkerPurpose && target.type === "new" ? { beforeIds, cwd: target.cwd } : undefined;
+        let activateConfiguration = kind === AGY_KIND || (isCodexKind(kind) && !codexWorker) ? undefined : configuration;
+        const inFlightToken = isWorkerPurpose && !codexWorker && target.type === "new" ? { beforeIds, cwd: target.cwd } : undefined;
         if (isWorkerPurpose && target.type === "resume") {
           this.#botWorkerSessions.add(target.sessionId);
         }
-        if (inFlightToken) this.#inFlightBotWorkers.add(inFlightToken);
-        let act: { sessionId?: string };
+        let releaseProvider: (() => void) | undefined;
+        let act: { sessionId?: string; workerPermissionNotice?: string };
+        let requireRestrictedSandbox = codexWorker && scopedProject === true;
         let found: { runtimeId: string; sessionId: string | null } | undefined;
         try {
+          if (codexWorker) {
+            releaseProvider = await this.#providerGate.enter(providerGroup(kind));
+            checkLaunch();
+            if (!this.#backends.includes(backend) || !backend.isReady()) throw new AgentLaunchRevoked();
+            if (configuration?.permissions || savedCodexPermissionIds?.length) {
+              if (!backend.sessionConfiguration || !isAbsolute(target.cwd)) throw new BotError("Codex 子会话不支持启动权限设置");
+              const catalog = await backend.sessionConfiguration(target.cwd);
+              const permissions = { ...configuration?.permissions };
+              if (savedCodexPermissionIds?.length) {
+                // Use only the requested fields of this exact backend/provider/cwd preference.
+                // A worktree is not its parent repository. Never import models or catalog defaults.
+                const saved = await this.#sessionConfigurations.read(kind, target.cwd, catalog.binding);
+                for (const id of savedCodexPermissionIds) {
+                  const value = saved.values.permissions?.[id];
+                  if (value !== undefined) permissions[id] = value;
+                }
+              }
+              if (!validCodexWorkerPermissions(permissions, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
+              // Full access has no directory boundary. Never send it under a project
+              // fence, or to a backend whose current catalog does not admit it.
+              if (permissions.sandbox === "dangerFullAccess") {
+                if (permissions.network === "enabled") delete permissions.network;
+                const sandbox = catalog.permissions.find(entry => entry.id === "sandbox");
+                if (requireRestrictedSandbox || !sandbox || sandbox.disabledReason
+                  || !sandbox.options.some(option => option.value === "dangerFullAccess")) {
+                  requireRestrictedSandbox = true;
+                  delete permissions.sandbox;
+                }
+              }
+              if (configuration?.permissions || Object.keys(permissions).length) {
+                // A saved sandbox may have been resolved after a direct network selection.
+                // Apply sandbox before its network restriction, even on native update fallback.
+                const { sandbox, ...rest } = permissions;
+                activateConfiguration = { ...configuration, permissions: sandbox === undefined ? rest : { sandbox, ...rest } };
+              }
+              if (activateConfiguration) validateSessionConfiguration(catalog, activateConfiguration);
+              checkLaunch();
+            }
+          }
+          if (inFlightToken) this.#inFlightBotWorkers.add(inFlightToken);
           try {
             act = await backend.activate(
               activateTarget,
-              { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode, ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
+              { deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: effectiveSpawnMode,
+                ...(codexWorker ? {
+                  requireCurrent: checkLaunch,
+                  requireRestrictedSandbox,
+                  // Codex reports the exact ID before publishing the new runtime. Never claim a
+                  // concurrently opened ordinary session just because it has the same cwd.
+                  onCreated: async ({ sessionId }) => {
+                    checkLaunch();
+                    if (sessionId) this.#botWorkerSessions.add(sessionId);
+                  },
+                } : {}),
+                ...(activateConfiguration ? { configuration: activateConfiguration } : {}) },
             );
           } catch (firstErr) {
             if (kind === "hermes" || kind === OPENCODE_KIND) {
@@ -3883,7 +3943,15 @@ export class HostService {
           if (isWorkerPurpose && act.sessionId) {
             this.#botWorkerSessions.add(act.sessionId);
           }
-          found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" ? target.cwd : undefined);
+          // Never send the first turn to another concurrently launched thread in the same directory.
+          if (codexWorker && !act.sessionId) throw new BotError("Codex 未返回子会话身份，首句未发送");
+          found = await this.#waitForBotRuntime(beforeIds, act.sessionId, target.type === "new" && !codexWorker ? target.cwd : undefined);
+          if (codexWorker) {
+            checkLaunch();
+            if (found && (beforeIds.has(found.runtimeId) || !backend.ownsRuntime(found.runtimeId))) {
+              throw new BotError("Codex 子会话身份不匹配，首句未发送");
+            }
+          }
           if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
           if (isWorkerPurpose) {
             this.#botWorkerRuntimes.add(found.runtimeId);
@@ -3897,6 +3965,7 @@ export class HostService {
           this.#invalidateCatalog();
         } finally {
           if (inFlightToken) this.#inFlightBotWorkers.delete(inFlightToken);
+          releaseProvider?.();
         }
         if (kind === AGY_KIND && configuration) {
           if (configuration.model) {
@@ -3906,11 +3975,15 @@ export class HostService {
             backend.dispatchCommand(found.runtimeId, `bot:cfg:${randomUUID()}`, { type: "slash.execute", name: "thinking", args: configuration.thinking });
           }
         }
-        if (prompt && found.runtimeId) this.#botSendPrompt(found.runtimeId, prompt);
+        if (prompt && found.runtimeId) {
+          const accepted = this.#botSendPrompt(found.runtimeId, prompt);
+          if (codexWorker && !accepted) throw new BotError("Codex 子会话未接受首句");
+        }
         return {
           agentKind: kind,
           sessionId: found.sessionId ?? act.sessionId ?? null,
           runtimeId: found.runtimeId,
+          ...(act.workerPermissionNotice ? { workerPermissionNotice: act.workerPermissionNotice } : {}),
         };
       },
       ensureForemanOnline: async (botId) => this.#botBackend?.ensureBotOnline(botId) ?? null,
@@ -4073,6 +4146,7 @@ export class HostService {
       }
       if (message.type === "host.bot.configure") {
         const res = await manager.configure({
+          ...(message.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: message.codexWorkerPermissions }),
           ...(targetBotId ? { botId: targetBotId } : {}),
           expectedRevision: message.expectedRevision,
           ...(message.avatarColor !== undefined ? { avatarColor: message.avatarColor } : {}),
@@ -4089,7 +4163,7 @@ export class HostService {
           ...(message.modelId !== undefined ? { modelId: message.modelId } : {}),
           ...(message.thinkingLevel !== undefined ? { thinkingLevel: message.thinkingLevel } : {}),
           ...(message.projectDirs !== undefined ? { projectDirs: message.projectDirs } : {}),
-        });
+        }, { actor: "owner" });
         sendResult(res);
         return;
       }

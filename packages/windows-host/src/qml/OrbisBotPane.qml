@@ -43,6 +43,7 @@ Item {
     readonly property string liveAvatarId: snapshot.avatarId || "mochi"
     readonly property string liveHomeDir: snapshot.homeDir || ""
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
+    readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
     readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
     readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
     readonly property bool liveDocsReady: snapshot.soul !== undefined || snapshot.memory !== undefined
@@ -134,6 +135,16 @@ Item {
             payload[keys[i]] = patch[keys[i]]
         }
         controller.saveBot(payload)
+    }
+
+    function saveWorkerPermission(id, value) {
+        if (loadedBotId !== liveBotId || reading) return
+        const values = {}
+        for (const setting of workerPermissionSettings) {
+            const selected = setting.id === id ? value : setting.currentValue
+            if (selected) values[setting.id] = selected
+        }
+        savePatch({ codexWorkerPermissions: values })
     }
 
     function effectiveBotStatus(enabledFlag, st, runCnt, needCnt) {
@@ -1051,7 +1062,8 @@ Item {
                             readonly property bool needsYou: modelData.status === "needs_you"
                             readonly property bool isRunningItem: modelData.status === "running"
                             readonly property bool hasPrompt: Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
-                            readonly property bool hasSummary: Boolean(modelData.summary && String(modelData.summary).trim().length > 0)
+                            readonly property string itemSummary: String((isRunningItem && !isWatched && modelData.activitySummary) || modelData.summary || "")
+                            readonly property bool hasSummary: itemSummary.trim().length > 0
                             objectName: "botItem_" + (modelData.id || "")
                             Layout.fillWidth: true
                             implicitHeight: itemCol.implicitHeight + 28
@@ -1220,7 +1232,7 @@ Item {
 
                                 Label {
                                     visible: hasSummary && !hasPrompt
-                                    text: String(modelData.summary || "")
+                                    text: itemSummary
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.label
                                     wrapMode: Text.WordWrap
@@ -2666,6 +2678,63 @@ Item {
                 height: 1
                 color: Theme.hairline
                 opacity: 0.65
+            }
+
+            ColumnLayout {
+                objectName: "botCodexWorkerPermissions"
+                Layout.fillWidth: true
+                visible: root.workerPermissionSettings.length > 0
+                spacing: 8
+                Label {
+                    text: "Codex 子会话权限"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.Medium
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: "新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。"
+                    color: Theme.inkMuted
+                    font.pixelSize: Theme.caption
+                    wrapMode: Text.WordWrap
+                }
+                Repeater {
+                    model: root.workerPermissionSettings
+                    delegate: RowLayout {
+                        id: permissionRow
+                        required property var modelData
+                        Layout.fillWidth: true
+                        Label {
+                            Layout.fillWidth: true
+                            text: permissionRow.modelData.label
+                            color: Theme.ink
+                            font.pixelSize: Theme.caption
+                            wrapMode: Text.WordWrap
+                        }
+                        ComboBox {
+                            objectName: "botCodexPermission-" + permissionRow.modelData.id
+                            Layout.preferredWidth: 200
+                            Accessible.name: permissionRow.modelData.label
+                            enabled: !root.busyWrite && root.loadedRevision >= 0 && !permissionRow.modelData.disabledReason
+                            model: permissionRow.modelData.options
+                            textRole: "label"
+                            valueRole: "value"
+                            currentIndex: {
+                                const options = permissionRow.modelData.options
+                                for (let i = 0; i < options.length; ++i) {
+                                    if (options[i].value === permissionRow.modelData.currentValue) return i
+                                }
+                                return -1
+                            }
+                            ToolTip.visible: hovered && ToolTip.text.length > 0
+                            ToolTip.text: permissionRow.modelData.disabledReason || (currentIndex >= 0 ? model[currentIndex].description || "" : "")
+                            onActivated: function(index) {
+                                root.saveWorkerPermission(permissionRow.modelData.id, model[index].value)
+                            }
+                        }
+                    }
+                }
+                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.hairline; opacity: 0.65 }
             }
 
             RowLayout {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { BotStatus } from "@orbis/protocol";
-import { BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
 
@@ -52,6 +52,186 @@ afterEach(async () => {
 });
 
 describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
+  it("restricts worker presets to the owner, current revision and supported Codex modes", async () => {
+    const stateDir = await makeTempDir("orbis-bot-preset-");
+    let enabled = false;
+    const callbacks: BotHostCallbacks = {
+      availableAgents: () => ["claude"], dispatchableAgents: () => enabled ? ["codexDesktop"] : ["claude"],
+      listSessions: async () => [], activateSession: vi.fn(), sendPrompt: vi.fn(), runtimeStatus: () => "running",
+    };
+    const manager = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    manager.attachHost(callbacks);
+    const initial = await manager.read();
+    expect(initial.codexWorkerPermissionSettings).toBeUndefined();
+    const patch = { expectedRevision: initial.revision, codexWorkerPermissions: { sandbox: "workspaceWrite", network: "saved" } };
+    const owner = { actor: "owner" } as const;
+    expect((await manager.configure(patch, owner)).status).toBe("error");
+    enabled = true;
+    const settings = (await manager.read()).codexWorkerPermissionSettings!;
+    const options = settings.flatMap(setting => setting.options.map(option => option.value));
+    expect(options).not.toContain("never");
+    expect(options).toContain("dangerFullAccess");
+    expect(settings.find(s => s.id === "sandbox")?.currentValue).toBe("dangerFullAccess");
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: { sandbox: "dangerFullAccess" } }, { actor: "bot" })).status).toBe("error");
+    expect((await manager.configure(patch)).status).toBe("error");
+    expect((await manager.configure(patch, { actor: "bot" })).status).toBe("error");
+    expect((await manager.configure({ codexWorkerPermissions: patch.codexWorkerPermissions }, owner)).status).toBe("error");
+    for (const [id, value] of [["sandbox", "other"], ["approvals", "never"], ["network", "other"], ["writableRoots", "/"]] as const) {
+      expect((await manager.configure({ ...patch, codexWorkerPermissions: { [id]: value } }, owner)).status).toBe("error");
+    }
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: { sandbox: "dangerFullAccess", network: "restricted" } }, owner)).status).toBe("error");
+    expect((await manager.configure(patch, owner)).status).toBe("applied");
+    expect((await manager.configure({ ...patch, codexWorkerPermissions: {} }, owner)).status).toBe("conflict");
+    manager.dispose();
+    const restored = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    restored.attachHost(callbacks);
+    const snapshot = (await restored.configure({ name: "renamed" })).snapshot;
+    expect(snapshot.codexWorkerPermissionSettings).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "sandbox", currentValue: "workspaceWrite" }),
+      expect.objectContaining({ id: "network", currentValue: "saved" }),
+    ]));
+    const reset = await restored.configure({ expectedRevision: snapshot.revision, codexWorkerPermissions: {} }, owner);
+    expect(reset.status).toBe("applied");
+    expect(reset.snapshot.codexWorkerPermissionSettings?.every(s => s.currentValue === "")).toBe(true);
+    expect(callbacks.activateSession).not.toHaveBeenCalled();
+    restored.dispose();
+  });
+
+  it("distinguishes an absent legacy preset from explicit native settings after save and reload", async () => {
+    const state = await makeTempDir("orbis-bot-legacy-preset-");
+    const path = join(state, "orbis-bot.json");
+    const open = () => {
+      const manager = new BotManager(state, { modelResolver: makeFauxResolver().resolver });
+      manager.attachHost({ availableAgents: () => ["codex"], listSessions: async () => [], activateSession: vi.fn(),
+        sendPrompt: vi.fn(), runtimeStatus: () => "idle" });
+      return manager;
+    };
+    const sandbox = async (m: BotManager) => (await m.read()).codexWorkerPermissionSettings?.find(s => s.id === "sandbox")?.currentValue;
+    await writeFile(path, JSON.stringify({ version: 1, enabled: true, items: [] }));
+    let manager = open();
+    expect(await sandbox(manager)).toBe("dangerFullAccess");
+    expect((await manager.configure({ expectedRevision: (await manager.read()).revision, codexWorkerPermissions: {} }, { actor: "owner" })).status).toBe("applied");
+    manager.dispose();
+    manager = open();
+    expect(await sandbox(manager)).toBe("");
+    await manager.configure({ name: "keep native" });
+    manager.dispose();
+    expect(JSON.parse(await readFile(path, "utf8")).codexWorkerPermissions).toEqual({});
+    for (const [stored, expected] of [[{}, ""], [{ approvals: "on-request" }, ""], [{ sandbox: "saved" }, "saved"],
+      [{ sandbox: "readOnly" }, "readOnly"], [null, "readOnly"]] as const) {
+      await writeFile(path, JSON.stringify({ version: 2, enabled: true, items: [], codexWorkerPermissions: stored }));
+      manager = open();
+      expect(await sandbox(manager)).toBe(expected);
+      manager.dispose();
+    }
+  });
+
+  it("applies the native default to queued and collaboration writers but not reviewers or scoped projects", async () => {
+    const root = await makeTempDir("orbis-bot-default-workers-");
+    const repoPath = join(root, "repo");
+    await initGitRepo(repoPath);
+    const worktreeRoot = join(repoPath, "trees");
+    for (const branch of ["writer", "review"]) await mkdir(join(worktreeRoot, branch), { recursive: true });
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex", "codexDesktop"], listSessions: async () => [],
+      activateSession: async request => {
+        const n = launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: `sess-${n}`, runtimeId: `rt-${n}` };
+      }, sendPrompt: vi.fn(), runtimeStatus: () => "running" });
+    await manager.configure({ worktreeRoot });
+    const dispatch = async (title: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "codex", prompt: title, afterIds })]),
+        fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: title });
+    };
+    await dispatch("direct");
+    const first = (await manager.read()).items[0]!;
+    await dispatch("queue", [first.id]);
+    expect(launches).toHaveLength(1);
+    faux.setResponses([fauxAssistantMessage([fauxText("ok")])]);
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: first.id, outcome: "succeeded", summary: "ok" } });
+    expect(launches.map(l => l.configuration)).toEqual(Array(2).fill({ permissions: { sandbox: "dangerFullAccess" } }));
+    await manager.orchestrateCollaboration({ groupId: "cg-default", title: "test", mode: "graph", repoPath, nodes: [
+      { nodeId: "writer", branch: "writer", title: "write", agentKind: "codexDesktop", role: "implementer", prompt: "write" },
+      { nodeId: "review", branch: "review", title: "review", agentKind: "codex", role: "reviewer", prompt: "review" },
+    ] });
+    expect(launches.slice(2).map(l => [l.target.agentKind, l.configuration?.permissions])).toEqual(expect.arrayContaining([
+      ["codexDesktop", { sandbox: "dangerFullAccess" }], ["codex", { sandbox: "readOnly" }],
+    ]));
+    const scoped = await manager.configure({ projectDirs: [repoPath] });
+    const sandbox = scoped.snapshot.codexWorkerPermissionSettings?.find(s => s.id === "sandbox");
+    expect(sandbox?.options.find(o => o.value === sandbox.currentValue)?.label).toContain("不启用");
+    await dispatch("scoped");
+    expect(launches[4]?.scopedProject).toBe(true);
+    expect(launches[4]?.configuration?.permissions?.sandbox).toBeUndefined();
+    manager.dispose();
+  });
+
+  it("resolves queued workers and collaboration nodes at launch, without trusting tool permissions or escaped paths", async () => {
+    const root = await makeTempDir("orbis-bot-preset-queue-");
+    const repoPath = join(root, "repo");
+    const worktreeRoot = join(repoPath, "worktrees");
+    for (const branch of ["writer", "review"]) await mkdir(join(worktreeRoot, branch), { recursive: true });
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex", "codexDesktop", "claude"], listSessions: async () => [
+      { agentKind: "codex", runtimeId: "codex:external", sessionId: "external", cwd: repoPath, title: "external", status: "running" },
+    ],
+      activateSession: async request => {
+        const n = launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: `sess-${n}`, runtimeId: `rt-${n}` };
+      }, sendPrompt: vi.fn(), runtimeStatus: () => "running" });
+    const setPreset = async (sandbox: string) => {
+      const result = await manager.configure({ expectedRevision: (await manager.read()).revision, worktreeRoot,
+        projectDirs: [repoPath], codexWorkerPermissions: { sandbox, approvals: "untrusted" } }, { actor: "owner" });
+      expect(result.status).toBe("applied");
+    };
+    await setPreset("readOnly");
+    const dispatch = async (title: string, path: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: path, agentKind: "codex", prompt: title, afterIds,
+        configuration: { permissions: { sandbox: "dangerFullAccess", approvals: "never" } } })]), fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: title });
+    };
+    await dispatch("first", repoPath);
+    expect(launches[0]?.configuration).toEqual({ permissions: { sandbox: "readOnly", approvals: "untrusted" } });
+    const first = (await manager.read()).items[0]!;
+    await dispatch("second", repoPath, [first.id]);
+    expect(launches).toHaveLength(1);
+    await setPreset("workspaceWrite");
+    expect(() => launches[0]?.requireCurrent?.()).toThrow("权限或项目范围已变更");
+    faux.setResponses([fauxAssistantMessage([fauxText("ok")])]);
+    await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: first.id, outcome: "succeeded", summary: "ok" } });
+    expect(launches[1]?.configuration).toEqual({ permissions: { sandbox: "workspaceWrite", approvals: "untrusted" } });
+    await manager.orchestrateCollaboration({ groupId: "cg-perms", title: "test", mode: "graph", repoPath, nodes: [
+      { nodeId: "writer", branch: "writer", title: "write", agentKind: "codexDesktop", role: "implementer", prompt: "write" },
+      { nodeId: "review", branch: "review", title: "review", agentKind: "codex", role: "reviewer", prompt: "review" },
+    ] });
+    expect(launches.slice(2)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ target: expect.objectContaining({ agentKind: "codexDesktop" }), configuration: { permissions: { sandbox: "workspaceWrite", approvals: "untrusted" } } }),
+      expect.objectContaining({ target: expect.objectContaining({ agentKind: "codex" }), configuration: { permissions: { sandbox: "readOnly", approvals: "untrusted" } } }),
+    ]));
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    const link = join(repoPath, "alias");
+    await symlink(outside, link, "junction");
+    await dispatch("escape", link);
+    expect(launches).toHaveLength(4);
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("watch_session", { runtimeId: "codex:external" })]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: "watch" });
+    expect((await manager.read()).items.some(item => item.runtimeId === "codex:external")).toBe(true);
+    expect(launches).toHaveLength(4);
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+      title: "other", repoPath, agentKind: "claude", prompt: "other",
+    })]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: "other" });
+    expect(launches[4]?.target.agentKind).toBe("claude");
+    expect(launches[4]?.configuration).toBeUndefined();
+    manager.dispose();
+  });
+
   it("migrates legacy v1 ledgers & guides, materializes worker-only bin/orbis-bot, and enforces revision conflicts", async () => {
     const stateDir = await makeTempDir("orbis-bot-v2-mig-");
     const homeDir = join(stateDir, "bot", "home");

@@ -1547,14 +1547,14 @@ internal class HostConnection(
             updateState { it.copy(botBusy = false, botError = L10n.tr("唤醒 Bot 超时，请重试")) }
         }
     }
-    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) {
+    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         botPendingReqId = reqId
         updateState { it.copy(botBusy = true, botError = null) }
-        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId))) {
+        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions))) {
             if (botPendingReqId == reqId) botPendingReqId = null
             updateState { it.copy(botBusy = false) }
             return

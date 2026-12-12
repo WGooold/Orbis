@@ -2385,6 +2385,23 @@ internal fun OrbisBotSettingsSheet(
     var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var memoryText by rememberSaveable { mutableStateOf("") }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
+    var workerPermissions by remember(state.hostId, snap?.botId, snap?.revision, snap?.codexWorkerPermissionSettings) {
+        mutableStateOf(snap?.codexWorkerPermissions.orEmpty())
+    }
+    var editingPermissions by remember(state.hostId, snap?.botId, snap?.revision) { mutableStateOf(false) }
+    val permissionSettings = snap?.codexWorkerPermissionSettings.orEmpty()
+    if (editingPermissions && permissionSettings.isNotEmpty()) {
+        SessionControlDialog(L10n.tr("Codex 子会话权限"), { editingPermissions = false }) {
+            var category by remember { mutableStateOf<String?>(null) }
+            var proposed by remember { mutableStateOf(workerPermissions) }
+            PermissionSettingChoices(permissionSettings, category, proposed, snap?.codexWorkerPermissions.orEmpty(),
+                enabled = state.e2eReady && !state.botBusy, modifier = Modifier.weight(1f), onCategory = { category = it },
+                onSelect = { id, value -> proposed = proposed + (id to value) })
+            NeumorphTextButton(L10n.tr("确认"), filled = true, dismissOnClick = false,
+                onClick = sheetCloseAction { workerPermissions = proposed; editingPermissions = false },
+                modifier = Modifier.fillMaxWidth().padding(16.dp))
+        }
+    }
     var autoTidyUp by rememberSaveable { mutableStateOf(true) }
     var lookAroundEnabled by rememberSaveable { mutableStateOf(false) }
     var loadedBotId by rememberSaveable { mutableStateOf("") }
@@ -2534,6 +2551,20 @@ internal fun OrbisBotSettingsSheet(
 
 
 
+                if (permissionSettings.isNotEmpty()) {
+                    val summary = permissionSettings.mapNotNull { setting ->
+                        setting.options.find { it.value.isNotEmpty() && it.value == workerPermissions[setting.id] }?.let {
+                            "${L10n.hostText(setting.label)}: ${L10n.hostText(it.label)}"
+                        }
+                    }.joinToString(" · ").ifEmpty { L10n.hostText("跟随原生默认") }
+                    NeumorphTextButton(L10n.tr("Codex 子会话权限"), { editingPermissions = true },
+                        enabled = state.e2eReady && !state.botBusy, dismissOnClick = false,
+                        modifier = Modifier.fillMaxWidth().testTag("orbis-bot-codex-permissions"))
+                    Text(summary, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
+                    Text(L10n.tr("新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。"),
+                        style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                }
+
                 NeumorphSurface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(24.dp),
@@ -2661,6 +2692,9 @@ internal fun OrbisBotSettingsSheet(
                                 soul = soulText,
                                 mem = memoryText,
                                 allowApprovalDelegation = allowApprovalDelegation,
+                                codexWorkerPermissions = workerPermissions.takeIf { values ->
+                                    permissionSettings.isNotEmpty() && values != it.codexWorkerPermissions
+                                },
                                 autoTidyUp = autoTidyUp,
                                 lookAroundEnabled = lookAroundEnabled,
                                 avatarId = selectedAvatarId,

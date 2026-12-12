@@ -30,6 +30,8 @@ import { AgentEnablementController, AgentEnablementStore } from "./agent-enablem
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
+import type { CodexAppServer } from "./codex-daemon.js";
+import { CodexRuntime } from "./codex-runtime.js";
 import { ExtensionManager } from "./extension-manager.js";
 import { HostService } from "./host-service.js";
 
@@ -393,6 +395,193 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.ok).toBe(true);
     expect(closeRes.terminatedCount).toBe(1);
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
+  });
+
+  it.each(["codex", "codexDesktop"] as const)("confirms the default, owner choices and forced limits before the first %s worker turn", async kind => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-permissions-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    const attach = vi.spyOn(bot, "attachHost");
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, { version: 1, devices: [{ deviceId: "dev-1",
+      devicePub: toBase64Url(generateX25519KeyPair().publicRaw), pskRoot: toBase64Url(psk),
+      label: "Phone", createdAt: 1, revoked: false }] });
+
+    const starts: Record<string, unknown>[] = [];
+    const turns: Record<string, unknown>[] = [];
+    let provider = "fixture";
+    let refuse = false;
+    let reuseId = false;
+    let requirements: unknown = null;
+    let nativeMode: "normal" | "narrow" | "unknown" | "reject" | "forcedFull" = "normal";
+    const native = new Map<string, Record<string, unknown>>();
+    const request = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
+      if (method === "config/read") return { config: { model: "model-a", model_provider: provider } };
+      if (method === "configRequirements/read") {
+        if (requirements === undefined) throw new Error("unknown method");
+        return { requirements };
+      }
+      if (method === "thread/start") {
+        starts.push(params);
+        if (reuseId) return { thread: { id: "worker-1", cwd: params.cwd, turns: [] }, ...native.get("worker-1") };
+        const id = `worker-${starts.length}`;
+        if (nativeMode === "reject") throw new Error("managed sandbox refusal");
+        if (nativeMode === "unknown") return { thread: { id, cwd: params.cwd, turns: [] } };
+        // Explicit workspace-write exercises delayed native settings confirmation below.
+        const full = nativeMode === "forcedFull" || (nativeMode === "normal" && params.sandbox === "danger-full-access");
+        const settings = { model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
+          sandboxPolicy: full ? { type: "dangerFullAccess" } : { type: "readOnly", networkAccess: false } };
+        native.set(id, settings);
+        return { thread: { id, cwd: params.cwd, turns: [] }, ...settings };
+      }
+      const threadId = String(params.threadId);
+      if (method === "thread/settings/update") {
+        if (refuse) throw new Error("managed refusal");
+        const confirmed = { ...native.get(threadId), ...params };
+        // An accepted update RPC is not confirmation: the first turn must wait for the event.
+        setTimeout(() => {
+          native.set(threadId, confirmed);
+          server.onNotification?.("thread/settings/updated", { threadId, threadSettings: confirmed });
+        }, 10);
+        return {};
+      }
+      if (method === "turn/start") {
+        turns.push({ ...native.get(threadId), ...params });
+        return { turn: { id: `turn-${threadId}` } };
+      }
+      return { data: [] };
+    });
+    const server = { mode: kind === "codexDesktop" ? "desktop" : "owned", request, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: false, lan: false, reconnect: false, botManager: bot,
+      ...(kind === "codexDesktop" ? { codexDesktopRuntime: runtime } : { codexRuntime: runtime }) });
+    await activeHost.start();
+    const phone = new MemoryPhone("dev-1", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor(m => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await phone.waitFor(m => m.type === "device.ready" && Array.isArray(m.deviceFeatures) && m.deviceFeatures.includes(HOST_FEATURE_BOT));
+    const location = { agentKind: kind, cwd };
+    phone.send({ type: "session.configuration.read", requestId: "read", ...location });
+    const config = await phone.waitFor(m => m.requestId === "read");
+    expect(config.type).toBe("session.configuration.result");
+    phone.send({ type: "session.configuration.save", requestId: "save", ...location, revision: config.revision, binding: config.binding,
+      values: { model: "model-a", permissions: { sandbox: "workspaceWrite", network: "enabled" } } });
+    expect(await phone.waitFor(m => m.requestId === "save")).toMatchObject({ type: "session.configuration.result" });
+    const dispatch = async (title: string) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: kind, prompt: title })]),
+        fauxAssistantMessage([fauxText("ok")])]);
+      await bot.open({ prompt: title });
+    };
+    await dispatch("default");
+    await vi.waitFor(() => expect(turns).toHaveLength(1));
+    expect(starts[0]?.sandbox).toBe("danger-full-access");
+    expect(starts[0]).not.toHaveProperty("approvalsReviewer");
+    expect(starts[0]).not.toHaveProperty("approvalPolicy");
+    expect(starts[0]?.config).not.toHaveProperty("sandbox_workspace_write");
+    expect(turns[0]).toMatchObject({ threadId: "worker-1", sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "untrusted" });
+
+    phone.send({ type: "host.bot.configure", requestId: "preset", expectedRevision: (await bot.read()).revision,
+      codexWorkerPermissions: { sandbox: "saved", network: "restricted", approvals: "on-request", "approval-reviewer": "user" } });
+    const preset = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => m.requestId === "preset"));
+    expect(preset).toMatchObject({ type: "host.bot.result", status: "applied" });
+    await dispatch("configured");
+    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    expect(starts[1]).toMatchObject({ cwd, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user",
+      config: { sandbox_workspace_write: { network_access: false } } });
+    expect(starts[1]).not.toHaveProperty("model");
+    expect(turns[1]).toMatchObject({ threadId: "worker-2", sandboxPolicy: { type: "workspaceWrite", networkAccess: false }, approvalPolicy: "on-request" });
+    const callbacks = attach.mock.calls[0]![0]!;
+    const launch = (dir: string) => callbacks.activateSession({ target: { type: "new", agentKind: kind, cwd: dir }, purpose: "worker",
+      prompt: "test", savedCodexPermissionIds: ["sandbox"] });
+    await launch(stateDir);
+    expect(starts[2]).not.toHaveProperty("sandbox");
+    provider = "other";
+    await launch(cwd);
+    expect(starts[3]).not.toHaveProperty("sandbox");
+    provider = "fixture";
+    await vi.waitFor(() => expect(turns).toHaveLength(4));
+    refuse = true;
+    await expect(launch(cwd)).rejects.toThrow("managed refusal");
+    expect(starts).toHaveLength(5);
+    refuse = false;
+    reuseId = true;
+    await expect(launch(cwd)).rejects.toThrow("新子会话");
+    expect(native.get("worker-1")).toMatchObject({ sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "untrusted" });
+    reuseId = false;
+    // Following a saved preference still cannot suppress approvals.
+    phone.send({ type: "session.configuration.read", requestId: "reread", ...location });
+    const latest = await phone.waitFor(m => m.requestId === "reread");
+    phone.send({ type: "session.configuration.save", requestId: "ordinary", ...location,
+      revision: latest.revision, binding: latest.binding, values: { permissions: { approvals: "never" } } });
+    expect(await phone.waitFor(m => m.requestId === "ordinary")).toMatchObject({ type: "session.configuration.result" });
+    await expect(callbacks.activateSession({ target: { type: "new", agentKind: kind, cwd }, purpose: "worker",
+      prompt: "test", savedCodexPermissionIds: ["approvals"] })).rejects.toThrow("不适用于 Codex 子会话");
+    const catalog = await runtime.sessionConfiguration(cwd);
+    vi.spyOn(runtime, "sessionConfiguration").mockResolvedValueOnce({ ...catalog,
+      permissions: catalog.permissions.map(entry => ({ ...entry, disabledReason: "managed" })) });
+    await expect(callbacks.activateSession({ target: { type: "new", agentKind: kind, cwd }, purpose: "worker",
+      prompt: "test", configuration: { permissions: { sandbox: "workspaceWrite" } } })).rejects.toThrow("权限选项不可用");
+    expect(starts).toHaveLength(6);
+    expect(turns).toHaveLength(4);
+
+    const choose = async (id: string, codexWorkerPermissions: Record<string, string>) => {
+      phone.send({ type: "host.bot.configure", requestId: id, expectedRevision: (await bot.read()).revision, codexWorkerPermissions });
+      expect(await phone.waitFor(m => m.requestId === id)).toMatchObject({ type: "host.bot.result", status: "applied" });
+    };
+    await choose("native", {});
+    await dispatch("inherit");
+    await vi.waitFor(() => expect(turns).toHaveLength(5));
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
+    await choose("lower", { sandbox: "readOnly" });
+    await dispatch("read-only");
+    await vi.waitFor(() => expect(turns).toHaveLength(6));
+    expect(starts.at(-1)?.sandbox).toBe("read-only");
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
+    await choose("full", { sandbox: "dangerFullAccess" });
+    const updates = () => request.mock.calls.filter(([method]) => method === "thread/settings/update").length;
+    const priorUpdates = updates();
+    requirements = { allowedSandboxModes: ["read-only"] };
+    await dispatch("managed");
+    await vi.waitFor(() => expect(turns).toHaveLength(7));
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
+    expect((await bot.read()).items[0]?.activitySummary).toContain("实际只读");
+    const full = (scopedProject = false) => callbacks.activateSession({ target: { type: "new", agentKind: kind, cwd },
+      purpose: "worker", prompt: "test", scopedProject, configuration: { permissions: { sandbox: "dangerFullAccess" } } });
+    requirements = null;
+    expect((await full(true)).workerPermissionNotice).toContain("实际只读");
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    vi.spyOn(runtime, "sessionConfiguration").mockResolvedValueOnce({ ...catalog,
+      permissions: catalog.permissions.filter(entry => entry.id !== "sandbox") });
+    expect((await full()).workerPermissionNotice).toContain("实际只读");
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    nativeMode = "narrow";
+    expect((await full()).workerPermissionNotice).toContain("实际只读");
+    expect(starts.at(-1)?.sandbox).toBe("danger-full-access");
+    await vi.waitFor(() => expect(turns).toHaveLength(10));
+    expect(turns.slice(-3).every(t => (t.sandboxPolicy as { type: string }).type === "readOnly")).toBe(true);
+    requirements = undefined;
+    expect((await full()).workerPermissionNotice).toContain("实际只读");
+    expect(starts.at(-1)).not.toHaveProperty("sandbox");
+    await vi.waitFor(() => expect(turns).toHaveLength(11));
+    requirements = null;
+    nativeMode = "forcedFull";
+    await expect(full(true)).rejects.toThrow("首句未发送");
+    nativeMode = "unknown";
+    await expect(full()).rejects.toThrow("首句未发送");
+    nativeMode = "reject";
+    await expect(full()).rejects.toThrow("managed sandbox refusal");
+    expect(updates()).toBe(priorUpdates);
+    expect(starts).toHaveLength(16);
+    expect(turns).toHaveLength(11);
   });
 
   it("streams in-process Pi Core E2EE turns via BotForemanBackend with dynamic system prompt, tool summaries, and idempotent replay", async () => {

@@ -529,6 +529,21 @@ class HostBotTest {
     }
 
     @Test
+    fun workerPermissionsAreOptionalOpaqueAndExplicitlyResettable() {
+        val raw = Json.parseToJsonElement("""{"revision":1,"enabled":true,"name":"bot","homeDir":"/tmp","status":"idle","items":[]}""").jsonObject
+        assertTrue(parseHostBotSnapshot(raw)!!.codexWorkerPermissionSettings.isEmpty())
+        val settings = Json.parseToJsonElement("""[{"id":"sandbox","label":"Files","currentValue":"saved","options":[{"value":"saved","label":"Saved"},{"value":"","label":"Default"}]}]""")
+        val snap = parseHostBotSnapshot(JsonObject(raw + ("codexWorkerPermissionSettings" to settings)))!!
+        assertEquals(mapOf("sandbox" to "saved"), snap.codexWorkerPermissions)
+        fun patch(values: Map<String, String>?) = buildHostBotConfigurePayload(1, 1, "worker", codexWorkerPermissions = values)["codexWorkerPermissions"]
+        assertNull(patch(null))
+        assertEquals(buildJsonObject {}, patch(mapOf("sandbox" to "")))
+        assertEquals(buildJsonObject { put("sandbox", "dangerFullAccess") }, patch(mapOf("sandbox" to "dangerFullAccess", "approvals" to "")))
+        assertEquals(buildJsonObject { put("sandbox", "readOnly") }, patch(mapOf("sandbox" to "readOnly")))
+        assertEquals(buildJsonObject { put("sandbox", "saved") }, patch(mapOf("sandbox" to "saved", "network" to "")))
+    }
+
+    @Test
     fun parsesPiCoreAvailableModelsAndSerializesAutoFollowModelResetAsNull() {
         val snapWire = Json.parseToJsonElement(
             """

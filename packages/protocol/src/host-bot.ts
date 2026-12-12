@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AgentKindSchema } from "./agent-kind.js";
+import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } from "./session-configuration.js";
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
@@ -346,6 +347,8 @@ export const HostBotSnapshotSchema = z.strictObject({
   modelLabel: z.string().max(160).nullable().optional(),
   modelReady: z.boolean().optional(),
   availableModels: z.array(BotModelOptionSchema).max(128).optional(),
+  /** Missing on older Hosts and when neither Codex source is launchable. */
+  codexWorkerPermissionSettings: SessionConfigurationCatalogSchema.shape.permissions.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   deskDigest: BotDeskDigestSchema.nullable().optional(),
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
@@ -394,8 +397,14 @@ export const HostBotOpenSchema = z.strictObject({
 });
 export type HostBotOpen = z.infer<typeof HostBotOpenSchema>;
 
+/** Omission retains the Bot preset. An absent stored preset requests full access; {} explicitly follows native settings. Only the owner settings path accepts it. */
+export const BotCodexPermissionsSchema = SessionConfigurationValuesSchema.shape.permissions.unwrap()
+  .refine(values => Object.keys(values).length <= 4 && Object.keys(values).every(id =>
+    ["sandbox", "network", "approvals", "approval-reviewer"].includes(id)), "Unknown Codex worker permission");
+
 export const HostBotConfigureSchema = z.strictObject({
   type: z.literal("host.bot.configure"),
+  codexWorkerPermissions: BotCodexPermissionsSchema.optional(),
   requestId: RequestIdSchema,
   botId: BotIdSchema.optional(),
   expectedRevision: BotRevisionSchema,

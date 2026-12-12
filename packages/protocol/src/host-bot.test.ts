@@ -10,6 +10,16 @@ import {
 } from "./index.js";
 
 describe("host-bot protocol (ADR-0107 v2)", () => {
+  it("accepts Codex worker presets and reset only on configuration requests", () => {
+    const request = { type: "host.bot.configure", requestId: "cfg", protocolVersion: PROTOCOL_VERSION, expectedRevision: 1 };
+    const codexWorkerPermissions = { sandbox: "workspaceWrite", approvals: "saved" };
+    for (const patch of [codexWorkerPermissions, {}]) {
+      expect(DeviceE2ePayloadSchema.safeParse({ ...request, codexWorkerPermissions: patch }).success).toBe(true);
+    }
+    expect(DeviceE2ePayloadSchema.safeParse({ ...request, codexWorkerPermissions: { roots: "/" } }).success).toBe(false);
+    expect(DeviceE2ePayloadSchema.safeParse({ type: "host.bot.open", requestId: "open", protocolVersion: PROTOCOL_VERSION, codexWorkerPermissions }).success).toBe(false);
+  });
+
   it("exposes host.bot.v2 capability constant and validates all v2 device requests", () => {
     expect(HOST_FEATURE_BOT).toBe("host.bot.v2");
     expect(ORBIS_BOT_RUNTIME_ID).toBe("orbis-bot");

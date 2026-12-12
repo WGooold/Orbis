@@ -9,6 +9,7 @@ import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSe
 import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
+  BotCodexPermissionsSchema,
   AgentKindSchema,
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
@@ -2829,6 +2830,7 @@ export class DesktopRuntime {
 
   async saveBot(input: Record<string, unknown>) {
     const res = await this.#bot.configure({
+      ...(input.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: BotCodexPermissionsSchema.parse(input.codexWorkerPermissions) }),
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
@@ -2847,7 +2849,7 @@ export class DesktopRuntime {
         : {}),
       ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
-    });
+    }, { actor: "owner" });
     if (
       res.status === "applied" &&
       (input.name !== undefined || input.avatarId !== undefined || input.enabled !== undefined || input.projectDirs !== undefined)

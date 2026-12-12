@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
+  BotCodexPermissionsSchema,
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   botSkillTargetId,
@@ -25,6 +26,8 @@ import {
   type HostBotSnapshot,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
+import { isCodexKind } from "./codex-history-catalog.js";
+import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import {
   BOT_BUILTIN_SKILLS,
@@ -141,6 +144,7 @@ type PersistedBotLedger = {
   sessionId: string | null;
   runtimeId: string | null;
   items: BotDispatchItem[];
+  codexWorkerPermissions?: Record<string, string>;
   modelId?: string | null;
   thinkingLevel?: BotThinkingLevel;
   settledRecords?: BotSettledRecord[];
@@ -266,7 +270,10 @@ export type BotHostCallbacks = {
     purpose?: "worker" | "user";
     prompt?: string;
     configuration?: SessionConfigurationValues;
-  }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string }>;
+    savedCodexPermissionIds?: readonly string[];
+    scopedProject?: boolean;
+    requireCurrent?: () => void;
+  }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string }>;
   sendPrompt: (params: {
     runtimeId: string;
     agentKind: AgentKind;
@@ -1145,8 +1152,14 @@ export class BotManager {
       if (rawRuntimeId !== canonicalId || rawSessionId !== canonicalId) {
         needsMigrationSave = true;
       }
+      const workerPermissions = BotCodexPermissionsSchema.safeParse(raw.codexWorkerPermissions);
       this.#ledgerCache = {
         version: 2,
+        // Old ledgers without the field use the new default. Malformed or unreadable
+        // settings must never be interpreted as permission to use full access.
+        ...(raw.codexWorkerPermissions === undefined ? {} : {
+          codexWorkerPermissions: workerPermissions.success ? workerPermissions.data : { sandbox: "readOnly" },
+        }),
         revision:
           typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0
             ? raw.revision
@@ -1198,9 +1211,10 @@ export class BotManager {
           () => undefined,
         );
       }
-    } catch {
+    } catch (error) {
       this.#ledgerCache = {
         version: 2,
+        ...((error as NodeJS.ErrnoException).code === "ENOENT" ? {} : { codexWorkerPermissions: { sandbox: "readOnly" } }),
         revision: 0,
         enabled: true,
         allowApprovalDelegation: false,
@@ -2081,6 +2095,7 @@ export class BotManager {
       ok: true,
       status: "running",
       itemId: item.id,
+      ...(item.activitySummary ? { message: item.activitySummary } : {}),
       agentKind: item.agentKind,
       cwd: item.cwd,
       branch: item.branch,
@@ -2754,6 +2769,8 @@ export class BotManager {
       lastLookAroundAt: internal.lastLookAroundAt,
       name: ledger.name,
       availableAgents,
+      ...(availableAgents.some(isCodexKind)
+        ? { codexWorkerPermissionSettings: codexWorkerPermissionSettings(ledger.codexWorkerPermissions, boundDirs.length > 0) } : {}),
       homeDir: this.#homeDir,
       worktreeRoot: ledger.worktreeRoot,
       sessionId: canonicalTarget,
@@ -2791,6 +2808,7 @@ export class BotManager {
   async configure(
     patch: {
       expectedRevision?: number;
+      codexWorkerPermissions?: Record<string, string>;
       enabled?: boolean;
       allowApprovalDelegation?: boolean;
       autoTidyUp?: boolean;
@@ -2806,10 +2824,18 @@ export class BotManager {
       modelId?: string | null;
       thinkingLevel?: BotThinkingLevel;
     },
-    _options?: { actor?: "owner" | "bot" },
+    options?: { actor?: "owner" | "bot" },
   ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
-    void _options;
     const ledger = await this.#loadLedger();
+    const permissions = patch.codexWorkerPermissions;
+    if (permissions !== undefined && (options?.actor !== "owner" || patch.expectedRevision === undefined
+      || !BotCodexPermissionsSchema.safeParse(permissions).success || !validCodexWorkerPermissions(permissions, true)
+      || !(this.#callbacks?.dispatchableAgents?.() ?? this.#callbacks?.availableAgents() ?? []).some(isCodexKind))) {
+      return { status: "error", message: "请在 Bot 设置中选择可用的 Codex 子会话权限", snapshot: await this.read() };
+    }
+    if (permissions?.sandbox === "dangerFullAccess" && permissions.network && permissions.network !== "enabled") {
+      return { status: "error", message: "完全访问包含联网。请先改选工作区可写、只读或跟随原生默认，再单独设置网络。", snapshot: await this.read() };
+    }
     if (patch.expectedRevision !== undefined && patch.expectedRevision !== ledger.revision) {
       return { status: "conflict", message: "Bot 配置已在其他端更新", snapshot: await this.read() };
     }
@@ -2918,6 +2944,17 @@ export class BotManager {
       changed = true;
     }
 
+    if (permissions !== undefined) {
+      // The host may have accepted another settings save while loading the home files.
+      if (patch.expectedRevision !== ledger.revision) {
+        return { status: "conflict", message: "Bot 配置已在其他端更新", snapshot: await this.read() };
+      }
+      const prior = ledger.codexWorkerPermissions;
+      if (prior === undefined || Object.keys(prior).length !== Object.keys(permissions).length || Object.entries(permissions).some(([id, v]) => prior[id] !== v)) {
+        ledger.codexWorkerPermissions = { ...permissions };
+        changed = true;
+      }
+    }
     if (!changed) return { status: "unchanged", snapshot: await this.read() };
 
     ledger.revision += 1;
@@ -3046,6 +3083,26 @@ export class BotManager {
     return { status: "applied", activated, snapshot };
   }
 
+  // A previously queued/linked path or a symlink must not extend an owner's preset
+  // beyond the current project. A sibling worktree must actually belong to this repo.
+  async #checkWorkerPermissionScope(ledger: PersistedBotLedger, repoPath: string, cwd: string): Promise<void> {
+    const dirs = ledger.projectDirs ?? [];
+    const repo = await realpath(repoPath);
+    const target = await realpath(cwd);
+    const inside = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
+    const bound = (path: string) => dirs.some(dir => inside(path, this.#canonicalPrimaryPath(dir)));
+    if (!isAbsolute(repoPath) || !isAbsolute(cwd) || (dirs.length && !bound(repo))
+      || this.#isInsideBotHome(repo) || this.#isInsideBotHome(target)) {
+      throw new BotError("Codex 子会话目录不在当前项目范围内");
+    }
+    if (target === repo || bound(target)) return;
+    const worktrees = this.#canonicalPrimaryPath(ledger.worktreeRoot || join(dirname(repoPath), "worktrees"));
+    const common = async (dir: string) => realpath((await execFileAsync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 2_000 })).stdout.trim());
+    if (!inside(target, worktrees) || await common(repo) !== await common(target)) {
+      throw new BotError("Codex 子会话工作树不属于当前项目");
+    }
+  }
+
   async #launchWorkerItem(
     ledger: PersistedBotLedger,
     internal: PersistedBotInternalState,
@@ -3058,6 +3115,7 @@ export class BotManager {
       inheritCwd: string | null;
       agentKind: AgentKind;
       configuration?: SessionConfigurationValues;
+      readOnly?: boolean;
       keepOpen: boolean;
       noEnvelope: boolean;
       prompt: string;
@@ -3070,7 +3128,10 @@ export class BotManager {
 
     let targetCwd = spec.inheritCwd ?? spec.repoPath;
     if (!spec.inheritCwd && spec.branch) {
-      const wtRoot = spec.worktreeRoot || ledger.worktreeRoot || join(dirname(spec.repoPath), "worktrees");
+      const codex = isCodexKind(spec.agentKind);
+      if (codex) await this.#checkWorkerPermissionScope(ledger, spec.repoPath, spec.repoPath);
+      // A queued worktree root can be stale after a change to the owner's project settings.
+      const wtRoot = (!codex && spec.worktreeRoot) || ledger.worktreeRoot || join(dirname(spec.repoPath), "worktrees");
       targetCwd = await ensureGitWorktree(spec.repoPath, wtRoot, spec.branch);
     }
     const workerToken = randomBytes(6).toString("hex");
@@ -3087,11 +3148,47 @@ export class BotManager {
           prompt: spec.prompt,
         });
 
+    // Resolve at launch, not at enqueue time. Neither the foreman nor a persisted queue
+    // entry is an authority for Codex worker permissions. Keep unrelated launch options.
+    let configuration = spec.configuration;
+    const savedCodexPermissionIds: string[] = [];
+    let requireCurrent: (() => void) | undefined;
+    if (isCodexKind(spec.agentKind)) {
+      const { model, thinking } = configuration ?? {};
+      configuration = model === undefined && thinking === undefined ? undefined
+        : { ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }) };
+      const stored = ledger.codexWorkerPermissions;
+      const preset: Record<string, string> = stored ?? DEFAULT_CODEX_WORKER_PERMISSIONS;
+      if (!validCodexWorkerPermissions(preset, true)) throw new BotError("Codex 子会话权限预设已失效，请重新选择");
+      const permissions: Record<string, string> = {};
+      for (const [id, value] of Object.entries(preset)) {
+        if (spec.readOnly && id === "sandbox") continue;
+        if (value === SAVED_CODEX_PERMISSION) savedCodexPermissionIds.push(id);
+        else permissions[id] = value;
+      }
+      if (spec.readOnly) permissions.sandbox = "readOnly";
+      // A project fence (ADR-0111) cannot coexist with unrestricted filesystem access.
+      if (ledger.projectDirs?.length && permissions.sandbox === "dangerFullAccess") delete permissions.sandbox;
+      if (Object.keys(permissions).length) configuration = { ...configuration, permissions };
+      const dirs = ledger.projectDirs;
+      const root = ledger.worktreeRoot;
+      const resolvedCwd = await realpath(targetCwd);
+      requireCurrent = () => {
+        if (this.#disposed || ledger.codexWorkerPermissions !== stored || dirs !== ledger.projectDirs
+          || root !== ledger.worktreeRoot || realpathSync(targetCwd) !== resolvedCwd) {
+          throw new BotError("Bot 权限或项目范围已变更，请重新派发");
+        }
+      };
+      await this.#checkWorkerPermissionScope(ledger, spec.repoPath, targetCwd);
+      requireCurrent();
+    }
     const activated = await cb.activateSession({
       target: { type: "new", agentKind: spec.agentKind, cwd: targetCwd },
       purpose: "worker",
       prompt: deliveredPrompt,
-      ...(spec.configuration ? { configuration: spec.configuration } : {}),
+      ...(configuration ? { configuration } : {}),
+      ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
+      ...(requireCurrent ? { requireCurrent, scopedProject: !!ledger.projectDirs?.length } : {}),
     });
 
     const now = Date.now();
@@ -3104,6 +3201,7 @@ export class BotManager {
       agentKind: activated.agentKind,
       sessionId: activated.sessionId,
       runtimeId: activated.runtimeId,
+      ...(activated.workerPermissionNotice ? { activitySummary: activated.workerPermissionNotice } : {}),
       status: "running",
       summary: null,
       pendingPrompt: null,
@@ -4559,6 +4657,7 @@ export class BotManager {
         worktreeRoot: ledger.worktreeRoot,
         inheritCwd,
         agentKind: node.agentKind,
+        readOnly: isReadOnlyReviewer,
         keepOpen: false,
         noEnvelope: false,
         prompt,
@@ -4569,6 +4668,7 @@ export class BotManager {
 
       node.itemId = item.id;
       node.cwd = item.cwd;
+      if (item.activitySummary) node.activitySummary = item.activitySummary;
       node.branch = item.branch;
       node.updatedAt = Date.now();
       return true;

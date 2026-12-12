@@ -2094,6 +2094,9 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @State private var allowDelegation = false
+    @State private var workerPermissions: [String: String] = [:]
+    @State private var proposedPermissions: [String: String] = [:]
+    @State private var editingPermissions = false
     @State private var soulText: String = ""
     @State private var selectedAvatarId: String = "mochi"
     @State private var editedProjectDirs: [String] = []
@@ -2167,6 +2170,27 @@ struct OrbisBotSettingsSheet: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("orbis-bot-open-direct-sessions")
 
+                    if let snap, !snap.codexWorkerPermissionSettings.isEmpty {
+                        Button {
+                            proposedPermissions = workerPermissions
+                            editingPermissions = true
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack {
+                                    Text(L10n.tr("Codex 子会话权限")).font(.orbisBody(.semibold))
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                }
+                                Text(workerPermissionSummary(snap)).font(.orbisLabel())
+                                Text(L10n.tr("新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。"))
+                                    .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                            }
+                            .padding(14).frame(minHeight: 56).neuSurface(inset: false, radius: 14, intensity: 0.4)
+                        }
+                        .buttonStyle(.plain).disabled(store.botBusy || store.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-codex-permissions")
+                    }
+
                     Toggle(isOn: $allowDelegation) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr("允许自动审批低风险权限"))
@@ -2212,14 +2236,16 @@ struct OrbisBotSettingsSheet: View {
                         .accessibilityIdentifier("orbis-bot-reset")
 
                         Button {
-                            guard let rev = snap?.revision else { return }
+                            guard let snap, loadedBotId == snap.botId, loadedRevision == snap.revision else { return }
+                            let rev = snap.revision
                             pendingSaveFromRevision = rev
                             store.configureHostBot(
                                 expectedRevision: rev,
                                 soul: soulText,
                                 allowApprovalDelegation: allowDelegation,
                                 avatarId: selectedAvatarId,
-                                projectDirs: editedProjectDirs
+                                projectDirs: editedProjectDirs,
+                                codexWorkerPermissions: !snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions ? workerPermissions : nil
                             )
                         } label: {
                             Text(L10n.tr("保存")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
@@ -2236,6 +2262,19 @@ struct OrbisBotSettingsSheet: View {
         .background(palette.base.ignoresSafeArea())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-settings-sheet")
+        .orbisBottomSheet(isPresented: $editingPermissions) {
+            VStack {
+                Text(L10n.tr("Codex 子会话权限")).font(.orbisTitle()).padding()
+                OrbisPermissionChoices(settings: snap?.codexWorkerPermissionSettings ?? [], values: proposedPermissions,
+                    currentValues: snap?.codexWorkerPermissions ?? [:], enabled: !store.botBusy && store.connection == .secured) { id, value in
+                    proposedPermissions[id] = value
+                }
+                Button(L10n.tr("确认")) {
+                    workerPermissions = proposedPermissions
+                    editingPermissions = false
+                }.frame(minHeight: 48)
+            }.orbisSheet([.large])
+        }
         .confirmationDialog(L10n.tr("删除 Bot"), isPresented: $confirmDeleteOpen, titleVisibility: .visible) {
             Button(L10n.tr("确认删除"), role: .destructive) {
                 if let id = snap?.botId { store.deleteHostBot(id) }
@@ -2252,6 +2291,10 @@ struct OrbisBotSettingsSheet: View {
         } message: {
             Text(L10n.tr("将创建一个新的 Bot 对话。"))
         }
+        .onChange(of: snap?.codexWorkerPermissionSettings) { _, _ in
+            editingPermissions = false
+            workerPermissions = snap?.codexWorkerPermissions ?? [:]
+        }
         .onAppear { syncDraft(snap) }
         .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
             if let cur = store.botSnapshot, cur.botId == loadedBotId, let savedFrom = pendingSaveFromRevision, cur.revision > savedFrom {
@@ -2263,12 +2306,22 @@ struct OrbisBotSettingsSheet: View {
         }
     }
 
+    private func workerPermissionSummary(_ snap: HostBotSnapshotUi) -> String {
+        let selected = snap.codexWorkerPermissionSettings.compactMap { setting -> String? in
+            guard let option = setting.options.first(where: { !$0.value.isEmpty && $0.value == workerPermissions[setting.id] }) else { return nil }
+            return L10n.hostText(setting.label) + ": " + L10n.hostText(option.label)
+        }
+        return selected.isEmpty ? L10n.hostText("跟随原生默认") : selected.joined(separator: " · ")
+    }
+
     private func syncDraft(_ snap: HostBotSnapshotUi?) {
         guard let snap, (snap.botId != loadedBotId || snap.revision != loadedRevision) else { return }
         pendingSaveFromRevision = nil
         loadedBotId = snap.botId
         loadedRevision = snap.revision
         allowDelegation = snap.allowApprovalDelegation
+        editingPermissions = false
+        workerPermissions = snap.codexWorkerPermissions
         soulText = snap.soul
         selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
         editedProjectDirs = snap.projectDirs
