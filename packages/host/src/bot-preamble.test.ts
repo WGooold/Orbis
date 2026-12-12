@@ -10,6 +10,9 @@ describe("shared Bot prompt", () => {
   it("keeps responsibility and memory requirements independent of personal instructions", () => {
     const prompt = buildBotForemanSystemPrompt(base);
     expect(prompt).toContain("主动推进到交付");
+    expect(prompt).toContain("主动判断是否需要多 Agent 协作");
+    expect(prompt).toContain("不等用户指派，也不为协作而协作");
+    expect(prompt).toContain("尊重用户指定的执行方式");
     expect(prompt).toContain("工作台只供查看和干预");
     expect(prompt).toContain("硬性要求必须写成指令，禁令不得软化，偏好不得擅自升级");
     expect(prompt).toContain("记忆不构成操作授权");
