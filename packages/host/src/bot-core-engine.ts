@@ -1,24 +1,30 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import type {
   Agent,
   AgentEvent,
   AgentMessage,
   AgentTool,
-  JsonlSessionMetadata,
-  Session,
-  ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
+import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { Api, ImageContent, Model, Models } from "@earendil-works/pi-ai";
 import type { BotThinkingLevel } from "@orbis/protocol";
 import type { BotModelResolution, BotModelResolver } from "./bot-model-resolver.js";
+import { BotSessionStore } from "./bot-session-store.js";
+
+// Match Pi's session default, then let the actual stream model constrain it.
+// A temporary fallback provider must not overwrite the user's preference.
+export function botThinkingState(model: Model<Api> | null, preferred: BotThinkingLevel = "medium") {
+  return {
+    supportedThinkingLevels: model ? getSupportedThinkingLevels(model) : [],
+    thinkingLevel: model ? clampThinkingLevel(model, preferred) : "off" as const,
+  };
+}
 
 export type BotCoreStreamEvent =
   | { type: "turn_start" }
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
-  | { type: "tool_start"; toolName: string; toolCallId: string }
-  | { type: "tool_end"; toolName: string; toolCallId: string; isError: boolean }
+  | { type: "tool_start"; toolName: string; toolCallId: string; args?: Record<string, unknown> }
+  | { type: "tool_end"; toolName: string; toolCallId: string; isError: boolean; resultText?: string }
   | { type: "turn_end"; text: string; outcome: "completed" | "aborted" | "error"; errorMessage?: string };
 
 export interface BotCoreTranscriptMessage {
@@ -41,19 +47,19 @@ export interface BotCoreEngineOptions {
 
 /**
  * ADR-0107: In-process Pi Core foreman runtime powered by @earendil-works/pi-agent-core `Agent`
- * + `JsonlSessionRepo` + `@earendil-works/pi-ai` `Models`.
+ * + Orbis Bot session storage + `@earendil-works/pi-ai` `Models`.
  * Lazy-loaded on first foreman prompt/followUp so 0-Token Live Workbench & approvals incur zero LLM boot cost.
  */
 export class BotCoreEngine {
   private readonly options: BotCoreEngineOptions;
   private agent: Agent | null = null;
-  private session: Session<JsonlSessionMetadata> | null = null;
+  private session: BotSessionStore | null = null;
   private models: Models | null = null;
   private activeModel: Model<Api> | null = null;
   private sessionId: string | null = null;
   private activeModelLabel: string | null = null;
   private activeModelReady = false;
-  private thinkingLevel: BotThinkingLevel;
+  private preferredThinkingLevel: BotThinkingLevel | undefined;
   private initPromise: Promise<BotModelResolution> | null = null;
   private unsubscribeEvents: (() => void) | null = null;
   private readonly listeners = new Set<(event: BotCoreStreamEvent) => void>();
@@ -65,7 +71,7 @@ export class BotCoreEngine {
 
   constructor(options: BotCoreEngineOptions) {
     this.options = options;
-    this.thinkingLevel = options.thinkingLevel ?? "medium";
+    this.preferredThinkingLevel = options.thinkingLevel;
   }
 
   subscribe(listener: (event: BotCoreStreamEvent) => void): () => void {
@@ -103,11 +109,11 @@ export class BotCoreEngine {
     };
   }
 
-  getModelState(): { modelReady: boolean; modelLabel: string | null; thinkingLevel: BotThinkingLevel } {
+  getModelState() {
     return {
       modelReady: this.activeModelReady,
       modelLabel: this.activeModelLabel,
-      thinkingLevel: this.thinkingLevel,
+      ...botThinkingState(this.activeModel, this.preferredThinkingLevel),
     };
   }
 
@@ -116,13 +122,11 @@ export class BotCoreEngine {
     return this.options.preferredModelId?.();
   }
 
-  async probeModel(preferredModelId?: string | null): Promise<BotModelResolution> {
+  // Preview the same provider that prompt() would use, without changing a live Agent.
+  async resolveModel(preferredModelId?: string | null, resetProvider = false): Promise<BotModelResolution> {
     const effectivePref = this.effectivePreferredModelId(preferredModelId);
-    if (preferredModelId !== undefined) {
-      this.authFailedProviders.clear();
-    }
     let resolved = await this.options.modelResolver.resolve(effectivePref);
-    if (resolved.ready && !effectivePref && this.authFailedProviders.has(resolved.provider)) {
+    if (resolved.ready && !resetProvider && !effectivePref && this.authFailedProviders.has(resolved.provider)) {
       const candidates = await this.options.modelResolver.listCandidates();
       const fallback = candidates.find((c) => !this.authFailedProviders.has(c.provider));
       if (fallback) {
@@ -136,12 +140,19 @@ export class BotCoreEngine {
         };
       }
     }
+    return resolved;
+  }
+
+  async probeModel(preferredModelId?: string | null): Promise<BotModelResolution> {
+    if (preferredModelId !== undefined) this.authFailedProviders.clear();
+    const resolved = await this.resolveModel(preferredModelId);
     this.activeModelReady = resolved.ready;
     this.activeModelLabel = resolved.modelLabel;
     this.activeModel = resolved.ready ? resolved.model : null;
     if (resolved.ready && this.agent) {
       this.models = resolved.models;
       this.agent.state.model = resolved.model;
+      this.agent.state.thinkingLevel = this.getModelState().thinkingLevel;
     } else if (!resolved.ready) {
       this.models = null;
     }
@@ -158,21 +169,10 @@ export class BotCoreEngine {
       return this.extractTranscriptMessages(this.agent.state.messages);
     }
     try {
-      const exists = await fs.stat(this.options.sessionsRoot).then((s) => s.isDirectory(), () => false);
-      if (!exists) return [];
-      const piCore = await import("@earendil-works/pi-agent-core/node");
-      const env = new piCore.NodeExecutionEnv({ cwd: this.options.cwd });
-      const repo = new piCore.JsonlSessionRepo({
-        fs: env,
-        sessionsRoot: path.resolve(this.options.sessionsRoot),
-      });
-      const existing = await repo.list({ cwd: this.options.cwd });
-      const latest = existing.sort((a, b) => b.modifiedAt - a.modifiedAt)[0];
+      const latest = await BotSessionStore.latest(this.options.sessionsRoot, this.options.cwd);
       if (!latest) return [];
-      this.sessionId ??= latest.id;
-      const session = await repo.open(latest);
-      const rawMessages = await this.loadRestoredMessages(session);
-      return this.extractTranscriptMessages(rawMessages);
+      this.sessionId ??= latest.session.id;
+      return this.extractTranscriptMessages(latest.messages);
     } catch {
       return [];
     }
@@ -196,67 +196,43 @@ export class BotCoreEngine {
     }
 
     this.initPromise = (async () => {
-      const resolved = await this.options.modelResolver.resolve(this.effectivePreferredModelId(preferredModelId));
-      this.activeModelReady = resolved.ready;
-      this.activeModelLabel = resolved.modelLabel;
-      this.activeModel = resolved.ready ? resolved.model : null;
+      const resolved = await this.probeModel(preferredModelId);
       if (!resolved.ready) {
         return resolved;
       }
 
-      await fs.mkdir(this.options.sessionsRoot, { recursive: true });
-      const piCore = await import("@earendil-works/pi-agent-core/node");
-      const env = new piCore.NodeExecutionEnv({ cwd: this.options.cwd });
-      const repo = new piCore.JsonlSessionRepo({
-        fs: env,
-        sessionsRoot: path.resolve(this.options.sessionsRoot),
-      });
-
-      let session: Session<JsonlSessionMetadata>;
-      if (this.forceNewSessionNextInit) {
-        this.forceNewSessionNextInit = false;
-        session = await repo.create({ cwd: this.options.cwd, metadata: { role: "orbis-bot-foreman" } });
-      } else {
-        const existing = await repo.list({ cwd: this.options.cwd });
-        const sessionMeta: JsonlSessionMetadata | undefined = existing.sort((a, b) => b.modifiedAt - a.modifiedAt)[0];
-        session = sessionMeta
-          ? await repo.open(sessionMeta)
-          : await repo.create({ cwd: this.options.cwd, metadata: { role: "orbis-bot-foreman" } });
-      }
+      const { Agent } = await import("@earendil-works/pi-agent-core");
+      const { sessionsRoot, cwd } = this.options;
+      const latest = this.forceNewSessionNextInit ? undefined : await BotSessionStore.latest(sessionsRoot, cwd);
+      const session = latest?.session ?? await BotSessionStore.create(sessionsRoot, cwd);
+      this.forceNewSessionNextInit = false;
 
       this.unsubscribeEvents?.();
       this.unsubscribeEvents = null;
       this.session = session;
-      this.sessionId = (await session.getMetadata()).id;
+      this.sessionId = session.id;
       this.models = resolved.models;
 
-      const initialPrompt = await this.options.buildSystemPrompt();
-      const restoredMessages = await this.loadRestoredMessages(session);
-
-      const agent = new piCore.Agent({
+      const agent = new Agent({
         sessionId: this.sessionId,
         streamFn: (model, context, streamOptions) => {
           const activeModels = this.models ?? resolved.models;
           return activeModels.streamSimple(model, context, streamOptions);
         },
         initialState: {
-          systemPrompt: initialPrompt,
           model: resolved.model,
-          thinkingLevel: this.thinkingLevel as ThinkingLevel,
+          thinkingLevel: this.getModelState().thinkingLevel,
           tools: this.options.tools,
-          messages: restoredMessages,
+          messages: latest?.messages ?? [],
         },
-        prepareNextTurnWithContext: async (turnContext) => {
-          const latestPrompt = await this.options.buildSystemPrompt();
-          if (this.agent) {
-            this.agent.state.systemPrompt = latestPrompt;
-          }
-          return {
-            context: {
-              ...turnContext.context,
-              systemPrompt: latestPrompt,
-            },
-          };
+        // Pi 1.x derives its read-only system prompt from the transcript. Refresh only the
+        // request copy, including after a tool changes skills, retaining Pi's tool declarations.
+        transformContext: async (messages) => {
+          const content = await this.options.buildSystemPrompt();
+          const first = messages[0];
+          return first?.role === "system"
+            ? [{ ...first, content }, ...messages.slice(1)]
+            : [{ role: "system", content, timestamp: 0 }, ...messages];
         },
       });
 
@@ -293,7 +269,6 @@ export class BotCoreEngine {
     this.abortRequested = false;
     this.emit({ type: "turn_start" });
     try {
-      this.agent.state.systemPrompt = await this.options.buildSystemPrompt();
       await this.agent.prompt(text, images);
 
       let newMessages = this.agent.state.messages.slice(beforeCount);
@@ -386,9 +361,9 @@ export class BotCoreEngine {
   }
 
   async setThinkingLevel(level: BotThinkingLevel): Promise<void> {
-    this.thinkingLevel = level;
+    this.preferredThinkingLevel = level;
     if (this.agent) {
-      this.agent.state.thinkingLevel = level as ThinkingLevel;
+      this.agent.state.thinkingLevel = this.getModelState().thinkingLevel;
     }
   }
 
@@ -398,6 +373,7 @@ export class BotCoreEngine {
     this.activeModelLabel = typeof model.name === "string" && model.name.trim() ? model.name.trim() : model.id;
     if (this.agent) {
       this.agent.state.model = model;
+      this.agent.state.thinkingLevel = this.getModelState().thinkingLevel;
     }
   }
 
@@ -427,21 +403,6 @@ export class BotCoreEngine {
       content: text,
       timestamp: Date.now(),
     };
-  }
-
-  private async loadRestoredMessages(session: Session<JsonlSessionMetadata>): Promise<AgentMessage[]> {
-    try {
-      const entries = await session.findEntries();
-      const restored: AgentMessage[] = [];
-      for (const entry of entries) {
-        if (entry.type === "message" && "message" in entry) {
-          restored.push((entry as { message: AgentMessage }).message);
-        }
-      }
-      return restored;
-    } catch {
-      return [];
-    }
   }
 
   private extractTranscriptMessages(messages: readonly AgentMessage[]): BotCoreTranscriptMessage[] {
@@ -476,12 +437,10 @@ export class BotCoreEngine {
 
   private async persistMessages(messages: readonly AgentMessage[]): Promise<void> {
     if (!this.session || messages.length === 0) return;
-    for (const msg of messages) {
-      try {
-        await this.session.appendMessage(msg);
-      } catch {
-        // Best-effort durable transcript persistence; live turn result remains intact.
-      }
+    try {
+      await this.session.append(messages);
+    } catch {
+      // Best-effort durable transcript persistence; live turn result remains intact.
     }
   }
 
@@ -495,16 +454,37 @@ export class BotCoreEngine {
           this.emit({ type: "thinking_delta", delta: sub.delta });
         }
       } else if (ev.type === "tool_execution_start") {
-        this.emit({ type: "tool_start", toolName: ev.toolName, toolCallId: ev.toolCallId });
+        const rawArgs = (ev as { args?: unknown }).args;
+        const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : undefined;
+        this.emit({ type: "tool_start", toolName: ev.toolName, toolCallId: ev.toolCallId, ...(args ? { args } : {}) });
       } else if (ev.type === "tool_execution_end") {
+        const resultText = this.extractToolResultText((ev as { result?: unknown }).result);
         this.emit({
           type: "tool_end",
           toolName: ev.toolName,
           toolCallId: ev.toolCallId,
           isError: Boolean(ev.isError),
+          ...(resultText ? { resultText } : {}),
         });
       }
     });
+  }
+
+  private extractToolResultText(result: unknown): string | undefined {
+    if (typeof result === "string") return result.trim() || undefined;
+    if (!result || typeof result !== "object") return undefined;
+    const content = (result as { content?: unknown }).content;
+    if (Array.isArray(content)) {
+      const parts: string[] = [];
+      for (const block of content) {
+        if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+          const text = (block as { text?: unknown }).text;
+          if (typeof text === "string" && text.trim()) parts.push(text.trim());
+        }
+      }
+      if (parts.length > 0) return parts.join("\n");
+    }
+    return undefined;
   }
 
   private extractLastAssistantText(messages: readonly AgentMessage[]): string {

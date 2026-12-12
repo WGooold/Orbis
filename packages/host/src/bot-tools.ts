@@ -1,4 +1,4 @@
-import type { HarnessTool } from "@earendil-works/pi-agent-core";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind, BotCollabJoinMode, BotCollabMode, BotCollabRole } from "@orbis/protocol";
 import Type from "typebox";
 
@@ -131,12 +131,12 @@ function makeTool<TArgs>(
   parameters: ReturnType<typeof Type.Object>,
   handler: (args: TArgs) => Promise<unknown>,
   replay: "safe" | "never" = "never",
-): HarnessTool {
+): AgentTool {
   return {
     name,
     label,
     description,
-    parameters: parameters as unknown as HarnessTool["parameters"],
+    parameters,
     replay,
     async execute(_toolCallId: string, params: unknown) {
       const result = await handler((params ?? {}) as TArgs);
@@ -206,9 +206,9 @@ const CollabNodeToolFields = {
 };
 
 /**
- * Creates the full ADR-0107 / ADR-0110 typed foreman HarnessTool registry for Pi Core AgentHarness.
+ * Creates the full ADR-0107 / ADR-0110 typed foreman AgentTool registry for Pi Core Agent.
  */
-export function createBotForemanTools(cb: BotForemanToolCallbacks): HarnessTool[] {
+export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] {
   return [
     makeTool(
       "list_workspaces",

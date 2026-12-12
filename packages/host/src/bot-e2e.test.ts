@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
   DeviceHandshake,
@@ -707,7 +707,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     let stepAfterInstallSystemPrompt = "";
     faux.setResponses([
       (context) => {
-        turn1InitialSystemPrompt = context.systemPrompt ?? "";
+        turn1InitialSystemPrompt = getCurrentSystemPrompt(context.messages);
         return fauxAssistantMessage([
           fauxToolCall("read_skill", { skill: "skill-creator" }),
           fauxToolCall("read_skill", { skill: "skill-creator", file: "references/skill-spec.md" }),
@@ -728,7 +728,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         }),
       ]),
       (context) => {
-        stepAfterInstallSystemPrompt = context.systemPrompt ?? "";
+        stepAfterInstallSystemPrompt = getCurrentSystemPrompt(context.messages);
         return fauxAssistantMessage([fauxText("已按内置 skill-creator 规范创建并启用专属技能 pr-gate。")]);
       },
     ]);

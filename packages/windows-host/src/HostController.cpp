@@ -859,6 +859,13 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         else if (event == "agentEnablement") { applyAgentEnablement(line.value("snapshot").toObject(), true); }
         else if (event == "agentExtensions") { applyAgentExtensions(line.value("snapshot").toObject()); }
         else if (event == "hostBot") { applyHostBot(line.value("snapshot").toObject()); }
+        else if (event == "botChanged") {
+            // Provider updates carry the default bot. A pinned or secondary bot
+            // needs its own refreshed model and level set, not the default's.
+            const auto snapshot = line.value("snapshot").toObject();
+            if (snapshot.value("botId").toString("default") == m_selectedBotId) applyHostBot(snapshot);
+            else loadBot(m_selectedBotId);
+        }
         else if (event == "status") {
             const auto projected = projectedStatus ? *projectedStatus : HostBridgeOutput::projectStatus(line);
             m_devices = projected.devices;
@@ -2250,6 +2257,10 @@ void HostController::selectBot(const QString &botId) {
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
+            optimistic.remove(QStringLiteral("supportedThinkingLevels"));
+            optimistic.remove(QStringLiteral("modelId"));
+            optimistic.insert(QStringLiteral("modelLabel"), matchedSummary.value(QStringLiteral("modelLabel")));
+            optimistic.insert(QStringLiteral("thinkingLevel"), matchedSummary.value(QStringLiteral("thinkingLevel")));
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
         }

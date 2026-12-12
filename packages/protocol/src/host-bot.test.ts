@@ -58,7 +58,7 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
       requestId: "req-3",
       expectedRevision: 1,
       modelId: "claude-sonnet-4-5",
-      thinkingLevel: "medium",
+      thinkingLevel: "max",
       soul: "遵守 worktree 隔离",
     }).success).toBe(true);
     expect(DeviceE2ePayloadSchema.safeParse({
@@ -108,7 +108,8 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
       needsYouCount: 1,
       modelLabel: "Claude Sonnet 4.5",
       modelReady: true,
-      thinkingLevel: "medium",
+      thinkingLevel: "max",
+      supportedThinkingLevels: ["minimal", "high", "xhigh", "max"],
       deskDigest: {
         generatedAt: 300,
         gitReady: true,

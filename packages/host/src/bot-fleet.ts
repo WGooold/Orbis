@@ -359,26 +359,28 @@ export class BotFleetManager {
       avatarId,
       ...(initialSoul ? { initialSoul } : {}),
     });
+    // Do not register a partially configured bot when the requested model rejects a level.
+    const configured = await manager.configure({
+      name: requestedName,
+      avatarColor,
+      avatarId,
+      ...(initialSoul ? { soul: initialSoul } : {}),
+      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
+      allowApprovalDelegation:
+        input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
+      ...(projectDirs.length > 0 ? { projectDirs } : {}),
+    }, { defaultThinkingLevel: tpl?.defaultThinkingLevel ?? "medium" });
+    if (configured.status === "error") {
+      manager.dispose();
+      return { ...configured, snapshot: await this.read(ORBIS_DEFAULT_BOT_ID) };
+    }
     if (this.#callbacks) {
       manager.attachHost(this.#wrapCallbacks(botId, this.#callbacks));
     }
     this.#managers.set(botId, manager);
     this.#registry.bots.push({ id: botId, createdAt: Date.now(), avatarColor, avatarId });
     await writeAtomicJson(this.#registryPath, this.#registry);
-
-    await manager.ensureHome();
-    await manager.configure({
-      name: requestedName,
-      avatarColor,
-      avatarId,
-      ...(initialSoul ? { soul: initialSoul } : {}),
-      ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
-      thinkingLevel: input.thinkingLevel ?? tpl?.defaultThinkingLevel ?? "medium",
-      allowApprovalDelegation:
-        input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
-      ...(projectDirs.length > 0 ? { projectDirs } : {}),
-    });
-
     await this.#callbacks?.ensureForemanOnline?.(botId).catch(() => null);
     const snapshot = await this.read(botId);
     this.#emit(snapshot);

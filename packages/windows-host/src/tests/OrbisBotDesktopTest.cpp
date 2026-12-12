@@ -234,9 +234,26 @@ private slots:
         auto *delegationBtn = findVisualItem(settingsPopupContent, "toggleBotDelegationBtn");
         auto *lookAroundBtn = findVisualItem(settingsPopupContent, "toggleBotLookAroundBtn");
         auto *openDirBtn = findVisualItem(settingsPopupContent, "openBotDirBtn");
-        auto *thinkingMedBtn = findVisualItem(settingsPopupContent, "botThinkingBtn_medium");
         auto *closeBotSettingsBtn = findVisualItem(settingsPopupContent, "closeBotSettingsBtn");
-        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && thinkingMedBtn && thinkingMedBtn->isVisible() && closeBotSettingsBtn);
+        QVERIFY(delegationBtn && delegationBtn->isVisible() && lookAroundBtn && lookAroundBtn->isVisible() && openDirBtn && closeBotSettingsBtn);
+        const auto original = QJsonObject::fromVariantMap(controller.hostBot());
+        auto modelSnapshot = original;
+        modelSnapshot["modelReady"] = true;
+        modelSnapshot["supportedThinkingLevels"] = QJsonArray{"minimal", "high", "xhigh", "max"};
+        modelSnapshot["thinkingLevel"] = "max";
+        controller.applyHostBot(modelSnapshot);
+        QTRY_VERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_max"));
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_max")->property("selected").toBool());
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_minimal")->isVisible());
+        QVERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_xhigh")->isVisible());
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_medium"));
+        modelSnapshot["supportedThinkingLevels"] = QJsonArray{"off"};
+        modelSnapshot["thinkingLevel"] = "off";
+        controller.applyHostBot(modelSnapshot);
+        QTRY_VERIFY(findVisualItem(settingsPopupContent, "botThinkingBtn_off"));
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_off")->isEnabled());
+        QVERIFY(!findVisualItem(settingsPopupContent, "botThinkingBtn_max"));
+        controller.applyHostBot(original);
         if (!shotDir.isEmpty()) {
             QDir().mkpath(shotDir);
             QTest::qWait(120);

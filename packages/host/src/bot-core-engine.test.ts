@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BotCoreEngine } from "./bot-core-engine.js";
 import { BotHistoryService, type BotHistorySessionRecord } from "./bot-history.js";
@@ -135,7 +135,53 @@ describe("ADR-0107 Phase 1 core modules (BotModelResolver, BotHistoryService, Bo
     expect(read.messages[1]!.text).toContain("12px");
   });
 
-  it("runs in-process Pi Core AgentHarness end-to-end with faux provider & typed foreman tools", async () => {
+  it.each(["\n", "", '\n{"kind":"entry",'])("continues a Pi 0.84 v4 log with tail %j, then resets cleanly", async (tail) => {
+    const cwd = await makeTempDir("orbis-bot-pi-upgrade-");
+    const sessionsRoot = path.join(cwd, "sessions");
+    const directory = path.join(sessionsRoot, `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+    await fs.mkdir(directory, { recursive: true });
+    const file = path.join(directory, "old.jsonl");
+    const prefix = [
+      { kind: "header", version: 4, id: "old", createdAt: 1, cwd, metadata: { role: "orbis-bot-foreman" } },
+      { kind: "entry", lane: "main", type: "message", id: "one", parentId: null, seq: 1, timestamp: 2,
+        message: { role: "user", content: "旧消息", timestamp: 2 } },
+    ].map((row) => JSON.stringify(row)).join("\n");
+    await fs.writeFile(file, prefix + tail);
+    const models = createModels();
+    const faux = fauxProvider({ provider: "test", models: [{ id: "model" }] });
+    models.setProvider(faux.provider);
+    const makeEngine = () => new BotCoreEngine({
+      sessionsRoot, cwd, modelResolver: new BotModelResolver({ modelsFactory: () => models }),
+      tools: [], buildSystemPrompt: () => "current instructions",
+    });
+    const engine = makeEngine();
+    expect(await engine.readPersistedTranscript()).toMatchObject([{ role: "user", text: "旧消息" }]);
+    expect(await fs.readFile(file, "utf8")).toBe(prefix + tail);
+    faux.setResponses([(ctx) => {
+      expect(getCurrentSystemPrompt(ctx.messages)).toBe("current instructions");
+      expect(ctx.messages[1]).toMatchObject({ role: "user", content: "旧消息" });
+      return fauxAssistantMessage("continued");
+    }, fauxAssistantMessage("new")]);
+    expect((await engine.prompt("continue")).text).toBe("continued");
+    expect(engine.getSessionId()).toBe("old");
+    await engine.close();
+    const saved = await fs.readFile(file, "utf8");
+    expect(saved.startsWith(prefix + "\n")).toBe(true);
+    expect(saved).not.toContain("current instructions");
+    const rows = saved.trimEnd().split("\n").map((line) => JSON.parse(line));
+    expect(rows[2]).toMatchObject({ seq: 2, parentId: "one" });
+    expect(rows[3]).toMatchObject({ seq: 3, parentId: rows[2].id });
+    const resumed = makeEngine();
+    expect((await resumed.readPersistedTranscript()).map((m) => m.text)).toEqual(["旧消息", "continue", "continued"]);
+    await resumed.resetSession();
+    expect(await resumed.readPersistedTranscript()).toEqual([]);
+    expect((await resumed.prompt("start fresh")).text).toBe("new");
+    expect(resumed.getSessionId()).not.toBe("old");
+    expect(await fs.readFile(file, "utf8")).toBe(saved);
+    await resumed.close();
+  });
+
+  it("runs in-process Pi Core Agent end-to-end with faux provider & typed foreman tools", async () => {
     const tmp = await makeTempDir("orbis-bot-core-");
     const faux = fauxProvider({
       provider: "faux-orbis",

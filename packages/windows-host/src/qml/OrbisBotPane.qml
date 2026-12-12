@@ -49,7 +49,8 @@ Item {
     readonly property string liveModelId: snapshot.modelId ? String(snapshot.modelId) : ""
     readonly property string liveModelLabel: snapshot.modelLabel ? String(snapshot.modelLabel) : ""
     readonly property bool liveModelReady: snapshot.modelReady !== false
-    readonly property string liveThinkingLevel: snapshot.thinkingLevel ? String(snapshot.thinkingLevel) : "medium"
+    readonly property string liveThinkingLevel: snapshot.thinkingLevel || ""
+    readonly property var supportedThinkingLevels: liveModelReady ? (snapshot.supportedThinkingLevels || []) : []
     readonly property var availableModels: snapshot.availableModels || []
 
     property string loadedBotId: ""
@@ -144,9 +145,8 @@ Item {
     }
 
     function thinkingLabel(level) {
-        if (level === "low") return "敏捷"
-        if (level === "high") return "深入"
-        return "均衡"
+        const labels = { off: "关闭", minimal: "极简", low: "敏捷", medium: "均衡", high: "深入", xhigh: "超深", max: "最大" }
+        return labels[level] || level
     }
 
     function heroModelSummary() {
@@ -164,7 +164,7 @@ Item {
             }
             if (!base) base = liveModelLabel || liveModelId
         }
-        return base + " · " + thinkingLabel(liveThinkingLevel)
+        return liveThinkingLevel ? base + " · " + thinkingLabel(liveThinkingLevel) : base
     }
 
     function currentModelSummary() {
@@ -2609,9 +2609,10 @@ Item {
                     }
                 }
 
-                RowLayout {
+                ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 10
+                    visible: root.supportedThinkingLevels.length > 0
+                    spacing: 6
 
                     Label {
                         text: "思考深度"
@@ -2620,26 +2621,24 @@ Item {
                         font.weight: Font.Medium
                     }
 
-                    Item { Layout.fillWidth: true }
-
-                    RowLayout {
+                    Flow {
+                        Layout.fillWidth: true
                         spacing: 6
                         Repeater {
-                            model: [
-                                { id: "low", label: "敏捷" },
-                                { id: "medium", label: "均衡" },
-                                { id: "high", label: "深入" }
-                            ]
+                            model: root.supportedThinkingLevels
                             delegate: AbstractButton {
-                                required property var modelData
-                                readonly property bool selected: root.liveThinkingLevel === modelData.id
-                                objectName: "botThinkingBtn_" + modelData.id
+                                required property string modelData
+                                readonly property bool selected: root.liveThinkingLevel === modelData
+                                objectName: "botThinkingBtn_" + modelData
+                                Accessible.name: root.thinkingLabel(modelData) + " (" + modelData + ")"
+                                ToolTip.text: modelData
+                                ToolTip.visible: hovered
                                 implicitHeight: 30
                                 implicitWidth: Theme.capsuleWidth(30, thinkLbl.implicitWidth, false, false, 0, 0)
                                 padding: 0
                                 hoverEnabled: true
-                                enabled: !root.busyWrite && root.loadedRevision >= 0
-                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData.id })
+                                enabled: root.supportedThinkingLevels.length > 1 && !root.busyWrite && root.loadedRevision >= 0
+                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData })
                                 background: Rectangle {
                                     radius: 15
                                     color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
@@ -2650,7 +2649,7 @@ Item {
                                     id: thinkLbl
                                     horizontalAlignment: Text.AlignHCenter
                                     verticalAlignment: Text.AlignVCenter
-                                    text: modelData.label
+                                    text: root.thinkingLabel(modelData)
                                     color: parent.selected ? Theme.accent : Theme.inkMuted
                                     font.pixelSize: Theme.caption
                                     font.weight: parent.selected ? Font.DemiBold : Font.Normal

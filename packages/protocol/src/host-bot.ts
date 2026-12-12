@@ -67,7 +67,7 @@ export type BotDispatchItemStatus = z.infer<typeof BotDispatchItemStatusSchema>;
 export const BotItemOriginSchema = z.enum(["dispatched", "watched"]);
 export type BotItemOrigin = z.infer<typeof BotItemOriginSchema>;
 
-export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh"]);
+export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type BotThinkingLevel = z.infer<typeof BotThinkingLevelSchema>;
 
 const RequestIdSchema = z.string().min(1).max(128);
@@ -346,6 +346,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   modelLabel: z.string().max(160).nullable().optional(),
   modelReady: z.boolean().optional(),
   availableModels: z.array(BotModelOptionSchema).max(128).optional(),
+  supportedThinkingLevels: z.array(BotThinkingLevelSchema).max(BotThinkingLevelSchema.options.length).optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   deskDigest: BotDeskDigestSchema.nullable().optional(),
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),

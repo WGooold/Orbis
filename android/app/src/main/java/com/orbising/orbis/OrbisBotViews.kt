@@ -32,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -483,6 +484,8 @@ internal fun OrbisBotTopBar(
     sharedWorkspaceUnread: Boolean = false,
     onSelectBot: ((String) -> Unit)? = null,
     onCreateBot: ((String?, String?, List<String>) -> Unit)? = null,
+    onOpenDrawer: (() -> Unit)? = null,
+    showDrawerButton: Boolean = false,
 ) {
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
@@ -494,8 +497,14 @@ internal fun OrbisBotTopBar(
     }
     val resolvedModel = modelLabel ?: snap?.modelLabel
     val resolvedThinking = thinkingLevel ?: snap?.thinkingLevel
-    val canSwitchBots = snap != null && onSelectBot != null && (snap.bots.isNotEmpty() || onCreateBot != null)
+    val useInlineSwitcher = onOpenDrawer == null
+    val canSwitchBots = useInlineSwitcher && snap != null && onSelectBot != null && (snap.bots.isNotEmpty() || onCreateBot != null)
     val otherBotNeedsAttention = snap?.bots?.any { it.id != snap.botId && it.needsYouCount > 0 } == true
+    val normalRunningCount = remember(state.runtimes, snap) {
+        state.runtimes.values.count { !isBotOwnedRuntime(it, snap) && it.status == "running" }
+    }
+    val drawerWarningBadge = otherBotNeedsAttention || AppUpdateController.availableUpdate != null
+    val drawerActiveBadge = !drawerWarningBadge && normalRunningCount > 0
     var switcherOpen by remember { mutableStateOf(false) }
     var createDialogOpen by remember { mutableStateOf(false) }
 
@@ -509,6 +518,29 @@ internal fun OrbisBotTopBar(
                 containerColor = Color.Transparent,
                 scrolledContainerColor = Color.Transparent,
             ),
+            navigationIcon = {
+                if (showDrawerButton && onOpenDrawer != null) {
+                    Box(modifier = Modifier.padding(start = 6.dp)) {
+                        NeumorphIconButton(
+                            onClick = onOpenDrawer,
+                            icon = OrbisSymbols.Menu,
+                            contentDescription = L10n.tr("打开菜单"),
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-drawer-btn"),
+                        )
+                        if (drawerWarningBadge || drawerActiveBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 6.dp, end = 6.dp)
+                                    .size(9.dp)
+                                    .background(if (drawerWarningBadge) palette.warning else palette.accent, CircleShape)
+                                    .border(1.5.dp, palette.material.base, CircleShape),
+                            )
+                        }
+                    }
+                }
+            },
             title = {
                 Row(
                     modifier = Modifier.heightIn(min = RemoteUi.TouchTarget),
@@ -516,7 +548,7 @@ internal fun OrbisBotTopBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Box(
-                        modifier = Modifier.size(46.dp),
+                        modifier = Modifier.size(if (canSwitchBots) 46.dp else 40.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         if (canSwitchBots) {
@@ -555,7 +587,7 @@ internal fun OrbisBotTopBar(
                             OrbisBotCharacterAvatar(
                                 avatarId = snap?.avatarId,
                                 status = effectiveStatus,
-                                size = 40.dp,
+                                size = 36.dp,
                                 showStatusDot = true,
                                 ringColor = palette.material.base,
                             )
@@ -780,86 +812,607 @@ internal fun OrbisBotTopBar(
             }
         }
         if (createDialogOpen && onCreateBot != null) {
-            var newName by remember { mutableStateOf("") }
-            var selectedAvatar by remember { mutableStateOf("rocket") }
-            var selectedProjectDirs by remember { mutableStateOf(emptyList<String>()) }
-            AlertDialog(
-                onDismissRequest = { createDialogOpen = false },
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OrbisBotCharacterAvatar(avatarId = selectedAvatar, size = 48.dp, animated = true)
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(newName.trim().ifEmpty { L10n.tr("新建项目 Bot") }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
-                            Text(L10n.tr("绑定项目关联文件夹，独立把控上下文与记忆"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
-                        }
-                    }
-                },
-                text = {
-                    // NeumorphDialog (AlertDialog) already wraps its `text` slot in verticalScroll;
-                    // nesting another verticalScroll inside it throws IllegalStateException on measure.
-                    Column(
-                        modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-dialog"),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        OrbisBotProjectDirsSection(
-                            state = state,
-                            model = model,
-                            selectedDirs = selectedProjectDirs,
-                            onSelectedDirsChange = { selectedProjectDirs = it },
-                            isDefaultBot = false,
-                            showSuggestions = true,
-                            onFirstDirPicked = { folderName ->
-                                if (newName.isBlank()) newName = folderName
-                            },
-                        )
-                        NeumorphTextField(
-                            value = newName,
-                            onValueChange = { newName = it },
-                            label = { Text(L10n.tr("项目名称")) },
-                            placeholder = { Text(L10n.tr("留空则按首个项目目录自动命名")) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-name"),
-                        )
-                        Text(L10n.tr("头像"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ORBIS_BOT_AVATAR_CATALOG.chunked(4).forEach { row ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    row.forEach { (id, label) ->
-                                        val chosen = selectedAvatar == id
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .clickable { selectedAvatar = id }
-                                                .padding(vertical = 4.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            OrbisBotCharacterAvatar(avatarId = id, size = 42.dp, selected = chosen, animated = chosen)
-                                            Text(L10n.tr(label), style = MaterialTheme.typography.labelSmall, color = if (chosen) palette.accent else palette.muted, maxLines = 1)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onCreateBot(newName.trim().ifEmpty { null }, selectedAvatar, selectedProjectDirs)
-                            createDialogOpen = false
-                        },
-                        enabled = !state.botBusy && selectedProjectDirs.isNotEmpty(),
-                        modifier = Modifier.testTag("orbis-bot-create-confirm"),
-                    ) { Text(L10n.tr("创建项目 Bot")) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { createDialogOpen = false }) { Text(L10n.tr("取消")) }
+            OrbisBotCreateDialog(
+                state = state,
+                model = model,
+                onDismiss = { createDialogOpen = false },
+                onCreateBot = { name, avatar, dirs ->
+                    onCreateBot(name, avatar, dirs)
+                    createDialogOpen = false
                 },
             )
         }
         HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+    }
+}
+
+@Composable
+internal fun OrbisBotCreateDialog(
+    state: RemoteState,
+    model: RemoteViewModel?,
+    onDismiss: () -> Unit,
+    onCreateBot: (String?, String?, List<String>) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    var newName by remember { mutableStateOf("") }
+    var selectedAvatar by remember { mutableStateOf("rocket") }
+    var selectedProjectDirs by remember { mutableStateOf(emptyList<String>()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OrbisBotCharacterAvatar(avatarId = selectedAvatar, size = 48.dp, animated = true)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(newName.trim().ifEmpty { L10n.tr("新建项目 Bot") }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                    Text(L10n.tr("绑定项目关联文件夹，独立把控上下文与记忆"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-dialog"),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OrbisBotProjectDirsSection(
+                    state = state,
+                    model = model,
+                    selectedDirs = selectedProjectDirs,
+                    onSelectedDirsChange = { selectedProjectDirs = it },
+                    isDefaultBot = false,
+                    showSuggestions = true,
+                    onFirstDirPicked = { folderName ->
+                        if (newName.isBlank()) newName = folderName
+                    },
+                )
+                NeumorphTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text(L10n.tr("项目名称")) },
+                    placeholder = { Text(L10n.tr("留空则按首个项目目录自动命名")) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-name"),
+                )
+                Text(L10n.tr("头像"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ORBIS_BOT_AVATAR_CATALOG.chunked(4).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { (id, label) ->
+                                val chosen = selectedAvatar == id
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { selectedAvatar = id }
+                                        .padding(vertical = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    OrbisBotCharacterAvatar(avatarId = id, size = 42.dp, selected = chosen, animated = chosen)
+                                    Text(L10n.tr(label), style = MaterialTheme.typography.labelSmall, color = if (chosen) palette.accent else palette.muted, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onCreateBot(newName.trim().ifEmpty { null }, selectedAvatar, selectedProjectDirs)
+                },
+                enabled = !state.botBusy && selectedProjectDirs.isNotEmpty(),
+                modifier = Modifier.testTag("orbis-bot-create-confirm"),
+            ) { Text(L10n.tr("创建项目 Bot")) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(L10n.tr("取消")) }
+        },
+    )
+}
+
+@Composable
+internal fun OrbisBotConnectionStrip(
+    state: RemoteState,
+    onReconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (state.connection == RelayConnection.ONLINE && state.e2eReady) return
+    val palette = LocalOrbisPalette.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(palette.material.lift)
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .testTag("orbis-bot-connection-strip"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ConnectionStatus(
+            connection = state.connection,
+            e2eReady = state.e2eReady,
+            path = state.path,
+        )
+        Spacer(Modifier.weight(1f))
+        NeumorphTextButton(
+            text = L10n.tr("重试"),
+            onClick = onReconnect,
+            dismissOnClick = false,
+            modifier = Modifier.testTag("orbis-bot-reconnect-btn"),
+        )
+    }
+    HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+}
+
+@Composable
+internal fun OrbisBotDrawer(
+    state: RemoteState,
+    model: RemoteViewModel,
+    hosts: List<HostSnapshot>,
+    onSelectHost: (String) -> Unit,
+    onUnpairHost: (String) -> Unit,
+    onAddHost: () -> Unit,
+    onSelectBot: (String) -> Unit,
+    onCreateBot: (String?, String?, List<String>) -> Unit,
+    onOpenRuntime: (RuntimeSummary) -> Unit,
+    onOpenSessions: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onReconnect: () -> Unit,
+    permanent: Boolean = false,
+) {
+    val palette = LocalOrbisPalette.current
+    val snap = state.botSnapshot
+    val currentHost = hosts.firstOrNull { it.hostId == state.hostId } ?: hosts.firstOrNull()
+    val normalRuntimes = remember(state.runtimes, snap) {
+        state.runtimes.values
+            .filterNot { isBotOwnedRuntime(it, snap) }
+            .sortedByDescending { it.status == "running" }
+    }
+    val runningNormalCount = remember(normalRuntimes) { normalRuntimes.count { it.status == "running" } }
+    var hostMenuExpanded by remember { mutableStateOf(false) }
+    var confirmUnpairHost by remember { mutableStateOf<HostSnapshot?>(null) }
+    var createDialogOpen by remember { mutableStateOf(false) }
+    val hasUpdateBadge = AppUpdateController.availableUpdate != null
+
+    val drawerBody: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .navigationBarsPadding()
+                .testTag("orbis-bot-drawer"),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            NeumorphSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                shadowScale = 0.35f,
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = RemoteUi.TouchTarget)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(role = Role.Button) { hostMenuExpanded = true }
+                                .padding(horizontal = 4.dp, vertical = 4.dp)
+                                .testTag("orbis-bot-drawer-host-switcher"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(OrbisSymbols.Computer, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+                            Text(
+                                currentHost?.name ?: state.hostName ?: L10n.tr("已配对电脑"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Icon(OrbisSymbols.KeyboardArrowDown, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                        }
+                        NeumorphMenu(
+                            expanded = hostMenuExpanded,
+                            onDismissRequest = { hostMenuExpanded = false },
+                        ) {
+                            hosts.forEach { host ->
+                                val active = host.hostId == state.hostId
+                                NeumorphMenuItem(
+                                    text = {
+                                        Text(
+                                            host.name,
+                                            color = if (active) palette.accent else palette.ink,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        )
+                                    },
+                                    onClick = {
+                                        hostMenuExpanded = false
+                                        if (!active) onSelectHost(host.hostId)
+                                    },
+                                    leadingIcon = {
+                                        Icon(OrbisSymbols.Computer, contentDescription = null, tint = if (active) palette.accent else palette.muted, modifier = Modifier.size(18.dp))
+                                    },
+                                    trailingIcon = if (active) {
+                                        { Icon(OrbisSymbols.Check, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp)) }
+                                    } else null,
+                                )
+                            }
+                            NeumorphMenuItem(
+                                text = { Text(L10n.tr("添加电脑"), color = palette.accent, fontWeight = FontWeight.Medium) },
+                                onClick = {
+                                    hostMenuExpanded = false
+                                    onAddHost()
+                                },
+                                leadingIcon = { Icon(OrbisSymbols.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp)) },
+                            )
+                            if (currentHost != null) {
+                                NeumorphMenuItem(
+                                    text = { Text(L10n.tr("取消配对"), color = palette.danger) },
+                                    onClick = {
+                                        hostMenuExpanded = false
+                                        confirmUnpairHost = currentHost
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ConnectionStatus(
+                            connection = state.connection,
+                            e2eReady = state.e2eReady,
+                            path = state.path,
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (state.connection != RelayConnection.ONLINE || !state.e2eReady) {
+                            NeumorphIconButton(
+                                onClick = onReconnect,
+                                icon = OrbisSymbols.Refresh,
+                                contentDescription = L10n.tr("重试"),
+                                compact = true,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val bots = snap?.bots.orEmpty()
+                bots.forEach { item ->
+                    val selected = item.id == snap?.botId
+                    val itemSt = if (!item.enabled) "offline" else if (item.needsYouCount > 0) "needs_you" else if (item.runningCount > 0 || item.status == "running") "running" else "idle"
+                    val itemScope = formatBotProjectScope(item.projectDirs)
+                    val itemSummary = when {
+                        !item.enabled -> L10n.tr("已停用")
+                        item.needsYouCount > 0 -> L10n.tr("{0} 项待确认", item.needsYouCount)
+                        item.runningCount > 0 -> L10n.tr("{0} 项进行中", item.runningCount)
+                        !itemScope.isNullOrBlank() -> itemScope
+                        !item.specialty.isNullOrBlank() -> item.specialty
+                        item.status == "running" -> L10n.tr("处理中")
+                        else -> L10n.tr("空闲")
+                    }
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 58.dp)
+                            .testTag("orbis-bot-drawer-item-${item.id}"),
+                        shape = RoundedCornerShape(16.dp),
+                        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                        shadowScale = if (selected) 0.45f else 0.32f,
+                        onClick = {
+                            onSelectBot(item.id)
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OrbisBotCharacterAvatar(
+                                avatarId = item.avatarId,
+                                status = itemSt,
+                                size = 38.dp,
+                                showStatusDot = true,
+                                ringColor = palette.material.base,
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    item.name,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) palette.accent else palette.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    itemSummary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (item.needsYouCount > 0) palette.warning else palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (item.needsYouCount > 0) {
+                                Surface(shape = CircleShape, color = palette.warning) {
+                                    Text(
+                                        item.needsYouCount.toString(),
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Icon(
+                                    OrbisSymbols.Check,
+                                    contentDescription = L10n.tr("当前选中"),
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = RemoteUi.TouchTarget)
+                        .testTag("orbis-bot-drawer-create-btn"),
+                    shape = RoundedCornerShape(14.dp),
+                    shadowScale = 0.28f,
+                    enabled = state.e2eReady && !state.botBusy,
+                    onClick = { createDialogOpen = true },
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(OrbisSymbols.Add, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Text(
+                            L10n.tr("新建项目 Bot"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.accent,
+                        )
+                    }
+                }
+                if (normalRuntimes.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            L10n.tr("活跃普通会话"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.muted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (runningNormalCount > 0) {
+                            Text(
+                                L10n.tr("{0} 运行中", runningNormalCount),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent,
+                            )
+                        }
+                    }
+                    normalRuntimes.take(5).forEach { rt ->
+                        NeumorphSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = RemoteUi.TouchTarget)
+                                .testTag("orbis-bot-drawer-runtime-${rt.runtimeId}"),
+                            shape = RoundedCornerShape(14.dp),
+                            shadowScale = 0.28f,
+                            onClick = { onOpenRuntime(rt) },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                AgentIcon(agentBrand(rt.agentKind), Modifier.size(18.dp))
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        state.sessionDisplayName(rt.sessionId, rt),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        botShortRepoName(rt.cwd),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = palette.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                OrbisBotStatusDot(status = rt.status, palette = palette)
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = palette.hairline)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = RemoteUi.TouchTarget)
+                        .testTag("orbis-bot-drawer-sessions"),
+                    shape = RoundedCornerShape(14.dp),
+                    shadowScale = 0.28f,
+                    onClick = onOpenSessions,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(OrbisSymbols.ChatBubble, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                        Text(
+                            L10n.tr("普通会话"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val countBadge = when {
+                            runningNormalCount > 0 -> L10n.tr("{0} 运行中", runningNormalCount)
+                            normalRuntimes.isNotEmpty() -> normalRuntimes.size.toString()
+                            else -> null
+                        }
+                        if (countBadge != null) {
+                            Text(
+                                countBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (runningNormalCount > 0) palette.accent else palette.muted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (runningNormalCount > 0) palette.accentSoft else palette.material.lift)
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
+                    }
+                }
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = RemoteUi.TouchTarget)
+                        .testTag("orbis-bot-drawer-providers"),
+                    shape = RoundedCornerShape(14.dp),
+                    shadowScale = 0.28f,
+                    onClick = onOpenProviders,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(OrbisSymbols.Tune, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                        Text(
+                            "Agent",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
+                    }
+                }
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = RemoteUi.TouchTarget)
+                        .testTag("orbis-bot-drawer-settings"),
+                    shape = RoundedCornerShape(14.dp),
+                    shadowScale = 0.28f,
+                    onClick = onOpenSettings,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(OrbisSymbols.Settings, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                        Text(
+                            L10n.tr("设置"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = palette.ink,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (hasUpdateBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .background(palette.warning, CircleShape),
+                            )
+                        }
+                        Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+    }
+
+    OrbisMaterialTheme {
+        if (permanent) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .statusBarsPadding()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .testTag("drawer-panel"),
+            ) {
+                drawerBody()
+            }
+        } else {
+            ModalDrawerSheet(
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .background(MaterialTheme.colorScheme.background, MaterialTheme.shapes.extraLarge)
+                    .testTag("drawer-panel"),
+                drawerShape = MaterialTheme.shapes.extraLarge,
+                drawerTonalElevation = 0.dp,
+                drawerContainerColor = MaterialTheme.colorScheme.background,
+                content = { drawerBody() },
+            )
+        }
+    }
+
+    if (createDialogOpen) {
+        OrbisBotCreateDialog(
+            state = state,
+            model = model,
+            onDismiss = { createDialogOpen = false },
+            onCreateBot = { name, avatar, dirs ->
+                onCreateBot(name, avatar, dirs)
+                createDialogOpen = false
+            },
+        )
+    }
+    confirmUnpairHost?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmUnpairHost = null },
+            title = { Text(L10n.tr("取消配对")) },
+            text = { Text(L10n.tr("确定取消与 {0} 的配对？", target.name)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmUnpairHost = null
+                    onUnpairHost(target.hostId)
+                }) { Text(L10n.tr("取消配对"), color = palette.danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnpairHost = null }) { Text(L10n.tr("取消")) }
+            },
+        )
     }
 }
 
@@ -1178,11 +1731,27 @@ internal fun OrbisBotLiveWorkbench(
     val snap = state.botSnapshot ?: return
     val items = snap.items
     val watchedRuntimeIds = remember(items) { items.mapNotNull { it.runtimeId }.toSet() }
-    val unwatchedExternals = remember(snap.deskDigest, watchedRuntimeIds) {
-        snap.deskDigest?.externalSessions.orEmpty().filter { !it.watched && it.runtimeId !in watchedRuntimeIds }
+    val unwatchedExternals = remember(snap.deskDigest, state.runtimes, watchedRuntimeIds, snap) {
+        val fromDesk = snap.deskDigest?.externalSessions.orEmpty().filter { !it.watched && it.runtimeId !in watchedRuntimeIds }
+        val deskIds = fromDesk.map { it.runtimeId }.toSet()
+        val liveRunning = state.runtimes.values
+            .filter { !isBotOwnedRuntime(it, snap) && it.status == "running" && it.runtimeId !in watchedRuntimeIds && it.runtimeId !in deskIds }
+            .map { rt ->
+                BotDeskSessionUi(
+                    runtimeId = rt.runtimeId,
+                    sessionId = rt.sessionId,
+                    agentKind = rt.agentKind ?: "codex",
+                    title = state.sessionDisplayName(rt.sessionId, rt),
+                    cwd = rt.cwd,
+                    status = rt.status,
+                    watched = false,
+                )
+            }
+        liveRunning + fromDesk
     }
     val collabGroups = snap.collabGroups
-    if (items.isEmpty() && unwatchedExternals.isEmpty() && collabGroups.isEmpty()) return
+    val settledRecords = snap.settledRecords
+    if (items.isEmpty() && unwatchedExternals.isEmpty() && collabGroups.isEmpty() && settledRecords.isEmpty()) return
     var localCollabGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     val effectiveCollabGroupId = openCanvasGroupId ?: localCollabGroupId
     fun setCanvasGroup(id: String?) {
@@ -1206,15 +1775,7 @@ internal fun OrbisBotLiveWorkbench(
     }
 
     val palette = LocalOrbisPalette.current
-    val hasDraftOrNeedsYouGroup = collabGroups.any { it.status == "draft" || it.status == "needs_you" }
-    var expanded by rememberSaveable { mutableStateOf(snap.needsYouCount > 0 || items.isNotEmpty() || hasDraftOrNeedsYouGroup) }
-    var lastNeedsYou by rememberSaveable { mutableIntStateOf(snap.needsYouCount) }
-    LaunchedEffect(snap.needsYouCount, hasDraftOrNeedsYouGroup) {
-        if ((snap.needsYouCount > lastNeedsYou && snap.needsYouCount > 0) || hasDraftOrNeedsYouGroup) {
-            expanded = true
-        }
-        lastNeedsYou = snap.needsYouCount
-    }
+    var expanded by rememberSaveable { mutableStateOf(false) }
 
     val dispatchedCount = items.count { !it.isWatched }
     val watchedCount = items.count { it.isWatched }
@@ -1224,7 +1785,8 @@ internal fun OrbisBotLiveWorkbench(
         dispatchedCount > 0 && watchedCount > 0 -> L10n.tr("工作台 任务 {0} 项 跟踪 {1} 项", dispatchedCount, watchedCount)
         dispatchedCount > 0 -> L10n.tr("工作台 任务 {0} 项", dispatchedCount)
         watchedCount > 0 -> L10n.tr("工作台 跟踪 {0} 项", watchedCount)
-        else -> L10n.tr("电脑其他运行会话 {0} 个", unwatchedExternals.size)
+        unwatchedExternals.isNotEmpty() -> L10n.tr("电脑其他运行会话 {0} 个", unwatchedExternals.size)
+        else -> L10n.tr("最近完成 {0} 项", settledRecords.size)
     }
     val chevronRotation by animateFloatAsState(
         targetValue = if (expanded) 180f else 0f,
@@ -1261,7 +1823,7 @@ internal fun OrbisBotLiveWorkbench(
                 OrbisBotStatusDot(
                     status = when {
                         snap.needsYouCount > 0 -> "needs_you"
-                        items.any { it.status == "running" } || collabGroups.any { it.status == "running" } -> "running"
+                        items.any { it.status == "running" } || collabGroups.any { it.status == "running" } || unwatchedExternals.any { it.status == "running" } -> "running"
                         items.any { it.status == "failed" } || collabGroups.any { it.status == "failed" } -> "failed"
                         items.isNotEmpty() || collabGroups.isNotEmpty() -> "completed"
                         else -> "idle"
@@ -1429,6 +1991,41 @@ internal fun OrbisBotLiveWorkbench(
                                     enabled = state.e2eReady && !state.botBusy,
                                     dismissOnClick = false,
                                     modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
+                                )
+                            }
+                        }
+                    }
+
+                    if (settledRecords.isNotEmpty()) {
+                        Text(
+                            L10n.tr("最近完成"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.muted,
+                            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                        )
+                        settledRecords.take(6).forEach { rec ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.material.lift.copy(alpha = 0.72f))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(OrbisSymbols.CheckCircleFill, contentDescription = null, tint = palette.muted, modifier = Modifier.size(14.dp))
+                                Text(
+                                    buildString {
+                                        append(if (rec.origin == "watched") "[${L10n.tr("跟踪")}] " else "[${L10n.tr("任务")}] ")
+                                        append(rec.title)
+                                        if (rec.summary.isNotBlank()) append("  ").append(rec.summary)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = palette.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -1717,6 +2314,8 @@ internal fun OrbisBotDecisionDock(
         snap.collabGroups.firstOrNull { it.status == "draft" || it.status == "needs_you" }
     } else null
     if (pendingItem == null && actionableGroup == null) return
+    val pendingCount = snap.items.count { it.status == "needs_you" } +
+        snap.collabGroups.count { it.status == "draft" || it.status == "needs_you" }
 
     if (pendingItem != null) {
         val action = pendingItem.pendingAction
@@ -1748,6 +2347,18 @@ internal fun OrbisBotDecisionDock(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (pendingCount > 1) {
+                        Text(
+                            "+${pendingCount - 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.warning,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(palette.warning.copy(alpha = 0.16f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                     if (canOpen) {
                         Text(
                             L10n.tr("打开原会话"),
@@ -1876,6 +2487,18 @@ internal fun OrbisBotDecisionDock(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (pendingCount > 1) {
+                    Text(
+                        "+${pendingCount - 1}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (isDraft) palette.accent else palette.warning,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background((if (isDraft) palette.accent else palette.warning).copy(alpha = 0.16f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
                 Text(
                     L10n.tr("查看画布"),
                     modifier = Modifier
@@ -1962,6 +2585,8 @@ internal fun OrbisBotWorkspaceScreen(
     @Suppress("UNUSED_PARAMETER") onOpenDownloads: () -> Unit,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
+    onOpenDrawer: (() -> Unit)? = null,
+    showDrawerButton: Boolean = false,
 ) {
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
@@ -2021,6 +2646,8 @@ internal fun OrbisBotWorkspaceScreen(
                 onOpenBotSettings = onOpenBotSettings,
                 onOpenWorkerItem = onOpenWorkerItem,
                 onOpenDirectRuntime = onOpenDirectRuntime,
+                onOpenBotDrawer = onOpenDrawer,
+                showBotDrawerButton = showDrawerButton,
             )
         }
         return
@@ -2057,7 +2684,10 @@ internal fun OrbisBotWorkspaceScreen(
                         onOpenBotSettings = onOpenBotSettings,
                         onSelectBot = { model.selectHostBot(it) },
                         onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
+                        onOpenDrawer = onOpenDrawer,
+                        showDrawerButton = showDrawerButton,
                     )
+                    OrbisBotConnectionStrip(state = state, onReconnect = model::retryFeedbackConnection)
                     OrbisBotLiveWorkbench(
                         state = state,
                         onOpenItem = onOpenWorkerItem,
@@ -2078,7 +2708,6 @@ internal fun OrbisBotWorkspaceScreen(
                         openCanvasGroupId = requestedCanvasGroupId,
                         onOpenCanvasGroupChange = { requestedCanvasGroupId = it },
                     )
-                    OrbisBotSettledArchiveBar(records = snap?.settledRecords.orEmpty())
                 }
             },
             bottomBar = {
@@ -2246,124 +2875,39 @@ internal fun OrbisBotWorkspaceScreen(
                         }
                     }
                 }
-                OrbisBotEmptyFormationCards(
-                    selected = selectedFormation,
-                    onPickPreset = { preset ->
-                        selectedFormationId = preset.id
-                        runCatching { coldInputFocusRequester.requestFocus() }
-                    },
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun OrbisDirectSessionsSheet(
-    state: RemoteState,
-    onOpenRuntime: (RuntimeSummary) -> Unit,
-    onSwitchToClassicMode: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val palette = LocalOrbisPalette.current
-    val snap = state.botSnapshot
-    val directRuntimes = remember(state.runtimes, snap) {
-        state.runtimes.values
-            .filterNot { isBotOwnedRuntime(it, snap) }
-            .sortedByDescending { it.status == "running" }
-    }
-
-    OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.82f) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, bottom = 24.dp)
-                .testTag("orbis-bot-direct-sessions-sheet"),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        L10n.tr("电脑全部会话（底层直连）"),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.ink,
-                    )
-                    Text(
-                        L10n.tr("临时查看或接管单个底层会话 不离开 Bot 模式"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.muted,
-                    )
-                }
-                NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭"), compact = true)
-            }
-
-            if (directRuntimes.isEmpty()) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("orbis-bot-quick-prompts"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(L10n.tr("当前没有其他运行中的底层会话"), style = MaterialTheme.typography.bodyMedium, color = palette.muted)
-                }
-            } else {
-                Column(
-                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    directRuntimes.forEach { rt ->
+                    listOf(
+                        L10n.tr("查看当前项目状态"),
+                        L10n.tr("总结今天的工作进度"),
+                        L10n.tr("检查未提交的改动"),
+                    ).forEach { prompt ->
                         NeumorphSurface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = RemoteUi.TouchTarget)
-                                .testTag("orbis-direct-runtime-${rt.runtimeId}"),
-                            shape = RoundedCornerShape(14.dp),
-                            shadowScale = 0.35f,
-                            onClick = {
-                                onDismiss()
-                                onOpenRuntime(rt)
-                            },
+                            modifier = Modifier.heightIn(min = RemoteUi.TouchTarget),
+                            shape = RoundedCornerShape(999.dp),
+                            shadowScale = 0.28f,
+                            enabled = state.e2eReady && !state.botBusy && snap?.enabled != false,
+                            onClick = { issueDirective(prompt) },
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            Box(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
-                                AgentIcon(agentBrand(rt.agentKind), Modifier.size(20.dp))
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        state.sessionDisplayName(rt.sessionId, rt),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = palette.ink,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        botShortRepoName(rt.cwd),
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                        color = palette.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                OrbisBotStatusDot(status = rt.status, palette = palette)
+                                Text(
+                                    prompt,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = palette.ink,
+                                    maxLines = 1,
+                                )
                             }
                         }
                     }
                 }
-            }
-
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                NeumorphTextButton(
-                    text = L10n.tr("切换到普通模式"),
-                    onClick = {
-                        onDismiss()
-                        onSwitchToClassicMode()
-                    },
-                    dismissOnClick = false,
-                )
             }
         }
     }
@@ -2374,7 +2918,6 @@ internal fun OrbisDirectSessionsSheet(
 internal fun OrbisBotSettingsSheet(
     state: RemoteState,
     model: RemoteViewModel,
-    onOpenDirectRuntime: ((RuntimeSummary) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -2392,7 +2935,6 @@ internal fun OrbisBotSettingsSheet(
     var pendingSaveFromRevision by rememberSaveable { mutableIntStateOf(-1) }
     var confirmResetOpen by rememberSaveable { mutableStateOf(false) }
     var confirmDeleteOpen by rememberSaveable { mutableStateOf(false) }
-    var directSessionsOpen by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot) {
         if (state.e2eReady && state.supportsHostBot && snap == null) model.refreshHostBot()
@@ -2434,27 +2976,6 @@ internal fun OrbisBotSettingsSheet(
                 TextButton(onClick = { confirmResetOpen = false }) { Text(L10n.tr("取消")) }
             },
         )
-    }
-
-    if (directSessionsOpen) {
-        OrbisDirectSessionsSheet(
-            state = state,
-            onOpenRuntime = { rt ->
-                directSessionsOpen = false
-                onDismiss()
-                onOpenDirectRuntime?.invoke(rt)
-            },
-            onSwitchToClassicMode = {
-                OrbisAppModeState.select(context, OrbisAppMode.Classic)
-                directSessionsOpen = false
-                onDismiss()
-            },
-            onDismiss = { directSessionsOpen = false },
-        )
-    }
-
-    val directCount = remember(state.runtimes, snap) {
-        state.runtimes.values.count { !isBotOwnedRuntime(it, snap) }
     }
 
     OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.88f) {
@@ -2506,33 +3027,6 @@ internal fun OrbisBotSettingsSheet(
                     onSelectedDirsChange = { editedProjectDirs = it },
                     isDefaultBot = snap?.isDefault ?: true,
                 )
-
-                if (onOpenDirectRuntime != null) {
-                    NeumorphSurface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = RemoteUi.TouchTarget)
-                            .testTag("orbis-bot-open-direct-sessions"),
-                        shape = RoundedCornerShape(14.dp),
-                        shadowScale = 0.35f,
-                        onClick = { directSessionsOpen = true },
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(OrbisSymbols.Computer, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(L10n.tr("电脑全部会话（底层直连）"), style = MaterialTheme.typography.titleSmall, color = palette.ink)
-                                Text(L10n.tr("当前 {0} 个底层运行会话", directCount), style = MaterialTheme.typography.labelSmall, color = palette.muted)
-                            }
-                            Icon(OrbisSymbols.ChevronRight, contentDescription = null, tint = palette.faint, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-
-
 
                 NeumorphSurface(
                     modifier = Modifier.fillMaxWidth(),

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { extname, isAbsolute } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
+  BotThinkingLevelSchema,
   ORBIS_DEFAULT_BOT_ID,
   RecoverableSessionSource,
   SessionSyncPreparer,
@@ -11,7 +12,6 @@ import {
   isBotRuntimeId,
   parseBotIdFromRuntimeId,
   type BotStatus,
-  type BotThinkingLevel,
   type ChatMessage,
   type RemoteSessionEntry,
   type RuntimeCommand,
@@ -59,11 +59,10 @@ type ActiveBotSession = {
   runtimeId: string;
   manager: BotManager;
   botName: string;
+  selectedModel: string;
   homeDir: string;
   projectDirs: readonly string[];
   hostname: string;
-  thinkingLevel: BotThinkingLevel;
-  modelInfo: { provider: string; id: string; name?: string } | null;
   entries: RemoteSessionEntry[];
   source: RecoverableSessionSource;
   preparer: SessionSyncPreparer;
@@ -258,7 +257,8 @@ export class BotForemanBackend {
       await manager.ensureHome();
 
       const engine = manager.coreEngine;
-      await engine.probeModel(config.modelId).catch(() => null);
+      await engine.setThinkingLevel(config.thinkingLevel);
+      await engine.probeModel().catch(() => null);
       const restored = await engine.readPersistedTranscript();
 
       const entries: RemoteSessionEntry[] = [];
@@ -285,11 +285,10 @@ export class BotForemanBackend {
         runtimeId,
         manager,
         botName: config.name,
+        selectedModel: config.modelId ?? "auto",
         homeDir: manager.homeDir,
         projectDirs: config.projectDirs,
         hostname: localHostname(),
-        thinkingLevel: config.thinkingLevel,
-        modelInfo: engine.getActiveModelInfo(),
         entries,
         source,
         preparer: new SessionSyncPreparer(),
@@ -347,11 +346,10 @@ export class BotForemanBackend {
       return;
     }
     await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
-    await manager.coreEngine.probeModel(config.modelId).catch(() => null);
+    await manager.coreEngine.probeModel().catch(() => null);
     session.botName = config.name;
+    session.selectedModel = config.modelId ?? "auto";
     session.projectDirs = config.projectDirs;
-    session.thinkingLevel = config.thinkingLevel;
-    session.modelInfo = manager.coreEngine.getActiveModelInfo();
     this.#publishMetadata(session);
     void this.#emitCapabilities(session);
   }
@@ -537,15 +535,19 @@ export class BotForemanBackend {
 
       case "slash.execute": {
         if (command.name === "thinking") {
-          const level = command.args.trim() as BotThinkingLevel;
-          if (!["off", "minimal", "low", "medium", "high", "xhigh"].includes(level)) {
+          const level = BotThinkingLevelSchema.safeParse(command.args.trim());
+          if (!level.success) {
             this.#result(session, commandId, "failure", "invalid_thinking_level");
             break;
           }
           void session.manager
-            .configure({ thinkingLevel: level })
-            .then(async () => {
+            .configure({ thinkingLevel: level.data })
+            .then(async (result) => {
               await this.refreshBotMetadata(session.botId);
+              if (result.status === "error") {
+                this.#result(session, commandId, "failure", "invalid_thinking_level");
+                return;
+              }
               this.#result(session, commandId, "success");
             })
             .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
@@ -707,14 +709,17 @@ export class BotForemanBackend {
           : basePrompt;
 
       const config = await session.manager.readIdentityConfig();
+      const previousLevels = session.manager.coreEngine.getModelState().supportedThinkingLevels;
       await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
       const res = await session.manager.coreEngine.prompt(
         promptWithAttachments,
         images.length > 0 ? images : undefined,
       );
 
-      session.modelInfo = session.manager.coreEngine.getActiveModelInfo();
-      session.thinkingLevel = config.thinkingLevel;
+      // Auto-mode may have switched providers after an authentication failure.
+      if (previousLevels.join() !== session.manager.coreEngine.getModelState().supportedThinkingLevels.join()) {
+        void this.#emitCapabilities(session);
+      }
 
       if (res.outcome === "aborted" || turn.stopping) {
         receiptStatus = "cancelled";
@@ -758,6 +763,7 @@ export class BotForemanBackend {
         .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
         .digest("hex")
         .slice(0, 32)}`;
+      const inputSummary = formatBotToolInputSummary(event.toolName, event.args);
       const summary = createToolSummary({
         tool: {
           agent: { hostId: this.#options.hostId, agentKind: "pi", sessionId: session.runtimeId },
@@ -768,6 +774,7 @@ export class BotForemanBackend {
         turnId: turn.id,
         order: turn.tools.size,
         contents: [],
+        ...(inputSummary ? { inputSummary } : {}),
       });
       turn.tools.set(event.toolCallId, summary);
       const toolMsg: ChatMessage = {
@@ -786,6 +793,7 @@ export class BotForemanBackend {
           .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
           .digest("hex")
           .slice(0, 32)}`;
+      const conciseResult = event.resultText?.replace(/\s+/g, " ").trim().slice(0, 220);
       const summary = createToolSummary({
         tool: {
           agent: { hostId: this.#options.hostId, agentKind: "pi", sessionId: session.runtimeId },
@@ -797,6 +805,8 @@ export class BotForemanBackend {
         order: prev?.order ?? turn.tools.size,
         contents: [],
         isError: event.isError,
+        ...(prev?.inputSummary?.text ? { inputSummary: prev.inputSummary.text } : {}),
+        ...(conciseResult ? (event.isError ? { errorSummary: conciseResult } : { resultSummary: conciseResult }) : {}),
       });
       turn.tools.set(event.toolCallId, summary);
       const toolMsg: ChatMessage = {
@@ -983,23 +993,20 @@ export class BotForemanBackend {
       session.manager.modelResolver.listCandidates(),
       session.manager.listInstalledSkills(),
     ]);
-    const commands: RuntimeSlashCommand[] = [
-      {
+    const commands: RuntimeSlashCommand[] = [];
+    const levels = session.manager.coreEngine.getModelState().supportedThinkingLevels;
+    if (levels.length > 1) {
+      commands.push({
         name: "thinking",
         description: "切换 Bot 推理深度",
         source: "builtin",
         argument: {
           kind: "select",
           required: true,
-          options: [
-            { value: "off", label: "关闭思考 (off)" },
-            { value: "low", label: "轻量思考 (low)" },
-            { value: "medium", label: "均衡思考 (medium)" },
-            { value: "high", label: "深度思考 (high)" },
-          ],
+          options: levels.map((value) => ({ value, label: value })),
         },
-      },
-    ];
+      });
+    }
     if (candidates.length > 0) {
       commands.unshift({
         name: "model",
@@ -1031,6 +1038,9 @@ export class BotForemanBackend {
   }
 
   #metadata(session: ActiveBotSession): RuntimeMetadata {
+    const engine = session.manager.coreEngine;
+    const model = engine.getActiveModelInfo();
+    const { thinkingLevel } = engine.getModelState();
     return {
       runtimeId: session.runtimeId,
       sessionId: session.runtimeId,
@@ -1041,8 +1051,8 @@ export class BotForemanBackend {
       status: session.turn ? "running" : "idle",
       sessionGraphSync: true,
       sessionLeafId: session.entries.at(-1)?.entryId ?? null,
-      thinkingLevel: session.thinkingLevel,
-      ...(session.modelInfo ? { model: session.modelInfo } : {}),
+      // Mobile selectors match exact /model values, not the resolved provider's bare model ID.
+      ...(model ? { model, thinkingLevel, modelSelection: { model: session.selectedModel, thinking: thinkingLevel } } : {}),
       currentTurnConfigurationSupported: false,
       steerSupported: true,
       botRole: "foreman",
@@ -1070,5 +1080,38 @@ export class BotForemanBackend {
       ok: ["pending", "success", "cancelled", "already_delivered"].includes(status),
       ...(error ? { error } : {}),
     });
+  }
+}
+
+function formatBotToolInputSummary(toolName: string, args?: Record<string, unknown>): string | undefined {
+  if (!args) return undefined;
+  const pickString = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = args[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  switch (toolName) {
+    case "bash":
+      return pickString("command")?.replace(/\s+/g, " ").slice(0, 140);
+    case "read":
+    case "edit":
+    case "write":
+    case "ls":
+      return pickString("path");
+    case "grep":
+    case "find": {
+      const pattern = pickString("pattern");
+      const p = pickString("path");
+      return pattern ? (p ? `${pattern} (${p})` : pattern) : p;
+    }
+    case "dispatch_worker":
+    case "orchestrate_collaboration":
+      return pickString("title", "repoPath");
+    case "send_to_worker":
+      return pickString("message", "itemId")?.slice(0, 120);
+    default:
+      return pickString("path", "title", "query", "skill", "itemId", "runtimeId", "sessionId");
   }
 }

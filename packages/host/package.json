@@ -17,8 +17,8 @@
     "pair": "node --enable-source-maps dist/cli.js pair"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "^0.84.4",
-    "@earendil-works/pi-ai": "^0.84.4",
+    "@earendil-works/pi-agent-core": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
     "@openclaw/gateway-client": "2026.11.5",
     "@openclaw/gateway-protocol": "2026.11.5",
     "@opencode/client": "2.3.2",

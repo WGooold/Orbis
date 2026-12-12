@@ -319,7 +319,6 @@ class OrbisBotAndResourcesInstrumentedTest {
                             OrbisBotSettingsSheet(
                                 state = state,
                                 model = model,
-                                onOpenDirectRuntime = { rt -> openedRuntimes += rt.runtimeId },
                                 onDismiss = { settingsOpen = false },
                             )
                         }
@@ -331,6 +330,10 @@ class OrbisBotAndResourcesInstrumentedTest {
             val headerNode = compose.onNodeWithTag("orbis-bot-workbench-header").assertIsDisplayed()
             assertTrue(headerNode.fetchSemanticsNode().boundsInRoot.height >= 48f)
             compose.onNodeWithTag("orbis-bot-decision-dock").assertIsDisplayed()
+            // 默认折叠态：拍板坞展示 1 处，展开工作台后展示 2 处并露出全部活跃任务
+            compose.onAllNodesWithText("修复 iOS 顶栏截断").assertCountEquals(1)
+            headerNode.performClick()
+            compose.waitForIdle()
             compose.onAllNodesWithText("修复 iOS 顶栏截断").assertCountEquals(2)
             compose.onAllNodesWithText("修复 iOS 顶栏截断").onFirst().assertIsDisplayed()
             compose.onNodeWithText("补充 Android 回归用例").assertIsDisplayed()
@@ -342,21 +345,7 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("orbis-bot-settings").performClick()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
             compose.onNodeWithText("Bot 设置").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-app-mode-bot").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-app-mode-classic").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-open-direct-sessions").performScrollTo().assertIsDisplayed()
-            val modelSelector = compose.onNodeWithTag("orbis-bot-model-selector").performScrollTo().assertIsDisplayed()
-            assertTrue(modelSelector.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            modelSelector.performClick()
-            val autoOpt = compose.onNodeWithTag("orbis-bot-model-opt-auto").performScrollTo().assertIsDisplayed()
-            assertTrue(autoOpt.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            compose.onNodeWithTag("orbis-bot-model-opt-orbis-claude/claude-sonnet-4-5").performScrollTo().assertIsDisplayed()
-            capture("orbis-bot-model-picker-$suffix", wholeWindow = true)
-            autoOpt.performClick()
-            val highChip = compose.onNodeWithTag("orbis-bot-thinking-high").performScrollTo().assertIsDisplayed()
-            assertTrue(highChip.fetchSemanticsNode().boundsInRoot.height >= 48f)
-            highChip.performClick()
-            compose.onNodeWithTag("orbis-bot-thinking-high").assertIsSelected()
+            compose.onNodeWithTag("orbis-bot-open-direct-sessions").assertDoesNotExist()
             compose.onNodeWithTag("orbis-bot-soul-input").performScrollTo().assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-memory-input").performScrollTo().assertIsDisplayed()
             capture("orbis-bot-settings-$suffix", wholeWindow = true)
@@ -629,26 +618,31 @@ class OrbisBotAndResourcesInstrumentedTest {
             }
             compose.waitForIdle()
 
-            // 1. Initially on Default Bot (embedded Bot chat), root Bot tab is visible and top bar stays clean single-row
-            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
-            compose.onNodeWithTag("orbis-bot-switcher-btn").assertIsDisplayed().performClick()
+            // 1. Initially on Default Bot (single-page Bot chat), bottom tabs are hidden and drawer owns Bot switcher + active normal sessions + single 普通会话 entry
+            compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
+            compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed().performClick()
             compose.waitForIdle()
-            compose.onNodeWithTag("orbis-bot-switcher-sheet").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-chip-default").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-chip-reviewer").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-create-btn").assertIsDisplayed()
-            capture("multibot-01-default-active", wholeWindow = true)
+            compose.onNodeWithTag("orbis-bot-drawer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-item-default").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-item-reviewer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-create-btn").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-sessions").assertIsDisplayed()
+            capture("multibot-01-default-drawer", wholeWindow = true)
 
-            // 2. BUG 1 REGRESSION: Click "新建" ("orbis-bot-create-btn") on woken Bot — MUST NOT CRASH!
-            compose.onNodeWithTag("orbis-bot-create-btn").performClick()
+            // 2. BUG 1 REGRESSION: Click "新建" ("orbis-bot-drawer-create-btn") on woken Bot — MUST NOT CRASH!
+            compose.onNodeWithTag("orbis-bot-drawer-create-btn").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-create-dialog").assertIsDisplayed()
-            compose.onNodeWithText("测试保障").performScrollTo().performClick()
-            compose.waitForIdle()
             capture("multibot-02-create-dialog-open", wholeWindow = true)
-            compose.onNodeWithTag("orbis-bot-create-confirm").performClick()
+            compose.onNodeWithText("取消").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-create-dialog").assertDoesNotExist()
+            if (compose.onAllNodesWithTag("orbis-bot-drawer").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("orbis-bot-drawer-item-default").performClick()
+                compose.waitForIdle()
+            }
 
             // 3. BUG 2 REGRESSION: Switch from woken Default Bot ("pi:default-bot") to unwoken Secondary Bot ("reviewer")
             //    Simulate the exact wire sequence where snapshot switches to reviewer (runtimeId = null) while selectedRuntimeId was "pi:default-bot"!
@@ -657,26 +651,32 @@ class OrbisBotAndResourcesInstrumentedTest {
                 liveState = liveState.copy(botSnapshot = snapReviewer)
             }
             compose.waitForIdle()
-            // Root Bot tab MUST remain visible — NO normal Chat overlay may pop open for "pi:default-bot"!
-            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            // Bot single-page shell MUST remain visible — NO normal Chat overlay may pop open for "pi:default-bot"!
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()
             compose.runOnIdle {
                 // Complete runtime deselection as HostConnection / resolveBotTabRuntimeSelection does:
                 liveState = liveState.copy(selectedRuntimeId = null)
             }
             compose.waitForIdle()
-            compose.onNodeWithTag("orbis-bot-workspace").assertIsDisplayed()
-            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
             capture("multibot-03-switched-to-secondary-bot", wholeWindow = true)
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()
+            compose.onAllNodesWithText("审查助手").onFirst().assertIsDisplayed()
+            compose.onNodeWithText("电脑其他运行会话 1 个").assertIsDisplayed()
+            compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
 
-            // Also verify clicking "新建" from the unwoken Bot workspace shell works without crashing!
-            compose.onNodeWithTag("orbis-bot-switcher-btn").performClick()
+            // Also verify clicking "新建" from the unwoken Bot workspace drawer works without crashing!
+            compose.onNodeWithTag("orbis-bot-drawer-btn").performClick()
             compose.waitForIdle()
-            compose.onNodeWithTag("orbis-bot-create-btn").performClick()
+            compose.onNodeWithTag("orbis-bot-drawer-create-btn").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-create-dialog").assertIsDisplayed()
             compose.onNodeWithText("取消").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-create-dialog").assertDoesNotExist()
+            if (compose.onAllNodesWithTag("orbis-bot-drawer").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("orbis-bot-drawer-item-reviewer").performClick()
+                compose.waitForIdle()
+            }
 
             // 4. BUG 3 & BUG 8 REGRESSION: Open Settings on Secondary Bot (also revision = 1!):
             //    - Verify Secondary Bot's own soul ("审查助手专属准则：严查回归与边界") is loaded, NOT Default Bot's!
@@ -693,16 +693,9 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.waitForIdle()
             capture("multibot-04-secondary-bot-settings", wholeWindow = true)
 
-            compose.onNodeWithTag("orbis-bot-open-direct-sessions").performScrollTo().performClick()
-            compose.waitForIdle()
-            compose.onNodeWithTag("orbis-bot-direct-sessions-sheet").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-direct-runtime-codex:user-1").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-direct-runtime-pi:default-bot").assertDoesNotExist()
-            capture("multibot-05-direct-sessions-isolated", wholeWindow = true)
+            compose.onNodeWithTag("orbis-bot-open-direct-sessions").assertDoesNotExist()
 
-            // Close Direct Sessions sheet and Settings sheet, wake Secondary Bot ("pi:reviewer-bot"), and verify switching between TWO WOKEN BOTS never opens regular Chat overlay!
-            compose.onAllNodesWithContentDescription("关闭").onLast().performClick()
-            compose.waitForIdle()
+            // Close Settings sheet, wake Secondary Bot ("pi:reviewer-bot"), and verify switching between TWO WOKEN BOTS never opens regular Chat overlay!
             compose.onNodeWithContentDescription("关闭").performClick()
             compose.waitForIdle()
             val reviewerBotRt = RuntimeSummary(
@@ -729,16 +722,35 @@ class OrbisBotAndResourcesInstrumentedTest {
                 ).withReadyHomeFixture()
             }
             compose.waitForIdle()
-            // Embedded Bot chat for woken Secondary Bot — root Bot tab MUST still be displayed (no pushed Chat overlay)!
-            compose.onNodeWithTag("home-tab-bot").assertIsDisplayed().assertIsSelected()
+            // Embedded Bot chat for woken Secondary Bot — single-page Bot shell stays active (no bottom tab bar or pushed Chat overlay)!
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()
+            compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
             compose.onNodeWithContentDescription("返回").assertDoesNotExist()
 
-            // Switch to Classic mode and verify NEITHER Default Bot NOR Secondary Bot leaks into Classic session list!
+            // Open Bot drawer -> verify 活跃普通会话 quick jump & single 普通会话 entry -> navigate to 普通会话 & back!
+            compose.onNodeWithTag("orbis-bot-drawer-btn").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-drawer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-sessions").assertIsDisplayed()
+            capture("multibot-05-drawer-with-active-sessions", wholeWindow = true)
+            compose.onNodeWithTag("orbis-bot-drawer-sessions").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithText("普通会话").assertIsDisplayed()
+            compose.onNodeWithTag("home-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("home-runtime-pi:default-bot").assertDoesNotExist()
+            capture("multibot-05b-normal-sessions-page", wholeWindow = true)
+            compose.onNodeWithContentDescription("返回").performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()
+
+            // Switch to Classic mode and verify ZERO Bot tab and NEITHER Default Bot NOR Secondary Bot leaks into Classic session list!
             compose.runOnIdle {
                 OrbisAppModeState.select(app, OrbisAppMode.Classic)
             }
             compose.waitForIdle()
             compose.onNodeWithTag("home-tab-chat").assertIsDisplayed().assertIsSelected()
+            compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
             compose.onNodeWithTag("home-runtime-codex:user-1").assertIsDisplayed()
             compose.onNodeWithTag("home-runtime-pi:default-bot").assertDoesNotExist()
             compose.onNodeWithTag("home-runtime-pi:reviewer-bot").assertDoesNotExist()

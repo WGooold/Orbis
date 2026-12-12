@@ -270,9 +270,9 @@ final class OrbisUITests: XCTestCase {
             let app = launch("home", dark: dark, arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])
             defer { app.terminate() }
 
-            let botTab = app.buttons["root-tab-bot"]
-            XCTAssertTrue(botTab.waitForExistence(timeout: 8), "Bot 模式下主导航应展示 Bot 标签")
-            XCTAssertTrue(botTab.isSelected)
+            let drawerBtn = app.buttons["orbis-bot-drawer-btn"]
+            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 8), "Bot 单页模式下顶栏左侧应展示抽屉入口")
+            XCTAssertFalse(app.buttons["root-tab-bot"].exists, "Bot 单页模式下应隐藏底部 Bot 标签栏")
             XCTAssertFalse(app.buttons["root-tab-chat"].exists, "Bot 模式下主导航应隐藏普通聊天入口")
 
             let workbench = app.descendants(matching: .any)["orbis-bot-task-strip"].firstMatch
@@ -283,9 +283,13 @@ final class OrbisUITests: XCTestCase {
 
             let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
             XCTAssertTrue(dock.waitForExistence(timeout: 5), "吸底拍板坞应在待拍板时浮现于输入框上方")
-            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch.exists)
             settle()
             capture("orbis-bot-workbench-\(suffix)", app: app)
+
+            // 展开工作台以查看协作组拓扑带与活跃任务
+            wbHeader.tap()
+            settle()
+            capture("orbis-bot-workbench-expanded-\(suffix)", app: app)
 
             let collabMini = app.descendants(matching: .any)["orbis-bot-collab-mini-cg-preview-dag"].firstMatch
             XCTAssertTrue(collabMini.waitForExistence(timeout: 5), "协作组卡片应展示可点击的微缩拓扑带")
@@ -304,31 +308,33 @@ final class OrbisUITests: XCTestCase {
             }
             XCTAssertTrue(canvasSheet.waitForNonExistence(timeout: 4))
 
+            // 收起工作台，打开左侧抽屉验证唯一普通会话入口与返回闭环
+            if wbHeader.exists && wbHeader.isHittable { wbHeader.tap(); settle() }
+            drawerBtn.tap()
+            let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
+            XCTAssertTrue(drawer.waitForExistence(timeout: 5), "点击左上角按钮应展开 Bot 抽屉")
+            let drawerSessions = app.buttons["orbis-bot-drawer-sessions"]
+            XCTAssertTrue(drawerSessions.waitForExistence(timeout: 4), "抽屉底部应展示唯一的普通会话入口")
+            settle()
+            capture("orbis-bot-drawer-\(suffix)", app: app)
+
+            drawerSessions.tap()
+            XCTAssertTrue(app.staticTexts["普通会话"].waitForExistence(timeout: 5), "点击普通会话应进入独立普通会话页")
+            settle()
+            capture("orbis-bot-normal-sessions-\(suffix)", app: app)
+            let backToBot = app.buttons.matching(NSPredicate(format: "label IN %@", ["返回", "Back"])).firstMatch
+            XCTAssertTrue(backToBot.waitForExistence(timeout: 4), "普通会话页应提供返回 Bot 按钮")
+            backToBot.tap()
+            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 5), "从普通会话返回后应回到 Bot 主对话页")
+
             let settingsBtn = app.buttons["orbis-bot-settings"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4))
             settingsBtn.tap()
 
             let sheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
             XCTAssertTrue(sheet.waitForExistence(timeout: 5))
-            let botModeBtn = app.buttons["orbis-app-mode-bot"]
-            let classicModeBtn = app.buttons["orbis-app-mode-classic"]
-            XCTAssertTrue(botModeBtn.waitForExistence(timeout: 4))
-            XCTAssertTrue(classicModeBtn.exists)
-            XCTAssertGreaterThanOrEqual(botModeBtn.frame.height, 47.5)
-            let directBtn = app.buttons["orbis-bot-open-direct-sessions"]
-            XCTAssertTrue(directBtn.exists)
-            XCTAssertGreaterThanOrEqual(directBtn.frame.height, 47.5)
-            let modelSelector = app.buttons["orbis-bot-model-selector"]
-            XCTAssertTrue(modelSelector.waitForExistence(timeout: 3))
-            XCTAssertGreaterThanOrEqual(modelSelector.frame.height, 47.5)
-            modelSelector.tap()
-            let autoOpt = app.buttons["orbis-bot-model-opt-auto"]
-            XCTAssertTrue(autoOpt.waitForExistence(timeout: 3))
-            XCTAssertGreaterThanOrEqual(autoOpt.frame.height, 47.5)
-            settle()
-            capture("orbis-bot-model-picker-\(suffix)", app: app)
-            autoOpt.tap()
-            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-soul-editor"].firstMatch.exists)
+            XCTAssertFalse(app.buttons["orbis-bot-open-direct-sessions"].exists, "Bot 设置内不应再保留重复的底层直连会话入口")
+            XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-soul-editor"].firstMatch.waitForExistence(timeout: 4))
             settle()
             capture("orbis-bot-settings-\(suffix)", app: app)
 
@@ -349,14 +355,20 @@ final class OrbisUITests: XCTestCase {
             saveBtn.tap()
             XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), "保存设置后表单应自动关闭")
 
-            settingsBtn.tap()
-            XCTAssertTrue(classicModeBtn.waitForExistence(timeout: 4))
+            // 从左侧抽屉进入全局设置，切换回普通模式并验证普通模式彻底移除 Bot 标签
+            drawerBtn.tap()
+            XCTAssertTrue(drawer.waitForExistence(timeout: 5))
+            let drawerSettings = app.buttons["orbis-bot-drawer-settings"]
+            XCTAssertTrue(drawerSettings.waitForExistence(timeout: 4))
+            drawerSettings.tap()
+            let classicModeBtn = app.buttons["orbis-app-mode-classic"]
+            XCTAssertTrue(classicModeBtn.waitForExistence(timeout: 5))
+            XCTAssertGreaterThanOrEqual(classicModeBtn.frame.height, 47.5)
             classicModeBtn.tap()
-            if !app.buttons["root-tab-chat"].waitForExistence(timeout: 2) {
-                let closeBtn = app.buttons["orbis-bot-settings-close"]
-                if closeBtn.exists && closeBtn.isHittable { closeBtn.tap() }
-            }
             XCTAssertTrue(app.buttons["root-tab-chat"].waitForExistence(timeout: 5), "切换到普通模式后应恢复多会话聊天主标签")
+            XCTAssertFalse(app.buttons["root-tab-bot"].exists, "普通模式下应彻底移除 Bot 标签")
+            settle()
+            capture("orbis-normal-mode-no-bot-\(suffix)", app: app)
         }
     }
 

@@ -2450,5 +2450,16 @@
   "清空": "Clear",
   "协作阵型": "Formation",
   "取消协作阵型": "Clear formation",
-  "选择协作阵型": "Choose formation"
+  "选择协作阵型": "Choose formation",
+  "打开菜单": "Open menu",
+  "最近完成": "Recently completed",
+  "最近完成 {0} 项": "{0} recently completed",
+  "随时待命，直接交代任务即可": "Ready whenever you are — just send a task",
+  "查看当前项目状态": "Check current project status",
+  "总结今天的工作进度": "Summarize today’s progress",
+  "检查未提交的改动": "Check uncommitted changes",
+  "确定取消与 {0} 的配对？": "Unpair from {0}?",
+  "普通会话": "Standard sessions",
+  "活跃普通会话": "Active sessions",
+  "{0} 运行中": "{0} running"
 }

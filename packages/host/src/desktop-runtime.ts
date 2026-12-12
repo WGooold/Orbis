@@ -10,6 +10,7 @@ import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
   AgentKindSchema,
+  BotThinkingLevelSchema,
   HostResourceActionSchema,
   ManagedExtensionTargetSchema,
   ManagedSkillTargetSchema,
@@ -2807,7 +2808,7 @@ export class DesktopRuntime {
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),
       ...(input.avatarId === null || typeof input.avatarId === "string" ? { avatarId: input.avatarId } : {}),
       ...(input.modelId === null || typeof input.modelId === "string" ? { modelId: input.modelId } : {}),
-      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: BotThinkingLevelSchema.parse(input.thinkingLevel) } : {}),
       ...(typeof input.allowApprovalDelegation === "boolean" ? { allowApprovalDelegation: input.allowApprovalDelegation } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
@@ -2845,7 +2846,7 @@ export class DesktopRuntime {
       ...(input.modelId === null || typeof input.modelId === "string"
         ? { modelId: typeof input.modelId === "string" ? (input.modelId.trim() || null) : null }
         : {}),
-      ...(typeof input.thinkingLevel === "string" ? { thinkingLevel: input.thinkingLevel as import("@orbis/protocol").BotThinkingLevel } : {}),
+      ...(input.thinkingLevel !== undefined ? { thinkingLevel: BotThinkingLevelSchema.parse(input.thinkingLevel) } : {}),
       ...(Array.isArray(input.projectDirs) ? { projectDirs: input.projectDirs.filter((d): d is string => typeof d === "string") } : {}),
     });
     if (

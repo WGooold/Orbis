@@ -12,8 +12,9 @@ import type {
   MutableModels,
   ProviderAuth,
   ProviderStreams,
+  ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
-import type { AgentKind } from "@orbis/protocol";
+import { BotThinkingLevelSchema, type AgentKind } from "@orbis/protocol";
 import { claudeOfficial } from "./provider-claude.js";
 import { codexOfficial } from "./provider-codex.js";
 import { providerFields, type ProviderFields } from "./provider-form.js";
@@ -347,33 +348,69 @@ function resolveCredentialValue(
   return "";
 }
 
-function collectModelEntries(
-  profile: ProviderProfile,
-  fields: ProviderFields,
-  activeModelId: string,
-): Array<{
+interface BridgedModelEntry {
   id: string;
   name: string;
-  reasoning: boolean;
+  reasoning?: boolean;
+  thinkingLevelMap?: ThinkingLevelMap;
   input: ("text" | "image")[];
   contextWindow: number;
   maxTokens: number;
   compat?: Record<string, unknown>;
-}> {
-  const out: Array<{
-    id: string;
-    name: string;
-    reasoning: boolean;
-    input: ("text" | "image")[];
-    contextWindow: number;
-    maxTokens: number;
-    compat?: Record<string, unknown>;
-  }> = [];
+}
+
+// Pi maps are sparse overrides (null disables a level); DSH and Codex catalogs
+// instead enumerate the allowed levels. Only expose values Pi can send.
+function bridgedThinking(kind: AgentKind, row: unknown): Pick<BridgedModelEntry, "reasoning" | "thinkingLevelMap"> {
+  if (!isRecord(row)) return {};
+  const thinkingLevelMap: ThinkingLevelMap = {};
+  if (kind === "dsh" && row.reasoningEfforts === false) return { reasoning: false };
+  const efforts = kind === "dsh" && isRecord(row.reasoningEfforts) ? row.reasoningEfforts : undefined;
+  const catalog = kind === "codex" && Array.isArray(row.reasoningLevels) && row.reasoningLevels.length
+    ? new Set(row.reasoningLevels) : undefined;
+  if (efforts || catalog) {
+    let reasoning = false;
+    for (const level of BotThinkingLevelSchema.options) {
+      const native = level === "off" ? "none" : level;
+      const mapped = efforts ? efforts[level] : catalog?.has(native) ? native : undefined;
+      // DSH off:null means turn reasoning off, whereas Pi off:null forbids it.
+      if (level === "off" && mapped === null) continue;
+      thinkingLevelMap[level] = typeof mapped === "string" ? mapped : null;
+      if (level !== "off" && typeof mapped === "string") reasoning = true;
+    }
+    return { reasoning, thinkingLevelMap };
+  }
+  if (isRecord(row.thinkingLevelMap)) {
+    for (const level of BotThinkingLevelSchema.options) {
+      const mapped = row.thinkingLevelMap[level];
+      if (mapped === null || typeof mapped === "string") thinkingLevelMap[level] = mapped;
+    }
+  }
+  return {
+    ...(typeof row.reasoning === "boolean" ? { reasoning: row.reasoning } : {}),
+    ...(isRecord(row.thinkingLevelMap) ? { thinkingLevelMap } : {}),
+  };
+}
+
+function collectModelEntries(
+  profile: ProviderProfile,
+  fields: ProviderFields,
+  activeModelId: string,
+): BridgedModelEntry[] {
+  const out: BridgedModelEntry[] = [];
+  // Preserve preferred ordering without letting an ID-only entry shadow its definition.
+  const definitions = new Map<string, Record<string, unknown>>();
+  for (const row of [...(fields.models ?? []), ...(fields.catalog ?? [])]) {
+    if (!isRecord(row)) continue;
+    const id = row.id ?? row.model;
+    if (typeof id === "string" && !definitions.has(id.trim())) definitions.set(id.trim(), row);
+  }
   const seen = new Set<string>();
-  const pushModel = (idRaw: unknown, raw?: Record<string, unknown>) => {
+  const pushModel = (idRaw: unknown) => {
     const id = typeof idRaw === "string" ? idRaw.trim() : "";
     if (!id || seen.has(id)) return;
     seen.add(id);
+    const raw = definitions.get(id);
     const rawName = typeof raw?.name === "string" && raw.name.trim() ? raw.name.trim() : id;
     const rawInput = Array.isArray(raw?.input)
       ? raw.input.filter((x): x is "text" | "image" => x === "text" || x === "image")
@@ -384,7 +421,6 @@ function collectModelEntries(
     const maxTokens = Number(raw?.maxTokens ?? raw?.max_tokens) > 0
       ? Number(raw?.maxTokens ?? raw?.max_tokens)
       : 16_384;
-    const reasoning = typeof raw?.reasoning === "boolean" ? raw.reasoning : true;
     const compat =
       raw?.compat && typeof raw.compat === "object" && !Array.isArray(raw.compat)
         ? (raw.compat as Record<string, unknown>)
@@ -394,7 +430,7 @@ function collectModelEntries(
     out.push({
       id,
       name: rawName,
-      reasoning,
+      ...bridgedThinking(profile.kind, raw),
       input: rawInput.length > 0 ? rawInput : ["text", "image"],
       contextWindow,
       maxTokens,
@@ -409,16 +445,7 @@ function collectModelEntries(
     if (fields.claude.opus) pushModel(fields.claude.opus);
     if (fields.claude.haiku) pushModel(fields.claude.haiku);
   }
-  if (Array.isArray(fields.models)) {
-    for (const row of fields.models) {
-      if (isRecord(row)) pushModel(row.id, row);
-    }
-  }
-  if (Array.isArray(fields.catalog)) {
-    for (const row of fields.catalog) {
-      if (isRecord(row)) pushModel(row.id, row);
-    }
-  }
+  for (const id of definitions.keys()) pushModel(id);
   if (profile.kind === "hermes" && typeof profile.config.default_model === "string") {
     pushModel(profile.config.default_model);
   }
@@ -798,20 +825,30 @@ export class BotModelResolver {
         : `${kindPrefix} · ${rawProfileName}`;
     providerLabels.set(providerId, humanProviderLabel);
 
-    const modelList: Model<Api>[] = rawEntries.map((entry) => ({
-      id: entry.id,
-      name: entry.name !== entry.id ? entry.name : `${humanProviderLabel} / ${entry.id}`,
-      api,
-      provider: providerId,
-      baseUrl,
-      reasoning: entry.reasoning,
-      input: entry.input,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: entry.contextWindow,
-      maxTokens: entry.maxTokens,
-      ...(cleanHeaders ? { headers: cleanHeaders } : {}),
-      ...(entry.compat ? { compat: entry.compat as never } : {}),
-    }));
+    const nativeProvider = kind === "codex" ? "openai" : fields.providerKey;
+    const overrides = kind === "pi" && isRecord(profile.config.modelOverrides) ? profile.config.modelOverrides : {};
+    const modelList: Model<Api>[] = rawEntries.map((entry) => {
+      const builtin = nativeProvider ? registry.getModel(nativeProvider, entry.id) : undefined;
+      const override = bridgedThinking(kind, overrides[entry.id]);
+      const baseMap = entry.thinkingLevelMap ?? builtin?.thinkingLevelMap;
+      const thinkingLevelMap = override.thinkingLevelMap ? { ...baseMap, ...override.thinkingLevelMap } : baseMap;
+      return {
+        id: entry.id,
+        name: entry.name !== entry.id ? entry.name : `${humanProviderLabel} / ${entry.id}`,
+        api,
+        provider: providerId,
+        baseUrl,
+        // Pi custom definitions without a reasoning flag are non-reasoning by default.
+        reasoning: override.reasoning ?? entry.reasoning ?? builtin?.reasoning ?? false,
+        ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+        input: entry.input,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: entry.contextWindow,
+        maxTokens: entry.maxTokens,
+        ...(cleanHeaders ? { headers: cleanHeaders } : {}),
+        ...(entry.compat ? { compat: entry.compat as never } : {}),
+      };
+    });
 
     const resolvedAuthPayload = Object.fromEntries([
       ...(!useAnthropicBearerHeader && credential ? [[AUTH_SLOT, credential]] : []),

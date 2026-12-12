@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CredentialStore } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type CredentialStore } from "@earendil-works/pi-ai";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import type { ProviderManager, ProviderProfile } from "./provider-manager.js";
@@ -18,6 +18,53 @@ const ANTH_AUTH_ENV = ["ANTHROPIC", "AUTH", "TOKEN"].join("_");
 const ANTH_KEY_ENV = ["ANTHROPIC", "API", "KEY"].join("_");
 
 describe("BotModelResolver (Orbis Bot provider bridging & isolation from standalone Pi CLI)", () => {
+  it("translates explicit provider allowlists without inventing other Pi levels", async () => {
+    const profiles: Record<string, ProviderProfile> = {
+      codex: {
+        kind: "codex", id: "relay", name: "Relay", config: {
+          config: 'model = "custom"\nmodel_provider = "relay"\n[model_providers.relay]\nbase_url = "https://relay.example/v1"\n',
+          auth: { OPENAI_API_KEY: "test" },
+          modelCatalog: [
+            { model: "custom", reasoningLevels: ["none", "low", "xhigh"] },
+            { model: "basic", reasoningLevels: ["none"] },
+          ],
+        },
+      },
+      dsh: {
+        kind: "dsh", id: "custom", name: "Custom", config: {
+          env: { TEST_KEY: "test" },
+          patch: `- id: llm-pi-ai
+  config:
+    providers:
+      custom:
+        apiKeyEnv: TEST_KEY
+        baseURL: https://relay.example/v1
+        models:
+          - id: deep
+            reasoningEfforts: { off: null, high: high, max: top }
+          - id: basic
+            reasoningEfforts: false
+- id: acp
+  config: { provider: custom, model: deep }`,
+        },
+      },
+    };
+    const providers = {
+      list: async (kind: string) => profiles[kind] ? [{ id: profiles[kind].id, enabled: true }] : [],
+      get: async (kind: string) => profiles[kind],
+    } as unknown as ProviderManager;
+    const resolver = new BotModelResolver({ providers, botAuthPath: null, piAgentDir: "", claudeConfigDir: "" });
+    const candidates = await resolver.listCandidates();
+    const levels = Object.fromEntries(candidates.map(({ provider, id, model }) => [
+      `${provider}/${id}`, getSupportedThinkingLevels(model),
+    ]));
+    expect(levels).toMatchObject({
+      "orbis-codex/custom": ["off", "low", "xhigh"], "orbis-codex/basic": ["off"],
+      "orbis-dsh/deep": ["off", "high", "max"], "orbis-dsh/basic": ["off"],
+    });
+    expect(candidates.find((c) => c.id === "deep")?.model.thinkingLevelMap?.max).toBe("top");
+  });
+
   it("reads ~/.pi/agent files strictly read-only as fallback and keeps Bot auth isolated in botAuthPath", async () => {
     const root = await mkdtemp(join(tmpdir(), "bot-resolver-pi-"));
     tempDirs.push(root);
@@ -46,7 +93,12 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
             baseUrl: "https://relay.example/v1",
             api: "openai-completions",
             [KEY_FIELD]: "lb-test-cred-456",
-            models: [{ id: "gpt-6-astra", name: "GPT-6 Astra" }],
+            modelOverrides: { "gpt-6-astra": { thinkingLevelMap: { low: null } } },
+            models: [
+              { id: "gpt-6-astra", name: "GPT-6 Astra", reasoning: true,
+                thinkingLevelMap: { minimal: null, off: null, xhigh: "extra", max: "max" } },
+              { id: "basic" },
+            ],
           },
         },
       }),
@@ -69,6 +121,11 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
     if (!custom.ready) throw new Error("expected custom ready");
     expect(custom.provider).toBe("orbis-pi-custom-l");
     expect(custom.modelId).toBe("gpt-6-astra");
+    expect(custom.model).toMatchObject({
+      reasoning: true, thinkingLevelMap: { minimal: null, off: null, low: null, xhigh: "extra", max: "max" },
+    });
+    expect(getSupportedThinkingLevels(custom.model)).toEqual(["medium", "high", "xhigh", "max"]);
+    expect((await resolver.resolve("orbis-pi-custom-l/basic")).model?.reasoning).toBe(false);
 
     const candidates = await resolver.listCandidates();
     expect(candidates.some((c) => c.provider === "orbis-pi-custom-l" && c.providerLabel === "Pi · LinkBus")).toBe(true);
@@ -203,6 +260,9 @@ describe("BotModelResolver (Orbis Bot provider bridging & isolation from standal
     });
     expect(pinned.status).toBe("applied");
     expect(pinned.snapshot.modelId).toBe("orbis-claude-direct-2/claude-opus-4-6");
+    const native = autoResolved.models.getModel("anthropic", "claude-opus-4-6")!;
+    expect(pinned.snapshot.supportedThinkingLevels).toEqual(getSupportedThinkingLevels(native));
+    expect(pinned.snapshot.supportedThinkingLevels).toContain("max");
 
     const resetAuto = await bot.configure({
       expectedRevision: pinned.snapshot.revision,

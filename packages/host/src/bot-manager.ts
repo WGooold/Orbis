@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
+  BotThinkingLevelSchema,
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   botSkillTargetId,
@@ -53,7 +54,8 @@ import {
   type NodeOutcomeTransition,
   type PersistedCollabGroupRecord,
 } from "./bot-collab.js";
-import { BotCoreEngine } from "./bot-core-engine.js";
+import { createBotCodingTools } from "./bot-coding-tools.js";
+import { BotCoreEngine, botThinkingState } from "./bot-core-engine.js";
 import { BotHistoryService, type BotHistorySessionRecord } from "./bot-history.js";
 import {
   READD_GUARD_WINDOW_MS,
@@ -395,6 +397,7 @@ export class BotManager {
       new BotModelResolver({
         ...(options?.providers ? { providers: options.providers } : {}),
         botAuthPath: join(this.#stateDir, "bot", "auth.json"),
+        piAgentDir: "",
       });
 
     this.#historyService = new BotHistoryService({
@@ -422,7 +425,13 @@ export class BotManager {
       modelResolver: this.#modelResolver,
       preferredModelId: () => this.#ledgerCache?.modelId ?? null,
       buildSystemPrompt: () => this.#buildForemanSystemPrompt(),
-      tools: createBotForemanTools(this.#createForemanToolCallbacks()),
+      tools: [
+        ...createBotCodingTools({
+          botHomeDir: this.#homeDir,
+          getProjectDirs: () => this.#ledgerCache?.projectDirs ?? [],
+        }),
+        ...createBotForemanTools(this.#createForemanToolCallbacks()),
+      ],
     });
 
     this.#scheduler = new BotBackgroundScheduler({
@@ -1183,9 +1192,7 @@ export class BotManager {
           typeof raw.modelId === "string" && raw.modelId.trim()
             ? raw.modelId.trim().slice(0, 160)
             : null,
-        ...(typeof raw.thinkingLevel === "string"
-          ? { thinkingLevel: raw.thinkingLevel as BotThinkingLevel }
-          : {}),
+        thinkingLevel: BotThinkingLevelSchema.catch("medium").parse(raw.thinkingLevel),
         settledRecords: Array.isArray(raw.settledRecords)
           ? (raw.settledRecords as BotSettledRecord[]).slice(-64)
           : [],
@@ -2616,7 +2623,7 @@ export class BotManager {
       ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())]
       : [];
     const [modelProbe, rawCandidates] = await Promise.all([
-      this.#modelResolver.resolve(ledger.modelId).catch(() => ({
+      this.#coreEngine.resolveModel(ledger.modelId).catch(() => ({
         ready: false as const,
         reason: "no_configured_model_credentials" as const,
       })),
@@ -2629,12 +2636,7 @@ export class BotManager {
       modelId: c.id,
       label: c.label,
     }));
-    const activeInfo = this.#coreEngine.getActiveModelInfo();
-    const modelLabel = activeInfo
-      ? `${activeInfo.provider}/${activeInfo.id}`
-      : modelProbe.ready
-        ? modelProbe.modelLabel
-        : (ledger.modelId ?? null);
+    const modelLabel = modelProbe.ready ? modelProbe.modelLabel : (ledger.modelId ?? null);
     const runningCount = ledger.items.filter((i) => i.status === "running").length;
     const itemNeedsYouIds = new Set(ledger.items.filter((i) => i.status === "needs_you").map((i) => i.id));
     const groupActionableCount = (ledger.collabGroups ?? []).filter(
@@ -2774,7 +2776,7 @@ export class BotManager {
       modelLabel,
       modelReady: modelProbe.ready,
       availableModels,
-      thinkingLevel: ledger.thinkingLevel ?? "medium",
+      ...botThinkingState(modelProbe.ready ? modelProbe.model : null, ledger.thinkingLevel),
       deskDigest: {
         generatedAt: now,
         gitReady: true,
@@ -2806,12 +2808,24 @@ export class BotManager {
       modelId?: string | null;
       thinkingLevel?: BotThinkingLevel;
     },
-    _options?: { actor?: "owner" | "bot" },
+    options?: { actor?: "owner" | "bot"; defaultThinkingLevel?: BotThinkingLevel },
   ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
-    void _options;
     const ledger = await this.#loadLedger();
     if (patch.expectedRevision !== undefined && patch.expectedRevision !== ledger.revision) {
       return { status: "conflict", message: "Bot 配置已在其他端更新", snapshot: await this.read() };
+    }
+    // Validate against the target (not the previous model), before mutating any part of the patch.
+    const modelId = patch.modelId === undefined ? (ledger.modelId ?? null) : patch.modelId?.trim().slice(0, 160) || null;
+    const modelChanged = modelId !== (ledger.modelId ?? null);
+    let level = patch.thinkingLevel ?? options?.defaultThinkingLevel ?? ledger.thinkingLevel;
+    if (modelChanged || patch.thinkingLevel !== undefined || options?.defaultThinkingLevel !== undefined) {
+      const resolved = await this.#coreEngine.resolveModel(modelId, modelChanged);
+      const state = botThinkingState(resolved.model, level);
+      if (patch.thinkingLevel !== undefined && !state.supportedThinkingLevels.includes(patch.thinkingLevel)) {
+        return { status: "error", message: "当前模型不支持该思考深度", snapshot: await this.read() };
+      }
+      // A missing credential is not evidence that a saved preference is invalid.
+      if (resolved.ready) level = state.thinkingLevel;
     }
     await this.ensureHome();
     const currentFiles = await this.#readHomeFiles();
@@ -2870,18 +2884,14 @@ export class BotManager {
         changed = true;
       }
     }
-    if (patch.modelId !== undefined) {
-      const normalizedModel =
-        patch.modelId && patch.modelId.trim() ? patch.modelId.trim().slice(0, 160) : null;
-      if (normalizedModel !== (ledger.modelId ?? null)) {
-        ledger.modelId = normalizedModel;
-        await this.#coreEngine.probeModel(normalizedModel).catch(() => null);
-        changed = true;
-      }
+    if (modelChanged) {
+      ledger.modelId = modelId;
+      await this.#coreEngine.probeModel(modelId);
+      changed = true;
     }
-    if (patch.thinkingLevel !== undefined && patch.thinkingLevel !== ledger.thinkingLevel) {
-      ledger.thinkingLevel = patch.thinkingLevel;
-      await this.#coreEngine.setThinkingLevel(patch.thinkingLevel);
+    if (level !== undefined && (modelChanged || level !== ledger.thinkingLevel)) {
+      ledger.thinkingLevel = level;
+      await this.#coreEngine.setThinkingLevel(level);
       changed = true;
     }
     if (patch.worktreeRoot !== undefined) {
@@ -3027,7 +3037,7 @@ export class BotManager {
         await this.#flushPendingNotices(ledger);
       }
     } else {
-      await this.#coreEngine.probeModel(ledger.modelId).catch(() => null);
+      await this.#coreEngine.probeModel().catch(() => null);
       if (rawPrompt) {
         this.recordOwnerPrompt(rawPrompt);
         const expandedPrompt = await this.expandSkillPrompt(rawPrompt);

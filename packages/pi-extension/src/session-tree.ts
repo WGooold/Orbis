@@ -2,7 +2,7 @@ import type { SessionEntry, SessionTreeNode } from "@earendil-works/pi-coding-ag
 import type { RuntimeSlashCommandOption } from "@orbis/protocol";
 import { REMOTE_TURN_STARTED_CUSTOM_TYPE, REMOTE_TURN_TIMING_CUSTOM_TYPE } from "./pi-adapter.js";
 
-const settingsTypes = new Set(["label", "custom", "model_change", "thinking_level_change", "session_info"]);
+const settingsTypes = new Set(["label", "custom", "model_change", "thinking_level_change", "session_info", "usage", "context_edit"]);
 
 const textContent = (content: unknown): string => {
   if (typeof content === "string") return content;
@@ -31,6 +31,8 @@ const entryPreview = (entry: SessionEntry): string => {
     case "custom": return entry.customType;
     case "model_change": return `${entry.provider}/${entry.modelId}`;
     case "thinking_level_change": return entry.thinkingLevel;
+    case "usage": return entry.note || entry.kind;
+    case "context_edit": return entry.type;
     case "session_info": return entry.name ?? "session_info";
     case "label": return entry.label ?? "label";
   }
