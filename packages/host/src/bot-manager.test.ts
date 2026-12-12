@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, type Tool } from "@earendil-works/pi-ai";
 import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { BotStatus } from "@orbis/protocol";
+import { WIRE_AGENT_KINDS, type BotStatus } from "@orbis/protocol";
 import { Value } from "typebox/value";
 import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -372,6 +372,36 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await dispatch("scoped");
     expect(launches[4]?.configuration).toEqual({ permissions: { sandbox: "dangerFullAccess" } });
     manager.dispose();
+  });
+
+  // Other dispatchable backends have no independent full sandbox setting. A tool
+  // payload must not substitute approval bypasses for the Codex worker default.
+  const nativeWorkers = WIRE_AGENT_KINDS.filter(kind =>
+    !["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "openclaw"].includes(kind));
+  it.each(nativeWorkers)("keeps native permissions on project-bound %s dispatch", async agentKind => {
+    const root = await makeTempDir("orbis-bot-native-workers-");
+    const repoPath = join(root, "project");
+    await mkdir(repoPath);
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex"], dispatchableAgents: () => ["codex", agentKind],
+      listSessions: async () => [], activateSession: async request => {
+        launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: "worker", runtimeId: "rt-worker" };
+      }, sendPrompt: async () => true, runtimeStatus: () => "running" });
+    try {
+      expect((await manager.configure({ projectDirs: [repoPath] })).status).toBe("applied");
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+        title: "implement", repoPath, agentKind, prompt: "implement",
+        configuration: { permissions: { mode: "bypassPermissions", "permission-preset": "danger-full-access", "agy-tool-approval": "auto-tools" } },
+      })]), fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: "implement" });
+      expect(launches).toHaveLength(1);
+      expect(launches[0]).toMatchObject({ purpose: "worker", target: { type: "new", agentKind, cwd: repoPath } });
+      expect(launches[0]?.configuration?.permissions).toBeUndefined();
+      expect(launches[0]?.savedCodexPermissionIds).toBeUndefined();
+    } finally { manager.dispose(); }
   });
 
   it("resolves queued workers and collaboration nodes at launch, without trusting tool permissions or escaped paths", async () => {

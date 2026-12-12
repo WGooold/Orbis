@@ -4230,6 +4230,8 @@ export class BotManager {
     requireCurrent();
     // Resolve at launch, not at enqueue time. Neither the foreman nor a persisted queue
     // entry is an authority for Codex worker permissions. Keep unrelated launch options.
+    // Only Codex exposes a sandbox independent of approvals. DeepSeek's full preset
+    // also selects `never`; Claude's bypass mode skips permission checks.
     let configuration = spec.configuration;
     const savedCodexPermissionIds: string[] = [];
     if (isCodexKind(spec.agentKind)) {

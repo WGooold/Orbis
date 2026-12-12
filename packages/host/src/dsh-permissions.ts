@@ -10,7 +10,7 @@ export function dshPermissionOptions(value: unknown): NonNullable<RuntimeSlashCo
     const labels: Record<string, string> = { "workspace-write": "工作区可写", "danger-full-access": "完全访问", "read-only": "只读", auto: "自动审查" };
     const descriptions: Record<string, string> = {
       "workspace-write": "工作区内可修改；越界操作仍需单次批准。",
-      "danger-full-access": "允许访问工作区外文件，仍受电脑账户权限限制。",
+      "danger-full-access": "内置预设允许访问工作区外文件，审批为「不申请审批」，仍受电脑账户权限限制。",
       auto: "由 DSH 自动审查操作，审查仍可能拒绝。",
     };
     return [{ value: item.value, label: labels[item.value] ?? String(item.name ?? item.value),

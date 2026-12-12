@@ -68,6 +68,8 @@ describe("DSH permission management projection", () => {
     const result = dshPermissionManagement(dshPermissions("danger-full-access"), nativeOptions)!;
     expect(result.tone).toBe("unknown");
     expect(result.settings).toEqual([{ id: "permission-preset", label: "会话权限预设", currentValue: "danger-full-access", options: nativeOptions }]);
+    // The preset changes approvals too, but its name is not proof of the current policy.
+    expect(nativeOptions.find(option => option.value === "danger-full-access")?.description).toContain("不申请审批");
     expect(result.details).toContain("文件范围：未知");
     expect(result.details).toContain("网络：未知");
     expect(result.details).toContain("审批：未知");

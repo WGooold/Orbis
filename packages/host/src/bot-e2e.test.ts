@@ -33,6 +33,9 @@ import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import type { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
+import { DshRuntime } from "./dsh-runtime.js";
+import type { DshWebConnection } from "./dsh-web-client.js";
+import { DSH_DESKTOP_FLAVOR, DSH_WEB_FLAVOR } from "./dsh-web-runtime.js";
 import { ExtensionManager } from "./extension-manager.js";
 import { HostService } from "./host-service.js";
 
@@ -262,6 +265,51 @@ afterEach(async () => {
 });
 
 describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
+  // A full DSH preset would also suppress approval requests. Verify the actual
+  // Web/Desktop launch RPCs, with an explicitly chosen lower preset as a control.
+  it.each([DSH_WEB_FLAVOR, DSH_DESKTOP_FLAVOR])("preserves native $kind approvals on new workers", async flavor => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-dsh-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    let created = 0;
+    const request = vi.fn<(method: string, args?: unknown) => Promise<unknown>>(async method => {
+      if (method === "session/list") return { items: [] };
+      if (method === "workspace/create") return { workspace: { workspaceId: "project" } };
+      if (method === "session/create") return { sessionId: `worker-${++created}` };
+      if (method === "permissionPresets/catalog") return { options: [{ value: "workspace-write" }, { value: "danger-full-access" }] };
+      if (method === "commands/execute") return { result: { kind: "success" } };
+      if (method === "session/projections") return { asOfSeq: 1, values: { permissions: { currentValue: "workspace-write" } } };
+      return {};
+    });
+    const runtime = new DshRuntime({
+      onEvent: undefined, onExit: undefined, onReconnect: undefined, request: request as DshWebConnection["request"],
+      respondEvent: vi.fn(async () => {}), stop: vi.fn(async () => {}),
+      subscribe(method, _args, frame) {
+        if (method === "workspace/follow") queueMicrotask(() => frame({ type: "baseline", value: { archivedSessionIds: [] } }));
+        return () => {};
+      },
+    }, undefined, { flavor });
+    const bot = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    const attach = vi.spyOn(bot, "attachHost");
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, botManager: bot,
+      sessionsRoot: join(stateDir, "pi"), loopback: false, lan: false, reconnect: false,
+      ...(flavor.kind === "dsh" ? { dshRuntime: runtime } : { dshDesktopRuntime: runtime }),
+    });
+    await activeHost.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    expect(callbacks.dispatchableAgents?.()).toContain(flavor.kind);
+    const input = { target: { type: "new", agentKind: flavor.kind, cwd }, purpose: "worker" } as const;
+    const worker = await callbacks.activateSession(input);
+    expect(worker.sessionId).toBe(`${flavor.prefix}worker-1`);
+    expect(request).toHaveBeenCalledWith("session/create", { request: { workspaceId: "project" } });
+    const commands = () => request.mock.calls.filter(([method]) => method === "commands/execute");
+    expect(commands()).toEqual([]);
+    await callbacks.activateSession({ ...input, configuration: { permissions: { "permission-preset": "workspace-write" } } });
+    expect(commands()).toEqual([["commands/execute", { agentId: "worker-2", line: "/permission workspace-write", submittedAttachments: [] }]]);
+  });
+
   it("binds bot launches and failed-start cleanup to the new native identity, never another runtime in that cwd", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-launch-"));
     tempDirs.push(stateDir);
