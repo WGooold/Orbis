@@ -468,6 +468,13 @@ struct AttachmentStrip: View {
     let actions: ChatSessionActions
     let tasks: [FileTransfer]
     let preparing: Bool
+    @State private var preview: FileTransfer?
+
+    private func attachment(_ id: String) -> FileTransfer? {
+        guard actions.isCurrent else { return nil }
+        return actions.connection.transfers.stagedAttachment(id, runtimeId: actions.runtimeId, sessionId: actions.sessionId)
+    }
+
     var body: some View {
         if preparing { ProgressView(L10n.tr("正在准备附件…")).font(.orbisCaption()).padding(.top, 10) }
         if !tasks.isEmpty {
@@ -475,14 +482,11 @@ struct AttachmentStrip: View {
                 HStack(spacing: 12) {
                     ForEach(tasks) { task in
                         HStack(spacing: 10) {
-                            OrbisActionSymbol(systemName: "doc")
-                            VStack(alignment: .leading, spacing: 3) {
-                                FileNameText(name: task.name).font(.orbisCaption(.medium))
-                                HStack(spacing: 6) {
-                                    Text(task.error ?? (task.status == "completed" ? L10n.tr("已上传") : transferStatusTitle(task.status))).lineLimit(1)
-                                    if task.error == nil && task.status != "completed" { Text(byteCount(task.received)).fixedSize() }
-                                }.font(.orbisCaption())
-                            }.frame(maxWidth: 180, alignment: .leading)
+                            if DownloadedFilePage.supportsPreview(task), attachment(task.id) != nil {
+                                Button { preview = attachment(task.id) } label: { attachmentLabel(task) }
+                                    .buttonStyle(.plain).accessibilityHint(L10n.tr("预览"))
+                                    .accessibilityIdentifier("chat-attachment-preview-\(task.id)")
+                            } else { attachmentLabel(task) }
                             if ["paused", "failed"].contains(task.status) {
                                 OrbisIconButton(symbol: "arrow.clockwise", label: L10n.tr("重试上传"), size: 28) { actions.restartUpload(task.id) }
                             }
@@ -490,8 +494,23 @@ struct AttachmentStrip: View {
                         }.padding(.horizontal, 12).padding(.vertical, 6).neuSurface(inset: true, radius: 14, intensity: 0.45)
                     }
                 }.padding(.horizontal, 16).padding(.vertical, 6).padding(.top, 4)
+            }.sheet(item: $preview) { task in
+                DownloadedFilePage(task: attachment(task.id), back: { preview = nil })
             }
         }
+    }
+
+    private func attachmentLabel(_ task: FileTransfer) -> some View {
+        HStack(spacing: 10) {
+            OrbisActionSymbol(systemName: "doc")
+            VStack(alignment: .leading, spacing: 3) {
+                FileNameText(name: task.name).font(.orbisCaption(.medium))
+                HStack(spacing: 6) {
+                    Text(task.error ?? (task.status == "completed" ? L10n.tr("已上传") : transferStatusTitle(task.status))).lineLimit(1)
+                    if task.error == nil && task.status != "completed" { Text(byteCount(task.received)).fixedSize() }
+                }.font(.orbisCaption())
+            }.frame(maxWidth: 180, alignment: .leading)
+        }.contentShape(Rectangle())
     }
 }
 

@@ -48,6 +48,26 @@ class DraftStore(context: Context) {
         editor.apply()
     }
 
+    // Before host.bot.snapshot there is no session. Never use the selected worker as a fallback.
+    private fun openingKey(device: DeviceCredential, botId: String) = draftPreferenceKey(
+        DraftIdentity(device.relayUrl, device.deviceId, "bot-opening:$botId", null))
+
+    internal fun opening(device: DeviceCredential, botId: String): String =
+        preferences.getString(openingKey(device, botId), "").orEmpty()
+
+    internal fun saveOpening(device: DeviceCredential, botId: String, value: String) {
+        preferences.edit().putString(openingKey(device, botId), value.takeIf(String::isNotBlank)).apply()
+    }
+
+    /** One preferences transaction: neither overwrite an existing live draft nor move the same text twice. */
+    internal fun adoptOpening(device: DeviceCredential, botId: String, runtime: RuntimeSummary): String? {
+        val text = opening(device, botId).takeIf(String::isNotBlank) ?: return null
+        val combined = listOf(load(device, runtime), text).filter(String::isNotBlank).joinToString("\n\n")
+        preferences.edit().remove(openingKey(device, botId))
+            .putString(draftPreferenceKey(draftIdentity(device, runtime)), combined).apply()
+        return combined
+    }
+
     /** ADR-0049 §6.2 / V17：写入通道前另存的等待消息正文；写入或用户处理后删除。 */
     fun saveWaiting(device: DeviceCredential, runtime: RuntimeSummary, messageId: String, text: String) {
         preferences.edit().putString(waitingDraftKey(draftPreferenceKey(draftIdentity(device, runtime)), messageId), text).apply()

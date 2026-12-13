@@ -298,6 +298,104 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(title.label.contains("检查服务端连接状态"), title.label)
     }
 
+    func testBotChatHistoryDownloadsAndWorkspaceKeepDraft() {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-shared-workspace", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        let menu = app.buttons["bot-chat-menu"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["orbis-bot-workbench-entry"].isHittable)
+        XCTAssertTrue(app.buttons["orbis-bot-settings"].isHittable)
+        composer.tap(); composer.typeText("bot draft")
+        menu.tap()
+        let history = app.buttons["bot-chat-history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 4))
+        history.tap()
+        let search = app.textFields["bot-history-search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap(); search.typeText("Android")
+        let match = app.buttons["bot-history-row-m1"]
+        XCTAssertTrue(match.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["bot-history-row-m3"].exists)
+        match.tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 4))
+        XCTAssertTrue((composer.value as? String)?.contains("bot draft") == true)
+        capture("bot-history-located", app: app)
+        menu.tap()
+        let downloads = app.buttons["chat-downloads"]
+        XCTAssertTrue(downloads.waitForExistence(timeout: 4)); downloads.tap()
+        XCTAssertTrue(app.staticTexts["下载"].waitForExistence(timeout: 4))
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        XCTAssertTrue((composer.value as? String)?.contains("bot draft") == true)
+        menu.tap()
+        let workspace = app.buttons["orbis-bot-workspace-btn"]
+        XCTAssertTrue(workspace.waitForExistence(timeout: 4)); workspace.tap()
+        XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 5))
+        capture("bot-shared-workspace", app: app)
+    }
+
+    func testBotChatColdDownloadsAndWorkspaceKeepDraft() {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-bot-cold-failure",
+                                             "--preview-shared-workspace", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        input.tap(); input.typeText("cold draft")
+        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
+        app.buttons["chat-downloads"].tap()
+        XCTAssertTrue(app.staticTexts["下载"].waitForExistence(timeout: 4))
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue((input.value as? String)?.contains("cold draft") == true)
+        let workspace = app.buttons["orbis-bot-workspace-btn"]
+        XCTAssertTrue(waitUntilEnabled(workspace, timeout: 4)); workspace.tap()
+        XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["主目录"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["workspace-assign-bot-folder"].exists)
+        capture("bot-cold-workspace", app: app)
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["工作区"].waitForNonExistence(timeout: 4))
+        XCTAssertTrue((input.value as? String)?.contains("cold draft") == true)
+    }
+
+    func testBotChatColdFailureDoesNotConsumeDraft() {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-bot-cold-failure", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["orbis-bot-workspace-btn"].exists)
+        XCTAssertTrue(app.buttons["chat-downloads"].isHittable)
+        input.tap(); input.typeText("check draft")
+        let send = app.buttons["orbis-bot-cold-send"]
+        XCTAssertTrue(waitUntilEnabled(send, timeout: 3)); send.tap()
+        XCTAssertTrue(app.buttons["orbis-bot-wake-retry"].waitForExistence(timeout: 5))
+        XCTAssertTrue((input.value as? String)?.contains("check draft") == true)
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
+        capture("bot-cold-draft-recovery", app: app)
+    }
+
+    func testBotChatUploadPreviewAndSend() {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-upload-waiting", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        let preview = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-attachment-preview-")).firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 6)); preview.tap()
+        let back = app.buttons["返回"].firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["此文件无法预览"].exists)
+        capture("bot-staged-attachment", app: app)
+        back.tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        composer.tap(); composer.typeText("inspect upload")
+        app.buttons["发送消息"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["inspect upload"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["移除附件 截图.png"].exists)
+        XCTAssertFalse((composer.value as? String)?.contains("inspect upload") == true)
+    }
+
     func testOrbisBotCardAndSettingsSheetInBothAppearances() {
         for dark in [false, true] {
             let suffix = dark ? "dark" : "light"
@@ -3556,10 +3654,10 @@ final class OrbisUITests: XCTestCase {
     }
 
     /// Touch the visible portion as a person would; element.press may auto-scroll a clipped lazy row.
-    private func visibleMessagePressPoint(_ message: XCUIElement, app: XCUIApplication) -> XCUICoordinate {
+    private func visibleMessagePressPoint(_ message: XCUIElement, app: XCUIApplication, bot: Bool = false) -> XCUICoordinate {
         var visible = CGRect.zero
         for _ in 0..<5 {
-            let top = app.buttons["历史与分支"].frame.maxY + 8
+            let top = app.buttons[bot ? "bot-chat-menu" : "历史与分支"].frame.maxY + 8
             let bottom = app.descendants(matching: .any)["chat-composer"].firstMatch.frame.minY - 12
             let viewport = CGRect(x: 0, y: top, width: app.frame.width, height: max(0, bottom - top))
             visible = message.frame.intersection(viewport)
@@ -3635,6 +3733,10 @@ final class OrbisUITests: XCTestCase {
         let restored = NSPredicate(format: "value CONTAINS %@", "聊天输入和滚动也要保持一致。")
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: restored, object: composer)], timeout: 8), .completed)
     }
+    func testBotChatMessageTextSelection() {
+        verifyMessageTextSelection(arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])
+    }
+
     func testMessageTextSelectionIsExplicitAndReturnsToTheSameBubble() {
         verifyMessageTextSelection()
     }
@@ -3646,10 +3748,12 @@ final class OrbisUITests: XCTestCase {
     }
 
     private func verifyMessageTextSelection(dark: Bool = false, arguments: [String] = []) {
-        let app = launch("chat", dark: dark, arguments: arguments)
+        let bot = arguments.contains("--preview-host-bot")
+        let app = launch(bot ? "home" : "chat", dark: dark, arguments: arguments)
+        if bot { XCTAssertTrue(app.buttons["bot-chat-menu"].waitForExistence(timeout: 8)) }
         let message = app.staticTexts["聊天输入和滚动也要保持一致。"].firstMatch
         XCTAssertTrue(message.waitForExistence(timeout: 8))
-        let pressPoint = visibleMessagePressPoint(message, app: app)
+        let pressPoint = visibleMessagePressPoint(message, app: app, bot: bot)
         let before = message.frame
         pressPoint.press(forDuration: 0.6)
         let select = app.buttons["select-message-text-m3"]
@@ -3667,12 +3771,12 @@ final class OrbisUITests: XCTestCase {
         nativeCopy.tap()
         app.buttons["关闭文字选择"].tap()
         XCTAssertFalse(body.exists)
-        XCTAssertTrue(app.buttons["历史与分支"].exists)
+        XCTAssertTrue(app.buttons[bot ? "bot-chat-menu" : "历史与分支"].exists)
         XCTAssertEqual(message.frame.minY, before.minY, accuracy: 1)
-        visibleMessagePressPoint(message, app: app).press(forDuration: 0.6)
+        visibleMessagePressPoint(message, app: app, bot: bot).press(forDuration: 0.6)
         XCTAssertTrue(app.buttons["copy-message-m3"].waitForExistence(timeout: 3))
         XCTAssertEqual(app.buttons["copy-message-m3"].label, "复制消息")
-        let header = app.buttons["历史与分支"].frame
+        let header = app.buttons[bot ? "bot-chat-menu" : "历史与分支"].frame
         app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: header.midX, dy: header.midY)).tap()
         let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
         composer.tap(); composer.press(forDuration: 0.7)

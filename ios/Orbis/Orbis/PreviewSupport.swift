@@ -1,4 +1,5 @@
 #if DEBUG
+import CryptoKit
 import Foundation
 import SwiftUI
 import UIKit
@@ -565,7 +566,8 @@ func makePreviewStore(screen: String) -> OrbisStore {
         // wait until a follow-up message is sent while launching before coming online.
         (store?.pendingSends.items.filter { if case .waiting = $0.state { return true }; return false }.count ?? 0) >= 2
     }
-    if screen == "chat", let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-upload-waiting") }) {
+    if screen == "chat" || ProcessInfo.processInfo.arguments.contains("--preview-host-bot"),
+       let mode = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--preview-upload-waiting") }) {
         // 夹具（ADR-0049 §6.1–§6.2）：输入框挂一个正在上传的图片；带着它发出消息后推进进度，
         // 再完成上传（`--preview-upload-waiting`）或失败（`--preview-upload-waiting=fail`）。
         Task { @MainActor in await previewUploadWhileWaiting(store, failing: mode.hasSuffix("=fail")) }
@@ -685,15 +687,17 @@ private struct PreviewHistoryPrependControl: View {
 private func previewUploadWhileWaiting(_ store: OrbisStore, failing: Bool) async {
     for _ in 0..<100 where store.selectedRuntime?.sessionId == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
     guard let runtime = store.selectedRuntime, let hostId = store.selectedHostId else { return }
-    let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("orbis-preview-upload.png")
+    let id = UUID().uuidString
+    let url = store.transfers.previewStagingURL(id)
     let image = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 120)).pngData { context in
         UIColor(red: 0.36, green: 0.55, blue: 0.95, alpha: 1).setFill(); context.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
         UIColor(red: 0.98, green: 0.78, blue: 0.32, alpha: 1).setFill(); context.cgContext.fillEllipse(in: CGRect(x: 30, y: 30, width: 60, height: 60))
     }
     try? image.write(to: url)
-    let id = "preview-upload-1", size: Int64 = 4_200_000
+    let size: Int64 = 4_200_000
     store.transfers.previewBeginUpload(FileTransfer(id: id, hostKey: store.transfers.hostKey, hostId: hostId, runtimeId: runtime.runtimeId,
-        sessionId: runtime.sessionId, direction: "upload", name: "截图.png", size: size, received: size / 10, sha256: String(repeating: "a", count: 64),
+        sessionId: runtime.sessionId, direction: "upload", name: "截图.png", size: size, received: size / 10,
+        sha256: SHA256.hash(data: image).map { String(format: "%02x", $0) }.joined(),
         localPath: url.path, remotePath: "/Projects/orbis/.orbis-uploads/aaaa", status: "uploading"))
     // 等用户带着它发出消息，再推进；没有发出则一直停在上传中。
     while !store.pendingSends.items.contains(where: { $0.uploadIds.contains(id) }) { try? await Task.sleep(nanoseconds: 200_000_000) }
@@ -1301,7 +1305,7 @@ private final class PreviewTransport: OrbisTransport {
                 ready["deviceFeatures"] = negotiatedFeatures
             }
             receive(ready, "ctl")
-            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot") {
+            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot"), !ProcessInfo.processInfo.arguments.contains("--preview-bot-cold-failure") {
                 receive(["type": "host.bot.snapshot", "requestId": "preview-bot-init", "snapshot": self.previewBotSnapshot()], "ctl")
             }
             var path: [String: Any] = ["type": "device.path", "path": "relay"]
@@ -1762,6 +1766,12 @@ private final class PreviewTransport: OrbisTransport {
             receive?(["type": "agent.extensions.result", "requestId": object["requestId"]!,
                       "status": "applied", "message": "已重新同步 2 项扩展配置",
                       "snapshot": previewExtensionsSnapshot()], "ctl")
+        } else if ProcessInfo.processInfo.arguments.contains("--preview-bot-cold-failure"),
+                  let type = object["type"] as? String, ["host.bot.read", "host.bot.open"].contains(type) {
+            if type == "host.bot.open" {
+                receive?(["type": "protocol.error", "requestId": object["requestId"]!, "code": "bot_operation_failed",
+                          "message": "Preview: Bot unavailable"], "ctl")
+            }
         } else if object["type"] as? String == "host.bot.read" {
             receive?(["type": "host.bot.snapshot", "requestId": object["requestId"]!,
                       "snapshot": previewBotSnapshot()], "ctl")

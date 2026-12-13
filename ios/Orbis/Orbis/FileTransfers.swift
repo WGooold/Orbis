@@ -281,6 +281,15 @@ final class FileTransfers: ObservableObject {
               let path = task.localPath, URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL else { return nil }
         return task
     }
+    /// Only the transfer worker's staged copy can be previewed, never a picker
+    /// URL, import source, remote path, or an upload from a different session.
+    func stagedAttachment(_ id: String, runtimeId: String, sessionId: String?) -> FileTransfer? {
+        guard let task = currentTasks.first(where: { $0.id == id }), task.direction == "upload", task.attached,
+              task.runtimeId == runtimeId, task.sessionId == sessionId, let path = task.localPath,
+              UUID(uuidString: task.id) != nil,
+              URL(fileURLWithPath: path).standardizedFileURL == root.appendingPathComponent(id + ".upload").standardizedFileURL else { return nil }
+        return task
+    }
     var activeCount: Int { currentTasks.filter { ["queued", "downloading", "uploading", "verifying"].contains($0.status) }.count }
     var hostKey: String { pairing.map(Self.pairingKey) ?? "" }
     static func pairingKey(_ host: HostPairing) -> String {
@@ -686,6 +695,10 @@ final class FileTransfers: ObservableObject {
 extension FileTransfers {
     /// 预览夹具（`--preview-upload-waiting`）：插入一个正在上传的附件，再推进进度、完成或失败。
     /// 不连接电脑、不写传输元数据；只用于界面审阅与 UI 自动化。
+    func previewStagingURL(_ id: String) -> URL {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root.appendingPathComponent(id + ".upload")
+    }
     func previewBeginUpload(_ task: FileTransfer) { tasks.insert(task, at: 0) }
     func previewProgress(_ id: String, received: Int64) {
         if let index = tasks.firstIndex(where: { $0.id == id }) { tasks[index].received = min(received, tasks[index].size) }

@@ -340,6 +340,12 @@ private struct LocalVideoPreview: UIViewControllerRepresentable {
 }
 
 struct DownloadedFilePage: View {
+    static func supportsPreview(_ task: FileTransfer) -> Bool {
+        guard task.size > 0 else { return false }
+        if let format = ChatFilePreview.Format(fileName: task.name) { return task.size <= format.budget }
+        return officeExtensions.contains((task.name as NSString).pathExtension.lowercased()) && task.size <= 32 * 1024 * 1024
+    }
+
     let task: FileTransfer?
     let back: () -> Void
     @Environment(\.orbisPageActivity) private var activity
@@ -352,7 +358,7 @@ struct DownloadedFilePage: View {
     var body: some View {
         VStack(spacing: 0) {
             OrbisPageHeader(title: task?.name ?? L10n.tr("预览"), back: back) {
-                if let file, task != nil {
+                if let file, task?.direction == "download" {
                     ShareLink(item: file) { OrbisActionSymbol(systemName: "square.and.arrow.up").frame(width: 48, height: 48) }
                         .accessibilityLabel(L10n.tr("分享"))
                 }

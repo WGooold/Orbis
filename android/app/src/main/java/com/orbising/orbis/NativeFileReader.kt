@@ -466,6 +466,35 @@ private fun LocalVideoReader(video: ReaderContent.Video, failed: () -> Unit) {
     }
 }
 
+/** A composer can read its picker grant, never a remote path or another Host's upload. */
+internal fun UploadTask.previewFormat(owner: ChatPresentationIdentity): FilePreviewFormat? {
+    if (hostId == null || hostId != owner.host || runtimeId != owner.runtime ||
+        !sourceUri.startsWith("content://") || sha256.length != 64) return null
+    return FilePreviewFormat.fromName(displayName)?.takeIf { size in 1L..it.budget.toLong() }
+}
+
+@Composable
+internal fun AttachmentReaderHost(owner: ChatPresentationIdentity, attached: List<UploadTask>,
+                                 content: @Composable (open: (String) -> Unit) -> Unit) {
+    var openId by remember(owner) { mutableStateOf<String?>(null) }
+    val task = attached.firstOrNull { it.taskId == openId }
+    val kind = task?.previewFormat(owner)
+    LaunchedEffect(kind) { if (kind == null) openId = null }
+    OrbisPageHost(open = kind != null, contentKey = task?.taskId, onBack = { openId = null }, underlay = {
+        content { openId = it }
+    }) {
+        if (task != null && kind != null) FilePreviewPage(task.displayName, onBack = { openId = null }) {
+            val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+            if (LocalPageActive.current && lifecycle.isAtLeast(Lifecycle.State.STARTED)) {
+                val uri = Uri.parse(task.sourceUri)
+                val modifier = Modifier.fillMaxSize().testTag("attachment-local-reader")
+                if (kind.web) DownloadedWebPage(uri, kind, task.sha256, modifier)
+                else NativeFileReader(NativeReaderSource.Download(uri, task.sha256), kind, true, modifier)
+            }
+        }
+    }
+}
+
 @Composable
 internal fun DownloadedFileReaderHost(state: RemoteState, content: @Composable (open: (String) -> Unit) -> Unit) {
     var openId by remember(state.hostId) { mutableStateOf<String?>(null) }

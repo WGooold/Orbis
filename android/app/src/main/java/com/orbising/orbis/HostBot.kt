@@ -605,6 +605,81 @@ internal fun resolveEffectiveBotRuntime(
     )
 }
 
+internal const val BOT_OPEN_PREFIX = "host-bot-open:"
+
+private fun String.isTrackedBotRequest() = startsWith(BOT_OPEN_PREFIX) || startsWith("host-bot:")
+
+internal fun JsonObject.isTrackedBotError(): Boolean =
+    (this["type"] as? JsonPrimitive)?.contentOrNull == "protocol.error" &&
+        (this["requestId"] as? JsonPrimitive)?.contentOrNull?.isTrackedBotRequest() == true
+
+// Mutate only inside HostConnection.updateState, alongside the corresponding busy/error change.
+internal class HostBotRequests {
+    var pendingId: String? = null
+        private set
+    private var opening: BotOpening? = null
+
+    fun begin(state: RemoteState, id: String, wake: BotOpening? = null): RemoteState {
+        pendingId = id
+        opening = wake
+        return state.copy(botBusy = true, botError = null)
+    }
+
+    fun reset() {
+        pendingId = null
+        opening = null
+    }
+
+    fun finish(state: RemoteState, id: String, error: String? = null): RemoteState {
+        if (id != pendingId) return state
+        reset()
+        return state.copy(botBusy = false, botError = error)
+    }
+
+    fun select(state: RemoteState, target: String): OptimisticBotSelection {
+        // Invalidate the request itself. Comparing only botId on receipt fails for A → B → A.
+        val abandoned = opening?.takeIf { it.botId != target }
+        val base = if (abandoned == null) state else finish(state, abandoned.requestId)
+        return projectOptimisticBotSelection(base, target)
+    }
+
+    fun receive(
+        state: RemoteState, message: JsonObject, selectedBotId: String, defaultError: String,
+        onOpenResult: (BotOpening) -> Unit,
+    ): HostBotWireReduction? {
+        val step = reduceHostBotWireMessage(state, message, pendingId, defaultError, selectedBotId) ?: return null
+        val wake = opening
+        if (wake != null && step.nextSelectedBotId != null && step.nextSelectedBotId != wake.botId) {
+            // A fleet snapshot can also replace a Bot that no longer exists.
+            return step.copy(nextState = finish(step.nextState, wake.requestId), nextPendingReqId = null)
+        }
+        if (pendingId != null && step.nextPendingReqId == null) {
+            reset()
+            if (wake != null && wake.botId == selectedBotId && !message.isTrackedBotError()) onOpenResult(wake)
+        }
+        return step
+    }
+}
+
+internal data class BotOpening(val requestId: String, val botId: String, val draft: String?) {
+    fun accepts(result: JsonObject, current: String): Boolean {
+        if (draft == null || draft != current || (result["requestId"] as? JsonPrimitive)?.contentOrNull != requestId ||
+            (result["status"] as? JsonPrimitive)?.contentOrNull != "applied") return false
+        val snapshot = result["snapshot"] as? JsonObject ?: return false
+        val activated = result["activated"] as? JsonObject ?: return false
+        val id = (snapshot["botId"] as? JsonPrimitive)?.contentOrNull ?: "default"
+        val runtimeId = (snapshot["runtimeId"] as? JsonPrimitive)?.contentOrNull ?: canonicalBotRuntimeId(id)
+        return botId == id && (activated["runtimeId"] as? JsonPrimitive)?.contentOrNull == runtimeId
+    }
+}
+
+/** Only the selected Bot's own runtime may dispatch commands from the embedded composer. */
+internal fun RemoteState.ownsBotComposer(runtimeId: String, sessionId: String?): Boolean {
+    val actual = runtimes[runtimeId] ?: return false
+    return supportsHostBot && sessionId != null && selectedRuntimeId == runtimeId && actual.sessionId == sessionId &&
+        isBotMainRuntime(actual, botSnapshot)
+}
+
 internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null || !snap.enabled) return false
     val expectedRid = snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)
@@ -1090,18 +1165,35 @@ internal fun reduceHostBotWireMessage(
                 nextSelectedBotId = parsed.botId,
             )
         }
+        "protocol.error" -> {
+            if (!incomingMessage.isTrackedBotError()) return null
+            val id = incomingMessage.getValue("requestId").jsonPrimitive.content
+            if (id != pendingReqId) return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
+            val detail = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            HostBotWireReduction(current.copy(botBusy = false, botError = detail?.takeIf(String::isNotBlank) ?: defaultWakeError),
+                null, null, false, selectedBotId)
+        }
         "host.bot.result" -> {
-            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
-            val nextPending = if (reqId != null && pendingReqId == reqId) null else if (pendingReqId != null && reqId == null) null else pendingReqId
+            fun ignore() = HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
+            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull ?: return ignore()
+            val folder = reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)
+            // A separate watch/dismiss cannot settle the foreground request. Discard expired
+            // opens even when the user has already switched back to the same Bot.
+            if (!folder && reqId != pendingReqId && (pendingReqId != null || reqId.isTrackedBotRequest())) return ignore()
             val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
             val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
-            if (reqId != null && reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
+            if (folder) {
                 val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
                 return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
             }
+            if (pendingReqId == null && b != null && b.botId != selectedBotId) return ignore()
             val actObj = incomingMessage["activated"] as? JsonObject
-            val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
+            val rt = (actObj?.get("runtimeId") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            if (reqId.startsWith(BOT_OPEN_PREFIX)) {
+                if (b?.botId != selectedBotId) return ignore()
+                if (rt != null && rt != (b.runtimeId ?: canonicalBotRuntimeId(b.botId))) return ignore()
+            }
             val nextBotError = when (status) {
                 "error" -> errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError
                 "conflict" -> errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("Bot 配置已在其他端更新，请重试")
@@ -1141,7 +1233,7 @@ internal fun reduceHostBotWireMessage(
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
                 ),
-                nextPendingReqId = nextPending,
+                nextPendingReqId = null,
                 selectRuntimeId = resolvedSelectRt,
                 deselectOldBot = shouldDeselectOldBot,
                 nextSelectedBotId = resolvedBotId,

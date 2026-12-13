@@ -208,6 +208,30 @@ enum BotFormationPreset: String, CaseIterable, Equatable, Identifiable, Sendable
     }
 }
 
+/// Foreman sessions expose a transcript, not an Agent branch tree. Use the same
+/// card text and stable IDs as copy and scroll-to-question (including merged replies).
+struct BotHistoryEntry: Identifiable, Equatable {
+    let id: String
+    let isUser: Bool
+    let text: String
+
+    static func entries(in transcript: ChatTranscript, matching query: String) -> [Self] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return transcript.rows.reversed().compactMap { row in
+            let text = row.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            // A result deep in a code block must still show why it matched.
+            let start: String.Index
+            if term.isEmpty { start = text.startIndex }
+            else if let match = text.localizedStandardRange(of: term) {
+                start = text.index(match.lowerBound, offsetBy: -20, limitedBy: text.startIndex) ?? text.startIndex
+            } else { return nil }
+            let snippet = text[start...].prefix(180).replacingOccurrences(of: "\n", with: " ")
+            return Self(id: row.id, isUser: row.isUser, text: start == text.startIndex ? snippet : "…" + snippet)
+        }
+    }
+}
+
 func applyBotFormationPrefix(_ preset: BotFormationPreset, rawInput: String) -> String {
     guard let prefix = preset.tagPrefix else { return rawInput }
     let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)

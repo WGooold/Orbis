@@ -172,7 +172,7 @@ struct ChatMessageRow: View, Equatable {
         guard pending == nil, let rewindOption else { return nil }
         return { onRewind(rewindOption) }
     }
-    private var copyText: String { row.copyText ?? (row.copyMessages ?? row.messages).map(\.text).joined(separator: "\n\n") }
+    private var copyText: String { row.plainText }
 }
 
 private struct ChatMessageSurface: ViewModifier {

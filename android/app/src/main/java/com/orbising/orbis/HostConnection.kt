@@ -1423,7 +1423,7 @@ internal class HostConnection(
         }
     }
 
-    @Volatile private var botPendingReqId: String? = null
+    private val botRequests = HostBotRequests()
     @Volatile private var selectedBotId: String = "default"
     private val prefetchedBotSnapshotIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
@@ -1447,14 +1447,14 @@ internal class HostConnection(
     }
     fun selectHostBot(botId: String) {
         val target = botId.trim().ifEmpty { "default" }
-        selectedBotId = target
         var targetRtId: String? = null
         var shouldSelectTarget = false
         var shouldClearSelection = false
         updateState { cur ->
             val prevSelectedRt = cur.selectedRuntimeId
             val viewingAnyBot = isSelectedAnyBotMainRuntime(prevSelectedRt, cur.botSnapshot?.runtimeId, cur.runtimes, cur.botSnapshot)
-            val projected = projectOptimisticBotSelection(cur, target)
+            val projected = botRequests.select(cur, target)
+            selectedBotId = target
             targetRtId = projected.targetRuntimeId
             shouldSelectTarget = targetRtId != null && (prevSelectedRt == null || viewingAnyBot) && prevSelectedRt != targetRtId
             shouldClearSelection = targetRtId == null && prevSelectedRt != null && viewingAnyBot
@@ -1489,42 +1489,52 @@ internal class HostConnection(
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
-        botPendingReqId = reqId
-        updateState { it.copy(botBusy = true, botError = null) }
+        updateState { botRequests.begin(it, reqId) }
         if (!relay.sendDeviceMessage(buildHostBotCreatePayload(PROTOCOL_VERSION, reqId, name, templateId, soul, avatarColor, avatarId, projectDirs))) {
-            if (botPendingReqId == reqId) botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            updateState { botRequests.finish(it, reqId) }
         }
     }
     fun deleteHostBot(botId: String) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot || botId.isBlank()) return
         val reqId = "host-bot:${connectionRequestId()}"
-        botPendingReqId = reqId
-        updateState { it.copy(botBusy = true, botError = null) }
-        if (selectedBotId == botId) selectedBotId = "default"
+        updateState {
+            if (selectedBotId == botId) selectedBotId = "default"
+            botRequests.begin(it, reqId)
+        }
         if (!relay.sendDeviceMessage(buildHostBotDeletePayload(PROTOCOL_VERSION, reqId, botId))) {
-            if (botPendingReqId == reqId) botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            updateState { botRequests.finish(it, reqId) }
         }
     }
-    fun openHostBot(prompt: String? = null) {
+    internal val openingBotId get() = selectedBotId
+    internal fun openingDraft(botId: String) = draftStore.opening(device, botId)
+    internal fun saveOpeningDraft(botId: String, text: String) = synchronized(stateWriterLock) {
+        if (botId == selectedBotId) draftStore.saveOpening(device, botId, text)
+    }
+
+    internal fun adoptOpeningDraft(runtimeId: String, sessionId: String?): String? = synchronized(stateWriterLock) {
         val c = mutableState.value
-        if (!c.e2eReady || !c.supportsHostBot) return
-        val reqId = "host-bot:${connectionRequestId()}"
+        if (c.botBusy || c.botSnapshot?.botId != selectedBotId || !c.ownsBotComposer(runtimeId, sessionId)) return null
+        draftStore.adoptOpening(device, selectedBotId, c.runtimes.getValue(runtimeId))
+    }
+
+    fun openHostBot(prompt: String? = null, botId: String = selectedBotId, draft: String? = null) {
+        val reqId = "$BOT_OPEN_PREFIX${connectionRequestId()}"
         val owner = generation
-        botPendingReqId = reqId
-        updateState { it.copy(botBusy = true, botError = null) }
-        if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, reqId, prompt, selectedBotId))) {
-            if (botPendingReqId == reqId) botPendingReqId = null
-            updateState { it.copy(botBusy = false, botError = L10n.tr("唤醒 Bot 请求未发送，请重试")) }
+        var started = false
+        updateState { c ->
+            if (!c.e2eReady || !c.supportsHostBot || c.botBusy || botId != selectedBotId) return@updateState c
+            started = true
+            botRequests.begin(c, reqId, BotOpening(reqId, botId, draft))
+        }
+        if (!started) return
+        if (!relay.sendDeviceMessage(buildHostBotOpenPayload(PROTOCOL_VERSION, reqId, prompt, botId))) {
+            updateState { botRequests.finish(it, reqId, L10n.tr("唤醒 Bot 请求未发送，请重试")) }
             return
         }
         scope.launch {
             delay(35_000L)
-            if (owner != generation || botPendingReqId != reqId) return@launch
-            botPendingReqId = null
-            updateState { it.copy(botBusy = false, botError = L10n.tr("唤醒 Bot 超时，请重试")) }
+            if (owner == generation) updateState { botRequests.finish(it, reqId, L10n.tr("唤醒 Bot 超时，请重试")) }
         }
     }
     fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null) {
@@ -1532,18 +1542,14 @@ internal class HostConnection(
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
-        botPendingReqId = reqId
-        updateState { it.copy(botBusy = true, botError = null) }
+        updateState { botRequests.begin(it, reqId) }
         if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics))) {
-            if (botPendingReqId == reqId) botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            updateState { botRequests.finish(it, reqId) }
             return
         }
         scope.launch {
             delay(20_000L)
-            if (owner != generation || botPendingReqId != reqId) return@launch
-            botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            if (owner == generation) updateState { botRequests.finish(it, reqId) }
         }
     }
     fun addBotFolder(save: BotFolderSave): Boolean {
@@ -1572,18 +1578,14 @@ internal class HostConnection(
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
-        botPendingReqId = reqId
-        updateState { it.copy(botBusy = true, botError = null) }
+        updateState { botRequests.begin(it, reqId) }
         if (!relay.sendDeviceMessage(buildHostBotResetPayload(PROTOCOL_VERSION, reqId, selectedBotId))) {
-            if (botPendingReqId == reqId) botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            updateState { botRequests.finish(it, reqId) }
             return
         }
         scope.launch {
             delay(20_000L)
-            if (owner != generation || botPendingReqId != reqId) return@launch
-            botPendingReqId = null
-            updateState { it.copy(botBusy = false) }
+            if (owner == generation) updateState { botRequests.finish(it, reqId) }
         }
     }
     fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) {
@@ -2780,6 +2782,7 @@ internal class HostConnection(
     /** 草稿归属的 Runtime：启动期间是占位 Runtime（ADR-0049 §6.8）。 */
     private fun draftRuntime(runtimeId: String): RuntimeSummary? = mutableState.value.let { state ->
         state.runtimes[runtimeId] ?: state.launching?.takeIf { it.placeholder == runtimeId }?.runtime()
+            ?: resolveEffectiveBotRuntime(state.runtimes, state.botSnapshot)?.takeIf { it.runtimeId == runtimeId }
     }
 
     fun loadDraft(runtimeId: String): String {
@@ -4046,14 +4049,17 @@ internal class HostConnection(
                 val botMsg = incomingMessage
                 if (interactiveChannel != null && botMsg != null && currentGeneration == generation) {
                     val msgType = (botMsg["type"] as? JsonPrimitive)?.contentOrNull
-                    if ((msgType == "host.bot.snapshot" || msgType == "host.bot.result") && !botMsg.hasUnsupportedProtocolVersion()) {
+                    // Consume even expired Bot errors so they never reach the generic session error handler.
+                    if ((msgType == "host.bot.snapshot" || msgType == "host.bot.result" || botMsg.isTrackedBotError()) &&
+                        !botMsg.hasUnsupportedProtocolVersion()) {
                         var selectedBotRt: String? = null
                         var shouldDeselectOldBot = false
                         val fallbackErr = L10n.tr("唤醒 Bot 失败，请重试")
                         updateState { cur ->
-                            val reduced = reduceHostBotWireMessage(cur, botMsg, botPendingReqId, fallbackErr, selectedBotId)
+                            val reduced = botRequests.receive(cur, botMsg, selectedBotId, fallbackErr) { opening ->
+                                if (opening.accepts(botMsg, openingDraft(opening.botId))) saveOpeningDraft(opening.botId, "")
+                            }
                             if (reduced != null) {
-                                botPendingReqId = reduced.nextPendingReqId
                                 if (!reduced.nextSelectedBotId.isNullOrBlank()) selectedBotId = reduced.nextSelectedBotId
                                 selectedBotRt = reduced.selectRuntimeId
                                 shouldDeselectOldBot = reduced.deselectOldBot
@@ -4083,7 +4089,7 @@ internal class HostConnection(
                             browserPreview.close()
                             selectRuntime(null)
                         }
-                        prefetchFleetBotsIfNeeded()
+                        if (msgType != "protocol.error") prefetchFleetBotsIfNeeded()
                         continue
                     }
                 }
@@ -4105,13 +4111,6 @@ internal class HostConnection(
                     if (settingsType == "protocol.error" && id?.startsWith(BOT_FOLDER_REQUEST_PREFIX) == true) {
                         val error = (incomingMessage["message"] as? JsonPrimitive)?.contentOrNull
                         updateState { it.finishBotFolderSave(id, selectedBotId, error = error) }
-                        continue
-                    }
-                    if (settingsType == "protocol.error" && id != null && (id == botPendingReqId || id.startsWith("host-bot:"))) {
-                        if (botPendingReqId == id) botPendingReqId = null
-                        val detail = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf(String::isNotBlank)
-                            ?: L10n.tr("唤醒 Bot 失败，请重试")
-                        updateState { it.copy(botBusy = false, botError = detail) }
                         continue
                     }
                 }
@@ -4471,9 +4470,9 @@ internal class HostConnection(
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
-                        botPendingReqId = null
                     }
                     updateState { current ->
+                        if (!ready) botRequests.reset()
                         (if (ready) current else current.markReconnecting()).copy(
                             e2eReady = ready,
                             botBusy = if (ready) current.botBusy else false,

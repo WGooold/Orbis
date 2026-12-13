@@ -86,7 +86,7 @@ private struct NavigationRoot: View, Equatable {
         switch navigation.pages.last {
         case .chat: return .chat
         case .history: return .history
-        case nil: return .root
+        case nil: return displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection ? .chat : .root
         case .sessions, .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
         }
     }
@@ -322,6 +322,11 @@ private struct NavigationRoot: View, Equatable {
             }
         }
         .onChange(of: facts.selectedRuntimeId) { old, next in
+            if navigation.pages.isEmpty && displayedRoot == .bot {
+                let chatting = botPage != .workbench && isEmbeddedBotSelection
+                store.setFeedbackPage(downloads: false, chat: chatting)
+                store.setHistoryWindowVisible(scenePhase == .active && chatting)
+            }
             if old != nil && next == nil && navigation.pages.contains(.chat) { navigation.replace(with: []) }
         }
         .onChange(of: facts.pairing) { old, active in

@@ -1306,3 +1306,155 @@ extension HostBotTests {
         #expect(host.botError == "Bot 配置已在其他端更新")
     }
 }
+
+
+extension HostBotTests {
+    @Test("Workspace references append to the current cold or live draft without changing existing text")
+    func appendWorkspaceReference() {
+        #expect(ComputerPathMention.appendingReference("/src", to: "") == "@/src ")
+        #expect(ComputerPathMention.appendingReference("/my file.txt", to: "draft") == "draft @\"/my file.txt\" ")
+        #expect(ComputerPathMention.appendingReference("/src", to: "draft\n") == "draft\n@/src ")
+    }
+
+    @Test("Cold prompt waits for the same open receipt; failure, timeout, or an edit preserves the input")
+    @MainActor
+    func botOpeningDraftRecovery() async throws {
+        let (store, transport, snapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        let key = try #require(host.botOpeningDraftKey)
+        let text = "  待检查\n截图  "
+        host.editBotOpeningDraft(text, key: key)
+        transport.sendSucceeds = false
+        host.sendBotOpeningDraft(formation: .review)
+        #expect(!host.botBusy && host.botOpeningDraft == text && host.botError != nil)
+        transport.sendSucceeds = true
+        func send() throws -> String {
+            host.sendBotOpeningDraft(formation: .review)
+            let open = try #require(transport.sent.last { $0["type"] as? String == "host.bot.open" })
+            #expect(open["botId"] as? String == "dev")
+            #expect(host.botBusy)
+            return try #require(open["requestId"] as? String)
+        }
+        func reply(_ request: String, status: String) async {
+            await transport.emit(["type": "host.bot.result", "requestId": request, "snapshot": snapshot, "status": status,
+                                  "activated": ["runtimeId": "orbis-bot:dev", "sessionId": "s-bot-active"]])
+        }
+        let first = try send()
+        #expect(transport.sent.last?["prompt"] as? String == "[协作：写+审] 待检查\n截图")
+        await reply(first, status: "error")
+        #expect(!host.botBusy && host.botOpeningDraft == text)
+        let second = try send()
+        await reply(first, status: "applied")
+        #expect(host.botBusy && host.botOpeningDraft == text)
+        host.editBotOpeningDraft("newer edit", key: key)
+        await reply(second, status: "applied")
+        #expect(host.botOpeningDraft == "newer edit")
+        let third = try send()
+        await reply(third, status: "applied")
+        #expect(host.botOpeningDraft.isEmpty && !host.botBusy)
+    }
+
+    @Test("Cold drafts transfer exactly once to their selected Bot without replacing a session draft")
+    @MainActor
+    func botDraftHandoffAndIsolation() async throws {
+        let (store, transport, snapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        let key = try #require(host.botOpeningDraftKey)
+        host.editBotOpeningDraft("opening", key: key)
+        host.selectHostBot("another")
+        #expect(host.botOpeningDraft.isEmpty)
+        host.editBotOpeningDraft("stale", key: key)
+        #expect(host.botOpeningDraft.isEmpty)
+        host.selectHostBot("dev")
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        host.selectRuntime("orbis-bot:dev")
+        let runtime = try #require(host.selectedRuntime)
+        host.saveDraft("session", for: runtime)
+        host.sendBotOpeningDraft(formation: .auto, quickPrompt: "quick")
+        host.adoptBotOpeningDraft()
+        #expect(host.botOpeningDraft == "opening")
+        let request = try #require(transport.sent.last?["requestId"] as? String)
+        await transport.emit(["type": "host.bot.result", "requestId": request, "snapshot": snapshot, "status": "applied",
+                              "activated": ["runtimeId": "orbis-bot:dev", "sessionId": "s-bot-active"]])
+        host.adoptBotOpeningDraft()
+        host.adoptBotOpeningDraft()
+        #expect(host.botOpeningDraft.isEmpty)
+        #expect(host.draft(for: runtime) == "session\n\nopening")
+    }
+
+    @Test("A stale wake receipt cannot replace another Bot or submit the first prompt twice")
+    @MainActor
+    func botWakeDoesNotStealSelection() async throws {
+        let (store, transport, snapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        let key = try #require(host.botOpeningDraftKey)
+        host.editBotOpeningDraft("pending", key: key)
+        host.sendBotOpeningDraft(formation: .auto)
+        let request = try #require(transport.sent.last?["requestId"] as? String)
+        host.selectHostBot("other")
+        await transport.emit(["type": "host.bot.result", "requestId": request, "snapshot": snapshot, "status": "applied",
+                              "activated": ["runtimeId": "orbis-bot:dev", "sessionId": "s-bot-active"]])
+        #expect(host.selectedBotId == "other" && !host.botBusy && host.botOpeningDraft.isEmpty)
+        host.selectHostBot("dev")
+        #expect(host.botOpeningDraft == "pending")
+        #expect(transport.sent.filter { $0["type"] as? String == "host.bot.open" }.count == 1)
+    }
+
+    @Test("Bot messages, optimistic outbox, delivery and interrupt use the captured session")
+    @MainActor
+    func botSessionActionsAreScoped() async throws {
+        let (store, transport, _) = await workspaceFixture()
+        store.selectRuntime("orbis-bot:dev")
+        let actions = ChatSessionActions(store: store, target: ChatActionContext.capture(store))
+        actions.editDraft("check")
+        transport.sendSucceeds = false
+        #expect(!actions.sendMessage("check"))
+        #expect(actions.draft == "check" && actions.pendingSends.items.isEmpty)
+        transport.sendSucceeds = true
+        #expect(actions.sendMessage("check", delivery: "followUp"))
+        let sent = try #require(transport.sent.last { ($0["command"] as? [String: Any])?["type"] as? String == "user_message" })
+        #expect(sent["runtimeId"] as? String == "orbis-bot:dev")
+        #expect((sent["command"] as? [String: Any])?["delivery"] as? String == "followUp")
+        #expect(actions.pendingSends.items.contains { $0.text == "check" })
+        #expect(actions.stopRuntime())
+        #expect((transport.sent.last?["command"] as? [String: Any])?["type"] as? String == "stop")
+        store.clearRuntimeSelection()
+        let count = transport.sent.count
+        #expect(!actions.stopRuntime() && !actions.sendMessage("stale"))
+        #expect(transport.sent.count == count)
+    }
+
+    @Test("Bot search follows visible cards and their stable scroll targets, not branch commands")
+    func botHistoryMatches() throws {
+        func message(_ id: String, _ role: String, _ text: String) -> ChatMessage {
+            ChatMessage(messageId: id, role: role, content: [ChatContent(type: "text", text: text, toolName: nil, artifact: nil)], timestamp: 1, isError: nil)
+        }
+        let transcript = ChatTranscript(messages: [message("q1", "user", "检查一下"), message("a", "assistant", "```swift\ntrue\n```"),
+            message("q2", "user", "检查一下"), message("b", "assistant", "file.md")], turnTimings: [:])
+        let rows = BotHistoryEntry.entries(in: transcript, matching: "")
+        #expect(rows.map(\.id) == transcript.rows.reversed().map(\.id))
+        #expect(BotHistoryEntry.entries(in: transcript, matching: "检查").map(\.id) == ["q2", "q1"])
+        let match = try #require(BotHistoryEntry.entries(in: transcript, matching: " SWIFT ").first)
+        #expect(!match.isUser && transcript.rowIndex[match.id] == 1)
+        #expect(BotHistoryEntry.entries(in: transcript, matching: "other").isEmpty)
+    }
+
+    @Test("Only attached uploads staged in the current pairing and session are previewable")
+    @MainActor
+    func botAttachmentPreviewOwnership() throws {
+        let host = try #require(Storage().hosts.first)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let transfers = FileTransfers(root: root, pairing: host)
+        transfers.setConnection(host, connected: true)
+        let id = UUID().uuidString
+        var task = FileTransfer(id: id, hostKey: transfers.hostKey, hostId: host.hostId, runtimeId: "orbis-bot:dev", sessionId: "s",
+                                direction: "upload", name: "file.md", localPath: root.appendingPathComponent(id + ".upload").path)
+        transfers.previewBeginUpload(task)
+        #expect(transfers.stagedAttachment(id, runtimeId: "orbis-bot:dev", sessionId: "s") == task)
+        #expect(transfers.stagedAttachment(id, runtimeId: "orbis-bot:other", sessionId: "s") == nil)
+        #expect(transfers.stagedAttachment(id, runtimeId: "orbis-bot:dev", sessionId: "another") == nil)
+        task.localPath = root.deletingLastPathComponent().appendingPathComponent(id + ".upload").path
+        transfers.previewBeginUpload(task)
+        #expect(transfers.stagedAttachment(id, runtimeId: "orbis-bot:dev", sessionId: "s") == nil)
+    }
+}
