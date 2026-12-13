@@ -23,6 +23,7 @@ db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys
 db.exec(`
   CREATE TABLE IF NOT EXISTS telemetry_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS device_telemetry_consent (device_id TEXT PRIMARY KEY, enabled_at INTEGER NOT NULL) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS device_telemetry_opt_out (device_id TEXT PRIMARY KEY, disabled_at INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS user_profiles (
     user_id TEXT PRIMARY KEY,
     first_active_at INTEGER,
@@ -106,22 +107,6 @@ db.exec(`
   ) WITHOUT ROWID;
   INSERT OR IGNORE INTO telemetry_meta(key, value) VALUES ('coverage_started_at', CAST(strftime('%s','now') AS TEXT));
 `);
-
-// Before consent controls existed, device-level histories were collected by default.
-// Keep service-level aggregates, but discard those identifiable histories exactly once.
-if (!db.prepare("SELECT 1 FROM telemetry_meta WHERE key='device_consent_migration_v1'").get()) {
-  db.exec(`
-    DELETE FROM user_periods;
-    DELETE FROM user_profiles;
-    DELETE FROM daily_cohorts;
-    UPDATE period_totals SET active_users=0,new_users=0,returning_users=0,paired_devices=0,sessions=0,
-      connected_ms=0,messages=0,upload_bytes=0,download_bytes=0,active_message_seconds=0,
-      upload_rate_histogram='{}',download_rate_histogram='{}',combined_rate_histogram='{}',
-      upload_peak_bytes=0,download_peak_bytes=0,combined_peak_bytes=0;
-    INSERT INTO telemetry_meta(key, value) VALUES ('device_consent_migration_v1', 'complete');
-  `);
-  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-}
 
 const now = (): number => Date.now();
 const dateStart = (at: number): number => {
@@ -451,11 +436,14 @@ port.on("message", (message: Record<string, any>) => {
         case "set-device-consent": {
           const deviceId = String(message.deviceId);
           if (message.enabled === true) {
+            db.prepare("DELETE FROM device_telemetry_opt_out WHERE device_id=?").run(deviceId);
             db.prepare("INSERT INTO device_telemetry_consent(device_id, enabled_at) VALUES (?, ?) ON CONFLICT(device_id) DO UPDATE SET enabled_at=excluded.enabled_at").run(deviceId, at);
           } else {
+            db.prepare("INSERT INTO device_telemetry_opt_out(device_id, disabled_at) VALUES (?, ?) ON CONFLICT(device_id) DO UPDATE SET disabled_at=excluded.disabled_at").run(deviceId, at);
             db.prepare("DELETE FROM device_telemetry_consent WHERE device_id=?").run(deviceId);
             db.prepare("DELETE FROM user_periods WHERE user_id=?").run(deviceId);
             db.prepare("DELETE FROM user_profiles WHERE user_id=?").run(deviceId);
+            profiles.delete(deviceId);
             for (const [sessionId, session] of sessions) if (session.userId === deviceId) sessions.delete(sessionId);
             pendingRates.delete(deviceId);
           }
@@ -463,9 +451,11 @@ port.on("message", (message: Record<string, any>) => {
         }
         case "forget-device": {
           const deviceId = String(message.deviceId);
+          db.prepare("DELETE FROM device_telemetry_opt_out WHERE device_id=?").run(deviceId);
           db.prepare("DELETE FROM device_telemetry_consent WHERE device_id=?").run(deviceId);
           db.prepare("DELETE FROM user_periods WHERE user_id=?").run(deviceId);
           db.prepare("DELETE FROM user_profiles WHERE user_id=?").run(deviceId);
+          profiles.delete(deviceId);
           for (const [sessionId, session] of sessions) if (session.userId === deviceId) sessions.delete(sessionId);
           pendingRates.delete(deviceId);
           break;
@@ -504,6 +494,7 @@ port.on("message", (message: Record<string, any>) => {
         ? snapshot(message.granularity as UsageGranularity, typeof message.deviceId === "string" ? message.deviceId : undefined)
         : message.type === "close" ? { activeSessions: activeSessions() }
         : message.type === "consented-devices" ? (db.prepare("SELECT device_id FROM device_telemetry_consent WHERE enabled_at IS NOT NULL").all() as Array<{ device_id: string }>).map(row => row.device_id)
+        : message.type === "opted-out-devices" ? (db.prepare("SELECT device_id FROM device_telemetry_opt_out WHERE disabled_at IS NOT NULL").all() as Array<{ device_id: string }>).map(row => row.device_id)
         : undefined;
       port.postMessage({ id, ok: true, value });
     }

@@ -1002,9 +1002,13 @@ class HostBotTest {
 
     @Test
     fun sourceTaggedBotRoleIsolatesOnFrameZeroAndPassiveSnapshotNeverHijacksNullSelection() {
+        assertEquals(OrbisAppMode.Classic, OrbisAppMode.DEFAULT)
+        assertEquals(OrbisAppMode.Classic, OrbisAppModeState.current)
         assertEquals(OrbisAppMode.Classic, OrbisAppMode.fromRaw(null))
         assertEquals(OrbisAppMode.Classic, OrbisAppMode.fromRaw(""))
         assertEquals(OrbisAppMode.Bot, OrbisAppMode.fromRaw("bot"))
+        assertFalse(resolveEffectiveBotMode(OrbisAppMode.DEFAULT, supportsHostBot = true, botSnapshot = null))
+        assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = true, botSnapshot = null))
 
         // Frame-0 runtime.online before any host.bot.snapshot arrives: botRole isolates immediately
         val foremanFrame0 = RuntimeSummary(

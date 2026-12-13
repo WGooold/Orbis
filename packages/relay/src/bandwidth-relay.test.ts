@@ -37,8 +37,8 @@ describe("X11 / RELAY-BW-02 authenticated device edge", () => {
     return await response.json() as Overview;
   };
 
-  // Verify consent-gated real WS UTF-8 lengths; counting Host traffic too would double usage.
-  it("counts exact device bytes only after opt-in and continues after reconnect/restart", async () => {
+  // Verify default-on real WS UTF-8 lengths; counting Host traffic too would double usage.
+  it("counts exact device bytes by default and continues after reconnect/restart", async () => {
     const directory = await mkdtemp(join(tmpdir(), "orbis-bandwidth-relay-"));
     onTestFinished(() => rm(directory, { recursive: true, force: true }));
     const stateFile = join(directory, "relay.json");
@@ -52,12 +52,6 @@ describe("X11 / RELAY-BW-02 authenticated device edge", () => {
     expect((await fetch(`${base}/v1/admin/bandwidth`, { headers: { authorization: "Bearer host-secret" } })).status).toBe(401);
     let cookie = await login(base);
     expect((await overview(base, cookie)).devices.every(device => device.today === undefined)).toBe(true);
-    for (const credential of ["phone-secret", "tablet-secret"]) {
-      const consent = await fetch(`${base}/v1/device/telemetry-consent`, {
-        method: "PUT", headers: { Authorization: `Bearer ${credential}`, "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
-      });
-      expect(consent.status).toBe(200);
-    }
     const host = await open("runtime");
     await exchange(host, host, JSON.stringify({ type: "runtime.authenticate", protocolVersion: PROTOCOL_VERSION, credential: "host-secret", role: "host", runtime: { runtimeId: "host", name: "host", cwd: "/private", status: "idle" } }));
     const rejected = await open("device");

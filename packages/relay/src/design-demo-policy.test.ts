@@ -265,18 +265,18 @@ describe("public demo refined controls", () => {
     expect(app.root.innerHTML).toContain("中继仅转发密文，不可读取");
     expect(app.root.innerHTML).toContain("仅路由头，不可读取");
 
-    expect(app.root.innerHTML).toContain('role="switch" aria-checked="false"');
+    expect(app.root.innerHTML).toContain('role="switch" aria-checked="true"');
     // SC134: explanation is opt-in to view, independent of the telemetry switch.
     expect(app.root.innerHTML).not.toContain("规划服务器开支");
     app.privacyAction("telemetry-info");
     expect(app.root.innerHTML).toContain("规划服务器开支");
     expect(app.root.innerHTML).toContain("此设备的收发流量");
     expect(app.root.innerHTML).toContain("不会收集聊天内容、文件内容或密码");
-    expect(app.root.innerHTML).toContain('role="switch" aria-checked="false"');
+    expect(app.root.innerHTML).toContain('role="switch" aria-checked="true"');
     app.privacyAction("telemetry-info-close");
     expect(app.root.innerHTML).not.toContain("规划服务器开支");
     app.privacyAction("telemetry-toggle");
-    expect(app.root.innerHTML).toContain('role="switch" aria-checked="true"');
+    expect(app.root.innerHTML).toContain('role="switch" aria-checked="false"');
   });
 
   it("makes follow system an explicit idempotent choice without an explanatory subtitle", async () => {

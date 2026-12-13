@@ -415,10 +415,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     ...(options.bandwidthStateFile || options.stateFile ? { stateFile: options.bandwidthStateFile ?? `${options.stateFile}.bandwidth.json` } : {}),
   });
   const telemetry = new RelayTelemetry(options.stateFile ? `${options.stateFile}.telemetry.sqlite` : ":memory:");
-  const telemetryConsents = new Set(await telemetry.consentedDeviceIds());
-  // This deployment may be upgrading from the former default-on behavior. Keep
-  // only detailed traffic history for devices with an explicit stored opt-in.
-  await bandwidth.retainDevices(telemetryConsents);
+  const telemetryOptOuts = new Set(await telemetry.optedOutDeviceIds());
+  const isDeviceTelemetryEnabled = (deviceId: string): boolean => !telemetryOptOuts.has(deviceId);
+  // Device usage telemetry is enabled by default; scrub any residual history for opted-out devices.
+  await bandwidth.forgetDevices(telemetryOptOuts);
   const startedAt = Date.now();
   const registrationStatus = () => ({
     enabled: options.registration !== undefined && (!admin.qqEmailVerificationRequired || options.registration.enabled),
@@ -449,7 +449,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       await Promise.allSettled([persistDevices(), persistPushTokens()]);
       throw error;
     }
-    telemetryConsents.delete(deviceId);
+    telemetryOptOuts.delete(deviceId);
     for (const device of devices) {
       if (device.deviceId !== deviceId) continue;
       const consent = deviceTelemetryOptIn.get(device.socket);
@@ -963,7 +963,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           return;
         }
         if (request.method === "GET") {
-          jsonResponse(response, 200, { enabled: telemetryConsents.has(credential.deviceId) });
+          jsonResponse(response, 200, { enabled: isDeviceTelemetryEnabled(credential.deviceId) });
           return;
         }
         const body = await readJson(request);
@@ -973,10 +973,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         }
         const enabled = (body as { enabled: boolean }).enabled;
         if (enabled) {
-          const wasEnabled = telemetryConsents.has(credential.deviceId);
+          const wasEnabled = isDeviceTelemetryEnabled(credential.deviceId);
           await telemetry.setDeviceConsent(credential.deviceId, true);
           if (!wasEnabled) {
-            telemetryConsents.add(credential.deviceId);
+            telemetryOptOuts.delete(credential.deviceId);
             const at = Date.now();
             for (const connection of devices) {
               if (connection.deviceId !== credential.deviceId) continue;
@@ -989,7 +989,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           }
         } else {
           // Stop new samples before waiting for persistence and history removal.
-          telemetryConsents.delete(credential.deviceId);
+          telemetryOptOuts.add(credential.deviceId);
           for (const connection of devices) {
             if (connection.deviceId !== credential.deviceId) continue;
             const consent = deviceTelemetryOptIn.get(connection.socket);
@@ -1333,7 +1333,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       // Retired connections must not keep forwarding to the Host in that gap.
       if (connection && !devices.has(connection)) return;
       const receivedBytes = Array.isArray(raw) ? raw.reduce((sum, part) => sum + part.byteLength, 0) : raw.byteLength;
-      if (connection && telemetryConsents.has(connection.deviceId)) {
+      if (connection && isDeviceTelemetryEnabled(connection.deviceId)) {
         bandwidth.record(connection.deviceId, "upload", receivedBytes);
         telemetry.recordDeviceTraffic(connection.deviceId, "upload", receivedBytes);
       }
@@ -1392,14 +1392,15 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         const telemetrySessionId = randomUUID();
         connection = { socket, deviceId: credential.deviceId, connectedAt, telemetrySessionId, ...(credential.hostId === undefined ? {} : { hostId: credential.hostId }) };
         devices.add(connection);
-        deviceTelemetryOptIn.set(socket, { enabled: telemetryConsents.has(credential.deviceId), generation: 0 });
-        if (telemetryConsents.has(credential.deviceId)) {
+        const telemetryEnabled = isDeviceTelemetryEnabled(credential.deviceId);
+        deviceTelemetryOptIn.set(socket, { enabled: telemetryEnabled, generation: 0 });
+        if (telemetryEnabled) {
           deviceBandwidth.set(socket, { telemetry: bandwidth, deviceId: credential.deviceId });
           deviceUsage.set(socket, { telemetry, deviceId: credential.deviceId });
           telemetry.startDeviceSession(credential.deviceId, telemetrySessionId, connectedAt);
         }
         deviceBulkBudgets.set(socket, bulkBudget);
-        if (telemetryConsents.has(credential.deviceId)) {
+        if (telemetryEnabled) {
           bandwidth.record(credential.deviceId, "upload", receivedBytes);
           telemetry.recordDeviceTraffic(credential.deviceId, "upload", receivedBytes, connectedAt);
         }
@@ -1461,7 +1462,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       deviceUsage.delete(socket);
       deviceTelemetryOptIn.delete(socket);
       if (!connection) return;
-      if (telemetryConsents.has(connection.deviceId)) telemetry.endDeviceSession(connection.telemetrySessionId);
+      if (isDeviceTelemetryEnabled(connection.deviceId)) telemetry.endDeviceSession(connection.telemetrySessionId);
       devices.delete(connection);
     });
   });
@@ -1505,7 +1506,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
       connectedDevices: devices.size, connectedHosts: runtimes.size,
       eventLoopP95Ms: loopDelay.percentile(95) / 1_000_000, eventLoopMaxMs: loopDelay.max / 1_000_000,
     });
-    for (const device of devices) if (telemetryConsents.has(device.deviceId)) telemetry.checkpointDeviceSession(device.telemetrySessionId, sampledAt);
+    for (const device of devices) if (isDeviceTelemetryEnabled(device.deviceId)) telemetry.checkpointDeviceSession(device.telemetrySessionId, sampledAt);
     previousCpu = process.cpuUsage();
     previousSampleAt = sampledAt;
     loopDelay.reset();

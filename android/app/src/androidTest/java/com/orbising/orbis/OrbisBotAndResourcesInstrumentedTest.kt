@@ -912,7 +912,7 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("home-runtime-pi:reviewer-bot").assertDoesNotExist()
             capture("multibot-06-classic-mode-isolated", wholeWindow = true)
         } finally {
-            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+            OrbisAppModeState.select(app, OrbisAppMode.DEFAULT)
             compose.runOnIdle { owner.clear() }
             app.dispose()
         }
@@ -1120,7 +1120,7 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("orbis-bot-drawer-settings").assertIsDisplayed()
             capture("bot-sidebar-long-scrolled", wholeWindow = true)
         } finally {
-            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+            OrbisAppModeState.select(app, OrbisAppMode.DEFAULT)
             compose.runOnIdle { owner.clear() }
             app.dispose()
         }

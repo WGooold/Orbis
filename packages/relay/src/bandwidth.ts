@@ -185,6 +185,14 @@ export class RelayBandwidth {
     await this.flush();
   }
 
+  /** Remove device-level history for devices that explicitly opted out. */
+  async forgetDevices(optedOutDeviceIds: ReadonlySet<string>): Promise<void> {
+    for (const deviceId of optedOutDeviceIds) {
+      if (this.#devices.delete(deviceId)) this.#revision++;
+    }
+    await this.flush();
+  }
+
   async forgetDevice(deviceId: string): Promise<void> {
     if (this.#devices.delete(deviceId)) this.#revision++;
     await this.flush();

@@ -98,6 +98,8 @@ export class RelayTelemetry {
 
   consentedDeviceIds(): Promise<string[]> { return this.#request("consented-devices"); }
 
+  optedOutDeviceIds(): Promise<string[]> { return this.#request("opted-out-devices"); }
+
   setDeviceConsent(deviceId: string, enabled: boolean): Promise<void> {
     return this.#request("set-device-consent", { deviceId, enabled });
   }

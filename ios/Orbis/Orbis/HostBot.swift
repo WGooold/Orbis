@@ -8,6 +8,7 @@ enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     case classic
 
     static let storageKey = "orbis.appMode"
+    static let defaultMode: OrbisAppMode = .classic
 }
 
 /// PERF-12: avoids `@AppStorage` on mounted SwiftUI views so unrelated `UserDefaults` writes never trigger view rebuilds.
@@ -18,7 +19,7 @@ enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.mode = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? .classic
+        self.mode = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? OrbisAppMode.defaultMode
     }
 
     func select(_ next: OrbisAppMode) {
@@ -28,14 +29,14 @@ enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     }
 
     func reload() {
-        let loaded = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? .classic
+        let loaded = OrbisAppMode(rawValue: defaults.string(forKey: OrbisAppMode.storageKey) ?? "") ?? OrbisAppMode.defaultMode
         if mode != loaded { mode = loaded }
     }
 }
 
 func resolveEffectiveBotMode(storedMode: String?, supportsHostBot: Bool, botSnapshot: HostBotSnapshotUi?) -> Bool {
     guard supportsHostBot, botSnapshot?.enabled != false else { return false }
-    let mode = OrbisAppMode(rawValue: storedMode ?? "") ?? .classic
+    let mode = OrbisAppMode(rawValue: storedMode ?? "") ?? OrbisAppMode.defaultMode
     return mode == .bot
 }
 

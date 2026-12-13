@@ -1204,7 +1204,7 @@ window.createOrbisPrivacyDemo = function ({ screen, reduced, onPlayback, onPage 
   let kexStep = 0; // 0: locking QR, 1: hostPub+psk, 2: X25519+HMAC, 3: AES-256-GCM ready
   let route = "lan"; // lan | relay
   let lens = "plain"; // plain | cipher
-  let telemetry = false;
+  let telemetry = true;
   let telemetryInfo = false;
   let timers = [], playing = false, disposed = false;
 
@@ -1360,7 +1360,7 @@ window.createOrbisPrivacyDemo = function ({ screen, reduced, onPlayback, onPage 
   return {
     togglePlayback() {
       if (playing) { stop(); return; }
-      route = "lan"; lens = "plain"; telemetry = false; telemetryInfo = false;
+      route = "lan"; lens = "plain"; telemetry = true; telemetryInfo = false;
       if (reduced()) {
         stage = "secured"; kexStep = 3; route = "relay"; lens = "cipher"; render(); return;
       }

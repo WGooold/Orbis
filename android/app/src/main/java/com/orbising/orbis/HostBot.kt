@@ -14,12 +14,13 @@ enum class OrbisAppMode(val rawValue: String) {
     companion object {
         const val PREFS_NAME = "orbis_app_prefs"
         const val STORAGE_KEY = "orbis.appMode"
-        fun fromRaw(raw: String?): OrbisAppMode = if (raw == Bot.rawValue) Bot else Classic
+        val DEFAULT: OrbisAppMode = Classic
+        fun fromRaw(raw: String?): OrbisAppMode = if (raw == Bot.rawValue) Bot else DEFAULT
     }
 }
 
 object OrbisAppModeState {
-    var current by mutableStateOf(OrbisAppMode.Bot)
+    var current by mutableStateOf(OrbisAppMode.DEFAULT)
         private set
     private var initialized = false
 
@@ -27,7 +28,7 @@ object OrbisAppModeState {
         if (initialized) return
         initialized = true
         val raw = context.getSharedPreferences(OrbisAppMode.PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(OrbisAppMode.STORAGE_KEY, OrbisAppMode.Bot.rawValue)
+            .getString(OrbisAppMode.STORAGE_KEY, OrbisAppMode.DEFAULT.rawValue)
         current = OrbisAppMode.fromRaw(raw)
     }
 

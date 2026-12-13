@@ -255,7 +255,7 @@ struct HostBotTests {
     }
 
     @Test("Negotiates host.bot.v2, parses workbench/deskDigest/settledRecords, and preserves watched session independence")
-    func negotiateParseAndIsolate() {
+    func negotiateParseAndIsolate() throws {
         let ready: [String: Any] = [
             "type": "device.ready",
             "protocolVersion": orbisProtocolVersion,
@@ -342,6 +342,17 @@ struct HostBotTests {
         #expect(snap?.items.first?.round == 2)
         #expect(snap?.items.first?.activityLog == ["已派发", "仅本次"])
         #expect(snap?.items.last?.activityLog.isEmpty == true)
+        #expect(OrbisAppMode.defaultMode == .classic)
+        let suiteName = "orbis.test.appMode.\(UUID().uuidString)"
+        let isolatedDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
+        let pref = OrbisAppModePreference(defaults: isolatedDefaults)
+        #expect(pref.mode == .classic)
+        pref.select(.bot)
+        #expect(pref.mode == .bot)
+        isolatedDefaults.removeObject(forKey: OrbisAppMode.storageKey)
+        pref.reload()
+        #expect(pref.mode == .classic)
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)

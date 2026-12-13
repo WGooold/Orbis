@@ -38,35 +38,63 @@ describe("Relay device telemetry consent", () => {
     return response.headers.get("set-cookie")!.split(";")[0]!;
   };
 
-  it("defaults to off, requires the paired credential, and deletes device detail when consent is withdrawn", async () => {
+  it("defaults to on, requires the paired credential, deletes detail on opt-out, persists across restart, and can re-enable", async () => {
     const directory = await mkdtemp(join(tmpdir(), "orbis-telemetry-consent-"));
     onTestFinished(() => rm(directory, { recursive: true, force: true }));
-    relay = await createRelayServer({
-      stateFile: join(directory, "relay.json"), adminToken: "admin-secret",
+    const stateFile = join(directory, "relay.json");
+    const serverOptions = {
+      stateFile, adminToken: "admin-secret",
       deviceCredentials: [{ deviceId: "phone", credential: "phone-secret", name: "Test phone", hostId: "host" }],
-    });
-    const base = relay.url.replace("ws:", "http:");
-    const deviceURL = `${base}/v1/device/telemetry-consent`;
+    };
+    relay = await createRelayServer(serverOptions);
+    let base = relay.url.replace("ws:", "http:");
+    let deviceURL = `${base}/v1/device/telemetry-consent`;
     expect((await fetch(deviceURL)).status).toBe(401);
-    expect((await fetch(deviceURL, { method: "PUT", body: JSON.stringify({ enabled: true }) })).status).toBe(401);
+    expect((await fetch(deviceURL, { method: "PUT", body: JSON.stringify({ enabled: false }) })).status).toBe(401);
 
-    const cookie = await login(base);
+    let cookie = await login(base);
     const dashboard = async (path: "usage" | "bandwidth") => fetch(`${base}/v1/admin/${path}${path === "usage" ? "?granularity=day" : ""}`, { headers: { cookie } }).then(response => response.json());
-    const socket = await openDevice();
+    let socket = await openDevice();
     const ready = await sendAndRead(socket, auth("phone-secret"));
     expect(ready.type).toBe("device.ready");
     const authorization = { Authorization: "Bearer phone-secret" };
     const consentURL = await fetch(deviceURL, { headers: authorization }).then(response => response.json());
-    expect(consentURL).toEqual({ enabled: false });
+    expect(consentURL).toEqual({ enabled: true });
 
-    // Traffic from a device that has not opted in is neither listed nor retained.
+    // Traffic from a paired device is recorded by default.
     await sendAndRead(socket, frame());
     expect((await fetch(`${base}/`)).status).toBe(200);
-    expect((await dashboard("bandwidth") as { devices: unknown[] }).devices).toEqual([]);
-    const unconsentedUsage = await dashboard("usage") as { users: unknown[]; aggregate: Array<{ websitePageViews: number }> };
-    expect(unconsentedUsage.users).toEqual([]);
-    expect(unconsentedUsage.aggregate.some(period => period.websitePageViews > 0)).toBe(true);
+    expect((await dashboard("bandwidth") as { devices: Array<{ deviceId: string }> }).devices.map(device => device.deviceId)).toEqual(["phone"]);
+    const defaultUsage = await dashboard("usage") as { users: Array<{ deviceId: string }>; aggregate: Array<{ websitePageViews: number }> };
+    expect(defaultUsage.users.map(device => device.deviceId)).toEqual(["phone"]);
+    expect(defaultUsage.aggregate.some(period => period.websitePageViews > 0)).toBe(true);
 
+    // Turning telemetry off immediately removes per-device details and stops further device recording.
+    const disabled = await fetch(deviceURL, {
+      method: "PUT", headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify({ enabled: false }),
+    });
+    expect(disabled.status).toBe(200);
+    expect(await disabled.json()).toEqual({ enabled: false });
+    expect(await fetch(deviceURL, { headers: authorization }).then(response => response.json())).toEqual({ enabled: false });
+    await sendAndRead(socket, frame());
+    expect((await dashboard("bandwidth") as { devices: unknown[] }).devices).toEqual([]);
+    expect((await dashboard("usage") as { users: unknown[] }).users).toEqual([]);
+
+    // Opt-out persists across Relay restart.
+    for (const s of sockets.splice(0)) s.terminate();
+    await relay.close();
+    relay = await createRelayServer(serverOptions);
+    base = relay.url.replace("ws:", "http:");
+    deviceURL = `${base}/v1/device/telemetry-consent`;
+    cookie = await login(base);
+    socket = await openDevice();
+    await sendAndRead(socket, auth("phone-secret"));
+    expect(await fetch(deviceURL, { headers: authorization }).then(response => response.json())).toEqual({ enabled: false });
+    await sendAndRead(socket, frame());
+    expect((await dashboard("bandwidth") as { devices: unknown[] }).devices).toEqual([]);
+    expect((await dashboard("usage") as { users: unknown[] }).users).toEqual([]);
+
+    // Turning telemetry back on resumes per-device recording on the live connection.
     const enabled = await fetch(deviceURL, {
       method: "PUT", headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
     });
@@ -75,18 +103,9 @@ describe("Relay device telemetry consent", () => {
     await sendAndRead(socket, frame());
     expect((await dashboard("bandwidth") as { devices: Array<{ deviceId: string }> }).devices.map(device => device.deviceId)).toEqual(["phone"]);
     expect((await dashboard("usage") as { users: Array<{ deviceId: string }> }).users.map(device => device.deviceId)).toEqual(["phone"]);
-
-    const disabled = await fetch(deviceURL, {
-      method: "PUT", headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify({ enabled: false }),
-    });
-    expect(disabled.status).toBe(200);
-    expect(await disabled.json()).toEqual({ enabled: false });
-    expect(await fetch(deviceURL, { headers: authorization }).then(response => response.json())).toEqual({ enabled: false });
-    expect((await dashboard("bandwidth") as { devices: unknown[] }).devices).toEqual([]);
-    expect((await dashboard("usage") as { users: unknown[] }).users).toEqual([]);
   });
 
-  it("rejects malformed consent writes without enabling collection", async () => {
+  it("rejects malformed consent writes without changing current preference", async () => {
     const directory = await mkdtemp(join(tmpdir(), "orbis-telemetry-invalid-consent-"));
     onTestFinished(() => rm(directory, { recursive: true, force: true }));
     relay = await createRelayServer({
@@ -96,10 +115,10 @@ describe("Relay device telemetry consent", () => {
     const base = relay.url.replace("ws:", "http:");
     const response = await fetch(`${base}/v1/device/telemetry-consent`, {
       method: "PUT", headers: { Authorization: "Bearer phone-secret", "content-type": "application/json" },
-      body: JSON.stringify({ enabled: true, extra: "not accepted" }),
+      body: JSON.stringify({ enabled: false, extra: "not accepted" }),
     });
     expect(response.status).toBe(400);
     expect(await fetch(`${base}/v1/device/telemetry-consent`, { headers: { Authorization: "Bearer phone-secret" } }).then(result => result.json()))
-      .toEqual({ enabled: false });
+      .toEqual({ enabled: true });
   });
 });
