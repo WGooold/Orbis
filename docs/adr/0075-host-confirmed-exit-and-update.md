@@ -48,7 +48,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 - [desktop-shutdown.ts](../../packages/host/src/desktop-shutdown.ts)、[owned-processes.ts](../../packages/host/src/owned-processes.ts)：独立收尾协议、旧记录识别、进程树与身份核验。
 - [OrbisHost.iss](../../packages/windows-host/installer/OrbisHost.iss)：安装前请求与应用内更新后的重新启动。
 
-2026-11-17，HOST-UPDATE-03 / 04 定向验证：`InstallerUpdateTest.cpp` 执行真实 Host 入口，覆盖无运行实例的成功 / 失败、已有实例的已确认请求和旧端点不被激活；原退出回归继续通过。`scripts/build-host-quic.test.mjs` 使用只读缓存夹具核对打包 LICENSE 的内容、可写属性与原缓存不变。证据：[原生最终结果](../../.artifacts/windows-installer-fix-20261117/native-results-fixed/)、[首轮失败](../../.artifacts/windows-installer-fix-20261117/native-results/)、[验证状态](../../.artifacts/windows-installer-fix-20261117/verification.json)。Windows 安装器只读覆盖 / 卸载用例加入 `windows-host-build.yml`，本轮尚未执行 Windows 打包与实机安装；共享 QA 服务无法连接，未登记，用户验收待完成。
+2026-11-17，HOST-UPDATE-03 / 04 定向验证：`InstallerUpdateTest.cpp` 执行真实 Host 入口，覆盖无运行实例的成功 / 失败、已有实例的已确认请求和旧端点不被激活；原退出回归继续通过。`scripts/build-host-quic.test.mjs` 使用只读缓存夹具核对打包 LICENSE 的内容、可写属性与原缓存不变。证据：[原生最终结果](../../.artifacts/windows-installer-fix-20261117/native-results-fixed/)、[首轮失败](../../.artifacts/windows-installer-fix-20261117/native-results/)、[验证状态](../../.artifacts/windows-installer-fix-20261117/verification.json)。Windows 安装器只读覆盖 / 卸载用例加入 `windows-host-build.yml`，本轮尚未执行 Windows 打包与实机安装；用户验收待完成。
 
 ## 已执行验证
 

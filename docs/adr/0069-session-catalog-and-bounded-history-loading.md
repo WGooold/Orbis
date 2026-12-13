@@ -305,7 +305,7 @@ Status: accepted（FT-G11 / FT-G12 已实施并集成；自动验证见第 8 节
 
 - `FT-G11-PREVIEW-01`：Host 合并各后端目录后按 `modifiedAt` 降序建立固定库存，再执行原有条数 / 字节边界及分组预览。同时间条目保留原相对顺序；五条网络预览包含该目录最近会话，后续游标仍读取同一快照。实现见 `host-state-facts.ts`，混合后端、Android 100 条请求、字节限页与完整续页回归见 [host-catalog-range.test.ts](../../packages/host/src/host-catalog-range.test.ts)。
 - `FT-G11-PREVIEW-02`：Android 轻量首页及当前 Host 快照保留已有 `catalogQuery`，使预览覆盖、目录总数与全局 provider 筛选到达侧栏；纯元数据变化可发布，正文流式更新继续复用目录树和首页，沿用 ADR-0060 的后台投影与 ADR-0046 V21 的视口规则。实现见 `HomeUiSnapshot.kt`，回归见 [HomeUiSnapshotTest.kt](../../android/app/src/test/java/com/orbising/orbis/HomeUiSnapshotTest.kt)。
-- 首次失败证据保留于 `.artifacts/catalog-pagination-audit-20261114/`；最终生产代码验证见 `.artifacts/catalog-preview-fix-20261114/`。本次不改变查询协议、分页预算、实时刷新调度或界面展开规则；真机视觉 / 手感及用户验收通过关联 QA 任务记录。
+- 首次失败证据保留于 `.artifacts/catalog-pagination-audit-20261114/`；最终生产代码验证见 `.artifacts/catalog-preview-fix-20261114/`。本次不改变查询协议、分页预算、实时刷新调度或界面展开规则；自动验证不涵盖真机视觉、手感和用户验收。
 
 ### 8.7 2026-11-14 长回复、复杂条目与兴趣协商修复
 
@@ -326,10 +326,10 @@ Status: accepted（FT-G11 / FT-G12 已实施并集成；自动验证见第 8 节
 - `FT-G12-GAP-01`：切回会话、重连或漏收更新后，完整来源 checkpoint 返回的有界尾页可建立新的当前窗口。客户端校验来源与请求归属、提交后页内父链、head 和显示覆盖；窗口外父引用保持未读取。新窗口与分页上沿原子采用，旧缓存继续保留，更早内容从新上沿按页读取。连续追加保留原有历史前缀；短暂 patch 缺父、空恢复 checkpoint 及异常范围沿用 ADR-0057 的连续性保护。
 - 新窗口结算旧窗口的本地读取、历史预取及远端历史操作，迟到结果不能恢复旧行或回退分页边界。快照与连续缓冲 patch 共同提交时合并两者的显示结果，较新显示身份覆盖旧值，投影版本保持一致。实现见 [RemoteState.kt](../../android/app/src/main/java/com/orbising/orbis/RemoteState.kt)、[SessionGraph.kt](../../android/app/src/main/java/com/orbising/orbis/SessionGraph.kt)及 [SessionSnapshotIngestion.kt](../../android/app/src/main/java/com/orbising/orbis/SessionSnapshotIngestion.kt)。
 - 回归见 [窗口恢复](../../android/app/src/test/java/com/orbising/orbis/SessionPreviewWindowRecoveryTest.kt)、[显示提交合并](../../android/app/src/test/java/com/orbising/orbis/SessionSnapshotDisplayMergeTest.kt)、[工具连续性](../../android/app/src/test/java/com/orbising/orbis/SessionToolContinuityTest.kt)及 [SQLite 提交](../../android/app/src/androidTest/java/com/orbising/orbis/SessionGraphStoreInstrumentedTest.kt)。旧 Host 对照使用 `v0.1.19 / 757dd9df` 的原始选择器与显示投影，同时保留当前同版正对照；线路格式和 Host 实现沿用既有契约。首次失败、自动验证及执行边界保存在 [.artifacts/android-large-gap-fix-20261117](../../.artifacts/android-large-gap-fix-20261117/)。
-- 实现完成；Android 专项单测 103/103 通过，包含真实旧版及当前选择器回包的客户端对照，原缺陷、显示丢失和旧翻页失败门控的修复前失败分别保留。[自动验证与边界](../../.artifacts/android-large-gap-fix-20261117/verification.json)。安装包、SQLite 设备测试、真实弱网及阅读位置的真机验收待完成。共享 QA 服务当前不可连接，本轮登记草案与阻塞证据保留在任务 `qa/`，未启动候选构建或设备环境。
+- 实现完成；Android 专项单测 103/103 通过，包含真实旧版及当前选择器回包的客户端对照，原缺陷、显示丢失和旧翻页失败门控的修复前失败分别保留。[自动验证与边界](../../.artifacts/android-large-gap-fix-20261117/verification.json)。未构建安装包，SQLite 设备测试、真实弱网及阅读位置的真机验收待完成。
 
 ### 8.10 2026-11-17 Android 冷启动后的历史缺口恢复
 
 - `FT-G12-GAP-02`：冷启动加载缓存首屏后，来源 checkpoint 尚未恢复，当前显示叶仍由 `runtimeSessionViews` 持有。有界尾页的断链判断回退到同 Session 的显示叶，新窗口与分页上沿一并更新；向上翻页从新尾页的边界读取遗漏区间。实现见 [RemoteState.kt](../../android/app/src/main/java/com/orbising/orbis/RemoteState.kt)。
 - 回归见 [SessionPreviewWindowRecoveryTest.kt](../../android/app/src/test/java/com/orbising/orbis/SessionPreviewWindowRecoveryTest.kt)：经首屏读取恢复入口建立无来源状态的缓存视图，覆盖缓存已到根及仍有更早内容两种边界，继续两页取回全部遗漏条目；连接完整的缓存前缀保持原上沿，真实旧版与当前 Host 选择器回包均覆盖冷启动状态。
-- 实现完成；相关专项单测 105/105 通过，首次失败与最终源码身份见 [.artifacts/android-cold-start-gap-fix-20261117/verification.json](../../.artifacts/android-cold-start-gap-fix-20261117/verification.json)。缓存读取及提交使用内存夹具，未执行进程终止、SQLite 或真机回归；未构建安装包、未部署，待用户验证。共享 QA MCP 调用因服务拒绝连接未能登记，当前要求与验收步骤保留在任务 `qa/registration-draft.json`。
+- 实现完成；相关专项单测 105/105 通过，首次失败与最终源码身份见 [.artifacts/android-cold-start-gap-fix-20261117/verification.json](../../.artifacts/android-cold-start-gap-fix-20261117/verification.json)。缓存读取及提交使用内存夹具，未执行进程终止、SQLite 或真机回归；未构建安装包、未部署，待用户验证。

@@ -38,7 +38,7 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
     return { root, qa, runtime, events };
   }
 
-  // A stray package file or ordinary environment must not opt the released bridge into QA activation.
+  // A stray file or ordinary environment must not override production activation.
   it("loads only explicit activation with isolated directories and safe error messages", async () => {
     const { root, qa, runtime } = await fixture();
     try {

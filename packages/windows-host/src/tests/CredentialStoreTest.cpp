@@ -36,7 +36,7 @@ private slots:
         QVERIFY(CredentialStore::load(path, &error).isEmpty());
         QVERIFY(!error.isEmpty());
     }
-    // 隔离测试：QA 构建每次重新签名，钥匙串会反复要求人工授权，因此允许改存文件。
+    // 隔离测试使用文件存储，避免重新签名后反复请求钥匙串授权。
     void isolatedRunsCanSkipTheKeychain() {
         QTemporaryDir temp;
         const auto path = temp.path() + "/activation.dat";

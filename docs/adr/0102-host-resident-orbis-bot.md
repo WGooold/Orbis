@@ -31,7 +31,7 @@ Orbis Bot 底层直接运行在电脑已就绪的主力编码 Agent 后端之上
 
 1. 保持 `PROTOCOL_VERSION = 19` 不变，新增能力标识 `HOST_FEATURE_BOT = "host.bot.v1"`。
 2. 仅当 Host 启用 `BotManager` 且手机在 `device.features` 声明 `"host.bot.v1"` 时，Host 在 `device.ready.deviceFeatures` 回显该能力并开放 `host.bot.*` 消息通道（`host.bot.read`、`host.bot.open`、`host.bot.configure`、`host.bot.item.dismiss`、`host.bot.reset` -> `host.bot.snapshot`、`host.bot.result`）。旧端不接收任何 `host.bot.*` 消息。
-3. `HostService` 与 `device-agent-visibility.ts` 按各设备协商的 `AgentView` 裁剪 `availableAgents` 与 `items`；桌面 QA 模式隔离状态目录，不读取真实 `~/.orbis/bot`。
+3. `HostService` 与 `device-agent-visibility.ts` 按各设备协商的 `AgentView` 裁剪 `availableAgents` 与 `items`。桌面端测试时隔离状态目录，不读取用户的 `~/.orbis/bot`。
 
 ### 3. 三端交互与视觉规范（ADR-0051 / ADR-0070）
 

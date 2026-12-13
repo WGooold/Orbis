@@ -35,7 +35,7 @@ describe("Orbis Host configuration", () => {
     expect(await loadKimiCodeConfig(stateDir, { KIMI_CODE_HOME: join(stateDir, "other") }))
       .toEqual({ ...settings, kimiCodeHome: join(stateDir, "other") });
   });
-  // 尾网链路本身已加密，隔离环境的中继就在尾网里，用 ws:// 是安全的。
+  // 尾网链路本身已加密；仅允许回环和尾网地址使用 ws://。
   it("accepts an unencrypted relay only on loopback or inside the tailnet", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-relay-url-"));
     temporaryDirectories.push(stateDir);

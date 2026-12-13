@@ -148,7 +148,7 @@ export class ProviderManager {
   #queue: Promise<unknown> = Promise.resolve();
   #subscriptionQueries = new Map<string, Promise<SubscriptionQuota>>();
   constructor(stateDir: string, paths?: ProviderPaths, hooks: ProviderHooks = {}) {
-    // An explicit root (QA, tests) must never fall through to the user's own files.
+    // An explicit root must never fall through to the user's own files.
     const kimiHome = (): string | undefined => this.kimiHome;
     const beside = (name: string): string => join(dirname(paths!.codex), name);
     this.paths = paths ? { claude: beside("claude"), opencode: beside("opencode"), openclaw: beside("openclaw"), hermes: beside("hermes"), kimiCode: beside("kimi-code"), ...paths } : {

@@ -8,8 +8,7 @@
 #include <QUrl>
 #include <optional>
 
-// HOST-QA-01: a QA package owns its activation and all runtime data. This file is
-// supplied at packaging time; it is never a substitute for production activation.
+// HOST-QA-01: Keep credentials and runtime data separate from production activation.
 struct QaActivation {
     QString environmentId;
     QString relayUrl;
@@ -18,7 +17,7 @@ struct QaActivation {
     static std::optional<QaActivation> load(const QString &runtimeRoot, QString *error) {
         QFile file(runtimeRoot + "/qa-activation.json");
         if (!file.open(QIODevice::ReadOnly) || file.size() > 16384) {
-            if (error) *error = "测试包缺少有效激活配置，请重新打包";
+            if (error) *error = "缺少有效激活配置，请重新打包";
             return std::nullopt;
         }
         const auto document = QJsonDocument::fromJson(file.readAll());
@@ -34,7 +33,7 @@ struct QaActivation {
             || !endpoint.isValid() || endpoint.host().isEmpty() || !endpoint.userInfo().isEmpty()
             || endpoint.hasQuery() || endpoint.hasFragment()
             || (endpoint.scheme() != "wss" && !(endpoint.scheme() == "ws" && loopback))) {
-            if (error) *error = "测试包激活配置无效，请重新打包";
+            if (error) *error = "激活配置无效，请重新打包";
             return std::nullopt;
         }
         return QaActivation{id, relay, credential};

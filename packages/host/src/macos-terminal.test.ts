@@ -128,7 +128,7 @@ describe("macOS terminal launch", () => {
   });
 
   // QA-ACT-02: the newly opened Terminal may have the person's account keys and HOME;
-  // execute the generated script to prove neither reaches an isolated QA CLI.
+  // execute the generated script to prove neither reaches the isolated CLI.
   it.skipIf(process.platform === "win32")("starts QA terminal commands with private roots and no inherited login credentials", async () => {
     const home = join(workspace, "qa-home");
     await openMacAgentTerminal({ stateDir: workspace, cwd: workspace, command: process.execPath,
