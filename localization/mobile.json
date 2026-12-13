@@ -2477,7 +2477,7 @@
   "负责目录保存失败，请重试": "Could not save assigned folders. Please try again.",
   "未收到保存确认，请刷新后核对负责目录": "Save not confirmed. Refresh and check the assigned folders.",
   "Codex 子会话权限": "Codex worker permissions",
-  "新建可写 Codex 任务和协作节点默认请求完全访问，可联网并读写工作区外的账户文件，不关闭审批。绑定项目目录时仅限受限模式。可改选工作区可写、只读或跟随原生默认。": "New writable Codex tasks and collaboration nodes request full access by default, including network access and reading or writing files outside the workspace under your account. This does not turn off approvals. Bound project folders require a restricted mode. Choose workspace write, read-only, or native defaults to opt out.",
+  "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。": "New writable Codex tasks and collaboration nodes request full access by default without changing the approval policy. When granted, this allows network access and reading and writing files outside the workspace within your account permissions. You can choose workspace write, read-only, or native defaults instead.",
   "请先绑定项目仓库。": "Link a project repository first.",
   "仅限低风险的单次只读请求": "Only individual low-risk, read-only requests",
   "审查未通过，已保留现场": "Review did not pass. Work has been preserved.",

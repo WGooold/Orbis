@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, getCurrentSystemPrompt, type TranscriptContext, type Tool } from "@earendil-works/pi-ai";
 import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { BotStatus } from "@orbis/protocol";
+import { WIRE_AGENT_KINDS, type BotStatus } from "@orbis/protocol";
 import { Value } from "typebox/value";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import type { BotHistorySessionRecord } from "./bot-history.js";
@@ -330,7 +330,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     }
   });
 
-  it("applies the native default to queued and collaboration writers but not reviewers or scoped projects", async () => {
+  it("requests full access by default for queued and project-bound writers, but not reviewers", async () => {
     const root = await makeTempDir("orbis-bot-default-workers-");
     const repoPath = join(root, "repo");
     await initGitRepo(repoPath);
@@ -357,6 +357,13 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     faux.setResponses([fauxAssistantMessage([fauxText("ok")])]);
     await manager.handleLoopbackRpc({ action: "worker-done", flags: { item: first.id, token: /--token ([a-f0-9]+)/u.exec(sent[0]!)![1]!, outcome: "succeeded", summary: "ok" } });
     expect(launches.map(l => l.configuration)).toEqual(Array(2).fill({ permissions: { sandbox: "dangerFullAccess" } }));
+    const scoped = await manager.configure({ projectDirs: [repoPath] });
+    expect(scoped.status).toBe("applied");
+    const sandbox = scoped.snapshot.codexWorkerPermissionSettings?.find(s => s.id === "sandbox");
+    expect(sandbox?.currentValue).toBe("dangerFullAccess");
+    expect(sandbox?.options.find(o => o.value === sandbox.currentValue)).toMatchObject({
+      label: "完全访问（默认预设）", description: expect.stringContaining("联网"),
+    });
     await manager.orchestrateCollaboration({ groupId: "cg-default", title: "test", mode: "graph", repoPath, nodes: [
       { nodeId: "writer", branch: "writer", title: "write", agentKind: "codexDesktop", role: "implementer", prompt: "write" },
       { nodeId: "review", branch: "review", title: "review", agentKind: "codex", role: "reviewer", prompt: "review" },
@@ -364,13 +371,39 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     expect(launches.slice(2).map(l => [l.target.agentKind, l.configuration?.permissions])).toEqual(expect.arrayContaining([
       ["codexDesktop", { sandbox: "dangerFullAccess" }], ["codex", { sandbox: "readOnly" }],
     ]));
-    const scoped = await manager.configure({ projectDirs: [repoPath] });
-    const sandbox = scoped.snapshot.codexWorkerPermissionSettings?.find(s => s.id === "sandbox");
-    expect(sandbox?.options.find(o => o.value === sandbox.currentValue)?.label).toContain("不启用");
     await dispatch("scoped");
-    expect(launches[4]?.scopedProject).toBe(true);
-    expect(launches[4]?.configuration?.permissions?.sandbox).toBeUndefined();
+    expect(launches[4]?.configuration).toEqual({ permissions: { sandbox: "dangerFullAccess" } });
     manager.dispose();
+  });
+
+  // Other dispatchable backends have no independent full sandbox setting. A tool
+  // payload must not substitute approval bypasses for the Codex worker default.
+  const nativeWorkers = WIRE_AGENT_KINDS.filter(kind =>
+    !["codex", "codexDesktop", "kimiCode", "kimiCodeDesktop", "openclaw"].includes(kind));
+  it.each(nativeWorkers)("keeps native permissions on project-bound %s dispatch", async agentKind => {
+    const root = await makeTempDir("orbis-bot-native-workers-");
+    const repoPath = join(root, "project");
+    await mkdir(repoPath);
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({ availableAgents: () => ["codex"], dispatchableAgents: () => ["codex", agentKind],
+      listSessions: async () => [], activateSession: async request => {
+        launches.push(request);
+        return { agentKind: request.target.agentKind, sessionId: "worker", runtimeId: "rt-worker" };
+      }, sendPrompt: async () => true, runtimeStatus: () => "running" });
+    try {
+      expect((await manager.configure({ projectDirs: [repoPath] })).status).toBe("applied");
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+        title: "implement", repoPath, agentKind, prompt: "implement",
+        configuration: { permissions: { mode: "bypassPermissions", "permission-preset": "danger-full-access", "agy-tool-approval": "auto-tools" } },
+      })]), fauxAssistantMessage([fauxText("ok")])]);
+      await manager.open({ prompt: "implement" });
+      expect(launches).toHaveLength(1);
+      expect(launches[0]).toMatchObject({ purpose: "worker", target: { type: "new", agentKind, cwd: repoPath } });
+      expect(launches[0]?.configuration?.permissions).toBeUndefined();
+      expect(launches[0]?.savedCodexPermissionIds).toBeUndefined();
+    } finally { manager.dispose(); }
   });
 
   it("resolves queued workers and collaboration nodes at launch, without trusting tool permissions or escaped paths", async () => {
@@ -422,6 +455,9 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await mkdir(outside);
     const link = join(repoPath, "alias");
     await symlink(outside, link, "junction");
+    // Full access applies inside the worker, not to the Bot's choice of dispatch path.
+    await setPreset("dangerFullAccess");
+    await dispatch("outside", outside);
     await dispatch("escape", link);
     expect(launches).toHaveLength(4);
     faux.setResponses([fauxAssistantMessage([fauxToolCall("watch_session", { runtimeId: "codex:external" })]), fauxAssistantMessage([fauxText("ok")])]);

@@ -3901,7 +3901,7 @@ export class HostService {
         this.#wakeDevices(notice.kind === "result" ? "task-completed" : "approval-requested",
           createHash("sha256").update(notice.id).digest("hex"), runtimeId, runtimeId);
       },
-      activateSession: orderedActivation(async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, scopedProject, requireCurrent }) => {
+      activateSession: orderedActivation(async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, requireCurrent }) => {
         const kind = target.agentKind;
         const codexWorker = purpose === "worker" && target.type === "new" && isCodexKind(kind);
         const current = this.#sourceCurrent(kind);
@@ -3932,7 +3932,6 @@ export class HostService {
         const beforeIds = new Set(before.map(r => r.runtimeId));
         const activateTarget = target.type === "new" ? { type: "new" as const, cwd: target.cwd } : { type: "resume" as const, sessionId: target.sessionId };
         let releaseProvider: (() => void) | undefined;
-        let requireRestrictedSandbox = !!scopedProject;
         let activateConfiguration = kind === AGY_KIND || (isCodexKind(kind) && !codexWorker) ? undefined : configuration;
 
         if (isWorkerPurpose && target.type === "resume") this.#botWorkerSessions.add(target.sessionId);
@@ -3973,14 +3972,12 @@ export class HostService {
                 }
               }
               if (!validCodexWorkerPermissions(permissions, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
-              // Full access has no directory boundary. Never send it under a project
-              // fence, or to a backend whose current catalog does not admit it.
+              // Project binding limits where the Bot may dispatch, not the worker's sandbox.
               if (permissions.sandbox === "dangerFullAccess") {
                 if (permissions.network === "enabled") delete permissions.network;
                 const sandbox = catalog.permissions.find(entry => entry.id === "sandbox");
-                if (requireRestrictedSandbox || !sandbox || sandbox.disabledReason
-                  || !sandbox.options.some(option => option.value === "dangerFullAccess")) {
-                  requireRestrictedSandbox = true;
+                if (!sandbox || sandbox.disabledReason || !sandbox.options.some(option => option.value === "dangerFullAccess")) {
+                  context.requireRestrictedSandbox = true;
                   delete permissions.sandbox;
                 }
               }
@@ -3996,7 +3993,6 @@ export class HostService {
           }
           if (activateConfiguration) context.configuration = activateConfiguration;
           if (codexWorker) {
-            context.requireRestrictedSandbox = requireRestrictedSandbox;
             context.requireCurrent = checkLaunch;
             checkLaunch();
           }

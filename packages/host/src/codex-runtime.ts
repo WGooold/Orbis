@@ -1904,10 +1904,10 @@ export class CodexRuntime implements AgentBackend {
         if (allowedModes && !allowedModes.includes(sandbox === "readOnly" ? "read-only" : "workspace-write")) {
           throw new Error("Codex 返回的沙箱不符合管理员要求，首句未发送");
         }
-        workerPermissionNotice = sandbox === "readOnly" ? "受项目或引擎策略限制，实际只读" : "受项目或引擎策略限制，实际为工作区可写";
+        workerPermissionNotice = sandbox === "readOnly" ? "完全访问未生效，实际只读" : "完全访问未生效，实际为工作区可写";
         selection = { ...selection, permissions: { ...selection?.permissions, sandbox } };
       } else if (!requestFull || sandbox !== "dangerFullAccess") {
-        throw new Error("Codex 未确认符合项目或引擎策略的沙箱，首句未发送");
+        throw new Error("Codex 未确认符合策略的沙箱，首句未发送");
       }
       result = { ...result, ...native };
     }

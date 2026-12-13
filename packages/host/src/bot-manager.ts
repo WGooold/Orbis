@@ -343,7 +343,6 @@ export type BotHostCallbacks = {
     prompt?: string;
     configuration?: SessionConfigurationValues;
     savedCodexPermissionIds?: readonly string[];
-    scopedProject?: boolean;
   }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string; localWait?: boolean }>;
   sendPrompt: (params: {
     promptCommandId?: string;
@@ -3426,7 +3425,7 @@ export class BotManager {
       name: ledger.name,
       availableAgents,
       ...(availableAgents.some(isCodexKind)
-        ? { codexWorkerPermissionSettings: codexWorkerPermissionSettings(ledger.codexWorkerPermissions, boundDirs.length > 0) } : {}),
+        ? { codexWorkerPermissionSettings: codexWorkerPermissionSettings(ledger.codexWorkerPermissions) } : {}),
       homeDir: this.#homeDir,
       worktreeRoot: ledger.worktreeRoot,
       sessionId: canonicalTarget,
@@ -4432,6 +4431,8 @@ export class BotManager {
     requireCurrent();
     // Resolve at launch, not at enqueue time. Neither the foreman nor a persisted queue
     // entry is an authority for Codex worker permissions. Keep unrelated launch options.
+    // Only Codex exposes a sandbox independent of approvals. DeepSeek's full preset
+    // also selects `never`; Claude's bypass mode skips permission checks.
     let configuration = spec.configuration;
     const savedCodexPermissionIds: string[] = [];
     if (isCodexKind(spec.agentKind)) {
@@ -4448,8 +4449,6 @@ export class BotManager {
         else permissions[id] = value;
       }
       if (readOnly) permissions.sandbox = "readOnly";
-      // A project fence (ADR-0111) cannot coexist with unrestricted filesystem access.
-      if (ledger.projectDirs?.length && permissions.sandbox === "dangerFullAccess") delete permissions.sandbox;
       if (Object.keys(permissions).length) configuration = { ...configuration, permissions };
       const dirs = ledger.projectDirs;
       const root = ledger.worktreeRoot;
@@ -4471,7 +4470,6 @@ export class BotManager {
       requireCurrent,
       ...(configuration ? { configuration } : {}),
       ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
-      scopedProject: !!ledger.projectDirs?.length,
     }).catch(async error => {
       if (error instanceof BotWorkerStartupError) {
         const now = Date.now();
