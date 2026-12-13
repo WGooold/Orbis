@@ -6,8 +6,7 @@
 #include <QTemporaryDir>
 #include <QtTest>
 
-// HOST-QA-01: QA packages use their own credential and data even when production
-// credentials/environment are present; a broken package never falls back to them.
+// HOST-QA-01: Never inherit production credentials or data, even if the activation file is invalid.
 class HostQaActivationTest : public QObject {
     Q_OBJECT
     static QJsonObject manifest() {

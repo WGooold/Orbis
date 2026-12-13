@@ -385,7 +385,7 @@ export type HostServiceOptions = {
    * Sessions appear only while an attached TUI reports in.
    */
   claude?: { configDir?: string; launcher?: ClaudeLauncher };
-  /** Explicit isolated fixture, or false to prevent QA from inheriting a user's opt-in. */
+  /** Explicit isolated fixture, or false to prevent inheriting a user's opt-in. */
   openClaw?: OpenClawConfig | false;
   openClawLauncher?: OpenClawLocalLauncher;
   /** Staged composition: only sources with a registered lifecycle can be edited by paired clients. */

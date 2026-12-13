@@ -14,7 +14,7 @@ export async function readQaActivation(path: string): Promise<QaActivation> {
   return parseQaActivation(value);
 }
 
-/** Explicit QA startup never inherits production Relay state, mail, APNs or administrator credentials. */
+/** Never inherit production Relay state, mail, APNs or administrator credentials here. */
 export async function qaRelayOptions(args: readonly string[], env: NodeJS.ProcessEnv, packageRoot: string): Promise<RelayServerOptions | undefined> {
   let activationFile = env.ORBIS_QA_ACTIVATION_FILE;
   let dataDir = env.ORBIS_QA_DATA_DIR;

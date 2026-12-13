@@ -15,8 +15,7 @@
 
 #include <QtGlobal>
 
-// QA 构建每次重新签名后，macOS 会为钥匙串条目重新要求人工授权；隔离测试
-// 用 ORBIS_NO_KEYCHAIN=1 把激活凭据存在激活文件旁边，不碰钥匙串与 DPAPI。
+// ORBIS_NO_KEYCHAIN=1 将激活凭据存入文件，不使用钥匙串与 DPAPI，避免重新签名后反复授权。
 // 测试证据目录（.artifacts/）与 smoke-data 同样自动采用隔离文件存储，避免污染系统钥匙串或弹出授权提示。
 static bool plainFileStore(const QString &path = QString()) {
     const auto value = qgetenv("ORBIS_NO_KEYCHAIN");

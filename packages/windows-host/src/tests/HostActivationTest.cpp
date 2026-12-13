@@ -153,7 +153,7 @@ private slots:
 
     void productionIgnoresQaActivationFile() {
         // HOST-QA-01: a production binary must keep its normal credential store,
-        // even if a QA manifest happens to be placed beside its runtime.
+        // even if an activation manifest happens to be placed beside its runtime.
         QTemporaryDir temp;
         const auto runtime = temp.path() + "/runtime";
         QDir().mkpath(runtime);

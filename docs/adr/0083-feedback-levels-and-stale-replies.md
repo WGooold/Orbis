@@ -141,7 +141,7 @@ iOS 原位与连接集成用例为 `StoreTests.rejectedStopAndOfflineCloseStayOn
 
 应用拥有的修改文案同步维护 `localization/mobile.json`，来自电脑端的固定文案由 `mobile-host.json` 白名单保持双向映射；两者通过 `scripts/generate-mobile-localizations.py` 生成两端 `LocalizationCatalog`，并以 `--check` 校验固定文案覆盖、参数与生成结果。用户界面使用「电脑端 Orbis」等产品名称，内部错误码及协议细节保留在诊断。
 
-实施：两端完成。自动验证：上述领域、框架、读取器回归与编译通过。部署：未部署。用户验收：待用户验证；共享 QA 的候选、安装包、隔离环境与步骤按同一 Case 登记，等待用户在网页领取后构建与安装，人工验收由用户记录。
+实施：两端完成。自动验证：上述领域、框架、读取器回归与编译通过。部署：未部署。用户验收：待用户验证，人工验收由用户记录。
 
 ### 6.4 SC96–SC98：拒绝结果结算与反馈归属回归
 
@@ -171,7 +171,7 @@ iOS 原位与连接集成用例为 `StoreTests.rejectedStopAndOfflineCloseStayOn
 
 自动验证：Android 修复前 11 项中 5 项失败；扩展回归中旧的“连接拒绝不结束浏览”断言失败，保留首次证据并按 SC99 更新为结束浏览且保留横幅；最终 271 项通过。iOS 新回归在修复前触发 9 条失败断言，195 项领域回归通过，补齐旧读取重复拒绝保护后 49 项定向回归通过，两组有交集。两端文案生成校验通过。原始日志、源码摘要、应用编译及构建租约清理见[本轮证据](../../.artifacts/feedback-review-followup-20261116/verification.json)。
 
-部署：未部署，未生成本轮安装候选，未运行设备交互或真实旧 Host / Relay 联测。共享 QA MCP 初始化被拒绝连接，本轮未登记；沿用同一 Case 的新轮次要求保存在本轮证据中，候选发布后再登记。用户验收：待用户验证。
+部署：未部署，未生成本轮安装候选，未运行设备交互或真实旧 Host / Relay 联测。用户验收：待用户验证。
 
 ### 6.6 SC99–SC102：复核修正
 
@@ -186,7 +186,7 @@ iOS 原位与连接集成用例为 `StoreTests.rejectedStopAndOfflineCloseStayOn
 
 自动验证：新增回归在修复前 iOS 4 项全部失败（8 条断言），Android `FeedbackTest` 1 项失败；修复后 iOS 相关 164 项、Android 34 项通过，文案校验通过。原始日志、源码摘要与构建租约清理见[本轮证据](../../.artifacts/feedback-review-fix-20261116/verification.json)。
 
-部署：未部署，未生成安装候选，未运行设备交互。共享 QA MCP 本次连接失败，未登记。用户验收：待用户验证。
+部署：未部署，未生成安装候选，未运行设备交互。用户验收：待用户验证。
 
 ### 6.7 SC103–SC106：复核遗留项处理
 
@@ -203,7 +203,7 @@ iOS 原位与连接集成用例为 `StoreTests.rejectedStopAndOfflineCloseStayOn
 
 自动验证：修复前 Android 新断言 3 项失败，iOS 新用例的全大写注记断言失败；账本启动只在启动页说明的用例修复前即通过，作为防回退保留；`ConfiguredLaunchJournal.changes` 为新增接口，无修复前对照，`HostConnection` 订阅与启动登记字段更新无单元测试覆盖。修复后 Android 全部单元测试 900 项通过（8 项跳过），iOS 全部包测试 617 项及 XCTest 14 项通过（1 项跳过），文案校验通过；证据见[本轮证据](../../.artifacts/feedback-review-fix-20261116/verification.json)。
 
-部署：未部署，未生成安装候选，未运行设备交互。共享 QA MCP 本次连接失败，未登记。用户验收：待用户验证。
+部署：未部署，未生成安装候选，未运行设备交互。用户验收：待用户验证。
 
 
 ### 6.8 FEEDBACK-POSITION-01：提示位置与对象归属
