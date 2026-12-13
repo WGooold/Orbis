@@ -107,3 +107,13 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 [release]: https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.17
 [schema]: https://agentclientprotocol.com/protocol/schema
 [models-api]: https://ai.google.dev/api/models
+
+## 2026-12-13 补充：Bot 工人首句前的配置屏障
+
+AGY 仍没有建会前模型目录。不得为了探测而另建会话、借用活跃会话或改全局配置。仅在 Bot 要求模型或思考深度时，Host 在 `session/new` 得到的真实空会话上读取 `configOptions`。`AgyRuntime.prepareWorker` 独占该会话的配置阶段，按以下顺序完成：
+
+1. 只认原生 `select` 的选项值或唯一完整名称，保留原生 selector ID。指定模型时等待该次 `session/set_config_option` 的 JSON-RPC 响应，核对当前连接、会话对象、代际、配置修订和返回的选择。通知不能替代响应；与通知冲突的旧响应不覆盖新状态。
+2. 只从模型确认后的新目录解析思考档。`highest` 是 Bot 侧语义请求，不是 ACP ID。仅对全部选项均可确定等级且有唯一最高有效档的原生词表取最大值；不按位置、数字后缀或默认值猜测。设置后重新验证模型和档位，防止第二条命令撤销第一条选择。
+3. 先持久登记工人，再次核对代际、修订和选择；异步提交围栏之后、发出 `session/prompt` 之前再检查一次。不把 `dispatchCommand` 的 `handled` 当作送达。`modelSelection` 表示选择，`currentTurnConfigurationSupported: false` 仍然成立。
+
+选项缺失、歧义、拒绝或未确认时保留未发送的任务，提供原因及有界目录。单次选项写等待 15 秒；超时只隔离该工人，不让通用 ACP 超时逻辑终止共享连接。迟到响应不放行任务，原 RPC 未结束不得重试。仅在同一代际、同一目录、仍为空的原会话可用 `retry_worker_configuration` 接续。连接或身份丢失须人工核对，禁止自动重建、盲发或按目录清理会话。普通 App 和没有配置要求的工人不走选项写入路径。

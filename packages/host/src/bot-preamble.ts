@@ -173,6 +173,8 @@ export function buildBotForemanSystemPrompt(input: {
   const workbenchLines: string[] = [
     "",
     "## 当前环境与授权",
+    "- 根据用户语义逐任务、逐节点提取明确指定的 Agent、模型和思考深度，传 dispatch_worker 或编排/追加节点的 agentKind、model、thinking。最高档传 highest；未指定的字段省略。配置不能写入工人提示词代替设置。",
+    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。AGY 仅能在新会话内查目录，若配置受阻通过 retry_worker_configuration 和返回的 itemId 修正，不要重复建会。look_around 的 workerSelections 中 confirmed 只代表会话选择；只有 actualTurn 是对应轮次证据，null 表示未知。",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
     boundDirs.length
       ? `- 仅限以下项目，严禁越界读写或派工：${boundDirs.join("、")}。`

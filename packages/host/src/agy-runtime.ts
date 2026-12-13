@@ -1,3 +1,4 @@
+import { assertWorkerSelection, choicesText, resolveWorkerChoice, type WorkerBinding, type WorkerSelection } from "./bot-worker-selection.js";
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
@@ -36,6 +37,8 @@ type Active = {
   preparer: SessionSyncPreparer; receipts: Map<string, Receipt>; turn: Turn | undefined;
   approvals: AgyApprovals; approvalMode: AgyApprovalMode; generation: string; closing: boolean; bytes: number; hasLiveTitle: boolean;
   queue: Queued[]; deliveries: Map<string, QueueEvent>;
+  workerMutationPending?: boolean;
+  workerFirstPending?: boolean;
   options: AgyOptions; configuring: boolean; configRevision: number; context?: RuntimeMetadata["contextUsage"];
 };
 
@@ -345,6 +348,10 @@ export class AgyRuntime implements AgentBackend {
     this.#publish(session);
     this.announce(id);
     this.onCatalogChange?.();
+    if (target.type === "new" && context?.workerSelection) {
+      const workerBinding = await this.prepareWorker(id, session.generation, context.workerSelection, requireCurrent);
+      return { ...result, workerBinding };
+    }
     return result;
   }
 
@@ -397,9 +404,97 @@ export class AgyRuntime implements AgentBackend {
     this.#send(session, { type: "runtime.capabilities", capabilities: { commands } });
   }
 
+  /** The fresh attachment is the probe. Never issue a second session/new for its catalog. */
+  async prepareWorker(id: string, generation: string, requested: WorkerSelection, requireCurrent?: () => void): Promise<WorkerBinding> {
+    const session = this.#active.get(id), client = this.#client;
+    if (!session || !client || session.generation !== generation || session.configuring || session.workerMutationPending) throw new Error("AGY 新会话已变化或正在配置");
+    const check = () => {
+      requireCurrent?.();
+      if (this.#client !== client || this.#active.get(id) !== session || this.#stopping || session.closing ||
+        session.turn || session.queue.length || session.receipts.size || session.entries.length) throw new Error("AGY 新会话已变化或非空");
+    };
+    check();
+    session.configuring = true;
+    const confirmed: WorkerSelection = {};
+    const initialModel = session.options.model;
+    if (initialModel && requested.model === undefined) confirmed.model = initialModel.current;
+    try {
+      for (const name of ["model", "thinking"] as const) {
+        const request = requested[name];
+        if (request === undefined) continue;
+        const option = session.options[name];
+        if (!option) throw new Error(`AGY 未提供 ${name} 选项`);
+        const value = resolveWorkerChoice(name, request, option.choices);
+        check();
+        const revision = session.configRevision;
+        // Even an apparently matching selection may be stale after a timed-out write.
+        // ACP request owns the JSON-RPC id. A notification cannot acknowledge this write.
+        const response = await this.#workerOptionReply(session, client, option.id, value);
+        check();
+        const next = agyOptions(response.configOptions);
+        if (!next || next[name]?.id !== option.id || next[name]?.current !== value ||
+            (session.configRevision !== revision && JSON.stringify(session.options) !== JSON.stringify(next))) {
+          throw new Error(`AGY ${name} 回执未确认或与更新冲突`);
+        }
+        if (session.configRevision === revision) this.#applyOptions(session, client, next);
+        confirmed[name] = value;
+      }
+      if (initialModel && session.options.model?.id !== initialModel.id) throw new Error("AGY 模型选择器已改变");
+      check();
+      this.#verifySelection(session, confirmed, requested);
+      session.workerFirstPending = true;
+      return { requested, confirmed, generation, revision: session.configRevision };
+    } catch (error) {
+      check();
+      const options = (["model", "thinking"] as const).map(name => `${name}: ${choicesText(session.options[name]?.choices ?? [])}`);
+      const reason = error instanceof Error ? error.message.slice(0, 300) : "AGY 配置未确认";
+      return { requested, confirmed: {}, generation, blocked: `${reason}；首句未发送。${options.join("；")}` };
+    } finally { session.configuring = false; }
+  }
+
+  async #workerOptionReply(session: Active, client: AcpConnection, configId: string, value: string): Promise<JsonObject> {
+    // The generic ACP mutation timeout kills the shared connection. Bound this wait
+    // locally instead, and quarantine just this session until the original RPC settles.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pending = client.request("session/set_config_option", { sessionId: session.nativeId, configId, value }, 0);
+    session.workerMutationPending = true;
+    try {
+      return record(await Promise.race([
+        pending.finally(() => { delete session.workerMutationPending; }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new AcpUnconfirmedError("AGY 配置超时，等待原命令完成")), 15_000);
+        }),
+      ]));
+    } finally { clearTimeout(timer); }
+  }
+
+  #verifySelection(session: Active, confirmed: WorkerSelection, requested: WorkerSelection): void {
+    assertWorkerSelection(confirmed, agyOptionMetadata(session.options).modelSelection ?? {});
+    for (const name of ["model", "thinking"] as const) {
+      if (requested[name] !== undefined && resolveWorkerChoice(name, requested[name], session.options[name]?.choices ?? []) !== confirmed[name]) {
+        throw new Error(`AGY ${name} 选项已变化`);
+      }
+    }
+  }
+
+  /** Distinguish actual acceptance from slash/user_message dispatch merely being handled. */
+  async sendWorkerPrompt(id: string, commandId: string, text: string, binding?: WorkerBinding): Promise<boolean> {
+    const session = this.#active.get(id), client = this.#client;
+    if (!session || !client || this.#stopping || session.closing || session.configuring || session.turn || session.queue.length || session.receipts.has(commandId)) return false;
+    if (binding) {
+      if (session.workerFirstPending && (session.receipts.size || session.entries.length)) return false;
+      if (binding.blocked || binding.generation !== session.generation || binding.revision !== session.configRevision) return false;
+      this.#verifySelection(session, binding.confirmed, binding.requested);
+    }
+    return new Promise(resolve => {
+      this.#submit(session, client, commandId, { type: "user_message", messageId: commandId, text }, binding, resolve);
+      if (!session.receipts.has(commandId)) resolve(false);
+    });
+  }
+
   async #setOption(session: Active, client: AcpConnection, commandId: string, name: AgySetting, value: string): Promise<void> {
     const option = session.options[name];
-    if (!option?.choices.some(item => item.value === value) || session.turn || session.configuring || session.queue.length) {
+    if (!option?.choices.some(item => item.value === value) || session.turn || session.configuring || session.workerMutationPending || session.queue.length) {
       this.#result(session, commandId, "failure", "configuration_unavailable"); return;
     }
     if (option.current === value) { this.#result(session, commandId, "success"); return; }
@@ -527,7 +622,7 @@ export class AgyRuntime implements AgentBackend {
     }
   }
 
-  #submit(session: Active, client: AcpConnection, commandId: string, command: Prompt): void {
+  #submit(session: Active, client: AcpConnection, commandId: string, command: Prompt, binding?: WorkerBinding, accepted?: (ok: boolean) => void): void {
     if (!command.text.trim() || command.attachments?.some(path => !validCwd(path))) {
       this.#result(session, commandId, "failure", "Invalid Antigravity message"); return;
     }
@@ -542,7 +637,7 @@ export class AgyRuntime implements AgentBackend {
       this.#result(session, commandId, previous.status === "success" ? "already_delivered" : previous.status);
       return;
     }
-    if (session.configuring || !command.delivery && (session.turn || session.queue.length)) {
+    if (session.configuring || session.workerMutationPending || !command.delivery && (session.turn || session.queue.length)) {
       this.#result(session, commandId, "failure", "runtime_busy"); return;
     }
     if (session.receipts.size >= 2_048 || session.bytes >= maxProjectionBytes || session.entries.length >= 20_000 || session.queue.length >= 16) {
@@ -562,10 +657,10 @@ export class AgyRuntime implements AgentBackend {
       this.#result(session, commandId, "success");
       return;
     }
-    void this.#prompt(session, client, userId, command, commandId);
+    void this.#prompt(session, client, userId, command, commandId, undefined, binding, accepted);
   }
 
-  async #prompt(session: Active, client: AcpConnection, userId: string, command: Prompt, commandId?: string, queued?: Queued): Promise<void> {
+  async #prompt(session: Active, client: AcpConnection, userId: string, command: Prompt, commandId?: string, queued?: Queued, binding?: WorkerBinding, accepted?: (ok: boolean) => void): Promise<void> {
     const startedAt = Date.now();
     const turn: Turn = { id: randomUUID(), startedAt, stops: new Set(), commands: new Set(commandId === undefined ? [] : [commandId]),
       ...(queued ? { queued } : {}),
@@ -584,13 +679,22 @@ export class AgyRuntime implements AgentBackend {
       if (this.fence && !await this.fence(session.nativeId, userId)) throw new AcpUnconfirmedError("Antigravity message identity already submitted");
       if (client !== this.#client || session.turn !== turn || this.#stopping) return;
       if (turn.stopping || session.closing) { this.#finish(session, "cancelled"); return; }
+      if (binding) {
+        if (this.#active.get(session.row.sessionId) !== session || session.configRevision !== binding.revision ||
+            session.generation !== binding.generation) throw new AcpUnconfirmedError("AGY configuration changed");
+        this.#verifySelection(session, binding.confirmed, binding.requested);
+      }
       turn.sent = true;
       // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
       const text = command.attachments?.length ? `${command.text}\n\nAttachments (local paths): ${JSON.stringify(command.attachments)}` : command.text;
-      const result = record(await client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 30 * 60_000));
+      const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 30 * 60_000);
+      if (binding) delete session.workerFirstPending;
+      accepted?.(true);
+      const result = record(await pending);
       status = turn.overflow ? "unconfirmed" : result.stopReason === "cancelled" ? "cancelled"
         : ["end_turn", "max_tokens", "max_turn_requests", "refusal"].includes(String(result.stopReason)) ? "success" : "unconfirmed";
     } catch (error) { status = error instanceof AcpUnconfirmedError ? "unconfirmed" : "failure"; }
+    finally { accepted?.(false); }
     if (session.turn === turn) this.#finish(session, status);
   }
 
@@ -692,7 +796,7 @@ export class AgyRuntime implements AgentBackend {
         case "config_option_update": {
           const options = agyOptions(update.configOptions);
           if (options && replay) replay.options = options;
-          if (options && active && this.#client) this.#applyOptions(active, this.#client, options);
+          if (active && this.#client) this.#applyOptions(active, this.#client, options ?? {});
           break;
         }
         case "session_info_update": {

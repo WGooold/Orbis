@@ -194,10 +194,12 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     };
     const root = {
       nodeId: "implement", title: "写", role: "implementer", agentKind: "codex", prompt: "实现",
+      ...(strict ? { model: "native-model", thinking: "highest" } : {}),
       dependsOn: [], joinMode: "all", branch: "bot/implement", readOnly: false, maxReworkRounds: 5, ...refs,
     };
     const review = {
       nodeId: "review", title: "审", role: "reviewer", agentKind: "claude", prompt: "审查",
+      ...(strict ? { model: null, thinking: null } : {}),
       dependsOn: ["implement"], joinMode: "all", branch: "bot/implement", readOnly: true,
       workspaceFrom: " implement ", reworkToNodeId: " implement ", maxReworkRounds: 2,
     };
@@ -226,6 +228,10 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         groupId: draft.groupId, ...review, nodeId: "extra-review", branch: "bot/extra",
         dependsOn: ["extra"], workspaceFrom: " extra ", reworkToNodeId: " extra ",
       });
+      const saved = JSON.parse(await readFile(join(stateDir, "orbis-bot.json"), "utf8")).collabGroups[0].nodeMeta;
+      expect(saved.implement.configuration).toEqual(strict ? { model: "native-model", thinking: "highest" } : undefined);
+      expect(saved.extra.configuration).toEqual(saved.implement.configuration);
+      expect(saved.review.configuration).toBeUndefined();
       expect(reviewed.nodes[3]).toMatchObject({
         workspaceFrom: "extra", readOnly: true, reworkTarget: { nodeId: "extra", maxRounds: 2 },
       });
@@ -1496,4 +1502,56 @@ describe("idle conversation suggestions", () => {
       expect(f.write).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
+});
+
+it("persists configured manual afterIds across restart and guards an already claimed launch", async () => {
+  const state = await makeTempDir("bot-recover-config-");
+  const { resolver, faux } = makeFauxResolver();
+  const create = () => new BotManager(state, { modelResolver: resolver });
+  const requested = { model: "Native", thinking: "highest" };
+  const confirmed = { model: "native-id", thinking: "xhigh" };
+  const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+  const prompts: Parameters<BotHostCallbacks["sendPrompt"]>[0][] = [];
+  const callbacks: BotHostCallbacks = {
+    availableAgents: () => ["pi"], listSessions: async () => [], runtimeStatus: () => "running",
+    activateSession: async request => {
+      const n = launches.push(request);
+      return { runtimeId: `r${n}`, sessionId: `s${n}`, agentKind: "pi", ...(request.configuration ? { binding: { requested, confirmed } } : {}) };
+    },
+    sendPrompt: async args => { prompts.push(args); return true; },
+  };
+  let bot = create();
+  bot.attachHost(callbacks);
+  const dispatch = async (title: string, options = {}) => {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: state, prompt: title, ...options })]), fauxAssistantMessage([fauxText("ok")])]);
+    await bot.open({ prompt: title });
+  };
+  await dispatch("unavailable", { agentKind: "agy" });
+  expect(launches).toHaveLength(0);
+  await dispatch("first");
+  expect(launches[0]?.configuration).toBeUndefined();
+  const first = (await bot.read()).items[0]!;
+  await dispatch("second", { ...requested, afterIds: [first.id] });
+  expect(launches).toHaveLength(1);
+  await bot.dispose();
+  const file = join(state, "orbis-bot.json"), queueFile = join(state, "bot", "internal-state.json");
+  const ledger = JSON.parse(await readFile(file, "utf8")), internal = JSON.parse(await readFile(queueFile, "utf8"));
+  ledger.items[0].status = "completed";
+  expect(internal.queuedDispatches[0].configuration).toEqual(requested);
+  internal.queuedDispatches.push({ ...internal.queuedDispatches[0], id: "interrupted", launchStarted: true });
+  await writeFile(file, JSON.stringify(ledger));
+  await writeFile(queueFile, JSON.stringify(internal));
+  bot = create();
+  bot.attachHost(callbacks);
+  try {
+    await bot.warmup();
+    await bot.warmup();
+    expect(launches).toHaveLength(2);
+    expect(launches[1]?.configuration).toEqual(requested);
+    expect(prompts[1]?.binding).toEqual({ requested, confirmed });
+    expect(prompts[1]?.text).not.toContain("Native");
+    await dispatch("already completed", { ...requested, afterIds: [first.id] });
+    expect(launches[2]?.configuration).toEqual(requested);
+    expect(prompts[2]?.binding).toEqual({ requested, confirmed });
+  } finally { await bot.dispose(); }
 });

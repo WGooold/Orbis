@@ -1,3 +1,5 @@
+import { AgyRuntime } from "./agy-runtime.js";
+import type { AcpConnection } from "./acp-client.js";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -337,6 +339,72 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       activate.mockRestore();
       await bot.dispose();
     }
+  });
+
+  // Real foreman tool, manager, Host callbacks and runtime; the ACP peer alone is a fixture.
+  it.each([false, true])("gates the first AGY worker prompt on selection (correction=%s)", async correct => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-agy-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "repo");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [cwd] });
+    const trace: string[] = [];
+    const first: string[] = [];
+    let model = "default", depth = "small";
+    const options = () => [
+      { id: "m", category: "model", type: "select", currentValue: model,
+        options: [{ value: "native-neon", name: "Neon" }, { value: "default", name: "Other" }] },
+      { id: "t", category: "thought_level", type: "select", currentValue: depth,
+        options: [{ value: model === "default" ? "old" : "large", name: "High" }, { value: "small", name: "Low" }] },
+    ];
+    const client: AcpConnection = { supportsClose: true, onNotification: undefined, onExit: undefined, onRequest: undefined,
+      stop: vi.fn(async () => {}), notify: vi.fn(), request: async (method, params) => {
+        if (method === "session/list") return { sessions: [] };
+        if (method === "session/new") { trace.push("new"); return { sessionId: "fresh", configOptions: options() }; }
+        if (method === "session/set_config_option") {
+          trace.push(String(params.value));
+          if (params.configId === "m") model = String(params.value); else depth = String(params.value);
+          return { configOptions: options() };
+        }
+        if (method === "session/prompt") {
+          trace.push(`prompt:${model}:${depth}`);
+          first.push((params.prompt as { text: string }[])[0]!.text);
+          return { stopReason: "end_turn" };
+        }
+        throw new Error(method);
+      } };
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir,
+      sessionsRoot: join(stateDir, "sessions"), openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true, createAgyRuntime: () => new AgyRuntime(async () => client) });
+    await activeHost.start();
+    const call = async (name: string, args: Record<string, string>) => {
+      let feedback = "";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+        feedback = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.open({ prompt: "test" });
+      await vi.waitFor(() => expect(feedback.length).toBeGreaterThan(0), { timeout: 5000 });
+      return feedback;
+    };
+    try {
+      let feedback = await call("dispatch_worker", { title: "task", prompt: "Implement fixture task", repoPath: cwd,
+        agentKind: "agy", model: correct ? "Absent" : "Neon", thinking: "highest" });
+      if (correct) {
+        expect(feedback).toContain("retry_worker_configuration");
+        expect(trace).toEqual(["new"]);
+        const item = (await bot.read()).items[0]!;
+        expect(item.status).toBe("needs_you");
+        feedback = await call("retry_worker_configuration", { itemId: item.id, model: "Neon" });
+      }
+      expect(feedback).toContain("confirmed");
+      expect(trace).toEqual(["new", "native-neon", "large", "prompt:native-neon:large"]);
+      expect(first[0]).toContain("Implement fixture task");
+      expect(first[0]).not.toContain("Neon");
+    } finally { bot.dispose(); }
   });
 
   // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
@@ -790,7 +858,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     let nativeMode: "normal" | "narrow" | "unknown" | "reject" | "forcedFull" = "normal";
     const native = new Map<string, Record<string, unknown>>();
     const request = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
-      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
+      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true,
+        supportedReasoningEfforts: ["high", "low"].map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })) }] };
       if (method === "config/read") return { config: { model: "model-a", model_provider: provider } };
       if (method === "configRequirements/read") {
         if (requirements === undefined) throw new Error("unknown method");
@@ -804,7 +873,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         if (nativeMode === "unknown") return { thread: { id, cwd: params.cwd, turns: [] } };
         // Explicit workspace-write exercises delayed native settings confirmation below.
         const full = nativeMode === "forcedFull" || (nativeMode === "normal" && params.sandbox === "danger-full-access");
-        const settings = { model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
+        const effort = (params.config as { model_reasoning_effort?: string } | undefined)?.model_reasoning_effort;
+        const settings = { ...(effort ? { effort } : {}), model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
           sandboxPolicy: full ? { type: "dangerFullAccess" } : nativeMode === "narrow"
             ? { type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] } : { type: "readOnly", networkAccess: false } };
         native.set(id, settings);
@@ -845,8 +915,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     phone.send({ type: "session.configuration.save", requestId: "save", ...location, revision: config.revision, binding: config.binding,
       values: { model: "model-a", permissions: { sandbox: "workspaceWrite", network: "enabled" } } });
     expect(await phone.waitFor(m => m.requestId === "save")).toMatchObject({ type: "session.configuration.result" });
-    const dispatch = async (title: string) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: kind, prompt: title })]),
+    const dispatch = async (title: string, selection = {}) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: kind, prompt: title, ...selection })]),
         fauxAssistantMessage([fauxText("ok")])]);
       await bot.open({ prompt: title });
     };
@@ -990,6 +1060,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts.at(-1)?.sandbox).toBe("workspace-write");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "workspaceWrite" });
     expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
+    await dispatch("selected", { model: "model-a", thinking: "highest" });
+    await vi.waitFor(() => expect(turns).toHaveLength(14));
+    expect(starts.at(-1)).toMatchObject({ model: "model-a", config: { model_reasoning_effort: "high" }, sandbox: "workspace-write" });
+    expect(turns.at(-1)).toMatchObject({ model: "model-a", effort: "high" });
   });
 
   it("streams in-process Pi Core E2EE turns via BotForemanBackend with dynamic system prompt, tool summaries, and idempotent replay", async () => {
