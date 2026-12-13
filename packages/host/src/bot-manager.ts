@@ -2744,13 +2744,13 @@ export class BotManager {
     }
     // Zero-duplicate-execution invariant (ADR-0114): only recover tasks whose
     // initial prompt has provably never been dispatched to any worker turn.
-    if (!hasUnsentFirstPrompt(meta)) {
+    const pending = meta.pendingWorkerPrompt;
+    if (!pending || !hasUnsentFirstPrompt(meta)) {
       return {
         ok: false,
         error: "原任务首句已发出或已开始执行，为避免重复执行未重建会话；请用 read_session 核对原会话状态后再决定是否续派。",
       };
     }
-    const pending = meta.pendingWorkerPrompt;
     const grant = typeof pending === "string" ? undefined : pending;
     const epoch = this.#authorizationEpoch;
     const targetAgentKind = args.agentKind ?? item.agentKind;
