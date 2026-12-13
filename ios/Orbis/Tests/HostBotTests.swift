@@ -156,6 +156,7 @@ struct HostBotTests {
         let snapshot = try #require(parseHostBotSnapshot(raw))
         let mixed = snapshot.workbench
         #expect(mixed.groups.map(\.id) == ["loop", "graph", "draft"])
+        #expect(Set(snapshot.workbenchCloseTargets.map(\.itemId)) == ["solo", "watch", "orphan"])
         #expect(mixed.items.map(\.id) == ["solo", "watch", "orphan"])
         #expect(mixed.watchedCount == 1 && mixed.runningCount == 3 && mixed.needsYouCount == 2)
         #expect(mixed.groups.first?.members.map(\.id) == ["impl", "review", "old"])
@@ -1304,5 +1305,211 @@ extension HostBotTests {
         #expect(host.botResultSequence == seqBefore + 1)
         #expect(host.botLastResultStatus == "conflict")
         #expect(host.botError == "Bot 配置已在其他端更新")
+    }
+}
+
+extension HostBotTests {
+    @Test("M10: 40% arms, 4% relative hysteresis; a release cannot arm a fling")
+    func workbenchSwipeThreshold() {
+        func drag(_ left: CGFloat) -> CardCloseSwipe { CardCloseSwipe(width: 250, horizontal: -left) }
+        #expect(CardCloseSwipe.starts(horizontal: -12, vertical: 6))
+        #expect(!CardCloseSwipe.starts(horizontal: 12, vertical: 6))
+        #expect(!CardCloseSwipe.starts(horizontal: -5, vertical: -12))
+        #expect(!drag(99).armed(previously: false))
+        #expect(drag(100).armed(previously: false))
+        #expect(drag(96).commits(wasArmed: true))
+        #expect(!drag(95).commits(wasArmed: true))
+        #expect(!drag(110).commits(wasArmed: false))
+        #expect(drag(150).offset == -120 && drag(150).progress == 1)
+        #expect(drag(50).progress == 0.5 && drag(-30).offset == 0)
+    }
+
+    private func closeSnapshot(_ raw: [String: Any]) -> [String: Any] {
+        var snapshot = raw
+        let row: [String: Any] = ["title": "test", "cwd": "/test", "agentKind": "pi", "repoPath": "/test"]
+        snapshot["items"] = [
+            ["id": "a", "status": "completed"], ["id": "b", "status": "failed"],
+            ["id": "c", "status": "running", "runtimeId": "r", "sessionId": "s"],
+            ["id": "d", "status": "needs_you"],
+            ["id": "w", "status": "needs_you", "origin": "watched", "runtimeId": "rw", "sessionId": "sw"],
+        ].map { row.merging($0) { _, new in new } }
+        snapshot["settledRecords"] = [["id": "a", "title": "an older record"]]
+        return snapshot
+    }
+
+    @Test("A mixed batch binds both session IDs, confirms once and reconciles partial failure by namespace")
+    @MainActor func workbenchMixedClose() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        var snapshot = closeSnapshot(raw)
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let targets = try #require(store.botSnapshot?.workbenchCloseTargets)
+        let plan = WorkbenchClosePlan(hostId: try #require(store.selectedHostId), botId: "dev", targets: targets)
+        #expect(plan.needsConfirmation)
+        let before = transport.sent.count
+        #expect(!store.closeWorkbenchCards(plan))
+        #expect(transport.sent.count == before)
+        #expect(store.closeWorkbenchCards(plan, confirmed: true))
+        #expect(transport.sent.count == before + 1)
+        #expect(store.closingWorkbenchCards == targets)
+        #expect(store.botSnapshot?.items.count == 5) // Do not remove approval data optimistically.
+        let sent = try #require(transport.sent.last)
+        #expect(sent["type"] as? String == "host.bot.control")
+        #expect(sent["action"] as? String == "close_workbench_cards")
+        #expect(sent["protocolVersion"] as? Int == orbisProtocolVersion)
+        #expect(sent["botId"] as? String == "dev")
+        let payload = try #require(sent["targets"] as? [[String: String]])
+        #expect(payload.count == 6)
+        #expect(payload.contains(["itemId": "a", "kind": "dismiss"]))
+        #expect(payload.contains(["itemId": "b", "kind": "dismiss"]))
+        #expect(payload.contains(["itemId": "w", "kind": "unwatch", "runtimeId": "rw", "sessionId": "sw"]))
+        #expect(payload.contains(["itemId": "c", "kind": "stop", "runtimeId": "r", "sessionId": "s"]))
+        #expect(payload.contains(["itemId": "d", "kind": "stop"]))
+        #expect(payload.contains(["itemId": "a", "kind": "settled"]))
+        snapshot["items"] = [[String: Any]]()
+        await transport.emit(["type": "host.bot.result", "requestId": sent["requestId"]!, "status": "applied", "snapshot": snapshot])
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(store.botSnapshot?.items.isEmpty == true)
+        #expect(store.botSnapshot?.settledRecords.first?.id == "a")
+        #expect(store.activeConnection.feedback.toast?.text == L10n.tr("关闭未完成，请重试"))
+    }
+
+    @Test("A legacy worker is closable only while standalone; a returning group invalidates the whole selection")
+    @MainActor func workbenchLegacyGroupMembership() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        var snapshot = closeSnapshot(raw)
+        let legacy: [String: Any] = ["id": "legacy", "title": "Old worker", "agentKind": "pi", "repoPath": "/test",
+                                     "cwd": "/test", "status": "running", "pipelineGroupId": "old-group",
+                                     "runtimeId": "worker", "sessionId": "original"]
+        snapshot["items"] = [legacy]
+        snapshot["collabGroups"] = []
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let standalone = try #require(store.botSnapshot)
+        let item = try #require(standalone.workbench.items.first)
+        let target = WorkbenchCloseTarget(item)
+        #expect(standalone.workbenchCloseTargets.contains(target))
+        let host = try #require(store.selectedHostId)
+        let single = WorkbenchClosePlan(hostId: host, botId: "dev", targets: [target])
+        let batch = WorkbenchClosePlan(hostId: host, botId: "dev", targets: standalone.workbenchCloseTargets)
+        #expect(batch.targets.count == 2 && batch.needsConfirmation) // worker plus one settled record
+        #expect(!store.closeWorkbenchCards(single))
+
+        // The same worker is now under a group, even if the group is collapsed.
+        snapshot["revision"] = 4
+        snapshot["collabGroups"] = [["groupId": "old-group", "title": "Old group", "mode": "graph",
+                                      "status": "running", "nodes": []]]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let grouped = try #require(store.botSnapshot)
+        #expect(grouped.workbench.groups.first?.members == [item])
+        #expect(!grouped.workbenchCloseTargets.contains(target))
+        let before = transport.sent.count
+        #expect(!store.closeWorkbenchCards(single, confirmed: true))
+        #expect(!store.closeWorkbenchCards(batch, confirmed: true))
+        #expect(transport.sent.count == before && store.closingWorkbenchCards.isEmpty)
+
+        snapshot["revision"] = 5
+        snapshot["collabGroups"] = []
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        #expect(store.closeWorkbenchCards(batch, confirmed: true))
+        #expect(store.closingWorkbenchCards == batch.targets)
+    }
+
+    @Test("Selections cannot turn into stops or transfer to a replacement runtime, computer or Bot")
+    @MainActor func workbenchStalePlan() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        var snapshot = closeSnapshot(raw)
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let targets = try #require(store.botSnapshot?.workbenchCloseTargets)
+        let host = try #require(store.selectedHostId)
+        let before = transport.sent.count
+        #expect(!store.closeWorkbenchCards(.init(hostId: "other", botId: "dev", targets: targets), confirmed: true))
+        #expect(!store.closeWorkbenchCards(.init(hostId: host, botId: "other", targets: targets), confirmed: true))
+        var items = try #require(snapshot["items"] as? [[String: Any]])
+        items[0]["status"] = "running"
+        items[2]["sessionId"] = "replacement"
+        items[4]["runtimeId"] = "replacement"
+        snapshot["items"] = items
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        for id in ["a", "c", "w"] {
+            let stale = targets.filter { $0.itemId == id || $0.itemId == "b" }
+            #expect(!store.closeWorkbenchCards(.init(hostId: host, botId: "dev", targets: stale), confirmed: true))
+        }
+        #expect(transport.sent.count == before)
+        #expect(store.closingWorkbenchCards.isEmpty)
+    }
+
+    @Test("After a partial conflict, the newer broadcast decides retry feedback, not a delayed receipt", arguments: [false, true])
+    @MainActor func workbenchCloseSnapshotOrdering(latestHasCard: Bool) async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        var snapshot = closeSnapshot(raw)
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let targets = try #require(store.botSnapshot?.workbenchCloseTargets)
+        let host = try #require(store.selectedHostId)
+        let batch = WorkbenchClosePlan(hostId: host, botId: "dev", targets: targets.filter { $0.itemId == "a" })
+        #expect(store.closeWorkbenchCards(batch))
+        let id = try #require(transport.sent.last?["requestId"] as? String)
+        snapshot["settledRecords"] = [[String: Any]]()
+        snapshot["revision"] = 4
+        await transport.emit(["type": "host.bot.result", "requestId": id, "status": "conflict", "snapshot": snapshot])
+        #expect(store.botSnapshot?.settledRecords.isEmpty == true)
+        #expect(store.botSnapshot?.items.first?.id == "a")
+        #expect(store.activeConnection.feedback.toast?.text == L10n.tr("关闭未完成，请重试"))
+        // An identical toast is deduplicated while visible. Isolate the retry's feedback.
+        store.dismissFeedbackToast()
+        #expect(store.activeConnection.feedback.toast == nil)
+        let retry = WorkbenchClosePlan(hostId: host, botId: "dev", targets: batch.targets.filter { $0.kind == .dismiss })
+        #expect(store.closeWorkbenchCards(retry))
+        let second = try #require(transport.sent.last?["requestId"] as? String)
+        var newer = snapshot
+        newer["revision"] = 5
+        // Make the two revisions disagree in both directions.
+        if latestHasCard { snapshot["items"] = [[String: Any]]() }
+        else { newer["items"] = [[String: Any]]() }
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": newer])
+        await transport.emit(["type": "host.bot.result", "requestId": second, "status": "applied", "snapshot": snapshot])
+        #expect(store.botSnapshot?.revision == 5)
+        #expect(store.botSnapshot?.items.contains { $0.id == "a" } == latestHasCard)
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(store.activeConnection.feedback.toast?.text == (latestHasCard ? L10n.tr("关闭未完成，请重试") : nil))
+    }
+
+    @Test("Independent requests roll back on send failure, rejection and timeout without switching Bot on a late reply")
+    @MainActor func workbenchCloseReceipts() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        let snapshot = closeSnapshot(raw)
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": snapshot])
+        let targets = try #require(store.botSnapshot?.workbenchCloseTargets)
+        let host = try #require(store.selectedHostId)
+        let archive = WorkbenchClosePlan(hostId: host, botId: "dev", targets: targets.filter { $0.kind == .settled })
+        let watch = WorkbenchClosePlan(hostId: host, botId: "dev", targets: targets.filter { $0.kind == .unwatch })
+        transport.sendSucceeds = false
+        #expect(!store.closeWorkbenchCards(watch))
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(store.activeConnection.feedback.toast != nil)
+        transport.sendSucceeds = true
+        #expect(store.closeWorkbenchCards(archive))
+        let id = try #require(transport.sent.last?["requestId"] as? String)
+        #expect(store.closeWorkbenchCards(watch))
+        let watchId = try #require(transport.sent.last?["requestId"] as? String)
+        await transport.emit(["type": "protocol.error", "requestId": watchId, "code": "agent_feature_required"])
+        #expect(store.closingWorkbenchCards == archive.targets)
+        await transport.emit(["type": "host.bot.result", "requestId": id, "status": "error", "snapshot": snapshot])
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(store.botSnapshot?.workbenchCloseTargets == targets)
+        store.activeConnection.botControlTimeoutNanoseconds = 5_000_000
+        #expect(store.closeWorkbenchCards(watch))
+        for _ in 0..<50 where !store.closingWorkbenchCards.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(store.closingWorkbenchCards.isEmpty)
+        #expect(transport.sent.last?["type"] as? String == "host.bot.read")
+        store.activeConnection.botControlTimeoutNanoseconds = 20_000_000_000
+        #expect(store.closeWorkbenchCards(archive))
+        let late = try #require(transport.sent.last?["requestId"] as? String)
+        store.selectHostBot("other")
+        var result = snapshot
+        result["settledRecords"] = [[String: Any]]()
+        await transport.emit(["type": "host.bot.result", "requestId": late, "status": "applied", "snapshot": result])
+        #expect(store.activeConnection.selectedBotId == "other")
+        store.selectHostBot("dev")
+        #expect(store.botSnapshot?.settledRecords.isEmpty == true)
+        #expect(store.botSnapshot?.items.count == 5)
     }
 }

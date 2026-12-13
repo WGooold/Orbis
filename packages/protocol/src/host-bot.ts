@@ -505,7 +505,16 @@ export const HostBotRespondSchema = z.strictObject({
 });
 export type HostBotRespond = z.infer<typeof HostBotRespondSchema>;
 
+export const BotWorkbenchCloseTargetSchema = z.strictObject({
+  itemId: NonEmptyIdSchema,
+  kind: z.enum(["dismiss", "unwatch", "stop", "settled"]),
+  runtimeId: BotDispatchItemSchema.shape.runtimeId.optional(),
+  sessionId: BotDispatchItemSchema.shape.sessionId.optional(),
+});
+export type BotWorkbenchCloseTarget = z.infer<typeof BotWorkbenchCloseTargetSchema>;
+
 export const HostBotControlActionSchema = z.enum([
+  "close_workbench_cards",
   "stop_worker",
   "cancel_queued",
   "settle_item",
@@ -531,13 +540,16 @@ export const HostBotControlSchema = z.strictObject({
   requestId: RequestIdSchema,
   botId: BotIdSchema.optional(),
   action: HostBotControlActionSchema,
+  targets: z.array(BotWorkbenchCloseTargetSchema).min(1).optional(),
   itemId: NonEmptyIdSchema.optional(),
   groupId: NonEmptyIdSchema.optional(),
   nodeId: NonEmptyIdSchema.optional(),
   agentKind: AgentKindSchema.optional(),
   memoryEntry: z.string().min(1).max(1024).optional(),
   force: z.boolean().optional(),
-});
+}).refine(control => control.action === "close_workbench_cards"
+  ? control.botId !== undefined && control.targets !== undefined
+  : control.targets === undefined);
 export type HostBotControl = z.infer<typeof HostBotControlSchema>;
 
 export const HostBotActivatedTargetSchema = z.strictObject({

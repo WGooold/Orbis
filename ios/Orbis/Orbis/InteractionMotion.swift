@@ -674,6 +674,46 @@ private struct OrbisMenuScrollObserver: UIViewRepresentable {
     }
 }
 
+struct CardCloseReveal: View {
+    let swipe: CardCloseSwipe
+    let armed: Bool
+    var canClose = true
+    var closeLabel = L10n.tr("关闭")
+    var releaseLabel = L10n.tr("松手关闭")
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+
+    static func rebound(_ reduced: Bool) -> Animation {
+        reduced ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.82)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            OrbisMotionText(armed ? releaseLabel : closeLabel)
+                .font(.orbisLabel(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 100, alignment: .trailing)
+            ZStack {
+                Image(systemName: canClose || armed ? "xmark" : "lock").font(.system(size: 16, weight: .semibold))
+                    .frame(width: 28, height: 28)
+                    .neuSurface(inset: !armed, radius: 14, intensity: 0.4, concentric: false)
+                Circle().stroke(OrbisPalette(scheme).secondary.opacity(0.2), lineWidth: 2)
+                    .frame(width: 34, height: 34)
+                    .opacity(canClose || armed ? 1 : 0)
+                Circle().trim(from: 0, to: swipe.progress)
+                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .frame(width: 34, height: 34).rotationEffect(.degrees(-90))
+                    .opacity(canClose || armed ? 1 : 0)
+            }.scaleEffect(armed ? 1.12 : 1)
+                .animation(reduceMotion ? nil : .orbisPop, value: armed)
+        }.foregroundStyle(armed ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
+            .frame(width: 164, alignment: .trailing).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            .padding(.trailing, 12)
+            .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65)
+            .opacity(swipe.horizontal < 0 ? 1 : 0)
+            .accessibilityHidden(true)
+    }
+}
+
 /// Both action groups keep one layout slot. Only the active group can receive input or focus.
 struct OrbisSelectionToolbar<Normal: View, Selected: View>: View {
     @OrbisVisualActive private var visualActive

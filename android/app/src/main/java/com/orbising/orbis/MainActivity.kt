@@ -22,15 +22,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.background
@@ -178,7 +173,6 @@ import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.offset
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -216,7 +210,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.widthIn
 import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -1639,33 +1632,10 @@ internal fun RuntimeListScreen(
                             val canClose = cardCurrent && state.canCloseRuntime(runtime.runtimeId)
                             val swipeExplainsBlock = cardCurrent && state.legacyClaudeBackgroundCloseBlock(runtime.runtimeId) != null
                             val canSwipeClose = canClose || swipeExplainsBlock
-                            val currentCanSwipeClose by rememberUpdatedState(canSwipeClose)
                             val currentCardIsCurrent by rememberUpdatedState(cardCurrent)
-                            var cardWidth by remember(row.hostId, runtime.runtimeId) { mutableFloatStateOf(0f) }
-                            val closeThreshold = cardWidth * 0.4f
-                            var swipeOffset by remember(row.hostId, runtime.runtimeId) { mutableFloatStateOf(0f) }
-                            var closeArmed by remember(row.hostId, runtime.runtimeId) { mutableStateOf(false) }
-                            val swipeScope = rememberCoroutineScope()
-                            val swipeAnim = remember(row.hostId, runtime.runtimeId) { Animatable(0f) }
                             var touchPressed by remember { mutableStateOf(false) }
                             var opening by remember { mutableStateOf(false) }
                             val currentOpenRuntime by rememberUpdatedState(onOpenRuntime)
-                            LaunchedEffect(departure?.token, cardWidth) {
-                                if (departure != null && cardWidth > 0) {
-                                    swipeAnim.animateTo(cardWidth + 40f, tween(InteractionMotion.duration(InteractionMotion.Dismiss)))
-                                    if (departing[runtime.runtimeId]?.token == departure.token) {
-                                        departing = departing - runtime.runtimeId
-                                    }
-                                } else if (departure == null && swipeAnim.value > 0f) {
-                                    // Changing the departure key cancels the exit coroutine. Its
-                                    // successor owns recovery when a rejection kept the live row.
-                                    swipeOffset = 0f; closeArmed = false
-                                    swipeAnim.animateTo(0f, OrbisMotion.drag())
-                                }
-                            }
-                            LaunchedEffect(canSwipeClose) {
-                                if (!canSwipeClose && departure == null) { swipeOffset = 0f; closeArmed = false; swipeAnim.snapTo(0f) }
-                            }
                             LaunchedEffect(opening, selecting) {
                                 if (opening) {
                                     if (!selecting && currentCardIsCurrent) {
@@ -1688,121 +1658,25 @@ internal fun RuntimeListScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(0.dp),
                             ) {
-                                // Keep the card's outer shadows outside the swipe container.
-                                Box(Modifier.weight(1f).onSizeChanged { cardWidth = it.width.toFloat() }) {
-                                    if (!selecting) {
-                                        val armedColor = MaterialTheme.colorScheme.error
-                                        val closeColor by androidx.compose.animation.animateColorAsState(
-                                            if (!swipeExplainsBlock && (closeArmed || departure != null)) armedColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            tween(InteractionMotion.duration(InteractionMotion.State)), label = "close-threshold")
-                                        Row(
-                                            Modifier.matchParentSize().background(
-                                                MaterialTheme.colorScheme.surface,
-                                                RoundedCornerShape(24.dp),
-                                            ).neumorphInsetOverlay(RoundedCornerShape(24.dp))
-                                                .padding(end = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.End,
-                                        ) {
-                                            AnimatedVisibility(
-                                                visible = swipeOffset > 0f,
-                                                modifier = Modifier.then(if (swipeOffset <= 0f) Modifier.clearAndSetSemantics {} else Modifier),
-                                                enter = slideInHorizontally(
-                                                    initialOffsetX = { it / 3 },
-                                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                                ) + fadeIn(tween(InteractionMotion.duration(InteractionMotion.State))) + scaleIn(
-                                                    initialScale = 0.82f,
-                                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                                ),
-                                                exit = slideOutHorizontally(
-                                                    targetOffsetX = { it / 4 },
-                                                    animationSpec = tween(InteractionMotion.duration(InteractionMotion.Exit)),
-                                                ) + fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut))) + scaleOut(
-                                                    targetScale = 0.82f,
-                                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                                ),
-                                            ) {
-                                                Row(
-                                                    Modifier.width(168.dp),
-                                                    horizontalArrangement = Arrangement.End,
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                ) {
-                                                    androidx.compose.animation.Crossfade(
-                                                        targetState = closeArmed || departure != null,
-                                                        modifier = Modifier.weight(1f),
-                                                        animationSpec = tween(InteractionMotion.duration(InteractionMotion.State)),
-                                                        label = "close-threshold",
-                                                    ) { armed ->
-                                                        val review = armed && departure == null && state.closeImpact(runtime.runtimeId)?.needsConfirmation == true
-                                                        Text(when {
-                                                            swipeExplainsBlock -> if (armed) L10n.tr("松手查看") else L10n.tr("查看说明")
-                                                            armed && review -> L10n.tr("松手确认")
-                                                            armed && runtime.viewOnlyClose -> L10n.tr("松手退出")
-                                                            armed -> L10n.tr("松手关闭")
-                                                            runtime.viewOnlyClose -> L10n.tr("退出视图")
-                                                            else -> L10n.tr("关闭")
-                                                        },
-                                                            modifier = Modifier.fillMaxWidth(), color = closeColor,
-                                                            style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
-                                                            maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, textAlign = TextAlign.End)
-                                                    }
-                                                    Spacer(Modifier.width(12.dp))
-                                                    Box(Modifier.size(40.dp).testTag("home-close-progress-${runtime.runtimeId}"), contentAlignment = Alignment.Center) {
-                                                        androidx.compose.foundation.Canvas(Modifier.size(36.dp)) {
-                                                            drawCircle(closeColor.copy(alpha = 0.2f),
-                                                                style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
-                                                            drawArc(closeColor, -90f, 360f * (swipeOffset / closeThreshold.coerceAtLeast(1f)).coerceIn(0f, 1f),
-                                                                false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
-                                                        }
-                                                        NeumorphSurface(Modifier.size(28.dp), shape = CircleShape,
-                                                            style = if (closeArmed || departure != null) NeumorphStyle.Raised else NeumorphStyle.Pressed, shadowScale = 0.4f) {
-                                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                                                Icon(if (swipeExplainsBlock) OrbisSymbols.Info else OrbisSymbols.Close,
-                                                                    null, tint = closeColor, modifier = Modifier.size(16.dp))
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                SwipeCloseBox(
+                                    modifier = Modifier.weight(1f), enabled = canSwipeClose, selecting = selecting,
+                                    identity = runtime.sessionId to runtime.agentKind,
+                                    progressTag = "home-close-progress-${runtime.runtimeId}",
+                                    departure = departure?.token,
+                                    onDeparted = {
+                                        if (departing[runtime.runtimeId]?.token == departure?.token) {
+                                            departing = departing - runtime.runtimeId
                                         }
-                                    }
+                                    },
+                                    onClose = { currentRequestSwipeClose(row.hostId, row.card) },
+                                    needsReview = { state.closeImpact(runtime.runtimeId)?.needsConfirmation == true },
+                                    viewOnly = runtime.viewOnlyClose, swipeExplainsBlock = swipeExplainsBlock,
+                                ) { swipe, dragging ->
                                     NeumorphSurface(
-                                        modifier = Modifier.fillMaxWidth().offset { IntOffset(-swipeAnim.value.roundToInt(), 0) }
-                                            .graphicsLayer { alpha = if (draftOpen) 0.4f else 1f }
+                                        modifier = swipe.graphicsLayer { alpha = if (draftOpen) 0.4f else 1f }
                                             .testTag("home-runtime-${runtime.runtimeId}")
                                             .semantics { selected = runtime.runtimeId in selectedIds }
-                                            .immediatePressFeedback(!selecting && cardCurrent) { touchPressed = it }
-                                            .pointerInput(selecting, row.hostId, runtime.runtimeId, runtime.sessionId, runtime.agentKind, cardWidth, canSwipeClose) {
-                                                if (!selecting && canSwipeClose) {
-                                                    detectHomeCloseDragGestures(
-                                                        onDragEnd = {
-                                                            val shouldClose = closeThreshold > 0f && closeArmed && swipeOffset >= closeThreshold * 0.96f
-                                                            // 提交成功后卡片从松手位置继续向左离开，不先弹回再消失。
-                                                            val closing = shouldClose && currentCanSwipeClose && currentRequestSwipeClose(row.hostId, row.card)
-                                                            if (!closing) {
-                                                                swipeOffset = 0f; closeArmed = false
-                                                                swipeScope.launch { swipeAnim.animateTo(0f, OrbisMotion.drag()) }
-                                                            }
-                                                        },
-                                                        onDragCancel = {
-                                                            swipeOffset = 0f; closeArmed = false
-                                                            swipeScope.launch { swipeAnim.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
-                                                        },
-                                                        onHorizontalDrag = { change, dragAmount ->
-                                                            val next = (swipeOffset - dragAmount * if (swipeOffset >= closeThreshold && dragAmount < 0f) 0.4f else 1f).coerceIn(0f, cardWidth)
-                                                            swipeOffset = next
-                                                            // A tiny reverse wobble near the threshold must not restart the label crossfade.
-                                                            val armed = closeThreshold > 0f && next >= if (closeArmed) closeThreshold * 0.96f else closeThreshold
-                                                            if (armed && !closeArmed) {
-                                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            }
-                                                            closeArmed = armed
-                                                            swipeScope.launch { swipeAnim.snapTo(next) }
-                                                            change.consume()
-                                                        },
-                                                    )
-                                                }
-                                            },
+                                            .immediatePressFeedback(!selecting && cardCurrent) { touchPressed = it },
                                         shape = RoundedCornerShape(24.dp),
                                         enabled = cardCurrent,
                                         shadowScale = 0.65f,
@@ -1812,12 +1686,10 @@ internal fun RuntimeListScreen(
                                         selectionMode = selecting && canClose,
                                         onClick = {
                                             if (selecting) { if (canClose) toggleSelection(runtime.runtimeId) }
-                                            else if (swipeOffset == 0f && !opening) opening = true
+                                            else if (!dragging && !opening) opening = true
                                         },
                                         onLongClick = if (!canClose) null else ({
                                             if (runtime.runtimeId !in selectedIds) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            swipeOffset = 0f; closeArmed = false
-                                            swipeScope.launch { swipeAnim.snapTo(0f) }
                                             selectedRuntimeIds = selectedIds + runtime.runtimeId
                                         }),
                                         contentInset = 16.dp,

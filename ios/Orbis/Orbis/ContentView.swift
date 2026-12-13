@@ -503,7 +503,7 @@ private struct NavigationRoot: View, Equatable {
                             onOpenDirectRuntime: { rt in openRuntime(rt) },
                             onOpenDrawer: effectiveBotMode ? { setDrawer(!drawerOpen) } : nil,
                             showDrawerButton: effectiveBotMode && !persistentDirectory,
-                            page: $botPage
+                            pageCovered: !navigation.pages.isEmpty, page: $botPage
                         )
                     }
                 }
@@ -1422,7 +1422,7 @@ struct HomeView: View, Equatable {
                                         y: value.startLocation.y - homeListGeometry.contentOrigin.y)
                     // Lock the initial direction: a vertical or rightward drag stays with
                     // scrolling / the directory, even if the finger later changes course.
-                    guard value.translation.width < -abs(value.translation.height),
+                    guard CardCloseSwipe.starts(horizontal: value.translation.width, vertical: value.translation.height),
                           let card = host.homeCards.first(where: {
                               runtimeCardFrames[$0.id]?.contains(start) == true
                           }), host.connection.homeCardIsCurrent(card) else { return }
@@ -1432,15 +1432,12 @@ struct HomeView: View, Equatable {
                       host.connection.homeCardIsCurrent(target.card) else { return }
                 let id = target.card.id
                 let width = runtimeCardFrames[id]?.width ?? 0
-                let threshold = width * 0.4
-                let horizontal = value.translation.width
+                let swipe = CardCloseSwipe(width: width, horizontal: value.translation.width)
                 swipingRuntimeIds.insert(id)
                 let wasArmed = armedCloseRuntimeIds.contains(id)
-                let disarmThreshold = threshold * 0.96
-                let armed = host.connection.canCloseRuntime(id) && threshold > 0 &&
-                    (wasArmed ? horizontal <= -disarmThreshold : horizontal <= -threshold)
-                if armed && !armedCloseRuntimeIds.contains(id) { OrbisHaptics.commit() }
-                swipeTranslations[id] = min(0, max(-width, horizontal < -threshold ? -threshold + (horizontal + threshold) * 0.4 : horizontal))
+                let armed = host.connection.canCloseRuntime(id) && swipe.armed(previously: wasArmed)
+                if armed && !wasArmed { OrbisHaptics.commit() }
+                swipeTranslations[id] = swipe.offset
                 if armed { armedCloseRuntimeIds.insert(id) }
                 else { armedCloseRuntimeIds.remove(id) }
             }
@@ -1452,21 +1449,21 @@ struct HomeView: View, Equatable {
                 let id = target.card.id
                 // Let this release's button action finish before accepting taps again.
                 DispatchQueue.main.async { swipingRuntimeIds.remove(id) }
-                let threshold = (runtimeCardFrames[id]?.width ?? 0) * 0.4
+                let swipe = CardCloseSwipe(width: runtimeCardFrames[id]?.width ?? 0, horizontal: value.translation.width)
                 var closing = false
                 if let host = currentHost, host.hostId == target.hostId,
-                   host.connection.homeCardIsCurrent(target.card), threshold > 0 {
+                   host.connection.homeCardIsCurrent(target.card), swipe.threshold > 0 {
                     let canClose = host.connection.canCloseRuntime(id)
-                    let committed = armedCloseRuntimeIds.contains(id) && value.translation.width <= -(threshold * 0.96)
+                    let committed = swipe.commits(wasArmed: armedCloseRuntimeIds.contains(id))
                     // A deliberate blocked swipe reaches the same threshold, explains why,
                     // and rebounds without arming, hiding the card, or sending quit.
-                    if committed || (!canClose && value.translation.width <= -threshold) {
+                    if committed || (!canClose && swipe.armed(previously: false)) {
                         closing = !beginClose([id], host: host).isEmpty
                     }
                 }
                 if !closing { armedCloseRuntimeIds.remove(id) }
                 if !closing {
-                    withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    withAnimation(CardCloseReveal.rebound(reduceMotion)) {
                         swipeTranslations[id] = 0
                     }
                 }
@@ -1565,7 +1562,6 @@ struct HomeView: View, Equatable {
         let selected = selectedRuntimeIds.contains(runtime.runtimeId)
         let translation = swipeTranslations[runtime.runtimeId] ?? 0
         let cardWidth = runtimeCardFrames[runtime.runtimeId]?.width ?? 0
-        let reveal = min(cardWidth, max(0, -translation))
         let canClose = host.connection.canCloseRuntime(runtime.runtimeId)
         let armed = (canClose && armedCloseRuntimeIds.contains(runtime.runtimeId)) || exitingCards[runtime.runtimeId] != nil
         let viewOnly = runtime.viewOnlyClose
@@ -1576,29 +1572,8 @@ struct HomeView: View, Equatable {
             HStack(spacing: 0) {
                 ZStack(alignment: .trailing) {
                     if !selecting {
-                        HStack(spacing: 12) {
-                            OrbisMotionText(armed ? releaseLabel : closeLabel)
-                                .font(.orbisLabel(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                                .frame(width: 100, alignment: .trailing)
-                            ZStack {
-                                Image(systemName: canClose || armed ? "xmark" : "lock").font(.system(size: 16, weight: .semibold))
-                                    .frame(width: 28, height: 28)
-                                    .neuSurface(inset: !armed, radius: 14, intensity: 0.4, concentric: false)
-                                Circle().stroke(OrbisPalette(scheme).secondary.opacity(0.2), lineWidth: 2)
-                                    .frame(width: 34, height: 34)
-                                    .opacity(canClose || armed ? 1 : 0)
-                                Circle().trim(from: 0, to: min(1, reveal / max(1, cardWidth * 0.4)))
-                                    .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                                    .frame(width: 34, height: 34).rotationEffect(.degrees(-90))
-                                    .opacity(canClose || armed ? 1 : 0)
-                            }.scaleEffect(armed ? 1.12 : 1)
-                                .animation(reduceMotion ? nil : .orbisPop, value: armed)
-                        }.foregroundStyle(armed ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
-                            .frame(width: 164, alignment: .trailing).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                            .padding(.trailing, 12)
-                            .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.65)
-                            .opacity(reveal > 0 ? 1 : 0)
-                            .accessibilityHidden(true)
+                        CardCloseReveal(swipe: CardCloseSwipe(width: cardWidth, horizontal: translation),
+                                        armed: armed, canClose: canClose, closeLabel: closeLabel, releaseLabel: releaseLabel)
                     }
                     Button {
                         guard !swipingRuntimeIds.contains(runtime.runtimeId) else { return }

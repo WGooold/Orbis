@@ -5,11 +5,11 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { HostBotSnapshotSchema, type BotStatus } from "@orbis/protocol";
+import { HostBotSnapshotSchema, type BotDispatchItem, type BotStatus, type BotWorkbenchCloseTarget } from "@orbis/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCoreEngine } from "./bot-core-engine.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
-import { BotManager, type BotHostCallbacks } from "./bot-manager.js";
+import { BotManager, BotWorkerStartupError, type BotHostCallbacks } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { createAwakeClock } from "./bot-power.js";
 import { resolveWorkerChoice, type WorkerBinding } from "./bot-worker-selection.js";
@@ -55,7 +55,248 @@ function makeFauxResolver() {
   return { faux, resolver };
 }
 
+// BOT-WB-CLOSE-01: replay the phone's selection against the authoritative ledger, never a live user session.
+async function cardFixture() {
+  const root = await makeTempDir("orbis-card-close-");
+  const cwd = join(root, "project");
+  await mkdir(cwd);
+  const { faux, resolver } = makeFauxResolver();
+  const item = (id: string, status: BotDispatchItem["status"]): BotDispatchItem => ({
+    id, title: id, status, origin: "dispatched", agentKind: "codex", repoPath: cwd, cwd, branch: `feat/${id}`,
+    runtimeId: `rt-${id}`, sessionId: `s-${id}`, createdAt: 1, updatedAt: 2, summary: null, pendingPrompt: null,
+  });
+  const items: BotDispatchItem[] = [
+    item("done", "completed"), item("failed", "failed"), item("active", "running"),
+    { ...item("waiting", "needs_you"), pendingPrompt: "approval" },
+    { ...item("watch", "running"), origin: "watched" },
+    { ...item("outside", "running"), cwd: root, repoPath: root, branch: null },
+    { ...item("shared", "running"), agentKind: "opencode" },
+  ];
+  const settledRecords = ["done", "failed"].map(id => ({ id, origin: "dispatched", title: id, summary: "receipt", settledAt: 1 }));
+  await writeFile(join(root, "orbis-bot.json"), JSON.stringify({ version: 2, projectDirs: [cwd], items, settledRecords }));
+  const status = new Map<string, BotStatus>();
+  const closeRuntime = vi.fn(async ({ runtimeId }: { runtimeId: string }) => {
+    status.set(runtimeId, "offline");
+    return true;
+  });
+  const stopRuntime = vi.fn(async ({ runtimeId }: { runtimeId: string }) => {
+    status.set(runtimeId, "idle");
+    return true;
+  });
+  const create = () => {
+    const manager = new BotManager(root, { modelResolver: resolver, autoReleaseMs: 0 });
+    managers.push(manager);
+    manager.attachHost({
+      availableAgents: () => ["codex", "opencode"],
+      listSessions: async () => [{ runtimeId: "rt-watch", sessionId: "s-watch", agentKind: "codex", cwd, title: "watch", status: "running" }],
+      activateSession: async () => { throw new Error("No session launch expected"); },
+      sendPrompt: async () => false,
+      closeRuntime, stopRuntime, runtimeStatus: id => status.get(id ?? "") ?? "running",
+    });
+    return manager;
+  };
+  const manager = create();
+  const close = (...targets: BotWorkbenchCloseTarget[]) => manager.handleControl({ botId: manager.botId, action: "close_workbench_cards", targets });
+  return { root, manager, close, closeRuntime, stopRuntime, create, faux };
+}
+
+const stopCard = (itemId: string) => ({ kind: "stop" as const, itemId, runtimeId: `rt-${itemId}`, sessionId: `s-${itemId}` });
+
+// Exercise the actual dispatch / offline / retry transitions, with only the native runtime faked.
+async function launchCardFixture() {
+  const root = await makeTempDir("orbis-launch-card-");
+  const repoPath = join(root, "repo");
+  await initGitRepo(repoPath);
+  const { faux, resolver } = makeFauxResolver();
+  const manager = new BotManager(root, { modelResolver: resolver, autoReleaseMs: 0 });
+  managers.push(manager);
+  const activateSession = vi.fn<BotHostCallbacks["activateSession"]>(async () => ({
+    agentKind: "agy", runtimeId: "rt-empty", sessionId: "empty",
+    binding: { requested: { model: "ambiguous" }, confirmed: {}, blocked: "模型不唯一", generation: "g", revision: 1 },
+  }));
+  const sendPrompt = vi.fn(async () => true);
+  const closeRuntime = vi.fn(async () => true);
+  manager.attachHost({
+    availableAgents: () => ["agy"], listSessions: async () => [], activateSession, sendPrompt, closeRuntime,
+    runtimeStatus: id => id && !closeRuntime.mock.calls.length ? "idle" : "offline",
+  });
+  await manager.configure({ projectDirs: [repoPath], worktreeRoot: join(root, "worktrees") });
+  const invoke = async (name: string, args: Parameters<typeof fauxToolCall>[1]) => {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: name });
+  };
+  const dispatch = () => invoke("dispatch_worker", { title: "task", prompt: "work", agentKind: "agy", repoPath, model: "ambiguous" });
+  const close = (target: BotWorkbenchCloseTarget) => manager.handleControl({ botId: manager.botId, action: "close_workbench_cards", targets: [target] });
+  return { root, manager, invoke, dispatch, close, activateSession, sendPrompt, closeRuntime };
+}
+
 describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () => {
+  it("hides and restores a branchless startup failure outside project scope without granting worker access", async () => {
+    const { manager, dispatch, close, invoke, activateSession, closeRuntime } = await launchCardFixture();
+    activateSession.mockRejectedValueOnce(new BotWorkerStartupError("empty", "rt-empty", new Error("startup failed")));
+    await dispatch();
+    const item = (await manager.read()).items[0]!;
+    expect(item).toMatchObject({ status: "failed", branch: null });
+    expect(item.cwd).not.toBe(item.repoPath);
+    expect((await manager.handleControl({ action: "stop_worker", itemId: item.id })).status).toBe("error");
+    expect(await close({ itemId: item.id, kind: "dismiss" })).toMatchObject({ status: "applied", snapshot: { items: [] } });
+    await invoke("manage_workbench", { action: "restore", itemIds: [item.id] });
+    expect((await manager.read()).items).toEqual([item]);
+    expect(closeRuntime).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("cancels the unsent first prompt after a blocked worker goes offline (rebuild failed=%s)", async rebuild => {
+    const { root, manager, dispatch, close, invoke, activateSession, sendPrompt, closeRuntime } = await launchCardFixture();
+    await dispatch();
+    const original = (await manager.read()).items[0]!;
+    expect(original).toMatchObject({ status: "needs_you", runtimeId: "rt-empty", sessionId: "empty" });
+    await manager.observeRuntimeUpdate({ runtimeId: "rt-empty", status: "offline" });
+    const itemId = original.id;
+    const offline = { kind: "stop" as const, itemId, runtimeId: null, sessionId: "empty" };
+    expect((await close({ ...offline, runtimeId: "rt-empty" })).status).toBe("conflict");
+    const retry = () => invoke("retry_worker_configuration", { itemId, model: "specific" });
+    if (rebuild) {
+      let duringRetry;
+      activateSession.mockImplementationOnce(async () => {
+        duringRetry = (await close(offline)).status;
+        throw new Error("rebuild failed");
+      });
+      await retry();
+      expect(duringRetry).toBe("conflict");
+      expect((await close(offline)).status).toBe("conflict");
+    }
+    expect((await manager.read()).items[0]).toMatchObject({ status: "needs_you", runtimeId: null, sessionId: rebuild ? null : "empty" });
+    closeRuntime.mockClear();
+    expect(await close(rebuild ? { kind: "stop", itemId } : offline)).toMatchObject({ status: "applied", snapshot: { items: [] } });
+    const meta = JSON.parse(await readFile(join(root, "bot", "internal-state.json"), "utf8")).itemMeta[itemId];
+    expect(meta.stopped).toBe(true);
+    expect(meta.pendingWorkerPrompt).toBeUndefined();
+    expect(meta.neverStarted).toBeUndefined();
+    await retry();
+    expect(activateSession).toHaveBeenCalledTimes(rebuild ? 2 : 1);
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(closeRuntime).not.toHaveBeenCalled();
+    await manager.dispose();
+    const reopened = new BotManager(root, { modelResolver: makeFauxResolver().resolver });
+    managers.push(reopened);
+    expect((await reopened.read()).items).toEqual([]);
+  });
+
+  it("does not stop a worker while its initial delivery is still being registered", async () => {
+    const { manager, dispatch, close, activateSession, sendPrompt, closeRuntime } = await launchCardFixture();
+    activateSession.mockResolvedValueOnce({ agentKind: "agy", runtimeId: "rt", sessionId: "s", binding: {
+      requested: { model: "ambiguous" }, confirmed: { model: "specific" }, generation: "g", revision: 1,
+    } });
+    let duringDelivery;
+    sendPrompt.mockImplementationOnce(async () => {
+      const item = (await manager.read()).items[0]!;
+      duringDelivery = (await close({ kind: "stop", itemId: item.id, runtimeId: "rt", sessionId: "s" })).status;
+      return true;
+    });
+    await dispatch();
+    expect(duringDelivery).toBe("conflict");
+    expect(closeRuntime).not.toHaveBeenCalled();
+    expect((await manager.read()).items[0]?.status).toBe("running");
+  });
+
+  it("does not infer an unsent first prompt from missing IDs, an active task or contradictory turn history", async () => {
+    const root = await makeTempDir("orbis-no-runtime-");
+    const unsent = { neverStarted: true, pendingWorkerPrompt: "work" };
+    const itemMeta = { unknown: {}, sent: { neverStarted: true }, unproven: { pendingWorkerPrompt: "work" },
+      active: unsent, started: { ...unsent, turnId: "t" }, previous: { ...unsent, previousTurns: ["t"] } };
+    const items = Object.keys(itemMeta).map(id => ({ id, title: id, status: id === "active" ? "running" : "needs_you",
+      agentKind: "agy", cwd: root, repoPath: root, branch: null, runtimeId: null, sessionId: null, createdAt: 1, updatedAt: 1,
+      summary: null, pendingPrompt: "waiting" }));
+    await mkdir(join(root, "bot"));
+    await writeFile(join(root, "orbis-bot.json"), JSON.stringify({ version: 2, items }));
+    await writeFile(join(root, "bot", "internal-state.json"), JSON.stringify({ version: 2, itemMeta }));
+    const manager = new BotManager(root, { modelResolver: makeFauxResolver().resolver });
+    managers.push(manager);
+    const result = await manager.handleControl({ action: "close_workbench_cards", botId: manager.botId,
+      targets: items.map(i => ({ kind: "stop", itemId: i.id })) });
+    expect(result.status).toBe("conflict");
+    expect(result.snapshot.items).toMatchObject(items);
+  });
+
+  it("closes mixed cards in one snapshot, persists and restores tasks and same-ID receipts independently", async () => {
+    const { root, manager, close, closeRuntime, stopRuntime, create, faux } = await cardFixture();
+    const before = await manager.read();
+    const changed = vi.fn();
+    manager.subscribe(changed);
+    const read = vi.spyOn(manager, "read");
+    const result = await close(
+      { kind: "dismiss", itemId: "done" }, { kind: "settled", itemId: "failed" },
+      { ...stopCard("watch"), kind: "unwatch" }, stopCard("active"), stopCard("waiting"), stopCard("shared"),
+    );
+    expect(result.status).toBe("applied");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(changed).toHaveBeenCalledExactlyOnceWith(result.snapshot);
+    const snapshot = HostBotSnapshotSchema.parse(result.snapshot);
+    expect(snapshot.revision).toBe(before.revision + 1);
+    expect(snapshot.items.map(i => i.id)).toEqual(["failed"]);
+    expect(snapshot.settledRecords?.map(r => r.id)).toEqual(["done"]);
+    expect(snapshot.managedRuntimeIds).toContain("rt-active");
+    expect(closeRuntime.mock.calls.map(([p]) => p.runtimeId)).toEqual(["rt-active", "rt-waiting"]);
+    expect(closeRuntime).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s-active", freshWorkerOnly: true, archive: false }));
+    expect(stopRuntime).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runtimeId: "rt-shared", freshWorkerOnly: true }));
+    expect(await readFile(join(root, "bot", "internal-state.json"), "utf8").then(JSON.parse)).toMatchObject({
+      itemMeta: { active: { stopped: true }, waiting: { stopped: true } },
+    });
+    await manager.dispose();
+    const reopened = create();
+    expect((await reopened.read()).items.map(i => i.id)).toEqual(["failed"]);
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("manage_workbench", { action: "restore_all" })]), fauxAssistantMessage([fauxText("已恢复")])]);
+    await reopened.open({ prompt: "恢复全部工作台卡片" });
+    const restored = await reopened.read();
+    expect(restored.items.map(i => i.id)).toEqual(["done", "failed", "active", "waiting", "shared"]);
+    expect(restored.items.find(i => i.id === "waiting")).toMatchObject({
+      status: "failed", summary: "已手动停止", pendingPrompt: null, sessionId: "s-waiting", branch: "feat/waiting",
+    });
+    expect(restored.settledRecords?.map(r => r.id)).toEqual(["done", "failed"]);
+  });
+
+  it("never upgrades stale dismissals to stops, or closes another session, Bot, watch or out-of-scope task", async () => {
+    const { manager, close, closeRuntime, stopRuntime } = await cardFixture();
+    const active = stopCard("active");
+    const before = await manager.read();
+    expect((await manager.handleControl({ action: "close_workbench_cards", botId: "other", targets: [active] })).status).toBe("error");
+    const result = await close(
+      { itemId: "active", kind: "dismiss" }, { ...active, runtimeId: "old" }, { ...active, sessionId: "old" },
+      { ...active, kind: "unwatch" }, { ...stopCard("watch"), kind: "unwatch", sessionId: "old" },
+      stopCard("watch"), stopCard("done"), stopCard("outside"), { kind: "stop", itemId: "active" },
+    );
+    expect(result.status).toBe("conflict");
+    expect(result.snapshot.items).toEqual(before.items);
+    expect(result.snapshot.revision).toBe(before.revision);
+    expect(closeRuntime).not.toHaveBeenCalled();
+    expect(stopRuntime).not.toHaveBeenCalled();
+  });
+
+  it("removes only the selected cold watch and cannot claim a stop with no runtime callbacks", async () => {
+    const { root, manager } = await cardFixture();
+    await manager.dispose();
+    const cold = new BotManager(root, { modelResolver: makeFauxResolver().resolver });
+    managers.push(cold);
+    expect((await cold.read()).items.some(i => i.id === "watch")).toBe(true);
+    const result = await cold.handleControl({
+      botId: cold.botId, action: "close_workbench_cards", targets: [{ ...stopCard("watch"), kind: "unwatch" }, stopCard("active")],
+    });
+    expect(result.status).toBe("conflict");
+    expect(result.snapshot.items.map(i => i.id)).not.toContain("watch");
+    expect(result.snapshot.items.find(i => i.id === "active")?.status).toBe("running");
+  });
+
+  it("keeps rejected, failed and unconfirmed workers visible while applying successful siblings", async () => {
+    const { close, closeRuntime, stopRuntime } = await cardFixture();
+    closeRuntime.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("rejected"));
+    stopRuntime.mockResolvedValueOnce(true); // accepted by transport, but the shared runtime stays running
+    const result = await close(stopCard("active"), stopCard("waiting"), stopCard("shared"), { kind: "dismiss", itemId: "failed" });
+    expect(result.status).toBe("conflict");
+    expect(result.snapshot.items.map(i => i.id)).toEqual(["done", "active", "waiting", "watch", "shared"]);
+    expect(result.snapshot.items.find(i => i.id === "waiting")).toMatchObject({ status: "needs_you", pendingPrompt: "approval" });
+    expect((await close(stopCard("waiting"))).status).toBe("applied");
+  });
+
   it("clears finished workbench tasks non-destructively via natural language, preserves code/sessions, supports restore and auto-reappear", async () => {
     const root = await makeTempDir("orbis-autonomy-wb-");
     const stateDir = join(root, "state");

@@ -5,12 +5,11 @@ import {
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   isBotRuntimeId,
-  type AgentKind,
   type BotSummary,
   type BotTemplate,
   type BotThinkingLevel,
   type HostBotActivatedTarget,
-  type HostBotControlAction,
+  type HostBotControl,
   type HostBotRespondDecision,
   type HostBotResultStatus,
   type HostBotSnapshot,
@@ -496,26 +495,11 @@ export class BotFleetManager {
     return { ...res, snapshot: enriched };
   }
 
-  async handleControl(input: {
-    botId?: string;
-    action: HostBotControlAction;
-    itemId?: string;
-    groupId?: string;
-    nodeId?: string;
-    agentKind?: AgentKind;
-    memoryEntry?: string;
-    force?: boolean;
-  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+  async handleControl(input: Omit<HostBotControl, "type" | "requestId">): Promise<{
+    status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot;
+  }> {
     const manager = await this.getManager(input.botId);
-    const res = await manager.handleControl({
-      action: input.action,
-      ...(input.itemId !== undefined ? { itemId: input.itemId } : {}),
-      ...(input.groupId !== undefined ? { groupId: input.groupId } : {}),
-      ...(input.nodeId !== undefined ? { nodeId: input.nodeId } : {}),
-      ...(input.agentKind !== undefined ? { agentKind: input.agentKind } : {}),
-      ...(input.memoryEntry !== undefined ? { memoryEntry: input.memoryEntry } : {}),
-      ...(input.force !== undefined ? { force: input.force } : {}),
-    });
+    const res = await manager.handleControl(input);
     const enriched = await this.enrichSnapshot(res.snapshot);
     return { ...res, snapshot: enriched };
   }

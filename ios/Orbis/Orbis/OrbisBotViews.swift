@@ -1103,32 +1103,181 @@ extension OrbisStore {
     }
 }
 
+struct WorkbenchCardActions {
+    let active: Bool
+    let target: WorkbenchCloseTarget
+    let selecting: Bool
+    let selected: Bool
+    let toggle: () -> Void
+    let close: () -> Bool
+}
+
+/// The phone pager and the vertical list both own native pans. Decide before
+/// either scroll view begins, and only take an initially leftward card drag.
+/// Observe from the scroll view, not a hit-test overlay covering the buttons.
+private struct WorkbenchCardGestures: UIViewRepresentable {
+    let enabled: Bool
+    let hold: (UIGestureRecognizer.State) -> Void
+    let drag: (CardCloseSwipe, UIGestureRecognizer.State) -> Void
+
+    func makeUIView(context: Context) -> Anchor { Anchor() }
+    func updateUIView(_ view: Anchor, context: Context) { view.actions = self }
+    static func dismantleUIView(_ view: Anchor, coordinator: ()) { view.detach() }
+
+    final class Anchor: UIView, UIGestureRecognizerDelegate {
+        var actions: WorkbenchCardGestures?
+        private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(panned))
+        private lazy var hold = UILongPressGestureRecognizer(target: self, action: #selector(held))
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor, !(view is UIScrollView) { ancestor = view.superview }
+            pan.delegate = self
+            hold.delegate = self
+            ancestor?.addGestureRecognizer(pan)
+            ancestor?.addGestureRecognizer(hold)
+        }
+
+        func detach() {
+            pan.view?.removeGestureRecognizer(pan)
+            hold.view?.removeGestureRecognizer(hold)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            actions?.enabled == true && bounds.contains(touch.location(in: self))
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard actions?.enabled == true else { return false }
+            if gestureRecognizer === hold { return true }
+            let delta = pan.translation(in: window)
+            return CardCloseSwipe.starts(horizontal: delta.x, vertical: delta.y)
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            recognizer === pan && other === (other.view as? UIScrollView)?.panGestureRecognizer
+        }
+
+        @objc private func held() {
+            actions?.hold(hold.state)
+        }
+
+        @objc private func panned() {
+            actions?.drag(CardCloseSwipe(width: bounds.width, horizontal: pan.translation(in: window).x), pan.state)
+        }
+    }
+}
+
+private struct WorkbenchCardSwipe: ViewModifier {
+    let actions: WorkbenchCardActions
+    @Environment(\.orbisReduceMotion) private var reduced
+    @State private var swipe = CardCloseSwipe(width: 0, horizontal: 0)
+    @State private var armed = false
+    @State private var tracking = false
+
+    func body(content: Content) -> some View {
+        content.allowsHitTesting(!tracking).offset(x: swipe.offset)
+            .background {
+                if swipe.horizontal < 0 {
+                    CardCloseReveal(swipe: swipe, armed: armed,
+                                    releaseLabel: actions.target.kind == .stop ? L10n.tr("松手确认") : L10n.tr("松手关闭"))
+                }
+            }
+            .background(WorkbenchCardGestures(enabled: actions.active && !actions.selecting, hold: hold, drag: drag))
+            .onChange(of: actions.active) { _, active in
+                if !active {
+                    tracking = false
+                    armed = false
+                    swipe = CardCloseSwipe(width: 0, horizontal: 0)
+                }
+            }
+    }
+
+    private func hold(_ state: UIGestureRecognizer.State) {
+        if state == .began {
+            tracking = true
+            actions.toggle()
+        } else if state != .changed {
+            // Keep the original button (including any nested control) inert through touch-up.
+            DispatchQueue.main.async { tracking = false }
+        }
+    }
+
+    private func drag(_ value: CardCloseSwipe, _ state: UIGestureRecognizer.State) {
+        if state == .began || state == .changed {
+            tracking = true
+            let next = value.armed(previously: armed)
+            if next && !armed { OrbisHaptics.commit() }
+            armed = next
+            swipe = value
+        } else {
+            DispatchQueue.main.async { tracking = false }
+            let committed = state == .ended && !actions.selecting && value.commits(wasArmed: armed) && actions.close()
+            armed = false
+            // Match the removal transition instead of springing back against it.
+            let animation = committed ? (reduced ? nil : InteractionMotion.dismiss) : CardCloseReveal.rebound(reduced)
+            withAnimation(animation) { swipe = CardCloseSwipe(width: 0, horizontal: 0) }
+        }
+    }
+}
+
 /// Keep the full-size origin button behind the content, not around other buttons.
 /// Disclosure, approval and tracking remain independent controls; scrolling cancels a press.
 struct WorkbenchCard: ViewModifier {
     let title: String
     let identifier: String
     let open: (() -> Void)?
+    var actions: WorkbenchCardActions? = nil
     @Environment(\.orbisSurface) private var parent
 
     func body(content: Content) -> some View {
+        if let actions {
+            card(content)
+                .modifier(WorkbenchCardSwipe(actions: actions))
+                .id(actions.target)
+                .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading).combined(with: .opacity)))
+        } else {
+            card(content)
+        }
+    }
+
+    @ViewBuilder private func card(_ content: Content) -> some View {
         let padding = OrbisRadius.cardPadding + 4
-        let body = content.frame(maxWidth: .infinity, alignment: .leading)
-        if let open {
+        let selecting = actions?.selecting == true
+        let selected = actions?.selected == true
+        let body = HStack(spacing: 10) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(!selecting).accessibilityHidden(selecting)
+            if actions != nil { OrbisSelectionIndicator(selected: selected, selecting: selecting) }
+        }
+        if let tap = selecting ? actions?.toggle : open {
             body.padding(padding)
                 .orbisNested(layer: min(3, (parent?.layer ?? 0) + 1),
                              innerRadius: max(0, (parent?.innerRadius ?? OrbisRadius.card) - padding))
                 .background {
-                    Button(action: open) { Color.clear }
-                        .buttonStyle(OrbisSelectionButtonStyle(selected: false, selecting: false))
+                    Button(action: tap) { Color.clear }
+                        .buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting))
                         .accessibilityLabel(title)
-                        .accessibilityHint(L10n.tr("打开原会话"))
+                        .accessibilityHint(selecting ? L10n.tr("选择卡片") : L10n.tr("打开原会话"))
                         .accessibilityIdentifier(identifier)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityActions { cardActions }
                 }
         } else {
             body.neuSurface(radius: OrbisRadius.card, padding: padding)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(identifier)
+                .accessibilityActions { cardActions }
+        }
+    }
+
+    @ViewBuilder private var cardActions: some View {
+        if let actions, !actions.selecting {
+            Button(L10n.tr("选择卡片"), action: actions.toggle)
+            Button(L10n.tr("关闭")) { _ = actions.close() }
         }
     }
 }
@@ -1145,11 +1294,119 @@ struct OrbisBotLiveWorkbench: View {
     @State private var expandedGroups: Set<String> = []
     @State private var activeCollabGroupId: String?
 
+    let active: Bool
+    let hostId: String?
+    let botId: String?
+    @EnvironmentObject private var overlay: OrbisOverlay
+    @State private var selected: Set<WorkbenchCloseTarget> = []
+    @State private var confirmation: (id: UUID, plan: WorkbenchClosePlan)?
+    @State private var archiveExpanded = false
+    private var selecting: Bool { !selected.isEmpty }
+
+    private func actions(_ target: WorkbenchCloseTarget) -> WorkbenchCardActions {
+        WorkbenchCardActions(active: active, target: target, selecting: selecting, selected: selected.contains(target), toggle: {
+            if selecting { OrbisHaptics.selectionChanged() } else { OrbisHaptics.beginSelection() }
+            if !selected.insert(target).inserted { selected.remove(target) }
+        }, close: { close([target]) })
+    }
+
+    @discardableResult
+    private func close(_ targets: Set<WorkbenchCloseTarget>) -> Bool {
+        guard active, let hostId, let botId else { return false }
+        let plan = WorkbenchClosePlan(hostId: hostId, botId: botId, targets: targets)
+        if plan.needsConfirmation {
+            confirm(plan, title: L10n.tr("关闭工作台卡片？"),
+                    message: L10n.tr("将停止其中仍在运行或等待处理的任务。跟踪的会话只取消跟踪，历史记录和代码会保留。"),
+                    action: L10n.tr("停止并关闭")) {
+                if store.closeWorkbenchCards(plan, confirmed: true) { selected.subtract(plan.targets) }
+            }
+            return false
+        }
+        guard store.closeWorkbenchCards(plan) else { return false }
+        selected.subtract(targets)
+        return true
+    }
+
+    private func confirm(_ plan: WorkbenchClosePlan, title: String, message: String, action: String,
+                         perform: @escaping () -> Void) {
+        overlay.showDialog(title, message: message, actions: [
+            OrbisDialogAction(title: L10n.tr("取消"), role: .cancel) { confirmation = nil },
+            OrbisDialogAction(title: action, role: .destructive) {
+                guard confirmation?.plan == plan else { return }
+                confirmation = nil
+                perform()
+            },
+        ])
+        if let id = overlay.dialog?.id { confirmation = (id, plan) }
+    }
+
+    // The existing inline Stop still stops without dismissing the card.
+    private func stopWorker(_ item: BotDispatchItemUi) {
+        guard let hostId, let botId else { return }
+        let target = WorkbenchCloseTarget(item)
+        let plan = WorkbenchClosePlan(hostId: hostId, botId: botId, targets: [target])
+        confirm(plan, title: L10n.tr("停止"), message: item.title, action: L10n.tr("停止")) {
+            guard store.selectedHostId == hostId, store.activeConnection.selectedBotId == botId,
+                  store.botSnapshot?.workbenchCloseTargets.contains(target) == true else { return }
+            store.controlHostBot(action: "stop_worker", itemId: item.id)
+        }
+    }
+
+    private func reconcile(_ available: Set<WorkbenchCloseTarget>) {
+        selected.formIntersection(available)
+        if let pending = confirmation, !pending.plan.targets.isSubset(of: available) {
+            if pending.id == overlay.dialog?.id { overlay.dismissDialog() }
+            confirmation = nil
+        }
+    }
+
+    private func header(_ board: BotWorkbench, external: Int, palette: OrbisPalette) -> some View {
+        OrbisHeader {
+            if selecting {
+                OrbisIconButton(symbol: "xmark", label: L10n.tr("退出多选")) { selected = [] }
+            }
+        } title: {
+            if selecting {
+                OrbisMotionText(L10n.tr("已选择 {0} 项", selected.count)).font(.orbisTitle())
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("工作台")).font(.orbisTitle()).accessibilityAddTraits(.isHeader)
+                    if board.hintCount > 0 || external > 0 {
+                        Text(summary(board, external: external)).font(.orbisCaption())
+                            .monospacedDigit().foregroundStyle(palette.secondary).lineLimit(1)
+                    }
+                }
+            }
+        } trailing: {
+            OrbisSelectionToolbar(selecting: selecting) { _ in
+                Button(action: onReturn) {
+                    Label(L10n.tr("返回聊天"), systemImage: "arrow.right")
+                        .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
+                        .frame(minWidth: 48, minHeight: 48).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("orbis-bot-workbench-return")
+            } selected: {
+                Button(L10n.tr("关闭")) { close(selected) }
+                    .font(.orbisLabel(.semibold)).foregroundStyle(palette.error)
+                    .buttonStyle(NeuButtonStyle(padding: 12))
+                    .accessibilityLabel(L10n.tr("关闭选中卡片"))
+                    .disabled(store.connection != .secured)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-workbench-header")
+    }
+
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
-        let board = snap?.workbench ?? BotWorkbench(items: [], groups: [])
         let delegating = snap?.allowApprovalDelegation == true
+        let closing = store.closingWorkbenchCards
+        let board = BotWorkbench(items: (snap?.items ?? []).filter { !closing.contains(WorkbenchCloseTarget($0)) },
+                                 groups: snap?.collabGroups ?? [], delegating: delegating)
+        let records = (snap?.settledRecords ?? []).filter { !closing.contains(WorkbenchCloseTarget($0)) }
+        let available = board.closeTargets(records: archiveExpanded ? Array(records.suffix(6)) : [])
         let runtimeIds = Set((snap?.items ?? []).compactMap(\.runtimeId))
         let external = (snap?.deskDigest?.externalSessions ?? []).filter { !$0.watched && !runtimeIds.contains($0.runtimeId) }
         let sortedGroups = board.groups.sorted { $0.needsPersonalDecision(delegating: delegating) && !$1.needsPersonalDecision(delegating: delegating) }
@@ -1160,33 +1417,7 @@ struct OrbisBotLiveWorkbench: View {
         let showSectionHeaders = hasActiveWork && !finishedItems.isEmpty
 
         VStack(spacing: 0) {
-            OrbisHeader {
-                EmptyView()
-            } title: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("工作台"))
-                        .font(.orbisTitle())
-                        .accessibilityAddTraits(.isHeader)
-                    if board.hintCount > 0 || !external.isEmpty {
-                        Text(summary(board, external: external.count))
-                            .font(.orbisCaption())
-                            .monospacedDigit()
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            } trailing: {
-                Button(action: onReturn) {
-                    Label(L10n.tr("返回聊天"), systemImage: "arrow.right")
-                        .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
-                        .frame(minWidth: 48, minHeight: 48)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("orbis-bot-workbench-return")
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("orbis-bot-workbench-header")
+            header(board, external: external.count, palette: palette)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     OrbisBotDecisionDock(store: store, onOpenItem: onOpenItem,
@@ -1246,15 +1477,19 @@ struct OrbisBotLiveWorkbench: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    OrbisBotSettledArchiveBar(records: snap?.settledRecords ?? [], palette: palette)
+                    OrbisBotSettledArchiveBar(records: records, palette: palette, expanded: $archiveExpanded, actions: actions)
                 }
+                .animation(reduceMotion ? nil : InteractionMotion.dismiss, value: available)
                 .frame(maxWidth: 760, alignment: .leading)
                 .frame(maxWidth: .infinity).padding(.vertical, 12)
             }
             .accessibilityIdentifier("orbis-bot-task-strip")
         }
         .background(palette.base.ignoresSafeArea())
-        .accessibilityAction(.escape, onReturn)
+        .accessibilityAction(.escape) { if selecting { selected = [] } else { onReturn() } }
+        .onChange(of: available) { _, targets in reconcile(targets) }
+        .onChange(of: active) { _, visible in if !visible { reconcile([]) } }
+        .onDisappear { reconcile([]) }
         .onChange(of: board.groups.map(\.id)) { _, ids in
             if let id = activeCollabGroupId, !ids.contains(id) { activeCollabGroupId = nil }
         }
@@ -1469,13 +1704,18 @@ struct OrbisBotLiveWorkbench: View {
                 HStack {
                     Spacer(minLength: 0)
                     workbenchActionButton(title: L10n.tr("停止"), primary: false, danger: true, palette: palette) {
-                        store.controlHostBot(action: "stop_worker", itemId: item.id)
+                        if grouped {
+                            store.controlHostBot(action: "stop_worker", itemId: item.id)
+                        } else {
+                            stopWorker(item)
+                        }
                     }
                 }
             }
         }
         .modifier(WorkbenchCard(title: item.title, identifier: "orbis-bot-item-\(item.id)",
-                                open: canOpen ? { onOpenItem(item) } : nil))
+                                open: canOpen ? { onOpenItem(item) } : nil,
+                                actions: grouped ? nil : actions(WorkbenchCloseTarget(item))))
     }
 
     @ViewBuilder
@@ -1745,11 +1985,12 @@ struct OrbisBotDecisionDock: View {
 }
 
 /// Keep the latest settled record accessible below the live cards.
-struct OrbisBotSettledArchiveBar: View {
+private struct OrbisBotSettledArchiveBar: View {
     let records: [BotSettledRecordUi]
     let palette: OrbisPalette
 
-    @State private var expanded = false
+    @Binding var expanded: Bool
+    let actions: (WorkbenchCloseTarget) -> WorkbenchCardActions
 
     var body: some View {
         if let latest = records.last {
@@ -1781,7 +2022,8 @@ struct OrbisBotSettledArchiveBar: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
-                            .textSelection(.enabled)
+                            .modifier(WorkbenchCard(title: record.title, identifier: "orbis-bot-record-\(record.id)",
+                                                    open: nil, actions: actions(WorkbenchCloseTarget(record))))
                         }
                     }
                     .padding(.top, 8)
@@ -1801,6 +2043,7 @@ struct OrbisBotSettledArchiveBar: View {
                 .padding(.vertical, 10)
                 .neuSurface(inset: true, radius: 14, intensity: 0.32)
                 .padding(.horizontal, 16)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("orbis-bot-settled-line")
             }
             .padding(.top, 4)
@@ -2150,6 +2393,7 @@ struct OrbisBotWorkspaceView: View {
     @State private var coldInput = ""
     @State private var coldFormation: BotFormationPreset = .auto
     @State private var formationCoordinator = OrbisBotFormationCoordinator()
+    var pageCovered = false
     @Binding var page: BotWorkspacePage?
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @FocusState private var coldFocused: Bool
@@ -2218,7 +2462,9 @@ struct OrbisBotWorkspaceView: View {
 
     private var workbench: some View {
         OrbisBotLiveWorkbench(store: store, onOpenItem: onOpenWorkerItem,
-                              onOpenExternalSession: openExternalSession, onReturn: { navigate(.chat) })
+                              onOpenExternalSession: openExternalSession, onReturn: { navigate(.chat) },
+                              active: page == .workbench && !pageCovered,
+                              hostId: store.selectedHostId, botId: store.botSnapshot?.botId)
             .id("\(store.selectedHostId ?? "")|\(store.botSnapshot?.botId ?? "")")
             .accessibilityHidden(page != .workbench)
     }

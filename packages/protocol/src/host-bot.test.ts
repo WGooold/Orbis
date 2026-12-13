@@ -10,6 +10,27 @@ import {
 } from "./index.js";
 
 describe("host-bot protocol (ADR-0107 v2)", () => {
+  it("binds single and mixed card closes to a Bot and preserves the original session identities", () => {
+    const control = {
+      type: "host.bot.control", protocolVersion: PROTOCOL_VERSION, requestId: "close-1",
+      botId: "default", action: "close_workbench_cards",
+    };
+    const targets = [
+      { itemId: "same", kind: "dismiss" },
+      { itemId: "same", kind: "settled" },
+      { itemId: "worker", kind: "stop", runtimeId: "rt", sessionId: "s" },
+      { itemId: "watch", kind: "unwatch", runtimeId: null },
+    ];
+    for (const batch of [targets, targets.slice(2, 3)]) {
+      const request = { ...control, targets: batch };
+      expect(DeviceE2ePayloadSchema.parse(request)).toEqual(request);
+    }
+    for (const patch of [{}, { targets: [] }, { targets, botId: undefined }, { targets, action: "stop_worker" },
+      { targets: [{ itemId: "x", kind: "delete" }] }, { targets: [{ itemId: "", kind: "stop" }] }]) {
+      expect(DeviceE2ePayloadSchema.safeParse({ ...control, ...patch }).success).toBe(false);
+    }
+  });
+
   it("accepts Codex worker presets and reset only on configuration requests", () => {
     const request = { type: "host.bot.configure", requestId: "cfg", protocolVersion: PROTOCOL_VERSION, expectedRevision: 1 };
     const codexWorkerPermissions = { sandbox: "workspaceWrite", approvals: "saved" };

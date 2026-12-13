@@ -4,6 +4,23 @@ import Combine
 import UIKit
 #endif
 
+/// M10: the ring and resistance follow the finger, never a projected fling.
+struct CardCloseSwipe {
+    let width: CGFloat
+    let horizontal: CGFloat
+    static func starts(horizontal: CGFloat, vertical: CGFloat) -> Bool { horizontal < -abs(vertical) }
+    var threshold: CGFloat { width * 0.4 }
+    var progress: CGFloat { min(1, max(0, -horizontal) / max(1, threshold)) }
+    var offset: CGFloat {
+        let resisted = horizontal < -threshold ? -threshold + (horizontal + threshold) * 0.4 : horizontal
+        return min(0, max(-width, resisted))
+    }
+    func armed(previously: Bool) -> Bool {
+        threshold > 0 && horizontal <= -(previously ? threshold * 0.96 : threshold)
+    }
+    func commits(wasArmed: Bool) -> Bool { wasArmed && armed(previously: true) }
+}
+
 struct HomeRuntimeCard: Equatable, Identifiable {
     let runtime: RuntimeSummary
     let title: String
@@ -1009,6 +1026,14 @@ final class HostConnection: ObservableObject {
     @Published private(set) var botError: String? = nil
     @Published private(set) var botResultSequence = 0
     @Published private(set) var botLastResultStatus: String? = nil
+    private struct PendingWorkbenchClose {
+        let plan: WorkbenchClosePlan
+        let timeout: Task<Void, Never>
+    }
+    @Published private var workbenchCloses: [String: PendingWorkbenchClose] = [:]
+    var closingWorkbenchCards: Set<WorkbenchCloseTarget> {
+        Set(workbenchCloses.values.map(\.plan).filter { $0.botId == selectedBotId }.flatMap(\.targets))
+    }
     @Published private(set) var botFolderSave: BotFolderSave?
     private var botFolderTimeout: Task<Void, Never>?
     private var listedWorkspacePath: String?
@@ -1085,6 +1110,8 @@ final class HostConnection: ObservableObject {
         selectedBotId = "default"
         botFolderTimeout?.cancel()
         botFolderSave = nil
+        for pending in workbenchCloses.values { pending.timeout.cancel() }
+        workbenchCloses.removeAll()
         listedWorkspacePath = nil
         // Revisions only order snapshots within a connection. The Host can restart
         // from a backup with lower revisions while the phone is disconnected.
@@ -4307,6 +4334,10 @@ final class HostConnection: ObservableObject {
             resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
+        if let requestId, requestId.hasPrefix("host-bot:close:") {
+            finishWorkbenchClose(requestId)
+            return true
+        }
         if let requestId, requestId.hasPrefix("host-bot:scope:") {
             finishBotFolderSave(requestId, error: detail)
             return true
@@ -4805,6 +4836,11 @@ final class HostConnection: ObservableObject {
             guard channel != nil else { return }
             let previousBot = botSnapshot
             let reqId = message["requestId"] as? String ?? ""
+            if reqId.hasPrefix("host-bot:close:") {
+                finishWorkbenchClose(reqId, status: message["status"] as? String,
+                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot))
+                return
+            }
             if reqId.hasPrefix("host-bot:scope:") {
                 finishBotFolderSave(reqId, status: message["status"] as? String,
                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot),
@@ -6488,6 +6524,50 @@ final class HostConnection: ObservableObject {
             return
         }
         scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    // Keep optimistic removals separate from the authoritative snapshot: approvals,
+    // worker navigation, and other in-flight requests still need the original data.
+    @discardableResult
+    func closeWorkbenchCards(_ plan: WorkbenchClosePlan, confirmed: Bool) -> Bool {
+        guard selectedHostId == plan.hostId, selectedBotId == plan.botId,
+              !plan.targets.isEmpty, confirmed || !plan.needsConfirmation else { return false }
+        guard connection == .secured, supportsHostBot, let snapshot = botSnapshot, snapshot.botId == plan.botId,
+              plan.targets.isSubset(of: snapshot.workbenchCloseTargets),
+              plan.targets.isDisjoint(with: closingWorkbenchCards) else {
+            presentFeedback(.toast, L10n.tr("关闭未完成，请重试"))
+            return false
+        }
+        let id = "host-bot:close:" + UUID().uuidString
+        let timeout = Task { @MainActor [weak self, delay = botControlTimeoutNanoseconds] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self else { return }
+            self.finishWorkbenchClose(id)
+            if plan.botId == self.selectedBotId { self.refreshHostBot(botId: plan.botId) }
+        }
+        workbenchCloses[id] = PendingWorkbenchClose(plan: plan, timeout: timeout)
+        guard transport.send(plan.message(requestId: id)) else {
+            finishWorkbenchClose(id)
+            return false
+        }
+        return true
+    }
+
+    private func finishWorkbenchClose(_ id: String, status: String? = nil, snapshot: HostBotSnapshotUi? = nil) {
+        guard let pending = workbenchCloses.removeValue(forKey: id) else { return }
+        pending.timeout.cancel()
+        let plan = pending.plan
+        // Even a rejected batch may have applied some targets. Never let an old
+        // receipt select a previous Bot, activate a runtime or finish a settings save.
+        if var latest = snapshot, latest.botId == plan.botId {
+            // A newer broadcast can arrive before this receipt. Use the same revision for display and feedback.
+            if let cached = botSnapshotsById[plan.botId], cached.revision > latest.revision { latest = cached }
+            if let current = botSnapshot, current.botId == plan.botId, current.revision > latest.revision { latest = current }
+            botSnapshotsById[plan.botId] = latest
+            if selectedBotId == plan.botId { botSnapshot = latest }
+            if (status == "applied" || status == "unchanged") && !plan.hasRemainingCards(in: latest) { return }
+        }
+        if selectedBotId == plan.botId { presentFeedback(.toast, L10n.tr("关闭未完成，请重试")) }
     }
 
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) {

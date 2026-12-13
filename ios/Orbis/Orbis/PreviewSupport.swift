@@ -793,6 +793,8 @@ private final class PreviewTransport: OrbisTransport {
         "orbis-release": ["claude", "codex", "pi"]
     ]
     private var extensionDrifted = true
+    private var closedWorkbenchItems: Set<String> = []
+    private var closedWorkbenchRecords: Set<String> = []
     private var botRevision = 1
     private var botSoul = "优先在隔离分支完成改动并验证。"
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
@@ -801,7 +803,7 @@ private final class PreviewTransport: OrbisTransport {
     private var workspaceRenames: [String: String] = [:]
     private var resourceTerminatedIds: Set<String> = []
     private func previewBotSnapshot() -> [String: Any] {
-        [
+        var snapshot: [String: Any] = [
             "revision": botRevision,
             "enabled": true,
             "name": "Orbis Bot",
@@ -986,6 +988,20 @@ private final class PreviewTransport: OrbisTransport {
                 ],
             ],
         ]
+        if ProcessInfo.processInfo.arguments.contains("--preview-workbench-close") {
+            snapshot["collabGroups"] = []
+            var items = snapshot["items"] as! [[String: Any]]
+            // Exercise swipe and mixed selection with old group IDs but no matching groups.
+            items[0]["pipelineGroupId"] = "legacy"
+            items.append(["id": "finished", "title": "没有原会话的任务", "status": "completed",
+                          "agentKind": "pi", "cwd": "/test", "repoPath": "/test", "pipelineGroupId": "legacy"])
+            snapshot["items"] = items.filter { !closedWorkbenchItems.contains($0["id"] as! String) }
+            let archive = [["id": "first", "title": "已归档的任务"], ["id": "finished", "title": "同名结项记录"]]
+            snapshot["settledRecords"] = archive.filter { !closedWorkbenchRecords.contains($0["id"]!) }
+            snapshot["deskDigest"] = ["externalSessions": [["runtimeId": "discover", "agentKind": "pi",
+                                        "title": "未跟踪会话", "status": "running", "cwd": "/test"]]]
+        }
+        return snapshot
     }
     private func previewResourcesSnapshot() -> [String: Any] {
         var processes: [[String: Any]] = [
@@ -1780,6 +1796,15 @@ private final class PreviewTransport: OrbisTransport {
             botSessionId = "bot-session-\(botRevision)"
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.control", object["action"] as? String == "close_workbench_cards",
+                  let targets = object["targets"] as? [[String: String]] {
+            for target in targets {
+                if target["kind"] == "settled" { closedWorkbenchRecords.insert(target["itemId"]!) }
+                else { closedWorkbenchItems.insert(target["itemId"]!) }
+            }
+            botRevision += 1
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
+                      "status": "applied", "snapshot": previewBotSnapshot()], "ctl")
         } else if ["host.bot.watch", "host.bot.respond", "host.bot.control"].contains(object["type"] as? String ?? "") {
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
