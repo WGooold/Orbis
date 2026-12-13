@@ -1,3 +1,4 @@
+import { WorkerControlLane, workerLiveSelection } from "./bot-worker-controls.js";
 import { assertWorkerSelection, resolveWorkerCatalog, workerSelection, type WorkerBinding, type WorkerSelection } from "./bot-worker-selection.js";
 /**
  * Host 主服务：身份 + 配对 + 每台设备的多条 Path + 本机 runtime 路由（spec §7.1 的「桌面侧聚合者」最小形态）。
@@ -429,6 +430,7 @@ export class HostService {
   readonly #sessionSync: SessionSyncTasks;
   readonly #toolContentService: ToolContentService;
   readonly #botBackend: BotForemanBackend | undefined;
+  readonly #workerControls = new WorkerControlLane();
   readonly #botWorkerRuntimes = new Set<string>();
   readonly #botWorkerSessions = new Set<string>();
   readonly #fileChanges: TurnFileChangeService;
@@ -647,6 +649,7 @@ export class HostService {
 
   #markRuntimeOffline(runtimeId: string, reason: string): void {
     this.#sessionSync.runtimeOffline(runtimeId);
+    this.#workerControls.invalidate(runtimeId);
     this.#commandOwners.offline(runtimeId, reason);
     this.#toolInventory.closeRuntime(runtimeId);
     this.#toolIngestion.release(runtimeId);
@@ -3553,7 +3556,7 @@ export class HostService {
     }
   }
 
-  async #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string, binding?: WorkerBinding, delivery?: "followUp"): Promise<boolean> {
+  async #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string, binding?: WorkerBinding, delivery?: "followUp", checkLaunch?: () => boolean): Promise<boolean> {
     const clean = text.trimStart().startsWith("/") ? ` ${text}` : text;
     const cid = promptCommandId ?? `bot:${randomUUID()}`;
     const cmd = { type: "user_message" as const, text: clean, messageId: cid, ...(delivery ? { delivery } : {}) };
@@ -3562,7 +3565,7 @@ export class HostService {
     if (runtimeId.startsWith("claude:")) return this.#claudeBackend.isReady() && this.#claudeModsBridge.sendCommand(runtimeId, cid, cmd) === "accepted";
     for (const b of this.#backends) {
       if (!b.isReady() || !b.ownsRuntime(runtimeId)) continue;
-      if (b instanceof CodexRuntime) return b.submitBotMessage(runtimeId, cid, cmd);
+      if (b instanceof CodexRuntime) return b.submitBotMessage(runtimeId, cid, cmd, checkLaunch);
       return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
     }
     return false;
@@ -3877,6 +3880,50 @@ export class HostService {
         if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || rt.status === "waiting_local_interaction") return "needs_you";
         return rt.status === "running" ? "running" : "idle";
       },
+      workerLaunchOptions: async (kind, cwd) => {
+        const current = this.#sourceCurrent(kind);
+        const backend = await this.#configuredBackend(kind, current);
+        const catalog = await backend.sessionConfiguration!(cwd, "session-only");
+        if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
+        return catalog;
+      },
+      workerSettings: async (target, request, authorization) => {
+        const { runtimeId, sessionId, agentKind: kind, watched } = target;
+        const current = this.#sourceCurrent(kind);
+        const backend = this.#backends.find(b => b.kind === kind && b.ownsRuntime(runtimeId));
+        if (!backend) throw new BotError("会话已离线");
+        const read = () => {
+          target.requireCurrent();
+          const scope = this.#agentFacts.scopeOf(runtimeId);
+          if (!current() || this.#disabledSources.has(kind) || this.#providerChanging === kind || !this.#backends.includes(backend)
+            || !backend.isReady() || !backend.ownsRuntime(runtimeId) || scope?.kind !== "agent" || scope.key.agentKind !== kind
+            || scope.key.sessionId !== sessionId || isBotRuntimeId(runtimeId) || isBotRuntimeId(sessionId)) throw new BotError("会话已变化");
+          const live = watched ? this.#runtimesSnapshot().find(r => r.runtimeId === runtimeId && r.sessionId === sessionId)
+            : this.#freshWorkerRuntime(runtimeId, sessionId, kind);
+          if (!live || live.botRole === "foreman" || (watched && live.botRole === "worker")
+            || realpathSync(live.cwd) !== target.cwd) throw new BotError("目标不属于当前 Bot 或目录已变化");
+          const inventory = this.#agentStateRegistry.read<Record<string, AgentCapabilityItem>>(scope, "capabilities");
+          return { live, menu: inventory?.availability === "ready" ? inventory.value ?? undefined : undefined };
+        };
+        let stoppingTurn: string | undefined;
+        const outcome = await this.#workerControls.run(target, request, {
+          read,
+          send: (id, command) => {
+            const { live } = read();
+            if (command.type === "stop") {
+              stoppingTurn = live.currentTurnConfiguration?.turnId;
+              if (!(backend instanceof CodexRuntime) || !stoppingTurn || !backend.canInterruptForWorkerSettings(runtimeId, stoppingTurn)) return false;
+            } else if (stoppingTurn && (!(backend instanceof CodexRuntime) || !backend.canApplyAfterWorkerInterrupt(runtimeId, stoppingTurn))) {
+              return false;
+            }
+            return backend.dispatchCommand(runtimeId, id, command) === "handled";
+          },
+          ...(backend.sessionConfiguration && (isCodexKind(kind) || kind === OPENCODE_KIND || kind === "dsh" || kind === "dshDesktop")
+            ? { catalog: () => backend.sessionConfiguration!(target.cwd, "session-only") } : {}),
+        }, authorization);
+        const stamp = kind === AGY_KIND && outcome.applied ? this.#agy?.workerConfigurationStamp(runtimeId) : undefined;
+        return stamp ? { ...outcome, agyBinding: stamp } : outcome;
+      },
       workerTurn: (runtimeId, sessionId, kind, turnId) => {
         const live = this.#freshWorkerRuntime(runtimeId, sessionId, kind);
         if (!live || live.currentTurnConfigurationSupported === false) return null;
@@ -3893,7 +3940,20 @@ export class HostService {
         if (!this.#agy || !binding.generation || !binding.blocked) throw new BotError("没有可接续的 AGY 配置");
         return this.#agy.prepareWorker(runtimeId, binding.generation, requested, check);
       },
-      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId, binding, delivery }) => {
+      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId, binding, delivery, launchPermissions, requireCurrent }) => {
+        let blocked = false;
+        const checkLaunch = () => {
+          try {
+            requireCurrent?.();
+            const live = this.#freshWorkerRuntime(runtimeId, sessionId, agentKind);
+            if (live?.status === "idle" && !live.currentTurnConfiguration && !this.#disabledSources.has(agentKind) &&
+                this.#providerChanging !== agentKind && expectedCwd && realpathSync(live.cwd) === realpathSync(expectedCwd) &&
+                launchPermissions && this.#matchesWorkerPermissions(live, launchPermissions)) return true;
+          } catch { /* Missing cwd or revoked authorization: no native submission. */ }
+          blocked = true;
+          return false;
+        };
+        if (launchPermissions && !checkLaunch()) return "launch_blocked" as const;
         if (expectedCwd !== undefined) {
           const live = this.#freshWorkerRuntime(runtimeId, sessionId, agentKind);
           if (!live?.cwd) return false;
@@ -3907,7 +3967,8 @@ export class HostService {
           if (!live || binding.blocked || this.#disabledSources.has(agentKind)) return false;
           assertWorkerSelection(binding.confirmed, workerLiveSelection(agentKind, live));
         }
-        return this.#botSendPrompt(runtimeId, text, promptCommandId, binding, delivery);
+        const sent = await this.#botSendPrompt(runtimeId, text, promptCommandId, binding, delivery, launchPermissions ? checkLaunch : undefined);
+        return blocked ? "launch_blocked" as const : sent;
       },
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive, freshWorkerOnly }) => {
@@ -3925,7 +3986,7 @@ export class HostService {
         this.#wakeDevices(notice.kind === "result" ? "task-completed" : "approval-requested",
           createHash("sha256").update(notice.id).digest("hex"), runtimeId, runtimeId);
       },
-      activateSession: orderedActivation(async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, requireCurrent, binding }) => {
+      activateSession: orderedActivation(async ({ target, purpose, prompt, promptCommandId, configuration, savedCodexPermissionIds, launchPermissions, launchBinding, requireCurrent, binding }) => {
         const kind = target.agentKind;
         const codexWorker = purpose === "worker" && target.type === "new" && isCodexKind(kind);
         const current = this.#sourceCurrent(kind);
@@ -3988,7 +4049,7 @@ export class HostService {
             if (!this.#backends.includes(backend) || !backend.isReady()) throw new AgentLaunchRevoked();
             if (configuration?.permissions || savedCodexPermissionIds?.length) {
               if (!backend.sessionConfiguration || !isAbsolute(target.cwd)) throw new BotError("Codex 子会话不支持启动权限设置");
-              const catalog = workerCatalog = await backend.sessionConfiguration(target.cwd);
+              const catalog = workerCatalog = await backend.sessionConfiguration(target.cwd, "session-only");
               const permissions = { ...configuration?.permissions };
               if (savedCodexPermissionIds?.length) {
                 // Use only the requested fields of this exact backend/provider/cwd preference.
@@ -4005,6 +4066,7 @@ export class HostService {
                 if (permissions.network === "enabled") delete permissions.network;
                 const sandbox = catalog.permissions.find(entry => entry.id === "sandbox");
                 if (!sandbox || sandbox.disabledReason || !sandbox.options.some(option => option.value === "dangerFullAccess")) {
+                  if (launchPermissions !== undefined) throw new BotError("当前原生后端不支持所请求的完全访问，未派工");
                   context.requireRestrictedSandbox = true;
                   delete permissions.sandbox;
                 }
@@ -4019,10 +4081,18 @@ export class HostService {
               checkLaunch();
             }
           }
+          if (launchPermissions && freshWorker && target.type === "new" && !codexWorker) {
+            if (!backend.sessionConfiguration) throw new BotError("没有可核实的原生启动权限目录");
+            releaseProvider = await this.#providerGate.enter(providerGroup(kind));
+            workerCatalog = await backend.sessionConfiguration(target.cwd, "session-only");
+            validateSessionConfiguration(workerCatalog, { permissions: launchPermissions });
+            context.requireCurrent = checkLaunch;
+            checkLaunch();
+          }
           if (requested && target.type === "new") {
             checkLaunch();
             if (!releaseProvider && kind !== AGY_KIND) releaseProvider = await this.#providerGate.enter(providerGroup(kind));
-            const catalog = kind === AGY_KIND ? undefined : workerCatalog ?? await backend.sessionConfiguration?.(target.cwd);
+            const catalog = kind === AGY_KIND ? undefined : workerCatalog ?? await backend.sessionConfiguration?.(target.cwd, "session-only");
             if (kind === AGY_KIND || catalog?.binding === "dsh-acp") {
               context.workerSelection = requested;
               delete context.configuration;
@@ -4037,6 +4107,7 @@ export class HostService {
             context.requireCurrent = checkLaunch;
             checkLaunch();
           }
+          if (launchBinding !== undefined && workerCatalog?.binding !== launchBinding) throw new BotError("启动权限后端已变化，请重新派工并确认");
           if (activateConfiguration) context.configuration = activateConfiguration;
           if (codexWorker) {
             context.requireCurrent = checkLaunch;
@@ -4046,7 +4117,7 @@ export class HostService {
             act = await backend.activate(activateTarget, context);
           } catch (firstErr) {
             // Never retry a launch that already produced a native identity.
-            if (requested || createdId || (kind !== "hermes" && kind !== OPENCODE_KIND)) throw firstErr;
+            if (launchPermissions || requested || createdId || (kind !== "hermes" && kind !== OPENCODE_KIND)) throw firstErr;
             await new Promise(r => setTimeout(r, 650));
             await this.#ensureSharedAgent(kind, () => !this.#serviceClosed);
             const retryBackend = this.#backends.find(b => b.kind === kind && b.isReady());
@@ -4059,7 +4130,7 @@ export class HostService {
           const sessionId = act.sessionId ?? (target.type === "resume" ? target.sessionId : undefined);
           // A newly observed runtime in the same directory may belong to the user.
           // Neither delivery nor cleanup is permitted on a cwd-only match.
-          if (sessionId) found = await this.#waitForBotRuntime(backend, sessionId, freshWorker ? beforeIds : undefined);
+          if (sessionId) found = await this.#waitForBotRuntime(backend, sessionId, freshWorker ? beforeIds : undefined, launchPermissions);
           if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
           if (isWorkerPurpose) {
             this.#botWorkerRuntimes.add(found.runtimeId);
@@ -4083,6 +4154,10 @@ export class HostService {
               binding = { requested, confirmed };
             }
             if (!binding) throw new BotError(`${kind} 原生会话未返回配置确认`);
+          }
+          if (launchPermissions) {
+            checkLaunch();
+            if (!this.#matchesWorkerPermissions(found, launchPermissions)) throw new BotError("原生启动权限未确认，未发送首句");
           }
           if (binding && !binding.blocked) assertWorkerSelection(binding.confirmed, workerLiveSelection(kind, found));
         } catch (error) {
@@ -4135,17 +4210,28 @@ export class HostService {
     });
   }
 
+  #matchesWorkerPermissions(live: RuntimeMetadata, requested: Record<string, string>): boolean {
+    return Object.entries(requested).every(([id, value]) => {
+      const settings = live.permissionManagement?.settings.filter(setting => setting.id === id);
+      return settings?.length === 1 && settings[0]?.currentValue === value && !settings[0].disabledReason;
+    });
+  }
+
   #freshWorkerRuntime(runtimeId: string, sessionId: string | null, kind: AgentKind | null): RuntimeMetadata | undefined {
     if (!sessionId || !this.#botWorkerSessions.has(sessionId) || !this.#botWorkerRuntimes.has(runtimeId)) return undefined;
     if (!this.#backends.some(b => b.kind === kind && b.ownsRuntime(runtimeId))) return undefined;
     return this.#runtimesSnapshot().find(r => r.runtimeId === runtimeId && r.sessionId === sessionId);
   }
 
-  async #waitForBotRuntime(backend: AgentBackend, sessionId: string, beforeIds?: ReadonlySet<string>): Promise<RuntimeMetadata | undefined> {
+  async #waitForBotRuntime(backend: AgentBackend, sessionId: string, beforeIds?: ReadonlySet<string>,
+    launchPermissions?: Record<string, string>): Promise<RuntimeMetadata | undefined> {
     for (let attempt = 0; attempt < 200; attempt += 1) {
       const hit = this.#runtimesSnapshot().find(r => r.sessionId === sessionId && backend.ownsRuntime(r.runtimeId));
       if (hit && beforeIds?.has(hit.runtimeId)) throw new BotError("不能复用已有运行时作为新工人");
-      if (hit) return hit;
+      // DSH publishes the permission projection asynchronously after the first online row.
+      // Wait only for missing evidence. A reported mismatch is immediately rejected by the caller.
+      if (hit && (!launchPermissions || attempt >= 40 || Object.keys(launchPermissions).every(id =>
+        hit.permissionManagement?.settings.some(setting => setting.id === id && setting.currentValue !== undefined)))) return hit;
       await new Promise(r => setTimeout(r, 50));
     }
     return undefined;
@@ -4473,6 +4559,7 @@ export class HostService {
     if (!this.#managedPolicy) await this.#hermes?.close().catch(() => undefined);
     await this.#liveActivities.close();
     for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
+    this.#workerControls.close();
     this.#commandOwners.close();
     for (const timer of this.#bootstrapReplayTimers.values()) clearTimeout(timer);
     this.#bootstrapReplayTimers.clear();
@@ -5319,6 +5406,11 @@ export class HostService {
 
   #dispatchRuntimeInput(deviceId: string, runtimeId: string, commandId: string, command: import("@orbis/protocol").RuntimeCommand,
     importTarget?: ExternalImportTarget): void {
+    // Owner controls take priority over an in-flight multi-step Bot change.
+    if (command.type === "permissions.update" || command.type === "session.close" || command.type === "stop" ||
+        (command.type === "slash.execute" && ["model", "thinking", "effort", "permission-preset", "quit"].includes(command.name))) {
+      this.#workerControls.invalidate(runtimeId);
+    }
     const inputScope = this.#agentFacts.scopeOf(runtimeId);
     const admission = this.#commandOwners.begin(deviceId, runtimeId, commandId, command,
       inputScope?.kind === "agent" ? agentKeyId(inputScope.key) : runtimeId, importTarget);
@@ -6627,6 +6719,7 @@ export class HostService {
       }
     }
     if (event.type === "command.result" || (event.type === "runtime.error" && event.commandId !== undefined)) {
+      this.#workerControls.observe(runtimeId, event);
       const turnBound = event.type === "command.result" && event.status === "pending" &&
         (this.#botBackend?.ownsRuntime(runtimeId) || this.#agy?.ownsRuntime(runtimeId) ||
           (this.#dsh.dsh.runtime?.usesAcp && this.#dsh.dsh.runtime.ownsRuntime(runtimeId)));
@@ -6654,6 +6747,7 @@ export class HostService {
     }
     // All current remote notices have one authority. Uncorrelated legacy errors cannot revive them.
     if (event.type === "runtime.error") { this.#options.log?.(`未关联 runtime.error (${runtimeId}): ${event.message}`); return; }
+    if (event.type === "turn.started") this.#workerControls.invalidate(runtimeId);
     this.#observeBotEvent(runtimeId, event);
     this.#broadcastDeviceMessage(this.#runtimeEventMessage(runtimeId, event));
   }
@@ -7071,12 +7165,4 @@ function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryReq
   const result = DeviceE2ePayloadSchema.safeParse(parsed);
   if (result.success) return result.data;
   return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseRetiredVoiceCleanupRequest(parsed);
-}
-
-/** Native session selection, not evidence of the model actually executing a turn. */
-function workerLiveSelection(kind: AgentKind, runtime: RuntimeMetadata): WorkerSelection {
-  const model = runtime.modelSelection?.model ?? (kind === "pi" && runtime.model
-    ? `${runtime.model.provider}/${runtime.model.id}` : runtime.model?.id);
-  const thinking = runtime.modelSelection?.thinking ?? runtime.thinkingLevel;
-  return { ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }) };
 }

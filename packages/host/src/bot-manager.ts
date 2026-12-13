@@ -1,7 +1,9 @@
+import type { PermissionChoice, WorkerControlResult, WorkerSettings, WorkerTarget } from "./bot-worker-controls.js";
+import { validateSessionConfiguration } from "./session-configuration-store.js";
 import { workerSelection, type WorkerBinding, type WorkerSelection } from "./bot-worker-selection.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { exec, execFile } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync, realpathSync } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -30,6 +32,7 @@ import {
   type HostBotRespondDecision,
   type HostBotResultStatus,
   type HostBotSnapshot,
+  type SessionConfigurationCatalog,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
 import { isCodexKind } from "./codex-history-catalog.js";
@@ -191,8 +194,14 @@ type PersistedBotLedger = {
   workbenchHidden?: PersistedWorkbenchHidden;
 };
 
+// Keep the grant and the only retryable copy of the first message inseparable. A legacy
+// string means an ordinary dispatch; an incomplete object must never become one.
+type PendingWorkerLaunch = { text: string; permissions: Record<string, string>; binding: string; scope: string };
+const RECONFIRM_LAUNCH = "启动权限授权不可沿用，未派发。请本人按目标 Agent 和目录重新查询 worker_launch_options，指定 launchPermissions 重新 dispatch_worker 并确认。";
+const LAUNCH_BLOCKED = "首句前未能确认原生有效权限或空闲状态，未发送。请核实后 retry_worker_configuration。";
+
 type PersistedItemMeta = {
-  pendingWorkerPrompt?: string;
+  pendingWorkerPrompt?: string | PendingWorkerLaunch;
   neverStarted?: boolean;
   readOnly?: boolean;
   stopped?: boolean;
@@ -302,6 +311,8 @@ export type BotPeerCallbacks = {
 export type BotHostCallbacks = {
   availableAgents: () => readonly AgentKind[];
   dispatchableAgents?: () => readonly AgentKind[];
+  workerLaunchOptions?: (kind: AgentKind, cwd: string) => Promise<SessionConfigurationCatalog>;
+  workerSettings?: (target: WorkerTarget, request: WorkerSettings, authorization?: string) => Promise<WorkerControlResult>;
   listSessions: () => Promise<readonly BotSessionSummary[]>;
   deliverySessions?: () => Promise<readonly BotSessionSummary[]>;
   hostIdle?: () => boolean;
@@ -319,6 +330,8 @@ export type BotHostCallbacks = {
     prompt?: string;
     configuration?: SessionConfigurationValues;
     savedCodexPermissionIds?: readonly string[];
+    launchPermissions?: Record<string, string>;
+    launchBinding?: string;
     binding?: WorkerBinding;
   }) => Promise<{ binding?: WorkerBinding; agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string; localWait?: boolean }>;
   workerTurn?: (runtimeId: string, sessionId: string, kind: AgentKind, turnId: string) => unknown;
@@ -326,6 +339,8 @@ export type BotHostCallbacks = {
     runtimeId: string; sessionId: string; expectedCwd: string; binding: WorkerBinding; requested: WorkerSelection;
   }) => Promise<WorkerBinding>;
   sendPrompt: (params: {
+    requireCurrent?: () => void;
+    launchPermissions?: Record<string, string>;
     binding?: WorkerBinding;
     promptCommandId?: string;
     delivery?: "followUp";
@@ -334,7 +349,7 @@ export type BotHostCallbacks = {
     sessionId: string;
     text: string;
     expectedCwd?: string;
-  }) => Promise<boolean>;
+  }) => Promise<boolean | "launch_blocked">;
   stopRuntime?: (params: {
     runtimeId: string;
     agentKind: AgentKind | null;
@@ -446,6 +461,7 @@ export class BotManager {
   #sawRunning = new WeakSet<BotDispatchItem>();
   #disposed = false;
   #conversation = 0;
+  #workerChange: { text: string; conversation: number; epoch: number; expires: number; run: () => Promise<unknown> } | undefined;
   readonly #ownerTurn = new AsyncLocalStorage<{
     text: string; at: number; conversation: number; proposal?: Suggestion; turn: string;
   }>();
@@ -1655,7 +1671,7 @@ export class BotManager {
           if (v && typeof v === "object") {
             itemMeta[k] = {
               workerToken: typeof v.workerToken === "string" ? v.workerToken : "",
-              ...(typeof v.pendingWorkerPrompt === "string" ? { pendingWorkerPrompt: v.pendingWorkerPrompt } : {}),
+              ...(v.pendingWorkerPrompt != null ? { pendingWorkerPrompt: v.pendingWorkerPrompt } : {}),
               ...(v.neverStarted === true ? { neverStarted: true } : {}),
               ...(v.readOnly === true ? { readOnly: true } : {}),
               ...(v.stopped === true ? { stopped: true } : {}),
@@ -2028,6 +2044,24 @@ export class BotManager {
         return { ok: true, runtimeId: act.runtimeId, sessionId: act.sessionId, agentKind: act.agentKind };
       },
 
+      workerLaunchOptions: async ({ agentKind, repoPath }) => {
+        const ledger = await this.#loadLedger();
+        const repo = await this.#resolveProjectRepoInput(repoPath, ledger);
+        if (!repo.ok) throw new BotError(repo.error);
+        const { models, permissions, notice } = await this.#workerCatalog(ledger, agentKind, repo.repoPath);
+        return { agentKind, models, permissions, notice };
+      },
+      workerSettings: args => this.#workerSettings(args),
+      confirmWorkerChange: async () => {
+        const owner = this.#ownerTurn.getStore();
+        const change = this.#workerChange;
+        if (!owner || !change || owner.conversation !== this.#conversation || owner.conversation !== change.conversation + 1 ||
+            owner.text.trim() !== change.text || change.epoch !== this.#authorizationEpoch || Date.now() >= change.expires || this.#disposed) {
+          throw new BotError("没有匹配的本人确认，未执行");
+        }
+        this.#workerChange = undefined;
+        return change.run();
+      },
       dispatchWorker: async (args) => this.#dispatchWorkerFromTool(args),
       retryWorkerConfiguration: async (args) => this.#retryWorkerConfiguration(args),
       sendToWorker: async (args) => this.#serialize(() => this.#sendToWorkerFromTool(args)),
@@ -2425,7 +2459,138 @@ export class BotManager {
     };
   }
 
+  // The model never supplies an authorization flag or an executable confirmation payload. Only the
+  // next direct owner's verbatim reply can consume this short-lived, single-use, in-memory operation.
+  #proposeWorkerChange(summary: string, run: () => Promise<unknown>, interrupt = false) {
+    const owner = this.#ownerTurn.getStore();
+    if (!owner || owner.conversation !== this.#conversation || this.#disposed) throw new BotError("仅本人对话可请求变更");
+    if (/[\r\n]/.test(summary)) throw new BotError("权限确认内容无效");
+    const text = `确认${summary} #${randomBytes(5).toString("hex")}`;
+    this.#workerChange = { text, conversation: owner.conversation, epoch: this.#authorizationEpoch, expires: Date.now() + 180_000, run };
+    return { ok: false, status: interrupt ? "needs_interrupt" : "needs_confirmation", confirmation: text };
+  }
+
+  async #workerCatalog(ledger: PersistedBotLedger, kind: AgentKind, cwd: string) {
+    const cb = this.#callbacks;
+    const epoch = this.#authorizationEpoch;
+    const owner = this.#ownerTurn.getStore();
+    const path = realpathSync(cwd);
+    const check = () => {
+      if (!owner || owner.conversation !== this.#conversation || !ledger.enabled || this.#disposed || this.#callbacks !== cb ||
+          epoch !== this.#authorizationEpoch || !cb?.workerLaunchOptions || !(cb.dispatchableAgents?.() ?? cb.availableAgents()).includes(kind) ||
+          realpathSync(cwd) !== path || this.#isInsideBotHome(path) || !this.#isPathWithinProjectScope(path, ledger)) {
+        throw new BotError("派工目录、权限或 Agent 已不可用");
+      }
+    };
+    check();
+    if (!cb?.workerLaunchOptions) throw new BotError("启动目录不可用");
+    const catalog = await cb.workerLaunchOptions(kind, path);
+    check();
+    return !isCodexKind(kind) ? catalog : { ...catalog, permissions: catalog.permissions.map(setting => ({ ...setting,
+      options: setting.options.filter(option => validCodexWorkerPermissions({ [setting.id]: option.value }, false)) })) };
+  }
+
+  async #workerSettings(input: WorkerSettings, authorization?: string): Promise<unknown> {
+    const cb = this.#callbacks;
+    const owner = this.#ownerTurn.getStore();
+    if (!owner || !cb?.workerSettings) throw new BotError("仅本人对话可操作在线工人");
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const item = ledger.items.find(i => i.id === input.itemId);
+    if (!item || !item.sessionId || !item.runtimeId || !item.agentKind || isBotRuntimeId(item.sessionId) || isBotRuntimeId(item.runtimeId) ||
+        !this.#canManageItem(ledger, item)) throw new BotError("目标不是已派工或已跟踪的在线会话");
+    const { runtimeId, sessionId, agentKind } = item;
+    const watched = item.origin === "watched";
+    const meta = internal.itemMeta[item.id];
+    const cwd = realpathSync(item.cwd);
+    const epoch = this.#authorizationEpoch;
+    const request: WorkerSettings = { itemId: item.id, ...workerSelection(input) };
+    if (input.permission != null) {
+      const { settingId, value } = input.permission;
+      if (!settingId || !value || typeof settingId !== "string" || typeof value !== "string") throw new BotError("请指定原生权限选项");
+      request.permission = { settingId, value };
+    }
+    if (input.timing === "immediate") request.timing = "immediate";
+    else if (input.timing != null && input.timing !== "normal") throw new BotError("变更时机无效");
+    const changing = !!(request.model || request.thinking || request.permission);
+    const requireCurrent = () => {
+      if (this.#disposed || cb !== this.#callbacks || !ledger.enabled || epoch !== this.#authorizationEpoch || owner.conversation !== this.#conversation ||
+          !this.#canManageItem(ledger, item) || item.runtimeId !== runtimeId || item.sessionId !== sessionId || item.agentKind !== agentKind ||
+          realpathSync(item.cwd) !== cwd || this.#isInsideBotHome(cwd) || !this.#isPathWithinProjectScope(cwd, ledger) ||
+          internal.itemMeta[item.id] !== meta || this.#preparingWorkers.has(item.id)) throw new BotError("工人身份、范围或轮次已变化");
+      if (changing && (meta?.neverStarted || meta?.binding?.blocked || meta?.pendingWorkerPrompt || meta?.stopped || (!watched && !meta))) {
+        throw new BotError("工人未成功启动或已停止，不能运行时配置");
+      }
+      if (request.permission && (meta?.readOnly || ledger.items.some(i => i.sessionId === sessionId && internal.itemMeta[i.id]?.readOnly))) {
+        throw new BotError("只读任务禁止更改权限");
+      }
+    };
+    requireCurrent();
+    // Fleet filtering also excludes other Bots' workers and internal sessions.
+    const sessions = await cb.listSessions();
+    await this.#ledgerTail;
+    if (!sessions.some(s => s.runtimeId === runtimeId && s.agentKind === agentKind && s.sessionId === sessionId && s.cwd && realpathSync(s.cwd) === cwd)) {
+      throw new BotError("原会话已离线或不在管辖范围内");
+    }
+    requireCurrent();
+    const { confirmationKey, agyBinding, ...result } = await cb.workerSettings({ runtimeId, sessionId, agentKind, cwd, watched, requireCurrent }, request, authorization);
+    if (confirmationKey && request.permission) {
+      requireCurrent();
+      if (authorization) throw new BotError("确认后会话或权限已变化，未执行");
+      const interrupt = result.status === "needs_interrupt";
+      return this.#proposeWorkerChange(`${interrupt ? "中断本轮再改" : "修改"} ${item.id} ${agentKind} ${request.permission.settingId}=${request.permission.value}`,
+        () => this.#workerSettings(request, confirmationKey), interrupt);
+    }
+    if (meta?.binding && (result.applied?.model || result.applied?.thinking)) {
+      requireCurrent();
+      // Later send_to_worker still checks a native binding. Never bless unrelated drift.
+      meta.binding = { ...meta.binding, ...agyBinding, requested: { ...meta.binding.requested, ...result.applied },
+        confirmed: { ...meta.binding.confirmed, ...result.applied } };
+      await this.#saveInternalState(internal);
+    }
+    return { itemId: item.id, ...result };
+  }
+
+  #launchScope(ledger: PersistedBotLedger, item: BotDispatchItem, meta: PersistedItemMeta, grant: Omit<PendingWorkerLaunch, "scope">) {
+    return createHash("sha256").update(JSON.stringify([
+      this.botId, item.id, meta.workerToken, item.agentKind, realpathSync(item.repoPath), realpathSync(item.cwd), item.branch,
+      !!meta.readOnly, ledger.projectDirs ?? [], ledger.worktreeRoot, grant.text, grant.permissions, grant.binding,
+      isCodexKind(item.agentKind) ? ledger.codexWorkerPermissions ?? DEFAULT_CODEX_WORKER_PERMISSIONS : null,
+    ])).digest("hex");
+  }
+
+  // The ledger consumes the pending prompt durably before delivery. Restore it ONLY for a
+  // definite pre-admission rejection, never on a missing receipt or a transport failure.
+  async #sendFirstPrompt(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
+    pending: string | PendingWorkerLaunch, target: Omit<Parameters<BotHostCallbacks["sendPrompt"]>[0], "text">) {
+    const meta = internal.itemMeta[item.id]!;
+    const requireCurrent = () => {
+      target.requireCurrent?.();
+      if (meta.stopped || internal.itemMeta[item.id] !== meta || !this.#canManageItem(ledger, item) ||
+          item.runtimeId !== target.runtimeId || item.sessionId !== target.sessionId || item.agentKind !== target.agentKind) {
+        throw new BotError("工人身份或范围已变化");
+      }
+    };
+    const payload = typeof pending === "string" ? { text: pending } : { text: pending.text, launchPermissions: pending.permissions, requireCurrent };
+    const sent = await this.#callbacks!.sendPrompt({ ...target, ...payload });
+    if (sent !== "launch_blocked") return sent;
+    await this.#queueLedgerWrite(async () => {
+      if (!ledger.items.includes(item) || internal.itemMeta[item.id] !== meta || meta.stopped || meta.turnId ||
+          item.runtimeId !== target.runtimeId || item.sessionId !== target.sessionId) throw new BotError(LAUNCH_BLOCKED);
+      meta.pendingWorkerPrompt = pending;
+      meta.neverStarted = true;
+      delete meta.awaitingTurnStart;
+      delete meta.claudePrompt;
+      item.status = "needs_you";
+      item.pendingPrompt = LAUNCH_BLOCKED;
+      item.activitySummary = "等待原生启动权限确认";
+      await this.#saveInternalState(internal);
+      await this.#commitLedger(ledger, {});
+    });
+    return sent;
+  }
+
   async #dispatchWorkerFromTool(args: WorkerSelection & {
+    launchPermissions?: PermissionChoice[];
     title: string;
     prompt: string;
     repoPath?: string;
@@ -2435,7 +2600,7 @@ export class BotManager {
     cwd?: string;
     readOnly?: boolean;
     attachments?: string[];
-  }): Promise<unknown> {
+  }, authorizedLaunch?: { path: string; binding: string; preset: string }): Promise<unknown> {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
@@ -2473,6 +2638,30 @@ export class BotManager {
       return { ok: false, error: args.agentKind ? `指定 Agent ${args.agentKind} 当前不可用；可用：${dispatchable.join("、")}` : "电脑端当前没有可用的编码 Agent" };
     }
 
+    let launchPermissions: Record<string, string> | undefined;
+    if (args.launchPermissions != null) {
+      if (!owner || !args.agentKind || !Array.isArray(args.launchPermissions) || !args.launchPermissions.length || args.launchPermissions.length > 16) {
+        throw new BotError("启动权限需本人指定 Agent 和原生选项");
+      }
+      const permissions: Record<string, string> = {};
+      for (const { settingId, value } of args.launchPermissions) {
+        if (typeof settingId !== "string" || !settingId || settingId in permissions || typeof value !== "string" || !value) throw new BotError("启动权限重复或无效");
+        permissions[settingId] = value;
+      }
+      if (readOnly && (!isCodexKind(agentKind) || Object.keys(permissions).length !== 1 || permissions.sandbox !== "readOnly")) throw new BotError("不得覆盖只读派工保护");
+      const path = realpathSync(rawExplicitCwd ?? repoPath);
+      const catalog = await this.#workerCatalog(ledger, agentKind, path);
+      validateSessionConfiguration(catalog, { permissions });
+      const preset = JSON.stringify(ledger.codexWorkerPermissions ?? DEFAULT_CODEX_WORKER_PERMISSIONS);
+      if (!authorizedLaunch) {
+        const captured = structuredClone(args);
+        return this.#proposeWorkerChange(`派工 ${agentKind} ${path} ${JSON.stringify(permissions)}`,
+          () => this.#dispatchWorkerFromTool(captured, { path, binding: catalog.binding, preset }));
+      }
+      if (authorizedLaunch.path !== path || authorizedLaunch.binding !== catalog.binding || authorizedLaunch.preset !== preset) throw new BotError("启动目录、后端或默认权限已变化");
+      launchPermissions = permissions;
+    }
+
     const isGitRepo = existsSync(join(repoPath, ".git"));
     // If the model passes the main repo path into `cwd` alongside `branch` or `worktree: true`,
     // honor the explicit worktree/branch intent instead of silently dropping branch isolation.
@@ -2502,15 +2691,17 @@ export class BotManager {
       explicitCwd,
       agentKind,
       readOnly,
+      ...(launchPermissions && authorizedLaunch ? { launch: { ...authorizedLaunch, permissions: launchPermissions, epoch: this.#authorizationEpoch } } : {}),
       ...(configuration ? { configuration } : {}),
       prompt: promptBody,
     });
     this.#notify(await this.read());
-    const blocked = internal.itemMeta[item.id]?.binding?.blocked;
+    const blocked = internal.itemMeta[item.id]?.binding?.blocked ?? (internal.itemMeta[item.id]?.pendingWorkerPrompt ? LAUNCH_BLOCKED : undefined);
     return {
       ok: !blocked,
       ...(blocked ? { error: blocked, retry: "retry_worker_configuration" } : {}),
       status: item.status,
+      ...(launchPermissions ? { launchPermissions } : {}),
       ...(configuration ? { requested: configuration, confirmed: internal.itemMeta[item.id]?.binding?.confirmed } : {}),
       itemId: item.id,
       ...(item.activitySummary ? { message: item.activitySummary } : {}),
@@ -2543,7 +2734,13 @@ export class BotManager {
         error: "原任务首句已发出或已开始执行，为避免重复执行未重建会话；请用 read_session 核对原会话状态后再决定是否续派。",
       };
     }
+    const pending = meta.pendingWorkerPrompt;
+    const grant = typeof pending === "string" ? undefined : pending;
+    const epoch = this.#authorizationEpoch;
     const targetAgentKind = args.agentKind ?? item.agentKind;
+    const validGrant = () => !grant || (!!owner && item.agentKind === targetAgentKind && !!grant.text && !!grant.binding &&
+      !!grant.permissions && Object.keys(grant.permissions).length > 0 && grant.scope === this.#launchScope(ledger, item, meta, grant));
+    if (!validGrant()) throw new BotError(RECONFIRM_LAUNCH);
     const available = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
     if (!available.includes(targetAgentKind)) {
       return { ok: false, error: `指定 Agent ${targetAgentKind} 当前不可用；可用：${available.join("、")}` };
@@ -2558,11 +2755,28 @@ export class BotManager {
     const current = () =>
       (!owner || owner.conversation === this.#conversation) &&
       ledger.enabled && !this.#disposed && this.#callbacks === cb &&
-      ledger.items.includes(item) && internal.itemMeta[item.id] === meta && this.#canManageItem(ledger, item);
+      ledger.items.includes(item) && internal.itemMeta[item.id] === meta && this.#canManageItem(ledger, item) &&
+      epoch === this.#authorizationEpoch && !meta.stopped && !meta.turnId && !meta.previousTurns?.length && validGrant();
 
     this.#preparingWorkers.add(item.id);
     try {
       if (!current()) throw new BotError("任务状态或范围已变化，不能恢复");
+      if (grant) {
+        const catalog = await this.#workerCatalog(ledger, targetAgentKind, item.cwd);
+        if (catalog.binding !== grant.binding) throw new BotError(RECONFIRM_LAUNCH);
+        try { validateSessionConfiguration(catalog, { permissions: grant.permissions }); }
+        catch { throw new BotError(RECONFIRM_LAUNCH); }
+      }
+      const { effectiveConfig, savedCodexPermissionIds, checkPermission } = await this.#buildWorkerLaunchConfig(
+        ledger, targetAgentKind, item.repoPath, item.cwd, requestedConfig, Boolean(meta.readOnly), grant?.permissions,
+      );
+      // A mutable saved preference cannot prove the value resolved on the original launch.
+      if (grant && savedCodexPermissionIds.length) throw new BotError(RECONFIRM_LAUNCH);
+      const requireCurrent = () => {
+        checkPermission?.();
+        if (!current()) throw new BotError("任务状态或范围已变化，未发送首句");
+      };
+      requireCurrent();
       this.#unhideWorkbenchItem(ledger, item.id);
 
       // 1) Fast path: reconfigure alive idle empty session in place.
@@ -2587,7 +2801,8 @@ export class BotManager {
         if (prepared) {
           const binding = prepared;
           const result = await this.#queueLedgerWrite(async () => {
-            if (!current() || !meta.pendingWorkerPrompt || item.runtimeId !== runtimeId || item.sessionId !== sessionId) {
+            requireCurrent();
+            if (meta.pendingWorkerPrompt !== pending || item.runtimeId !== runtimeId || item.sessionId !== sessionId) {
               throw new BotError("任务状态或范围已变化，不能接续");
             }
             meta.binding = binding;
@@ -2598,7 +2813,6 @@ export class BotManager {
               await this.#commitLedger(ledger, {});
               return { ok: false as const, error: binding.blocked, itemId: item.id, retry: "retry_worker_configuration" as const };
             }
-            const text = meta.pendingWorkerPrompt;
             delete meta.pendingWorkerPrompt;
             delete meta.neverStarted;
             meta.awaitingTurnStart = true;
@@ -2607,13 +2821,18 @@ export class BotManager {
             item.activitySummary = "已确认原生配置";
             await this.#saveInternalState(internal);
             await this.#commitLedger(ledger, {});
+            requireCurrent();
             return {
               ok: true as const,
-              delivery: cb.sendPrompt({ runtimeId: runtimeId!, sessionId: sessionId!, expectedCwd: item.cwd, agentKind: item.agentKind, text, binding }),
+              delivery: this.#sendFirstPrompt(ledger, internal, item, pending, {
+                requireCurrent, runtimeId: runtimeId!, sessionId: sessionId!, expectedCwd: item.cwd, agentKind: item.agentKind, binding,
+              }),
             };
           });
           if (!("delivery" in result)) return result;
-          if (!(await result.delivery.catch(() => false))) {
+          const sent = await result.delivery.catch(() => false);
+          if (sent === "launch_blocked") return { ok: false, error: LAUNCH_BLOCKED, itemId: item.id, retry: "retry_worker_configuration" };
+          if (!sent) {
             item.status = "failed";
             item.summary = "未确认首句送达，请核对原会话";
             await this.#saveLedger(ledger);
@@ -2625,21 +2844,26 @@ export class BotManager {
 
       // 2) Autonomous recreate path: retire dead/offline/expired empty session and
       //    recreate a fresh session in place on the same itemId, cwd (worktree), and branch.
+      requireCurrent();
       this.#requireProjectScope(ledger, item.repoPath, item.cwd);
+      if (grant && item.runtimeId && !["idle", "offline"].includes(cb.runtimeStatus(item.runtimeId, item.sessionId))) {
+        throw new BotError("原会话并非空闲，未关闭或重建");
+      }
       if (item.runtimeId || item.sessionId) {
-        await cb.closeRuntime?.({
+        const closed = await cb.closeRuntime?.({
           runtimeId: item.runtimeId ?? "",
           agentKind: item.agentKind,
           sessionId: item.sessionId,
           archive: false,
           freshWorkerOnly: true,
         }).catch(() => false);
+        if (grant && !closed && item.runtimeId && cb.runtimeStatus(item.runtimeId, item.sessionId) !== "offline") {
+          throw new BotError("未能确认原空会话已关闭，未重建");
+        }
         this.#retireDispatchedItems(internal, [item]);
       }
 
-      const { effectiveConfig, savedCodexPermissionIds } = await this.#buildWorkerLaunchConfig(
-        ledger, targetAgentKind, item.repoPath, item.cwd, requestedConfig, Boolean(meta.readOnly),
-      );
+      requireCurrent();
       const promptCommandId = targetAgentKind === "claude" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
       let activated: Awaited<ReturnType<BotHostCallbacks["activateSession"]>>;
       try {
@@ -2647,7 +2871,8 @@ export class BotManager {
           ...(promptCommandId ? { promptCommandId } : {}),
           target: { type: "new", agentKind: targetAgentKind, cwd: item.cwd },
           purpose: "worker",
-          requireCurrent: () => { if (!current()) throw new BotError("任务状态或范围已变化"); },
+          requireCurrent,
+          ...(grant ? { launchPermissions: grant.permissions, launchBinding: grant.binding } : {}),
           ...(effectiveConfig ? { configuration: effectiveConfig } : {}),
           ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
         });
@@ -2668,7 +2893,10 @@ export class BotManager {
       }
 
       const { runtimeId: newRuntimeId, sessionId: newSessionId, agentKind: newAgentKind } = activated;
-      if (!newRuntimeId || !newSessionId) throw new BotError("重建工人会话未返回有效身份");
+      if (!newRuntimeId || !newSessionId || newAgentKind !== targetAgentKind || isBotRuntimeId(newRuntimeId) || isBotRuntimeId(newSessionId) ||
+          ledger.items.some(i => i.runtimeId === newRuntimeId || (i.agentKind === newAgentKind && i.sessionId === newSessionId))) {
+        throw new BotError("重建工人会话未返回独立且匹配的身份，未发送首句");
+      }
       if (requestedConfig && !activated.binding) {
         await cb.closeRuntime?.({ runtimeId: newRuntimeId, agentKind: newAgentKind, sessionId: newSessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
         return { ok: false, error: "工人未确认指定模型或思考档，首句未发送", itemId: item.id, retry: "retry_worker_configuration" };
@@ -2676,7 +2904,8 @@ export class BotManager {
 
       const newBinding = activated.binding;
       const result = await this.#queueLedgerWrite(async () => {
-        if (!current() || !meta.pendingWorkerPrompt) throw new BotError("任务状态或范围已变化，未发送首句");
+        requireCurrent();
+        if (meta.pendingWorkerPrompt !== pending) throw new BotError("任务状态已变化，未发送首句");
         item.agentKind = newAgentKind;
         item.runtimeId = newRuntimeId;
         item.sessionId = newSessionId;
@@ -2693,7 +2922,6 @@ export class BotManager {
           return { ok: false as const, error: newBinding.blocked, itemId: item.id, recreated: true, retry: "retry_worker_configuration" as const };
         }
 
-        const text = meta.pendingWorkerPrompt;
         delete meta.pendingWorkerPrompt;
         delete meta.neverStarted;
         meta.awaitingTurnStart = true;
@@ -2704,14 +2932,15 @@ export class BotManager {
         recordActivity(item, "已自动重建并恢复执行");
         await this.#saveInternalState(internal);
         await this.#commitLedger(ledger, {});
+        requireCurrent();
         return {
           ok: true as const,
-          delivery: cb.sendPrompt({
+          delivery: this.#sendFirstPrompt(ledger, internal, item, pending, {
+            requireCurrent,
             runtimeId: newRuntimeId,
             sessionId: newSessionId,
             expectedCwd: item.cwd,
             agentKind: newAgentKind,
-            text,
             ...(newBinding ? { binding: newBinding } : {}),
             ...(promptCommandId ? { promptCommandId } : {}),
           }),
@@ -2719,7 +2948,9 @@ export class BotManager {
       });
 
       if (!("delivery" in result)) return result;
-      if (!(await result.delivery.catch(() => false))) {
+      const sent = await result.delivery.catch(() => false);
+      if (sent === "launch_blocked") return { ok: false, error: LAUNCH_BLOCKED, itemId: item.id, retry: "retry_worker_configuration" };
+      if (!sent) {
         item.status = "failed";
         item.summary = "已重建会话但未确认首句送达，请核对会话";
         await this.#saveLedger(ledger);
@@ -2750,7 +2981,8 @@ export class BotManager {
       return { ok: false, error: `未找到可管理的工作台任务: ${args.itemId}` };
     }
     const meta = internal.itemMeta[item.id];
-    if (meta?.binding?.blocked || this.#preparingWorkers.has(item.id)) {
+    if (meta?.stopped && meta.neverStarted) return { ok: false, error: "原首句已撤回，请重新派单" };
+    if (meta?.pendingWorkerPrompt || meta?.neverStarted || meta?.binding?.blocked || this.#preparingWorkers.has(item.id)) {
       return { ok: false, error: "该任务首句尚未发出且配置待确认，请调用 retry_worker_configuration 恢复执行" };
     }
     if (meta?.approval) {
@@ -2803,7 +3035,7 @@ export class BotManager {
           ...(isCodexKind(item.agentKind) && item.status === "running" ? { delivery: "followUp" as const } : {}),
           text: body,
         });
-        if (!sent) return { ok: false, error: `任务 ${item.id} 会话未接受消息` };
+        if (sent !== true) return { ok: false, error: `任务 ${item.id} 会话未接受消息` };
       }
       delivered = true;
     } finally {
@@ -3870,13 +4102,15 @@ export class BotManager {
     cwd: string,
     requested: WorkerSelection | undefined,
     readOnly: boolean,
+    launchPermissions?: Record<string, string>,
   ): Promise<{ effectiveConfig?: SessionConfigurationValues; savedCodexPermissionIds: string[]; checkPermission?: () => void }> {
     let effectiveConfig: SessionConfigurationValues | undefined = requested ? workerSelection(requested) : undefined;
     const savedCodexPermissionIds: string[] = [];
     let checkPermission: (() => void) | undefined;
+    if (launchPermissions && !isCodexKind(agentKind)) effectiveConfig = { ...effectiveConfig, permissions: launchPermissions };
+    const stored = ledger.codexWorkerPermissions;
     if (isCodexKind(agentKind)) {
-      const stored = ledger.codexWorkerPermissions;
-      const preset: Record<string, string> = stored ?? DEFAULT_CODEX_WORKER_PERMISSIONS;
+      const preset: Record<string, string> = { ...(stored ?? DEFAULT_CODEX_WORKER_PERMISSIONS), ...launchPermissions };
       if (!validCodexWorkerPermissions(preset, true)) throw new BotError("Codex 子会话权限预设已失效，请重新选择");
       const permissions: Record<string, string> = {};
       for (const [id, value] of Object.entries(preset)) {
@@ -3886,6 +4120,8 @@ export class BotManager {
       }
       if (readOnly) permissions.sandbox = "readOnly";
       if (Object.keys(permissions).length) effectiveConfig = { ...effectiveConfig, permissions };
+    }
+    if (isCodexKind(agentKind) || launchPermissions) {
       const dirs = ledger.projectDirs;
       const root = ledger.worktreeRoot;
       const resolvedCwd = await realpath(cwd);
@@ -3917,6 +4153,7 @@ export class BotManager {
       agentKind: AgentKind;
       readOnly?: boolean;
       configuration?: WorkerSelection;
+      launch?: { permissions: Record<string, string>; binding: string; preset: string; epoch: number; path: string };
       prompt: string;
     },
   ): Promise<BotDispatchItem> {
@@ -3962,11 +4199,14 @@ export class BotManager {
         prompt: spec.prompt,
       });
 
+      const { launch } = spec;
       const { effectiveConfig, savedCodexPermissionIds, checkPermission } = await this.#buildWorkerLaunchConfig(
-        ledger, spec.agentKind, spec.repoPath, targetCwd, spec.configuration, Boolean(spec.readOnly),
+        ledger, spec.agentKind, spec.repoPath, targetCwd, spec.configuration, Boolean(spec.readOnly), launch?.permissions,
       );
       const requireCurrent = () => {
         checkPermission?.();
+        if (launch && (launch.epoch !== this.#authorizationEpoch || launch.path !== realpathSync(spec.explicitCwd ?? spec.repoPath) ||
+            launch.preset !== JSON.stringify(ledger.codexWorkerPermissions ?? DEFAULT_CODEX_WORKER_PERMISSIONS))) throw new BotError(RECONFIRM_LAUNCH);
         if (spec.conversation !== undefined && spec.conversation !== this.#conversation) throw new BotError("派单轮次已过期");
         if (this.#disposed || this.#callbacks !== cb || !ledger.enabled) throw new BotError("Bot 已停用");
         this.#requireProjectScope(ledger, spec.repoPath, spec.explicitCwd);
@@ -3986,6 +4226,7 @@ export class BotManager {
         purpose: "worker",
         requireCurrent,
         ...(effectiveConfig ? { configuration: effectiveConfig } : {}),
+        ...(launch ? { launchPermissions: launch.permissions, launchBinding: launch.binding } : {}),
         ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
       }).catch(async error => {
         if (error instanceof BotWorkerStartupError) {
@@ -4025,6 +4266,11 @@ export class BotManager {
         item.pendingPrompt = CLAUDE_LOCAL_WAIT;
       }
 
+      let pending: string | PendingWorkerLaunch = deliveredPrompt;
+      if (launch) {
+        const grant = { text: deliveredPrompt, permissions: launch.permissions, binding: launch.binding };
+        pending = { ...grant, scope: this.#launchScope(ledger, item, { workerToken, readOnly: !!spec.readOnly }, grant) };
+      }
       let registered = false;
       try {
         if (effectiveConfig && workerSelection(effectiveConfig) && !activated.binding) {
@@ -4036,13 +4282,13 @@ export class BotManager {
             throw new BotError("工人身份、权限或状态已变更");
           }
           return {
-            sent: blocked ? undefined : cb.sendPrompt({
+            sent: blocked ? undefined : this.#sendFirstPrompt(ledger, internal, item, pending, {
+              requireCurrent,
               ...(activated.binding ? { binding: activated.binding } : {}),
               runtimeId,
               agentKind,
               sessionId,
               expectedCwd: targetCwd,
-              text: deliveredPrompt,
               ...(promptCommandId ? { promptCommandId } : {}),
             }),
           };
@@ -4057,7 +4303,7 @@ export class BotManager {
             taskPrompt: spec.prompt.slice(0, MAX_WORKER_PROMPT_CHARS),
             ...(spec.readOnly ? { readOnly: true } : {}),
             ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId, localWait: !!activated.localWait } } : {}),
-            ...(blocked ? { pendingWorkerPrompt: deliveredPrompt, neverStarted: true } : spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
+            ...(blocked ? { pendingWorkerPrompt: pending, neverStarted: true } : spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
           };
           try {
             await this.#saveInternalState(internal);
@@ -4663,7 +4909,13 @@ export class BotManager {
       const meta = internal.itemMeta[item.id] ??= { workerToken: "" };
 
       // Blocked initial configuration: never treat idle as completion; clear dead runtimeId for clean recreation.
-      if (meta.binding?.blocked) {
+      if (meta.pendingWorkerPrompt || meta.binding?.blocked) {
+        if (update.turnId && (update.turnStarted || update.turnCompleted)) {
+          // An external turn means this is no longer a provably empty worker.
+          meta.turnId = update.turnId;
+          await this.#saveInternalState(internal);
+          return;
+        }
         if ((update.status === "offline" || update.status === "error") && item.runtimeId === update.runtimeId) {
           item.runtimeId = null;
           item.activitySummary = "配置待确认（原空会话已离线，可通过 retry_worker_configuration 自动重建）";
@@ -5229,7 +5481,6 @@ export class BotManager {
       if (stopMeta) {
         stopMeta.stopped = true;
         delete stopMeta.pendingWorkerPrompt;
-        delete stopMeta.neverStarted;
       }
       item.status = "failed";
       if (item.runtimeId) {

@@ -781,8 +781,8 @@ export class DshRuntime implements AgentBackend {
     this.#implementation.announce?.();
   }
   currentProvider(): Promise<string | undefined> { return this.#implementation.currentProvider?.() ?? Promise.resolve(undefined); }
-  sessionConfiguration(): Promise<SessionConfigurationCatalog> {
-    return this.#implementation instanceof DshWebRuntime ? this.#implementation.sessionConfiguration()
+  sessionConfiguration(cwd?: string, mode?: "session-only"): Promise<SessionConfigurationCatalog> {
+    return this.#implementation instanceof DshWebRuntime ? this.#implementation.sessionConfiguration(cwd, mode)
       : Promise.resolve({ binding: "dsh-acp", defaults: {}, models: [], permissions: [],
         notice: "此 ACP 版本在创建会话后提供配置选项；可先启动空会话，再选择模型和思考深度。" });
   }

@@ -335,8 +335,8 @@ export class DshWebRuntime implements AgentBackend {
   directoryEntries(): RuntimeMetadata[] { return [...this.#sessions.values()].map(session => this.#metadata(session)); }
   currentProvider(): Promise<string | undefined> { return Promise.resolve(this.#flavor.managesProvider ? "deepseek-web" : undefined); }
   /** Web initializes a fresh profile's account default (DSH-ACCOUNT-01); Desktop's profile belongs to Desktop. */
-  async #prepareModelCatalog(): Promise<Obj> {
-    return this.#flavor.managesProvider ? await prepareDshWebModelCatalog(this.#client) : object(await this.#client.request("session/modelCatalog", {}));
+  async #prepareModelCatalog(allowProfileRepair = true): Promise<Obj> {
+    return allowProfileRepair && this.#flavor.managesProvider ? await prepareDshWebModelCatalog(this.#client) : object(await this.#client.request("session/modelCatalog", {}));
   }
   async hasActiveWork(): Promise<boolean> {
     if (this.#activating.size > 0 || this.#approvals.size > 0
@@ -432,7 +432,7 @@ export class DshWebRuntime implements AgentBackend {
       const current = this.#sessions.get(target.sessionId);
       if (current && !current.closing) {
         return this.#ensureWorkspace(current.cwd).then(async () => {
-          await this.#prepareModelCatalog();
+          await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
           if (context?.configuration) await this.#configureLaunch(current.id, context.configuration);
           return { sessionId: target.sessionId, spawnMode: "headless" as const };
         });
@@ -451,8 +451,9 @@ export class DshWebRuntime implements AgentBackend {
     if (target.type === "new") {
       cwd = target.cwd;
       if (!isAbsolute(cwd) || !(await stat(cwd).then(info => info.isDirectory(), () => false))) throw new ActivationError("cwd_missing", "请选择存在的绝对目录");
-      await this.#prepareModelCatalog();
+      await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
       const workspaceId = await this.#ensureWorkspace(cwd);
+      context?.requireCurrent?.();
       const created = object(await this.#client.request("session/create", { request: { workspaceId } }));
       id = typeof created.sessionId === "string" ? created.sessionId : "";
       if (!id) throw new Error(`${this.#flavor.product} 没有返回会话 ID`);
@@ -463,36 +464,42 @@ export class DshWebRuntime implements AgentBackend {
       const item = (await this.#catalogRows(false, true)).find(value => value.sessionId === target.sessionId);
       if (!item) throw new ActivationError("session_not_found", `找不到这个 ${this.#flavor.product} 会话`);
       cwd = item.cwd; createdAt = item.createdAt; title = item.name;
-      await this.#prepareModelCatalog();
+      await this.#prepareModelCatalog(context?.deviceId !== "host:bot");
       const workspaceId = await this.#ensureWorkspace(cwd);
       await this.#client.request("session/create", { request: { sessionId: id, workspaceId } });
     }
-    if (context?.configuration) await this.#configureLaunch(id, context.configuration);
+    const selected = context?.configuration && await this.#configureLaunch(id, context.configuration, context.requireCurrent);
     if (!this.#ready) throw new ActivationError("agent_unsupported", `${this.#flavor.product} 已断开`);
     this.#detached.delete(id);
     // 重新打开一个刚 detach 的会话时，#sessions 里已经没有它；用发现流保存的原生 running，
     // 否则手机在下一帧状态通知到达前会把它显示成「空闲」。
     this.#attach({ sessionId: id, cwd, createdAt, ...(title === undefined ? {} : { title }), running: this.#sessions.get(this.#publicId(id))?.running ?? this.#running.get(id) ?? false });
+    const session = this.#sessions.get(this.#publicId(id));
+    if (selected && session && session.selectionSeq < 0) this.#applySelection(session, selected);
     return { sessionId: this.#publicId(id), spawnMode: "headless" };
   }
 
-  async #configureLaunch(id: string, values: SessionConfigurationValues): Promise<void> {
-        if (values.model !== undefined) {
-          const chosen = this.#findModel(object(await this.#client.request("session/modelCatalog", {})), values.model);
-          if (!chosen) throw new Error("DeepSeek 模型选项已失效");
-          const result = object(await this.#client.request("session/selectModel", { request: { sessionId: id, ...chosen,
-            ...(values.thinking === undefined ? {} : { reasoningEffort: values.thinking }) } }));
-          const selected = object(result.selected);
-          if (selected.provider !== chosen.provider || selected.model !== chosen.model
-            || values.thinking !== undefined && selected.reasoningEffort !== values.thinking) throw new Error("DeepSeek 未确认所选模型与思考深度");
-        }
-        const preset = values.permissions?.["permission-preset"];
-        if (preset !== undefined) {
-          const result = object(await this.#client.request("commands/execute", { agentId: id, line: `/permission ${preset}`, submittedAttachments: [] }));
-          const projection = object(await this.#client.request("session/projections", { request: { sessionId: id } }));
-          if (object(result.result).kind !== "success" || object(object(projection.values).permissions).currentValue !== preset)
-            throw new Error("DeepSeek 未确认启动权限，首句未发送");
-        }
+  async #configureLaunch(id: string, values: SessionConfigurationValues, requireCurrent?: () => void): Promise<Obj | undefined> {
+    let selected: Obj | undefined;
+    if (values.model !== undefined) {
+      const chosen = this.#findModel(object(await this.#client.request("session/modelCatalog", {})), values.model);
+      if (!chosen) throw new Error("DeepSeek 模型选项已失效");
+      requireCurrent?.();
+      const result = object(await this.#client.request("session/selectModel", { request: { sessionId: id, ...chosen,
+        ...(values.thinking === undefined ? {} : { reasoningEffort: values.thinking }) } }));
+      selected = object(result.selected);
+      if (selected.provider !== chosen.provider || selected.model !== chosen.model
+        || values.thinking !== undefined && selected.reasoningEffort !== values.thinking) throw new Error("DeepSeek 未确认所选模型与思考深度");
+    }
+    const preset = values.permissions?.["permission-preset"];
+    if (preset !== undefined) {
+      requireCurrent?.();
+      const result = object(await this.#client.request("commands/execute", { agentId: id, line: `/permission ${preset}`, submittedAttachments: [] }));
+      const projection = object(await this.#client.request("session/projections", { request: { sessionId: id } }));
+      if (object(result.result).kind !== "success" || object(object(projection.values).permissions).currentValue !== preset)
+        throw new Error("DeepSeek 未确认启动权限，首句未发送");
+    }
+    return selected;
   }
 
   /**
@@ -1620,8 +1627,8 @@ export class DshWebRuntime implements AgentBackend {
       session.notifications.resolve("dsh.models");
     } catch (error) { if (generation === session.modelGeneration && this.#sessions.get(this.#publicId(session.id)) === session) this.#report(`无法读取 ${this.#flavor.product} 模型目录：${textOf(error)}`, this.#publicId(session.id), "dsh.models"); }
   }
-  async sessionConfiguration(): Promise<SessionConfigurationCatalog> {
-    const catalog = await this.#prepareModelCatalog();
+  async sessionConfiguration(_cwd?: string, mode?: "session-only"): Promise<SessionConfigurationCatalog> {
+    const catalog = await this.#prepareModelCatalog(mode !== "session-only");
     const permissions = dshPermissionOptions(await this.#client.request("permissionPresets/catalog", {})) ?? [];
     const fallback = object(catalog.default);
     const modelValue = typeof fallback.provider === "string" && typeof fallback.model === "string"

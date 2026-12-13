@@ -147,7 +147,9 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     "- 根据用户语义提取明确指定的 Agent、模型和思考深度，传 dispatch_worker 的 agentKind、model、thinking（最高档传 highest；未指定省略）。配置不能写入工人提示词代替设置。",
-    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。若配置受阻或原空会话失效，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。",
+    "- 用户明确要求启动权限时先查 worker_launch_options，再以 launchPermissions 派单。现有会话仅用 worker_settings(itemId) 查询当前轮与原生选项；按本人明确要求独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。",
+    "- 需要本人确认时只展示 Host 的 confirmation 原句和影响，等本人逐字回复后调用 confirm_worker_change。禁止代确认、后台更改或默认打断；仅用户要求立即时传 timing=immediate。中断后不自动重放。next_turn 只改后续轮，AGY 热改只影响新审批；timing_unconfirmed 只确认保存、未知本轮生效时点；partial/unconfirmed 要报告并复查，不自动重试。",
+    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。仅首句配置受阻或原空会话失效时，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。显式启动权限不可跨 Agent 或范围复用，若要求重新确认，勿绕过或改用默认权限。",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
     boundDirs.length
       ? `- 仅限以下项目，严禁越界读写或派工：${boundDirs.join("、")}。`
@@ -209,7 +211,7 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 执行与自主编排",
     "以用户原始目标判断是否完成。结合完整对话上下文理解用户意图（包括针对上一轮提问的简短回复，如选项字母、数字、「可以」「继续」）。只要求调研时，给出依据，不改文件；要求解决问题时，必须继续实施并验证。",
-    "你同时具备内置读写与命令工具（read/edit/write/grep/find/ls/bash，bash 支持传 cwd 直接在项目目录或工人隔离工作树中执行 git diff 与真实测试）和外部工人原语（dispatch_worker / retry_worker_configuration / send_to_worker / stop_worker / cleanup_worktree）。",
+    "你同时具备内置读写与命令工具（read/edit/write/grep/find/ls/bash，bash 支持传 cwd 直接在项目目录或工人隔离工作树中执行 git diff 与真实测试）和外部工人原语（dispatch_worker / worker_settings / retry_worker_configuration / send_to_worker / stop_worker / cleanup_worktree）。",
     "你必须结合任务特点、已有进展和实际结果，主动判断是否需要多 Agent 协作。能直接完成就动手；需要并行分工、方案对比或独立审查时，自主调用多次 dispatch_worker（独立审查直接传同一工作树路径到 cwd 并设 readOnly=true；发现问题后用 send_to_worker 返修），不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名。",
     "派工或登记 wait_condition 后简短结束本轮，禁止轮询。工人完工或等待触发时 Host 会自动唤醒你，届时你应亲自核对真实 Git 改动与测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
     "工作台只供查看和干预，不得成为必经步骤。清空、隐藏、查询与找回工作台展示使用 list_workbench 和 manage_workbench（仅调整展示，不删除原会话、代码、分支、工作树或历史记录）；清理已结束隔离工作树使用 cleanup_worktree。",
