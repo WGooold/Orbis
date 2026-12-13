@@ -299,7 +299,8 @@ internal fun OrbisBotCollabCanvasDialog(
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
             .background(palette.material.base)
-            .padding(16.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp)
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .testTag("orbis-bot-collab-canvas-sheet"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -307,9 +308,9 @@ internal fun OrbisBotCollabCanvasDialog(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     if (group.status == "draft") L10n.tr("协作阵型草案") else L10n.tr("协作拓扑画布"),
                     color = palette.ink,
@@ -317,26 +318,20 @@ internal fun OrbisBotCollabCanvasDialog(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "${collabModeDisplayName(group.mode)}  ${group.title}",
+                    "${collabModeDisplayName(group.mode)} · ${group.title}",
                     color = palette.muted,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Box(
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.material.lift)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .clickable(onClick = onDismiss)
-                    .padding(horizontal = 12.dp)
-                    .testTag("orbis-bot-collab-canvas-close"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(L10n.tr("关闭"), color = palette.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            }
+            NeumorphIconButton(
+                onClick = onDismiss,
+                icon = OrbisSymbols.Close,
+                contentDescription = L10n.tr("关闭"),
+                compact = true,
+                modifier = Modifier.testTag("orbis-bot-collab-canvas-close"),
+            )
         }
 
         if (group.status == "draft") {
@@ -527,11 +522,16 @@ internal fun OrbisBotCollabCanvasDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val badgeCol = if (group.status == "draft") palette.accent else collabStatusColor(selectedNode.status, palette)
                     Text(
                         if (group.status == "draft") L10n.tr("草案待确认") else collabNodeStatusDisplayName(selectedNode.status),
-                        color = if (group.status == "draft") palette.accent else collabStatusColor(selectedNode.status, palette),
+                        color = badgeCol,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(badgeCol.copy(alpha = 0.14f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -676,9 +676,13 @@ internal fun OrbisBotCollabCanvasDialog(
                 }
             }
             if (group.nodes.none { it.isDispatchNode } && (group.status == "running" || group.status == "needs_you")) {
-                CollabActionButton(L10n.tr("停止协作组"), primary = false, enabled = connected, palette = palette) {
-                    onControl("stop_collab_group", group.groupId, null, null)
-                }
+                NeumorphTextButton(
+                    text = L10n.tr("停止协作组"),
+                    onClick = { onControl("stop_collab_group", group.groupId, null, null) },
+                    enabled = connected,
+                    danger = true,
+                    dismissOnClick = false,
+                )
             }
         }
     }

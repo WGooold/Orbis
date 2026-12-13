@@ -256,6 +256,8 @@ class Adr0111LiveProjectBotInstrumentedTest {
             capture("05-android-project-bot-workspace-scope-topbar")
 
             // Step 06: Bot Settings -> editable projectDirs (已选 2 个) + ADR-0109 mechanical NeumorphSwitch controls
+            compose.onNodeWithTag("bot-session-actions").assertIsDisplayed().performClick()
+            compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings").assertIsDisplayed().performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()

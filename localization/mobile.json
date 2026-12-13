@@ -2513,5 +2513,8 @@
   "确认删除专题": "Delete topic?",
   "Bot 配置已在其他端更新，请重试": "Bot settings changed elsewhere, please retry",
   "保存 Bot 设置失败": "Failed to save Bot settings",
-  "放弃更改": "Discard changes"
+  "放弃更改": "Discard changes",
+  "更多操作": "More actions",
+  "尚未选择目录": "No folders selected",
+  "默认使用首个目录名": "Defaults to first folder name"
 }
