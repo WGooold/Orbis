@@ -174,7 +174,8 @@ private struct NavigationRoot: View, Equatable {
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
                                         hasHost: !facts.pairings.isEmpty,
-                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == .chat && !effectiveBotMode && !facts.pairings.isEmpty && !facts.pairing,
+                                        edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == primaryHomeTab &&
+                                            (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
             drawer

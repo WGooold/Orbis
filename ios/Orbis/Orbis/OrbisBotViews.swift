@@ -2066,15 +2066,15 @@ struct OrbisBotWorkspaceView: View {
             GeometryReader { size in
                 ScrollView(.horizontal) {
                     HStack(spacing: 0) {
-                        workbench.frame(width: size.size.width, height: size.size.height).id(BotWorkspacePage.workbench)
                         chatPage.frame(width: size.size.width, height: size.size.height).id(BotWorkspacePage.chat)
                             .accessibilityHidden(page == .workbench)
+                        workbench.frame(width: size.size.width, height: size.size.height).id(BotWorkspacePage.workbench)
                     }
                     .scrollTargetLayout()
                 }
                 .scrollIndicators(.hidden)
                 .scrollTargetBehavior(.paging)
-                .defaultScrollAnchor(.trailing)
+                .defaultScrollAnchor(.leading)
                 .scrollPosition(id: $page, anchor: .center)
             }
         } else {

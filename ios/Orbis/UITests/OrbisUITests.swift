@@ -295,13 +295,26 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(entry.isHittable)
             XCTAssertGreaterThanOrEqual(entry.frame.height, 44)
             XCTAssertFalse(backToChat.exists)
+            let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
             if UIDevice.current.userInterfaceIdiom == .phone {
-                app.swipeRight()
+                // BOT-SWIPE-01: 同一右滑从工作台只回聊天，从聊天才打开 Bot 切换菜单。
+                let window = app.windows.firstMatch
+                let left = window.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.5))
+                let right = window.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.5))
+                app.swipeLeft()
                 XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
                 settle()
-                app.swipeLeft()
+                left.press(forDuration: 0.05, thenDragTo: right)
                 XCTAssertTrue(entry.waitForExistence(timeout: 4))
                 settle()
+                XCTAssertFalse(drawer.exists)
+                left.press(forDuration: 0.05, thenDragTo: right)
+                XCTAssertTrue(drawer.waitForExistence(timeout: 4))
+                XCTAssertTrue(app.buttons["orbis-bot-drawer-create"].waitForExistence(timeout: 4))
+                capture("orbis-bot-swipe-menu-\(suffix)", app: app)
+                drawer.swipeLeft()
+                XCTAssertTrue(drawer.waitForNonExistence(timeout: 4))
+                XCTAssertTrue(entry.waitForExistence(timeout: 4))
             }
             entry.tap()
             XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
@@ -336,7 +349,6 @@ final class OrbisUITests: XCTestCase {
             backToChat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: dark ? 0.85 : 0.15)).tap()
             XCTAssertTrue(entry.waitForExistence(timeout: 4))
             drawerBtn.tap()
-            let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
             XCTAssertTrue(drawer.waitForExistence(timeout: 5), "点击左上角按钮应展开 Bot 抽屉")
             let drawerSessions = app.buttons["orbis-bot-drawer-sessions"]
             XCTAssertTrue(drawerSessions.waitForExistence(timeout: 4), "抽屉底部应展示唯一的普通会话入口")
@@ -5327,15 +5339,17 @@ final class OrbisUITests: XCTestCase {
         let window = app.windows.firstMatch
         let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
         edge.press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5)))
-        XCTAssertTrue(app.staticTexts["会话目录"].waitForExistence(timeout: 3))
-        // Only the most recent directory opens, and it lists the five latest sessions.
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "收起目录")).count == 1)
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "再显示 1 个会话")).firstMatch.waitForExistence(timeout: 3))
+        let directory = app.scrollViews["drawer-session-list"]
+        XCTAssertTrue(directory.waitForExistence(timeout: 3))
+        // The most recent directory alone is expanded, with three preview rows and a full-list action.
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "收起目录")).count, 1)
+        XCTAssertEqual(directory.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "drawer-session-session-")).count, 3)
+        XCTAssertEqual(app.buttons["drawer-session-preview-more"].label, "查看全部 6 条")
         capture("drawer-edge-open", app: app)
         let inside = window.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.45))
         inside.press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.45)))
         XCTAssertTrue(app.buttons["打开会话目录"].waitForExistence(timeout: 3))
-        XCTAssertFalse(app.staticTexts["会话目录"].exists)
+        XCTAssertTrue(directory.waitForNonExistence(timeout: 3))
     }
 
     func testDrawerCollapseShrinksContentWithoutAnotherDrag() {
