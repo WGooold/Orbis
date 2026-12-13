@@ -215,6 +215,14 @@ class MemoryPhone {
     this.#seal("data", Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"));
   }
 
+  async nextBotTurn(runtimeId: string) {
+    const message = RelayToDeviceMessageSchema.parse(await this.waitFor(m =>
+      m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as Record<string, unknown>)?.type === "turn.finished"));
+    if (message.type !== "runtime.event" || message.event.type !== "turn.finished") throw new Error("expected Bot turn");
+    return message.event;
+  }
+
   async waitFor(
     predicate: (msg: Record<string, unknown>) => boolean,
     timeoutMs = 5_000,
@@ -1469,13 +1477,11 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     };
     phone.send(userPayload);
 
-    const finishedMsg = await phone.waitFor(
-      (m) =>
-        m.type === "runtime.event" &&
-        m["runtimeId"] === "orbis-bot" &&
-        (m["event"] as Record<string, unknown>)?.["type"] === "turn.finished",
-    );
-    expect((finishedMsg["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
+    const toolTurn = await phone.nextBotTurn("orbis-bot");
+    const replyTurn = await phone.nextBotTurn("orbis-bot");
+    expect(toolTurn.outcome).toBe("unknown");
+    expect(replyTurn.outcome).toBe("completed");
+    expect(replyTurn.turnId).not.toBe(toolTurn.turnId);
 
     // Replay same commandId -> idempotent command.result without re-running LLM turn
     phone.send(userPayload);
@@ -1740,13 +1746,14 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         text: "请结合你的 skill-creator 技能，为自己编写并安装一个名为 pr-gate 的 PR 门禁检查技能",
       },
     });
-    const turn1Done = await phone.waitFor(
-      (m) =>
-        m.type === "runtime.event" &&
-        m["runtimeId"] === craftsmanRuntimeId &&
-        (m["event"] as Record<string, unknown>)?.["type"] === "turn.finished",
-    );
-    expect((turn1Done["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
+    // Two parallel reads share one Pi turn; installing and replying each own the next one.
+    const reads = await phone.nextBotTurn(craftsmanRuntimeId);
+    const install = await phone.nextBotTurn(craftsmanRuntimeId);
+    const reply = await phone.nextBotTurn(craftsmanRuntimeId);
+    expect([reads.outcome, install.outcome, reply.outcome]).toEqual(["unknown", "unknown", "completed"]);
+    expect(reads.persistedMessages).toHaveLength(3);
+    expect(install.persistedMessages).toHaveLength(1);
+    expect(reply.persistedMessages).toHaveLength(1);
 
     // Official built-in skills were present from step 1, and `prepareNextTurnWithContext` refreshed `pr-gate` mid-turn!
     expect(turn1InitialSystemPrompt).toContain("`skill-creator`");
@@ -1818,16 +1825,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         messageId: "msg-slash-1",
       },
     });
-    const turn2Done = await phone.waitFor(
-      (m) =>
-        m.type === "runtime.event" &&
-        m["runtimeId"] === craftsmanRuntimeId &&
-        (m["event"] as Record<string, unknown>)?.["type"] === "turn.finished" &&
-        (((m["event"] as Record<string, unknown>)?.["persistedMessages"] as Array<Record<string, unknown>>) ?? []).some(
-          (p) => p["messageId"] === "msg-slash-1",
-        ),
-    );
-    expect((turn2Done["event"] as Record<string, unknown>)["outcome"]).toBe("completed");
+    const slashRead = await phone.nextBotTurn(craftsmanRuntimeId);
+    expect(slashRead.outcome).toBe("unknown");
+    expect(slashRead.persistedMessages).toContainEqual(expect.objectContaining({ messageId: "msg-slash-1" }));
+    expect((await phone.nextBotTurn(craftsmanRuntimeId)).outcome).toBe("completed");
     expect(capturedUserPrompt).toContain('<skill name="pr-gate" directory="pr-gate">');
     expect(capturedUserPrompt).toContain("ORBIS-GATE-7788");
     expect(capturedUserPrompt).toContain("检查本次协议改动");
