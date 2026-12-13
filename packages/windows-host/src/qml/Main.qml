@@ -1675,7 +1675,9 @@ ApplicationWindow {
                                 Rectangle {
                                     visible: botSpotlightBtn.botNeedsYou > 0
                                     implicitHeight: 22
-                                    implicitWidth: Math.max(22, Theme.capsuleWidth(22, botBadgeLbl.implicitWidth, false, false, 0, 0))
+                                    implicitWidth: String(botSpotlightBtn.botNeedsYou).length <= 1
+                                        ? 22
+                                        : Theme.capsuleWidth(22, botBadgeLbl.implicitWidth, false, false, 0, 0)
                                     radius: 11
                                     color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
                                     Label {
@@ -1931,7 +1933,7 @@ ApplicationWindow {
                         readonly property bool starred: host.githubStarState === "starred"
                         readonly property bool webMode: host.githubStarState === "web"
                         implicitHeight: 40
-                        implicitWidth: Math.max(116, starBtnRow.implicitWidth + 28)
+                        implicitWidth: Math.max(116, Theme.capsuleWidth(40, starBtnRow.implicitWidth, true, false, 16, 0))
                         enabled: !starring
                         hoverEnabled: true
                         font.pixelSize: Theme.label
@@ -1954,6 +1956,7 @@ ApplicationWindow {
                             Row {
                                 id: starBtnRow
                                 anchors.centerIn: parent
+                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(40, true, false)
                                 spacing: 7
                                 Item {
                                     width: 16; height: 16
@@ -2233,7 +2236,7 @@ ApplicationWindow {
                                             readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
                                             readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
                                             implicitHeight: 32
-                                            implicitWidth: chipRow.implicitWidth + 24
+                                            implicitWidth: Theme.capsuleWidth(32, chipRow.implicitWidth, true, false, 6, 0)
                                             hoverEnabled: true
                                             Accessible.name: (device.label || "手机") + "，" + pathLabel
                                             onClicked: window.selectPage(1)
@@ -2245,7 +2248,9 @@ ApplicationWindow {
                                             }
                                             contentItem: RowLayout {
                                                 id: chipRow
-                                                anchors.centerIn: parent; spacing: 8
+                                                anchors.centerIn: parent
+                                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(32, true, false)
+                                                spacing: 8
                                                 StatusLabel {
                                                     objectName: "overviewDeviceStatus"
                                                     text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
@@ -2461,7 +2466,7 @@ ApplicationWindow {
                                                     objectName: "overviewAgentResource-" + agentRow.agent.kind
                                                     visible: agentRowWrapper.hasResourceChip
                                                     implicitHeight: 28
-                                                    implicitWidth: resChipRow.implicitWidth + 16
+                                                    implicitWidth: Theme.capsuleWidth(28, resChipRow.implicitWidth, false, agentRowWrapper.canExpandResource, 0, 14)
                                                     hoverEnabled: true
                                                     Accessible.name: agentRow.agent.name + " 资源占用"
                                                     onClicked: {
@@ -2477,7 +2482,9 @@ ApplicationWindow {
                                                     }
                                                     contentItem: RowLayout {
                                                         id: resChipRow
-                                                        anchors.centerIn: parent; spacing: 4
+                                                        anchors.centerIn: parent
+                                                        anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, false, agentRowWrapper.canExpandResource)
+                                                        spacing: 4
                                                         Label {
                                                             text: agentRowWrapper.hasLocalMetrics
                                                                 ? (window.formatResourceBytes(agentRowWrapper.resGroup.memoryBytes)
@@ -4214,7 +4221,7 @@ ApplicationWindow {
                                                 id: twinChip
                                                 objectName: "twinAgentChip"
                                                 implicitHeight: 36
-                                                implicitWidth: twinChipRow.implicitWidth + 24
+                                                implicitWidth: Theme.capsuleWidth(36, twinChipRow.implicitWidth, true, false, 16, 0)
                                                 hoverEnabled: true
                                                 Accessible.name: (twinSection.twinRow ? twinSection.twinRow.label : "") + "，" + twinSection.twinState.text
                                                 onClicked: if (twinSection.twin) window.chooseAgent(twinSection.twin, 0)
@@ -4225,7 +4232,9 @@ ApplicationWindow {
                                                 }
                                                 contentItem: RowLayout {
                                                     id: twinChipRow
-                                                    anchors.centerIn: parent; spacing: 8
+                                                    anchors.centerIn: parent
+                                                    anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(36, true, false)
+                                                    spacing: 8
                                                     AgentMark { kind: twinSection.twin; width: 16; height: 16; visible: hasMark }
                                                     Label { text: twinSection.twinRow ? twinSection.twinRow.label : ""; color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                                                     Label { text: twinSection.twinState.text; color: twinSection.twinState.color; font.pixelSize: Theme.caption }
@@ -4484,7 +4493,7 @@ ApplicationWindow {
                                                 delegate: Rectangle {
                                                     required property string modelData
                                                     implicitHeight: 26
-                                                    implicitWidth: prereqLbl.implicitWidth + 18
+                                                    implicitWidth: Theme.capsuleWidth(26, prereqLbl.implicitWidth, false, false, 0, 0)
                                                     radius: 13
                                                     color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
                                                     border.width: 1
@@ -4606,10 +4615,11 @@ ApplicationWindow {
                                                 Rectangle {
                                                     Layout.alignment: Qt.AlignTop
                                                     implicitHeight: 22
-                                                    implicitWidth: 76
-                                                    radius: 6
+                                                    implicitWidth: Math.max(76, Theme.capsuleWidth(22, mcpSecTagLbl.implicitWidth, false, false, 0, 0))
+                                                    radius: 11
                                                     color: Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
                                                     Label {
+                                                        id: mcpSecTagLbl
                                                         anchors.centerIn: parent
                                                         text: modelData.tag
                                                         color: Theme.ink

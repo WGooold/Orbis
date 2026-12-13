@@ -460,7 +460,9 @@ Item {
                                     Rectangle {
                                         visible: rosterItem.pendingCount > 0
                                         implicitHeight: 22
-                                        implicitWidth: Math.max(22, Theme.capsuleWidth(22, rosterBadgeLbl.implicitWidth, false, false, 0, 0))
+                                        implicitWidth: String(rosterItem.pendingCount).length <= 1
+                                            ? 22
+                                            : Theme.capsuleWidth(22, rosterBadgeLbl.implicitWidth, false, false, 0, 0)
                                         radius: 11
                                         color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
                                         Label {
@@ -645,8 +647,8 @@ Item {
                                 required property int index
                                 objectName: "botProjectDirChip_" + index
                                 implicitHeight: 30
-                                leftPadding: 10
-                                rightPadding: 12
+                                leftPadding: Theme.capsuleIconPadding(30, 14)
+                                rightPadding: Theme.capsuleTextPadding(30)
                                 hoverEnabled: true
                                 ToolTip.visible: hovered
                                 ToolTip.delay: 350
@@ -683,8 +685,8 @@ Item {
                             objectName: "botModelSelectBtn"
                             implicitHeight: 30
                             width: Math.min(implicitWidth, Math.max(140, heroMetaFlow.width))
-                            leftPadding: 10
-                            rightPadding: 8
+                            leftPadding: Theme.capsuleIconPadding(30, 14)
+                            rightPadding: Theme.capsuleIconPadding(30, 14)
                             hoverEnabled: true
                             enabled: !root.busyWrite && root.loadedRevision >= 0
                             HoverHandler { cursorShape: botModelSelectBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
@@ -726,8 +728,8 @@ Item {
                             id: openBotDocsBtn
                             objectName: "openBotDocsBtn"
                             implicitHeight: 30
-                            leftPadding: 10
-                            rightPadding: 12
+                            leftPadding: Theme.capsuleIconPadding(30, 14)
+                            rightPadding: Theme.capsuleTextPadding(30)
                             hoverEnabled: true
                             enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
                             HoverHandler { cursorShape: openBotDocsBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
@@ -2967,7 +2969,7 @@ Item {
                     required property int index
                     objectName: dirsEditor.idPrefix + "SelectedDir_" + index
                     implicitHeight: 32
-                    implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + 16)
+                    implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + selectedChipRow.anchors.leftMargin + selectedChipRow.anchors.rightMargin)
                     radius: 16
                     color: Theme.accentSoft
 
@@ -2975,9 +2977,9 @@ Item {
                         id: selectedChipRow
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
-                        anchors.leftMargin: 10
+                        anchors.leftMargin: Theme.capsuleIconPadding(32, 14)
                         anchors.right: parent.right
-                        anchors.rightMargin: 6
+                        anchors.rightMargin: 5
                         spacing: 6
 
                         SymbolIcon {
@@ -3041,8 +3043,8 @@ Item {
                     required property string modelData
                     objectName: dirsEditor.idPrefix + "KnownDir_" + root.pathBasename(modelData)
                     implicitHeight: 30
-                    leftPadding: 10
-                    rightPadding: 12
+                    leftPadding: Theme.capsuleIconPadding(30, 13)
+                    rightPadding: Theme.capsuleTextPadding(30)
                     hoverEnabled: true
                     enabled: dirsEditor.controlsEnabled
                     ToolTip.visible: dirSuggestChip.hovered
@@ -3606,7 +3608,7 @@ Item {
                                     readonly property bool selected: botDocsPopup.activeDocKey === modelData.key
                                     objectName: "botDocTab_" + modelData.id
                                     implicitHeight: 32
-                                    implicitWidth: popupDocPillRow.implicitWidth + 24
+                                    implicitWidth: Theme.capsuleWidth(32, popupDocPillRow.implicitWidth, false, modelData.dirty, 0, 6)
                                     padding: 0
                                     hoverEnabled: true
                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
@@ -3619,6 +3621,7 @@ Item {
                                         Row {
                                             id: popupDocPillRow
                                             anchors.centerIn: parent
+                                            anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(32, false, modelData.dirty)
                                             spacing: 6
                                             Label {
                                                 anchors.verticalCenter: parent.verticalCenter
@@ -4301,7 +4304,7 @@ Item {
                                                     readonly property bool selected: root.liveLookAroundInterval === modelData.mins
                                                     objectName: "botLookInterval_" + modelData.mins
                                                     implicitHeight: 30
-                                                    implicitWidth: botIvLbl.implicitWidth + 20
+                                                    implicitWidth: Theme.capsuleWidth(30, botIvLbl.implicitWidth, false, false, 0, 0)
                                                     padding: 0
                                                     enabled: !root.busyWrite && root.loadedRevision >= 0
                                                     hoverEnabled: true

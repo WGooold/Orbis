@@ -377,7 +377,7 @@ Popup {
                     anchors.fill: parent
                     anchors.margins: -8
                     margin: 8
-                    cornerRadius: Theme.radiusMd
+                    cornerRadius: Theme.radiusLg
                     inset: true
                     shadowScale: 0.45
                 }
@@ -493,7 +493,7 @@ Popup {
                                     anchors.fill: parent
                                     anchors.margins: -8
                                     margin: 8
-                                    cornerRadius: Theme.radiusSm
+                                    cornerRadius: Theme.concentricRadius(Theme.radiusLg, 12)
                                     inset: nodeBtn.isSel || nodeBtn.down
                                     hovered: nodeBtn.hovered
                                     focused: nodeBtn.activeFocus
@@ -591,7 +591,7 @@ Popup {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.preferredWidth: root.splitLayout ? Math.round(root.availableWidth * 0.40) : -1
-                radius: Theme.radiusMd
+                radius: Theme.radiusLg
                 color: Theme.surfaceLift
 
                 ColumnLayout {
@@ -634,8 +634,8 @@ Popup {
                                 }
                                 Label {
                                     text: root.selectedNode ? root.roleLabel(root.selectedNode.role)
-                                        + (root.selectedNode.verdict === "request_changes" ? "  ·  需要修改"
-                                            : root.selectedNode.verdict === "approve" ? "  ·  审查通过" : "") : ""
+                                        + (root.selectedNode.verdict === "request_changes" ? "  需要修改"
+                                            : root.selectedNode.verdict === "approve" ? "  审查通过" : "") : ""
                                     font.pixelSize: Theme.caption
                                     color: Theme.inkMuted
                                 }
@@ -702,7 +702,7 @@ Popup {
                             Rectangle {
                                 Layout.fillWidth: true
                                 implicitHeight: nodeSummaryLbl.implicitHeight + 20
-                                radius: Theme.radiusSm
+                                radius: Theme.concentricRadius(Theme.radiusLg, 16)
                                 color: Theme.surfaceBase
                                 Label {
                                     id: nodeSummaryLbl
@@ -747,7 +747,7 @@ Popup {
                                     visible: activityToggle.expanded
                                     Layout.fillWidth: true
                                     implicitHeight: actLogLbl.implicitHeight + 16
-                                    radius: Theme.radiusSm
+                                    radius: Theme.concentricRadius(Theme.radiusLg, 16)
                                     color: Theme.surfaceBase
                                     Label {
                                         id: actLogLbl
@@ -781,7 +781,7 @@ Popup {
                                         required property var modelData
                                         Layout.fillWidth: true
                                         implicitHeight: artCol.implicitHeight + 18
-                                        radius: Theme.radiusSm
+                                        radius: Theme.concentricRadius(Theme.radiusLg, 16)
                                         color: Theme.surfaceBase
                                         ColumnLayout {
                                             id: artCol
