@@ -38,6 +38,34 @@ final class OrbisUITests: XCTestCase {
         settle()
         capture("sw-02-half-grid", app: app)
 
+        // 在首次唤起键盘前验证大目录，否则系统可能已把半屏面板推到全屏。
+        let wsSheet = app.otherElements["orbis-bottom-sheet"]
+        let shortcuts = wsSheet.scrollViews["sw-shortcuts"].firstMatch
+        // 快捷栏可横滚；屏外按钮也会存在于无障碍树中，先滚到可见区域再点。
+        func tapShortcut(_ title: String) {
+            let button = shortcuts.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 3))
+            for _ in 0..<3 {
+                let viewport = shortcuts.frame.intersection(app.frame)
+                let frame = button.frame
+                if viewport.contains(CGPoint(x: frame.midX, y: frame.midY)) { break }
+                if frame.midX < viewport.minX { shortcuts.swipeRight() } else { shortcuts.swipeLeft() }
+            }
+            button.tap()
+        }
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        if isPhone { XCTAssertFalse(wsSheet.textFields["搜索当前目录文件"].exists) }
+        tapShortcut("下载")
+        let halfTruncatedSearch = wsSheet.textFields["搜索当前目录全部文件"].firstMatch
+        XCTAssertTrue(halfTruncatedSearch.waitForExistence(timeout: 4), "2,500 文件大目录在半屏态应自动展示全目录搜索栏")
+        XCTAssertTrue(wsSheet.staticTexts["200 / 2500"].waitForExistence(timeout: 4), "搜索栏右侧应展示 200 / 2500 分页计数")
+        XCTAssertTrue(wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "build-0001.log")).firstMatch.waitForExistence(timeout: 4))
+        settle()
+        if isPhone { XCTAssertLessThan(wsSheet.frame.height, app.frame.height * 0.8) }
+        capture("sw-02-massive-2500-half", app: app)
+        tapShortcut("当前会话")
+        XCTAssertTrue(imgCard.waitForExistence(timeout: 4))
+
         // 1B. 路径直接跳转 (/Users/demo) → 点「当前会话」回跳 → 下钻 outputs 子目录并收藏常用目录 → 上一级返回验证收藏胶囊
         let jumpToggle = app.buttons["输入路径跳转"]
         XCTAssertTrue(jumpToggle.waitForExistence(timeout: 3))
@@ -56,7 +84,7 @@ final class OrbisUITests: XCTestCase {
         settle()
         capture("sw-02c-jumped-home", app: app)
 
-        app.buttons["当前会话"].tap()
+        tapShortcut("当前会话")
         let outputsDir = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "outputs")).firstMatch
         XCTAssertTrue(outputsDir.waitForExistence(timeout: 4))
         outputsDir.tap()
@@ -68,6 +96,8 @@ final class OrbisUITests: XCTestCase {
         let parentUpBtn = app.buttons["上一级目录"]
         XCTAssertTrue(parentUpBtn.exists, "子目录应显示上一级目录按钮")
         settle()
+        // 新收藏能直接显示时不应挤走当前会话。
+        XCTAssertTrue(shortcuts.frame.contains(shortcuts.buttons["当前会话"].firstMatch.frame))
         capture("sw-02d-subdir-pinned-and-parent-up", app: app)
         parentUpBtn.tap()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "SharedWorkspace.swift")).firstMatch.waitForExistence(timeout: 4))
@@ -79,32 +109,20 @@ final class OrbisUITests: XCTestCase {
         let targetFile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "SharedWorkspace.swift")).firstMatch
         targetFile.press(forDuration: 0.7)
         let renameMenuBtn = app.buttons["重命名"]
-        if renameMenuBtn.waitForExistence(timeout: 3) {
-            renameMenuBtn.tap()
-            let renameField = app.textFields["输入新名称"]
-            XCTAssertTrue(renameField.waitForExistence(timeout: 3))
-            renameField.tap()
-            renameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 25))
-            renameField.typeText("WorkspaceV1.swift")
-            settle()
-            capture("sw-02e-inline-rename", app: app)
-            app.buttons["保存"].tap()
-            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "WorkspaceV1.swift")).firstMatch.waitForExistence(timeout: 4))
-        }
-
-        // 1D. 大目录（2,500 项）半屏态验证：无需展开全屏，自动浮出「搜索当前目录全部文件」与 200 / 2500 计数
-        let wsSheet = app.otherElements["orbis-bottom-sheet"]
-        let downloadsPill = wsSheet.buttons["下载"].firstMatch
-        XCTAssertTrue(downloadsPill.waitForExistence(timeout: 3))
-        downloadsPill.tap()
-        let halfTruncatedSearch = wsSheet.textFields["搜索当前目录全部文件"].firstMatch
-        XCTAssertTrue(halfTruncatedSearch.waitForExistence(timeout: 4), "2,500 文件大目录在半屏态应自动展示全目录搜索栏")
-        XCTAssertTrue(wsSheet.staticTexts["200 / 2500"].waitForExistence(timeout: 4), "搜索栏右侧应展示 200 / 2500 分页计数")
-        XCTAssertTrue(wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "build-0001.log")).firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(renameMenuBtn.waitForExistence(timeout: 3))
+        renameMenuBtn.tap()
+        let renameField = app.textFields["输入新名称"]
+        XCTAssertTrue(renameField.waitForExistence(timeout: 3))
+        // 点在原文件名末尾，避免从中间删除后留下第二个 .swift 后缀。
+        renameField.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).tap()
+        renameField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "SharedWorkspace.swift".count))
+        renameField.typeText("WorkspaceV1.swift")
+        XCTAssertEqual(renameField.value as? String, "WorkspaceV1.swift")
         settle()
-        capture("sw-02f-massive-2500-half", app: app)
-        wsSheet.buttons["当前会话"].firstMatch.tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "WorkspaceV1.swift")).firstMatch.waitForExistence(timeout: 4))
+        capture("sw-02e-inline-rename", app: app)
+        app.buttons["保存"].tap()
+        let renamed = wsSheet.buttons.matching(NSPredicate(format: "label CONTAINS %@", "WorkspaceV1.swift")).firstMatch
+        XCTAssertTrue(renamed.waitForExistence(timeout: 4))
 
         // 2. 切换列表视图
         let listToggle = app.buttons["切换为列表"]
@@ -114,26 +132,22 @@ final class OrbisUITests: XCTestCase {
         capture("sw-03-list-view", app: app)
 
         // 3. 展开全屏并测试搜索过滤
-        let expandBtn = app.buttons["展开全屏"]
-        XCTAssertTrue(expandBtn.waitForExistence(timeout: 3))
-        expandBtn.tap()
-        let searchField = app.textFields["搜索当前目录文件"]
+        let searchField = wsSheet.textFields["搜索当前目录文件"].firstMatch
+        // 路径输入和重命名可能已将系统面板推到大档；否则从标题栏上滑展开。
+        if !searchField.exists { wsSheet.staticTexts["工作区"].swipeUp() }
         XCTAssertTrue(searchField.waitForExistence(timeout: 4), "全屏模式应显示目录搜索栏")
         searchField.tap()
         searchField.typeText("spec")
         settle()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "spec.md")).firstMatch.exists)
         capture("sw-04-fullscreen-search", app: app)
-        // 清空搜索
-        let clearBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "xmark")).firstMatch
-        if clearBtn.exists && clearBtn.isHittable { clearBtn.tap() } else {
-            searchField.tap()
-            searchField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 6))
-        }
-        settle()
+        let clearSearch = wsSheet.buttons["清除搜索"]
+        XCTAssertGreaterThanOrEqual(clearSearch.frame.height, 44)
+        clearSearch.tap()
+        XCTAssertTrue(renamed.waitForExistence(timeout: 4))
 
         // 3B. 2,500 文件大目录全屏分页加载（200 -> 400）与服务端秒搜第 2,488 项
-        wsSheet.buttons["下载"].firstMatch.tap()
+        tapShortcut("下载")
         let gridToggleBtn = wsSheet.buttons["切换为网格"].firstMatch
         if gridToggleBtn.exists { gridToggleBtn.tap() }
         let fullTruncatedSearch = wsSheet.textFields["搜索当前目录全部文件"].firstMatch
@@ -166,7 +180,7 @@ final class OrbisUITests: XCTestCase {
         settle()
         capture("sw-04d-massive-2500-remote-search", app: app)
 
-        wsSheet.buttons["当前会话"].firstMatch.tap()
+        tapShortcut("当前会话")
         settle()
 
         // 4. 沉浸式图片预览 + 围绕此文件提问
@@ -291,7 +305,8 @@ final class OrbisUITests: XCTestCase {
             }
             entry.tap()
             XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
-            XCTAssertGreaterThanOrEqual(backToChat.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(backToChat.frame.height, 47.5)
+            XCTAssertTrue(backToChat.isHittable)
 
             let dock = app.descendants(matching: .any)["orbis-bot-decision-dock"].firstMatch
             XCTAssertTrue(dock.waitForExistence(timeout: 5), "人工审批应在工作台内优先显示")
@@ -317,7 +332,8 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(canvasSheet.waitForNonExistence(timeout: 4))
 
             // 收起工作台，打开左侧抽屉验证唯一普通会话入口与返回闭环
-            backToChat.tap()
+            // 命中标题文字之外的上下边缘，避免只扩展布局框而点击仍只认文字。
+            backToChat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: dark ? 0.85 : 0.15)).tap()
             XCTAssertTrue(entry.waitForExistence(timeout: 4))
             drawerBtn.tap()
             let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
@@ -467,26 +483,30 @@ final class OrbisUITests: XCTestCase {
     }
 
     func testAgentExtensionsSheetOpensTogglesAndResyncsInBothAppearances() {
+        // 设置页已移除 Agent 分组；扩展只能在预览开启且 Host 声明能力时从 Agent 页进入。
         let prod = launch("status", arguments: ["--preview-reduce-motion"])
-        XCTAssertTrue(prod.buttons["settings-open-agent"].waitForExistence(timeout: 8))
-        XCTAssertFalse(prod.buttons["settings-open-extensions"].exists, "生产默认运行态不应挂载扩展入口")
+        XCTAssertTrue(prod.buttons["settings-connection"].waitForExistence(timeout: 8))
+        XCTAssertTrue(prod.buttons["settings-resources"].exists)
+        XCTAssertFalse(prod.buttons["settings-open-agent"].exists)
+        XCTAssertFalse(prod.buttons["settings-open-extensions"].exists)
+        prod.buttons["root-tab-providers"].tap()
+        XCTAssertTrue(prod.descendants(matching: .any)["provider-dial-area"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(prod.buttons["provider-open-extensions"].exists)
         prod.terminate()
 
-        let legacy = launch("status", arguments: ["--preview-agent-extensions-ui", "--preview-reduce-motion"])
-        let legacyEntry = legacy.buttons["settings-open-extensions"]
-        XCTAssertTrue(legacyEntry.waitForExistence(timeout: 8))
-        XCTAssertGreaterThanOrEqual(legacyEntry.frame.height, 48)
-        legacyEntry.tap()
-        XCTAssertTrue(legacy.staticTexts["请更新电脑上的 Orbis 以管理 Skill 与 MCP"].waitForExistence(timeout: 5))
+        let legacy = launch("providers", arguments: ["--preview-agent-extensions-ui", "--preview-reduce-motion"])
+        XCTAssertTrue(legacy.descendants(matching: .any)["provider-dial-area"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(legacy.buttons["provider-open-extensions"].exists, "旧 Host 未协商扩展能力时不应提供无法使用的入口")
         capture("extensions-legacy-host", app: legacy)
         legacy.terminate()
 
         for dark in [false, true] {
             let suffix = dark ? "dark" : "light"
-            let app = launch("status", dark: dark, arguments: ["--preview-reset-design", "--preview-agent-extensions", "--preview-reduce-motion"])
-            let open = app.buttons["settings-open-extensions"]
+            let app = launch("providers", dark: dark, arguments: ["--preview-reset-design", "--preview-agent-extensions", "--preview-reduce-motion"])
+            let open = app.buttons["provider-open-extensions"]
             XCTAssertTrue(open.waitForExistence(timeout: 8))
             XCTAssertGreaterThanOrEqual(open.frame.height, 47.5)
+            XCTAssertGreaterThanOrEqual(open.frame.width, 47.5)
             open.tap()
 
             XCTAssertFalse(app.staticTexts["新建、编辑与导入请在电脑上的 Orbis 中操作"].exists)

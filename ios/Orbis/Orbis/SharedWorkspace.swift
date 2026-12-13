@@ -1048,11 +1048,13 @@ struct SharedWorkspaceSheetView: View {
                         .animation(.spring(response: 0.38, dampingFraction: 0.76), value: pills.map(\.id))
                         .padding(.horizontal, 16)
                     }
+                    .accessibilityIdentifier("sw-shortcuts")
                     .onChange(of: favoriteScrollTrigger) { _, _ in
                         let targetId = recentlyFavoritedPath.map { "fav:\($0)" } ?? pills.first?.id
                         if let targetId {
                             withAnimation(.spring(response: 0.38, dampingFraction: 0.8)) {
-                                proxy.scrollTo(targetId, anchor: .leading)
+                                // 只滚动到能看见新收藏的位置，避免把左侧的当前会话推到屏外。
+                                proxy.scrollTo(targetId)
                             }
                         }
                     }
@@ -1130,8 +1132,11 @@ struct SharedWorkspaceSheetView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(palette.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("清除搜索"))
                     } else if connection.sharedWorkspaceTruncated {
                         let count = connection.sharedWorkspaceEntries.count
                         let badge = (connection.sharedWorkspaceTotalEntries ?? 0) > count
@@ -1143,7 +1148,8 @@ struct SharedWorkspaceSheetView: View {
                             .accessibilityIdentifier("sw-truncated-badge")
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
+                .padding(.trailing, searchText.isEmpty ? 12 : 0)
                 .frame(minHeight: 44)
                 .orbisField(focused: searchFocused, radius: 14)
                 .padding(.horizontal, 16)

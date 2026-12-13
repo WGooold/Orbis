@@ -1129,7 +1129,9 @@ struct OrbisBotLiveWorkbench: View {
             } trailing: {
                 Button(action: onReturn) {
                     Label(L10n.tr("返回聊天"), systemImage: "arrow.right")
-                        .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent).frame(minHeight: 48)
+                        .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
+                        .frame(minWidth: 48, minHeight: 48)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("orbis-bot-workbench-return")
