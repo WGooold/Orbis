@@ -437,6 +437,45 @@ final class OrbisUITests: XCTestCase {
         }
     }
 
+    func testBotSidebarLayoutScenarios() {
+        let scenarios: [(String, Bool, [String])] = [
+            ("light", false, ["--preview-reset-design", "--preview-host-bot", "--preview-bot-sidebar", "--preview-reduce-motion"]),
+            ("dark", true, ["--preview-reset-design", "--preview-host-bot", "--preview-bot-sidebar", "--preview-reduce-motion"]),
+            ("long-light", false, ["--preview-reset-design", "--preview-host-bot", "--preview-bot-sidebar-long", "--preview-reduce-motion"]),
+        ]
+        for (name, dark, args) in scenarios {
+            let app = launch("home", dark: dark, arguments: args)
+            defer { app.terminate() }
+
+            let drawerBtn = app.buttons["orbis-bot-drawer-btn"]
+            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 8))
+            drawerBtn.tap()
+
+            let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
+            XCTAssertTrue(drawer.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-create"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-item-default"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-item-reviewer"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-sessions"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-providers"].waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-drawer-settings"].waitForExistence(timeout: 4))
+
+            // Footer must stay within screen bounds and never be pushed off-screen even on long lists.
+            let settingsFrame = app.buttons["orbis-bot-drawer-settings"].frame
+            XCTAssertGreaterThanOrEqual(settingsFrame.height, 44)
+            XCTAssertLessThanOrEqual(settingsFrame.maxY, app.windows.firstMatch.frame.maxY)
+
+            settle()
+            capture("bot-sidebar-\(name)", app: app)
+
+            if name == "long-light" {
+                drawer.swipeUp()
+                settle()
+                capture("bot-sidebar-long-scrolled", app: app)
+            }
+        }
+    }
+
     func testResourceManagerTabsSortingAndConfirmationsInBothAppearances() {
         for dark in [false, true] {
             let suffix = dark ? "dark" : "light"
