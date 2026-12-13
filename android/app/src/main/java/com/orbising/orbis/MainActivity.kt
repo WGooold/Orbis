@@ -766,7 +766,41 @@ internal fun RemoteApp(
                     )
                 }
             },
-        ) { rootHomeContent() }
+        ) {
+            if (effectiveBotMode) {
+                val density = LocalDensity.current
+                val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+                val drawerWidthPx = with(density) { (screenWidthDp.dp * 0.85f).coerceAtMost(310.dp).toPx() }
+                val shiftPx = with(density) { 18.dp.toPx() }
+                val animatorsOn = android.animation.ValueAnimator.areAnimatorsEnabled()
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                if (!animatorsOn || drawerWidthPx <= 0f) return@graphicsLayer
+                                val rawOffset = compactDrawerState.currentOffset
+                                val progress = if (rawOffset.isNaN()) {
+                                    if (compactDrawerState.targetValue == DrawerValue.Open) 1f else 0f
+                                } else {
+                                    ((rawOffset + drawerWidthPx) / drawerWidthPx).coerceIn(0f, 1f)
+                                }
+                                if (progress <= 0.002f) return@graphicsLayer
+                                val scale = 1f - 0.055f * progress
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = shiftPx * progress
+                                shape = RoundedCornerShape((24f * progress).dp)
+                                clip = true
+                            },
+                    ) {
+                        rootHomeContent()
+                    }
+                }
+            } else {
+                rootHomeContent()
+            }
+        }
     }
     val context = androidx.compose.ui.platform.LocalContext.current
     // session.activated（spec §8）：只证明进程已拉起；会话真正上线后 runtime.online 会接管 UI。

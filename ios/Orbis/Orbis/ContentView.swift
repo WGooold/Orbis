@@ -176,6 +176,7 @@ private struct NavigationRoot: View, Equatable {
                                         hasHost: !facts.pairings.isEmpty,
                                         edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == primaryHomeTab &&
                                             (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
+                                        recessContent: effectiveBotMode,
                                         onPersistentChange: { persistentDirectory = $0 },
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
@@ -920,6 +921,7 @@ private struct SessionDrawerModifier<Drawer: View>: ViewModifier {
     @Binding var isOpen: Bool
     let hasHost: Bool
     let edgeSwipeEnabled: Bool
+    var recessContent: Bool = false
     var onPersistentChange: (Bool) -> Void = { _ in }
     var onClosedChange: (Bool) -> Void = { _ in }
     @ViewBuilder let drawer: Drawer
@@ -1017,7 +1019,11 @@ private struct SessionDrawerModifier<Drawer: View>: ViewModifier {
     // identities. Both get explicit widths before the expanded frame is drawn.
     private func ordinaryContent(_ content: Content, layout: SessionShellGeometry,
                                  containerWidth: CGFloat, drawerWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
+        let visible = !layout.showsDirectory && (isOpen || offset != nil)
+        let progress: CGFloat = (recessContent && !reduceMotion && visible)
+            ? max(0, min(1, 1 + (offset ?? 0) / max(1, drawerWidth)))
+            : 0
+        return HStack(spacing: 0) {
             ZStack {
                 if layout.showsDirectory {
                     directoryPanel(width: min(320, layout.directory.width))
@@ -1039,6 +1045,9 @@ private struct SessionDrawerModifier<Drawer: View>: ViewModifier {
                 .simultaneousGesture(edgeSwipeEnabled && !isOpen && !layout.showsDirectory
                     ? openGesture(containerWidth: containerWidth, width: drawerWidth) : nil)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 24 * progress, style: .continuous))
+                .scaleEffect(1 - 0.055 * progress)
+                .offset(x: 18 * progress)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }

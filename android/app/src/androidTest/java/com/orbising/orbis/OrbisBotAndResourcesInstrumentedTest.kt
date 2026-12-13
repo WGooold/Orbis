@@ -755,7 +755,8 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("orbis-bot-drawer-item-default").assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-drawer-item-reviewer").assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-drawer-create-btn").assertIsDisplayed()
-            compose.onNodeWithTag("orbis-bot-drawer-runtime-codex:user-1").assertIsDisplayed()
+            // Standard sessions belong exclusively on the Sessions page, not in the Bot sidebar.
+            compose.onNodeWithTag("orbis-bot-drawer-runtime-codex:user-1").assertDoesNotExist()
             compose.onNodeWithTag("orbis-bot-drawer-sessions").assertIsDisplayed()
             capture("multibot-01-default-drawer", wholeWindow = true)
 
