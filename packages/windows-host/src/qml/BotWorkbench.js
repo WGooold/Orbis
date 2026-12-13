@@ -1,3 +1,4 @@
+/* global Qt:readonly */
 // Display projection only. Keep the original items (including old rounds) for actions and the dock.
 function personalItem(item, delegating) {
     return item.status === "needs_you" && !(delegating && item.origin !== "watched" &&

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasVerifiedCheckJobs } from "./ci-verified-checks.mjs";
+import { hasVerifiedCheckJobs, resolveVerifiedChecks } from "./ci-verified-checks.mjs";
 import { buildReleasePlan } from "./release-orchestrate.mjs";
 
 const SHA = "ce0acf7fe710f36a1ad76eab15d6eff176c27a6f";
@@ -58,6 +58,60 @@ describe("verified CI check reuse", () => {
       .toEqual({ verified: true, runId: 205 });
     expect(hasVerifiedCheckJobs(runs, () => makeJobs(["main / ios / tests"]), { sha: SHA, mode: "ios" }))
       .toEqual({ verified: false, runId: null });
+  });
+});
+
+// CI-PERF-11: never substitute an active, failed, or unrelated CI run for Host checks.
+describe("concurrent CI preflight", () => {
+  const pending = {
+    id: 101, head_sha: SHA, path: ".github/workflows/ci.yml", head_branch: "main",
+    event: "push", status: "in_progress", run_attempt: 1,
+  };
+  const passed = { ...pending, status: "completed", conclusion: "success" };
+  const fallback = { verified: false, runId: null };
+  const verified = { verified: true, runId: 101 };
+
+  async function simulate({ runs = [pending], next = passed, active = [], final = makeJobs(FULL_CORE_JOBS), waitSeconds = 360 } = {}) {
+    let elapsed = 0;
+    const result = await resolveVerifiedChecks({ sha: SHA, mode: "core", waitSeconds }, {
+      listRuns: () => runs,
+      getRun: id => { expect(id).toBe(101); return next; },
+      getJobs: () => elapsed || runs[0]?.status === "completed" ? final : active,
+      now: () => elapsed,
+      sleep: ms => { elapsed += ms; },
+    });
+    return { result, elapsed };
+  }
+
+  it("rechecks the completed snapshot and never waits on an already verified commit", async () => {
+    expect(await simulate()).toEqual({ result: verified, elapsed: 15_000 });
+    expect(await simulate({ runs: [passed] })).toEqual({ result: verified, elapsed: 0 });
+    expect((await simulate({ active: makeJobs(FULL_CORE_JOBS), final: makeJobs(FULL_CORE_JOBS.slice(1)) })).result).toEqual(fallback);
+  });
+  it("does not wait for other commits, PRs, unrelated workflows, iOS builds or known failures", async () => {
+    for (const change of [{ head_sha: "0".repeat(40) }, { event: "pull_request" }, { head_branch: "other" }, { path: "different" }]) {
+      expect(await simulate({ runs: [{ ...pending, ...change }] })).toEqual({ result: fallback, elapsed: 0 });
+    }
+    for (const active of [[{ name: "main / ios / tests", conclusion: null }], [{ conclusion: "failure" }]]) {
+      expect(await simulate({ active })).toEqual({ result: fallback, elapsed: 0 });
+    }
+    const skipped = [{ name: "main / ios / tests", conclusion: "skipped" }];
+    expect((await simulate({ active: skipped })).result).toEqual(verified);
+  });
+  it("falls back on deadline, cancellation, rerun or wrong run identity", async () => {
+    expect(await simulate({ next: pending, waitSeconds: 19 })).toEqual({ result: fallback, elapsed: 19_000 });
+    expect(await simulate({ waitSeconds: 0 })).toEqual({ result: fallback, elapsed: 0 });
+    for (const change of [{ conclusion: "cancelled" }, { run_attempt: 2 }, { id: 102 }, { head_sha: "f".repeat(40) }]) {
+      expect((await simulate({ next: { ...passed, ...change } })).result).toEqual(fallback);
+    }
+  });
+  it("allows both standalone iOS jobs only in ios-build and refuses an old build-only job", () => {
+    const ios = { ...passed, path: ".github/workflows/ios-build.yml" };
+    const check = (run, names) => hasVerifiedCheckJobs([run], () => makeJobs(names), { sha: SHA, mode: "ios" });
+    expect(check(ios, ["tests", "simulator"])).toEqual(verified);
+    expect(check(ios, ["build"])).toEqual(fallback);
+    expect(check(ios, ["simulator"])).toEqual(fallback);
+    expect(check(passed, ["tests", "simulator"])).toEqual(fallback);
   });
 });
 

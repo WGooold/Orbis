@@ -12,6 +12,9 @@ permissions:
 
 jobs:
   build:
+    permissions:
+      contents: read
+      actions: read
     name: Lint, types and build (Ubuntu)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -23,8 +26,6 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run lint
-      - run: npm run typecheck
-      - run: npm run build
       - name: Verify build and signing helpers
         run: |
           python3 scripts/generate-agent-catalog.py --check
@@ -32,14 +33,32 @@ jobs:
           python3 scripts/generate-bot-avatar-catalog.py --check
           python3 -m unittest discover -s scripts -p 'test_generate_bot_avatar_catalog.py'
           python3 -m unittest discover -s scripts -p 'test_macos_sign.py'
+          python3 -m unittest discover -s scripts -p 'test_macos_stage_host.py'
           python3 -m unittest discover -s scripts -p 'test_upload_host_downloads.py'
+          python3 -m unittest discover -s scripts -p 'test_relay_staging.py'
+          python3 -m unittest discover -s scripts -p 'test_ci_windows_timings.py'
+      - name: Check types and snapshot Windows shard timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/ci
+          python3 scripts/ci-windows-timings.py --repo "$GITHUB_REPOSITORY" --count 4 --output .artifacts/ci/windows-timings.json &
+          timings_pid=$!
+          unset GH_TOKEN
+          status=0
+          npm run typecheck || status=$?
+          wait "$timings_pid" || status=$?
+          exit "$status"
+      - run: npm run build
       # Tests load compiled extension fixtures; share these bytes across runners.
       - name: Archive compiled workspace
-        run: tar -czf "$RUNNER_TEMP/ci-compiled-js.tar.gz" packages/*/dist
+        run: tar -czf "$RUNNER_TEMP/ci-compiled-js.tar.gz" packages/*/dist .artifacts/ci/windows-timings.json
       - uses: actions/upload-artifact@v4
         with:
           name: ci-compiled-js
           path: ${{ runner.temp }}/ci-compiled-js.tar.gz
+          compression-level: 0
           retention-days: 1
           overwrite: true
 
@@ -77,6 +96,8 @@ jobs:
           Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath -ErrorAction Stop | Out-Null
           Write-Output "CIM provider ready in $($timer.ElapsedMilliseconds) ms"
       - name: Run Windows test shard
+        env:
+          ORBIS_WINDOWS_TIMINGS: .artifacts/ci/windows-timings.json
         run: npx vitest run --shard=${{ matrix.shard }}/4 --maxWorkers=1 --testTimeout=30000 --reporter=default --reporter=junit --outputFile.junit=.artifacts/ci/windows-${{ matrix.shard }}.xml
       - name: Preserve Windows test results
         if: always()

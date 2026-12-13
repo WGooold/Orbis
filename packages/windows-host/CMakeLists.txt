@@ -13,7 +13,10 @@ endif()
 include(CTest)
 # CI-PERF-06: compile shared Host support, controller and QML surface sources once
 # instead of recompiling them across OrbisHost and 15 test executables.
+# CI-PERF-19: keep release version churn out of QML, MOC and test compile keys.
+set_source_files_properties(src/HostVersion.cpp PROPERTIES COMPILE_DEFINITIONS "ORBIS_VERSION=\"${PROJECT_VERSION}\"")
 qt_add_library(orbis-host-support STATIC
+  src/HostVersion.cpp src/HostVersion.h
   src/StartupSettings.cpp src/StartupSettings.h
   src/HostBridgeOutput.cpp src/HostBridgeOutput.h
   src/DiagnosticLogModel.cpp src/DiagnosticLogModel.h
@@ -34,7 +37,6 @@ qt_add_library(orbis-host-controller STATIC
   $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
 target_include_directories(orbis-host-controller PUBLIC src)
 target_compile_definitions(orbis-host-controller PUBLIC
-  ORBIS_VERSION="${PROJECT_VERSION}"
   ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}"
   $<$<BOOL:${BUILD_TESTING}>:ORBIS_SMOKE_INTERACTION>
   $<$<BOOL:${ORBIS_QA_BUILD}>:ORBIS_QA_BUILD=1>)
@@ -131,7 +133,7 @@ set(bot_avatar_files
   ${bot_avatar_dir}/mochi.gif ${bot_avatar_dir}/pixel.gif ${bot_avatar_dir}/rocket.gif ${bot_avatar_dir}/loupe.gif
   ${bot_avatar_dir}/boba.gif ${bot_avatar_dir}/cloud.gif ${bot_avatar_dir}/pebble.gif ${bot_avatar_dir}/sprout.gif)
 qt_add_resources(OrbisHost bot_avatars PREFIX "/bot-avatars" BASE ${bot_avatar_dir} FILES ${bot_avatar_files})
-target_compile_definitions(OrbisHost PRIVATE ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
+target_compile_definitions(OrbisHost PRIVATE ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
 target_link_libraries(OrbisHost PRIVATE orbis-host-controller Qt6::Quick Qt6::QuickControls2)
 target_include_directories(OrbisHost PRIVATE src)
 if(BUILD_TESTING)
@@ -149,7 +151,7 @@ if(BUILD_TESTING)
       $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
     target_include_directories(orbis-host-controller-standard PUBLIC src)
     target_compile_definitions(orbis-host-controller-standard PUBLIC
-      ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}" ORBIS_SMOKE_INTERACTION)
+      ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}" ORBIS_SMOKE_INTERACTION)
     target_link_libraries(orbis-host-controller-standard PUBLIC
       orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
     if(APPLE)
@@ -163,7 +165,7 @@ if(BUILD_TESTING)
       $<$<PLATFORM_ID:Darwin>:src/FolderPickerMac.mm>)
     target_include_directories(orbis-host-controller-qa PUBLIC src)
     target_compile_definitions(orbis-host-controller-qa PUBLIC
-      ORBIS_QA_BUILD=1 ORBIS_VERSION="${PROJECT_VERSION}" ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
+      ORBIS_QA_BUILD=1 ORBIS_DEFAULT_RELAY="${ORBIS_DEFAULT_RELAY}")
     target_link_libraries(orbis-host-controller-qa PUBLIC
       orbis-host-support Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Concurrent)
     if(APPLE)

@@ -1,4 +1,5 @@
 #include "HostController.h"
+#include "HostVersion.h"
 #include "NeuSurface.h"
 #include "TrayResourceMenu.h"
 #include "QaActivation.h"
@@ -74,7 +75,7 @@ int main(int argc, char *argv[]) {
 #else
     app.setApplicationName("Orbis Host");
 #endif
-    app.setApplicationVersion(ORBIS_VERSION);
+    app.setApplicationVersion(orbisHostVersion());
 #ifdef Q_OS_MACOS
     app.setWindowIcon(QIcon(":/src/assets/orbis-macos.png"));
 #else

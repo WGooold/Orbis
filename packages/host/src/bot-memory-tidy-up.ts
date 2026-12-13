@@ -6,7 +6,6 @@ import { mkdir, readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   appendArchiveLines,
-  botMemoryDate,
   botMemoryLineKind,
   formatMemoryLineRefs,
   isProtectedTidyLine,
@@ -390,7 +389,6 @@ export async function applyTidyUpOps(params: {
   migration: TidyUpPlan | null;
   today?: string;
 }): Promise<TidyUpApplyResult> {
-  const today = params.today ?? botMemoryDate();
   const parsed = parseTidyUpOps(params.reply);
   const checked = parsed ? checkTidyUpOps(params.memoryAfterMigration, parsed) : null;
   const skipped = checked?.skipped ?? [];

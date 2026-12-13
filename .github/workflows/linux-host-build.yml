@@ -47,6 +47,7 @@ jobs:
           node scripts/smoke-linux-cli.mjs "$dir"/OrbisHost-*/orbis
       - uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: OrbisHost-linux-${{ matrix.arch }}-cli
           if-no-files-found: error
           path: |
