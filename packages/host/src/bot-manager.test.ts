@@ -15,10 +15,16 @@ import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bo
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { normalizeProjectDirs } from "./bot-templates.js";
 import { createCollabGroup } from "./bot-collab.js";
+import { questionPrompt } from "./bot-task-intent.js";
 import { DEFAULT_BOT_SOUL } from "./bot-preamble.js";
 
 const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
+
+function mockImplementationGoal(manager: BotManager) {
+  vi.spyOn(manager.coreEngine, "reviewJson").mockImplementation(async system => system === questionPrompt
+    ? { kind: "owner" } : { action: "task", scope: "implement", risk: "routine" });
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
@@ -170,6 +176,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     const stateDir = await makeTempDir("orbis-bot-collab-tools-");
     const { faux, resolver } = makeFauxResolver();
     const manager = new BotManager(stateDir, { modelResolver: resolver });
+    mockImplementationGoal(manager);
     const invoke = async (name: string, args: Record<string, unknown>) => {
       let tools: Tool[] = [];
       faux.setResponses([
@@ -338,6 +345,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     const sent: string[] = [];
     const { resolver, faux } = makeFauxResolver();
     const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    mockImplementationGoal(manager);
     const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
     manager.attachHost({ availableAgents: () => ["codex", "codexDesktop"], listSessions: async () => [],
       activateSession: async request => {
@@ -346,7 +354,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       }, sendPrompt: async ({ text }) => { sent.push(text); return true; }, runtimeStatus: () => "running" });
     await manager.configure({ worktreeRoot });
     const dispatch = async (title: string, afterIds: string[] = []) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "codex", prompt: title, afterIds })]),
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath, agentKind: "codex", prompt: title, afterIds })]),
         fauxAssistantMessage([fauxText("ok")])]);
       await manager.open({ prompt: title });
     };
@@ -386,6 +394,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await mkdir(repoPath);
     const { resolver, faux } = makeFauxResolver();
     const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    mockImplementationGoal(manager);
     const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
     manager.attachHost({ availableAgents: () => ["codex"], dispatchableAgents: () => ["codex", agentKind],
       listSessions: async () => [], activateSession: async request => {
@@ -394,7 +403,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       }, sendPrompt: async () => true, runtimeStatus: () => "running" });
     try {
       expect((await manager.configure({ projectDirs: [repoPath] })).status).toBe("applied");
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement",
         title: "implement", repoPath, agentKind, prompt: "implement",
         configuration: { permissions: { mode: "bypassPermissions", "permission-preset": "danger-full-access", "agy-tool-approval": "auto-tools" } },
       })]), fauxAssistantMessage([fauxText("ok")])]);
@@ -414,6 +423,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     const sent: string[] = [];
     const { resolver, faux } = makeFauxResolver();
     const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    mockImplementationGoal(manager);
     const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
     manager.attachHost({ availableAgents: () => ["codex", "codexDesktop", "claude"], listSessions: async () => [
       { agentKind: "codex", runtimeId: "codex:external", sessionId: "external", cwd: repoPath, title: "external", status: "running" },
@@ -429,7 +439,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     };
     await setPreset("readOnly");
     const dispatch = async (title: string, path: string, afterIds: string[] = []) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: path, agentKind: "codex", prompt: title, afterIds,
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: path, agentKind: "codex", prompt: title, afterIds,
         configuration: { permissions: { sandbox: "dangerFullAccess", approvals: "never" } } })]), fauxAssistantMessage([fauxText("ok")])]);
       await manager.open({ prompt: title });
     };
@@ -464,7 +474,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     await manager.open({ prompt: "watch" });
     expect((await manager.read()).items.some(item => item.runtimeId === "codex:external")).toBe(true);
     expect(launches).toHaveLength(4);
-    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement",
       title: "other", repoPath, agentKind: "claude", prompt: "other",
     })]), fauxAssistantMessage([fauxText("ok")])]);
     await manager.open({ prompt: "other" });
@@ -581,6 +591,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     let workerSeq = 0;
 
     const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 40 });
+    mockImplementationGoal(manager);
     manager.attachHost({
       availableAgents: () => ["codex", "claude"],
       dispatchableAgents: () => ["codex", "claude", "agy"],
@@ -619,7 +630,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     // Turn 1: User asks Pi Core foreman -> foreman calls dispatch_worker -> worktree created & worker launched
     faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("dispatch_worker", {
+        fauxToolCall("dispatch_worker", { stage: "implement",
           title: "修复卡片溢出",
           repoPath: repoDir,
           branch: "fix/card-overflow",
@@ -719,6 +730,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     let seq = 0;
 
     const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
+    mockImplementationGoal(manager);
     manager.attachHost({
       availableAgents: () => ["codex", "claude"],
       listSessions: async () => [],
@@ -742,7 +754,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     // 1. Dispatch A and chained B (afterIds=[A]) via Pi Core tools
     faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("dispatch_worker", {
+        fauxToolCall("dispatch_worker", { stage: "implement",
           title: "Step A",
           repoPath: repoDir,
           agentKind: "codex",
@@ -756,7 +768,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
 
     faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("dispatch_worker", {
+        fauxToolCall("dispatch_worker", { stage: "implement",
           title: "Step B",
           repoPath: repoDir,
           agentKind: "claude",
@@ -898,6 +910,7 @@ async function claudeDispatch(localWait = false) {
   await initGitRepo(repoPath);
   const { faux, resolver } = makeFauxResolver();
   const manager = new BotManager(join(root, "state"), { modelResolver: resolver, autoReleaseMs: 0 });
+  mockImplementationGoal(manager);
   const launches: Array<{ id: string; text: string }> = [];
   const sendPrompt = vi.fn(async (input: { promptCommandId?: string; runtimeId: string; text: string }) => {
     const launch = launches[Number(input.runtimeId.split(":")[1]) - 1]!;
@@ -917,7 +930,7 @@ async function claudeDispatch(localWait = false) {
   });
   const dispatch = async (title: string, afterIds: string[]) => {
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath, agentKind: "claude", prompt: title, afterIds })]),
+      fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath, agentKind: "claude", prompt: title, afterIds })]),
       fauxAssistantMessage([fauxText("ok")]),
     ]);
     await manager.open({ prompt: title });
@@ -1092,6 +1105,7 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
     statuses.set(externalWatch.runtimeId, "idle");
 
     const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
+    mockImplementationGoal(manager);
     manager.attachHost({
       availableAgents: () => ["codex"],
       dispatchableAgents: () => ["codex"],
@@ -1137,7 +1151,7 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
       const dispatchSameRepo = async (title: string) => {
         faux.setResponses([
           fauxAssistantMessage([
-            fauxToolCall("dispatch_worker", {
+            fauxToolCall("dispatch_worker", { stage: "implement",
               title,
               repoPath: repoDir,
               inheritCwd: repoDir,
@@ -1231,6 +1245,7 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
     const closedRuntimes: string[] = [];
 
     const manager = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 40 });
+    mockImplementationGoal(manager);
     manager.attachHost({
       availableAgents: () => ["codex"],
       dispatchableAgents: () => ["codex"],
@@ -1255,7 +1270,7 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
       await manager.configure({ projectDirs: [repoDir] });
       faux.setResponses([
         fauxAssistantMessage([
-          fauxToolCall("dispatch_worker", {
+          fauxToolCall("dispatch_worker", { stage: "implement",
             title: "无头回合自动释放",
             repoPath: repoDir,
             inheritCwd: repoDir,

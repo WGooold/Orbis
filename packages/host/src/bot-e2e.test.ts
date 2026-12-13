@@ -774,6 +774,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     await mkdir(cwd);
     const { faux, resolver } = makeFauxResolver();
     const bot = new BotManager(stateDir, { modelResolver: resolver });
+    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
     const attach = vi.spyOn(bot, "attachHost");
     const identity = await loadOrCreateHostIdentity({ dir: stateDir });
     const psk = randomBytes(32);
@@ -846,7 +847,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       values: { model: "model-a", permissions: { sandbox: "workspaceWrite", network: "enabled" } } });
     expect(await phone.waitFor(m => m.requestId === "save")).toMatchObject({ type: "session.configuration.result" });
     const dispatch = async (title: string) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: kind, prompt: title })]),
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: kind, prompt: title })]),
         fauxAssistantMessage([fauxText("ok")])]);
       await bot.open({ prompt: title });
     };
@@ -980,6 +981,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts).toHaveLength(16);
     expect(turns).toHaveLength(11);
     nativeMode = "normal";
+    vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
     await dispatch("review only");
     await vi.waitFor(() => expect(turns).toHaveLength(12));
     expect(starts.at(-1)?.sandbox).toBe("read-only");

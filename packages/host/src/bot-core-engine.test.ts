@@ -193,7 +193,7 @@ describe("ADR-0107 Phase 1 core modules (BotModelResolver, BotHistoryService, Bo
 
     faux.setResponses([
       fauxAssistantMessage([
-        fauxToolCall("dispatch_worker", {
+        fauxToolCall("dispatch_worker", { stage: "implement",
           title: "修复底部安全区",
           repoPath: "/Volumes/WD1TB/Orbis/orbis",
           prompt: "修复 iOS 底部输入区安全边距",

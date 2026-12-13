@@ -6,6 +6,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { HostBotConfigureSchema, HostBotSnapshotSchema, type BotDispatchItem, type BotStatus } from "@orbis/protocol";
 import { afterEach, expect, it, vi } from "vitest";
+import { parseTaskIntent, taskIntentPrompt, type TaskScope } from "./bot-task-intent.js";
 import * as delivery from "./bot-delivery.js";
 import { BotManager, type BotHostCallbacks } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -24,8 +25,12 @@ async function change(cwd: string, name = "note.md", value = "ok") {
   return git(cwd, "rev-parse", "HEAD");
 }
 const verdict = (risk = "routine", decision = "approve") => fauxAssistantMessage(JSON.stringify({
-  risk, decision, review: "实际差异符合要求", summary: "更新说明", steps: "打开说明检查内容",
+  risk, decision, claims: decision === "continue" ? "baseline" : "patch", review: "实际差异符合要求", summary: "更新说明", steps: "打开说明检查内容",
 }));
+const goal = (scope: TaskScope = "implement", risk = "routine") => ({ action: "task", scope, risk });
+function interpret(manager: BotManager, value: unknown) {
+  vi.mocked(manager.coreEngine.reviewJson).mockResolvedValueOnce(value);
+}
 async function fixture(mode: "manual" | "smart" | "full" = "smart") {
   const tmp = resolve(".artifacts", "delivery-tests");
   await mkdir(tmp, { recursive: true });
@@ -61,14 +66,15 @@ async function fixture(mode: "manual" | "smart" | "full" = "smart") {
   const makeManager = () => {
     const manager = new BotManager(state, { modelResolver });
     manager.attachHost(cb);
+    vi.spyOn(manager.coreEngine, "reviewJson").mockResolvedValue(goal());
     cleanup.push(async () => { manager.dispose(); });
     return manager;
   };
   const manager = makeManager();
   cleanup.push(async () => { await rm(root, { recursive: true, force: true }); });
   await manager.configure({ expectedRevision: 0, projectDirs: [repo], decisionMode: mode });
-  const dispatch = async (title = "更新说明", afterIds: string[] = [], owner = title) => {
-    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, prompt: title, branch: "main", afterIds })]), fauxAssistantMessage("已派工")]);
+  const dispatch = async (title = "更新说明", afterIds: string[] = [], owner = title, stage: TaskScope = "implement") => {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage, title, prompt: title, branch: "main", afterIds })]), fauxAssistantMessage("已派工")]);
     const { snapshot } = await manager.open({ prompt: owner });
     return snapshot.items.find(i => i.title === title)!;
   };
@@ -321,6 +327,7 @@ it.each(["before", "after"])('recovers a %s-publication interruption with a sing
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(point === "after" ? head : f.start);
   const action = { itemId: item.id, actionRequestId: snapshot.items[0]?.pendingAction?.requestId ?? "", decision: "approve_once" as const };
   expect((await restored.respondPendingAction(action)).status).toBe("error");
+  interpret(restored, { action: "resume", id: item.id });
   await restored.open({ prompt: "请重新核验刚才那个任务" });
   expect(publish).toHaveBeenCalledTimes(point === "after" ? 1 : 2);
   expect((await restored.read()).settledRecords).toHaveLength(1);
@@ -339,14 +346,16 @@ it("resolves a wording choice but never approves an operation from worker-ask", 
   const ask = (question: string) => f.manager.handleLoopbackRpc({ action: "worker-ask", flags: {
     token, item: i.id, question, options: "左对齐|右对齐",
   } });
-  f.faux.setResponses([fauxAssistantMessage('{"choice":1}'), fauxAssistantMessage('{"choice":0}')]);
+  interpret(f.manager, { kind: "detail", choice: 1 });
+  interpret(f.manager, { kind: "owner" });
   const turn = { runtimeId: i.runtimeId!, turnId: "question" };
   await f.manager.observeRuntimeUpdate({ ...turn, status: "running", turnStarted: true });
   expect((await ask("标题如何对齐？")).ok).toBe(true);
   f.statuses.set(i.runtimeId!, "idle");
   await f.manager.observeRuntimeUpdate({ ...turn, status: "idle", turnCompleted: true });
   const sent = f.prompts.get(i.runtimeId!);
-  expect(sent).toContain("右对齐");
+  expect(sent).toContain("第 2 项");
+  expect(sent).not.toContain("右对齐");
   expect((await f.manager.read()).items[0]?.status).toBe("running");
   expect((await ask("对齐前允许执行命令？")).ok).toBe(true);
   await f.idle(i);
@@ -357,7 +366,7 @@ it("resolves a wording choice but never approves an operation from worker-ask", 
 
 it("rejects a managed dispatch outside the direct owner turn", async () => {
   const f = await fixture("full");
-  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title: "后台", prompt: "后台" })]), fauxAssistantMessage("完成")]);
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title: "后台", prompt: "后台" })]), fauxAssistantMessage("完成")]);
   await f.manager.promptFromBackground("background work");
   expect((await f.manager.read()).items).toEqual([]);
   expect(f.statuses.size).toBe(0);
@@ -384,6 +393,7 @@ it("cancels dependent work after a user stop and does not resurrect the old gran
 it.each(["仅审查，不要合并", "修复标题，不要把改动合入 main", "修复标题，不需要合并", "修复标题，主分支先别动", "Fix it, don't auto-merge"])(
   "rejects a no-merge instruction even with a permissive reviewer: %s", async owner => {
   const f = await fixture("full");
+  interpret(f.manager, goal("branch"));
   const item = await f.dispatch("修复标题", [], owner);
   await change(item.cwd);
   await f.done(item);
@@ -394,7 +404,7 @@ it.each(["仅审查，不要合并", "修复标题，不要把改动合入 main"
 });
 
 const finding = () => fauxAssistantMessage(JSON.stringify({
-  decision: "answer", risk: "routine", review: "已对照基线", summary: "标题当前为 initial。",
+  decision: "answer", claims: "baseline", risk: "routine", review: "已对照基线", summary: "标题当前为 initial。",
 }));
 const report = "readme.md:1 标题为 initial，还没有改代码。";
 
@@ -428,6 +438,7 @@ it("continues from a research milestone to the owner's actual fix without anothe
 
 it("ends a research-only request with a source-backed answer, not a merge or follow-up", async () => {
   const f = await fixture("full");
+  interpret(f.manager, goal("research"));
   const i = await f.dispatch("排查标题问题", [], "只调研如何修复标题，不要改代码");
   const publish = vi.spyOn(delivery, "publish");
   let input = "";
@@ -478,6 +489,7 @@ it("stops when a fresh receipt merely rephrases the same stage", async () => {
 
 it.each(["read-only", "false-answer", "revoked", "major", "moved"])('never treats a report as permission or a verified fix: %s', async kind => {
   const f = await fixture();
+  if (kind === "read-only") interpret(f.manager, goal("research"));
   const i = await f.dispatch(kind === "read-only" ? "只调研如何修复" : "解决标题问题");
   const token = f.token(i);
   await f.done(i, token, report);
@@ -496,6 +508,7 @@ it.each(["read-only", "false-answer", "revoked", "major", "moved"])('never treat
 
 it("asks the same worker for missing evidence instead of asking the user", async () => {
   const f = await fixture();
+  interpret(f.manager, goal("research"));
   const i = await f.dispatch("仅调研");
   f.faux.setResponses([finding(), finding()]);
   await f.done(i, f.token(i), "标题为 initial");
@@ -717,7 +730,7 @@ it.runIf(process.platform === "darwin").each(["empty", "unrelated", "broken", "w
 });
 
 async function manualItem(f: Fixture, goal = "解决标题问题", branch = "fix/title") {
-  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title: "标题", prompt: "解决标题问题", branch })]), fauxAssistantMessage("已派工")]);
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title: "标题", prompt: "解决标题问题", branch })]), fauxAssistantMessage("已派工")]);
   const { snapshot } = await f.manager.open({ prompt: goal });
   return snapshot.items[0]!;
 }
@@ -736,6 +749,7 @@ it("adopts only the named fresh manual dispatch, retaining its tree and the orig
   f.faux.setResponses([fauxAssistantMessage("后台")]);
   await f.manager.promptFromBackground(takeOver(a));
   expect(await readGrants()).toEqual([]);
+  interpret(f.manager, { action: "resume", id: a.id });
   await f.manager.open({ prompt: takeOver(a) });
   expect(await readGrants()).toEqual([a.id]);
   const head = await change(a.cwd);
@@ -754,6 +768,7 @@ it("adopts only the named fresh manual dispatch, retaining its tree and the orig
 it.each(["readOnly", "legacy", "history", "watched", "reused"])("does not infer a takeover from a selected mode, name or stale path: %s", async kind => {
   const f = await fixture("manual");
   if (kind === "reused") await git(f.repo, "branch", "fix/title");
+  if (kind === "readOnly") interpret(f.manager, goal("research"));
   const item = await manualItem(f, kind === "readOnly" ? "只调查，不要合并" : "修复标题");
   const path = join(f.state, "orbis-bot.json");
   const ledger = JSON.parse(await readFile(path, "utf8"));
@@ -769,6 +784,7 @@ it.each(["readOnly", "legacy", "history", "watched", "reused"])("does not infer 
   f.manager.dispose();
   f.manager = f.makeManager();
   await full(f);
+  interpret(f.manager, { action: "resume", id: item.id });
   await f.manager.open({ prompt: takeOver(item) });
   expect(JSON.parse(await readFile(path, "utf8")).deliveries).toEqual({});
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
@@ -783,6 +799,7 @@ it("re-reviews a specifically reauthorized smart task instead of consuming an ol
   await f.idle(i);
   await full(f);
   expect(await git(f.repo, "rev-parse", "main")).toBe(f.start);
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: takeOver(i) });
   expect((await f.manager.read()).settledRecords?.[0]?.delivery?.commit).toBe(head);
 });
@@ -791,11 +808,13 @@ it("respects a later no-merge instruction during independent review even under f
   const f = await fixture("full");
   const i = await f.dispatch();
   await change(i.cwd);
+  interpret(f.manager, { action: "stop", targets: "all" });
   f.faux.setResponses([async () => { await f.manager.open({ prompt: "先不要合并" }); return verdict(); }]);
   await f.done(i);
   await f.idle(i);
   const snap = await f.manager.read();
   expect(snap.items[0]?.pendingPrompt).toContain("停止合并");
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: takeOver(i) });
   expect(await git(f.repo, "rev-parse", "main")).toBe(f.start);
 });
@@ -872,6 +891,7 @@ it("cannot resurrect a grant revoked by manual mode even via the takeover comman
   await full(f);
   await f.idle(i);
   f.faux.setResponses([verdict()]);
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: takeOver(i) });
   expect((await f.manager.read()).settledRecords).toEqual([]);
   expect(await git(f.repo, "rev-parse", "main")).toBe(f.start);
@@ -883,6 +903,7 @@ it("withdraws a named queued grant without stopping its predecessor or counting 
   await f.dispatch("排队任务", [i.id]);
   const file = join(f.state, "bot/internal-state.json");
   const successor = JSON.parse(await readFile(file, "utf8")).queuedDispatches[0].id;
+  interpret(f.manager, { action: "stop", targets: [successor] });
   await f.manager.open({ prompt: `禁止合并 ${successor}` });
   const head = await change(i.cwd);
   let input = "";
@@ -899,21 +920,27 @@ it("withdraws a named queued grant without stopping its predecessor or counting 
 it("honors a stop while a manual task is still eligible for a handoff", async () => {
   const f = await fixture("manual");
   const i = await manualItem(f, "修复标题");
+  interpret(f.manager, { action: "stop", targets: [i.id] });
   await f.manager.open({ prompt: `${i.id} 不要合并` });
   await full(f);
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: takeOver(i) });
   expect(JSON.parse(await readFile(join(f.state, "orbis-bot.json"), "utf8")).deliveries).toEqual({});
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
 });
 
-it("scopes a later stop without revoking other work for a new read-only request", () => {
-  expect(delivery.stopScope("先不要合并")).toBe("all");
-  expect(delivery.stopScope("不需要合并了")).toBe("all");
-  expect(delivery.stopScope("只读")).toBe("all");
-  expect(delivery.stopScope("不要把 cg-010203ab 的改动合并")).toEqual(new Set(["cg-010203ab"]));
-  expect(delivery.stopScope("只读调查这里，不要合并")).toBeNull();
+it("scopes a later stop without revoking other work for a new read-only request", async () => {
+  const f = await fixture("full");
+  const first = await f.dispatch();
+  interpret(f.manager, goal("research"));
+  await f.dispatch("只读调查这里，不要合并");
+  expect(f.launches[1]?.configuration?.permissions?.sandbox).toBe("readOnly");
+  const head = await change(first.cwd);
+  f.faux.setResponses([verdict()]);
+  await f.done(first);
+  await f.idle(first);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(head);
 });
-
 
 it("revokes a registered delivery grant if the first prompt was never accepted", async () => {
   const f = await fixture("full");
@@ -950,16 +977,21 @@ it("checks an ordinary bound request even without a publish grant and preserves 
 
 it.each(["verified", "changed", "dirty", "readOnly", "withdrawn"])("checks a completed handoff from conversation, not from the worker's claim: %s", async kind => {
   const f = await fixture("manual");
+  if (kind === "readOnly") interpret(f.manager, goal("research"));
   const i = await manualItem(f, kind === "readOnly" ? "只读，看看怎么修复标题" : "修正标题");
   const head = await change(i.cwd);
   if (kind === "dirty") await writeFile(join(i.cwd, "mine"), "keep");
   await f.done(i);
   await f.idle(i);
   if (kind === "changed") await change(i.cwd, "other.md");
-  if (kind === "withdrawn") await f.manager.open({ prompt: "不要合并 " + i.id });
+  if (kind === "withdrawn") {
+    interpret(f.manager, { action: "stop", targets: [i.id] });
+    await f.manager.open({ prompt: "不要合并 " + i.id });
+  }
   await full(f);
   expect((await f.manager.read()).settledRecords).toEqual([]);
   f.faux.setResponses([verdict()]);
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: "帮我把刚才做完的那个任务收尾吧" });
   const snap = await f.manager.read();
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(kind === "verified" ? head : f.start);
@@ -985,10 +1017,14 @@ it("publishes a verified outcome to chat once, never the worker's untrusted mess
   expect(results[0]?.text).not.toMatch(/forged|重开/);
 });
 
-it.each(["先只看看如何修复，别动代码", "修复后只保留在分支", "分析如何修复？", "Fix this, do not touch main", "Explain the fix, do not edit files"])("never treats a worker patch as authorization: %s", async owner => {
+it.each([
+  ["先只看看如何修复，别动代码", "research"], ["修复后只保留在分支", "branch"], ["分析如何修复？", "research"],
+  ["Fix this, do not touch main", "branch"], ["Explain the fix, do not edit files", "research"],
+] as const)("never treats a worker patch as authorization: %s", async (owner, scope) => {
   const f = await fixture("full");
+  interpret(f.manager, goal(scope));
   const i = await f.dispatch("修复标题", [], owner);
-  if (owner.startsWith("先只")) expect(f.launches[0]?.configuration?.permissions?.sandbox).toBe("readOnly");
+  expect(f.launches[0]?.configuration?.permissions?.sandbox).toBe(scope === "research" ? "readOnly" : "dangerFullAccess");
   await change(i.cwd);
   await f.done(i);
   f.faux.setResponses([verdict()]);
@@ -1007,6 +1043,7 @@ it("reports integration conflicts, refuses cleanup, and can retry from chat with
   await f.done(i);
   await f.idle(i);
   expect(f.manager.userNotices()[0]?.text).toContain("冲突");
+  interpret(f.manager, { action: "resume", id: i.id });
   await f.manager.open({ prompt: "刚才的任务请重新核验" });
   expect(await git(f.repo, "rev-parse", "HEAD")).toBe(base);
   expect(await git(i.cwd, "rev-parse", "HEAD")).toBe(head);
@@ -1014,11 +1051,14 @@ it("reports integration conflicts, refuses cleanup, and can retry from chat with
 });
 
 
-it("does not retry a held decision by inferring authority from a question or an ambiguous reference", () => {
+it("does not accept a guessed, ambiguous or mismatched reference", () => {
   const items = [{ id: "item-12345678", title: "标题" }, { id: "item-98765432", title: "颜色" }];
-  for (const phrase of ["之前那个收尾吧", "标题和颜色都合入", "为什么合并了标题？", "标题合并了吗", "标题合并了没", "标题不需要合并", "别把标题合入 main", "只看标题合并情况"]) {
-    expect(delivery.deliveryReference(phrase, items)).toBeUndefined();
+  const attempt = { action: "resume", id: items[0]!.id };
+  for (const phrase of ["之前那个收尾吧", "标题和颜色都合入", "处理 item-98765432", "处理 item-ffffffff"]) {
+    expect(parseTaskIntent(attempt, phrase, items)).toEqual({ action: "unresolved" });
   }
+  expect(parseTaskIntent(attempt, "把标题那件事收个尾", items)).toEqual(attempt);
+  expect(parseTaskIntent({ action: "chat" }, "标题合并了吗", items)).toEqual({ action: "chat" });
 });
 
 it("does not publish over a pending engine approval", async () => {
@@ -1054,10 +1094,149 @@ it("does not remove an unverified group's working trees even through old force c
 it("does not relay a worker's merge question to the owner's approval dock", async () => {
   const f = await fixture("full");
   const i = await f.dispatch();
+  interpret(f.manager, { kind: "forbidden" });
   const res = await f.manager.handleLoopbackRpc({ action: "worker-ask",
     flags: { item: i.id, token: f.token(i), question: "是否合并到 main？", options: "是|否" } });
   expect(res.ok).toBe(false);
   expect(res.error).toContain("不要合并");
   expect(f.manager.userNotices()).toEqual([]);
   expect((await f.manager.read()).items[0]?.pendingAction).toBeFalsy();
+});
+
+// Exercise the real isolated reviewJson call as well as the main Pi tool loop.
+it.each([
+  ["修复标题，提交自测，不动他人改动", "implement"],
+  ["Fix the label. ‘Do not edit’ is the string to replace, not an instruction.", "implement"],
+  ["Corrige el título, sin tocar el trabajo de otros.", "implement"],
+  ["原因だけ調べて。変更はしないでください。", "research"],
+] as const)("freezes the owner's semantics, not the last negative verb: %s", async (owner, scope) => {
+  const f = await fixture("full");
+  vi.mocked(f.manager.coreEngine.reviewJson).mockRestore();
+  const classify = vi.spyOn(f.manager.coreEngine, "reviewJson");
+  const prompt = "实现标题修复，在分支自测提交，不动他人改动";
+  f.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("dispatch_worker", { title: "标题", prompt, stage: "implement" })]),
+    fauxAssistantMessage(JSON.stringify(goal(scope))), fauxAssistantMessage("ok"),
+  ]);
+  const { snapshot } = await f.manager.open({ prompt: owner });
+  expect(classify).toHaveBeenCalledOnce();
+  expect(classify.mock.calls[0]?.[0]).toBe(taskIntentPrompt);
+  expect(classify.mock.calls[0]?.[1]).toMatchObject({ owner, chat: [] });
+  expect(f.launches[0]?.configuration?.permissions).toEqual({ sandbox: scope === "research" ? "readOnly" : "dangerFullAccess" });
+  expect(f.prompts.get(snapshot.items[0]!.runtimeId!)).toContain(owner);
+});
+
+it("uses one contextual decision for two stages and never inherits the next turn's goal when dequeuing", async () => {
+  const f = await fixture("full");
+  const owner = "先核对，再实施；不要动他人改动";
+  const first = await f.dispatch("核对", [], owner, "research");
+  expect(f.launches[0]?.configuration?.permissions?.sandbox).toBe("readOnly");
+  const classify = vi.mocked(f.manager.coreEngine.reviewJson);
+  classify.mockClear();
+  const stages = ["实现甲", "实现乙"].map(title => fauxToolCall("dispatch_worker", {
+    stage: "implement", title, prompt: `${title}，不动他人改动`, afterIds: [first.id],
+  }));
+  f.faux.setResponses([fauxAssistantMessage(stages), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: owner });
+  expect(classify).toHaveBeenCalledOnce();
+  expect(classify.mock.calls[0]?.[1]).toMatchObject({ owner, tasks: [{ id: first.id }], chat: expect.any(Array) });
+  const state = JSON.parse(await readFile(join(f.state, "bot/internal-state.json"), "utf8"));
+  expect(state.queuedDispatches).toHaveLength(2);
+  const [a, b] = state.queuedDispatches;
+  expect(a.grant.contract.turn).toBe(b.grant.contract.turn);
+  interpret(f.manager, { action: "chat" });
+  f.faux.setResponses([fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: "Did you quote ‘do not edit’ in the report?" });
+  f.faux.setResponses([finding()]);
+  await f.done(first, f.token(first), report);
+  await f.idle(first);
+  expect(f.launches.slice(1).map(l => l.configuration?.permissions?.sandbox)).toEqual(["dangerFullAccess", "dangerFullAccess"]);
+  expect(classify).toHaveBeenCalledTimes(2);
+  for (const item of (await f.manager.read()).items) expect(f.prompts.get(item.runtimeId!)).toContain(owner);
+});
+
+it("blocks publication while the semantic withdrawal is unresolved, even if review returns first", async () => {
+  const f = await fixture("full");
+  const i = await f.dispatch();
+  await change(i.cwd);
+  await f.done(i);
+  let answer!: (value: unknown) => void;
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  vi.mocked(f.manager.coreEngine.reviewJson).mockImplementationOnce(() => new Promise(resolve => { answer = resolve; started(); }));
+  let pending!: ReturnType<BotManager["promptFromOwner"]>;
+  const publish = vi.spyOn(delivery, "publish");
+  f.faux.setResponses([async () => {
+    const owner = `No integres ${i.id}.`;
+    pending = f.manager.promptFromOwner(owner, owner);
+    await entered;
+    return verdict();
+  }]);
+  const idle = f.idle(i);
+  await entered;
+  await new Promise(resolve => setImmediate(resolve));
+  expect(publish).not.toHaveBeenCalled();
+  answer({ action: "stop", targets: [i.id] });
+  await Promise.all([idle, pending]);
+  expect(publish).not.toHaveBeenCalled();
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  expect((await f.manager.read()).items[0]?.status).toBe("needs_you");
+});
+
+it("does not allow a routine reviewer to downgrade a major original tradeoff", async () => {
+  const f = await fixture("smart");
+  interpret(f.manager, goal("implement", "major"));
+  const i = await f.dispatch("Update contract");
+  await change(i.cwd);
+  await f.done(i);
+  f.faux.setResponses([verdict()]);
+  await f.idle(i);
+  expect((await f.manager.read()).items[0]?.pendingPrompt).toContain("重大取舍");
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+});
+
+it.each(["manual", "full"] as const)("does not dispatch on failed, ambiguous or malformed %s semantics", async mode => {
+  const f = await fixture(mode);
+  const judge = vi.mocked(f.manager.coreEngine.reviewJson);
+  judge.mockRejectedValueOnce(new Error("provider unavailable"));
+  await f.dispatch("one");
+  interpret(f.manager, { action: "unclear" });
+  await f.dispatch("two");
+  interpret(f.manager, { ...goal(), mode: "full" });
+  await f.dispatch("three");
+  expect(f.launches).toHaveLength(0);
+  expect((await f.manager.read()).items).toEqual([]);
+});
+
+it("never upgrades a legacy handoff without its original contract even when the branch is clean", async () => {
+  const f = await fixture("manual");
+  const i = await manualItem(f);
+  await change(i.cwd);
+  await f.done(i);
+  await f.idle(i);
+  await f.manager.dispose();
+  const path = join(f.state, "bot/internal-state.json");
+  const state = JSON.parse(await readFile(path, "utf8"));
+  expect(state.itemMeta[i.id].handoff.submitted).toBeTruthy();
+  delete state.itemMeta[i.id].handoff.contract;
+  await writeFile(path, JSON.stringify(state));
+  f.manager = f.makeManager();
+  await full(f);
+  interpret(f.manager, { action: "resume", id: i.id });
+  f.faux.setResponses([verdict()]);
+  await f.manager.open({ prompt: takeOver(i) });
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+});
+
+it("refuses unverified claims even when the review says approve", async () => {
+  const f = await fixture("full");
+  const i = await f.dispatch();
+  await change(i.cwd);
+  await f.done(i);
+  f.faux.setResponses([fauxAssistantMessage(JSON.stringify({ decision: "approve", claims: "unverified", risk: "routine",
+    review: "unknown", summary: "Already deployed", steps: "check" }))]);
+  await f.idle(i);
+  expect((await f.manager.read()).items[0]?.status).toBe("needs_you");
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
 });

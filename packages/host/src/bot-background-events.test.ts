@@ -395,6 +395,7 @@ describe("worker edge debounce", () => {
       await new Promise(resolve => setImmediate(resolve));
       return true;
     };
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
     f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("已送达")]);
     await f.manager.open({ prompt: "继续检查" });
     expect(stored).toBe(true);
@@ -408,6 +409,7 @@ describe("worker edge debounce", () => {
   it("does not revoke the current receipt when a follow-up cannot be sent", async () => {
     const f = await fixture();
     f.send.mockResolvedValue(false);
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
     f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("未送达")]);
     await f.manager.open({ prompt: "继续检查" });
     expect(f.send).toHaveBeenCalledOnce();

@@ -32,11 +32,15 @@ import {
   type HostBotSnapshot,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
+import {
+  limitStage, parseTaskIntent, questionDecision, questionPrompt, taskIntentPrompt, validContract,
+  type TaskContract, type TaskIntent, type TaskScope, type TaskTarget,
+} from "./bot-task-intent.js";
 import { isCodexKind } from "./codex-history-catalog.js";
 import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
 import {
-  alreadyPublished, assertWorkspace, captureManualWorkspace, chooseDetail, createWorkspace, evaluateDelivery, publish, removeOwnedWorkspace, Rework,
-  deliveryReference, inspectRetainedWorkspace, readOnlyIntent, reviewOnly, stopScope, submissionTree, verifyPublished, withRepository, type Delivery, type Grant, type Workspace,
+  alreadyPublished, assertWorkspace, captureManualWorkspace, createWorkspace, evaluateDelivery, publish, removeOwnedWorkspace, Rework,
+  inspectRetainedWorkspace, submissionTree, verifyPublished, withRepository, type Delivery, type Grant, type Workspace,
 } from "./bot-delivery.js";
 import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
 import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
@@ -196,7 +200,8 @@ type PersistedBotLedger = {
 
 type PersistedItemMeta = {
   result?: string;
-  handoff?: Workspace & { requirement: string; submitted?: string };
+  contract?: TaskContract;
+  handoff?: Workspace & { requirement: string; contract?: TaskContract; submitted?: string };
   workerToken: string;
   turnId?: string;
   previousTurns?: string[];
@@ -213,7 +218,7 @@ type PersistedItemMeta = {
   awaitingTurnStart?: boolean;
   claudePrompt?: ClaudeWorkerPrompt;
   reportedOutcome?: "succeeded" | "failed";
-  activeQuestion?: { question: string; options?: string[] };
+  activeQuestion?: { question: string; options?: string[]; choice?: number };
   autoReleaseAt?: number;
 };
 
@@ -231,6 +236,8 @@ function workerDisplayText(text: string, meta: PersistedItemMeta): string {
 
 export type QueuedDispatchSpec = {
   launchStarted?: boolean;
+  contract?: TaskContract;
+  withdrawn?: boolean;
   grant?: Grant;
   readOnly?: boolean;
   id: string;
@@ -467,8 +474,12 @@ export class BotManager {
   #disposed = false;
   #lastOwnerPrompt: string | undefined;
   #conversation = 0;
+  // Enter synchronously, before even loading the ledger. Publication guards
+  // cannot race past a potential revocation while the foreman is thinking.
+  readonly #pendingIntent = new Set<Promise<void>>();
   readonly #ownerTurn = new AsyncLocalStorage<{
     text: string; epoch: string; at: number; conversation: number; proposal?: Suggestion; intent?: Promise<unknown>;
+    task: () => Promise<TaskIntent>; turn: string;
   }>();
   #cascade: Promise<unknown> = Promise.resolve();
   readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1072,58 +1083,96 @@ export class BotManager {
     });
   }
 
+  async #taskContract(ledger: PersistedBotLedger): Promise<TaskContract> {
+    const owner = this.#ownerTurn.getStore();
+    const goal = await owner?.task();
+    await this.#ledgerTail;
+    if (!owner || goal?.action !== "task" || owner.conversation !== this.#conversation ||
+        owner.epoch !== ledger.decisionEpoch || this.#pendingIntent.size || !ledger.enabled || this.#disposed) {
+      throw new BotError("本轮没有明确、有效的用户任务契约，请澄清目标和范围");
+    }
+    return Object.freeze({ turn: owner.turn, requirement: owner.text, scope: goal.scope, risk: goal.risk });
+  }
+
+  async #withdraw(ledger: PersistedBotLedger, internal: PersistedBotInternalState, targets: "all" | string[]) {
+    const matches = (id: string) => targets === "all" || targets.includes(id);
+    if (targets === "all" && ledger.decisionMode !== "manual") ledger.decisionEpoch = randomUUID();
+    // Invalidate every affected capability before the first notification/await.
+    const stopped = ledger.items.filter(i => matches(i.id) && ledger.deliveries[i.id] && ledger.deliveries[i.id]!.phase !== "stopped");
+    for (const item of stopped) ledger.deliveries[item.id]!.withdrawn = true;
+    for (const q of internal.queuedDispatches) {
+      if (!matches(q.id)) continue;
+      q.withdrawn = true;
+      if (q.grant) q.grant.withdrawn = true;
+    }
+    for (const [id, meta] of Object.entries(internal.itemMeta)) if (matches(id)) delete meta.handoff;
+    for (const item of stopped) await this.#pauseDelivery(ledger, item, ledger.deliveries[item.id]!, "已按用户要求停止合并，保留工作树");
+    await this.#saveInternalState(internal);
+    await this.#checkpoint(ledger);
+  }
+
   async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>) {
     const conversation = ++this.#conversation;
     const at = Date.now();
-    const ledger = await this.#loadLedger();
-    const proposal = await this.#takeSuggestion(ledger, at);
-    // An unqualified stop revokes this generation, including launches still
-    // awaiting a runtime ID. A named stop must not affect unrelated work.
-    const ids = stopScope(text);
-    if (ids) {
-      const all = ids === "all";
-      let changed = all && ledger.decisionMode !== "manual";
-      if (changed) ledger.decisionEpoch = randomUUID();
-      for (const item of ledger.items) {
-        const d = ledger.deliveries[item.id];
-        if (d && d.phase !== "stopped" && (all || ids.has(item.id))) {
-          d.withdrawn = true;
-          await this.#pauseDelivery(ledger, item, d, "已按用户要求停止合并，保留工作树");
-          changed = true;
-        }
-      }
-      const internal = await this.#loadInternalState();
-      for (const q of internal.queuedDispatches) {
-        if (q.grant && (all || ids.has(q.id))) {
-          q.grant.withdrawn = true;
-          changed = true;
-        }
-      }
-      for (const [id, meta] of Object.entries(internal.itemMeta)) {
-        if (meta.handoff && (all || ids.has(id))) {
-          delete meta.handoff;
-          changed = true;
-        }
-      }
-      if (changed) {
-        await this.#saveInternalState(internal);
-        await this.#checkpoint(ledger);
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const earlier = [...this.#pendingIntent];
+    this.#pendingIntent.add(barrier);
+    const finish = () => { this.#pendingIntent.delete(barrier); release(); };
+    try {
+      const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+      const proposal = await this.#takeSuggestion(ledger, at);
+      const epoch = ledger.decisionEpoch;
+      const tasks: TaskTarget[] = [
+        ...ledger.items.filter(i => i.origin !== "watched" && (!i.pipelineGroupId || i.pipelineGroupId === i.id) && this.#canManageItem(ledger, i))
+          .map(({ id, title }) => ({ id, title })),
+        ...internal.queuedDispatches.map(({ id, title }) => ({ id, title, queued: true })),
+      ];
+      // Snapshot context BEFORE this turn can add tool output. One decision per
+      // direct owner turn, lazy unless an outstanding capability can be revoked.
+      const chat = (await this.#coreEngine.readPersistedTranscript()).slice(-6).map(m => ({ role: m.role, text: m.text.slice(-480) }));
+      let decision: Promise<TaskIntent> | undefined;
+      const task = () => decision ??= this.#background.run(signal => {
+        if (!text.trim() || text.length > 16_384) return Promise.resolve(undefined);
+        return this.#coreEngine.reviewJson(taskIntentPrompt, { owner: text, chat, tasks }, signal);
+      }, this.#backgroundTimeoutMs).then(value => parseTaskIntent(value, text, tasks));
+      const active = this.#launchSlots || internal.queuedDispatches.length ||
+        tasks.some(t => ledger.deliveries[t.id] || internal.itemMeta[t.id]?.handoff);
+      const action = active ? await task() : undefined;
+      if (action?.action === "stop") {
+        await this.#withdraw(ledger, internal, action.targets);
         return { ok: true, outcome: "completed" as const, text: "已撤回对应任务的托管授权，保留现场；不会回滚已合入的提交。" };
       }
-    }
-    // Resolve references only in the current human turn. A reference is never
-    // a grant. An ambiguous target stays in conversation and changes nothing.
-    const followUp = deliveryReference(text, ledger.items.filter(i =>
-      i.origin !== "watched" && (!i.pipelineGroupId || i.pipelineGroupId === i.id) && this.#canManageItem(ledger, i)));
-    if (followUp) {
-      const previous = ledger.notices?.at(-1);
-      const message = await this.#takeOver(ledger, followUp);
-      // An inline retry can already have produced the visible result notice.
-      const latest = ledger.notices?.at(-1);
-      const notified = this.#callbacks?.publishBotNotice && latest !== previous && latest?.subject === followUp;
-      return { ok: true, outcome: "completed" as const, text: notified ? "" : message };
-    }
-    return this.#ownerTurn.run({ text, epoch: ledger.decisionEpoch, conversation, at, ...(proposal ? { proposal } : {}) }, () => this.#coreEngine.prompt(...args));
+      await Promise.all(earlier);
+      if (conversation !== this.#conversation || epoch !== ledger.decisionEpoch || this.#disposed) {
+        return { ok: false, outcome: "aborted" as const, text: "" };
+      }
+      if (action?.action === "unresolved") {
+        return { ok: true, outcome: "completed" as const, text: "无法唯一定位原任务，请提供准确任务编号。" };
+      }
+      if (action?.action === "unclear") {
+        // No guessed target, no new grant. Hold active publication on an
+        // unresolved possible stop, without silently revoking unrelated tasks.
+        for (const item of ledger.items) {
+          const d = ledger.deliveries[item.id];
+          if (d && !d.withdrawn && d.phase !== "stopped" && d.phase !== "blocked") {
+            await this.#pauseDelivery(ledger, item, d, "无法确认本轮任务范围，暂停托管，请核实");
+          }
+        }
+        await this.#checkpoint(ledger);
+        return { ok: true, outcome: "completed" as const, text: "未能确认任务目标或范围，请说明要处理的任务编号和限制。" };
+      }
+      finish();
+      if (action?.action === "resume") {
+        const previous = ledger.notices?.at(-1);
+        const message = await this.#takeOver(ledger, action.id, conversation, epoch);
+        const latest = ledger.notices?.at(-1);
+        const notified = this.#callbacks?.publishBotNotice && latest !== previous && latest?.subject === action.id;
+        return { ok: true, outcome: "completed" as const, text: notified ? "" : message };
+      }
+      return this.#ownerTurn.run({ text, epoch, conversation, at, task, turn: randomUUID(), ...(proposal ? { proposal } : {}) },
+        () => this.#coreEngine.prompt(...args));
+    } finally { finish(); }
   }
 
   async drainPendingNotices(): Promise<void> {
@@ -1565,7 +1614,15 @@ export class BotManager {
           ? (raw.settledRecords as BotSettledRecord[]).slice(-64)
           : [],
         collabGroups: Array.isArray(raw.collabGroups)
-          ? raw.collabGroups as PersistedCollabGroupRecord[]
+          ? (raw.collabGroups as PersistedCollabGroupRecord[]).map(record => {
+              // Older drafts never recorded the owner's restrictions. Do not
+              // turn an old implementation label into a full-access request.
+              if (record.group.status !== "cancelled" && !validContract(record.contract)) {
+                delete record.contract;
+                for (const node of record.group.nodes) node.readOnly = true;
+              }
+              return record;
+            })
           : [],
       };
       if (needsMigrationSave) {
@@ -1772,6 +1829,7 @@ export class BotManager {
             itemMeta[k] = {
               workerToken: v.workerToken,
               ...(typeof v.result === "string" ? { result: v.result.slice(0, 256) } : {}),
+              ...(validContract(v.contract) ? { contract: v.contract } : {}),
               ...(v.handoff?.manualTree === true ? { handoff: v.handoff } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
               ...(v.inferredIdle ? { inferredIdle: true } : {}),
@@ -2238,7 +2296,10 @@ export class BotManager {
 
       // Dock replies already run in this queue. A direct follow-up must use it too:
       // the worker can report before the Host returns from sending the prompt.
-      sendToWorker: (args) => this.#serialize(() => this.#sendToWorkerFromTool(args)),
+      sendToWorker: async (args) => {
+        const goal = await this.#taskContract(await this.#loadLedger());
+        return this.#serialize(() => this.#sendToWorkerFromTool(args, goal));
+      },
 
       stopWorker: async ({ itemId }) => {
         const res = await this.handleControl({ action: "stop_worker", itemId });
@@ -2259,6 +2320,7 @@ export class BotManager {
       },
 
       orchestrateCollaboration: async (args) => {
+        if (!this.#ownerTurn.getStore()) throw new BotError("协作仅支持本轮用户派单");
         const res = await this.orchestrateCollaboration({
           title: args.title,
           mode: args.mode ?? "graph",
@@ -2277,6 +2339,7 @@ export class BotManager {
       },
 
       addCollabNode: async ({ groupId, ...n }) => {
+        if (!this.#ownerTurn.getStore()) throw new BotError("追加节点仅支持本轮用户派单");
         const res = await this.addCollabNode(groupId, collabNodeFromTool(n));
         return { nodeId: res.node.nodeId, launched: res.launched };
       },
@@ -2564,6 +2627,7 @@ export class BotManager {
   }
 
   async #dispatchWorkerFromTool(args: {
+    stage: TaskScope;
     title: string;
     repoPath?: string;
     prompt: string;
@@ -2576,6 +2640,9 @@ export class BotManager {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    if (!["research", "branch", "implement"].includes(args.stage)) throw new BotError("请明确派工阶段");
+    const contract = limitStage(await this.#taskContract(ledger), args.stage);
+    const conversation = this.#ownerTurn.getStore()!.conversation;
     const afterIds = args.afterIds ? [...new Set(args.afterIds.map((s) => s.trim()).filter(Boolean))] : [];
     const byItemId = new Map(ledger.items.map((i) => [i.id, i]));
     const byQueuedId = new Map(internal.queuedDispatches.map((q) => [q.id, q]));
@@ -2598,6 +2665,7 @@ export class BotManager {
     const repoPath = resolvedRepo.repoPath;
     await this.#ledgerTail;
     this.#requireProjectScope(ledger, repoPath);
+    if (conversation !== this.#conversation || this.#ownerTurn.getStore()!.epoch !== ledger.decisionEpoch) throw new BotError("派单轮次已失效");
     let grant: Grant | undefined;
     if (ledger.decisionMode !== "manual") {
       const owner = this.#ownerTurn.getStore();
@@ -2608,7 +2676,7 @@ export class BotManager {
       if (afterIds.some(id => (ledger.deliveries[id] ?? byQueuedId.get(id)?.grant)?.epoch !== ledger.decisionEpoch)) {
         return { ok: false, error: "托管依赖只能来自同一授权下的交付任务" };
       }
-      grant = { epoch: owner.epoch, requirement: owner.text, mode: ledger.decisionMode };
+      grant = { epoch: owner.epoch, requirement: owner.text, mode: ledger.decisionMode, contract };
     }
 
     const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
@@ -2617,9 +2685,9 @@ export class BotManager {
       return { ok: false, error: "电脑端当前没有可用的编码 Agent，请先在 Orbis Host 中启用至少一种编码 Agent" };
     }
 
-    const ownerText = this.#ownerTurn.getStore()?.text;
-    const isolated = !grant && !args.inheritCwd && ownerText &&
-      !readOnlyIntent(ownerText) && ledger.projectDirs?.includes(repoPath) && existsSync(join(repoPath, ".git"));
+    const isolated = !grant && !args.inheritCwd && contract.scope !== "research" &&
+      (contract.scope === "branch" || ledger.projectDirs?.includes(repoPath)) && existsSync(join(repoPath, ".git"));
+    if (contract.scope === "branch" && !grant && !isolated) return { ok: false, error: "仅分支任务需要独立的 Git 工作树" };
     const branch = !grant && args.branch?.trim() && (!isolated || args.branch.trim() !== "main") ? sanitizeBranchName(args.branch)
       : isolated ? `orbis-task-${randomUUID()}` : null;
     const inheritCwd = args.inheritCwd?.trim() ? resolve(args.inheritCwd.trim()) : null;
@@ -2642,8 +2710,7 @@ export class BotManager {
         return { ok: false, error: `排队任务已达上限 (${MAX_QUEUED_DISPATCHES})` };
       }
       const queued: QueuedDispatchSpec = {
-        ...(ownerText && readOnlyIntent(ownerText) ? { readOnly: true } : {}),
-        ...(grant ? { grant } : {}),
+        ...(grant ? { grant } : { contract }),
         id: itemId,
         afterIds,
         title,
@@ -2668,8 +2735,8 @@ export class BotManager {
       return { id: dep.id, title: dep.title, summary: dep.summary };
     });
     const item = await this.#launchWorkerItem(ledger, internal, {
-      id: itemId,
-      ...(grant ? { grant } : {}),
+      id: itemId, conversation,
+      ...(grant ? { grant } : { contract }),
       title,
       repoPath,
       branch,
@@ -2699,7 +2766,7 @@ export class BotManager {
     message: string;
     attachments?: string[];
     rework?: boolean;
-  }): Promise<unknown> {
+  }, goal?: TaskContract): Promise<unknown> {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
@@ -2709,15 +2776,24 @@ export class BotManager {
     }
 
     if (this.#delivery(ledger, item.id)) return { ok: false, error: "请通过托管验收与返工流程处理" };
+    const current = () => {
+      const owner = this.#ownerTurn.getStore();
+      return !goal || owner?.conversation === this.#conversation && owner.epoch === ledger.decisionEpoch && owner.turn === goal.turn;
+    };
+    if (!current()) return { ok: false, error: "接续轮次已失效" };
     const priorMeta = internal.itemMeta[item.id];
     if (priorMeta?.handoff) { delete priorMeta.handoff; await this.#saveInternalState(internal); }
     const meta = internal.itemMeta[item.id];
     if (meta?.approval) return { ok: false, error: "请先处理当前请求" };
     const token = meta?.workerToken ? randomBytes(12).toString("hex") : undefined;
+    const constraints = [meta?.contract?.requirement, goal?.requirement].filter(Boolean);
+    const readOnly = goal?.scope === "research" || meta?.contract?.scope === "research";
+    const message = constraints.length
+      ? `保留原始委托和限制：${constraints.join("\n")}\n${readOnly ? "只读，不改文件。" : "不得合并或清理工作树。"}\n${args.message}` : args.message;
     const body =
       args.attachments && args.attachments.length > 0
-        ? `${args.message}\n\n[参考文件绝对路径：${args.attachments.join(", ")}]`
-        : args.message;
+        ? `${message}\n\n[参考文件绝对路径：${args.attachments.join(", ")}]`
+        : message;
 
     const promptCommandId = item.agentKind === "claude" && item.origin !== "watched" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
     let localWait = item.agentKind === "claude" && item.status === "needs_you" && !item.pendingAction;
@@ -2737,6 +2813,7 @@ export class BotManager {
           return { ok: false, error: "任务已不可用" };
         }
       }
+      if (!current() || this.#delivery(ledger, item.id)) return { ok: false, error: "接续轮次已失效" };
       if (!runtimeId && sessionId) {
         const resumed = await cb.activateSession({
           target: { type: "resume", agentKind: item.agentKind, sessionId },
@@ -2781,7 +2858,7 @@ export class BotManager {
       delete meta.finished;
       delete meta.activeQuestion;
       delete meta.reportedOutcome;
-    delete meta.result;
+      delete meta.result;
       delete meta.autoReleaseAt;
       meta.awaitingTurnStart = true;
       if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
@@ -3875,7 +3952,7 @@ export class BotManager {
     }
   }
 
-  async #takeOver(ledger: PersistedBotLedger, id: string): Promise<string> {
+  async #takeOver(ledger: PersistedBotLedger, id: string, conversation: number, turnEpoch: string): Promise<string> {
     const internal = await this.#loadInternalState();
     const item = ledger.items.find(i => i.id === id);
     const meta = internal.itemMeta[id];
@@ -3884,7 +3961,9 @@ export class BotManager {
     const receipt = ledger.settledRecords?.find(r => r.id === id);
     if (receipt?.delivery || receipt?.finding) return receipt.summary;
     const denied = "未改动：无法核实独立工作树、原始需求或本轮有效交卷，已保留现场。";
-    if (!item || !this.#callbacks || !ledger.enabled || item.origin === "watched" || !ledger.projectDirs?.includes(item.repoPath)) return denied;
+    const current = () => turnEpoch === ledger.decisionEpoch && conversation === this.#conversation && !this.#pendingIntent.size;
+    if (!current() || !item || !this.#callbacks || !ledger.enabled || item.origin === "watched" || !ledger.projectDirs?.includes(item.repoPath)) return denied;
+    if (!validContract(saved?.contract) || saved.contract.requirement !== saved.requirement || saved.contract.scope !== "implement") return denied;
     // A retry never consumes a major-decision confirmation or renews a revoked grant.
     if (prior && prior.epoch === ledger.decisionEpoch && prior.phase === "blocked") {
       if (prior.withdrawn || prior.confirmation || !prior.submitted || !item.pendingAction?.requestId.startsWith("delivery-") ||
@@ -3896,8 +3975,6 @@ export class BotManager {
       await this.#startDelivery(ledger, item, prior, undefined, true);
       return item.pendingPrompt ?? ledger.settledRecords?.find(r => r.id === id)?.summary ?? item.activitySummary ?? denied;
     }
-    if (!saved) return denied;
-    if (reviewOnly(saved.requirement)) return "原需求限制了修改或集成，保留现场，未合入。";
     if (!prior && item.status === "completed" && meta?.handoff && !saved.submitted) {
       // Older receipts had no commit pin. Current Git facts can inform the
       // owner, but must never retroactively attest to what the worker submitted.
@@ -3913,7 +3990,7 @@ export class BotManager {
     if (!meta?.taskPrompt || !saved.requirement || !meta.workerToken || meta.approval ||
         (!completed && (!item.runtimeId || !item.sessionId)) ||
         item.cwd !== saved.cwd || item.repoPath !== saved.repo || item.branch !== saved.branch ||
-        reviewOnly(meta.taskPrompt) || receipt || meta.activeQuestion || (meta.reportedOutcome && !completed) ||
+        receipt || meta.activeQuestion || (meta.reportedOutcome && !completed) ||
         ledger.items.some(i => i !== item && i.cwd === item.cwd && i.id !== prior?.pair?.reviewerId) ||
         internal.queuedDispatches.some(q => q.afterIds.includes(id) || q.inheritCwd === item.cwd)) return denied;
     // Never lift an explicit stop, replay a publishing intent, or replace
@@ -3924,7 +4001,7 @@ export class BotManager {
       : item.pipelineGroupId || item.pendingAction || !saved.manualTree || (!completed && (item.status !== "running" || !inFlight))) return denied;
     const epoch = ledger.decisionEpoch;
     const head = await assertWorkspace(saved).catch(() => null);
-    if (!head || (submitted && head !== submitted) ||
+    if (!current() || !head || (submitted && head !== submitted) ||
         (inFlight && this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) !== "running") || epoch !== ledger.decisionEpoch || this.#disposed ||
         !ledger.items.includes(item) || ledger.deliveries[id] !== prior || meta !== internal.itemMeta[id] ||
         (prior ? prior.phase !== "blocked" || prior.withdrawn : item.status !== (completed ? "completed" : "running") || meta.handoff !== saved || item.pendingAction)) return denied;
@@ -4021,7 +4098,8 @@ export class BotManager {
   }
 
   #checkGrant(ledger: PersistedBotLedger, repo: string, grant: Grant) {
-    if (grant.withdrawn || this.#disposed || !this.#callbacks || !ledger.enabled || ledger.decisionMode === "manual" ||
+    if (this.#pendingIntent.size || !validContract(grant.contract) || grant.contract.requirement !== grant.requirement ||
+        grant.withdrawn || this.#disposed || !this.#callbacks || !ledger.enabled || ledger.decisionMode === "manual" ||
         ledger.decisionEpoch !== grant.epoch || ledger.decisionMode !== grant.mode ||
         !ledger.projectDirs?.includes(repo) || !grant.requirement?.trim()) {
       throw new BotError("托管未授权或已撤回");
@@ -4067,12 +4145,12 @@ export class BotManager {
     try {
       this.#checkGrant(ledger, item.repoPath, d);
       if (!valid()) return;
-      const choice = await chooseDetail(d, meta.taskPrompt, ask.question, ask.options, this.#modelResolver, ledger.modelId ?? null);
-      if (choice === null || !valid()) return;
+      const choice = ask.choice;
+      if (choice === undefined) return;
       if (cb.listApprovals && (await cb.listApprovals({ runtimeId, sessionId })).length) return;
       this.#checkGrant(ledger, item.repoPath, d);
       if (!valid()) return;
-      const text = `总管选择第 ${choice + 1} 项「${ask.options[choice]}」，仅限本任务的局部实现，不授予操作权限。`;
+      const text = `总管选择第 ${choice + 1} 项，仅限本任务的局部实现，不授予操作权限。`;
       delete meta.activeQuestion;
       meta.previousTurns = previousWorkerTurns(meta);
       delete meta.turnId;
@@ -4157,10 +4235,12 @@ export class BotManager {
         // can only finish an exact, independently revalidated published commit.
         if (!c || !await alreadyPublished(d, c)) {
           delete d.candidate;
-          const successors = () => internal.queuedDispatches.filter(q => q.grant?.epoch === d.epoch && !q.grant.withdrawn && q.afterIds.includes(item.id));
+          const successors = () => internal.queuedDispatches.filter(q => !q.withdrawn && q.grant?.epoch === d.epoch &&
+            validContract(q.grant.contract) && q.grant.contract.requirement === q.grant.requirement && !q.grant.withdrawn && q.afterIds.includes(item.id));
           const planned = successors();
           const evaluated = await evaluateDelivery(d, meta.taskPrompt, this.#modelResolver, ledger.modelId ?? null,
             guard, planned.map(q => q.title));
+          await Promise.all(this.#pendingIntent);
           guard();
           if (planned.map(q => q.id).join() !== successors().map(q => q.id).join()) throw new BotError("后续安排已变化，请重新核验");
           if (confirmed && confirmed !== evaluated.binding) throw new BotError("确认后目标、基线或提交已变动，请重新核验");
@@ -4309,6 +4389,9 @@ export class BotManager {
     spec: {
       id: string;
       grant?: Grant;
+      contract?: TaskContract;
+      conversation?: number;
+      queue?: QueuedDispatchSpec;
       reviewFor?: Delivery;
       title: string;
       repoPath: string;
@@ -4358,14 +4441,14 @@ export class BotManager {
         targetCwd = workspace.cwd;
       } else if (!spec.inheritCwd && spec.branch) {
         const wtRoot = ledger.worktreeRoot || join(dirname(spec.repoPath), "worktrees");
-        const owner = this.#ownerTurn.getStore();
+        const contract = spec.contract;
         const branch = spec.branch;
         targetCwd = await ensureGitWorktree(spec.repoPath, wtRoot, branch, async cwd => {
-          if (!owner || !owner.text.trim() || owner.text.length > 16_384 || spec.prompt.length > 4096 ||
+          if (!validContract(contract) || spec.prompt.length > 4096 ||
               !spec.id.startsWith("item-") || spec.upstreamSummaries?.length || !ledger.projectDirs?.includes(spec.repoPath) ||
-              owner.epoch !== ledger.decisionEpoch || ledger.decisionMode !== "manual") return;
+              ledger.decisionMode !== "manual") return;
           const ws = await captureManualWorkspace(spec.repoPath, cwd, branch).catch(() => null);
-          if (ws) handoff = { ...ws, requirement: owner.text };
+          if (ws) handoff = { ...ws, requirement: contract.requirement, contract };
         });
       }
       if (!spec.inheritCwd && (spec.branch || delivery)) {
@@ -4395,8 +4478,9 @@ export class BotManager {
       }
       if (Object.values(ledger.deliveries).some(other => resolve(targetCwd) === other.cwd && other !== spec.reviewFor)) throw new BotError("托管工作树不可复用");
       const workerToken = randomBytes(delivery || spec.reviewFor || handoff ? 24 : 6).toString("hex");
-      const requirement = delivery?.requirement ?? handoff?.requirement ?? this.#ownerTurn.getStore()?.text;
-      const readOnly = spec.readOnly || readOnlyIntent(requirement ?? "") || readOnlyIntent(spec.prompt);
+      const contract = delivery?.contract ?? spec.contract;
+      const requirement = contract?.requirement;
+      const readOnly = spec.readOnly || contract?.scope === "research";
       const deliveredPrompt = spec.noEnvelope
         ? spec.prompt
         : renderWorkerDispatchPrompt({
@@ -4407,14 +4491,16 @@ export class BotManager {
             ...(spec.upstreamSummaries && spec.upstreamSummaries.length > 0
               ? { upstreamSummaries: spec.upstreamSummaries }
               : {}),
-            prompt: delivery || handoff
-            ? `用户原话：${requirement}\n本阶段：${spec.prompt}\n${readOnly ? "只读任务：不得修改文件、提交或合并，只报告结论与仓库出处（相对路径:行号）。" : DELIVERY_RULES}`
-            : readOnly ? `本任务只读，不修改文件或执行合并。\n${spec.prompt}` : spec.prompt,
+            prompt: contract
+              ? `用户原话：${requirement}\n本阶段：${spec.prompt}\n${readOnly ? "只读任务：不得修改文件、提交或合并，只报告结论与仓库出处（相对路径:行号）。" : DELIVERY_RULES}`
+              : readOnly ? `本任务只读，不修改文件或执行合并。\n${spec.prompt}` : spec.prompt,
           });
 
     let checkPermission: (() => void) | undefined;
     const requireCurrent = () => {
       checkPermission?.();
+      if (spec.conversation !== undefined && spec.conversation !== this.#conversation ||
+          spec.queue && (spec.queue.withdrawn || this.#pendingIntent.size)) throw new BotError("派单已撤回或轮次已过期");
       if (delivery || spec.reviewFor) this.#checkGrant(ledger, spec.repoPath, (delivery ?? spec.reviewFor)!);
       if (spec.collaboration && !ledger.collabGroups?.some(r => r.group.groupId === spec.collaboration!.groupId && !r.stopPending)) {
         throw new BotError("协作组已停止");
@@ -4513,6 +4599,7 @@ export class BotManager {
         const dropped = ledger.items.slice(MAX_ITEMS - 1);
         internal.itemMeta[item.id] = {
           workerToken, taskPrompt: spec.prompt.slice(0, 4096),
+          ...(contract && !delivery ? { contract } : {}),
           ...(handoff ? { handoff } : {}),
           ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId, localWait: !!activated.localWait } } : {}),
           ...(spec.keepOpen ? { keepOpen: true } : {}),
@@ -4672,6 +4759,7 @@ export class BotManager {
           return { id: dep.id, title: dep.title, summary: dep.summary };
         });
         try {
+          if (q.withdrawn || !validContract(q.grant ? q.grant.contract : q.contract)) throw new BotError("排队任务已撤回或缺少原始契约");
           if (q.grant) {
             // A crash between activation and saving runtime IDs must never
             // launch a second worker. An ambiguous claim is surfaced instead.
@@ -4684,7 +4772,7 @@ export class BotManager {
             title: q.title,
             repoPath: q.repoPath,
             branch: q.branch,
-            ...(q.grant ? { grant: q.grant } : {}),
+            queue: q, ...(q.grant ? { grant: q.grant } : { contract: q.contract! }),
 
             inheritCwd: q.inheritCwd,
             agentKind: q.agentKind,
@@ -5075,7 +5163,7 @@ export class BotManager {
 
   #canReview(ledger: PersistedBotLedger, item: BotDispatchItem, req: BotPendingApproval) {
     const dirs = ledger.projectDirs ?? [];
-    if (!this.#canManageItem(ledger, item) || !isAbsolute(item.cwd) || !isAbsolute(item.repoPath)) return false;
+    if (this.#pendingIntent.size || !this.#canManageItem(ledger, item) || !isAbsolute(item.cwd) || !isAbsolute(item.repoPath)) return false;
     const repo = this.#canonicalPrimaryPath(item.repoPath);
     const cwd = this.#canonicalPrimaryPath(item.cwd);
     const trees = this.#canonicalPrimaryPath(ledger.worktreeRoot || join(dirname(repo), "worktrees"));
@@ -5551,20 +5639,25 @@ export class BotManager {
       if (meta.reportedOutcome || meta.activeQuestion || meta.approval || (item.status !== "running" && !meta.inferredIdle)) {
         return { ok: true, text: "Already handled" };
       }
-      // Worker questions cannot turn delivery into a generic approval prompt.
-      if (/(?:是否|要不要|能否|可以|允许|确认).{0,16}(?:合并到|合入|清理工作树|删除工作树|合并.{0,6}(?:main|主分支))|(?:should|can|may) (?:i|we) (?:merge|remove the worktree)/i.test(question)) {
+      const options = (flags.options ?? "").split("|").map(o => o.trim()).filter(Boolean).map(o => workerDisplayText(o, meta));
+      if (options.length > 6 || options.some(o => o.length > 120) || question.length > 2048) return { ok: false, error: "问题或选项过长" };
+      const data = { owner: d?.requirement ?? meta.contract?.requirement, task: meta.taskPrompt, question, options };
+      const response = await this.#background.run(signal => this.#coreEngine.reviewJson(questionPrompt, data, signal), this.#backgroundTimeoutMs);
+      const decision = questionDecision(response, question, options);
+      if (decision?.kind === "forbidden" || (!decision && (d || meta.contract))) {
         return { ok: false, error: "不要合并或清理工作树。按原需求完成自测并交卷，Host 会独立核验。" };
       }
+      // A receipt, owner stop, native approval, or a parallel ask may have won.
+      if (meta !== internal.itemMeta[item.id] || meta.workerToken !== flags.token || meta.reportedOutcome || meta.activeQuestion || meta.approval ||
+          !ledger.items.includes(item) || !ledger.enabled || !this.#canManageItem(ledger, item) || this.#disposed ||
+          (item.status !== "running" && !meta.inferredIdle) || d !== this.#delivery(ledger, item.id) || (d && d.phase !== "working")) {
+        return { ok: false, error: "问题已失效" };
+      }
+      const choice = decision?.kind === "detail" && !isPeer && d?.contract?.scope === "implement" &&
+        d.contract.risk === "routine" ? decision.choice : undefined;
       this.#cancelEdges(item);
       delete meta.inferredIdle;
       delete meta.finished;
-      const options = flags.options
-        ? flags.options
-            .split("|")
-            .map((s) => s.trim())
-            .filter(Boolean)
-            .slice(0, 6).map(s => workerDisplayText(s, meta).slice(0, 120))
-        : [];
       this.#cancelAutoRelease(item.id);
       internal.itemMeta[item.id] = {
         workerToken: meta.workerToken,
@@ -5572,9 +5665,10 @@ export class BotManager {
         ...(meta.turnId ? { turnId: meta.turnId } : {}),
         ...(meta.previousTurns ? { previousTurns: meta.previousTurns } : {}),
         ...(meta?.taskPrompt ? { taskPrompt: meta.taskPrompt } : {}),
+        ...(meta.contract ? { contract: meta.contract } : {}),
         ...(meta?.keepOpen ? { keepOpen: true } : {}),
         ...(meta?.claudePrompt ? { claudePrompt: meta.claudePrompt } : {}),
-        activeQuestion: { question, ...(options.length > 0 ? { options } : {}) },
+        activeQuestion: { question, ...(options.length > 0 ? { options } : {}), ...(choice !== undefined ? { choice } : {}) },
       };
       const askNow = Date.now();
       item.status = "needs_you";
@@ -5715,7 +5809,7 @@ export class BotManager {
       try {
         const { head, detail } = await inspectRetainedWorkspace(ws);
         if (meta.handoff !== ws || !ledger.projectDirs?.includes(ws.repo)) throw new BotError("授权范围发生变化");
-        const restricted = reviewOnly(ws.requirement) || reviewOnly(meta.taskPrompt ?? "");
+        const restricted = !validContract(ws.contract) || ws.contract.scope !== "implement" || ws.contract.requirement !== ws.requirement;
         if (!restricted && head !== ws.start) ws.submitted = head;
         meta.result = `${detail}。${restricted ? "按原要求保留" : "没有主分支写入授权"}，未合入。`;
       } catch (err) {
@@ -6275,6 +6369,10 @@ export class BotManager {
       }
       const peerAgent = input.agentKind ?? this.#pickDistinctWorkerAgent(item.agentKind);
       const originalPrompt = internal.itemMeta[item.id]?.taskPrompt ?? item.title;
+      const original = internal.itemMeta[item.id]?.contract;
+      if (input.action === "upgrade_item_compare" && (!validContract(original) || original.scope === "research")) {
+        return { status: "error", message: "缺少可实施的原始委托，不启动写入比稿", snapshot: await this.read() };
+      }
       const groupId = `cg-${randomBytes(4).toString("hex")}`;
       const prevGroups = [...(ledger.collabGroups ?? [])];
       const prevPipelineGroupId = item.pipelineGroupId;
@@ -6310,6 +6408,8 @@ export class BotManager {
             ],
             now,
           });
+          if (validContract(original)) record.contract = original;
+          else for (const node of record.group.nodes) node.readOnly = true;
           const implNode = record.group.nodes[0]!;
           implNode.itemId = item.id;
           implNode.status = "completed";
@@ -6366,6 +6466,7 @@ export class BotManager {
           ],
           now,
         });
+        if (validContract(original)) record.contract = original;
         const c1Node = record.group.nodes[0]!;
         c1Node.itemId = item.id;
         c1Node.status = "completed";
@@ -6485,6 +6586,8 @@ export class BotManager {
     input: Omit<CreateCollabGroupInput, "groupId" | "now" | "repoPath"> & { groupId?: string; repoPath?: string },
   ): Promise<{ group: BotCollabGroup; launchedNodeIds: string[]; snapshot: HostBotSnapshot }> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const owner = this.#ownerTurn.getStore();
+    const contract = owner ? await this.#taskContract(ledger) : undefined;
     const resolvedRepo = await this.#resolveProjectRepoInput(input.repoPath, ledger);
     if (!resolvedRepo.ok) {
       throw new BotError(resolvedRepo.error);
@@ -6498,8 +6601,9 @@ export class BotManager {
         ledger.collabGroups?.some(r => r.group.groupId === groupId) || ledger.items.some(i => i.id === groupId) ||
         ledger.settledRecords?.some(r => r.id === groupId)) throw new BotError("重复的协作编号");
     const record = createCollabGroup({ ...input, repoPath: resolvedRepo.repoPath, groupId, now });
-    const owner = this.#ownerTurn.getStore();
-    if (owner && readOnlyIntent(owner.text) && record.group.nodes.some(n => n.role !== "reviewer" && !n.readOnly)) {
+    if (owner && (owner.conversation !== this.#conversation || owner.epoch !== ledger.decisionEpoch)) throw new BotError("协作轮次已失效");
+    if (contract) record.contract = contract;
+    if (contract?.scope === "research" && record.group.nodes.some(n => n.role !== "reviewer" && !n.readOnly)) {
       throw new BotError("原始需求只读，不能启动写入节点");
     }
     if (ledger.decisionMode !== "manual" && !input.draft) {
@@ -6508,15 +6612,15 @@ export class BotManager {
       if (!owner?.text.trim() || owner.text.length > 16_384 || owner.epoch !== ledger.decisionEpoch ||
           record.group.nodes.length !== 2 || !writer || writer.readOnly || !reviewer?.readOnly ||
           reviewer.dependsOn.length !== 1 || reviewer.dependsOn[0] !== writer.nodeId || reviewer.joinMode === "pick_one" || input.mode === "race" ||
-          reviewOnly(owner.text) || input.nodes.some(n => n.prompt.length > 4096) || (ledger.collabGroups?.length ?? 0) >= MAX_GROUPS) {
+          contract?.scope !== "implement" || input.nodes.some(n => n.prompt.length > 4096) || (ledger.collabGroups?.length ?? 0) >= MAX_GROUPS) {
         throw new BotError("托管写审限本轮用户明确派单、一名实现者和依赖他的只读审查者。其他拓扑请用草案，调研请用单任务。");
       }
       reviewer.workspaceFrom = writer.nodeId;
       record.group.maxRounds = Math.min(3, reviewer.reworkTarget?.maxRounds ?? input.maxRounds ?? 3);
       const task = [input.initialContract, record.nodeMeta[writer.nodeId]!.prompt].filter(Boolean).join("\n");
-      if (task.length > 4096 || reviewOnly(task)) throw new BotError("写审任务范围不明确");
+      if (task.length > 4096) throw new BotError("写审任务范围不明确");
       const item = await this.#launchWorkerItem(ledger, internal, { id: groupId, title: writer.title, prompt: task,
-        grant: { epoch: owner.epoch, requirement: owner.text, mode: ledger.decisionMode },
+        conversation: owner.conversation, grant: { epoch: owner.epoch, requirement: owner.text, mode: ledger.decisionMode, contract },
         repoPath: record.group.repoPath, agentKind: writer.agentKind, branch: null, inheritCwd: null,
         keepOpen: true, noEnvelope: false });
       ledger.deliveries[groupId]!.pair = { id: groupId };
@@ -6554,7 +6658,14 @@ export class BotManager {
     this.#requireProjectScope(ledger, record.group.repoPath);
     if (record.stopPending || record.group.status === "cancelled") throw new BotError("协作组已停止");
     if (ledger.deliveries[groupId]) throw new BotError("托管写审组不允许改派");
+    const current = this.#ownerTurn.getStore() ? await this.#taskContract(ledger) : undefined;
+    if (!ledger.collabGroups?.includes(record) || record.stopPending || ledger.deliveries[groupId]) throw new BotError("协作组状态发生变化");
+    this.#requireProjectScope(ledger, record.group.repoPath);
+    if ((current?.scope === "research" || record.contract?.scope === "research") && nodeInput.role !== "reviewer" && !nodeInput.readOnly) {
+      throw new BotError("只读任务不能追加写入节点");
+    }
     const node = addNodeToCollabGroup(record, nodeInput, Date.now());
+    if (current) record.nodeMeta[node.nodeId]!.prompt = `追加委托：${current.requirement}\n${nodeInput.prompt}`;
     const launchedIds = await this.#launchReadyCollabNodes(ledger, internal, record);
     await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
     const snapshot = await this.read();
@@ -6646,7 +6757,7 @@ export class BotManager {
     const branch = inheritCwd
       ? inheritedBranch
       : (node.branch ?? `bot/${group.groupId.slice(0, 10)}-${node.nodeId}`);
-    const isReadOnlyReviewer = node.readOnly === true || node.role === "reviewer";
+    const isReadOnlyReviewer = node.readOnly === true || node.role === "reviewer" || record.contract?.scope === "research";
 
     if (!this.#callbacks) {
       node.status = "running";
@@ -6664,6 +6775,7 @@ export class BotManager {
     try {
       const item = await this.#launchWorkerItem(ledger, internal, {
         id: itemId, title: node.title, repoPath: group.repoPath, branch, inheritCwd,
+        ...(record.contract ? { contract: record.contract } : {}),
         agentKind: node.agentKind, readOnly: isReadOnlyReviewer, keepOpen: false, noEnvelope: false, prompt,
         collaboration: { groupId: group.groupId, node,
           activity: isReadOnlyReviewer ? "正在只读审查工作树" : "在隔离工作树中执行" },

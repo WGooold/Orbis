@@ -1,3 +1,4 @@
+import type { TaskContract } from "./bot-task-intent.js";
 import type {
   AgentKind,
   BotCollabArtifact,
@@ -43,6 +44,7 @@ export interface PersistedCollabNodeMeta {
 }
 
 export interface PersistedCollabGroupRecord {
+  contract?: TaskContract;
   /** Stopping is not cancellation until the Host confirms all owned runtimes closed. */
   stopPending?: boolean;
   group: BotCollabGroup;
