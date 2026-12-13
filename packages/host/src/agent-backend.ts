@@ -16,11 +16,12 @@
  */
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { AgentKind, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SpawnMode, SessionConfigurationCatalog, SessionConfigurationValues } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 
 import { ActivationError, type SessionSpawner } from "./spawner.js";
+import { readFileExchange } from "./bot-session-exchange.js";
 import { defaultPiSessionsRoot, listPiSessions, localHostname, readPiSessionEntry } from "./sessions.js";
 import { piArchiveRoot, SessionArchiveError, setPiSessionArchived } from "./session-archive.js";
 import type { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
@@ -99,7 +100,7 @@ export interface AgentBackend {
   sessionConfiguration?(cwd: string): Promise<SessionConfigurationCatalog>;
   findLaunch?(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined;
   recoverLaunch?(marker: string, cwd: string, binding: string): Promise<string | undefined>;
-  setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void>;
+  setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string, modifiedAt?: number) => void): Promise<void>;
   /**
    * 激活一个会话。不归本后端的会话抛 `ActivationError("session_not_found")`，
    * 其余错误（cwd_missing / spawn_failed 等）原样上抛。
@@ -134,6 +135,9 @@ export type PiBackendOptions = {
 export class PiBackend implements AgentBackend {
   readonly kind = "pi" as const;
   readonly #options: PiBackendOptions;
+  // Reuse the active catalog's native file index across one scan of several
+  // candidates. Never use this cache for writes or trust its header at read time.
+  #sessionFiles = new Map<string, string>();
   get toolContents(): ToolContentReader | undefined { return this.#options.toolContents; }
 
   constructor(options: PiBackendOptions) {
@@ -159,10 +163,24 @@ export class PiBackend implements AgentBackend {
   async catalog(archived = false): Promise<AgentSessionSummary[]> {
     const root = this.#options.sessionsRoot ?? defaultPiSessionsRoot();
     const scan = await listPiSessions({ root: archived ? piArchiveRoot(root) : root });
+    if (!archived) {
+      const ids = new Set<string>();
+      for (const { sessionId } of scan.sessions) {
+        if (ids.has(sessionId)) scan.files.delete(sessionId);
+        ids.add(sessionId);
+      }
+      this.#sessionFiles = scan.files;
+    }
     return scan.sessions.map((entry) => ({ ...entry, archived }));
   }
 
-  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void> {
+  async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
+    const root = this.#options.sessionsRoot ?? defaultPiSessionsRoot();
+    const file = this.#sessionFiles.get(sessionId);
+    if (file) return readFileExchange(file, [root], modifiedAt, { sessionId, cwd });
+  }
+
+  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string, modifiedAt?: number) => void): Promise<void> {
     await setPiSessionArchived(sessionId, archived, {
       requireCurrent,
       ...(this.#options.sessionsRoot === undefined ? {} : { root: this.#options.sessionsRoot }),
@@ -310,14 +328,22 @@ export class ClaudeBackend implements AgentBackend {
     }));
   }
 
-  async archiveState(sessionId: string): Promise<{ cwd: string; archived: boolean } | undefined> {
+  async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
+    const roots = this.#configDirs();
+    const [file] = await this.#options.catalog?.scan(roots, sessionId) ?? [];
+    if (file && file.cwd === cwd && file.modifiedAt === modifiedAt) {
+      return readFileExchange(file.path, roots.map(root => join(root, "projects")), modifiedAt);
+    }
+  }
+
+  async archiveState(sessionId: string): Promise<{ cwd: string; archived: boolean; modifiedAt: number } | undefined> {
     const { catalog, archive } = this.#options;
     if (!catalog || !archive) return undefined;
     const [[file], ids] = await Promise.all([catalog.scan(this.#configDirs(), sessionId), archive.archived()]);
-    return file && { cwd: file.cwd, archived: ids.has(sessionId) };
+    return file && { cwd: file.cwd, modifiedAt: file.modifiedAt, archived: ids.has(sessionId) };
   }
 
-  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string) => void): Promise<void> {
+  async setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string, modifiedAt?: number) => void): Promise<void> {
     const archive = this.#options.archive;
     if (archive === undefined || this.#options.catalog === undefined) throw new SessionArchiveError("session_not_found", "Claude Code 会话目录不可用");
     const file = requireCurrent ? await this.archiveState(sessionId) : await this.#options.catalog.find(sessionId, this.#configDirs());
@@ -327,7 +353,15 @@ export class ClaudeBackend implements AgentBackend {
     if (this.#options.runtimeIds().includes(`claude:${sessionId}`)) {
       throw new SessionArchiveError("session_busy", "请先在电脑上退出这个 Claude Code 会话，再进行归档或恢复");
     }
-    await archive.set(sessionId, archived, () => requireCurrent?.(file.cwd));
+    await archive.set(sessionId, archived, requireCurrent && (async () => {
+      // The archive index serializes writes and may have waited behind another
+      // session. Check the native file again at the rename, not before queuing.
+      const [current] = await this.#options.catalog!.scan(this.#configDirs(), sessionId);
+      if (!current || current.cwd !== file.cwd || this.#options.runtimeIds().includes(`claude:${sessionId}`)) {
+        throw new SessionArchiveError("session_conflict", "Claude Code 会话归属或状态变化");
+      }
+      requireCurrent(current.cwd, current.modifiedAt);
+    }));
   }
 
   async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {

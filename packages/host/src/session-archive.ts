@@ -15,11 +15,15 @@ export function piArchiveRoot(root = defaultPiSessionsRoot()): string {
 }
 
 /** Never replace another file. A crash between link/unlink leaves two links to the same history. */
-async function moveWithoutReplacement(source: string, destination: string, assertIdle: () => void): Promise<void> {
+async function moveWithoutReplacement(source: string, destination: string, assertIdle: (modifiedAt: number) => void): Promise<void> {
   const sourceInfo = await lstat(source, { bigint: true });
   if (!sourceInfo.isFile()) throw new SessionArchiveError("session_conflict", "会话文件不是普通文件");
   await mkdir(dirname(destination), { recursive: true });
-  assertIdle();
+  const current = await lstat(source, { bigint: true });
+  if (current.dev !== sourceInfo.dev || current.ino !== sourceInfo.ino) {
+    throw new SessionArchiveError("session_conflict", "会话文件已被替换");
+  }
+  assertIdle(Math.round(Number(current.mtimeNs) / 1e6));
   try {
     await link(source, destination);
   } catch (error) {
@@ -36,7 +40,7 @@ async function moveWithoutReplacement(source: string, destination: string, asser
 export async function setPiSessionArchived(
   sessionId: string,
   archived: boolean,
-  options: { root?: string; assertIdle: () => void; requireCurrent?: ((cwd: string) => void) | undefined },
+  options: { root?: string; assertIdle: () => void; requireCurrent?: ((cwd: string, modifiedAt?: number) => void) | undefined },
 ): Promise<void> {
   const root = options.root ?? defaultPiSessionsRoot();
   const archiveRoot = piArchiveRoot(root);
@@ -57,8 +61,8 @@ export async function setPiSessionArchived(
   if (options.requireCurrent && (matches.length !== 1 || targetFile !== undefined)) {
     throw new SessionArchiveError("session_conflict", "无法唯一核对 Pi 会话");
   }
-  await moveWithoutReplacement(sourceFile, destination, () => {
+  await moveWithoutReplacement(sourceFile, destination, modifiedAt => {
     options.assertIdle();
-    options.requireCurrent?.(matches[0]!.cwd);
+    options.requireCurrent?.(matches[0]!.cwd, modifiedAt);
   });
 }

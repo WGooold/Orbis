@@ -1789,6 +1789,25 @@ describe("CodexRuntime", () => {
     h.server.onExit?.(0);
   });
 
+  // BOT-SUGGEST-01: saved final exchanges only; never load or resume the thread to inspect it.
+  it.each(["completed", "interrupted", "inProgress"])("reads just the latest saved turn (%s)", async status => {
+    const h = makeHarness({ taskRegistry: [] });
+    h.runtime.markStarted();
+    const result = h.runtime.lastExchange("th-1", "/project", 1_700_000_000_000);
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/read", { threadId: "th-1" }));
+    h.resolveNext({ thread: { id: "th-1", cwd: "/project", updatedAt: 1_700_000_000, status: { type: "notLoaded" } } });
+    await vi.waitFor(() => expect(h.requests).toHaveBeenLastCalledWith("thread/turns/list", {
+      threadId: "th-1", itemsView: "full", sortDirection: "desc", limit: 1,
+    }, 5_000, { maxResponseBytes: 512 * 1024 }));
+    h.resolveNext({ data: [{ status, items: [
+      { type: "userMessage", content: [{ type: "text", text: "核对清单" }] },
+      { type: "reasoning", text: "private" }, { type: "agentMessage", text: "核对结果" },
+    ] }] });
+    await expect(result).resolves.toEqual(status === "completed" ? { request: "核对清单", result: "核对结果" } : undefined);
+    expect(h.requests.mock.calls.map(([method]) => method)).not.toContain("thread/resume");
+    h.server.onExit?.(0);
+  });
+
   // BOT-ARCHIVE-01: only an exact, unloaded native thread with verified child tasks is eligible.
   it.each([[true, false], [false, false], [true, true], [false, true]] as const)(
     "checks native state and scope before bot archive (archived=%s, desktop=%s)", async (archived, desktop) => {
@@ -1803,9 +1822,9 @@ describe("CodexRuntime", () => {
       const result = h.runtime.setArchived(desktop ? "codex-desktop:th-1" : "th-1", archived, guard);
       await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/read", { threadId: "th-1" }));
       const path = `/test/${archived ? "sessions" : "archived_sessions"}/rollout.jsonl`;
-      h.resolveNext({ thread: { id: "th-1", path, cwd: "/project", status: { type: "notLoaded" } } });
+      h.resolveNext({ thread: { id: "th-1", path, cwd: "/project", updatedAt: 1_700_000_000, status: { type: "notLoaded" } } });
       await vi.waitFor(() => expect(h.requests).toHaveBeenLastCalledWith(archived ? "thread/archive" : "thread/unarchive", { threadId: "th-1" }));
-      expect(guard).toHaveBeenCalledWith("/project");
+      expect(guard).toHaveBeenCalledWith("/project", 1_700_000_000_000);
       h.resolveNext({});
       await result;
       expect(h.runtime.directoryEntries()).toEqual([]);

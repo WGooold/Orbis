@@ -216,7 +216,7 @@ export class ClaudeArchiveStore {
     }
   }
 
-  async set(sessionId: string, archived: boolean, requireCurrent?: () => void): Promise<void> {
+  async set(sessionId: string, archived: boolean, requireCurrent?: () => void | Promise<void>): Promise<void> {
     // A failed write must not appear as a confirmed change in the next catalog read.
     const write = this.#write.then(async () => {
       const ids = new Set(await this.archived());
@@ -226,7 +226,7 @@ export class ClaudeArchiveStore {
       await mkdir(dirname(this.#path), { recursive: true });
       const temporary = `${this.#path}.${process.pid}.tmp`;
       await writeFile(temporary, content, { mode: 0o600 });
-      requireCurrent?.();
+      await requireCurrent?.();
       await rename(temporary, this.#path);
     });
     this.#write = write.catch(() => undefined);
