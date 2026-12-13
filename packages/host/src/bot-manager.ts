@@ -86,20 +86,39 @@ import { createBotCodingTools } from "./bot-coding-tools.js";
 import { BotCoreEngine, botThinkingState } from "./bot-core-engine.js";
 import { BotHistoryService, type BotArchiveOutcome, type BotHistorySessionRecord, type BotSessionTarget } from "./bot-history.js";
 import {
+  BotMemoryHistoryStore,
   READD_GUARD_WINDOW_MS,
   TIDY_UP_OPS_MAX_LOSS,
+  addBotMemoryFact,
   appendArchiveLines,
   appendJournalEntry,
   applyReaddGuard,
+  botMemoryDate,
+  buildTurnContextDelta,
+  computeUndoMemory,
   extractSelectedLines,
   formatMemoryLineRefs,
+  memoryFactKey,
+  memorySnapshot,
   normalizeMemoryFact,
   readTopicSummaries,
   recordForgottenDiff,
+  replaceBotMemoryFactAtLine,
   sanitizeTopicSlug,
   searchBotMemory,
+  type BotDeliveredBaseline,
+  type BotMemoryHistoryRow,
   type ForgottenMemoryEntry,
+  type MemorySnapshotLine,
 } from "./bot-memory.js";
+import {
+  applyTidyUpOps,
+  readTidyUpMemoryFiles,
+  statusMigrationPlan,
+  tidyUpOpsPrompt,
+  type TidyUpApplyResult,
+  type TidyUpChatLine,
+} from "./bot-memory-tidy-up.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { type BackgroundRunPower, createBackgroundRunPower } from "./bot-power.js";
 import {
@@ -485,6 +504,8 @@ export class BotManager {
   readonly #memoryPath: string;
   readonly #binPath: string;
   readonly #sessionsRoot: string;
+  readonly #memoryHistory: BotMemoryHistoryStore;
+  #deliveredBaseline: BotDeliveredBaseline | null = null;
   readonly #autoReleaseMs: number;
   readonly #power: BackgroundRunPower;
   readonly #scheduler: BotBackgroundScheduler;
@@ -552,6 +573,7 @@ export class BotManager {
     this.#memoryPath = join(this.#homeDir, "MEMORY.md");
     this.#binPath = join(this.#homeDir, "bin", "orbis-bot");
     this.#sessionsRoot = join(this.#homeDir, "sessions");
+    this.#memoryHistory = new BotMemoryHistoryStore(join(this.#homeDir, "memory", "history.json"));
     this.#backgroundTimeoutMs = options?.backgroundTimeoutMs ?? 15_000;
     this.#autoReleaseMs = Math.max(0, options?.autoReleaseMs ?? DEFAULT_AUTO_RELEASE_MS);
     this.#power = options?.power ?? createBackgroundRunPower();
@@ -1104,12 +1126,88 @@ export class BotManager {
     };
   }
 
+  /** Returns recent memory change history (newest first) for Undo. */
+  readMemoryHistory(): Promise<BotMemoryHistoryRow[]> {
+    return this.#memoryHistory.list();
+  }
+
+  /** Reverts one memory history row against current MEMORY.md. */
+  async undoMemoryChange(rowId: string): Promise<{ ok: boolean; undone: boolean; message: string }> {
+    await this.ensureHome();
+    try {
+      const [files, rows] = await Promise.all([this.#readHomeFiles(), this.#memoryHistory.list()]);
+      const res = computeUndoMemory(files.memory, rows, rowId);
+      if (res.restored.length === 0 && res.removed.length === 0) {
+        return { ok: false, undone: false, message: "该记录已被后续变更覆盖，没有可撤销的条目" };
+      }
+      await writeAtomicFile(this.#memoryPath, res.nextMemory, 0o600);
+      await this.#memoryHistory.append("undo", files.memory, res.nextMemory);
+      const ledger = await this.#loadLedger();
+      await this.#saveLedger(ledger);
+      this.#notify(await this.read());
+      return {
+        ok: true,
+        undone: true,
+        message: `已撤销记忆变更（恢复 ${res.restored.length} 条，移除 ${res.removed.length} 条）`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        undone: false,
+        message: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  async #consumeTurnMemoryDelta(ledger: PersistedBotLedger): Promise<string | null> {
+    await this.ensureHome();
+    const [files, topics] = await Promise.all([
+      this.#readHomeFiles(),
+      readTopicSummaries(this.#homeDir),
+    ]);
+    const sessionId = this.#coreEngine.getSessionId() ?? this.runtimeId;
+    const nextTopicsSha = Object.fromEntries(topics.map((t) => [t.fileName, t.sha256]));
+    const prev = this.#deliveredBaseline;
+    if (!prev || prev.sessionId !== sessionId) {
+      this.#deliveredBaseline = {
+        sessionId,
+        soul: files.soul,
+        memory: files.memory,
+        topicsSha: nextTopicsSha,
+        allowApprovalDelegation: ledger.allowApprovalDelegation,
+      };
+      return null;
+    }
+    const delta = buildTurnContextDelta(prev, {
+      soul: files.soul,
+      memory: files.memory,
+      topics,
+      allowApprovalDelegation: ledger.allowApprovalDelegation,
+    });
+    this.#deliveredBaseline = {
+      sessionId,
+      soul: files.soul,
+      memory: files.memory,
+      topicsSha: nextTopicsSha,
+      allowApprovalDelegation: ledger.allowApprovalDelegation,
+    };
+    return delta;
+  }
+
   // Only genuine user turns may originate a grant. Peer prompts, scheduler
   // wakes, approval callbacks and tool output never inherit the last user text.
   async promptFromBackground(...args: Parameters<BotCoreEngine["prompt"]>) {
     this.#conversation++;
-    await this.#takeSuggestion(await this.#loadLedger());
-    return this.#ownerTurn.exit(() => this.#coreEngine.prompt(...args));
+    const ledger = await this.#loadLedger();
+    await this.#takeSuggestion(ledger);
+    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+    const [rawPrompt, ...rest] = args;
+    const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
+    try {
+      return await this.#ownerTurn.exit(() => this.#coreEngine.prompt(effectivePrompt, ...rest));
+    } finally {
+      await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+    }
   }
 
   // Consume even on refusal, topic change or interruption. Serialize with a
@@ -1219,8 +1317,17 @@ export class BotManager {
         const notified = this.#callbacks?.publishBotNotice && latest !== previous && latest?.subject === action.id;
         return { ok: true, outcome: "completed" as const, text: notified ? "" : message };
       }
-      return this.#ownerTurn.run({ text, epoch, conversation, at, task, turn: randomUUID(), ...(proposal ? { proposal } : {}) },
-        () => this.#coreEngine.prompt(...args));
+      const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+      const [rawPrompt, ...rest] = args;
+      const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
+      try {
+        return await this.#ownerTurn.run(
+          { text, epoch, conversation, at, task, turn: randomUUID(), ...(proposal ? { proposal } : {}) },
+          () => this.#coreEngine.prompt(effectivePrompt, ...rest),
+        );
+      } finally {
+        await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+      }
     } finally { finish(); }
   }
 
@@ -1406,8 +1513,62 @@ export class BotManager {
     };
   }
 
+  /** Runs two-phase Tidy-up (zero-LLM status migration + tool-free JSON ops). */
+  async tidyMemoryNow(signal?: AbortSignal): Promise<TidyUpApplyResult> {
+    await this.ensureHome();
+    const [files, internal] = await Promise.all([this.#readHomeFiles(), this.#loadInternalState()]);
+    const today = botMemoryDate();
+    const migration = statusMigrationPlan(files.memory, today);
+    const rawLines = files.memory.replace(/\r\n/g, "\n").split("\n");
+    if (rawLines.at(-1) === "") rawLines.pop();
+    const memoryAfterMigration = migration
+      ? rawLines.filter((_, idx) => !migration.removeIndices.has(idx)).join("\n")
+      : files.memory;
+    const postSnapshot = memorySnapshot(memoryAfterMigration);
+
+    let reply = "[]";
+    if (postSnapshot.length > 0) {
+      const [memoryFiles, transcript] = await Promise.all([
+        readTidyUpMemoryFiles(this.#homeDir),
+        this.#coreEngine.readPersistedTranscript().catch(() => []),
+      ]);
+      const since = internal.lastTidyUpAt ?? Date.now() - 24 * 60 * 60 * 1000;
+      const chats: TidyUpChatLine[] = transcript
+        .filter((m) => m.timestamp >= since)
+        .map((m) => ({ by: m.role === "user" ? ("owner" as const) : ("bot" as const), text: m.text }));
+      const prompt = tidyUpOpsPrompt({ memory: memoryAfterMigration, files: memoryFiles, chats });
+      const effectiveSignal = signal ?? AbortSignal.timeout(60_000);
+      const modelReply = await this.#coreEngine.runToolFreePrompt(prompt.systemPrompt, prompt.userPrompt, effectiveSignal);
+      if (modelReply === null) {
+        if (!migration) {
+          return { ok: false, error: "整理模型调用失败或无可用模型", skipped: [] };
+        }
+        reply = "";
+      } else {
+        reply = modelReply;
+      }
+    }
+
+    const result = await applyTidyUpOps({
+      homeDir: this.#homeDir,
+      history: this.#memoryHistory,
+      originalMemory: files.memory,
+      memoryAfterMigration,
+      reply,
+      migration,
+      today,
+    });
+    if (result.ok) {
+      const ledger = await this.#loadLedger();
+      await this.#saveLedger(ledger);
+      this.#notify(await this.read());
+    }
+    return result;
+  }
+
   async #runScheduledTidyUp(): Promise<boolean> {
-    return (await this.#background.run(signal => this.#coreEngine.tidyMemory(signal), 60_000)) ?? false;
+    const res = await this.#background.run(signal => this.tidyMemoryNow(signal), 60_000);
+    return Boolean(res?.ok);
   }
 
   async #runScheduledLookAround(): Promise<boolean> {
@@ -2484,37 +2645,56 @@ export class BotManager {
         return { ok: true, cancelled: waitId };
       },
 
-      memoryShow: async ({ target, topic }) => {
+      memoryShow: async ({ target, topic, includeHistory }) => {
         await this.ensureHome();
         if (topic) {
           const slug = sanitizeTopicSlug(topic);
           const text = await readFile(join(this.#homeDir, "memory", `${slug}.md`), "utf8").catch(() => "");
           return { topic: slug, content: text || "(empty)" };
         }
-        const [files, topics] = await Promise.all([this.#readHomeFiles(), readTopicSummaries(this.#homeDir)]);
+        const [files, topics, history] = await Promise.all([
+          this.#readHomeFiles(),
+          readTopicSummaries(this.#homeDir),
+          includeHistory ? this.#memoryHistory.list() : Promise.resolve(undefined),
+        ]);
         const mode = target ?? "memory";
         return {
           ...(mode === "soul" || mode === "all" ? { soul: files.soul } : {}),
           ...(mode === "memory" || mode === "all"
             ? {
                 memoryWithRefs: formatMemoryLineRefs(files.memory),
-                topics: topics.map((t) => ({ fileName: t.fileName, lineCount: t.lineCount })),
+                topics: topics.map((t) => ({ fileName: t.fileName, lineCount: t.lineCount, preview: t.preview })),
+              }
+            : {}),
+          ...(history
+            ? {
+                history: history.slice(0, 20).map((row) => ({
+                  rowId: row.id,
+                  at: new Date(row.at).toISOString(),
+                  by: row.by,
+                  added: row.added,
+                  removed: row.removed,
+                })),
               }
             : {}),
         };
       },
 
-      memorySearch: async ({ query }) => {
+      memorySearch: async ({ query, includeArchive }) => {
         await this.ensureHome();
-        const found = await searchBotMemory(this.#homeDir, query, { includeArchive: true, limit: 30 });
+        const found = await searchBotMemory(this.#homeDir, query, {
+          includeArchive: includeArchive !== false,
+          limit: 30,
+        });
         return { text: found.text, hits: found.hits };
       },
 
-      memoryUpdate: async ({ target, topic, entry }) => {
+      memoryUpdate: async ({ target, topic, entry, kind, scope, replaceRef }) => {
         await this.ensureHome();
         const trimmed = entry.trim();
         if (!trimmed) return { ok: false, error: "entry 不能为空" };
-        const day = new Date().toISOString().slice(0, 10);
+        const day = botMemoryDate();
+
         if (target === "soul") {
           const files = await this.#readHomeFiles();
           const nextSoul = `${files.soul.trimEnd()}\n${trimmed}\n`;
@@ -2525,98 +2705,124 @@ export class BotManager {
           const slug = sanitizeTopicSlug(topic || "general");
           const topicPath = join(this.#homeDir, "memory", `${slug}.md`);
           const existing = await readFile(topicPath, "utf8").catch(() => "");
-          const prefix = existing.trim() ? `${existing.trimEnd()}\n` : `# ${slug}\n\n`;
-          await writeAtomicFile(topicPath, `${prefix}- ${day}: ${trimmed}\n`, 0o600);
+          const added = addBotMemoryFact(existing || `# ${slug}\n\n`, trimmed, day, {
+            ...(kind ? { kind } : {}),
+            ...(scope ? { scope } : {}),
+          });
+          if (!added.added) return { ok: true, target: "topic", topic: slug, unchanged: true };
+          await writeAtomicFile(topicPath, added.text, 0o600);
           const ledger = await this.#loadLedger();
           await this.#saveLedger(ledger);
           this.#notify(await this.read());
-          return { ok: true, target: "topic", topic: slug };
+          return { ok: true, target: "topic", topic: slug, line: added.line };
         }
+
         const files = await this.#readHomeFiles();
-        const line = trimmed.startsWith("- ") ? trimmed : `- ${day}: ${trimmed}`;
-        const nextMem = `${files.memory.trimEnd()}${files.memory.trim() ? "\n" : ""}${line}\n`;
-        const result = await this.configure({ memory: nextMem }, { actor: "bot" });
+        if (replaceRef?.trim()) {
+          let extracted: ReturnType<typeof extractSelectedLines>;
+          try {
+            extracted = extractSelectedLines(files.memory, replaceRef.trim());
+          } catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+          if (extracted.selectedIndices.length !== 1) {
+            return { ok: false, error: "replaceRef 必须指向单条记忆行（L<n>#<hash>）" };
+          }
+          const replaced = replaceBotMemoryFactAtLine(
+            files.memory,
+            extracted.selectedIndices[0]!,
+            trimmed,
+            day,
+            { ...(kind ? { kind } : {}), ...(scope ? { scope } : {}) },
+          );
+          await appendArchiveLines(this.#homeDir, "replaced", [replaced.oldLine]);
+          const result = await this.configure({ memory: replaced.text }, { actor: "bot" });
+          if (result.status === "error") return { ok: false, error: result.message };
+          return { ok: true, target: "memory", replaced: replaced.oldLine, line: replaced.newLine };
+        }
+
+        const added = addBotMemoryFact(files.memory, trimmed, day, {
+          ...(kind ? { kind } : {}),
+          ...(scope ? { scope } : {}),
+        });
+        if (!added.added) return { ok: true, target: "memory", unchanged: true, line: added.line };
+        const result = await this.configure({ memory: added.text }, { actor: "bot" });
         if (result.status === "error") return { ok: false, error: result.message };
-        return { ok: true, target: "memory" };
+        return { ok: true, target: "memory", line: added.line };
       },
 
-      memoryForget: async ({ entry }) => {
-        const res = await this.handleControl({ action: "revoke_memory", memoryEntry: entry });
+      memoryForget: async ({ entry, ref }) => {
+        const spec = (ref ?? entry ?? "").trim();
+        if (!spec) return { ok: false, error: "缺少待撤回的 ref（L<n>#<hash>）或 entry" };
+        const res = await this.handleControl({ action: "revoke_memory", memoryEntry: spec });
         return { ok: res.status === "applied", status: res.status, message: res.message };
       },
 
-      memoryDemote: async ({ entry, topic }) => {
+      memoryDemote: async ({ entry, refs, range, topic }) => {
         await this.ensureHome();
         const slug = sanitizeTopicSlug(topic);
         const cur = await readFile(this.#memoryPath, "utf8").catch(() => "");
-        let selectedLines: string[] = [];
-        let remainingMemory = cur;
-        if (/^L\d+#[0-9a-f]{4}/i.test(entry.trim())) {
-          const extracted = extractSelectedLines(cur, entry.trim());
-          selectedLines = extracted.selected;
-          remainingMemory = extracted.remainingMemory;
-        } else {
-          const lines = cur.split(/\r?\n/);
-          const kept: string[] = [];
-          for (const line of lines) {
-            if (line.includes(entry.trim())) selectedLines.push(line);
-            else kept.push(line);
-          }
-          if (selectedLines.length === 0) {
-            return { ok: false, error: `未在 MEMORY.md 中找到匹配项: ${entry}` };
-          }
-          remainingMemory = kept.join("\n").trim() ? `${kept.join("\n").trimEnd()}\n` : "";
-        }
+        const resolved = this.#resolveMemorySelection(cur, {
+          ...(refs ? { refs } : {}),
+          ...(range ? { range } : {}),
+          ...(entry ? { entries: [entry] } : {}),
+        });
+        if ("error" in resolved) return { ok: false, error: resolved.error };
+
+        const selectedRaw = resolved.lines.map((l) => l.raw.trimEnd());
         const topicPath = join(this.#homeDir, "memory", `${slug}.md`);
         const existingTopic = await readFile(topicPath, "utf8").catch(() => "");
-        const topicPrefix = existingTopic.trim() ? `${existingTopic.trimEnd()}\n` : `# ${slug}\n\n`;
-        await writeAtomicFile(topicPath, `${topicPrefix}${selectedLines.join("\n")}\n`, 0o600);
-        await writeAtomicFile(this.#memoryPath, remainingMemory, 0o600);
+        const existingSet = new Set(existingTopic.split(/\r?\n/).map((l) => l.trim()));
+        const fresh = selectedRaw.filter((line) => !existingSet.has(line.trim()));
+        if (fresh.length > 0) {
+          const topicPrefix = existingTopic.trim() ? `${existingTopic.trimEnd()}\n` : `# ${slug}\n\n`;
+          await writeAtomicFile(topicPath, `${topicPrefix}${fresh.join("\n")}\n`, 0o600);
+        }
+
+        const dropIndices = new Set(resolved.lines.map((l) => l.lineIndex));
+        const curLines = cur.replace(/\r\n/g, "\n").split("\n");
+        if (curLines.at(-1) === "") curLines.pop();
+        const remaining = curLines.filter((_, idx) => !dropIndices.has(idx)).join("\n").trimEnd();
+        const nextMemory = remaining ? `${remaining}\n` : "";
+        await writeAtomicFile(this.#memoryPath, nextMemory, 0o600);
+        await this.#memoryHistory.append("bot", cur, nextMemory);
         const ledger = await this.#loadLedger();
         await this.#saveLedger(ledger);
         this.#notify(await this.read());
-        return { ok: true, topic: slug, count: selectedLines.length };
+        return { ok: true, topic: slug, count: selectedRaw.length };
       },
 
-      memoryRetire: async ({ entries }) => {
+      memoryRetire: async ({ entries, refs, reason }) => {
         await this.ensureHome();
         const cur = await readFile(this.#memoryPath, "utf8").catch(() => "");
-        const nonEmptyBefore = cur.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
-        const lines = cur.split(/\r?\n/);
-        const retired: string[] = [];
-        const kept: string[] = [];
-        const needles = entries.map((e) => e.trim()).filter(Boolean);
-        if (needles.length === 1 && /^L\d+#[0-9a-f]{4}/i.test(needles[0]!)) {
-          const extracted = extractSelectedLines(cur, needles[0]!);
-          retired.push(...extracted.selected);
-          kept.push(...extracted.remainingMemory.split(/\r?\n/));
-        } else {
-          for (const line of lines) {
-            if (line.trim() && needles.some((needle) => line.includes(needle))) {
-              retired.push(line);
-            } else {
-              kept.push(line);
-            }
-          }
-        }
-        if (retired.length === 0) {
-          return { ok: false, error: "没有匹配到待归档的记忆行" };
-        }
+        const nonEmptyBefore = memorySnapshot(cur).length;
+        const resolved = this.#resolveMemorySelection(cur, {
+          ...(refs ? { refs } : {}),
+          ...(entries ? { entries } : {}),
+        });
+        if ("error" in resolved) return { ok: false, error: resolved.error };
         if (nonEmptyBefore >= 4) {
           const maxAllowed = Math.max(1, Math.floor(nonEmptyBefore * TIDY_UP_OPS_MAX_LOSS));
-          if (retired.length > maxAllowed) {
+          if (resolved.lines.length > maxAllowed) {
             return {
               ok: false,
-              error: `单次最多归档 25% 条目（当前请求 ${retired.length}/${nonEmptyBefore}，上限 ${maxAllowed}），请改用 memory_demote 下沉到专题文件。`,
+              error: `单次最多归档 25% 条目（当前请求 ${resolved.lines.length}/${nonEmptyBefore}，上限 ${maxAllowed}），请改用 memory_demote 下沉到专题文件。`,
             };
           }
         }
-        await appendArchiveLines(this.#homeDir, "retired", retired);
-        const nextMemory = kept.join("\n").trim() ? `${kept.join("\n").trimEnd()}\n` : "";
+        const retiredRaw = resolved.lines.map((l) => l.raw.trimEnd());
+        await appendArchiveLines(this.#homeDir, "retired", retiredRaw, Date.now(), reason);
+        const dropIndices = new Set(resolved.lines.map((l) => l.lineIndex));
+        const curLines = cur.replace(/\r\n/g, "\n").split("\n");
+        if (curLines.at(-1) === "") curLines.pop();
+        const remaining = curLines.filter((_, idx) => !dropIndices.has(idx)).join("\n").trimEnd();
+        const nextMemory = remaining ? `${remaining}\n` : "";
         const result = await this.configure({ memory: nextMemory }, { actor: "bot" });
         if (result.status === "error") return { ok: false, error: result.message };
-        return { ok: true, count: retired.length };
+        return { ok: true, count: retiredRaw.length };
       },
+
+      memoryUndo: async ({ rowId }) => this.undoMemoryChange(rowId),
 
       listBots: async () => {
         if (!this.#peerCallbacks) {
@@ -4013,6 +4219,7 @@ export class BotManager {
       }
       internalChanged = true;
       await writeAtomicFile(this.#memoryPath, patch.memory, 0o600);
+      await this.#memoryHistory.append(options?.actor === "bot" ? "bot" : "owner", currentFiles.memory, patch.memory);
       changed = true;
     }
 
@@ -4074,6 +4281,7 @@ export class BotManager {
   async resetSession(): Promise<{ status: HostBotResultStatus; snapshot: HostBotSnapshot }> {
     const ledger = await this.#loadLedger();
     this.#conversation++;
+    this.#deliveredBaseline = null;
     if (ledger.suggestions) delete ledger.suggestions.pending;
     ledger.notices = [];
     if (this.#callbacks?.resetForemanSession) {
@@ -5201,6 +5409,71 @@ export class BotManager {
       await this.#saveInternalState(internal);
     }
     return { launched, cancelled };
+  }
+
+  #resolveMemorySelection(
+    memory: string,
+    spec: { refs?: readonly string[]; range?: readonly [string, string]; entries?: readonly string[] },
+  ): { lines: MemorySnapshotLine[] } | { error: string } {
+    const snapshot = memorySnapshot(memory);
+    const byRef = new Map(snapshot.map((entry) => [entry.ref.toLowerCase(), entry]));
+    const picked = new Map<string, MemorySnapshotLine>();
+
+    if (spec.range) {
+      const from = snapshot.findIndex((entry) => entry.ref.toLowerCase() === spec.range![0].trim().toLowerCase());
+      const to = snapshot.findIndex((entry) => entry.ref.toLowerCase() === spec.range![1].trim().toLowerCase());
+      if (from === -1 || to === -1 || to < from) {
+        return { error: "行区间 range 无效或已过期，请先调用 memory_show 获取最新行引用" };
+      }
+      for (const entry of snapshot.slice(from, to + 1)) picked.set(entry.ref, entry);
+    }
+
+    const refTokens = (spec.refs ?? []).flatMap((r) => r.split(/[\s,]+/).map((t) => t.trim()).filter(Boolean));
+    for (const token of refTokens) {
+      const hit = byRef.get(token.toLowerCase());
+      if (!hit) {
+        return { error: `行引用 '${token}' 无效或已过期，请先调用 memory_show 获取最新行引用` };
+      }
+      picked.set(hit.ref, hit);
+    }
+
+    for (const rawEntry of spec.entries ?? []) {
+      const needle = rawEntry.trim();
+      if (!needle) continue;
+      if (/^L\d+#[0-9a-f]{4}(?:[\s,]+L\d+#[0-9a-f]{4})*$/i.test(needle)) {
+        for (const token of needle.split(/[\s,]+/).filter(Boolean)) {
+          const hit = byRef.get(token.toLowerCase());
+          if (!hit) {
+            return { error: `行引用 '${token}' 无效或已过期，请先调用 memory_show 获取最新行引用` };
+          }
+          picked.set(hit.ref, hit);
+        }
+        continue;
+      }
+      const wantedKey = memoryFactKey(needle);
+      const exactFactHits = wantedKey
+        ? snapshot.filter((entry) => memoryFactKey(entry.raw) === wantedKey)
+        : [];
+      if (exactFactHits.length > 0) {
+        for (const hit of exactFactHits) picked.set(hit.ref, hit);
+        continue;
+      }
+      const subHits = snapshot.filter((entry) => entry.raw.includes(needle));
+      if (subHits.length === 0) {
+        return { error: `未在 MEMORY.md 中找到匹配项: ${needle}` };
+      }
+      if (subHits.length > 1) {
+        const candidates = subHits.slice(0, 5).map((h) => h.ref).join(", ");
+        return { error: `"${needle}" 匹配到 ${subHits.length} 条记忆，请先调用 memory_show 并改用精确行引用（如 ${candidates}）` };
+      }
+      picked.set(subHits[0]!.ref, subHits[0]!);
+    }
+
+    const lines = [...picked.values()];
+    if (lines.length === 0) {
+      return { error: "没有匹配到目标记忆行，请先调用 memory_show 获取 L<n>#<hash>" };
+    }
+    return { lines };
   }
 
   async #reconcileBotDiskAfterTurn(ledger: PersistedBotLedger): Promise<boolean> {
@@ -6655,14 +6928,21 @@ export class BotManager {
       }
       await this.ensureHome();
       const current = await this.#readHomeFiles();
-      const lines = current.memory.split(/\r?\n/);
-      const filtered = lines.filter((line) => !line.includes(entry));
-      if (filtered.length === lines.length) {
-        return { status: "unchanged", snapshot: await this.read() };
+      const resolved = this.#resolveMemorySelection(current.memory, { entries: [entry] });
+      if ("error" in resolved) {
+        if (resolved.error.startsWith("未在 MEMORY.md 中找到")) {
+          return { status: "unchanged", snapshot: await this.read() };
+        }
+        return { status: "error", message: resolved.error, snapshot: await this.read() };
       }
-      const nextMemory = filtered.join("\n");
+      const dropIndices = new Set(resolved.lines.map((l) => l.lineIndex));
+      const curLines = current.memory.replace(/\r\n/g, "\n").split("\n");
+      if (curLines.at(-1) === "") curLines.pop();
+      const remaining = curLines.filter((_, idx) => !dropIndices.has(idx)).join("\n").trimEnd();
+      const nextMemory = remaining ? `${remaining}\n` : "";
       internal.forgotten = recordForgottenDiff(current.memory, nextMemory, internal.forgotten);
       await writeAtomicFile(this.#memoryPath, nextMemory, 0o600);
+      await this.#memoryHistory.append("bot", current.memory, nextMemory);
       await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
       const snap = await this.read();
       this.#notify(snap);

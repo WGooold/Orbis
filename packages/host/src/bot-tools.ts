@@ -97,13 +97,25 @@ export interface BotForemanToolCallbacks {
   }): Promise<unknown>;
   cancelWait(args: { waitId: string }): Promise<unknown>;
 
-  // 4. Memory governance (preserving v1 SOUL/MEMORY/topic/25%-cap/14-day-tombstone guardrails)
-  memoryShow(args: { target?: "soul" | "memory" | "all"; topic?: string }): Promise<unknown>;
-  memorySearch(args: { query: string }): Promise<unknown>;
-  memoryUpdate(args: { target: "soul" | "memory" | "topic"; topic?: string; entry: string }): Promise<unknown>;
-  memoryForget(args: { entry: string }): Promise<unknown>;
-  memoryDemote(args: { entry: string; topic: string }): Promise<unknown>;
-  memoryRetire(args: { entries: string[]; reason?: string }): Promise<unknown>;
+  // 4. Memory governance (Orca-aligned record/history/undo/25%-cap/14-day-guardrails)
+  memoryShow(args: { target?: "soul" | "memory" | "all"; topic?: string; includeHistory?: boolean }): Promise<unknown>;
+  memorySearch(args: { query: string; includeArchive?: boolean }): Promise<unknown>;
+  memoryUpdate(args: {
+    target: "soul" | "memory" | "topic";
+    topic?: string;
+    entry: string;
+    kind?: "rule" | "preference" | "decision" | "lesson" | "fact";
+    scope?: string;
+    replaceRef?: string;
+  }): Promise<unknown>;
+  memoryForget(args: { entry?: string; ref?: string }): Promise<unknown>;
+  memoryDemote(args: { entry?: string; refs?: string[]; range?: [string, string]; topic: string }): Promise<unknown>;
+  memoryRetire(args: {
+    entries?: string[];
+    refs?: string[];
+    reason?: "stale" | "done" | "wrong" | "not-a-lesson";
+  }): Promise<unknown>;
+  memoryUndo?(args: { rowId: string }): Promise<unknown>;
 
   // 5. Multi-bot roster & peer delegation
   listBots?(): Promise<unknown>;
@@ -504,61 +516,113 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     ),
     makeTool(
       "memory_show",
-      "查看 Bot 准则与长期记忆",
-      "读取 SOUL.md、MEMORY.md 或专题记忆内容。",
+      "查看 Bot 准则、编号记忆与变更历史",
+      "读取 SOUL.md、MEMORY.md（返回 L<n>#<hash> 行引用及用户规则保护标记）、专题文件或近期记忆变更历史。",
       Type.Object({
         target: Type.Optional(Type.Union([Type.Literal("soul"), Type.Literal("memory"), Type.Literal("all")])),
-        topic: Type.Optional(Type.String()),
+        topic: Type.Optional(Type.String({ description: "专题名称（不含 .md），读取 memory/<topic>.md" })),
+        includeHistory: Type.Optional(Type.Boolean({ description: "为 true 时附带近期记忆变更历史（含可撤销的 rowId）" })),
       }),
-      (args: { target?: "soul" | "memory" | "all"; topic?: string }) => cb.memoryShow(args),
+      (args: { target?: "soul" | "memory" | "all"; topic?: string; includeHistory?: boolean }) => cb.memoryShow(args),
       "safe",
     ),
     makeTool(
       "memory_search",
-      "检索记忆条目",
-      "按关键词检索长期记忆、专题记忆与历史工作日志。",
-      Type.Object({ query: Type.String({ minLength: 1 }) }),
-      (args: { query: string }) => cb.memorySearch(args),
+      "检索长期记忆、专题与任务日志",
+      "按关键词检索 MEMORY.md、memory/*.md 专题、memory/journal/*.md 任务日志（可选含 archive.md）。回答过往规则/偏好/决策前若 MEMORY.md 未显示须先调用。",
+      Type.Object({
+        query: Type.String({ minLength: 1, description: "若干有区分度的关键词（空格分隔）" }),
+        includeArchive: Type.Optional(Type.Boolean({ description: "是否包含 memory/archive.md，默认 true" })),
+      }),
+      (args: { query: string; includeArchive?: boolean }) => cb.memorySearch(args),
       "safe",
     ),
     makeTool(
       "memory_update",
-      "更新准则或长期记忆",
-      "将用户明确立下的规矩或长期偏好记入 SOUL.md / MEMORY.md / 专题文件。",
+      "新增或原子替换准则与长期记忆",
+      "将提炼后的精简原则、规则、偏好、决策或持久事实记入 SOUL.md / MEMORY.md / 专题文件（最新在前自动去重）。传 replaceRef（来自 memory_show 的 L<n>#<hash>）可原子替换旧条目。",
       Type.Object({
         target: Type.Union([Type.Literal("soul"), Type.Literal("memory"), Type.Literal("topic")]),
-        topic: Type.Optional(Type.String()),
-        entry: Type.String({ minLength: 1 }),
+        topic: Type.Optional(Type.String({ description: "target=topic 时的专题名（不含 .md）" })),
+        entry: Type.String({ minLength: 1, description: "尽量精简、提炼原则后的单行内容；硬性要求写成指令，禁令不得软化" }),
+        kind: Type.Optional(
+          Type.Union([
+            Type.Literal("rule"),
+            Type.Literal("preference"),
+            Type.Literal("decision"),
+            Type.Literal("lesson"),
+            Type.Literal("fact"),
+          ], { description: "MEMORY.md 条目类型：rule（硬性规则）/ preference（偏好）/ decision（决策）/ lesson（通用原则教训）/ fact（持久事实）" }),
+        ),
+        scope: Type.Optional(Type.String({ description: "可选项目或领域标签，如 orbis / ios" })),
+        replaceRef: Type.Optional(Type.String({ description: "原子替换 MEMORY.md 中指定 L<n>#<hash> 行（须先 memory_show 获取）" })),
       }),
-      (args: { target: "soul" | "memory" | "topic"; topic?: string; entry: string }) => cb.memoryUpdate(args),
+      (args: {
+        target: "soul" | "memory" | "topic";
+        topic?: string;
+        entry: string;
+        kind?: "rule" | "preference" | "decision" | "lesson" | "fact";
+        scope?: string;
+        replaceRef?: string;
+      }) => cb.memoryUpdate(args),
     ),
     makeTool(
       "memory_forget",
       "撤回记忆并写入 14 天防回写墓碑",
-      "移除指定记忆条目并登记 14 天防回写墓碑（forgotten）。",
-      Type.Object({ entry: Type.String({ minLength: 1 }) }),
-      (args: { entry: string }) => cb.memoryForget(args),
+      "移除指定 MEMORY.md 条目并写入 14 天防回写墓碑。优先传 ref（来自 memory_show 的 L<n>#<hash>）；传 entry 时须唯一匹配，防止误删多行。",
+      Type.Object({
+        ref: Type.Optional(Type.String({ description: "优先传入来自 memory_show 的 L<n>#<hash> 行引用" })),
+        entry: Type.Optional(Type.String({ minLength: 1, description: "未传 ref 时的精确条目文本（匹配多行时会拒绝）" })),
+      }),
+      (args: { entry?: string; ref?: string }) => cb.memoryForget(args),
     ),
     makeTool(
       "memory_demote",
       "下沉记忆至专题文件",
-      "将 MEMORY.md 中的条目下沉到 memory/<topic>.md 保持主记忆精简。",
+      "将 MEMORY.md 中的过细项目条目原词下沉到 memory/<topic>.md（先落盘专题再更新主记忆）。优先传 refs（L<n>#<hash> 数组）或 range（[起Ref, 止Ref]）。",
       Type.Object({
-        entry: Type.String({ minLength: 1 }),
-        topic: Type.String({ minLength: 1 }),
+        refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "来自 memory_show 的 L<n>#<hash> 列表" })),
+        range: Type.Optional(Type.Tuple([Type.String({ minLength: 1 }), Type.String({ minLength: 1 })], { description: "起止行引用 [fromRef, toRef]" })),
+        entry: Type.Optional(Type.String({ minLength: 1, description: "兼容单条 L<n>#<hash> 或唯一匹配文本" })),
+        topic: Type.String({ minLength: 1, description: "目标专题名（不含 .md，不可为 archive 或 journal）" }),
       }),
-      (args: { entry: string; topic: string }) => cb.memoryDemote(args),
+      (args: { entry?: string; refs?: string[]; range?: [string, string]; topic: string }) => cb.memoryDemote(args),
     ),
     makeTool(
       "memory_retire",
-      "归档过期记忆（受 25% 上限保护）",
-      "将已失效条目归档至 memory/archive.md，单次归档受 25% 行数保护上限约束。",
+      "归档过期或非原则记忆（受 25% 上限保护）",
+      "将已过时、已办结、被推翻或仅是零散 case 的条目先归档至 memory/archive.md 再从 MEMORY.md 移出，受单次 25% 行数上限保护。优先传 refs（L<n>#<hash> 数组）。",
       Type.Object({
-        entries: Type.Array(Type.String({ minLength: 1 })),
-        reason: Type.Optional(Type.String()),
+        refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "来自 memory_show 的 L<n>#<hash> 列表" })),
+        entries: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "兼容 L<n>#<hash> 或精确匹配文本列表" })),
+        reason: Type.Optional(
+          Type.Union([
+            Type.Literal("stale"),
+            Type.Literal("done"),
+            Type.Literal("wrong"),
+            Type.Literal("not-a-lesson"),
+          ], { description: "归档原因：stale（过时）/ done（已办结）/ wrong（已推翻）/ not-a-lesson（零散 case 非原则）" }),
+        ),
       }),
-      (args: { entries: string[]; reason?: string }) => cb.memoryRetire(args),
+      (args: {
+        entries?: string[];
+        refs?: string[];
+        reason?: "stale" | "done" | "wrong" | "not-a-lesson";
+      }) => cb.memoryRetire(args),
     ),
+    ...(cb.memoryUndo
+      ? [
+          makeTool(
+            "memory_undo",
+            "撤销一条记忆变更历史",
+            "按 memory_show(includeHistory=true) 返回的 rowId 精确撤销某次记忆变更（自动跳过被后续变更覆盖的条目）。",
+            Type.Object({
+              rowId: Type.String({ minLength: 1, description: "目标历史记录 ID" }),
+            }),
+            (args: { rowId: string }) => cb.memoryUndo!(args),
+          ),
+        ]
+      : []),
     ...(cb.listBots
       ? [
           makeTool(
