@@ -124,6 +124,36 @@ it("waits for idle, independently reviews actual content, settles once, safely r
   expect((await f.done(item)).ok).toBe(false);
 });
 
+// A worker report binds the submitted head; it cannot clear a real tool request or verify itself.
+it.each(["succeeded", "failed"])("keeps a managed tool wait across a %s report until resolution", async outcome => {
+  const f = await fixture("full");
+  const item = await f.dispatch();
+  const head = await change(item.cwd);
+  const runtimeId = item.runtimeId!;
+  const requests = [{ runtimeId, sessionId: item.sessionId, agentKind: item.agentKind, requestId: "native",
+    extensionId: "codex", kind: "questionnaire" as const, title: "tool" }];
+  f.cb.listApprovals = async () => requests;
+  await f.manager.observeRuntimeUpdate({ runtimeId, reconcileApprovals: true });
+  const action = (await f.manager.read()).items[0]!.pendingAction;
+  expect(action?.kind).toBe("approval");
+  const report = await f.manager.handleLoopbackRpc({ action: "worker-done", flags: {
+    item: item.id, token: f.token(item), outcome, summary: "report" } });
+  expect(report.ok).toBe(true);
+  await f.idle(item);
+  expect((await f.manager.read()).items[0]!.pendingAction).toEqual(action);
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  f.faux.setResponses([verdict()]);
+  requests.length = 0;
+  await f.manager.observeRuntimeUpdate({ runtimeId, reconcileApprovals: true, resolvedId: "native" });
+  if (outcome === "failed") {
+    expect((await f.manager.read()).items[0]!.pendingAction?.requestId).toMatch(/^delivery-/);
+    expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+    return;
+  }
+  expect((await f.manager.read()).settledRecords).toMatchObject([{ delivery: { head } }]);
+});
+
 // Receiving idle first must not reject a late authenticated report, or bypass independent verification.
 it.each([false, true])("accepts only the current managed receipt after idle (requested retry: %s)", async retry => {
   const f = await fixture("full");

@@ -41,6 +41,18 @@ struct HostBotTests {
         #expect(msg["optionId"] as? String == "resubmit_receipt")
     }
 
+    @Test("One-shot delegation must not hide a cross-session decision")
+    func explicitPersistentDecision() throws {
+        let item: [String: Any] = ["id": "worker", "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
+            "status": "needs_you", "createdAt": 10, "updatedAt": 12,
+            "pendingAction": ["requestId": "act-apps", "kind": "approval", "title": "Check", "prompt": "app_test · example",
+                "options": [["id": "delegate_mcp_always", "label": "委托 Bot 判断始终允许", "tone": "primary"]]]]
+        let snap = try #require(parseHostBotSnapshot(["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot",
+            "status": "needs_you", "items": [item], "allowApprovalDelegation": true]))
+        #expect(snap.workbench.personalCount == 1)
+        #expect(snap.workbench.visibleItems.first?.pendingAction?.options.first?.id == "delegate_mcp_always")
+    }
+
     @Test("Workbench entry highlights human decisions, not delegated permission prompts")
     func workbenchHint() throws {
         func item(_ id: String, _ kind: String) -> [String: Any] {

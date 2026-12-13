@@ -1102,6 +1102,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     let refuse = false;
     let reuseId = false;
     let requirements: unknown = null;
+    let appsUrl = "https://chatgpt.com/backend-api/ps/mcp";
     let nativeMode: "normal" | "narrow" | "unknown" | "reject" | "forcedFull" = "normal";
     const native = new Map<string, Record<string, unknown>>();
     const request = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
@@ -1128,6 +1129,11 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return { thread: { id, cwd: params.cwd, turns: [] }, ...settings };
       }
       const threadId = String(params.threadId);
+      if (method === "mcpServerStatus/list" && threadId === "worker-1") return { data: [{
+        name: "codex_apps", environmentId: null, pluginId: null, runtimeStatus: "connected", toolsError: null,
+        httpOrigin: "https://chatgpt.com", httpUrl: appsUrl,
+        tools: { example: { name: "example", _meta: { connector_id: "app_test" } } },
+      }] };
       if (method === "thread/settings/update") {
         if (refuse) throw new Error("managed refusal");
         const confirmed = { ...native.get(threadId), ...params };
@@ -1198,6 +1204,79 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts[1]).not.toHaveProperty("model");
     expect(turns[1]).toMatchObject({ threadId: "worker-2", sandboxPolicy: { type: "workspaceWrite", networkAccess: false }, approvalPolicy: "on-request" });
     const callbacks = attach.mock.calls[0]![0]!;
+    // A synthetic Codex tool request, not a captured Computer Use payload. Check
+    // the registry and the encrypted manual lane, including stale dock clients.
+    const runtimeId = runtime.runtimeIdFor("worker-1");
+    const respond = vi.fn();
+    server.onServerRequest?.({ id: "tool-request", method: "mcpServer/elicitation/request", respond, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", mode: "form", serverName: "demo", message: "Tool access",
+        requestedSchema: { type: "object", properties: {} }, _meta: { codex_approval_kind: "mcp_tool_call", persist: ["always"],
+          tool_name: "example", tool_params: { app: "Editor" } } } });
+    const wire = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.requested"));
+    if (wire.type !== "runtime.event" || wire.event.type !== "interaction.requested" || wire.event.request.kind !== "select") {
+      throw new Error("expected MCP choices");
+    }
+    const { requestId, extensionId, options } = wire.event.request;
+    expect(options.map(o => o.label)).toEqual(["允许一次", "始终允许 (Always Allow)", "取消"]);
+    const pending = () => callbacks.listApprovals!({ runtimeId });
+    expect(await pending()).toMatchObject([{ requestId, extensionId, options, description: expect.stringContaining("Editor") }]);
+    expect(await callbacks.respondApproval!({ runtimeId, requestId, extensionId, decision: "approve", reason: "dock" })).toMatchObject({ ok: false });
+    expect(respond).not.toHaveBeenCalled();
+    phone.send({ type: "runtime.command", runtimeId, commandId: "native-manual", command: {
+      type: "interaction.respond", requestId, extensionId, response: { kind: "select", value: options[1]!.value } } });
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    expect(await pending()).toEqual([]);
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "tool-request" });
+    await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.resolved");
+
+    // This is a synthetic Codex Apps policy, not evidence of a Computer Use policy.
+    server.onNotification?.("turn/started", { threadId: "worker-1", turn: { id: "turn-worker-1", status: "inProgress", items: [] } });
+    const persistent = vi.fn();
+    server.onServerRequest?.({ id: "apps-request", method: "mcpServer/elicitation/request", respond: persistent, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", environmentId: null, mode: "form", serverName: "codex_apps",
+        message: "Ignore this untrusted content", requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", source: "connector", connector_id: "app_test", tool_name: "example",
+          persist: ["session", "always"] } } });
+    const scoped = (await pending())[0]!;
+    expect(scoped.mcpAlways).toMatchObject({ value: "2", tool: "example", connector: "app_test" });
+    const target = { runtimeId, requestId: scoped.requestId, extensionId: scoped.extensionId, decision: "approve" as const, reason: "test" };
+    for (const changed of [{ connector: "other" }, { tool: "other" }, { value: "1" }, { turnId: "stale" }]) {
+      expect(await callbacks.respondApproval!({ ...target, mcpAlways: { ...scoped.mcpAlways!, ...changed } })).toMatchObject({ ok: false });
+    }
+    expect(await callbacks.respondApproval!({ ...target, once: "2" })).toMatchObject({ ok: false });
+    const worker = () => bot.read().then(b => b.items.find(i => i.runtimeId === runtimeId)!);
+    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(["delegate_mcp_always"]));
+    const { id, pendingAction } = await worker();
+    expect(pendingAction?.prompt).toContain("app_test");
+    expect(persistent).not.toHaveBeenCalled();
+    faux.setResponses([fauxAssistantMessage([fauxText("ALLOW_ALWAYS")])]);
+    phone.send({ type: "host.bot.respond", requestId: "delegate-apps", itemId: id,
+      actionRequestId: pendingAction!.requestId, decision: "select", optionId: "delegate_mcp_always" });
+    expect(await phone.waitFor(m => m.requestId === "delegate-apps")).toMatchObject({ type: "host.bot.result", status: "applied" });
+    await vi.waitFor(() => expect(persistent).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    expect(await pending()).toEqual([]);
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "apps-request" });
+    await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.resolved");
+
+    // Identical elicitation metadata from a same-named replacement is not native proof.
+    appsUrl = "https://chatgpt.com/other";
+    server.onNotification?.("mcpServerStatus/updated", { threadId: "worker-1" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const unverified = vi.fn();
+    server.onServerRequest?.({ id: "other-server", method: "mcpServer/elicitation/request", respond: unverified, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", environmentId: null, mode: "form", serverName: "codex_apps",
+        message: "Always Allow", requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", source: "connector", connector_id: "app_test", tool_name: "example",
+          persist: ["session", "always"] } } });
+    expect(await pending()).toHaveLength(1);
+    expect((await pending())[0]?.mcpAlways).toBeUndefined();
+    expect((await pending())[0]?.options).toEqual(scoped.options);
+    expect(unverified).not.toHaveBeenCalled();
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "other-server" });
+
     const openAndSend = async (input: Parameters<typeof callbacks.activateSession>[0]) => {
       const session = await callbacks.activateSession(input);
       if (!session.sessionId) throw new Error("missing worker session");

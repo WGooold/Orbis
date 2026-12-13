@@ -679,6 +679,19 @@ private slots:
             controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
         };
         const auto find = [botPane](const QString &name) { return findVisualItem(botPane, name); };
+        // The native interaction, not a generic dock action, owns the choices.
+        auto native = task("worker", "needs_you");
+        native.insert("pendingAction", QJsonObject{{"kind", "approval"}, {"requestId", "act-test"},
+            {"prompt", "请进入子会话核对原始请求和权限范围后再决定。"}, {"options", QJsonArray{}}});
+        inject({}, {native});
+        QTRY_VERIFY(decisionDock->isVisible() && !find("dockRejectBtn")->isVisible() && !find("dockApproveBtn")->isVisible());
+        // Scoped persistence is an explicit selection, never a generic approve/reject pair.
+        native.insert("pendingAction", QJsonObject{{"kind", "approval"}, {"requestId", "act-apps"},
+            {"prompt", "连接器 app_test · 工具 example，跨会话"}, {"options", QJsonArray{QJsonObject{
+                {"id", "delegate_mcp_always"}, {"label", "委托 Bot 判断始终允许"}, {"tone", "primary"}}}}});
+        inject({}, {native});
+        QTRY_VERIFY(find("dockApproveBtn")->isVisible() && !find("dockRejectBtn")->isVisible());
+        QCOMPARE(find("dockApproveBtn")->property("text").toString(), QString("委托 Bot 判断始终允许"));
         // A request for an existing worker receipt is a selection, never permission to approve/reject.
         auto missing = task("worker", "needs_you");
         missing.insert("pendingAction", QJsonObject{{"kind", "select"}, {"requestId", "receipt-1"},

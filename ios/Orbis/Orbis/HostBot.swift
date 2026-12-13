@@ -129,7 +129,8 @@ struct BotDispatchItemUi: Equatable, Identifiable {
 
     // Delegation is a presentation hint only. Keep all approvals actionable on the board.
     func needsPersonalDecision(delegating: Bool) -> Bool {
-        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval" &&
+            pendingAction?.options.first?.id != "delegate_mcp_always")
     }
 }
 

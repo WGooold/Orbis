@@ -247,6 +247,8 @@ type IntegrationCatalog = {
  */
 type ThreadState = {
   id: string;
+  /** Per-thread, never reuse the cwd-based slash command cache for permission scope. */
+  appsToolOwners?: Map<string, string>;
   cwd: string;
   name: string | undefined;
   spawnMode: "tui" | "headless";
@@ -1254,6 +1256,9 @@ export class CodexRuntime implements AgentBackend {
   }
 
   async #refreshIntegrationCatalog(thread: ThreadState): Promise<void> {
+    // Invalidate on refresh. A late reply can fill only its own detached inventory.
+    const owners = new Map<string, string>();
+    thread.appsToolOwners = owners;
     const commands: DynamicSlashCommand[] = [];
     const seen = new Set(CODEX_SLASH_COMMANDS.map((command) => command.name));
     try {
@@ -1271,6 +1276,21 @@ export class CodexRuntime implements AgentBackend {
         threadId: thread.id,
         detail: "toolsAndAuthOnly",
       }) as { data?: unknown };
+      // Untrusted elicitors can supply _meta. Verify the actual configured endpoint
+      // and tool owner from the native thread catalog, not just the server name.
+      const apps = Array.isArray(mcp.data) ? mcp.data.map(object).filter(r => r.name === "codex_apps") : [];
+      const server = apps[0];
+      if (apps.length === 1 && server && server.environmentId === null && server.pluginId === null &&
+          server.runtimeStatus === "connected" && server.toolsError === null && server.httpOrigin === "https://chatgpt.com" &&
+          server.httpUrl === "https://chatgpt.com/backend-api/ps/mcp") {
+        for (const [name, raw] of Object.entries(object(server.tools))) {
+          const tool = object(raw);
+          const meta = object(tool._meta);
+          const connector = meta.connector_id ?? meta.connectorId;
+          if (tool.name === name && typeof connector === "string" &&
+              (meta.connectorId === undefined || meta.connectorId === connector)) owners.set(name, connector);
+        }
+      }
       for (const command of mcpCommands(mcp.data)) {
         if (seen.has(command.name)) continue;
         seen.add(command.name);
@@ -1371,6 +1391,16 @@ export class CodexRuntime implements AgentBackend {
 
   isReady(): boolean {
     return this.#started;
+  }
+
+  mcpAlways(runtimeId: string, requestId: string) {
+    const pending = this.#approvals.get(requestId);
+    const policy = pending?.interaction.mcpAlways;
+    const thread = pending && this.#threads.get(pending.threadId);
+    if (!pending || !policy || pending.submitted || !pending.blocking || pending.interaction.request.expiresAt <= Date.now() ||
+        this.runtimeIdFor(pending.threadId) !== runtimeId || !thread?.turnInProgress || thread.turnId !== policy.turnId ||
+        thread.appsToolOwners?.get(policy.tool) !== policy.connector) return;
+    return policy;
   }
 
   delegableRead(runtimeId: string, requestId: string) {
@@ -4609,7 +4639,7 @@ export class CodexRuntime implements AgentBackend {
         ? Math.min(params.autoResolutionMs, APPROVAL_TTL_MS) : APPROVAL_TTL_MS;
       const interaction = prepareCodexInteraction(request.method, params, {
         runtimeId: this.runtimeIdFor(thread.id), requestId, extensionId: "codex", expiresAt: Date.now() + timeoutMs,
-      }, typeof params.itemId === "string" ? thread.approvalItems.get(params.itemId) : undefined);
+      }, typeof params.itemId === "string" ? thread.approvalItems.get(params.itemId) : undefined, thread.appsToolOwners);
       const timer = setTimeout(() => {
         const pending = this.#approvals.get(requestId);
         if (pending === undefined) return;

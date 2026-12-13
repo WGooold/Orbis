@@ -55,6 +55,8 @@ Item {
     readonly property string liveHomeDir: snapshot.homeDir || ""
     readonly property bool receiptPending: Boolean(primaryNeedsYouItem?.pendingAction?.requestId?.startsWith("receipt-")
         && primaryNeedsYouItem.pendingAction.options?.[0]?.id === "resubmit_receipt")
+    readonly property bool dockSelection: receiptPending || (primaryNeedsYouItem?.pendingAction?.kind === "approval"
+        && primaryNeedsYouItem.pendingAction.options?.[0]?.id === "delegate_mcp_always")
     readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
@@ -884,7 +886,8 @@ Item {
                                 : ""
                             color: Theme.inkMuted
                             font.pixelSize: Theme.label
-                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                             Layout.fillWidth: true
                         }
                     }
@@ -918,14 +921,15 @@ Item {
                     }
 
                     RowLayout {
-                        visible: !root.localClaudeWait
+                        visible: !root.localClaudeWait && !(root.primaryNeedsYouItem?.pendingAction?.kind === "approval"
+                                && !root.primaryNeedsYouItem.pendingAction.options?.length)
                         Layout.fillWidth: true
                         spacing: 10
                         Item { Layout.fillWidth: true }
 
                         ActionButton {
                             objectName: "dockRejectBtn"
-                            visible: !root.receiptPending
+                            visible: !root.dockSelection
                             text: root.deliveryPending ? "停止" : "驳回"
                             danger: !root.deliveryPending
                             compact: true
@@ -944,7 +948,7 @@ Item {
                         ActionButton {
                             objectName: "dockApproveBtn"
                             visible: !root.deliveryPending
-                            text: root.receiptPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
+                            text: root.dockSelection ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
                             primary: true
                             compact: true
                             pill: true
@@ -955,7 +959,7 @@ Item {
                                 const it = root.primaryNeedsYouItem
                                 if (!it) return
                                 const reqId = (it.pendingAction && it.pendingAction.requestId) ? it.pendingAction.requestId : ("act-" + it.id)
-                                if (root.receiptPending)
+                                if (root.dockSelection)
                                     root.controller.respondBotAction(it.id, reqId, "select", it.pendingAction.options[0].id, "")
                                 else
                                     root.controller.respondBotAction(it.id, reqId, "approve_once", "", "")

@@ -42,7 +42,8 @@ import {
 import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
 import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
 import { WorkerProgress, WORKER_WAIT_HINT } from "./bot-worker-progress.js";
-import { approvalKey, BotBackgroundQueue, eligibleApproval, eventKey, recordActivity, type BotNotice } from "./bot-background-events.js";
+import { appToolScope, CODEX_MCP_REQUEST, type CodexMcpAlways } from "./codex-interactions.js";
+import { approvalKey, BotBackgroundQueue, eligibleApproval, requiresOriginalRequest, eventKey, recordActivity, type BotNotice } from "./bot-background-events.js";
 import {
   allowedArchive, archiveIntentPrompt, changedSessions, exchangeKey, proposalId, restoreSuggestions, selectSuggestion, suggestionContext,
   suggestionKey, suggestionPrompt, suggestionText, type Candidate, type SessionExchange, type SessionVersion,
@@ -140,6 +141,8 @@ const MAX_RETIRED_IDS = 64;
 const MAX_MANAGED_IDS = 256;
 const MAX_PENDING_NOTICES = 32;
 // Delay only business inferences and non-urgent reminders, never the runtime or the chat queue.
+// Snapshot limit: 64 interactions, each with review, submission and resolution identities.
+const MAX_APPROVAL_KEYS = 64 * 3;
 const EDGE_MS = { idle: 3_000, offline: 5_000, approval: 1_000 } as const;
 type WorkerEdge = keyof typeof EDGE_MS;
 const MAX_QUEUED_DISPATCHES = 32;
@@ -213,7 +216,7 @@ type PersistedItemMeta = {
   /** Only a malformed report authenticated for the current turn can set this. */
   invalidReceipt?: boolean;
   handled?: string[];
-  approval?: { key: string; requestId: string; extensionId: string; phase: "checking" | "manual" | "submitted" };
+  approval?: { key: string; noticeKey?: string; requestId: string; extensionId: string; phase: "checking" | "manual" | "submitted" };
   chainId?: string;
   taskPrompt?: string;
   keepOpen?: boolean;
@@ -221,6 +224,8 @@ type PersistedItemMeta = {
   /** A resumed assignment needs its authenticated receipt, not timestamp-matched transcript prose. */
   interrupted?: boolean;
   claudePrompt?: ClaudeWorkerPrompt;
+  // A report can race a still-live native interaction. Managed successes bind the head in Delivery instead.
+  pendingReport?: { outcome: "succeeded" | "failed"; summary: string; verdict?: BotCollabVerdict };
   reportedOutcome?: "succeeded" | "failed";
   activeQuestion?: { question: string; options?: string[] };
   autoReleaseAt?: number;
@@ -323,6 +328,8 @@ export type BotSessionOutput = {
   entries: BotTranscriptEntry[];
 };
 
+const DELEGATE_MCP_ALWAYS = "delegate_mcp_always";
+
 export type BotPendingApproval = {
   runtimeId: string;
   sessionId: string | null;
@@ -334,6 +341,7 @@ export type BotPendingApproval = {
   description?: string;
   expiresAt?: number;
   readOnly?: { operation: string; cwd: string; once: string };
+  mcpAlways?: CodexMcpAlways;
   toolName?: string;
   options?: Array<{ value: string; label: string; description?: string }>;
 };
@@ -406,6 +414,7 @@ export type BotHostCallbacks = {
     requestId: string;
     extensionId: string;
     once?: string;
+    mcpAlways?: CodexMcpAlways;
     decision: "approve" | "deny";
     reason: string;
   }) => Promise<{ ok: boolean; error?: string; chosenLabel?: string }>;
@@ -1814,7 +1823,7 @@ export class BotManager {
               ...(v.chainId ? { chainId: v.chainId } : {}),
               ...(v.approval?.key ? { approval: v.approval } : {}),
               ...(Array.isArray(v.previousTurns) ? { previousTurns: v.previousTurns.slice(-12) } : {}),
-              ...(Array.isArray(v.handled) ? { handled: v.handled.slice(-32) } : {}),
+              ...(Array.isArray(v.handled) ? { handled: v.handled.slice(-MAX_APPROVAL_KEYS) } : {}),
               ...(typeof v.taskPrompt === "string" && v.taskPrompt.trim() ? { taskPrompt: v.taskPrompt } : {}),
               ...(v.claudePrompt && typeof v.claudePrompt.commandId === "string" ? { claudePrompt: {
                 commandId: v.claudePrompt.commandId,
@@ -1828,6 +1837,8 @@ export class BotManager {
                 } } : {}),
               } } : {}),
               ...(v.keepOpen === true ? { keepOpen: true } : {}),
+              ...(typeof v.pendingReport?.summary === "string" && (v.pendingReport.outcome === "failed" || v.pendingReport.outcome === "succeeded")
+                ? { pendingReport: v.pendingReport } : {}),
               ...(v.reportedOutcome === "succeeded" || v.reportedOutcome === "failed"
                 ? { reportedOutcome: v.reportedOutcome }
                 : {}),
@@ -2350,13 +2361,14 @@ export class BotManager {
       },
 
       resolveApproval: async ({ itemId, actionRequestId, decision, optionId, note }) => {
+        if (optionId === DELEGATE_MCP_ALWAYS) return { ok: false, error: "持续权限委托仅限用户本人确认" };
         const ledger = await this.#loadLedger();
         if (this.#delivery(ledger, itemId)) return { ok: false, error: "不能通过审批工具改变交付范围或代批权限" };
         const item = ledger.items.find(i => i.id === itemId);
         if (item?.pendingAction?.requestId.startsWith("receipt-")) {
           return { ok: false, error: "仅用户可在工作台请求补交回执" };
         }
-        if (item?.pendingAction?.kind === "approval") {
+        if (item?.pendingAction?.kind === "approval" || (item?.origin === "watched" && !item.pendingAction)) {
           return { ok: false, error: "权限请求仅由后台受限委托或用户本人在工作台处理。" };
         }
         if (decision === "approve_once" && !ledger.allowApprovalDelegation) {
@@ -2563,6 +2575,11 @@ export class BotManager {
       i.sessionId === a.sessionId && i.agentKind === a.agentKind)).map(a => ({
       runtimeId: a.runtimeId, sessionId: a.sessionId, agentKind: a.agentKind, kind: a.kind,
       requestId: a.requestId, extensionId: a.extensionId, title: "请在子会话核对原始请求",
+      // The adapter builds these labels. Never forward elicitor text, arguments or descriptions.
+      ...(a.extensionId === "codex" && a.toolName === CODEX_MCP_REQUEST && a.kind === "select" ? {
+        description: a.mcpAlways ? appToolScope(a.mcpAlways) : "权限范围未核实，仅用户可选",
+        options: (a.options ?? []).map(({ value, label }) => ({ value, label })),
+      } : {}),
     }));
   }
 
@@ -5080,6 +5097,7 @@ export class BotManager {
     delete meta.inferredIdle;
     delete meta.finished;
     delete meta.approval;
+    delete meta.pendingReport;
     delete meta.activeQuestion;
   }
 
@@ -5192,7 +5210,7 @@ export class BotManager {
     const binding = meta.approval;
     if (binding?.phase !== "manual") return;
     const key = binding.key;
-    const remind = () => this.#publish(ledger, "decision", item.id, key, `任务 ${item.id} 有待处理请求，请在工作台或子会话核对。`);
+    const remind = () => this.#publish(ledger, "decision", item.id, binding.noticeKey ?? key, `任务 ${item.id} 有待处理请求，请在工作台或子会话核对。`);
     // Questions, missing registry proof and expiring requests cannot safely wait.
     if (!req || (req.kind !== "select" && req.kind !== "confirm") ||
         (req.expiresAt !== undefined && req.expiresAt <= Date.now() + EDGE_MS.approval)) return remind();
@@ -5202,10 +5220,7 @@ export class BotManager {
           item.pendingAction?.requestId !== `act-${key}` || item.status !== "needs_you" ||
           this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) === "offline") return;
       if (live && !live.some(a => approvalKey(item, a) === key && (a.expiresAt === undefined || a.expiresAt > Date.now()))) {
-        this.#clearApproval(item, meta);
-        recordActivity(item, "请求已处理或已过期");
-        await this.#commitEvent(ledger, internal, item);
-        if (live.length) await this.#routeApproval(ledger, internal, item, meta, {});
+        await this.#routeApproval(ledger, internal, item, meta, {}, live);
         return;
       }
       await remind();
@@ -5214,8 +5229,9 @@ export class BotManager {
 
   #clearApproval(item: BotDispatchItem, meta: PersistedItemMeta) {
     this.#cancelEdges(item, "approval");
-    if (meta.approval) meta.handled = [...(meta.handled ?? []), meta.approval.key].slice(-32);
+    if (meta.approval) meta.handled = [...(meta.handled ?? []), meta.approval.key].slice(-MAX_APPROVAL_KEYS);
     delete meta.approval;
+    if (meta.inferredIdle && !meta.awaitingTurnStart && !meta.pendingReport) return this.#offerReceipt(item, meta);
     const paused = meta.interrupted && meta.awaitingTurnStart;
     item.status = paused ? "needs_you" : "running";
     item.pendingAction = null;
@@ -5230,11 +5246,15 @@ export class BotManager {
     this.#cancelEdges(item, "idle");
     binding.phase = "manual";
     item.status = "needs_you";
-    item.pendingPrompt = "请进入子会话核对原始请求和权限范围后再决定。";
+    const policy = req?.mcpAlways && !meta.handled?.includes(eventKey("review", binding.key)) &&
+      this.#canReview(ledger, item, req, req.mcpAlways) ? req.mcpAlways : undefined;
+    item.pendingPrompt = policy ? `${appToolScope(policy)}仅委托 Bot 判断这次是否选择「始终允许」，也可在原会话亲自决定。`
+      : "请进入子会话核对原始请求和权限范围后再决定。";
     item.pendingAction = {
       requestId: `act-${binding.key}`, kind: "approval", title: item.title,
       prompt: item.pendingPrompt, createdAt: Date.now(),
-      options: req && (req.kind === "confirm" || req.kind === "select") ? [
+      options: policy ? [{ id: DELEGATE_MCP_ALWAYS, label: "委托 Bot 判断始终允许", tone: "primary" }]
+        : req && !requiresOriginalRequest(req) ? [
         { id: "approve_once", label: "批准一次", tone: "primary" },
         { id: "reject", label: "驳回", tone: "danger" },
       ] : [],
@@ -5244,17 +5264,32 @@ export class BotManager {
     if (notify) await this.#remindApproval(ledger, internal, item, meta, req);
   }
 
-  #canReview(ledger: PersistedBotLedger, item: BotDispatchItem, req: BotPendingApproval) {
+  #canReview(ledger: PersistedBotLedger, item: BotDispatchItem, req: BotPendingApproval, policy?: CodexMcpAlways) {
+    const meta = this.#internalCache?.itemMeta[item.id];
+    if (policy) {
+      // A live Apps proof enables an offer, never a standing grant. Only #respond can start this check.
+      if (item.origin === "watched" || !item.sessionId || item.sessionId !== req.sessionId || item.runtimeId !== req.runtimeId ||
+          (item.agentKind !== "codex" && item.agentKind !== "codexDesktop") || req.agentKind !== item.agentKind ||
+          req.extensionId !== "codex" || req.toolName !== CODEX_MCP_REQUEST || req.kind !== "select" || !req.requestId ||
+          // The live backend binds the active native turn even if the projected turn.started was missed.
+          !meta || meta.inferredIdle || meta.awaitingTurnStart || meta.finished || !policy.turnId ||
+          (meta.turnId && meta.turnId !== policy.turnId) || meta.previousTurns?.includes(policy.turnId) || policy.server !== "codex_apps" ||
+          req.mcpAlways?.connector !== policy.connector || req.mcpAlways.tool !== policy.tool ||
+          req.mcpAlways.turnId !== policy.turnId || req.mcpAlways.value !== policy.value ||
+          !req.options?.some(o => o.value === policy.value)) return false;
+    } else if (!ledger.allowApprovalDelegation || !eligibleApproval(item, req)) return false;
+    const delivery = this.#delivery(ledger, item.id);
+    if (meta?.pendingReport || (delivery && delivery.phase !== "working")) return false;
     const dirs = ledger.projectDirs ?? [];
     if (!this.#canManageItem(ledger, item) || !isAbsolute(item.cwd) || !isAbsolute(item.repoPath)) return false;
     const repo = this.#canonicalPrimaryPath(item.repoPath);
     const cwd = this.#canonicalPrimaryPath(item.cwd);
     const trees = this.#canonicalPrimaryPath(ledger.worktreeRoot || join(dirname(repo), "worktrees"));
     if (cwd !== repo && !cwd.startsWith(repo + sep) && !(item.branch && cwd.startsWith(trees + sep))) return false;
-    return ledger.enabled && ledger.allowApprovalDelegation && !!this.#callbacks?.respondApproval &&
+    return ledger.enabled && !!this.#callbacks?.respondApproval &&
       this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) !== "offline" &&
       (req.expiresAt === undefined || req.expiresAt > Date.now() + EDGE_MS.approval) &&
-      eligibleApproval(item, req) && !this.#isInsideBotHome(item.cwd) &&
+      !this.#isInsideBotHome(item.cwd) &&
       (!dirs.length || dirs.some(d => {
         const root = this.#canonicalPrimaryPath(d);
         return repo === root || repo.startsWith(root + sep);
@@ -5262,34 +5297,37 @@ export class BotManager {
   }
 
   async #routeApproval(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
-    meta: PersistedItemMeta, update: { requestId?: string; resolvedId?: string; pendingPrompt?: string | null }) {
+    meta: PersistedItemMeta, update: { requestId?: string; resolvedId?: string; pendingPrompt?: string | null },
+    snapshot?: BotPendingApproval[]) {
     const requestKey = (id: string) => eventKey("resolved", item.id, item.round, item.sessionId, id);
     if (update.resolvedId && !meta.handled?.includes(requestKey(update.resolvedId))) {
-      meta.handled = [...(meta.handled ?? []), requestKey(update.resolvedId)].slice(-32);
+      meta.handled = [...(meta.handled ?? []), requestKey(update.resolvedId)].slice(-MAX_APPROVAL_KEYS);
       await this.#saveInternalState(internal);
     }
-    const requests = await this.#approvals(item);
+    const requests = snapshot ?? await this.#approvals(item);
     const old = meta.approval;
+    const noticeKey = old?.noticeKey ?? old?.key;
+    const notice = noticeKey && ledger.notices?.find(n => n.id === eventKey(this.#botId, "decision", item.id, noticeKey));
     const remaining = requests?.filter(r => (r.expiresAt === undefined || r.expiresAt > Date.now()) &&
       !meta.handled?.includes(requestKey(r.requestId)) &&
       !meta.handled?.includes(approvalKey(item, r)));
     const pending = remaining?.find(r => r.requestId === old?.requestId);
     // A temporarily unavailable registry or runtime rebind must not upgrade a
     // request already handed to a human back into an automatic grant.
-    if (old && pending && old.key !== approvalKey(item, pending)) {
-      const notify = old.phase !== "manual" || !ledger.notices?.some(n => n.id === eventKey(this.#botId, "decision", item.id, old.key));
+    if (old && remaining && pending && old.key !== approvalKey(item, pending)) {
+      const notify = old.phase !== "manual" || !notice;
+      if (notice && noticeKey) old.noticeKey = noticeKey;
       this.#cancelEdges(item, "approval");
       old.key = approvalKey(item, pending);
       old.extensionId = pending.extensionId;
-      return this.#manual(ledger, internal, item, pending, notify);
+      await this.#manual(ledger, internal, item, pending, notify);
+      return this.#checkFollowing(ledger, internal, item, meta, remaining);
     }
     if (old && old.requestId !== update.resolvedId && remaining?.some(a => approvalKey(item, a) === old.key)) {
       if (old.phase === "manual") {
         // Re-arm unresolved reminders on restart. A duplicate snapshot must not move the deadline.
-        if (!ledger.notices?.some(n => n.id === eventKey(this.#botId, "decision", item.id, old.key))) {
-          await this.#remindApproval(ledger, internal, item, meta, pending);
-        }
-        return;
+        if (!notice) await this.#remindApproval(ledger, internal, item, meta, pending);
+        return this.#checkFollowing(ledger, internal, item, meta, remaining);
       }
       if (this.#checking.has(old.key)) return;
       // Lost in-flight operation on restart: never resubmit an ambiguous approval.
@@ -5301,61 +5339,114 @@ export class BotManager {
     }
     if (old && !remaining?.length && old.requestId !== update.resolvedId &&
         this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) === "offline") return;
+    const req = remaining?.[0];
     if (old || item.pendingAction?.kind === "approval") {
       this.#clearApproval(item, meta);
-      recordActivity(item, "请求已处理");
-      await this.#commitEvent(ledger, internal, item);
+      if (old?.phase !== "submitted") recordActivity(item, "请求已处理");
+      if (!req && !meta.pendingReport) await this.#commitEvent(ledger, internal, item);
     }
-    const req = remaining?.[0];
+    if (!req && meta.pendingReport) {
+      const report = meta.pendingReport;
+      delete meta.pendingReport;
+      await this.#applyReport(ledger, internal, item, report);
+      return;
+    }
+    if (!req && old) {
+      const d = this.#delivery(ledger, item.id);
+      if (d?.phase === "submitted") await this.#startDelivery(ledger, ledger.items.find(i => i.id === d.pair?.id) ?? item, d);
+      return;
+    }
     if (!req && (requests?.length || (!update.pendingPrompt && !update.requestId) ||
         (requests && this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "needs_you") ||
         (update.requestId && meta.handled?.includes(requestKey(update.requestId))))) return;
     const key = req ? approvalKey(item, req) : eventKey(item.id, item.round, update.requestId ?? "unavailable");
     meta.approval = { key, requestId: req?.requestId ?? update.requestId ?? "", extensionId: req?.extensionId ?? "", phase: "checking" };
-    if (!req || item.status !== "running" || !this.#canReview(ledger, item, req)) return this.#manual(ledger, internal, item, req);
+    // Share only the reminder while handing off an overlapping burst. A drained
+    // registry ends the burst; every decision still has its own binding.
+    if (notice && noticeKey && Date.now() - notice.timestamp < EDGE_MS.approval) meta.approval.noticeKey = noticeKey;
+    if (!req || item.status !== "running" || meta.handled?.includes(eventKey("review", key)) || !this.#canReview(ledger, item, req)) {
+      await this.#manual(ledger, internal, item, req);
+      if (req && remaining) await this.#checkFollowing(ledger, internal, item, meta, remaining);
+      return;
+    }
+    await this.#reviewApproval(ledger, internal, item, meta, req);
+  }
+
+  // The visible request stays pinned. Use the existing registry (not a second
+  // queue) to find one independent, provably delegated read at a time.
+  async #checkFollowing(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
+    meta: PersistedItemMeta, remaining: BotPendingApproval[]) {
+    const current = meta.approval;
+    if (!current || current.phase !== "manual" || item.status !== "needs_you" || meta.inferredIdle ||
+        !current.extensionId || this.#checking.has(current.key)) return;
+    const next = remaining.find(r => r.requestId !== current.requestId &&
+      !meta.handled?.includes(eventKey("review", approvalKey(item, r))) && this.#canReview(ledger, item, r));
+    if (next) await this.#reviewApproval(ledger, internal, item, meta, next);
+  }
+
+  async #reviewApproval(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
+    meta: PersistedItemMeta, req: BotPendingApproval, policy?: CodexMcpAlways) {
+    const binding = meta.approval!;
+    const key = approvalKey(item, req);
+    const primary = binding.key === key;
+    const owner = binding.key;
+    const current = () => !this.#disposed && ledger.enabled && ledger.items.includes(item) &&
+      internal.itemMeta[item.id] === meta && meta.approval === binding && binding.key === owner &&
+      (primary ? item.status === "running" : item.status === "needs_you" && binding.phase === "manual" &&
+        item.pendingAction?.requestId === `act-${owner}`);
+    // Consume the click before scheduling. A lost/vetoed review must never be retried.
+    if (policy) {
+      binding.phase = "checking";
+      item.status = "running";
+      item.pendingAction = null;
+      item.pendingPrompt = null;
+    }
+    if (!primary || policy) meta.handled = [...(meta.handled ?? []), eventKey("review", key)].slice(-MAX_APPROVAL_KEYS);
     const epoch = this.#authorizationEpoch;
     const turnId = meta.turnId;
-    const proof = { ...req.readOnly! };
-    this.#checking.add(key);
-    recordActivity(item, "核对单次只读授权");
+    const proof = req.readOnly && { ...req.readOnly };
+    const eligible = (target: BotPendingApproval) => this.#canReview(ledger, item, target, policy) &&
+      (policy ? approvalKey(item, target) === key : !!proof && target.readOnly?.operation === proof.operation &&
+        target.readOnly.once === proof.once && target.readOnly.cwd === proof.cwd);
+    this.#checking.add(owner);
+    recordActivity(item, policy ? "核对本次持续权限委托" : "核对单次只读授权");
     await this.#commitEvent(ledger, internal, item);
-    void this.#background.run(signal => this.#coreEngine.reviewReadOnly(proof.operation, signal), this.#backgroundTimeoutMs)
+    void this.#background.run(signal => policy ? this.#coreEngine.reviewMcpAlways({
+      task: item.title, scope: appToolScope(policy), choices: req.options!.map(o => `${o.value}: ${o.label}`),
+    }, signal) : this.#coreEngine.reviewReadOnly(proof!.operation, signal), this.#backgroundTimeoutMs)
       .then(allow => this.#serialize(async () => {
-        this.#checking.delete(key);
-        if (this.#disposed || !ledger.enabled || !ledger.items.includes(item) || internal.itemMeta[item.id] !== meta ||
-            meta.approval?.key !== key || meta.approval.phase !== "checking" || item.status !== "running") return;
+        this.#checking.delete(owner);
+        if (!current() || (primary && binding.phase !== "checking")) return;
         const live = await this.#approvals(item);
-        const target = live?.find(a => approvalKey(item, a) === key);
-        if (this.#disposed || item.status !== "running" || meta.approval?.key !== key) return;
+        const resolved = meta.handled?.includes(eventKey("resolved", item.id, item.round, item.sessionId, req.requestId));
+        const target = !resolved ? live?.find(a => approvalKey(item, a) === key) : undefined;
+        if (!current()) return;
         if (live && !target && this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "offline") {
-          this.#clearApproval(item, meta);
-          recordActivity(item, "请求已在别处处理");
-          await this.#commitEvent(ledger, internal, item);
-          if (live.length) await this.#routeApproval(ledger, internal, item, meta, {});
-          return;
+          return this.#routeApproval(ledger, internal, item, meta, {}, live);
         }
-        if (allow && epoch === this.#authorizationEpoch && turnId === meta.turnId && target &&
-            target.readOnly?.operation === proof.operation && target.readOnly.once === proof.once &&
-            target.readOnly.cwd === proof.cwd && this.#canReview(ledger, item, target)) {
-          meta.approval.phase = "submitted";
+        if (allow && epoch === this.#authorizationEpoch && turnId === meta.turnId && target && eligible(target)) {
+          if (primary) binding.phase = "submitted";
           await this.#saveInternalState(internal);
           const res = await this.#bounded(async () => {
-            if (!(await this.#canContactItem(ledger, item)) || this.#disposed || item.status !== "running" || epoch !== this.#authorizationEpoch || !this.#canReview(ledger, item, target) ||
-                !ledger.items.includes(item) || meta.approval?.key !== key || target.readOnly?.operation !== proof.operation ||
-                target.readOnly.once !== proof.once || target.readOnly.cwd !== proof.cwd) return;
+            if (!(await this.#canContactItem(ledger, item)) || !current() || epoch !== this.#authorizationEpoch ||
+                turnId !== meta.turnId || !eligible(target)) return;
             return this.#callbacks?.respondApproval?.({ runtimeId: target.runtimeId, requestId: target.requestId,
-              extensionId: target.extensionId, decision: "approve", once: proof.once, reason: "已委托的单次只读操作" });
+              extensionId: target.extensionId, decision: "approve", ...(policy
+                ? { mcpAlways: policy, reason: "本请求已明确委托判断始终允许" }
+                : { once: proof!.once, reason: "已委托的单次只读操作" }) });
           });
-          if (this.#disposed || item.status !== "running" || meta.approval?.key !== key) return;
+          if (!current()) return;
           if (res?.ok) {
-            this.#clearApproval(item, meta);
-            recordActivity(item, "已代批 · 仅本次");
-            await this.#commitEvent(ledger, internal, item);
-            if (live && live.length > 1) await this.#routeApproval(ledger, internal, item, meta, {});
-            return;
+            recordActivity(item, policy ? "已提交始终允许" : "已代批 · 仅本次");
+            if (!primary) {
+              meta.handled = [...(meta.handled ?? []), key].slice(-MAX_APPROVAL_KEYS);
+              await this.#commitEvent(ledger, internal, item);
+            }
+            return this.#routeApproval(ledger, internal, item, meta, primary ? { resolvedId: req.requestId } : {});
           }
         }
-        await this.#manual(ledger, internal, item, target);
+        if (primary) await this.#manual(ledger, internal, item, target);
+        if (live && (!primary || live.length > 1)) await this.#routeApproval(ledger, internal, item, meta, {}, live);
       })).catch(() => undefined);
   }
 
@@ -5437,13 +5528,16 @@ export class BotManager {
             }
             return;
           }
-          if (isPeer && delivery.phase === "submitted" && update.status === "idle") {
+          if (isPeer && delivery.phase === "submitted" && !meta.approval && update.status === "idle") {
             await this.#startDelivery(ledger, owner, delivery);
             return;
           }
         }
         if (delivery.phase === "blocked" || delivery.phase === "stopped") return;
         if (delivery.phase !== "working") {
+          if (delivery.phase === "submitted" && meta.approval && update.status !== "error") {
+            return this.#routeApproval(ledger, internal, item, meta, update);
+          }
           if (update.pendingPrompt || update.status === "error" || (update.status === "running" && delivery.phase !== "submitted")) {
             await this.#pauseDelivery(ledger, item, delivery, "交卷后会话状态变化，请核实");
             await this.#checkpoint(ledger);
@@ -5548,6 +5642,8 @@ export class BotManager {
       if ((update.turnStarted || (!meta.turnId && update.status === "running")) && update.turnId && update.turnId !== meta.turnId) {
         this.#cancelEdges(item, meta.approval ? "idle" : undefined);
         meta.previousTurns = previousWorkerTurns(meta);
+        if (meta.turnId) delete meta.pendingReport;
+        if (meta.approval) delete meta.inferredIdle;
         meta.turnId = update.turnId;
         if (meta.interrupted && meta.awaitingTurnStart && item.status === "needs_you" && !meta.approval && !item.pendingAction) {
           item.status = "running";
@@ -5578,6 +5674,7 @@ export class BotManager {
       if (update.status === "error") {
         this.#cancelEdges(item);
         if (meta.approval) this.#clearApproval(item, meta);
+        delete meta.pendingReport;
         delete meta.activeQuestion;
         item.pendingAction = null;
         return this.#finishObservedTurn(ledger, internal, item, meta, true, update.lastAssistantSummary);
@@ -5643,7 +5740,7 @@ export class BotManager {
         if (this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "idle" ||
             meta.approval || item.pendingAction || item.status !== "running") return;
         const requests = await this.#approvals(item);
-        if (requests?.length) await this.#routeApproval(ledger, internal, item, meta, {});
+        if (requests?.length) await this.#routeApproval(ledger, internal, item, meta, {}, requests);
         if (this.#disposed || !ledger.enabled || meta.approval || item.status !== "running" ||
             this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "idle") return;
         await this.#finishObservedTurn(ledger, internal, item, meta, false, meta.finished?.summary);
@@ -5740,7 +5837,8 @@ export class BotManager {
     if (!ledger.enabled || !this.#canManageItem(ledger, item)) return { ok: false, error: "Bot or task unavailable" };
     if (meta.interrupted && meta.awaitingTurnStart) return { ok: false, error: "等待原会话继续执行" };
     const receiptPending = meta.inferredIdle && item.pendingAction?.requestId.startsWith("receipt-");
-    if (d && (isPeer !== Boolean(d.pair?.waiting) || d.phase !== "working" || (item.pendingAction && !receiptPending))) {
+    const reportingDuringApproval = action === "worker-done" && meta.approval && item.pendingAction?.kind === "approval";
+    if (d && (isPeer !== Boolean(d.pair?.waiting) || d.phase !== "working" || (item.pendingAction && !receiptPending && !reportingDuringApproval))) {
       return { ok: false, error: "Invalid or stale delivery callback" };
     }
 
@@ -5859,15 +5957,40 @@ export class BotManager {
         return { ok: true, text: `已记录 [${item.id}] 交卷，等待 Claude Code 确认本轮执行结果` };
       }
     }
+    // The registry can already contain a request while its notification is
+    // still waiting for the same serialized commit as this receipt.
+    const live = item.agentKind !== "claude" && !meta.reportedOutcome && !meta.activeQuestion
+      ? await this.#approvals(item) : undefined;
+    if (!d && (meta.reportedOutcome || meta.activeQuestion || (item.status !== "running" && item.status !== "needs_you"))) {
+      return { ok: true, text: "Already handled" };
+    }
+    if (meta.pendingReport || ((!d || outcome === "failed") && (meta.approval || live?.length))) {
+      meta.pendingReport ??= { outcome, summary: summary.slice(0, 1024), ...(verdict ? { verdict } : {}) };
+      await this.#saveInternalState(internal);
+      await this.#routeApproval(ledger, internal, item, meta, {}, live);
+      return { ok: true, text: meta.pendingReport ? "交卷已记录，原会话仍有待处理请求" : "交卷已处理" };
+    }
+    return this.#applyReport(ledger, internal, item, { outcome, summary, ...(verdict ? { verdict } : {}) }, live);
+  }
+
+  // Deferred receipts follow exactly the same delivery checks and failure path as immediate ones.
+  async #applyReport(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
+    flags: NonNullable<PersistedItemMeta["pendingReport"]>, live?: BotPendingApproval[]) {
+    const { outcome, summary, verdict } = flags;
+    const meta = internal.itemMeta[item.id]!;
+    const d = this.#delivery(ledger, item.id);
     if (d) {
+      const isPeer = item.id === d.pair?.reviewerId;
       if (meta.inferredIdle) {
         this.#cancelEdges(item, "idle");
         delete meta.awaitingTurnStart;
         delete meta.inferredIdle;
         delete meta.invalidReceipt;
-        item.pendingAction = null;
-        item.pendingPrompt = null;
-        item.status = "running";
+        if (!meta.approval) {
+          item.pendingAction = null;
+          item.pendingPrompt = null;
+          item.status = "running";
+        }
         await this.#saveInternalState(internal);
       }
       if (flags.outcome === "failed") {
@@ -5894,14 +6017,13 @@ export class BotManager {
           }
         } catch { if (d.phase === "submitted") await this.#pauseDelivery(ledger, item, d, "无法核对授权、交卷提交或审查结论"); }
       }
-      await this.#checkpoint(ledger);
-      if (d.phase === "submitted") await this.#startDelivery(ledger, ledger.items.find(i => i.id === d.pair?.id) ?? item, d);
+      await this.#commitEvent(ledger, internal, item);
+      if (d.phase === "submitted") {
+        if (meta.approval || live?.length) await this.#routeApproval(ledger, internal, item, meta, {}, live);
+        if (!meta.approval && d.phase === "submitted") await this.#startDelivery(ledger, ledger.items.find(i => i.id === d.pair?.id) ?? item, d);
+      }
       return { ok: true, text: `收到交卷 [${item.id}]；仅 Host 独立核验后可结项。` };
     }
-    if (meta.reportedOutcome || meta.activeQuestion || (item.status !== "running" && item.status !== "needs_you")) {
-      return { ok: true, text: "Already handled" };
-    }
-    if (meta.approval) this.#clearApproval(item, meta);
     return await this.#settleWorkerReport(ledger, internal, item, outcome, summary, verdict);
   }
 
@@ -6138,7 +6260,7 @@ export class BotManager {
       if (item.origin !== "watched" || meta?.approval || meta?.activeQuestion || input.decision === "select") return unavailable();
       const matches = (await this.#approvals(item))?.filter(r => r.requestId === input.actionRequestId);
       const target = matches?.length === 1 ? matches[0] : undefined;
-      if (!target || !this.#callbacks?.respondApproval || !(await this.#canContactItem(ledger, item)) ||
+      if (!target || requiresOriginalRequest(target) || !this.#callbacks?.respondApproval || !(await this.#canContactItem(ledger, item)) ||
           item.pendingAction || item.status !== "needs_you" || this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) === "offline") return unavailable();
       const res = await this.#bounded(async () => this.#callbacks?.respondApproval?.({ runtimeId: target.runtimeId,
         requestId: target.requestId, extensionId: target.extensionId,
@@ -6149,18 +6271,25 @@ export class BotManager {
       const binding = meta?.approval;
       const live = await this.#approvals(item);
       const target = live?.find(r => binding && binding.key === approvalKey(item, r));
-      if (!binding || !meta || !live || !this.#callbacks?.respondApproval || input.decision === "select" ||
+      if (!binding || !meta || !live || !this.#callbacks?.respondApproval ||
           this.#callbacks.runtimeStatus(item.runtimeId, item.sessionId) === "offline") {
         return { status: "error", message: "请在原会话中核对请求", snapshot: await this.read() };
       }
       if (!target || binding.phase !== "manual" || item.pendingAction !== pending) {
         if (!target && item.pendingAction === pending) {
-          this.#clearApproval(item, meta);
-          await this.#commitEvent(ledger, internal, item);
+          await this.#routeApproval(ledger, internal, item, meta, {}, live);
         }
-        if (!target && live.length) await this.#routeApproval(ledger, internal, item, meta, {});
         return { status: "already_resolved", snapshot: await this.read() };
       }
+      if (input.decision === "select") {
+        if (!target.mcpAlways || input.optionId !== DELEGATE_MCP_ALWAYS || !pending.options.some(o => o.id === input.optionId) ||
+            pending.requestId !== `act-${binding.key}` || meta.handled?.includes(eventKey("review", binding.key)) ||
+            !this.#canReview(ledger, item, target, target.mcpAlways)) return unavailable();
+        if (this.#checking.has(binding.key)) return { status: "error", message: "正在核对另一项请求", snapshot: await this.read() };
+        await this.#reviewApproval(ledger, internal, item, meta, target, { ...target.mcpAlways });
+        return { status: "applied", snapshot: await this.read() };
+      }
+      if (!pending.options.length || requiresOriginalRequest(target)) return { status: "error", message: "请在原会话中核对请求", snapshot: await this.read() };
       if (!(await this.#canContactItem(ledger, item)) || meta.approval !== binding || item.pendingAction !== pending) return unavailable();
       binding.phase = "submitted";
       const res = await this.#bounded(async () => this.#callbacks?.respondApproval?.({ runtimeId: target.runtimeId,
@@ -6170,10 +6299,8 @@ export class BotManager {
         binding.phase = "manual";
         return { status: "error", message: "未能处理，请在子会话确认", snapshot: await this.read() };
       }
-      this.#clearApproval(item, meta);
       recordActivity(item, "已人工处理");
-      await this.#commitEvent(ledger, internal, item);
-      if (live.length > 1) await this.#routeApproval(ledger, internal, item, meta, {});
+      await this.#routeApproval(ledger, internal, item, meta, { resolvedId: target.requestId });
     } else if (meta?.activeQuestion) {
       const message = input.note?.trim() || input.optionId || (input.decision === "reject" ? "暂停，等待调整" : "按默认方案继续");
       const result = await this.#sendToWorkerFromTool({ itemId: item.id, message });

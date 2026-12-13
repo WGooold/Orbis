@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BotDispatchItem } from "@orbis/protocol";
+import { CODEX_MCP_REQUEST } from "./codex-interactions.js";
 import type { BotPendingApproval } from "./bot-manager.js";
 
 /** Only these records can cross into the synthetic chat source. Never model input. */
@@ -22,7 +23,16 @@ export function recordActivity(item: BotDispatchItem, label: string): void {
 }
 
 export function approvalKey(item: BotDispatchItem, req: BotPendingApproval): string {
-  return eventKey(item.id, item.round, req.runtimeId, req.sessionId, req.extensionId, req.requestId);
+  const identity = [item.id, item.round, req.runtimeId, req.sessionId, req.extensionId, req.requestId];
+  return req.mcpAlways ? eventKey(...identity, req.mcpAlways, req.options?.map(o => [o.value, o.label])) : eventKey(...identity);
+}
+
+// Workbench shortcuts cannot express arbitrary input or MCP persistence.
+export function requiresOriginalRequest(req: BotPendingApproval): boolean {
+  if (req.toolName === CODEX_MCP_REQUEST) return true;
+  if (req.kind === "confirm") return false;
+  // A label is not evidence of a one-shot choice, even for a human shortcut.
+  return req.kind !== "select" || !req.readOnly || !req.options?.some(o => o.value === req.readOnly?.once);
 }
 
 export function isReadOperation(operation: unknown): operation is string {
