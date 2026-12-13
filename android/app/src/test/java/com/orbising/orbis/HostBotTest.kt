@@ -5,6 +5,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    // Only the explicit one-shot dock action is an approval. A selection is not.
+    @Test
+    fun nativeChoicesAreNotDockGrants() {
+        assertEquals("approve_once", botDockDecision("approval", "approve_once"))
+        assertEquals("reject", botDockDecision("approval", "reject"))
+        assertEquals("select", botDockDecision("select", "approve_once"))
+        assertEquals("select", botDockDecision("select", "resubmit_receipt"))
+    }
+
     // Recovery is a selection in the existing dock, not a delegable approval.
     @Test
     fun receiptSelectionReachesPersonalDockAndPreservesRequestIdentity() {
@@ -205,6 +214,10 @@ class HostBotTest {
         assertEquals(1, BotWorkbench(tasks + ask, listOf(group), delegating = true).personalCount)
         assertTrue(permission.copy(pendingAction = null).needsPersonalDecision(true))
         assertTrue(permission.copy(origin = "watched").needsPersonalDecision(true))
+        // Delegated reads must not hide or convert a persistent policy selection.
+        val opt = BotPendingActionOptionUi("delegate_mcp_always", "委托 Bot 判断始终允许")
+        assertTrue(permission.copy(pendingAction = permission.pendingAction!!.copy(options = listOf(opt))).needsPersonalDecision(true))
+        assertEquals("select", botDockDecision("approval", opt.id))
         assertEquals(0, BotWorkbench(emptyList(), emptyList()).hintCount)
     }
 

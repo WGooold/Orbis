@@ -32,6 +32,8 @@ import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotWorkerStartupError, type BotManager, type BotPendingApproval } from "./bot-manager.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
+import { CODEX_MCP_REQUEST } from "./codex-interactions.js";
+import { requiresOriginalRequest } from "./bot-background-events.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
@@ -3675,9 +3677,12 @@ export class HostService {
               }))
               .filter(o => o.value.length > 0)
           : undefined;
-        const readOnly = this.#backends.find(b => b.ownsRuntime(rt.runtimeId))?.delegableRead?.(rt.runtimeId, req.requestId);
+        const backend = this.#backends.find(b => b.ownsRuntime(rt.runtimeId));
+        const readOnly = backend?.delegableRead?.(rt.runtimeId, req.requestId);
+        const mcpAlways = backend?.mcpAlways?.(rt.runtimeId, req.requestId);
         out.push({
           ...(readOnly ? { readOnly } : {}),
+          ...(mcpAlways ? { mcpAlways } : {}),
           ...(typeof req.expiresAt === "number" ? { expiresAt: req.expiresAt } : {}),
           runtimeId: rt.runtimeId,
           sessionId: rt.sessionId ?? scope.key.sessionId,
@@ -3701,42 +3706,34 @@ export class HostService {
     extensionId: string,
     decision: "approve" | "deny",
     once?: string,
+    policy?: BotPendingApproval["mcpAlways"],
   ): { ok: boolean; error?: string; chosenLabel?: string } {
     const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId);
     if (!target || target.extensionId !== extensionId || (once !== undefined && target.readOnly?.once !== once)) {
       return { ok: false, error: "Approval request is no longer pending" };
     }
+    if (!policy && requiresOriginalRequest(target)) return { ok: false, error: "请在原会话中核对请求" };
     let response: InteractionResponse | undefined;
     let chosenLabel: string | undefined;
-    if (target.kind === "confirm") {
+    if (policy) {
+      const live = target.mcpAlways;
+      if (decision !== "approve" || once !== undefined || !live || target.kind !== "select" ||
+          target.toolName !== CODEX_MCP_REQUEST || extensionId !== "codex" ||
+          (target.agentKind !== "codex" && target.agentKind !== "codexDesktop") ||
+          live.server !== policy.server || live.connector !== policy.connector || live.tool !== policy.tool ||
+          live.turnId !== policy.turnId || live.value !== policy.value || !target.options?.some(o => o.value === live.value)) {
+        return { ok: false, error: "原始权限范围或选项已失效" };
+      }
+      response = { kind: "select", value: live.value };
+    } else if (target.kind === "confirm") {
       response = { kind: "confirm", value: decision === "approve" };
       chosenLabel = decision === "approve" ? "confirm:true" : "confirm:false";
-    } else if (target.kind === "select") {
-      const options = target.options ?? [];
-      const standingPattern = /\b(always|permanent|forever|session|standing|remember|all)\b|始终|永久|总是|记住|本会话/i;
-      if (decision === "approve") {
-        const allowOncePattern = /\b(allow[_ -]?once|once|allow|approve|yes|accept|permit)\b|允许一次|单次允许|仅本次|允许|同意/i;
-        const candidate = options.find(o => (once === undefined || once === o.value) && !standingPattern.test(`${o.value} ${o.label}`) && allowOncePattern.test(`${o.value} ${o.label}`));
-        if (!candidate) {
-          return { ok: false, error: "This prompt has no safe one-time allow option; please approve it manually on your phone." };
-        }
-        response = { kind: "select", value: candidate.value };
-        chosenLabel = candidate.label;
-      } else {
-        const denyOncePattern = /\b(deny|reject|decline|refuse|no|cancel|block)\b|拒绝|不同意|取消/i;
-        const candidate = options.find(o => !standingPattern.test(`${o.value} ${o.label}`) && denyOncePattern.test(`${o.value} ${o.label}`));
-        if (candidate) {
-          response = { kind: "select", value: candidate.value };
-          chosenLabel = candidate.label;
-        } else {
-          response = { kind: "cancel" };
-          chosenLabel = "cancel";
-        }
-      }
+    } else if (decision === "approve") {
+      const option = target.options?.find(o => o.value === target.readOnly?.once);
+      if (!option) return { ok: false, error: "请在原会话中核对请求" };
+      response = { kind: "select", value: option.value };
+      chosenLabel = option.label;
     } else {
-      if (decision === "approve") {
-        return { ok: false, error: `Prompt kind '${target.kind}' requires human input and cannot be auto-approved.` };
-      }
       response = { kind: "cancel" };
       chosenLabel = "cancel";
     }
@@ -3748,7 +3745,9 @@ export class HostService {
         if (res === "handled") {
           // Codex reports a dispatch as handled even on a synchronous send failure.
           // Its proof is consumed on successful submission, not before it.
-          if (once !== undefined && b.delegableRead?.(runtimeId, requestId)) return { ok: false, error: "Submission not confirmed" };
+          if ((once !== undefined && b.delegableRead?.(runtimeId, requestId)) || (policy && b.mcpAlways?.(runtimeId, requestId))) {
+            return { ok: false, error: "Submission not confirmed" };
+          }
           return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
         }
         return { ok: false, error: res === "offline" ? "Target session offline" : "Backend does not support approval response" };
@@ -3868,8 +3867,8 @@ export class HostService {
       },
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
-      respondApproval: async ({ runtimeId, requestId, extensionId, decision, once }) =>
-        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, once),
+      respondApproval: async ({ runtimeId, requestId, extensionId, decision, once, mcpAlways }) =>
+        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, once, mcpAlways),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         const runtimeId = botRuntimeId(botId);

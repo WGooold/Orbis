@@ -64,6 +64,71 @@ describe("Codex interaction wire contracts", () => {
     expect(interaction.decode({ kind: "cancel" })).toEqual({ answers: {} });
   });
 
+  // Synthetic app-server message-only form, not a captured Computer Use request.
+  it("round-trips only the MCP persistence modes advertised for this request", () => {
+    const form = (persist: unknown) => prepareCodexInteraction("mcpServer/elicitation/request", {
+      mode: "form", serverName: "example", message: "Always allow?", environmentId: "test-environment",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", persist, tool_name: "example_tool",
+        tool_params_display: [{ name: "app", display_name: "Application", value: "Editor" }], tool_params: { hidden: "ignored" } },
+    }, base);
+    const interaction = form(["always", "session", "always", "unknown"]);
+    const request = interaction.request;
+    expect(request.kind).toBe("select");
+    if (request.kind !== "select") throw new Error("missing MCP choices");
+    expect(request.options.map(o => o.label)).toEqual(["允许一次", "本会话允许", "始终允许 (Always Allow)", "取消"]);
+    for (const detail of ["example_tool", "Application", "Editor", "test-environment"]) expect(request.description).toContain(detail);
+    expect(request.description).not.toContain("ignored");
+    expect(interaction.decode({ kind: "select", value: "0" })).toEqual({ action: "accept", content: null, _meta: null });
+    for (const [value, persist] of [["1", "session"], ["2", "always"]] as const) {
+      expect(interaction.decode({ kind: "select", value })).toEqual({ action: "accept", content: null, _meta: { persist } });
+    }
+    expect(interaction.decode({ kind: "select", value: "3" })).toMatchObject({ action: "cancel" });
+    expect(interaction.decode({ kind: "cancel" })).toEqual({ action: "cancel", content: null, _meta: { codex_approval_cancellation_reason: "user" } });
+    expect(() => interaction.decode({ kind: "confirm", value: true })).toThrow();
+    expect(() => interaction.decode({ kind: "select", value: "always" })).toThrow();
+    expect(form("always").decode({ kind: "select", value: "1" })).toMatchObject({ _meta: { persist: "always" } });
+    for (const unsupported of [undefined, true, "ALWAYS", { always: true }]) {
+      expect(form(unsupported).request).toMatchObject({ kind: "select", options: [{ label: "允许一次" }, { label: "取消" }] });
+    }
+  });
+
+  // Only Codex's own Apps tool policy identifies the persisted connector/tool key.
+  it("binds the advertised Always value to an unambiguous Apps tool, not text or registration names", () => {
+    const request = (extra = {}, patch = {}, apps = new Map([["example", "app_test"]])) => prepareCodexInteraction("mcpServer/elicitation/request", {
+      mode: "form", serverName: "codex_apps", threadId: "thread", turnId: "t", environmentId: null,
+      message: "Always Allow", requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", source: "connector", connector_id: "app_test", tool_name: "example",
+        persist: ["session", "always"], ...extra }, ...patch,
+    }, base, undefined, apps);
+    expect(request({}, {}, new Map()).mcpAlways).toBeUndefined();
+    expect(request({}, {}, new Map([["example", "other"]])).mcpAlways).toBeUndefined();
+    const interaction = request();
+    expect(interaction.mcpAlways).toEqual({ server: "codex_apps", connector: "app_test", tool: "example", turnId: "t", value: "2" });
+    expect(interaction.request.description).toContain("app_test");
+    expect(interaction.decode({ kind: "select", value: interaction.mcpAlways!.value }))
+      .toEqual({ action: "accept", content: null, _meta: { persist: "always" } });
+    expect(request({ persist: "always" }).mcpAlways?.value).toBe("1");
+    for (const bad of [{ persist: "session" }, { persist: "Always Allow" }, { persist: ["always", "always"] },
+      { approvals_reviewer: "guardian" }, { codex_conversation_grant: true }, { link_id: "external" }, { connector_id: "" }, { connector_id: "a\nb" },
+      { source: "user" }, { tool_name: null }, { codex_sensitive_action: true }, { codex_requires_user_input: true },
+      { codex_approval_kind: "browser_auth" }, { scope: "unknown" }]) expect(request(bad).mcpAlways).toBeUndefined();
+    for (const bad of [{ serverName: "example" }, { environmentId: "remote" }, { environmentId: undefined },
+      { requestedSchema: { type: "object", properties: {}, required: "unknown" } }, { turnId: null }]) {
+      expect(request({}, bad).mcpAlways).toBeUndefined();
+    }
+  });
+
+  it("keeps real MCP fields as user answers, not persistence grants", () => {
+    const form = prepareCodexInteraction("mcpServer/elicitation/request", {
+      mode: "form", _meta: { persist: "always" }, requestedSchema: { type: "object", required: ["choice"],
+        properties: { choice: { type: "string", oneOf: [{ title: "Always Allow", const: "native-value" }] } } },
+    }, base);
+    expect(form.request).toMatchObject({ kind: "questionnaire", questions: [{ options: [{ label: "Always Allow" }] }] });
+    expect(form.decode({ kind: "questionnaire", answers: [{ id: "choice", values: ["0"] }] }))
+      .toEqual({ action: "accept", content: { choice: "native-value" } });
+  });
+
   it("elicitation forms validate typed values before returning MCP content", () => {
     const interaction = prepareCodexInteraction("mcpServer/elicitation/request", {
       mode: "form", serverName: "demo", message: "Set up the task", requestedSchema: {

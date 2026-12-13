@@ -2282,6 +2282,12 @@ internal fun OrbisBotSettledArchiveBar(
     }
 }
 
+internal fun botDockDecision(kind: String, optionId: String): String = when {
+    kind == "approval" && optionId == "approve_once" -> "approve_once"
+    optionId == "reject" || optionId == "deny" -> "reject"
+    else -> "select"
+}
+
 /**
  * Floating 0-Token Decision Dock (`吸底拍板坞`) anchored directly above the composer
  * whenever an active dispatch or watched session enters `needs_you`.
@@ -2367,7 +2373,7 @@ internal fun OrbisBotDecisionDock(
                         ?: L10n.tr("需要你确认下一步操作"),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.ink,
-                    maxLines = 3,
+                    maxLines = if (action?.options?.firstOrNull()?.id == "delegate_mcp_always") Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 action?.commandPreview?.takeIf(String::isNotBlank)?.let { cmd ->
@@ -2393,11 +2399,7 @@ internal fun OrbisBotDecisionDock(
                         action.options.take(3).forEach { opt ->
                             val isApprove = opt.tone == "primary" || opt.id == "approve" || opt.id == "allow"
                             val isDanger = opt.tone == "danger" || opt.id == "reject" || opt.id == "deny"
-                            val decision = when {
-                                opt.id == "approve" || opt.id == "allow" -> "approve"
-                                opt.id == "reject" || opt.id == "deny" -> "reject"
-                                else -> "select"
-                            }
+                            val decision = botDockDecision(action.kind, opt.id)
                             NeumorphTextButton(
                                 text = opt.label,
                                 onClick = { onRespond(pendingItem, decision, opt.id) },
@@ -2408,7 +2410,7 @@ internal fun OrbisBotDecisionDock(
                                 modifier = Modifier.testTag("orbis-bot-dock-opt-${opt.id}"),
                             )
                         }
-                    } else if (action != null) {
+                    } else if (action != null && action.kind != "approval") {
                         NeumorphTextButton(
                             text = L10n.tr("拒绝"),
                             onClick = { onRespond(pendingItem, "reject", null) },

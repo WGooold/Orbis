@@ -1496,7 +1496,7 @@ struct OrbisBotDecisionDock: View {
             Text(promptText)
                 .font(.orbisCaption())
                 .foregroundStyle(palette.secondary)
-                .lineLimit(3)
+                .lineLimit(action?.options.first?.id == "delegate_mcp_always" ? nil : 3)
 
             if let options = action?.options, !options.isEmpty {
                 HStack(spacing: 8) {
@@ -1517,7 +1517,7 @@ struct OrbisBotDecisionDock: View {
                         .disabled(store.connection != .secured)
                     }
                 }
-            } else if !localWait {
+            } else if !localWait && action?.kind != "approval" {
                 HStack(spacing: 8) {
                     dockButton(L10n.tr("驳回"), tint: palette.error) {
                         store.respondHostBotAction(itemId: item.id, actionRequestId: reqId, decision: "reject")

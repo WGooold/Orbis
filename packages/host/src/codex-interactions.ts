@@ -7,7 +7,11 @@ import {
 
 type RecordValue = Record<string, unknown>;
 type Base = Pick<InteractionRequest, "runtimeId" | "requestId" | "extensionId" | "expiresAt">;
+export type CodexMcpAlways = Readonly<{
+  server: "codex_apps"; connector: string; tool: string; turnId: string; value: string;
+}>;
 export type CodexInteraction = {
+  mcpAlways?: CodexMcpAlways;
   request: InteractionRequest;
   decline: unknown;
   decode: (response: InteractionResponse) => unknown;
@@ -59,7 +63,7 @@ export function codexDecline(method: string): unknown {
 function select(
   base: Base, title: string, description: string,
   choices: Array<{ label: string; description?: string; result: unknown }>,
-  decline: unknown, extra: Partial<InteractionRequest> = {},
+  decline: unknown, extra: Partial<InteractionRequest> = {}, cancel = decline,
 ): CodexInteraction {
   const request = InteractionRequestSchema.parse({ ...base, ...extra, kind: "select", title, description,
     options: choices.map(({ label, description: detail }, i) => ({
@@ -67,7 +71,7 @@ function select(
     })),
   });
   return { request, decline, decode: (response) => {
-    if (response.kind === "cancel") return decline;
+    if (response.kind === "cancel") return cancel;
     if (response.kind !== "select") return fail("请选择本次请求提供的批准选项");
     const index = choices.findIndex((_, i) => String(i) === response.value);
     return index < 0 ? fail("批准选项已失效") : choices[index]!.result;
@@ -75,7 +79,7 @@ function select(
 }
 
 export function prepareCodexInteraction(
-  method: string, params: RecordValue, base: Base, item?: RecordValue,
+  method: string, params: RecordValue, base: Base, item?: RecordValue, apps?: ReadonlyMap<string, string>,
 ): CodexInteraction {
   const decline = codexDecline(method);
   const context = [text(params.reason), params.cwd ? `工作目录：${text(params.cwd)}` : "",
@@ -154,7 +158,7 @@ export function prepareCodexInteraction(
       })) };
     } };
   }
-  if (method === "mcpServer/elicitation/request") return prepareElicitation(params, base);
+  if (method === CODEX_MCP_REQUEST) return prepareElicitation(params, base, apps);
   return fail(`暂不支持的 Codex 请求：${method}`);
 }
 
@@ -171,12 +175,67 @@ function questionnaireAnswers(questions: QuestionnaireQuestion[], response: Inte
   });
 }
 
-function prepareElicitation(params: RecordValue, base: Base): CodexInteraction {
+export const CODEX_MCP_REQUEST = "mcpServer/elicitation/request";
+
+// Codex core mcp_tool_call.rs (48056df0): persistent_mcp_tool_approval_key
+// and persist_codex_app_tool_approval bind a user-level policy to connector + tool, not
+// arguments, account, project or session. Other elicitors own their semantics.
+function appToolPolicy(params: RecordValue, meta: RecordValue, index: number): CodexMcpAlways | undefined {
+  const identifier = (id: unknown): id is string => typeof id === "string" && /^[a-zA-Z0-9_-]{1,96}$/.test(id);
+  const schema = object(params.requestedSchema);
+  if (params.mode !== "form" || params.serverName !== "codex_apps" || params.environmentId !== null ||
+      !schema.properties || Object.keys(schema).some(key => key !== "type" && key !== "properties") ||
+      !text(params.threadId) || !text(params.turnId) || meta.codex_approval_kind !== "mcp_tool_call" ||
+      meta.source !== "connector" || !identifier(meta.connector_id) || !identifier(meta.tool_name) ||
+      (meta.approvals_reviewer !== undefined && meta.approvals_reviewer !== "user") ||
+      Object.keys(meta).some(k => !["codex_approval_kind", "source", "connector_id", "connector_name", "connector_description",
+        "tool_name", "tool_title", "tool_description", "tool_annotations", "tool_params", "tool_params_display", "persist",
+        "approvals_reviewer"].includes(k))) return;
+  return { server: "codex_apps", connector: meta.connector_id, tool: meta.tool_name, turnId: text(params.turnId), value: String(index) };
+}
+
+export function appToolScope(policy: CodexMcpAlways) {
+  return `Codex 用户配置 · 连接器 ${policy.connector} · 工具 ${policy.tool}。始终允许将放行本次及后续调用，跨项目、会话，不限参数或账号。`;
+}
+
+// Codex TUI mcp_server_elicitation.rs: only a message-only form can be an
+// approval action. The server advertises each persistence mode independently.
+function mcpApproval(params: RecordValue, base: Base, description: string, decline: unknown, apps?: ReadonlyMap<string, string>) {
+  const meta = object(params._meta);
+  const tool = meta.codex_approval_kind === "mcp_tool_call";
+  const modes = Array.isArray(meta.persist) ? meta.persist : [meta.persist];
+  if (meta.codex_approval_kind === "tool_suggestion" || (!tool && !modes.includes("session") && !modes.includes("always"))) return;
+  const details = [description];
+  if (text(params.environmentId)) details.push(`注册环境：${text(params.environmentId)}`);
+  if (tool) {
+    if (text(meta.tool_name)) details.push(`工具：${text(meta.tool_name)}`);
+    const display = Array.isArray(meta.tool_params_display) ? meta.tool_params_display.map(object)
+      .filter(p => text(p.name).trim() && "value" in p).map(p => `${text(p.display_name).trim() || text(p.name)}：${json(p.value)}`) : [];
+    if (display.length) details.push(...display);
+    else if (Object.keys(object(meta.tool_params)).length) details.push(json(meta.tool_params));
+  }
+  const accept = (persist?: "session" | "always") => ({ action: "accept", content: null, _meta: persist ? { persist } : null });
+  const choices: Parameters<typeof select>[3] = [{ label: "允许一次", result: accept() }];
+  if (modes.includes("session")) choices.push({ label: "本会话允许", description: "在本会话内记住此选择。", result: accept("session") });
+  const policy = apps?.get(text(meta.tool_name)) === meta.connector_id && modes.includes("always") &&
+    new Set(modes).size === modes.length && modes.every(m => m === "always" || m === "session")
+    ? appToolPolicy(params, meta, choices.length) : undefined;
+  if (policy) details.unshift(`始终允许的范围：${appToolScope(policy)}`);
+  if (modes.includes("always")) choices.push({ label: "始终允许 (Always Allow)", description: "记住此选择，用于以后的请求。", result: accept("always") });
+  if (!tool) choices.push({ label: "拒绝", result: decline });
+  const cancel = { action: "cancel", content: null, _meta: tool ? { codex_approval_cancellation_reason: "user" } : null };
+  choices.push({ label: "取消", result: cancel });
+  const interaction = select(base, "MCP 请求确认", details.join("\n\n"), choices, decline, { toolName: CODEX_MCP_REQUEST }, cancel);
+  if (policy) interaction.mcpAlways = policy;
+  return interaction;
+}
+
+function prepareElicitation(params: RecordValue, base: Base, apps?: ReadonlyMap<string, string>): CodexInteraction {
   const decline = { action: "decline", content: null };
   const cancel = { action: "cancel", content: null };
   const description = `MCP 服务：${text(params.serverName)}\n\n${text(params.message)}`;
   if (params.mode === "url") {
-    const request = InteractionRequestSchema.parse({ ...base, kind: "confirm", title: "完成网页操作",
+    const request = InteractionRequestSchema.parse({ ...base, toolName: CODEX_MCP_REQUEST, kind: "confirm", title: "完成网页操作",
       description, externalUrl: text(params.url), confirmLabel: "我已完成网页操作", cancelLabel: "拒绝",
     });
     return { request, decline, decode: (response) => {
@@ -191,7 +250,10 @@ function prepareElicitation(params: RecordValue, base: Base): CodexInteraction {
   const required = Array.isArray(schema.required) ? schema.required : [];
   const properties = Object.entries(object(schema.properties));
   if (properties.length === 0) {
-    const request = InteractionRequestSchema.parse({ ...base, kind: "confirm", title: "MCP 请求确认", description });
+    if (required.length || (schema.properties !== undefined && schema.properties !== object(schema.properties))) return fail("无效 MCP 表单");
+    const approval = mcpApproval(params, base, description, decline, apps);
+    if (approval) return approval;
+    const request = InteractionRequestSchema.parse({ ...base, toolName: CODEX_MCP_REQUEST, kind: "confirm", title: "MCP 请求确认", description });
     return { request, decline, decode: (response) => response.kind === "confirm"
       ? response.value ? { action: "accept", content: {} } : decline
       : response.kind === "cancel" ? cancel : fail("请确认或拒绝请求") };
@@ -228,7 +290,7 @@ function prepareElicitation(params: RecordValue, base: Base): CodexInteraction {
     return { id, field, values, question };
   });
   const questions = fields.map((field) => field.question);
-  const request = InteractionRequestSchema.parse({ ...base, kind: "questionnaire", title: "填写 MCP 表单", description, questions });
+  const request = InteractionRequestSchema.parse({ ...base, toolName: CODEX_MCP_REQUEST, kind: "questionnaire", title: "填写 MCP 表单", description, questions });
   return { request, decline, decode: (response) => {
     if (response.kind === "cancel") return cancel;
     const answers = questionnaireAnswers(questions, response);

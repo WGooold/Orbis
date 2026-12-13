@@ -1,7 +1,8 @@
 // Display projection only. Keep the original items (including old rounds) for actions and the dock.
 function personalItem(item, delegating) {
     return item.status === "needs_you" && !(delegating && item.origin !== "watched" &&
-        item.pendingAction && item.pendingAction.kind === "approval")
+        item.pendingAction && item.pendingAction.kind === "approval" &&
+        item.pendingAction.options?.[0]?.id !== "delegate_mcp_always")
 }
 
 function personalGroup(card, delegating) {

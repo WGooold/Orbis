@@ -8,7 +8,8 @@ internal fun botWorkbenchTime(createdAt: Long, watched: Boolean = false): String
 
 // A delegated permission prompt remains actionable; only the personal alert is suppressed.
 internal fun BotDispatchItemUi.needsPersonalDecision(delegating: Boolean): Boolean =
-    status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+    status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval" &&
+        pendingAction.options.firstOrNull()?.id != "delegate_mcp_always")
 
 internal val HostBotSnapshotUi.workbench: BotWorkbench
     get() = BotWorkbench(items, collabGroups, allowApprovalDelegation)
