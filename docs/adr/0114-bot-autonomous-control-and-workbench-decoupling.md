@@ -73,6 +73,7 @@
 
 ## 代码指针
 
+- BOT-WB-CLOSE-01：移动端单选与多选共用 `host.bot.control/close_workbench_cards`；终态任务与同 ID 回执独立隐藏，跟踪仅解除，派发任务确认停止后隐藏。见 `packages/protocol/src/host-bot.ts`、`packages/host/src/bot-{autonomy,e2e}.test.ts`。
 - 核心调度与工作台：`packages/host/src/bot-manager.ts`
 - 正交工具定义：`packages/host/src/bot-tools.ts`、`packages/host/src/bot-coding-tools.ts`
 - 提示词与模型/思考解析：`packages/host/src/bot-preamble.ts`、`packages/host/src/bot-worker-selection.ts`

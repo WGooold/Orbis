@@ -781,6 +781,7 @@ internal fun buildHostBotControlPayload(
     itemId: String? = null, groupId: String? = null, nodeId: String? = null,
     memoryEntry: String? = null, force: Boolean? = null,
     botId: String? = null, agentKind: String? = null,
+    targets: Set<WorkbenchCloseTarget>? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.bot.control")
     if (!botId.isNullOrBlank()) put("botId", botId)
@@ -793,6 +794,14 @@ internal fun buildHostBotControlPayload(
     if (!agentKind.isNullOrBlank()) put("agentKind", agentKind)
     if (!memoryEntry.isNullOrBlank()) put("memoryEntry", memoryEntry)
     if (force != null) put("force", force)
+    if (targets != null) putJsonArray("targets") {
+        for (target in targets) addJsonObject {
+            put("itemId", target.itemId)
+            put("kind", target.kind.name.lowercase())
+            target.runtimeId?.let { put("runtimeId", it) }
+            target.sessionId?.let { put("sessionId", it) }
+        }
+    }
 }
 
 internal data class BotTabSelectionAction(
@@ -1096,6 +1105,10 @@ internal fun reduceHostBotWireMessage(
             val status = (incomingMessage["status"] as? JsonPrimitive)?.contentOrNull
             val errMessage = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
             val b = (incomingMessage["snapshot"] as? JsonObject)?.let(::parseHostBotSnapshot)
+            if (reqId != null && reqId.startsWith(WORKBENCH_CLOSE_PREFIX)) {
+                val next = current.finishWorkbenchClose(reqId, selectedBotId, status, b)
+                return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
+            }
             if (reqId != null && reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
                 val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
                 return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)

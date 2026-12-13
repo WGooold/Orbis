@@ -6,6 +6,7 @@ import { constants, existsSync, realpathSync } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   AgentKindSchema,
@@ -25,13 +26,15 @@ import {
   type BotSettledRecord,
   type BotStatus,
   type BotThinkingLevel,
+  type BotWorkbenchCloseTarget,
   type HostBotActivatedTarget,
-  type HostBotControlAction,
+  type HostBotControl,
   type HostBotRespondDecision,
   type HostBotResultStatus,
   type HostBotSnapshot,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
+import { sharedViewBackend } from "./shared-session-view.js";
 import { isCodexKind } from "./codex-history-catalog.js";
 import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
 import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
@@ -211,6 +214,10 @@ type PersistedItemMeta = {
   autoReleaseAt?: number;
 };
 
+function hasUnsentFirstPrompt(meta: PersistedItemMeta): boolean {
+  return Boolean(meta.pendingWorkerPrompt && !meta.turnId && !meta.previousTurns?.length);
+}
+
 function previousWorkerTurns(meta?: PersistedItemMeta, turnId = meta?.turnId): string[] {
   const turns = meta?.previousTurns ?? [];
   return turnId ? [...turns, turnId].slice(-12) : turns;
@@ -336,6 +343,7 @@ export type BotHostCallbacks = {
     expectedCwd?: string;
   }) => Promise<boolean>;
   stopRuntime?: (params: {
+    freshWorkerOnly?: boolean;
     runtimeId: string;
     agentKind: AgentKind | null;
     sessionId: string | null;
@@ -1472,8 +1480,18 @@ export class BotManager {
     return ledger.workbenchHidden;
   }
 
+  #canChangeWorkbenchVisibility(ledger: PersistedBotLedger, item: BotDispatchItem): boolean {
+    return this.#canManageItem(ledger, item) || (item.status === "failed" && !item.branch);
+  }
+
   #isItemWorkbenchTerminal(item: BotDispatchItem): boolean {
     return item.status === "completed" || item.status === "failed";
+  }
+
+  #hideFinishedItem(hidden: PersistedWorkbenchHidden, item: BotDispatchItem, now: number): boolean {
+    if (!this.#isItemWorkbenchTerminal(item) || item.id in hidden.items) return false;
+    hidden.items[item.id] = now;
+    return true;
   }
 
   #isItemHiddenOnWorkbench(ledger: PersistedBotLedger, item: BotDispatchItem): boolean {
@@ -2348,18 +2366,14 @@ export class BotManager {
     const restoredItemIds: string[] = [];
     const skippedActiveIds: string[] = [];
 
-    const inScopeItem = (i: BotDispatchItem) => this.#canManageItem(ledger, i) || (i.status === "failed" && !i.branch);
-    const scopedItems = ledger.items.filter(inScopeItem);
+    const scopedItems = ledger.items.filter(i => this.#canChangeWorkbenchVisibility(ledger, i));
 
     const hideItem = (item: BotDispatchItem) => {
       if (!this.#isItemWorkbenchTerminal(item)) {
         if (!skippedActiveIds.includes(item.id)) skippedActiveIds.push(item.id);
         return;
       }
-      if (!(item.id in hidden.items)) {
-        hidden.items[item.id] = now;
-        hiddenItemIds.push(item.id);
-      }
+      if (this.#hideFinishedItem(hidden, item, now)) hiddenItemIds.push(item.id);
     };
 
     if (args.action === "clear_finished") {
@@ -2530,6 +2544,8 @@ export class BotManager {
     if (owner && owner.conversation !== this.#conversation) {
       return { ok: false, error: "当前轮次已变化，请按最新状态重试" };
     }
+    // A pending card close may be cancelling the unsent prompt in this ledger write.
+    await this.#ledgerTail;
     const item = ledger.items.find(i => i.id === args.itemId);
     const meta = internal.itemMeta[args.itemId];
     if (!item || item.origin === "watched" || !meta || this.#preparingWorkers.has(item.id) || !this.#canManageItem(ledger, item)) {
@@ -2537,7 +2553,7 @@ export class BotManager {
     }
     // Zero-duplicate-execution invariant (ADR-0114): only recover tasks whose
     // initial prompt has provably never been dispatched to any worker turn.
-    if (!meta.pendingWorkerPrompt || meta.turnId || (meta.previousTurns?.length ?? 0) > 0) {
+    if (!hasUnsentFirstPrompt(meta)) {
       return {
         ok: false,
         error: "原任务首句已发出或已开始执行，为避免重复执行未重建会话；请用 read_session 核对原会话状态后再决定是否续派。",
@@ -3801,10 +3817,9 @@ export class BotManager {
       this.#notify(snapshot);
       return { status: "applied", snapshot };
     }
-    if (!this.#isItemWorkbenchTerminal(item)) return { status: "unchanged", snapshot: await this.read() };
-    const hidden = this.#ensureWorkbenchHidden(ledger);
-    if (hidden.items[item.id]) return { status: "unchanged", snapshot: await this.read() };
-    hidden.items[item.id] = Date.now();
+    if (!this.#hideFinishedItem(this.#ensureWorkbenchHidden(ledger), item, Date.now())) {
+      return { status: "unchanged", snapshot: await this.read() };
+    }
     await this.#saveLedger(ledger);
     const snapshot = await this.read();
     this.#notify(snapshot);
@@ -3928,6 +3943,7 @@ export class BotManager {
       throw new BotError("同时进行中的任务已达上限，请先等待部分任务结束");
     }
     this.#launchSlots++;
+    this.#preparingWorkers.add(spec.id);
     try {
       let targetCwd = spec.explicitCwd ?? spec.repoPath;
       let checkedWorktree = false;
@@ -4114,6 +4130,7 @@ export class BotManager {
         throw error;
       }
     } finally {
+      this.#preparingWorkers.delete(spec.id);
       this.#launchSlots--;
     }
   }
@@ -4997,6 +5014,12 @@ export class BotManager {
     return { ok: true, text: `Recorded completion for [${item.id}]`, data: { itemId: item.id, outcome: failed ? "failed" : "succeeded" } };
   }
 
+  #commitWorkbench(ledger: PersistedBotLedger, unwatch: Set<BotDispatchItem>) {
+    const pending = new Map(this.#pendingWatches);
+    for (const item of unwatch) pending.delete(item);
+    return this.#commitLedger(ledger, {}, items => items.filter(i => !unwatch.has(i)), pending);
+  }
+
   async watchExternalSession(input: {
     runtimeId: string;
     watch: boolean;
@@ -5020,9 +5043,7 @@ export class BotManager {
       if (!input.watch) {
         if (!existing) return { status: "unchanged" };
         if (existing.origin !== "watched") return { status: "error", message: "派发任务请通过隐藏工作台或清理工作树管理" };
-        const remaining = new Map(this.#pendingWatches);
-        remaining.delete(existing);
-        await this.#commitLedger(ledger, {}, items => items.filter(i => i !== existing), remaining);
+        await this.#commitWorkbench(ledger, new Set([existing]));
         return { status: "applied", message: "已取消跟踪，原会话继续运行" };
       }
       if (!matched?.cwd || !isAbsolute(matched.cwd) || isBotRuntimeId(matched.sessionId) || this.#isInsideBotHome(matched.cwd)) {
@@ -5159,15 +5180,116 @@ export class BotManager {
     return { status: "applied", snapshot: snap };
   }
 
-  async handleControl(input: {
-    action: HostBotControlAction;
-    itemId?: string;
-    groupId?: string;
-    nodeId?: string;
-    agentKind?: AgentKind;
-    memoryEntry?: string;
-    force?: boolean;
-  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+  #markWorkerStopped(item: BotDispatchItem, internal: PersistedBotInternalState, now: number) {
+    this.#stopEdges(item, internal);
+    const meta = internal.itemMeta[item.id] ??= { workerToken: "" };
+    meta.stopped = true;
+    delete meta.pendingWorkerPrompt;
+    delete meta.neverStarted;
+    item.status = "failed";
+    item.summary = "已手动停止";
+    item.pendingAction = null;
+    item.pendingPrompt = null;
+    item.updatedAt = now;
+  }
+
+  async #stopWorkbenchWorker(item: BotDispatchItem, meta?: PersistedItemMeta): Promise<boolean> {
+    const { runtimeId, sessionId, agentKind } = item;
+    if (!runtimeId) {
+      // A blocked worker may have lost its empty session. Only its unsent prompt needs cancelling.
+      return item.status === "needs_you" && meta?.neverStarted === true && !meta.awaitingTurnStart && hasUnsentFirstPrompt(meta);
+    }
+    const cb = this.#callbacks;
+    if (!cb) return false;
+    const worker = { runtimeId, sessionId, agentKind, freshWorkerOnly: true };
+    // Closing a shared view only detaches it; stop the worker turn instead.
+    const shared = sharedViewBackend(agentKind);
+    const sent = shared ? await cb.stopRuntime?.(worker) : await cb.closeRuntime?.({ ...worker, archive: false });
+    if (!sent) return false;
+    // “handled” means dispatched, not stopped. Wait for the runtime fact, not a command acknowledgement.
+    const expected = shared ? "idle" : "offline";
+    const deadline = Date.now() + EDGE_MS.idle;
+    while (cb.runtimeStatus(runtimeId, sessionId) !== expected) {
+      if (Date.now() >= deadline) return false;
+      await delay(50);
+    }
+    return true;
+  }
+
+  async #closeWorkbenchCards(targets: BotWorkbenchCloseTarget[]) {
+    const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
+    const { changed, failed } = await this.#queueLedgerWrite(async () => {
+      const items = this.#withWatches(ledger.items);
+      const receipts = new Set<string>();
+      const dismiss = new Set<BotDispatchItem>();
+      const unwatch = new Set<BotDispatchItem>();
+      const stop = new Set<BotDispatchItem>();
+      let failed = false;
+      for (const { itemId, kind, runtimeId, sessionId } of targets) {
+        // Receipts and dispatches have independent visibility even when their IDs coincide.
+        if (kind === "settled") {
+          if (ledger.settledRecords?.some(r => r.id === itemId)) receipts.add(itemId);
+          else failed = true;
+          continue;
+        }
+        const item = items.find(i => i.id === itemId);
+        const matches = item && item.runtimeId === (runtimeId ?? null) && item.sessionId === (sessionId ?? null);
+        if (!item || (kind !== "dismiss" && !matches)) {
+          failed = true;
+          continue;
+        }
+        if (kind === "unwatch" && item.origin === "watched") {
+          // A cold watch can still be awaiting Host identity reconciliation.
+          unwatch.add(item);
+        } else if (kind === "dismiss" && this.#isItemWorkbenchTerminal(item) && this.#canChangeWorkbenchVisibility(ledger, item)) {
+          dismiss.add(item);
+        } else if (kind === "stop" && item.origin !== "watched" && this.#canManageItem(ledger, item) &&
+            (item.status === "running" || item.status === "needs_you") && !this.#preparingWorkers.has(item.id)) {
+          stop.add(item);
+        } else {
+          failed = true;
+        }
+      }
+      const stopped = (await Promise.all([...stop].map(async item =>
+        await this.#stopWorkbenchWorker(item, internal.itemMeta[item.id]).catch(() => false) ? item : null))).filter(item => item !== null);
+      failed ||= stopped.length !== stop.size;
+
+      const hidden = this.#ensureWorkbenchHidden(ledger);
+      const now = Date.now();
+      let changed = unwatch.size > 0 || stopped.length > 0;
+      for (const item of stopped) {
+        this.#markWorkerStopped(item, internal, now);
+        dismiss.add(item);
+      }
+      for (const item of dismiss) {
+        if (this.#hideFinishedItem(hidden, item, now)) changed = true;
+      }
+      for (const id of receipts) {
+        hidden.settled ??= {};
+        if (id in hidden.settled) continue;
+        hidden.settled[id] = now;
+        changed = true;
+      }
+      if (stopped.length) await this.#saveInternalState(internal);
+      if (changed) await this.#commitWorkbench(ledger, unwatch);
+      return { changed, failed };
+    });
+    const snapshot = await this.read();
+    if (changed) this.#notify(snapshot);
+    const status: HostBotResultStatus = failed ? "conflict" : changed ? "applied" : "unchanged";
+    return { status, snapshot };
+  }
+
+  async handleControl(input: Omit<HostBotControl, "type" | "requestId">): Promise<{
+    status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot;
+  }> {
+    if (input.action === "close_workbench_cards") {
+      const { targets, botId } = input;
+      if (!targets?.length || (botId !== undefined && botId !== this.botId)) {
+        return { status: "error", snapshot: await this.read() };
+      }
+      return this.#serialize(() => this.#closeWorkbenchCards(targets));
+    }
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
     const now = Date.now();
     await this.#ledgerTail;
@@ -5224,21 +5346,10 @@ export class BotManager {
       if (item.origin === "watched") {
         return { status: "error", message: "外部会话只能取消跟踪，不能停止原会话", snapshot: await this.read() };
       }
-      this.#stopEdges(item, internal);
-      const stopMeta = internal.itemMeta[item.id];
-      if (stopMeta) {
-        stopMeta.stopped = true;
-        delete stopMeta.pendingWorkerPrompt;
-        delete stopMeta.neverStarted;
-      }
-      item.status = "failed";
+      this.#markWorkerStopped(item, internal, now);
       if (item.runtimeId) {
         await this.#callbacks?.closeRuntime?.({ runtimeId: item.runtimeId, agentKind: item.agentKind, sessionId: item.sessionId }).catch(() => undefined);
       }
-      item.summary = "已手动停止";
-      item.pendingAction = null;
-      item.pendingPrompt = null;
-      item.updatedAt = now;
       await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
       const snap = await this.read();
       this.#notify(snap);

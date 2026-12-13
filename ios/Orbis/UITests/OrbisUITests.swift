@@ -298,6 +298,118 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(title.label.contains("检查服务端连接状态"), title.label)
     }
 
+    private func closeWorkbenchPreview(reduced: Bool = false) -> XCUIApplication {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-workbench-close"]
+                         + (reduced ? ["--preview-reduce-motion"] : []))
+        let entry = app.buttons["orbis-bot-workbench-entry"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 8))
+        entry.tap()
+        XCTAssertTrue(app.buttons["orbis-bot-item-dispatch-1"].waitForExistence(timeout: 5))
+        settle()
+        return app
+    }
+
+    private func dragCard(_ card: XCUIElement, fraction: CGFloat) {
+        let start = card.coordinate(withNormalizedOffset: CGVector(dx: fraction > 0 ? 0.12 : 0.88, dy: 0.4))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: card.frame.width * fraction, dy: 0)))
+    }
+
+    // BOT-CARD-02: the horizontal pager must yield only leftward card drags.
+    func testWorkbenchSwipeReboundConfirmationAndPaging() {
+        let app = closeWorkbenchPreview()
+        defer { app.terminate() }
+        let task = app.buttons["orbis-bot-item-dispatch-1"]
+        let watch = app.buttons["orbis-bot-item-dispatch-2"]
+        let origin = task.frame.minX
+        dragCard(task, fraction: -0.30)
+        settle()
+        XCTAssertEqual(task.frame.minX, origin, accuracy: 1)
+        XCTAssertFalse(app.buttons["停止并关闭"].exists)
+        dragCard(task, fraction: -0.59)
+        XCTAssertTrue(app.buttons["停止并关闭"].waitForExistence(timeout: 4))
+        capture("workbench-stop-confirmation", app: app)
+        app.buttons["取消"].tap()
+        XCTAssertTrue(task.waitForExistence(timeout: 4))
+        dragCard(watch, fraction: -0.6)
+        XCTAssertTrue(watch.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(task.exists)
+        XCTAssertTrue(app.buttons["orbis-bot-decision-dock"].exists)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            task.press(forDuration: 0.8)
+            XCTAssertTrue(app.staticTexts["已选择 1 项"].waitForExistence(timeout: 3))
+            dragCard(task, fraction: 0.72)
+            XCTAssertTrue(app.buttons["orbis-bot-workbench-entry"].waitForExistence(timeout: 4))
+            app.swipeLeft()
+            XCTAssertTrue(task.waitForExistence(timeout: 4))
+            XCTAssertTrue(app.buttons["orbis-bot-workbench-return"].exists)
+            XCTAssertFalse(app.buttons["关闭选中卡片"].exists)
+            XCTAssertFalse(watch.exists)
+        }
+    }
+
+    // BOT-CARD-03: no release tap after hold; even a tap over the inline action selects during multi-select.
+    func testWorkbenchMixedSelectionCancelAndCommit() {
+        let app = closeWorkbenchPreview(reduced: true)
+        defer { app.terminate() }
+        let task = app.buttons["orbis-bot-item-dispatch-1"]
+        let watch = app.buttons["orbis-bot-item-dispatch-2"]
+        let inline = app.buttons["取消跟踪"]
+        XCTAssertTrue(inline.exists)
+        let buttonCenter = inline.frame
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        task.press(forDuration: 0.8)
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].waitForExistence(timeout: 3))
+        XCTAssertFalse(inline.exists)
+        origin.withOffset(CGVector(dx: buttonCenter.midX, dy: buttonCenter.midY)).tap()
+        XCTAssertTrue(app.staticTexts["已选择 2 项"].waitForExistence(timeout: 3))
+        capture("workbench-mixed-selection", app: app)
+        let close = app.buttons["关闭选中卡片"]
+        close.tap()
+        app.buttons["取消"].tap()
+        XCTAssertTrue(app.staticTexts["已选择 2 项"].waitForExistence(timeout: 3))
+        XCTAssertTrue(task.exists && watch.exists)
+        watch.tap()
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].exists)
+        app.buttons["退出多选"].tap()
+        XCTAssertTrue(inline.waitForExistence(timeout: 3))
+        watch.press(forDuration: 0.8)
+        task.tap()
+        XCTAssertTrue(app.staticTexts["已选择 2 项"].waitForExistence(timeout: 3))
+        close.tap()
+        app.buttons["停止并关闭"].tap()
+        XCTAssertTrue(app.buttons["orbis-bot-workbench-return"].waitForExistence(timeout: 3))
+        XCTAssertFalse(task.exists || watch.exists || close.exists)
+        XCTAssertTrue(app.descendants(matching: .any)["orbis-bot-item-finished"].firstMatch.exists)
+    }
+
+    // BOT-CARD-04: the collapsed summary and the discovery row are not tasks, even when IDs collide.
+    func testWorkbenchArchiveAndNoSessionAreIndependent() {
+        let app = closeWorkbenchPreview()
+        defer { app.terminate() }
+        let list = app.scrollViews["orbis-bot-task-strip"].firstMatch
+        let summary = app.descendants(matching: .any)["orbis-bot-settled-line"].firstMatch
+        let finished = app.descendants(matching: .any)["orbis-bot-item-finished"].firstMatch
+        list.swipeUp()
+        XCTAssertTrue(summary.isHittable)
+        dragCard(summary, fraction: -0.6)
+        XCTAssertTrue(summary.exists)
+        let discover = app.descendants(matching: .any)["orbis-bot-external-discover"].firstMatch
+        discover.press(forDuration: 0.8)
+        XCTAssertFalse(app.buttons["关闭选中卡片"].exists)
+        summary.tap()
+        list.swipeUp()
+        let record = app.descendants(matching: .any)["orbis-bot-record-finished"].firstMatch
+        let first = app.descendants(matching: .any)["orbis-bot-record-first"].firstMatch
+        XCTAssertTrue(record.waitForExistence(timeout: 3))
+        dragCard(record, fraction: -0.6)
+        XCTAssertTrue(record.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(first.exists && finished.exists)
+        capture("workbench-archive-keeps-expanded", app: app)
+        dragCard(finished, fraction: -0.6)
+        XCTAssertTrue(finished.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(first.exists && discover.exists)
+    }
+
     func testOrbisBotCardAndSettingsSheetInBothAppearances() {
         for dark in [false, true] {
             let suffix = dark ? "dark" : "light"

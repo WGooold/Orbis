@@ -464,6 +464,11 @@ final class OrbisStore: ObservableObject {
         activeConnection.configureHostBot(expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, codexWorkerPermissions: codexWorkerPermissions)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
+    var closingWorkbenchCards: Set<WorkbenchCloseTarget> { activeConnection.closingWorkbenchCards }
+    @discardableResult
+    func closeWorkbenchCards(_ plan: WorkbenchClosePlan, confirmed: Bool = false) -> Bool {
+        activeConnection.closeWorkbenchCards(plan, confirmed: confirmed)
+    }
     func dismissHostBotItem(itemId: String? = nil, clearCompleted: Bool? = nil) { activeConnection.dismissHostBotItem(itemId: itemId, clearCompleted: clearCompleted) }
     func watchHostBotSession(runtimeId: String, watch: Bool) { activeConnection.watchHostBotSession(runtimeId: runtimeId, watch: watch) }
     func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {

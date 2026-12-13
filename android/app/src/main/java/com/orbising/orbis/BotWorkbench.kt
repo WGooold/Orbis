@@ -113,3 +113,76 @@ internal fun BotCollabNodeUi.originalItem(members: List<BotDispatchItemUi>): Bot
         !it.isWatched && it.agentKind == agentKind && (!it.sessionId.isNullOrBlank() || !it.runtimeId.isNullOrBlank())
     }
 }
+
+// A receipt and a dispatch may have the same id. Keep the operation and the original
+// worker identity in the selection, not just a string to reinterpret on confirmation.
+enum class WorkbenchCloseKind { Dismiss, Unwatch, Stop, Settled }
+
+data class WorkbenchCloseTarget(
+    val itemId: String,
+    val kind: WorkbenchCloseKind,
+    val runtimeId: String? = null,
+    val sessionId: String? = null,
+) {
+    fun remainsIn(snapshot: HostBotSnapshotUi): Boolean = when (kind) {
+        WorkbenchCloseKind.Settled -> snapshot.settledRecords.any { it.id == itemId }
+        else -> snapshot.items.any { it.id == itemId }
+    }
+}
+
+// BotWorkbench.items already excludes group members. Standalone rows can retain a historical pipelineGroupId.
+internal fun BotDispatchItemUi.closeTarget(): WorkbenchCloseTarget? = when {
+    isWatched -> WorkbenchCloseTarget(id, WorkbenchCloseKind.Unwatch, runtimeId, sessionId)
+    status == "completed" || status == "failed" -> WorkbenchCloseTarget(id, WorkbenchCloseKind.Dismiss)
+    status == "running" || status == "needs_you" -> WorkbenchCloseTarget(id, WorkbenchCloseKind.Stop, runtimeId, sessionId)
+    else -> null
+}
+
+internal fun BotSettledRecordUi.closeTarget() = WorkbenchCloseTarget(id, WorkbenchCloseKind.Settled)
+
+internal fun BotWorkbench.closeTargets(records: List<BotSettledRecordUi>) = buildSet {
+    items.mapNotNullTo(this) { it.closeTarget() }
+    records.mapTo(this) { it.closeTarget() }
+}
+
+internal const val WORKBENCH_CLOSE_PREFIX = "bot-workbench-close:"
+
+data class WorkbenchCloseRequest(
+    val hostId: String,
+    val botId: String,
+    val targets: Set<WorkbenchCloseTarget>,
+    val requestId: String = WORKBENCH_CLOSE_PREFIX + java.util.UUID.randomUUID(),
+)
+
+internal fun RemoteState.closingWorkbenchCards(botId: String) = pendingWorkbenchCloses.values
+    .filter { it.botId == botId }.flatMapTo(mutableSetOf()) { it.targets }
+
+internal fun RemoteState.canCloseWorkbenchCards(request: WorkbenchCloseRequest, selectedBotId: String): Boolean {
+    val snapshot = botSnapshot ?: return false
+    if (!e2eReady || !supportsHostBot || request.hostId != hostId || request.botId != selectedBotId ||
+        request.botId != snapshot.botId || request.targets.isEmpty()) return false
+    val available = snapshot.workbench.closeTargets(snapshot.settledRecords) - closingWorkbenchCards(request.botId)
+    return available.containsAll(request.targets)
+}
+
+internal fun RemoteState.workbenchCloseFailed(id: String) =
+    presentFeedback(FeedbackLevel.F3, L10n.tr("关闭未完成，请重试"), id)
+
+// A result can follow a newer broadcast, a bot switch, or a timeout. Reconcile only
+// its owner, including partial snapshots on error, without entering Bot wake/navigation.
+internal fun RemoteState.finishWorkbenchClose(
+    id: String, selectedBotId: String, status: String? = null, snapshot: HostBotSnapshotUi? = null,
+): RemoteState {
+    val request = pendingWorkbenchCloses[id] ?: return this
+    val bot = request.botId
+    val next = copy(pendingWorkbenchCloses = pendingWorkbenchCloses - id)
+    val result = snapshot?.takeIf { it.botId == bot } ?: return next.workbenchCloseFailed(id)
+    val authoritative = listOfNotNull(result, botSnapshotsById[bot], botSnapshot?.takeIf { it.botId == bot })
+        .maxBy { it.revision }
+    val resolved = next.copy(
+        botSnapshot = if (selectedBotId == bot) authoritative else botSnapshot,
+        botSnapshotsById = botSnapshotsById + (bot to authoritative),
+    )
+    val success = (status == "applied" || status == "unchanged") && request.targets.none { it.remainsIn(authoritative) }
+    return if (success) resolved else resolved.workbenchCloseFailed(id)
+}

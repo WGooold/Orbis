@@ -684,6 +684,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       worker.sessionId = "reused";
       expect(await send()).toBe(false);
       expect(await callbacks.closeRuntime?.({ ...launched, freshWorkerOnly: true })).toBe(false);
+      expect(await callbacks.stopRuntime?.({ ...launched, freshWorkerOnly: true })).toBe(false);
       expect(dispatch).toHaveBeenCalledExactlyOnceWith("rt-actual", expect.any(String), expect.objectContaining({ type: "user_message", text: "task" }));
     } finally {
       for (const spy of [local, owns, activate, dispatch, attach]) spy.mockRestore();
@@ -1372,6 +1373,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const stateDir = join(root, "host-state");
     await mkdir(stateDir, { recursive: true });
 
+    // A real E2EE control must reach only the addressed manager, with its typed targets intact.
+    const receipt = { id: "primary", title: "task", origin: "dispatched", summary: "done", settledAt: 1 };
+    await writeFile(join(stateDir, "orbis-bot.json"), JSON.stringify({ version: 2, items: [], settledRecords: [receipt] }));
     const { faux, resolver } = makeFauxResolver();
     const fleet = new BotFleetManager(stateDir, { modelResolver: resolver });
 
@@ -1429,6 +1433,17 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(createRes.status).toBe("applied");
     expect(createRes.snapshot.botId).toBe("reviewer");
     expect(createRes.snapshot.runtimeId).toBe("orbis-bot:reviewer");
+
+    const close = { type: "host.bot.control", action: "close_workbench_cards", targets: [{ itemId: receipt.id, kind: "settled" }] };
+    phone.send({ ...close, requestId: "other-bot", botId: "reviewer" });
+    expect(await phone.waitFor(m => m.requestId === "other-bot")).toMatchObject({
+      type: "host.bot.result", status: "conflict", snapshot: { botId: "reviewer" },
+    });
+    expect((await fleet.read("default")).settledRecords).toEqual([receipt]);
+    phone.send({ ...close, requestId: "close-primary", botId: "default" });
+    expect(await phone.waitFor(m => m.requestId === "close-primary")).toMatchObject({
+      type: "host.bot.result", status: "applied", snapshot: { botId: "default", settledRecords: [] },
+    });
 
     // Converse directly with `orbis-bot:reviewer` on Pi Core
     faux.setResponses([fauxAssistantMessage([fauxText("我是 Reviewer，运行在独立 Pi Core 会话上。")])]);

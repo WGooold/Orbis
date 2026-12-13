@@ -410,6 +410,73 @@ extension HostBotSnapshotUi {
     var workbench: BotWorkbench { BotWorkbench(items: items, groups: collabGroups, delegating: allowApprovalDelegation) }
 }
 
+/// A selection captures the original operation, not just an ID. A dispatch and its
+/// settled record can coexist, and a refreshed dispatch must never turn into a stop.
+struct WorkbenchCloseTarget: Hashable {
+    enum Kind: String { case dismiss, unwatch, stop, settled }
+    let itemId: String
+    let kind: Kind
+    let runtimeId: String?
+    let sessionId: String?
+
+    init(_ item: BotDispatchItemUi) {
+        itemId = item.id
+        let active = item.status == "running" || item.status == "needs_you"
+        kind = item.isWatched ? .unwatch : active ? .stop : .dismiss
+        runtimeId = item.runtimeId
+        sessionId = item.sessionId
+    }
+
+    init(_ record: BotSettledRecordUi) {
+        itemId = record.id
+        kind = .settled
+        runtimeId = nil
+        sessionId = nil
+    }
+
+    var payload: [String: String] {
+        var fields = ["itemId": itemId, "kind": kind.rawValue]
+        if kind == .stop || kind == .unwatch {
+            fields["runtimeId"] = runtimeId
+            fields["sessionId"] = sessionId
+        }
+        return fields
+    }
+}
+
+struct WorkbenchClosePlan: Equatable {
+    let hostId: String
+    let botId: String
+    let targets: Set<WorkbenchCloseTarget>
+    var needsConfirmation: Bool { targets.contains { $0.kind == .stop } }
+
+    func message(requestId: String) -> [String: Any] {
+        var message = buildHostBotControlMessage(protocolVersion: orbisProtocolVersion, requestId: requestId,
+                                                 action: "close_workbench_cards", botId: botId)
+        message["targets"] = targets.map(\.payload)
+        return message
+    }
+
+    func hasRemainingCards(in snapshot: HostBotSnapshotUi) -> Bool {
+        let items = Set(snapshot.items.map(\.id))
+        let records = Set(snapshot.settledRecords.map(\.id))
+        return targets.contains { ($0.kind == .settled ? records : items).contains($0.itemId) }
+    }
+}
+
+extension HostBotSnapshotUi {
+    var workbenchCloseTargets: Set<WorkbenchCloseTarget> {
+        workbench.closeTargets(records: settledRecords)
+    }
+}
+
+extension BotWorkbench {
+    // The partition already resolved group membership, including IDs left by old Hosts.
+    func closeTargets(records: [BotSettledRecordUi]) -> Set<WorkbenchCloseTarget> {
+        Set(items.map(WorkbenchCloseTarget.init) + records.map(WorkbenchCloseTarget.init))
+    }
+}
+
 enum BotWorkspacePage: Hashable { case workbench, chat }
 
 // Notification targets have already passed the root pairing checks. Only route workers by exact IDs.

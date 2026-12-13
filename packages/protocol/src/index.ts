@@ -1364,7 +1364,7 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   HostBotResetSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotWatchSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotRespondSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
-  HostBotControlSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotControlSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),

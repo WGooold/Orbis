@@ -1604,6 +1604,32 @@ internal class HostConnection(
             relay.sendDeviceMessage(buildHostBotRespondPayload(PROTOCOL_VERSION, connectionRequestId(), itemId, actionRequestId, decision, optionId, note, selectedBotId))
         }
     }
+    fun closeWorkbenchCards(request: WorkbenchCloseRequest): Boolean {
+        val owner = generation
+        val id = request.requestId
+        var accepted = false
+        updateState { state ->
+            // Recheck the exact batch under the state writer lock, after any confirmation.
+            accepted = state.canCloseWorkbenchCards(request, selectedBotId)
+            if (accepted) state.copy(pendingWorkbenchCloses = state.pendingWorkbenchCloses + (id to request))
+            else state.workbenchCloseFailed(id)
+        }
+        if (!accepted) return false
+        val payload = buildHostBotControlPayload(PROTOCOL_VERSION, id, "close_workbench_cards",
+            botId = request.botId, targets = request.targets)
+        if (owner != generation || !relay.sendDeviceMessage(payload)) {
+            updateState { it.finishWorkbenchClose(id, selectedBotId) }
+            return false
+        }
+        scope.launch {
+            delay(20_000L)
+            if (id !in mutableState.value.pendingWorkbenchCloses) return@launch
+            updateState { it.finishWorkbenchClose(id, selectedBotId) }
+            if (selectedBotId == request.botId) refreshHostBot(request.botId)
+        }
+        return true
+    }
+
     fun controlHostBot(
         action: String,
         itemId: String? = null,
@@ -4102,6 +4128,10 @@ internal class HostConnection(
                     if (settingsType == "protocol.error" && id?.startsWith("agent-extensions:") == true) {
                         receiveAgentExtensionsError(incomingMessage); continue
                     }
+                    if (settingsType == "protocol.error" && id?.startsWith(WORKBENCH_CLOSE_PREFIX) == true) {
+                        updateState { it.finishWorkbenchClose(id, selectedBotId) }
+                        continue
+                    }
                     if (settingsType == "protocol.error" && id?.startsWith(BOT_FOLDER_REQUEST_PREFIX) == true) {
                         val error = (incomingMessage["message"] as? JsonPrimitive)?.contentOrNull
                         updateState { it.finishBotFolderSave(id, selectedBotId, error = error) }
@@ -5015,6 +5045,9 @@ internal class HostConnection(
         synchronized(stateWriterLock) {
             val current = mutableState.value
             var next = transform(current).openAcknowledgedSession().trackSessionReadDemands(current).reconcileHistoryReads(current)
+            if (!next.e2eReady && next.pendingWorkbenchCloses.isNotEmpty()) {
+                next = next.copy(pendingWorkbenchCloses = emptyMap()).workbenchCloseFailed(next.pendingWorkbenchCloses.keys.first())
+            }
             if (!next.feedback.foreground && next.sessionActivation != null) next = next.copy(sessionActivation = null)
             val named = next.reconcileSessionTitleCache(current)
             capturedName = named !== next

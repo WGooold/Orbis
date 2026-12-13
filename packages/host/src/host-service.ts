@@ -3909,7 +3909,10 @@ export class HostService {
         }
         return this.#botSendPrompt(runtimeId, text, promptCommandId, binding, delivery);
       },
-      stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
+      stopRuntime: async ({ runtimeId, agentKind, sessionId, freshWorkerOnly }) => {
+        if (freshWorkerOnly && !this.#freshWorkerRuntime(runtimeId, sessionId, agentKind)) return false;
+        return this.#botStopRuntime(runtimeId);
+      },
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive, freshWorkerOnly }) => {
         if (freshWorkerOnly && !this.#freshWorkerRuntime(runtimeId, sessionId, agentKind)) return false;
         return this.#botCloseRuntime(runtimeId, sessionId, agentKind, !freshWorkerOnly && archive === true);
@@ -4327,6 +4330,7 @@ export class HostService {
         sendResult(await manager.handleControl({
           ...(targetBotId ? { botId: targetBotId } : {}),
           action: message.action,
+          ...(message.targets !== undefined ? { targets: message.targets } : {}),
           ...(message.itemId !== undefined ? { itemId: message.itemId } : {}),
           ...(message.groupId !== undefined ? { groupId: message.groupId } : {}),
           ...(message.nodeId !== undefined ? { nodeId: message.nodeId } : {}),

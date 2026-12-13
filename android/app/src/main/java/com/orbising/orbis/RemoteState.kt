@@ -732,6 +732,7 @@ data class RemoteState(
     val botSnapshot: HostBotSnapshotUi? = null,
     val botSnapshotsById: Map<String, HostBotSnapshotUi> = emptyMap(),
     val botFolderSave: BotFolderSave? = null,
+    val pendingWorkbenchCloses: Map<String, WorkbenchCloseRequest> = emptyMap(),
     val botBusy: Boolean = false,
     val botError: String? = null,
     val botResultSequence: Int = 0,
