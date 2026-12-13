@@ -22,6 +22,23 @@ const maxProjectionBytes = 16 * 1024 * 1024;
 const validId = (id: unknown): id is string => typeof id === "string" && /^[\w.-]{1,120}$/u.test(id);
 const validCwd = (cwd: unknown): cwd is string => typeof cwd === "string" && cwd.length <= 4096 && isAbsolute(cwd);
 const clippedTitle = (title: unknown) => typeof title === "string" ? title.slice(0, 256) : "";
+const clippedToolName = (title: unknown): string => {
+  if (typeof title !== "string") return "";
+  const trimmed = title.trim();
+  if (!trimmed) return "";
+  // ToolSummarySchema requires identity <= 256 UTF-8 bytes and <= 256 UTF-16 code units.
+  let bytes = 0;
+  let chars = 0;
+  let end = 0;
+  for (const char of trimmed) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (chars + char.length > 160 || bytes + size > 256) break;
+    chars += char.length;
+    bytes += size;
+    end += char.length;
+  }
+  return trimmed.slice(0, end).trim();
+};
 const epochTime = (value: unknown) => typeof value === "string" ? Math.max(0, Date.parse(value) || 0) : 0;
 /** Model selection and Host tool approvals are configured in an opened session. Apps always send the permission container. */
 const chosenConfiguration = (values: AgentActivateContext["configuration"]): boolean => values !== undefined
@@ -748,7 +765,7 @@ export class AgyRuntime implements AgentBackend {
   }
 
   #toolSummary(sessionId: string, nativeId: string, update: JsonObject, order: number, previous?: ToolSummary, turnId?: string): ToolSummary {
-    const name = typeof update.title === "string" ? update.title.trim().slice(0, 160) : "";
+    const name = clippedToolName(update.title);
     const phase = update.status === "completed" || update.status === "failed" ? "finished"
       : update.status === "in_progress" ? "running" : previous?.phase ?? "started";
     return createToolSummary({ tool: { agent: { hostId: this.hostId, agentKind: AGY_KIND, sessionId },
