@@ -737,19 +737,23 @@ Item {
                 }
             }
             // 2. 0-Token Decision Dock
-            Card {
+            Item {
                 id: botDecisionDockCard
                 objectName: "botDecisionDockCard"
                 visible: root.primaryNeedsYouItem !== null
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                padding: 14
-                contentWidth: availableWidth
-                contentHeight: dockCol.implicitHeight
+                implicitHeight: dockCol.implicitHeight + 28
+                WorkbenchOrigin {
+                    objectName: "botDecisionOrigin"
+                    origin: root.primaryNeedsYouItem
+                }
 
                 ColumnLayout {
                     id: dockCol
-                    width: botDecisionDockCard.availableWidth
+                    readonly property int orbisSurfaceLevel: 0
+                    anchors.fill: parent
+                    anchors.margins: 14
                     spacing: 10
 
                     RowLayout {
@@ -835,8 +839,9 @@ Item {
             }
 
             // 3. Focused Live Workbench Card
-            Card {
+            Pane {
                 id: botDispatchCard
+                background: null
                 objectName: "botDispatchCard"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
@@ -913,7 +918,7 @@ Item {
                     // Collaboration groups
                     Repeater {
                         model: root.filteredCollabGroups
-                        delegate: Rectangle {
+                        delegate: Card {
                             id: groupCard
                             required property var modelData
                             readonly property var group: modelData.group
@@ -921,15 +926,11 @@ Item {
                             objectName: "botCollabGroup_" + (groupCard.group.groupId || "")
                             Layout.fillWidth: true
                             implicitHeight: collabCol.implicitHeight + 28
-                            radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                            color: Theme.surfaceTop
-                            border.width: 1
-                            border.color: (modelData.status === "needs_you" || modelData.status === "draft") ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
+                            padding: 14
 
                             ColumnLayout {
                                 id: collabCol
                                 anchors.fill: parent
-                                anchors.margins: 14
                                 spacing: 10
 
                                 RowLayout {
@@ -1106,7 +1107,8 @@ Item {
                     }
                     Component {
                         id: workbenchItemRow
-                        Rectangle {
+                        Item {
+                            id: itemCard
                             required property var modelData
                             readonly property bool isWatched: modelData.origin === "watched"
                             readonly property bool needsYou: modelData.status === "needs_you"
@@ -1117,13 +1119,15 @@ Item {
                             objectName: "botItem_" + (modelData.id || "")
                             Layout.fillWidth: true
                             implicitHeight: itemCol.implicitHeight + 28
-                            radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                            color: Theme.surfaceTop
-                            border.width: 1
-                            border.color: needsYou ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
+                            WorkbenchOrigin {
+                                id: itemOrigin
+                                objectName: "botItemHit_" + itemCard.modelData.id
+                                origin: itemCard.modelData
+                            }
 
                             ColumnLayout {
                                 id: itemCol
+                                readonly property int orbisSurfaceLevel: itemOrigin.background.orbisSurfaceLevel
                                 anchors.fill: parent
                                 anchors.margins: 14
                                 spacing: 10
@@ -1249,15 +1253,6 @@ Item {
                                     color: Theme.inkMuted
                                     font.pixelSize: Theme.caption
                                 }
-                                ActionButton {
-                                    objectName: "botOrigin_" + modelData.id
-                                    visible: Boolean(modelData.sessionId || modelData.runtimeId)
-                                    text: "查看原会话与 Diff"
-                                    compact: true
-                                    enabled: root.controller && root.controller.bridgeReady
-                                    onClicked: itemPreview.showItem(modelData)
-                                }
-
                                 Rectangle {
                                     visible: hasPrompt
                                     Layout.fillWidth: true
@@ -1332,15 +1327,12 @@ Item {
 
                         Repeater {
                             model: root.filteredExternalSessions
-                            delegate: Rectangle {
+                            delegate: Card {
                                 required property var modelData
                                 objectName: "extSession_" + (modelData.runtimeId || "")
                                 Layout.fillWidth: true
                                 implicitHeight: 48
-                                radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                                color: Theme.surfaceLift
-                                border.width: 1
-                                border.color: Theme.hairline
+                                padding: 0
 
                                 RowLayout {
                                     anchors.fill: parent
@@ -1823,26 +1815,29 @@ Item {
         property string botId: ""
         property string itemId: ""
         property string sessionId: ""
+        property string runtimeId: ""
         property string content: ""
         function showItem(item) {
             ++generation
             botId = root.liveBotId
             itemId = item.id
             sessionId = item.sessionId || ""
+            runtimeId = item.runtimeId || ""
             content = "正在读取原会话…"
             open()
             root.controller.readBotItemPreview(itemId, generation)
         }
-        onClosed: { ++generation; content = ""; itemId = ""; sessionId = "" }
+        onClosed: { ++generation; content = ""; itemId = ""; sessionId = ""; runtimeId = "" }
         Connections {
             target: root.controller
             function onHostBotChanged() {
                 if (itemPreview.visible && (itemPreview.botId !== root.liveBotId || !root.dispatchItems.some(
-                    it => it.id === itemPreview.itemId && (it.sessionId || "") === itemPreview.sessionId))) itemPreview.close()
+                    it => it.id === itemPreview.itemId && (it.sessionId || "") === itemPreview.sessionId &&
+                        (itemPreview.sessionId || it.runtimeId === itemPreview.runtimeId)))) itemPreview.close()
             }
             function onBotItemPreviewReady(generation, itemId, preview) {
                 if (itemPreview.generation !== generation || itemPreview.itemId !== itemId || itemPreview.botId !== root.liveBotId) return
-                if (itemPreview.sessionId && preview.sessionId !== itemPreview.sessionId) {
+                if (!preview.sessionId || (itemPreview.sessionId && preview.sessionId !== itemPreview.sessionId)) {
                     itemPreview.content = "原会话暂不可用"
                     return
                 }
@@ -1885,6 +1880,30 @@ Item {
             if (root.controller) {
                 root.controller.controlBot(action, "", "", false, gid, nid)
             }
+        }
+    }
+
+    // A sibling behind the controls: nested buttons keep their own pointer and keyboard actions.
+    component WorkbenchOrigin: Button {
+        id: hit
+        anchors.fill: parent
+        required property var origin
+        readonly property bool hasTarget: !!origin && !!origin.id &&
+            (String(origin.sessionId || "").trim().length > 0 || String(origin.runtimeId || "").trim().length > 0)
+        enabled: hasTarget && root.controller && root.controller.bridgeReady
+        hoverEnabled: enabled
+        Accessible.ignored: !hasTarget
+        Accessible.name: hasTarget ? "查看原会话与 Diff：" + origin.title : ""
+        onClicked: if (enabled) itemPreview.showItem(origin)
+        contentItem: Item {}
+        background: Surface {
+            anchors.fill: parent
+            anchors.margins: -14
+            margin: 14
+            cornerRadius: containerSurface ? Theme.concentricRadius(Theme.radiusLg, 14, 10) : Theme.radiusLg
+            inset: hit.down
+            hovered: hit.hovered
+            focused: hit.activeFocus
         }
     }
 

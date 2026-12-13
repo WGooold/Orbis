@@ -278,6 +278,26 @@ final class OrbisUITests: XCTestCase {
         capture("sw-12-ipad-split-preview", app: app)
     }
 
+    // BOT-CARD-01: a tap on the outer padding, not an approval button, selects the original worker.
+    func testWorkbenchCardOpensOriginalSessionFromPadding() {
+        let app = launch("home", dark: false, arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let entry = app.buttons["orbis-bot-workbench-entry"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 8))
+        entry.tap()
+        let card = app.buttons["orbis-bot-item-dispatch-1"]
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["orbis-bot-open-session-dispatch-1"].exists)
+        XCTAssertTrue(app.buttons["orbis-bot-decision-dock"].exists)
+        settle()
+        capture("workbench-card-before-tap", app: app)
+        card.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap()
+        let title = app.descendants(matching: .any)["chat-title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        capture("workbench-card-original-session", app: app)
+        XCTAssertTrue(title.label.contains("检查服务端连接状态"), title.label)
+    }
+
     func testOrbisBotCardAndSettingsSheetInBothAppearances() {
         for dark in [false, true] {
             let suffix = dark ? "dark" : "light"
