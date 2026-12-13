@@ -363,6 +363,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const trace: string[] = [];
     const first: string[] = [];
     let model = "default", depth = "small";
+    let finish: (() => void) | undefined;
     const options = () => [
       { id: "m", category: "model", type: "select", currentValue: model,
         options: [{ value: "native-neon", name: "Neon" }, { value: "default", name: "Other" }] },
@@ -381,6 +382,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         if (method === "session/prompt") {
           trace.push(`prompt:${model}:${depth}`);
           first.push((params.prompt as { text: string }[])[0]!.text);
+          if (scenario === "initial" && first.length === 1) await new Promise<void>(done => { finish = done; });
           return { stopReason: "end_turn" };
         }
         throw new Error(method);
@@ -390,13 +392,13 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
       agyCredentialConfigured: () => true, createAgyRuntime: () => new AgyRuntime(async () => client) });
     await activeHost.start();
-    const call = async (name: string, args: Record<string, string>) => {
+    const call = async (name: string, args: Parameters<typeof fauxToolCall>[1], prompt = "test") => {
       let feedback = "";
       faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
         feedback = JSON.stringify(context.messages.at(-1));
         return fauxAssistantMessage([fauxText("ok")]);
       }]);
-      await bot.open({ prompt: "test" });
+      await bot.open({ prompt });
       await vi.waitFor(() => expect(feedback.length).toBeGreaterThan(0), { timeout: 5000 });
       return feedback;
     };
@@ -423,7 +425,27 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       expect(trace).toEqual(["new", "native-neon", "large", "prompt:native-neon:large"]);
       expect(first[0]).toContain("Implement fixture task");
       expect(first[0]).not.toContain("Neon");
-    } finally { bot.dispose(); }
+      if (scenario === "initial") {
+        const itemId = (await bot.read()).items[0]!.id;
+        expect(await call("worker_settings", { itemId })).toContain("agy-tool-approval");
+        expect(await call("worker_settings", { itemId, thinking: "small" })).toContain("idle_required");
+        const reply = await call("worker_settings", { itemId, permission: { settingId: "agy-tool-approval", value: "auto-edit" }, timing: "immediate" });
+        const confirmation = JSON.parse(JSON.parse(reply).content[0].text).confirmation;
+        expect(confirmation).toContain("auto-edit");
+        const applied = await call("confirm_worker_change", {}, confirmation);
+        expect(applied).toContain("confirmed");
+        expect(applied).toContain("auto-edit");
+        expect(client.notify).not.toHaveBeenCalledWith("session/cancel", expect.anything());
+        finish!();
+        expect(JSON.parse(JSON.parse(await call("worker_settings", { itemId })).content[0].text).state.active).toBe(false);
+        await call("send_to_worker", { itemId, message: "after hot change" });
+        await vi.waitFor(() => expect(trace.slice(3)).toEqual(["prompt:native-neon:large", "prompt:native-neon:large"]));
+        expect(client.notify).not.toHaveBeenCalledWith("session/cancel", expect.anything());
+        expect(await call("worker_settings", { itemId, thinking: "small" })).toContain("confirmed");
+        await call("send_to_worker", { itemId, message: "continue" });
+        expect(trace.slice(-2)).toEqual(["small", "prompt:native-neon:small"]);
+      }
+    } finally { finish?.(); bot.dispose(); }
   });
 
   // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
@@ -593,6 +615,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       if (method === "session/list") return { items: [] };
       if (method === "workspace/create") return { workspace: { workspaceId: "project" } };
       if (method === "session/create") return { sessionId: `worker-${++created}` };
+      if (method === "session/modelCatalog") return { default: { provider: "deepseek-official" },
+        groups: [{ id: "deepseek-account", models: [{ id: "fixture" }] }] };
       if (method === "permissionPresets/catalog") return { options: [{ value: "workspace-write" }, { value: "danger-full-access" }] };
       if (method === "commands/execute") return { result: { kind: "success" } };
       if (method === "session/projections") return { asOfSeq: 1, values: { permissions: { currentValue: "workspace-write" } } };
@@ -622,7 +646,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(request).toHaveBeenCalledWith("session/create", { request: { workspaceId: "project" } });
     const commands = () => request.mock.calls.filter(([method]) => method === "commands/execute");
     expect(commands()).toEqual([]);
-    await callbacks.activateSession({ ...input, configuration: { permissions: { "permission-preset": "workspace-write" } } });
+    await callbacks.activateSession({ ...input, configuration: { permissions: { "permission-preset": "workspace-write" } },
+      launchPermissions: { "permission-preset": "workspace-write" } });
+    expect(request.mock.calls.map(([name]) => name)).not.toContain("session/initializeDefaultModel");
     expect(commands()).toEqual([["commands/execute", { agentId: "worker-2", line: "/permission workspace-write", submittedAttachments: [] }]]);
   });
 
@@ -852,6 +878,120 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
   });
 
   // ADR-0114: verify Codex worker dispatch, followUp guidance, interruption handling, and natural completion wakeup.
+  it.each(["interrupted", "completed", "missing-id", "idle", "queue", "next-turn", "drift", "late-drift"])("runs owner-confirmed worker changes through Host and Codex without closing or replaying the worker (%s)", async scenario => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-settings-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 30 });
+    const attach = vi.spyOn(bot, "attachHost");
+    const threadId = "controls";
+    const calls: string[] = [];
+    let native: Record<string, unknown> = { model: "model-a", modelProvider: "fixture", effort: "low",
+      approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: { type: "readOnly", networkAccess: false } };
+    const server = { mode: "owned", notify: vi.fn(), stop: vi.fn(async () => {}),
+      request: async (method: string, params: Record<string, unknown>) => {
+        if (method === "model/list") return { data: ["model-a", "model-b"].map(id => ({ id, model: id, isDefault: id === "model-a",
+          displayName: id, supportedReasoningEfforts: ["high", "low"].map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })) })) };
+        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
+        if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/start") {
+          calls.push(`start:${params.sandbox}`);
+          return { thread: { id: threadId, cwd, turns: [] }, ...native };
+        }
+        if (method === "turn/start") { calls.push("prompt"); return { turn: { id: "t" } }; }
+        if (method === "turn/interrupt") {
+          calls.push(`stop:${params.turnId}`);
+          return {}; // RPC acceptance is deliberately separate from the native outcome.
+        }
+        if (method === "thread/settings/update") {
+          calls.push(`write:${params.approvalPolicy}`);
+          native = { ...native, ...params };
+          setTimeout(() => server.onNotification?.("thread/settings/updated", { threadId, threadSettings: native }), 10);
+        }
+        return { data: [] };
+      },
+    } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: false, lan: false, reconnect: false, botManager: bot, codexRuntime: runtime });
+    await activeHost.start();
+    const tool = async (name: string, args: Parameters<typeof fauxToolCall>[1], text = name) => {
+      let result = "";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), ctx => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") result = last.content[0].text;
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.promptFromOwner(text, text);
+      try { return JSON.parse(result); } catch { throw new Error(`${name}: ${result}`); }
+    };
+    if (scenario === "late-drift") {
+      runtime.beforeFileChangeTurn = async () => {
+        server.onNotification?.("thread/settings/updated", { threadId, threadSettings: { ...native, sandboxPolicy: { type: "dangerFullAccess" } } });
+      };
+    }
+    if (scenario === "drift") {
+      const callbacks = attach.mock.calls[0]![0]!;
+      const send = callbacks.sendPrompt;
+      vi.spyOn(callbacks, "sendPrompt").mockImplementationOnce(params => {
+        server.onNotification?.("thread/settings/updated", { threadId, threadSettings: { ...native, sandboxPolicy: { type: "dangerFullAccess" } } });
+        return send(params);
+      });
+    }
+    const launch = await tool("dispatch_worker", { title: "job", prompt: "work", repoPath: cwd, agentKind: "codex", model: "model-a", thinking: "low",
+      launchPermissions: [{ settingId: "sandbox", value: "readOnly" }] });
+    expect(calls).toEqual([]);
+    const started = await tool("confirm_worker_change", {}, launch.confirmation);
+    if (scenario.endsWith("drift")) {
+      expect(started).toMatchObject({ ok: false, status: "needs_you", retry: "retry_worker_configuration" });
+      expect(await tool("send_to_worker", { itemId: started.itemId, message: "skip" })).toMatchObject({ ok: false });
+      expect(calls).toEqual(["start:read-only"]);
+      return;
+    }
+    expect(started).toMatchObject({ ok: true, launchPermissions: { sandbox: "readOnly" } });
+    const itemId = started.itemId;
+    await vi.waitFor(() => expect(calls).toEqual(["start:read-only", "prompt"]));
+    server.onNotification?.("turn/started", { threadId, turn: { id: "t", startedAt: 1 } });
+    const query = await tool("worker_settings", { itemId });
+    expect(query.state.currentTurn.turnId).toBe("t");
+    expect(query.state.models.map((m: { value: string }) => m.value)).toContain("model-b");
+    const choice = await tool("worker_settings", { itemId, model: "model-b", thinking: "high" });
+    expect(choice).toMatchObject({ status: "next_turn", state: { selected: { model: "model-b", thinking: "high" } } });
+    const change = await tool("worker_settings", { itemId, permission: { settingId: "approvals", value: "on-request" } });
+    expect(change.status).toBe("needs_confirmation");
+    expect(await tool("confirm_worker_change", {}, change.confirmation)).toMatchObject({ ok: true, status: "next_turn" });
+    if (scenario === "queue") await tool("send_to_worker", { itemId, message: "queued" });
+    const urgent = await tool("worker_settings", { itemId, permission: { settingId: "approvals", value: "untrusted" }, timing: "immediate" });
+    expect(urgent.status).toBe("needs_interrupt");
+    expect(calls).toEqual(["start:read-only", "prompt", "write:on-request"]);
+    const result = tool("confirm_worker_change", {}, urgent.confirmation);
+    if (scenario === "queue") {
+      expect(await result).toMatchObject({ ok: false, interrupted: false });
+      expect(calls).toEqual(["start:read-only", "prompt", "write:on-request"]);
+      return;
+    }
+    await vi.waitFor(() => expect(calls.at(-1)).toBe("stop:t"));
+    server.onNotification?.("turn/completed", { threadId, turn: { id: "stale", status: "interrupted" } });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(calls).toEqual(["start:read-only", "prompt", "write:on-request", "stop:t"]);
+    if (scenario === "idle") server.onNotification?.("thread/status/changed", { threadId, status: { type: "idle" } });
+    server.onNotification?.("turn/completed", { threadId, turn: { ...(scenario === "missing-id" ? {} : { id: "t" }),
+      status: scenario === "completed" ? "completed" : "interrupted" } });
+    if (scenario === "next-turn") server.onNotification?.("turn/started", { threadId, turn: { id: "new", startedAt: 2 } });
+    if (scenario !== "interrupted") {
+      expect(await result).toMatchObject({ ok: false, ...(scenario === "next-turn" ? {} : { interrupted: false }) });
+      expect(calls).toEqual(["start:read-only", "prompt", "write:on-request", "stop:t"]);
+      return;
+    }
+    expect(await result).toMatchObject({ status: "confirmed", interrupted: true });
+    await new Promise(resolve => setTimeout(resolve, 100)); // beyond autoReleaseMs
+    expect(calls).toEqual(["start:read-only", "prompt", "write:on-request", "stop:t", "write:untrusted"]);
+    expect((await bot.read()).items[0]).toMatchObject({ id: itemId, runtimeId: started.runtimeId, status: "needs_you" });
+    expect(server.stop).not.toHaveBeenCalled();
+  });
+
   it("delivers clean prompts, queues Codex followUp guidance, handles interruption, and wakes Bot naturally on completion", async () => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-natural-"));
     tempDirs.push(stateDir);
@@ -914,6 +1054,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
 
     // Follow-up guidance queues cleanly while turn-1 is running
     await tool("send_to_worker", { itemId, message: "also verify edge cases" });
+    expect(runtime.canInterruptForWorkerSettings(runtime.runtimeIdFor(threadId), "turn-1")).toBe(false);
     finish(1);
     await start(2);
     expect(prompts[1]).toContain("also verify edge cases");

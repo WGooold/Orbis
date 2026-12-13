@@ -1,3 +1,4 @@
+import type { PermissionChoice, WorkerSettings } from "./bot-worker-controls.js";
 import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind } from "@orbis/protocol";
@@ -29,7 +30,11 @@ export interface BotForemanToolCallbacks {
   watchSession(args: { runtimeId: string }): Promise<unknown>;
   unwatchSession(args: { runtimeId: string }): Promise<unknown>;
   resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
+  workerLaunchOptions?(args: { agentKind: AgentKind; repoPath?: string }): Promise<unknown>;
+  workerSettings?(args: WorkerSettings): Promise<unknown>;
+  confirmWorkerChange?(): Promise<unknown>;
   dispatchWorker(args: WorkerSelection & {
+    launchPermissions?: PermissionChoice[];
     title: string;
     prompt: string;
     repoPath?: string;
@@ -150,6 +155,10 @@ const AgentKindUnion = Type.Union([
   Type.Literal("openclaw"),
   Type.Literal("agy"),
 ]);
+
+const PermissionChoiceSchema = Type.Object({
+  settingId: Type.String({ minLength: 1, maxLength: 128 }), value: Type.String({ minLength: 1, maxLength: 1024 }),
+}, { additionalProperties: false });
 
 const WorkerSelectionFields = {
   model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 1024 }), Type.Null()], { description: "用户指定的原生模型值或完整名称；不猜 ID" })),
@@ -292,6 +301,18 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       }),
       (args: { sessionId: string; agentKind: AgentKind; watch?: boolean }) => cb.resumeSession(args),
     ),
+    ...(cb.workerLaunchOptions ? [makeTool("worker_launch_options", "查询派工选项",
+      "读取指定项目和 Agent 的原生启动选项，不创建会话。空目录不代表运行中可改。",
+      Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
+      (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
+    ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
+      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。按本人指示改 model / thinking 或一个 permission。timing=immediate 仅表示请求立即修改，不授权打断。",
+      Type.Object({ itemId: Type.String({ minLength: 1 }), ...WorkerSelectionFields, permission: Type.Optional(PermissionChoiceSchema),
+        timing: Type.Optional(Type.Union([Type.Literal("normal"), Type.Literal("immediate")])) }, { additionalProperties: false }),
+      (args: WorkerSettings) => cb.workerSettings!(args))] : []),
+    ...(cb.confirmWorkerChange ? [makeTool("confirm_worker_change", "核对本人授权",
+      "仅当用户本人逐字回复上轮 Host 确认句时调用。无参数、一次性；不接受代理授权。", Type.Object({}, { additionalProperties: false }),
+      () => cb.confirmWorkerChange!())] : []),
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
@@ -302,6 +323,8 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；已绑定管辖目录时可传目录名或省略" })),
         agentKind: Type.Optional(AgentKindUnion),
         ...WorkerSelectionFields,
+        launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { minItems: 1, maxItems: 16,
+          description: "仅用户明确指定时传 worker_launch_options 中的权限。只用于这次派工；需本人确认。" })),
         worktree: Type.Optional(Type.Boolean({ description: "是否创建隔离 Git 工作树；未传 cwd 且非只读时在 Git 仓库下默认为 true" })),
         branch: Type.Optional(Type.String({ description: "隔离工作树使用的语义化分支名" })),
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
@@ -315,7 +338,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "retry_worker_configuration",
             "恢复未启动的工人配置",
-            "对配置受阻（如模型歧义）或原空会话失效的未发首句任务自主恢复执行：若原空会话可用则原地重配并发送原首句；若原空会话已离线、重启或切换 Agent，在核实首句从未发出（无重复执行风险）后，自动清理空会话并在同一任务与工作树上原位重建会话继续执行。",
+            "对配置受阻（如模型歧义）或原空会话失效的未发首句任务自主恢复执行：若原空会话可用则原地重配并发送原首句；若原空会话已离线、重启或切换 Agent，在核实首句从未发出（无重复执行风险）后，自动清理空会话并在同一任务与工作树上原位重建会话继续执行。显式启动权限只限本人原任务、原 Agent 和范围；不能沿用时必须重新派单并确认。",
             Type.Object({
               itemId: Type.String({ minLength: 1 }),
               agentKind: Type.Optional(AgentKindUnion),

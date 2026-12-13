@@ -2679,12 +2679,30 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
+  /** Interrupting can drain an existing follow-up before a settings write. Never cancel or replay that queue. */
+  canInterruptForWorkerSettings(runtimeId: string, turnId: string): boolean {
+    const id = this.#threadIdOf(runtimeId);
+    const thread = id === undefined ? undefined : this.#threads.get(id);
+    return !!thread && thread.turnInProgress && thread.turnId === turnId && !thread.stopping && !thread.turnStartPending &&
+      !thread.queue.length && !thread.nativeMutationPromise && !configurationMutationError(this.#inputState(thread));
+  }
+
+  // Completion drains queued messages synchronously; an idle projection alone is not a
+  // safe write barrier. Recheck native identity and admission state at the actual write.
+  canApplyAfterWorkerInterrupt(runtimeId: string, turnId: string): boolean {
+    const id = this.#threadIdOf(runtimeId);
+    const thread = id === undefined ? undefined : this.#threads.get(id);
+    return !!thread && thread.lastTurn?.turnId === turnId && thread.lastTurn.outcome === "cancelled" &&
+      !thread.turnInProgress && !thread.turnId && !thread.turnStartPending && !thread.queue.length &&
+      !thread.nativeMutationPromise && !configurationMutationError(this.#inputState(thread));
+  }
+
   /** Unlike dispatchCommand, report whether the message was admitted, not whether its type was recognized. */
-  async submitBotMessage(runtimeId: string, commandId: string, command: Extract<RuntimeCommand, { type: "user_message" }>): Promise<boolean> {
+  async submitBotMessage(runtimeId: string, commandId: string, command: Extract<RuntimeCommand, { type: "user_message" }>, checkLaunch?: () => boolean): Promise<boolean> {
     const id = this.#threadIdOf(runtimeId);
     const thread = id === undefined ? undefined : this.#threads.get(id);
     if (!thread || !this.ownsRuntime(runtimeId)) return false;
-    return this.#submitMessage(thread, command, commandId);
+    return this.#submitMessage(thread, command, commandId, checkLaunch);
   }
 
   #rejectProtectedInput(thread: ThreadState, commandId?: string): boolean {
@@ -2693,7 +2711,7 @@ export class CodexRuntime implements AgentBackend {
     return true;
   }
 
-  async #submitMessage(thread: ThreadState, command: Extract<RuntimeCommand, { type: "user_message" }>, commandId?: string): Promise<boolean> {
+  async #submitMessage(thread: ThreadState, command: Extract<RuntimeCommand, { type: "user_message" }>, commandId?: string, checkLaunch?: () => boolean): Promise<boolean> {
     if (this.#rejectProtectedInput(thread, commandId)) return false;
     if (command.messageId && thread.observedPhoneMessages.has(command.messageId)) {
       this.#commandResult(thread.id, commandId, false, "message_id_conflict", "message_id_conflict"); return false;
@@ -2716,7 +2734,7 @@ export class CodexRuntime implements AgentBackend {
     const messageId = command.messageId ?? `user-${Date.now()}`;
     this.#commandResult(thread.id, commandId, true, undefined, "pending");
     try {
-      await this.#startTurn(thread, command.text, command.attachments, command.messageId);
+      await this.#startTurn(thread, command.text, command.attachments, command.messageId, checkLaunch);
     } catch (error) {
       if (!thread.observedPhoneMessages.has(messageId)) {
         this.#failTurnStart(thread, messageId, command.text, error);
@@ -3814,11 +3832,12 @@ export class CodexRuntime implements AgentBackend {
     text: string,
     attachments?: readonly string[],
     clientUserMessageId?: string,
+    checkLaunch?: () => boolean,
   ): Promise<void> {
     return this.#startTurnWithInput(
       thread,
       [{ type: "text", text: codexPromptText(text, attachments) }],
-      clientUserMessageId,
+      clientUserMessageId, checkLaunch,
     );
   }
 
@@ -3832,7 +3851,7 @@ export class CodexRuntime implements AgentBackend {
     });
   }
 
-  async #startTurnWithInput(thread: ThreadState, input: unknown[], clientUserMessageId?: string): Promise<void> {
+  async #startTurnWithInput(thread: ThreadState, input: unknown[], clientUserMessageId?: string, checkLaunch?: () => boolean): Promise<void> {
     thread.turnStartPending = true;
     let captureStarted = false;
     const priorTurnId = thread.turnId;
@@ -3845,6 +3864,8 @@ export class CodexRuntime implements AgentBackend {
           captureStarted = true;
         }
         if (this.#threads.get(thread.id) !== thread || !canDispatchMessage({ ...this.#inputState(thread), starting: false, queueDepth: 0, reconciling: !thread.sourceReady || thread.reconcilePromise !== undefined })) throw new Error(this.#permissionInputError(thread) ?? "runtime_busy");
+        // A settings notification may arrive while awaiting reconciliation or file-change capture.
+        if (checkLaunch && !checkLaunch()) throw new Error("首句启动权限已变化");
         ++thread.reconcileGeneration;
         thread.turnInProgress = true;
         this.#publishMetadataEvent(thread);
@@ -4538,6 +4559,11 @@ export class CodexRuntime implements AgentBackend {
         if (completedTurnId !== undefined) thread.liveMessages.delete(`codex-checklist:${completedTurnId}`);
         for (const [id, target] of thread.pendingStops) if (target === completedTurnId) {
           thread.pendingStops.delete(id);
+          // The display fallback (thread.turnId) cannot prove which turn ended.
+          if (!completed?.id) {
+            this.#commandResult(thread.id, id, false, "无法确认停止的回合身份", "unconfirmed");
+            continue;
+          }
           const stopped = completedTurn.status === "interrupted";
           this.#commandResult(thread.id, id, stopped, stopped ? undefined : "回合已结束，未确认由停止操作中断", stopped ? "success" : "not_cancelable");
         }

@@ -103,7 +103,8 @@ export interface AgentBackend {
   /** A bounded backend can return valid rows without asserting catalog exhaustion. */
   /** Effective configured provider, independent of any open session. Unknown on failure. */
   currentProvider?(): Promise<string | undefined>;
-  sessionConfiguration?(cwd: string): Promise<SessionConfigurationCatalog>;
+  /** session-only: do not initialize or repair shared profile defaults on behalf of a Bot. */
+  sessionConfiguration?(cwd: string, mode?: "session-only"): Promise<SessionConfigurationCatalog>;
   findLaunch?(launchId: string, expectedSessionId: string): RuntimeMetadata | undefined;
   recoverLaunch?(marker: string, cwd: string, binding: string): Promise<string | undefined>;
   setArchived(sessionId: string, archived: boolean, requireCurrent?: (cwd: string, modifiedAt?: number) => void): Promise<void>;

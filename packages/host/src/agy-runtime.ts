@@ -510,6 +510,13 @@ export class AgyRuntime implements AgentBackend {
     }
   }
 
+  /** Keep the same generation/revision fence for later worker messages after an ordinary menu change. */
+  workerConfigurationStamp(id: string) {
+    const session = this.#active.get(id);
+    return session && !session.workerFirstPending && !session.closing
+      ? { generation: session.generation, revision: session.configRevision } : undefined;
+  }
+
   /** Distinguish actual acceptance from slash/user_message dispatch merely being handled. */
   async sendWorkerPrompt(id: string, commandId: string, text: string, binding?: WorkerBinding): Promise<boolean> {
     const session = this.#active.get(id), client = this.#client;
