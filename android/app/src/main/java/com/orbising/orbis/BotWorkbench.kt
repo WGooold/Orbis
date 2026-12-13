@@ -103,3 +103,13 @@ internal class BotWorkbenchGroup(val group: BotCollabGroupUi, val members: List<
             }
         }
 }
+
+// Projected dispatch nodes are not scheduler nodes. Resolve the current member, never a cwd or another round.
+internal val BotCollabNodeUi.isDispatchNode: Boolean get() = nodeId.startsWith("dispatch:")
+
+internal fun BotCollabNodeUi.originalItem(members: List<BotDispatchItemUi>): BotDispatchItemUi? {
+    if (status == "queued" || itemId.isNullOrBlank()) return null
+    return members.singleOrNull { it.id == itemId }?.takeIf {
+        !it.isWatched && it.agentKind == agentKind && (!it.sessionId.isNullOrBlank() || !it.runtimeId.isNullOrBlank())
+    }
+}

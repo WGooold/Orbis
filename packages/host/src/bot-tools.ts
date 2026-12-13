@@ -44,6 +44,7 @@ export interface BotForemanToolCallbacks {
     agentKind?: AgentKind;
     branch?: string;
     afterIds?: string[];
+    dependencyKind?: "relay" | "review";
     attachments?: string[];
     inheritCwd?: string;
   }): Promise<unknown>;
@@ -307,7 +308,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "派发编码工人任务",
-      "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。凡新任务依赖已有任务的成果，即使上游已完成，也必须通过 afterIds 关联，系统会自动传递上游交卷摘要，无需手动转述。",
+      "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。凡新任务依赖已有任务的成果，即使上游已完成，也必须通过 afterIds 关联，系统会自动传递上游交卷摘要，无需手动转述。追加只读审查必须传 dependencyKind=review；不要通过提示词或共用目录代替，不会触发合并或返工。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
@@ -315,7 +316,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         agentKind: Type.Optional(AgentKindUnion),
         ...WorkerSelectionFields,
         branch: Type.Optional(Type.String()),
-        afterIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        afterIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }))),
+        dependencyKind: Type.Optional(Type.Union([Type.Literal("relay"), Type.Literal("review")], {
+          description: "relay（默认）：等待全部明确的前置任务，传递摘要，不代表合入。review：仅一个被审任务 ID，Host 在其原成果位置启动原生只读审查，不传 branch 或 inheritCwd。",
+        })),
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         inheritCwd: Type.Optional(Type.String()),
       }),
@@ -326,6 +330,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         agentKind?: AgentKind;
         branch?: string;
         afterIds?: string[];
+        dependencyKind?: "relay" | "review";
         attachments?: string[];
         inheritCwd?: string;
       }) => cb.dispatchWorker(args),

@@ -232,6 +232,19 @@ struct BotCollabEdgeUi: Equatable, Identifiable {
     let active: Bool
 }
 
+extension BotCollabNodeUi {
+    // Snapshot projection only: no scheduler controls or placeholder sessions.
+    var isDispatchNode: Bool { nodeId.hasPrefix("dispatch:") }
+
+    func originalItem(in members: [BotDispatchItemUi]) -> BotDispatchItemUi? {
+        guard status != "queued", let itemId, !itemId.isEmpty else { return nil }
+        let matches = members.filter { $0.id == itemId }
+        guard matches.count == 1, let item = matches.first, !item.isWatched, item.agentKind == agentKind,
+              [item.runtimeId, item.sessionId].contains(where: { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+        return item
+    }
+}
+
 struct BotCollabGroupUi: Equatable, Identifiable {
     var id: String { groupId }
     let groupId: String
@@ -981,7 +994,7 @@ func pendingWinnerCandidates(_ group: BotCollabGroupUi) -> [BotCollabNodeUi] {
 
 func pendingEscalatedReviewer(_ group: BotCollabGroupUi) -> BotCollabNodeUi? {
     group.nodes.first {
-        $0.status == "needs_you" && ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false))
+        !$0.isDispatchNode && $0.status == "needs_you" && ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false))
     }
 }
 

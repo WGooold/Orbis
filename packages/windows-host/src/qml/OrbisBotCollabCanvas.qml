@@ -36,18 +36,17 @@ Popup {
         }
         return nodes.length > 0 ? nodes[0] : null
     }
+    readonly property bool hasDispatchNodes: nodes.some(n => n && String(n.nodeId).startsWith("dispatch:"))
     readonly property var linkedMember: {
-        if (!selectedNode || !selectedNode.itemId || !members) return null
-        for (let i = 0; i < members.length; ++i) {
-            if (members[i] && members[i].id === selectedNode.itemId) return members[i]
-        }
-        return null
+        const node = selectedNode
+        if (!node || !node.itemId || node.status === "queued" || !members) return null
+        const matches = members.filter(i => i && i.id === node.itemId)
+        if (matches.length !== 1) return null
+        const item = matches[0]
+        if (item.origin === "watched" || item.agentKind !== node.agentKind) return null
+        return String(item.sessionId || "").trim() || String(item.runtimeId || "").trim() ? item : null
     }
-    readonly property bool canOpenSelectedSession: {
-        const it = linkedMember
-        return !!it && !!it.id && root.connected &&
-            (String(it.sessionId || "").trim().length > 0 || String(it.runtimeId || "").trim().length > 0)
-    }
+    readonly property bool canOpenSelectedSession: root.connected && linkedMember !== null
     readonly property var feedbackEdges: edges.filter(e => e && e.kind === "review_feedback")
     readonly property int completedNodesCount: nodes.filter(n => n && n.status === "completed").length
     readonly property var layoutMetrics: computeLayoutMetrics()
@@ -56,11 +55,11 @@ Popup {
     onVisibleChanged: if (visible) graphCanvas.requestPaint()
 
     onGroupChanged: {
-        if (group !== null) {
+        if (group) {
             if (nodes.length > 0 && (!selectedNodeId || !nodes.some(n => n.nodeId === selectedNodeId))) {
                 selectedNodeId = nodes[0].nodeId
             }
-            if (!opened) open()
+            if (!visible) open()
             graphCanvas.requestPaint()
         } else if (visible) {
             close()
@@ -634,7 +633,9 @@ Popup {
                                     color: root.selectedNode ? Theme.agent(root.selectedNode.agentKind || "codex") : Theme.inkMuted
                                 }
                                 Label {
-                                    text: root.selectedNode ? root.roleLabel(root.selectedNode.role) : ""
+                                    text: root.selectedNode ? root.roleLabel(root.selectedNode.role)
+                                        + (root.selectedNode.verdict === "request_changes" ? "  ·  需要修改"
+                                            : root.selectedNode.verdict === "approve" ? "  ·  审查通过" : "") : ""
                                     font.pixelSize: Theme.caption
                                     color: Theme.inkMuted
                                 }
@@ -707,11 +708,13 @@ Popup {
                                     id: nodeSummaryLbl
                                     anchors.fill: parent
                                     anchors.margins: 10
+                                    textFormat: Text.PlainText
                                     text: root.selectedNode
                                         ? ((root.selectedNode.status === "running" && root.selectedNode.activitySummary)
                                             || root.selectedNode.summary
                                             || root.selectedNode.activitySummary
-                                            || (root.group && root.group.status === "draft" ? "等待开始执行" : "等待调度中"))
+                                            || (root.group && root.group.status === "draft" ? "等待开始执行"
+                                                : root.selectedNode.status === "queued" ? "等待调度中" : ""))
                                         : ""
                                     font.pixelSize: Theme.label
                                     color: Theme.ink
@@ -813,7 +816,9 @@ Popup {
                         spacing: 8
 
                         ActionButton {
-                            visible: root.canOpenSelectedSession
+                            objectName: "botCanvasOrigin"
+                            enabled: root.canOpenSelectedSession
+                            visible: enabled
                             text: "查看原会话与 Diff"
                             primary: true
                             compact: true
@@ -828,7 +833,7 @@ Popup {
                         }
 
                         ActionButton {
-                            visible: !!root.selectedNode && root.selectedNode.status === "failed"
+                            visible: !root.hasDispatchNodes && !!root.selectedNode && root.selectedNode.status === "failed"
                             text: "重跑节点"
                             primary: true
                             compact: true
@@ -840,7 +845,7 @@ Popup {
                         }
 
                         ActionButton {
-                            visible: !!root.selectedNode && root.selectedNode.status === "failed"
+                            visible: !root.hasDispatchNodes && !!root.selectedNode && root.selectedNode.status === "failed"
                             text: "跳过节点"
                             compact: true
                             pill: true
@@ -851,7 +856,8 @@ Popup {
                         }
 
                         ActionButton {
-                            visible: !!root.group && (root.group.status === "running" || root.group.status === "needs_you")
+                            objectName: "botCanvasStop"
+                            visible: !!root.group && !root.hasDispatchNodes && (root.group.status === "running" || root.group.status === "needs_you")
                             text: "停止协作组"
                             danger: true
                             compact: true

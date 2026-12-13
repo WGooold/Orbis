@@ -692,6 +692,62 @@ private slots:
         inject({}, {native});
         QTRY_VERIFY(find("dockApproveBtn")->isVisible() && !find("dockRejectBtn")->isVisible());
         QCOMPARE(find("dockApproveBtn")->property("text").toString(), QString("委托 Bot 判断始终允许"));
+
+        // BOT-TOPOLOGY-01: queued placeholders cannot preview the wrong worker.
+        const auto single = task("impl", "running");
+        inject({}, {single});
+        QTRY_VERIFY(find("botItem_impl"));
+        auto parent = write;
+        parent.insert("nodeId", "dispatch:impl");
+        auto child = review;
+        child.insert("nodeId", "dispatch:review");
+        child.insert("layer", 1);
+        child.insert("agentKind", "codex");
+        child.insert("dependsOn", QJsonArray{"dispatch:impl"});
+        child.insert("status", "queued");
+        child.insert("itemId", QJsonValue::Null);
+        QJsonObject dynamic{{"groupId", "dispatch:impl"}, {"title", "Implementation"}, {"mode", "graph"},
+                            {"status", "running"}, {"nodes", QJsonArray{parent, child}},
+                            {"edges", QJsonArray{QJsonObject{{"fromNodeId", "dispatch:impl"}, {"toNodeId", "dispatch:review"}, {"kind", "depends_on"}}}}};
+        inject({dynamic}, {single});
+        QTRY_VERIFY(find("openCollabCanvasBtn_dispatch:impl") && !find("botItem_impl"));
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("1 个协作组"));
+        QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_dispatch:impl"), "clicked"));
+        auto *dynamicCanvas = botPane->findChild<QObject *>("orbisBotCollabCanvasModal");
+        QVERIFY(dynamicCanvas);
+        QTRY_VERIFY(dynamicCanvas->property("opened").toBool());
+        auto *origin = dynamicCanvas->findChild<QQuickItem *>("botCanvasOrigin");
+        QVERIFY(origin);
+        dynamicCanvas->setProperty("selectedNodeId", "dispatch:review");
+        QTRY_VERIFY(!origin->isEnabled());
+        child.insert("status", "running");
+        child.insert("itemId", "review");
+        dynamic.insert("nodes", QJsonArray{parent, child});
+        inject({dynamic}, {task("review", "running"), task("impl", "completed")});
+        QTRY_VERIFY(origin->isEnabled());
+        QTRY_COMPARE(dynamicCanvas->property("selectedNodeId").toString(), QString("dispatch:review"));
+        if (!shotDir.isEmpty()) {
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(shotDir + "/incremental-topology.png"));
+        }
+        for (const auto &id : {QString("review"), QString("impl")}) {
+            if (id == "impl") {
+                QTRY_VERIFY(!dynamicCanvas->property("visible").toBool());
+                QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_dispatch:impl"), "clicked"));
+                QTRY_VERIFY(dynamicCanvas->property("opened").toBool());
+                dynamicCanvas->setProperty("selectedNodeId", "dispatch:impl");
+            }
+            QTRY_VERIFY(origin->isEnabled());
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, origin->mapToScene(QPointF(6, origin->height() / 2)).toPoint());
+            auto *original = botPane->findChild<QObject *>("botItemPreview");
+            QVERIFY(original);
+            QTRY_VERIFY(original->property("opened").toBool());
+            QCOMPARE(original->property("sessionId").toString(), "session-" + id);
+            QVERIFY(QMetaObject::invokeMethod(original, "close"));
+            QTRY_VERIFY(!original->property("visible").toBool());
+            // A refreshed snapshot must not leave an empty modal intercepting the workbench.
+            QTRY_VERIFY(!dynamicCanvas->property("visible").toBool() && botPane->property("activeCollabGroupId").toString().isEmpty());
+        }
         // A request for an existing worker receipt is a selection, never permission to approve/reject.
         auto missing = task("worker", "needs_you");
         missing.insert("pendingAction", QJsonObject{{"kind", "select"}, {"requestId", "receipt-1"},
