@@ -4127,6 +4127,39 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
     h.server.onExit?.(0);
   });
 
+  it("recovers a missed interruption only for the live turn on reconnect", async () => {
+    const h = makeHarness(); await activate(h);
+    const turn = { id: "active", startedAt: 1_700_000_000 };
+    h.notify("turn/started", { threadId: "th-1", turn });
+    h.runtime.handleCommand({ type: "stop" }, "stop", "th-1");
+    h.resolveNext({});
+    h.runtime.announce("th-1");
+    await vi.waitFor(() => expect(h.historyReads).toHaveBeenCalledTimes(1));
+    h.resolveNext({ data: [{ ...turn, status: "interrupted", items: [] }] });
+    await vi.waitFor(() => expect(h.events.filter(e => e.type === "session.patch").at(-1)?.live?.turn)
+      .toMatchObject({ turnId: "active", outcome: "cancelled", startedAt: turn.startedAt * 1_000 }));
+    h.runtime.handleCommand({ type: "user_message", text: "continue", messageId: "next" }, "continue", "th-1");
+    await vi.waitFor(() => expect(startCalls(h)).toHaveLength(1));
+    h.resolveNext({});
+    h.server.onExit?.(0);
+  });
+
+  it("ignores a replayed start and finish for an interrupted turn with no committed items", async () => {
+    const h = makeHarness(); await activate(h);
+    const start = (id: string) => h.notify("turn/started", { threadId: "th-1", turn: { id } });
+    const finish = (id: string, status: string) => h.notify("turn/completed", { threadId: "th-1", turn: { id, status } });
+    start("empty");
+    finish("empty", "interrupted");
+    start("guided");
+    start("empty");
+    finish("empty", "interrupted");
+    finish("guided", "completed");
+    expect(h.events.filter(e => e.type === "turn.finished")).toMatchObject([
+      { turnId: "empty", outcome: "cancelled" }, { turnId: "guided", outcome: "completed" },
+    ]);
+    h.server.onExit?.(0);
+  });
+
   it("targets all startup steers at one turn without interrupting the queued successor", async () => {
     const h = makeHarness(); await activate(h);
     h.runtime.handleCommand({ type: "user_message", text: "first", messageId: "first" }, "first", "th-1");
@@ -4139,6 +4172,12 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
     h.notify("turn/completed", { threadId: "th-1", turn: { id: "first-turn", status: "interrupted" } });
     await vi.waitFor(() => expect(startCalls(h)).toHaveLength(2));
     h.resolveNext({});
+    // Duplicate completion in the gap between the next turn/start and turn/started
+    // must not release the third queued input.
+    await Promise.resolve();
+    h.notify("turn/completed", { threadId: "th-1", turn: { id: "first-turn", status: "interrupted" } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(startCalls(h)).toHaveLength(2);
     h.notify("turn/started", { threadId: "th-1", turn: { id: "next-turn" } });
     await Promise.resolve();
     expect(h.requests.mock.calls.filter(call => call[0] === "turn/interrupt")).toHaveLength(1);

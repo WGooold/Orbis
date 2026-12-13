@@ -545,6 +545,89 @@ async function writeReview(f: Fixture, mode = "review_loop") {
   expect(snapshot.items).toHaveLength(1);
   return snapshot.items[0]!;
 }
+
+// The DAG must not consume a node outcome or start another worker on interruption.
+it.each(["continue", "cancel", "fail"])("retains a graph edge across intervention until %s", async action => {
+  const f = await fixture("manual");
+  const a = await writeReview(f, "graph");
+  const target = { runtimeId: a.runtimeId!, sessionId: a.sessionId! };
+  const first = { ...target, turnId: "first" };
+  const update = f.manager.observeRuntimeUpdate.bind(f.manager);
+  await update({ ...first, status: "running", turnStarted: true });
+  f.statuses.set(target.runtimeId, "idle");
+  await update({ ...first, turnCancelled: true });
+  await update({ ...target, status: "idle" });
+  await update({ ...first, turnCompleted: true, status: "idle", lastAssistantSummary: "partial" });
+  const paused = await f.manager.read();
+  expect(paused.items).toMatchObject([{ id: a.id, status: "needs_you", round: a.round, pendingAction: null }]);
+  expect(paused.collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["running", "queued"]);
+  expect(f.launches).toHaveLength(1);
+  if (action === "cancel") {
+    const result = await f.manager.handleControl({ action: "stop_collab_group", groupId: a.pipelineGroupId! });
+    expect(result.status).toBe("applied");
+    await update({ ...first, turnCancelled: true });
+    expect((await f.done(a)).ok).toBe(false);
+    expect((await f.manager.read()).collabGroups).toEqual([]);
+    expect(f.launches).toHaveLength(1);
+    return;
+  }
+  const next = { ...target, turnId: "guided" };
+  f.statuses.set(target.runtimeId, "running");
+  await update({ ...next, status: "running", turnStarted: true });
+  await update({ ...first, turnCancelled: true });
+  await update({ ...first, status: "error", turnCompleted: true });
+  expect((await f.manager.read()).items).toMatchObject([{ id: a.id, status: "running", round: a.round }]);
+  if (action === "fail") {
+    await update({ ...next, status: "error", turnCompleted: true });
+    expect((await f.manager.read()).collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["failed", "skipped"]);
+    expect(f.launches).toHaveLength(1);
+    return;
+  }
+  await f.done(a);
+  await f.done(a);
+  expect((await f.manager.read()).collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["completed", "running"]);
+  expect(f.launches).toHaveLength(2);
+});
+
+// A managed writer's original grant and authenticated report remain necessary;
+// neither a native idle nor the interrupted turn's text is a review handoff.
+it("keeps the working grant through an interrupted writer turn and gates review on a valid report", async () => {
+  const f = await fixture();
+  const writer = await writeReview(f);
+  const token = f.token(writer);
+  const runtimeId = writer.runtimeId!;
+  const first = { runtimeId, turnId: "first" };
+  await f.manager.observeRuntimeUpdate({ ...first, status: "running", turnStarted: true });
+  f.statuses.set(runtimeId, "idle");
+  await f.manager.observeRuntimeUpdate({ ...first, turnCancelled: true });
+  await f.manager.observeRuntimeUpdate({ runtimeId, status: "idle" });
+  expect((await f.manager.read()).items).toMatchObject([{ id: writer.id, status: "needs_you", pendingAction: null }]);
+  f.statuses.set(runtimeId, "running");
+  await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...first, turnCompleted: true, status: "error" });
+  await change(writer.cwd);
+  f.statuses.set(runtimeId, "idle");
+  await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", status: "idle", turnCompleted: true, lastAssistantSummary: "done" });
+  expect((await f.done(writer, "invalid")).ok).toBe(false);
+  expect(f.launches).toHaveLength(1);
+  expect(f.token(writer)).toBe(token);
+  expect((await f.done(writer, token)).ok).toBe(true);
+  expect(f.launches).toHaveLength(2);
+  expect(f.launches[1]?.configuration?.permissions?.sandbox).toBe("readOnly");
+
+  // The reviewer uses another session and grant even though the worktree is shared.
+  const peer = (await f.manager.read()).items.find(item => item.id !== writer.id)!;
+  const review = { runtimeId: peer.runtimeId!, sessionId: peer.sessionId!, turnId: "review" };
+  await f.manager.observeRuntimeUpdate({ ...review, status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...review, turnCancelled: true });
+  expect((await f.manager.read()).items.find(item => item.id === peer.id)?.status).toBe("needs_you");
+  await f.manager.observeRuntimeUpdate({ ...review, turnId: "again", status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...review, turnCompleted: true, status: "error" });
+  expect((await f.done(peer, token)).ok).toBe(false);
+  expect((await f.done(peer)).ok).toBe(true);
+  expect(f.launches).toHaveLength(2);
+});
+
 async function reviewItem(f: Fixture, writer: BotDispatchItem) {
   expect((await f.done(writer)).ok).toBe(true);
   await Promise.all([f.idle(writer), f.idle(writer)]);

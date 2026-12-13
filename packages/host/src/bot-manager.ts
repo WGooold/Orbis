@@ -214,16 +214,30 @@ type PersistedItemMeta = {
   taskPrompt?: string;
   keepOpen?: boolean;
   awaitingTurnStart?: boolean;
+  /** A resumed assignment needs its authenticated receipt, not timestamp-matched transcript prose. */
+  interrupted?: boolean;
   claudePrompt?: ClaudeWorkerPrompt;
   reportedOutcome?: "succeeded" | "failed";
   activeQuestion?: { question: string; options?: string[] };
   autoReleaseAt?: number;
 };
 
+const INTERRUPTED_PROMPT = "本轮已中断，可在原会话继续。";
+
 // Reused sessions can still emit turn.finished for the preceding assignment.
-function previousWorkerTurns(meta?: PersistedItemMeta): string[] {
+function previousWorkerTurns(meta?: PersistedItemMeta, turnId = meta?.turnId): string[] {
   const turns = meta?.previousTurns ?? [];
-  return meta?.turnId ? [...turns, meta.turnId].slice(-12) : turns;
+  return turnId ? [...turns, turnId].slice(-12) : turns;
+}
+
+// Retire only the execution. The caller owns the assignment and its receipt requirements.
+function awaitNextWorkerTurn(meta: PersistedItemMeta, interruptedTurnId?: string) {
+  meta.previousTurns = previousWorkerTurns(meta, interruptedTurnId);
+  if (interruptedTurnId) meta.interrupted = true;
+  else delete meta.interrupted;
+  delete meta.turnId;
+  delete meta.finished;
+  meta.awaitingTurnStart = true;
 }
 
 function workerDisplayText(text: string, meta: PersistedItemMeta): string {
@@ -1785,6 +1799,7 @@ export class BotManager {
               ...(v.binding ? { binding: v.binding } : {}),
               ...(v.handoff?.manualTree === true ? { handoff: v.handoff } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
+              ...(v.interrupted === true ? { interrupted: true } : {}),
               ...(v.inferredIdle ? { inferredIdle: true } : {}),
               ...(v.invalidReceipt ? { invalidReceipt: true } : {}),
               ...(v.finished && typeof v.finished.summary === "string" ? { finished: { summary: v.finished.summary.slice(0, 1024) } } : {}),
@@ -1916,7 +1931,7 @@ export class BotManager {
     // Before retry was available an empty turn only set inferredIdle and a prompt.
     for (const item of this.#ledgerCache!.items) {
       const meta = this.#internalCache.itemMeta[item.id];
-      if (meta?.inferredIdle && !meta.activeQuestion && !meta.approval && !meta.reportedOutcome &&
+      if (meta?.inferredIdle && !meta.awaitingTurnStart && !meta.activeQuestion && !meta.approval && !meta.reportedOutcome &&
           item.status === "needs_you" && !item.pendingAction && item.origin !== "watched") {
         this.#offerReceipt(item, meta);
       }
@@ -2892,15 +2907,12 @@ export class BotManager {
     this.#cancelAutoRelease(item.id);
     if (meta) {
       delete meta.invalidReceipt;
-      meta.previousTurns = previousWorkerTurns(meta);
-      delete meta.turnId;
+      awaitNextWorkerTurn(meta);
       delete meta.inferredIdle;
-      delete meta.finished;
       delete meta.activeQuestion;
       delete meta.reportedOutcome;
-    delete meta.result;
+      delete meta.result;
       delete meta.autoReleaseAt;
-      meta.awaitingTurnStart = true;
       if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
       await this.#saveInternalState(internal);
     }
@@ -5128,7 +5140,8 @@ export class BotManager {
     const timers = this.#edgeTimers.get(item) ?? new Map<WorkerEdge, ReturnType<typeof setTimeout>>();
     if (this.#disposed || timers.has(kind)) return;
     const { runtimeId, sessionId, round, pipelineGroupId } = item;
-    const turnId = meta.turnId;
+    // Approval reminders revalidate their own request key, not the execution.
+    const turnId = kind === "approval" ? undefined : meta.turnId;
     const timer = setTimeout(() => {
       void this.#serialize(async () => {
         if (timers.get(kind) !== timer) return;
@@ -5176,9 +5189,10 @@ export class BotManager {
     this.#cancelEdges(item, "approval");
     if (meta.approval) meta.handled = [...(meta.handled ?? []), meta.approval.key].slice(-32);
     delete meta.approval;
-    item.status = "running";
+    const paused = meta.interrupted && meta.awaitingTurnStart;
+    item.status = paused ? "needs_you" : "running";
     item.pendingAction = null;
-    item.pendingPrompt = null;
+    item.pendingPrompt = paused ? INTERRUPTED_PROMPT : null;
   }
 
   async #manual(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
@@ -5327,6 +5341,7 @@ export class BotManager {
     pendingPrompt?: string | null;
     lastAssistantSummary?: string | null;
     turnCompleted?: boolean;
+    turnCancelled?: boolean;
     claude?: ClaudeWorkerEvidence;
     localWait?: boolean;
     turnId?: string;
@@ -5375,6 +5390,7 @@ export class BotManager {
       const meta = internal.itemMeta[item.id] ??= { workerToken: "" };
       if (meta.binding?.blocked) return; // Idle metadata is not a first turn or a configuration acknowledgement.
       if (update.turnId && meta.previousTurns?.includes(update.turnId)) return;
+      if (meta.interrupted && meta.awaitingTurnStart && update.turnCompleted) return;
       const delivery = this.#delivery(ledger, item.id);
       if (delivery) {
         if (item.runtimeId !== update.runtimeId || (update.sessionId && item.sessionId && update.sessionId !== item.sessionId)) return;
@@ -5499,14 +5515,32 @@ export class BotManager {
       }
       if (meta.activeQuestion && update.status !== "error") return;
       if ((update.turnStarted || (!meta.turnId && update.status === "running")) && update.turnId && update.turnId !== meta.turnId) {
-        this.#cancelEdges(item);
+        this.#cancelEdges(item, meta.approval ? "idle" : undefined);
         meta.previousTurns = previousWorkerTurns(meta);
         meta.turnId = update.turnId;
+        if (meta.interrupted && meta.awaitingTurnStart && item.status === "needs_you" && !meta.approval && !item.pendingAction) {
+          item.status = "running";
+          item.pendingPrompt = null;
+          recordActivity(item, "已在原会话继续");
+        }
         delete meta.finished;
         delete meta.awaitingTurnStart;
         await this.#commitEvent(ledger, internal, item);
       }
       if (update.turnId && meta.turnId && update.turnId !== meta.turnId) return;
+      // Intervention is not a settlement or a request to replay the prompt.
+      // A duplicate live patch or trailing idle belongs to the retired turn.
+      if (update.turnCancelled && update.turnId) {
+        this.#cancelEdges(item, meta.approval ? "idle" : undefined);
+        awaitNextWorkerTurn(meta, update.turnId);
+        if (!meta.approval && (!item.pendingAction || meta.inferredIdle)) {
+          item.status = "needs_you";
+          item.pendingAction = null;
+          item.pendingPrompt = INTERRUPTED_PROMPT;
+          recordActivity(item, "本轮已中断");
+        }
+        return this.#commitEvent(ledger, internal, item);
+      }
       if (update.status || update.turnStarted || update.turnCompleted) {
         this.#progress.get(update.runtimeId)?.sync(!update.turnCompleted && (update.status === "running" || !!update.turnStarted));
       }
@@ -5530,7 +5564,8 @@ export class BotManager {
       if (update.online || update.status === "running" || update.status === "idle" || update.turnStarted) {
         this.#cancelEdges(item, "offline");
       }
-      if (update.status === "running" || update.turnStarted) {
+      // An unkeyed heartbeat cannot establish a new turn after an interruption.
+      if ((update.status === "running" || update.turnStarted) && !(meta.interrupted && meta.awaitingTurnStart)) {
         this.#cancelEdges(item, "idle");
         this.#sawRunning.add(item);
         if (meta.inferredIdle && item.status === "needs_you" && !meta.approval &&
@@ -5557,7 +5592,8 @@ export class BotManager {
         if (update.turnId) meta.turnId = update.turnId;
         // Only an explicit turn receipt can supply a fallback result. Metadata
         // (even if it contains prose) is never proof of a successful task.
-        const summary = meta.invalidReceipt || meta.inferredIdle ? "" :
+        // A same-second continuation can still see the interrupted answer in its transcript window.
+        const summary = meta.invalidReceipt || meta.inferredIdle || (meta.interrupted && meta.workerToken) ? "" :
           workerDisplayText(update.lastAssistantSummary?.trim() || "", meta).slice(0, 1024) || meta.finished?.summary || "";
         const running = update.status === "running" || this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) === "running";
         // Keep the existing explicit-receipt path for sessions with no observed
@@ -5669,6 +5705,7 @@ export class BotManager {
     const isPeer = d?.pair?.reviewerId === item.id;
     if (!meta?.workerToken || flags.token !== meta.workerToken) return { ok: false, error: "Invalid worker token" };
     if (!ledger.enabled || !this.#canManageItem(ledger, item)) return { ok: false, error: "Bot or task unavailable" };
+    if (meta.interrupted && meta.awaitingTurnStart) return { ok: false, error: "等待原会话继续执行" };
     const receiptPending = meta.inferredIdle && item.pendingAction?.requestId.startsWith("receipt-");
     if (d && (isPeer !== Boolean(d.pair?.waiting) || d.phase !== "working" || (item.pendingAction && !receiptPending))) {
       return { ok: false, error: "Invalid or stale delivery callback" };
@@ -6009,11 +6046,8 @@ export class BotManager {
         return { status: "error", message: item.pendingPrompt!, snapshot: await this.read() };
       }
       this.#cancelEdges(item);
-      meta.previousTurns = previousWorkerTurns(meta);
-      delete meta.turnId;
-      delete meta.finished;
+      awaitNextWorkerTurn(meta);
       delete meta.invalidReceipt;
-      meta.awaitingTurnStart = true;
       item.status = "running";
       item.pendingAction = null;
       item.pendingPrompt = null;

@@ -2424,6 +2424,13 @@ export class CodexRuntime implements AgentBackend {
     // Reconciliation can recover a missed completion/new turn as well as history. Keep
     // turn diagnostics bound to that native owner instead of carrying a stale retry forever.
     const latestTurn = object(turns.at(-1));
+    // Recover a lost interruption for the turn we were actually tracking. An
+    // interrupted tail on initial load or after a revert is not a live event.
+    if (!epochStarted && !thread.turnInProgress && prior.turnId !== undefined &&
+        latestTurn.id === prior.turnId && latestTurn.status === "interrupted" && prior.turnStartedAt !== undefined) {
+      thread.lastTurn = { turnId: prior.turnId, startedAt: prior.turnStartedAt, outcome: "cancelled" };
+      thread.stopping = false;
+    }
     if (thread.lastError?.turnId !== undefined && thread.lastError.turnId !== latestTurn.id) {
       thread.lastError = undefined;
     }
@@ -3233,6 +3240,10 @@ export class CodexRuntime implements AgentBackend {
         && thread.entries.some(entry => entry.entryId === itemId)) return true;
     }
     if (method === "turn/started" && turnId !== undefined && thread.turnOrder.includes(turnId) && thread.turnId !== turnId) return true;
+    // The next turn/start can already be in flight before its turn/started.
+    // Replaying the interruption in this gap would drain one more queued input.
+    if (method === "turn/completed" && thread.turnId === undefined && thread.turnInProgress &&
+        thread.lastTurn?.outcome === "cancelled" && thread.lastTurn.turnId === turnId) return true;
     // An older completed turn may remain in the retained prefix, but it cannot finish a
     // different currently running turn. When reconciliation has already cleared turnId,
     // accept the completion so pending approvals and failed-turn diagnostics are settled.
@@ -4432,6 +4443,9 @@ export class CodexRuntime implements AgentBackend {
           if (owner !== undefined && owner.turnId !== started.id) this.#settleCompactionTurn(thread, owner.turnId, "idle");
           thread.asyncInputs.updateTurn(started.id, "inProgress");
           if (thread.turnId !== started.id && thread.turnId !== undefined) thread.liveMessages.delete(`codex-checklist:${thread.turnId}`);
+          // An interruption can precede the first committed item. Remember even an
+          // empty turn so a replayed start cannot displace its queued successor.
+          if (!thread.turnOrder.includes(started.id)) thread.turnOrder.push(started.id);
           thread.turnId = started.id;
           if (thread.currentTurnConfiguration?.turnId !== started.id) delete thread.configurationReadAt;
           // app-server 的 startedAt 是秒级 epoch；本端事件用毫秒，统一乘 1000。
