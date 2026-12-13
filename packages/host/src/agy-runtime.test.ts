@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { RuntimeEventSchema, type RuntimeEvent } from "@orbis/protocol";
+import { RuntimeEventSchema, type ChatMessage, type RuntimeEvent } from "@orbis/protocol";
 import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { AgyRuntime } from "./agy-runtime.js";
@@ -74,6 +74,70 @@ describe("Antigravity ACP backend", () => {
       expect(events).toContainEqual(expect.objectContaining({ type: "turn.finished", outcome: "cancelled" }));
       expect(events).toContainEqual(expect.objectContaining({ commandId: "duplicate", status: "cancelled" }));
       expect(vi.mocked(client.request).mock.calls.filter(([method]) => method === "session/prompt")).toHaveLength(1);
+    } finally { await runtime.stop(); }
+  });
+
+  // AGY-21: the running preview must still show new output after the turn exceeds the live wire budget.
+  it("moves completed output into history without ending or truncating a long prompt", async () => {
+    const { runtime, client, events, update, finish } = setup();
+    const preview = () => {
+      runtime.dispatchCommand("agy:fresh", "read", { type: "session.sync", sessionId: "agy:fresh", syncId: "preview", range: "preview" });
+      return events.filter(event => event.type === "session.snapshot").at(-1)!;
+    };
+    await runtime.start();
+    try {
+      await runtime.activate({ type: "new", cwd: process.cwd() });
+      runtime.dispatchCommand("agy:fresh", "write", { type: "user_message", text: "go", messageId: "user" });
+      const thought = "推理🧭".repeat(960);
+      update("fresh", "agent_thought_chunk", thought);
+      update("fresh", "agent_thought_chunk", "末尾");
+      expect(preview().live?.messages).toMatchObject([{ message: { content: [{ type: "thinking", text: expect.stringMatching(/末尾$/u) }] } }]);
+
+      client.onNotification?.("session/update", { sessionId: "fresh", update: { sessionUpdate: "tool_call", toolCallId: "t", title: "Read", status: "in_progress" } });
+      client.onNotification?.("session/update", { sessionId: "fresh", update: { sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed" } });
+      update("fresh", "agent_message_chunk", "new ");
+      update("fresh", "agent_message_chunk", "answer");
+      const running = preview();
+      expect(running.live?.messages).toMatchObject([{ message: { role: "assistant", content: [{ type: "text", text: "new answer" }] } }]);
+      expect(running.entries.at(-1)?.data.message).toMatchObject({ role: "tool", toolSummary: { phase: "finished" } });
+      expect(events.some(event => event.type === "turn.finished")).toBe(false);
+      expect(client.notify).not.toHaveBeenCalled();
+
+      finish({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(runtime.directoryEntries()[0]?.status).toBe("idle"));
+      expect(preview().live?.messages).toEqual([]);
+      const entries = events.filter(e => e.type === "session.patch").flatMap(e => e.entries ?? []);
+      const messages = entries.map(entry => entry.data.message as ChatMessage);
+      expect(messages.filter(m => m.role === "user")).toHaveLength(1);
+      expect(messages.filter(m => m.role === "tool")).toHaveLength(1);
+      expect(messages.flatMap(m => m.content).map(b => "text" in b ? b.text : "").join("")).toBe(`go${thought}末尾new answer`);
+      expect(events.filter(e => e.type === "turn.finished")).toMatchObject([{ outcome: "completed",
+        persistedMessages: entries.map((e, i) => ({ entryId: e.entryId, messageId: messages[i]!.messageId })) }]);
+    } finally { await runtime.stop(); }
+  });
+
+  // Reopening a long turn must not recreate a single oversized entry or hit the old 256-block cutoff.
+  it("replays long text and repeated thought/answer pairs with the same message boundaries", async () => {
+    const { runtime, client, events, update } = setup();
+    const request = vi.mocked(client.request).getMockImplementation()!;
+    const text = "长🧭".repeat(1_400);
+    vi.mocked(client.request).mockImplementation(async (method, params) => {
+      if (method !== "session/load") return request(method, params);
+      for (let i = 0; i < 130; i++) {
+        update("existing", "agent_thought_chunk", "think");
+        update("existing", "agent_message_chunk", "answer");
+      }
+      update("existing", "agent_message_chunk", text);
+      return {};
+    });
+    await runtime.start();
+    try {
+      await runtime.activate({ type: "resume", sessionId: "agy:existing" });
+      runtime.dispatchCommand("agy:existing", "read", { type: "session.sync", sessionId: "agy:existing", syncId: "load", range: "preview" });
+      const preview = events.find(e => e.type === "session.snapshot")!;
+      const messages = preview.entries.map(e => e.data.message as ChatMessage);
+      expect(messages.at(-2)?.content[0]?.type).toBe("text");
+      expect(messages.flatMap(m => m.content).map(b => "text" in b ? b.text : "").join("").endsWith(`answer${text}`)).toBe(true);
     } finally { await runtime.stop(); }
   });
 
