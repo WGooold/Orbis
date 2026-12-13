@@ -427,6 +427,17 @@ struct BotWorkspaceOpen: Equatable {
     }
 }
 
+struct HostBotMemoryTopicUi: Equatable, Identifiable {
+    var id: String { topic }
+    let topic: String
+    let content: String
+}
+
+struct HostBotMemoryTopicPatch: Equatable {
+    let topic: String
+    let content: String?
+}
+
 struct HostBotSnapshotUi: Equatable {
     let revision: Int
     let enabled: Bool
@@ -443,6 +454,7 @@ struct HostBotSnapshotUi: Equatable {
     let status: String
     let soul: String
     let memory: String
+    var memoryTopics: [HostBotMemoryTopicUi] = []
     let runningCount: Int
     let needsYouCount: Int
     let items: [BotDispatchItemUi]
@@ -608,6 +620,10 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
             worktreeCleaned: rec["worktreeCleaned"] as? Bool ?? false
         )
     }
+    let memoryTopics: [HostBotMemoryTopicUi] = (raw["memoryTopics"] as? [[String: Any]] ?? []).compactMap { row in
+        guard let topic = row["topic"] as? String, !topic.isEmpty else { return nil }
+        return HostBotMemoryTopicUi(topic: topic, content: row["content"] as? String ?? "")
+    }
     return HostBotSnapshotUi(
         revision: revision,
         enabled: enabled,
@@ -624,6 +640,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         status: status,
         soul: raw["soul"] as? String ?? "",
         memory: raw["memory"] as? String ?? "",
+        memoryTopics: memoryTopics,
         runningCount: asInt64Bot(raw["runningCount"]).map(Int.init) ?? 0,
         needsYouCount: asInt64Bot(raw["needsYouCount"]).map(Int.init) ?? 0,
         items: items,
@@ -864,6 +881,7 @@ func buildHostBotOpenMessage(protocolVersion: Int, requestId: String, prompt: St
 func buildHostBotConfigureMessage(
     protocolVersion: Int, requestId: String, expectedRevision: Int,
     soul: String? = nil, memory: String? = nil,
+    memoryTopics: [HostBotMemoryTopicPatch]? = nil,
     decisionMode: String? = nil,
     allowApprovalDelegation: Bool? = nil,
     autoTidyUp: Bool? = nil,
@@ -880,6 +898,13 @@ func buildHostBotConfigureMessage(
     if let botId, !botId.isEmpty { m["botId"] = botId }
     if let soul { m["soul"] = soul }
     if let memory { m["memory"] = memory }
+    if let memoryTopics, !memoryTopics.isEmpty {
+        m["memoryTopics"] = memoryTopics.map { patch -> [String: Any] in
+            var row: [String: Any] = ["topic": patch.topic]
+            row["content"] = patch.content ?? NSNull()
+            return row
+        }
+    }
     if let codexWorkerPermissions { m["codexWorkerPermissions"] = codexWorkerPermissions.filter { !$0.value.isEmpty } }
     if let mode = parseDecisionMode(decisionMode) { m["decisionMode"] = mode }
     if let allowApprovalDelegation { m["allowApprovalDelegation"] = allowApprovalDelegation }

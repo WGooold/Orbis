@@ -112,6 +112,10 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 
 `session/prompt` 等待回合结束，不设总时长或静默时长；长工具和等待期间仍可同步、停止。`session/load` 仅由目标会话的 `session/update` 续期。控制请求超时只取消对应 ID 并报告未确认，不重发、不关闭共享进程。确认关闭会话时释放其未结 prompt；进程退出、协议损坏或显式停机仍清理整条连接。验证：`agy-long-turn.test.ts`、`agy-runtime.test.ts`。
 
+### AGY-21｜长回合分段显示
+
+[`agy-runtime.ts`](../../packages/host/src/agy-runtime.ts) 在思考与正文切换、开始工具调用或单段达到 4 KiB 时，将已输出的段落移入历史；工具完成后归入历史。回放沿用相同分段。分段不结束原生回合，也不放行排队消息。自动验证：[`agy-runtime.test.ts`](../../packages/host/src/agy-runtime.test.ts)、[`agy-long-turn.test.ts`](../../packages/host/src/agy-long-turn.test.ts)。部署与用户验收待完成。
+
 ## 2026-12-13 补充：Bot 工人首句前的配置屏障
 
 AGY 仍没有建会前模型目录。不得为了探测而另建会话、借用活跃会话或改全局配置。仅在 Bot 要求模型或思考深度时，Host 在 `session/new` 得到的真实空会话上读取 `configOptions`。`AgyRuntime.prepareWorker` 独占该会话的配置阶段，按以下顺序完成：

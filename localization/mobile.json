@@ -2497,5 +2497,11 @@
   "身份与范围": "Identity & scope",
   "负责目录 ({0})": "Assigned folders ({0})",
   "切换执行模型": "Switch execution agent",
-  "节点详情": "Node details"
+  "节点详情": "Node details",
+  "准则与记忆": "Rules & memory",
+  "删除专题": "Delete topic",
+  "确认删除专题": "Delete topic?",
+  "Bot 配置已在其他端更新，请重试": "Bot settings changed elsewhere, please retry",
+  "保存 Bot 设置失败": "Failed to save Bot settings",
+  "放弃更改": "Discard changes"
 }

@@ -1255,4 +1255,54 @@ extension HostBotTests {
         #expect(host.botFolderSave?.feedback == L10n.tr("已添加到此 Bot 的负责目录"))
         #expect(host.botSnapshot?.projectDirs == raw["projectDirs"] as? [String])
     }
+
+    @Test("Parses memoryTopics, serializes topic edits/deletions, and surfaces conflict results")
+    @MainActor
+    func memoryTopicsAndConflictResultHandling() async throws {
+        let snap = parseHostBotSnapshot([
+            "revision": 7,
+            "enabled": true,
+            "name": "Orbis Bot",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "soul": "Keep it brief",
+            "memory": "- 2026-12-13 Rule: use worktree\n",
+            "memoryTopics": [
+                ["topic": "orbis", "content": "- 2026-12-13 Fact: main branch\n"],
+            ],
+            "items": [],
+        ])
+        #expect(snap?.memoryTopics == [HostBotMemoryTopicUi(topic: "orbis", content: "- 2026-12-13 Fact: main branch\n")])
+
+        let msg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-topics",
+            expectedRevision: 7,
+            memory: "- updated\n",
+            memoryTopics: [
+                HostBotMemoryTopicPatch(topic: "orbis", content: "- edited\n"),
+                HostBotMemoryTopicPatch(topic: "old", content: nil),
+            ]
+        )
+        let topics = try #require(msg["memoryTopics"] as? [[String: Any]])
+        #expect(topics.count == 2)
+        #expect(topics[0]["topic"] as? String == "orbis")
+        #expect(topics[0]["content"] as? String == "- edited\n")
+        #expect(topics[1]["topic"] as? String == "old")
+        #expect(topics[1]["content"] is NSNull)
+
+        let (store, transport, snapshot) = await workspaceFixture()
+        let host = store.activeConnection
+        let seqBefore = host.botResultSequence
+        await transport.emit([
+            "type": "host.bot.result",
+            "requestId": "host-bot-cfg:1",
+            "status": "conflict",
+            "message": "Bot 配置已在其他端更新",
+            "snapshot": snapshot,
+        ])
+        #expect(host.botResultSequence == seqBefore + 1)
+        #expect(host.botLastResultStatus == "conflict")
+        #expect(host.botError == "Bot 配置已在其他端更新")
+    }
 }

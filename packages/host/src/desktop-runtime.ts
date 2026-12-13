@@ -10,6 +10,7 @@ import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
   BotCodexPermissionsSchema,
+  BotMemoryTopicPatchSchema,
   AgentKindSchema,
   BotThinkingLevelSchema,
   HostResourceActionSchema,
@@ -2846,6 +2847,13 @@ export class DesktopRuntime {
       ...(input.worktreeRoot === null || typeof input.worktreeRoot === "string" ? { worktreeRoot: input.worktreeRoot } : {}),
       ...(typeof input.soul === "string" ? { soul: input.soul } : {}),
       ...(typeof input.memory === "string" ? { memory: input.memory } : {}),
+      ...(Array.isArray(input.memoryTopics)
+        ? {
+            memoryTopics: input.memoryTopics
+              .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
+              .map((t) => BotMemoryTopicPatchSchema.parse(t)),
+          }
+        : {}),
       ...(input.modelId === null || typeof input.modelId === "string"
         ? { modelId: typeof input.modelId === "string" ? (input.modelId.trim() || null) : null }
         : {}),

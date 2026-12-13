@@ -6,7 +6,7 @@ import { AgyRuntime } from "./agy-runtime.js";
 // AGY-20: use the real JSON-RPC boundary with an isolated process and a virtual Host clock.
 const script = `
 const send = value => console.log(JSON.stringify({jsonrpc:'2.0', ...value}));
-const calls = []; let prompt, load;
+const calls = []; let prompt, load, pendingPermissionReply;
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params} = JSON.parse(line);
   calls.push(method);
@@ -21,9 +21,22 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if (method === 'session/cancel') send({id:prompt,result:{stopReason:'cancelled'}});
   if (method === 'step') {
     if (params.target) send({method:'session/update',params:{sessionId:params.target,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'progress'}}}});
+    if (params.toolTitle) send({method:'session/update',params:{sessionId:params.toolSession || 'old',update:{sessionUpdate:'tool_call',toolCallId:'t-mb',title:params.toolTitle,status:'completed'}}});
+    if (params.notifyMethod) send({method:params.notifyMethod,params:params.notifyParams || {}});
+    if (params.permission) {
+      pendingPermissionReply = id;
+      send({id:'perm-throw',method:'session/request_permission',params:{sessionId:'old'}});
+      return;
+    }
+    if (params.rawLine) { console.log(params.rawLine); return; }
     if (params.complete) send({id:prompt,result:{stopReason:'end_turn'}});
     if (params.loaded) send({id:load,result:{}});
     reply(calls);
+  }
+  if (id === 'perm-throw' && pendingPermissionReply) {
+    const replyTo = pendingPermissionReply;
+    pendingPermissionReply = undefined;
+    send({id:replyTo,result:JSON.parse(line).result});
   }
 });`;
 
@@ -112,4 +125,41 @@ it("releases a prompt on confirmed session close even without a separate prompt 
   await client.request("step", { complete: true });
   expect(events.filter(e => e.type === "turn.finished")).toEqual([expect.objectContaining({ outcome: "completed" })]);
   expect(runtime.ownsRuntime("agy:live")).toBe(true);
+}));
+
+// Regression: loading a session with a >256 UTF-8 byte CJK tool title or encountering a handler throw
+// must not close the shared ACP subprocess or kill sibling AGY sessions; invalid wire JSON still fails closed.
+it("keeps sibling sessions alive across multi-byte tool replay and callback throws while still rejecting invalid wire frames", () => withRuntime(async (runtime, client, events) => {
+  const loading = new Promise<void>(resolve => {
+    const notify = client.onNotification;
+    client.onNotification = (method, params) => {
+      if (method === "loading") resolve();
+      else if (method === "boom/notify") throw new Error("isolated notification bug");
+      else notify?.(method, params);
+    };
+  });
+  const baseRequest = client.onRequest;
+  client.onRequest = rpc => {
+    if (rpc.method === "session/request_permission" && rpc.params.sessionId === "old") throw new Error("isolated request bug");
+    baseRequest?.(rpc);
+  };
+
+  const resumed = runtime.activate({ type: "resume", sessionId: "agy:old" });
+  await loading;
+  await client.request("step", { toolSession: "old", toolTitle: `grep -n "${"负责目录\\|".repeat(25)}" mobile.json` });
+  await client.request("step", { notifyMethod: "boom/notify" });
+  expect(await client.request("step", { permission: true })).toEqual({ outcome: { outcome: "cancelled" } });
+  await client.request("step", { loaded: true });
+
+  expect(await resumed).toMatchObject({ sessionId: "agy:old" });
+  expect(client.connected).toBe(true);
+  expect(runtime.ownsRuntime("agy:live")).toBe(true);
+  expect(runtime.ownsRuntime("agy:old")).toBe(true);
+  await client.request("step", { complete: true });
+  expect(events.filter(e => e.type === "turn.finished")).toEqual([expect.objectContaining({ outcome: "completed" })]);
+
+  // Invalid non-JSON wire output must still fail closed.
+  await expect(client.request("step", { rawLine: "not-json-wire-corruption" })).rejects.toBeInstanceOf(AcpUnconfirmedError);
+  expect(client.connected).toBe(false);
+  expect(runtime.ownsRuntime("agy:live")).toBe(false);
 }));

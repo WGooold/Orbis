@@ -7,6 +7,7 @@
 #include <QLocalSocket>
 #include <QLockFile>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -22,6 +23,9 @@ class InstallerUpdateTest : public QObject {
     static void fixture(const QString &root, bool failure) {
         const auto dist = root + "/packages/host/dist";
         QVERIFY(QDir().mkpath(dist));
+        // CI-PERF-20: a runner may put TEMP under a type:module checkout.
+        // Both synthetic Node entry points explicitly use the CommonJS contract.
+        QVERIFY(write(dist + "/package.json", R"({"type":"commonjs"})"));
         QVERIFY(write(dist + "/desktop-bridge.js",
             "require('node:fs').appendFileSync(__dirname+'/bridge-started','started\\n');"
             "const rl=require('node:readline').createInterface({input:process.stdin});"
@@ -89,9 +93,25 @@ private slots:
                 host.waitForFinished(3000);
             }
         });
+        // CI-PERF-16: a dead GUI child cannot create the bridge marker. Keep the
+        // real IPC and PID assertions, but report early exits and Qt startup errors.
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("QT_FORCE_STDERR_LOGGING", "1");
+#ifdef Q_OS_WIN
+        // Exercise the real window and IPC without depending on a hosted GPU.
+        env.insert("QT_QUICK_BACKEND", "software");
+#endif
+        host.setProcessEnvironment(env);
         host.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--smoke-hold"});
-        QVERIFY(host.waitForStarted());
-        QTRY_VERIFY2_WITH_TIMEOUT(QFile::exists(root.path() + "/packages/host/dist/bridge-started"), qPrintable(QString::fromUtf8(host.readAllStandardError())), 20000);
+        QVERIFY2(host.waitForStarted(), qPrintable(host.errorString()));
+        const auto marker = root.path() + "/packages/host/dist/bridge-started";
+        const bool settled = QTest::qWaitFor([&] { return host.state() == QProcess::NotRunning || QFile::exists(marker); }, 20000);
+        if (!settled || host.state() != QProcess::Running || !QFile::exists(marker)) {
+            const auto reason = host.state() == QProcess::NotRunning
+                ? QString("Host exited before installer IPC (code %1, status %2)").arg(host.exitCode()).arg(int(host.exitStatus()))
+                : QString("Host still running without bridge marker after 20s");
+            QFAIL(qPrintable(reason + ": " + QString::fromUtf8(host.readAllStandardError().right(4096))));
+        }
         QProcess installer;
         installer.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--prepare-update-confirmed"});
         QVERIFY(installer.waitForStarted());

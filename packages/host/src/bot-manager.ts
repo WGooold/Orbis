@@ -11,6 +11,7 @@ import {
   AgentKindSchema,
   BotThinkingLevelSchema,
   BotCodexPermissionsSchema,
+  BotMemoryTopicPatchSchema,
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   botSkillTargetId,
@@ -19,6 +20,7 @@ import {
   type BotDecisionMode,
   BotDecisionModeSchema,
   type BotDispatchItem,
+  type BotMemoryTopicPatch,
   type RuntimeEvent,
   type BotSettledRecord,
   type BotStatus,
@@ -68,11 +70,13 @@ import {
   memoryFactKey,
   memorySnapshot,
   normalizeMemoryFact,
+  readBotMemoryTopics,
   readTopicSummaries,
   recordForgottenDiff,
   replaceBotMemoryFactAtLine,
   sanitizeTopicSlug,
   searchBotMemory,
+  similarityScore,
   type BotDeliveredBaseline,
   type BotMemoryHistoryRow,
   type ForgottenMemoryEntry,
@@ -3346,7 +3350,10 @@ export class BotManager {
 
   async read(): Promise<HostBotSnapshot> {
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
-    const { soul, memory } = await this.#readHomeFiles();
+    const [{ soul, memory }, memoryTopics] = await Promise.all([
+      this.#readHomeFiles(),
+      readBotMemoryTopics(this.#homeDir),
+    ]);
     const cb = this.#callbacks;
     const availableAgents = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
     const [modelProbe, rawCandidates] = await Promise.all([
@@ -3466,6 +3473,7 @@ export class BotManager {
       status,
       soul: soul.slice(0, 32_768),
       memory: memory.slice(0, 65_536),
+      memoryTopics,
       runningCount,
       needsYouCount,
       items: items.slice(0, MAX_ITEMS).map((i) => ({
@@ -3506,6 +3514,7 @@ export class BotManager {
       projectDirs?: readonly string[] | null;
       soul?: string;
       memory?: string;
+      memoryTopics?: readonly BotMemoryTopicPatch[];
       modelId?: string | null;
       thinkingLevel?: BotThinkingLevel;
     },
@@ -3572,6 +3581,20 @@ export class BotManager {
     if (patch.memory !== undefined && options?.actor !== "owner" &&
         applyReaddGuard({ memory: patch.memory, forgotten: internal.forgotten }).strippedLines.length) {
       return { status: "error", message: "已移除的记忆处于防回写期，仅用户可在设置中恢复" };
+    }
+    let parsedTopics: BotMemoryTopicPatch[] | undefined;
+    if (patch.memoryTopics !== undefined) {
+      if (patch.memoryTopics.length > 32) {
+        return { status: "error", message: "单次最多更新 32 个专题记忆" };
+      }
+      parsedTopics = [];
+      for (const entry of patch.memoryTopics) {
+        const parsed = BotMemoryTopicPatchSchema.safeParse(entry);
+        if (!parsed.success) {
+          return { status: "error", message: "无效的专题记忆名称或内容" };
+        }
+        parsedTopics.push(parsed.data);
+      }
     }
     const previousDirs = ledger.projectDirs ?? [];
     let nextDirs: string[] | undefined;
@@ -3661,20 +3684,58 @@ export class BotManager {
       if (normalized !== ledger.worktreeRoot) { changes.worktreeRoot = normalized; changed = true; }
     }
     if (patch.soul !== undefined && patch.soul !== currentFiles.soul) {
-      await writeAtomicFile(this.#soulPath, patch.soul, 0o600);
-      changed = true;
+      const truncatedUnchanged =
+        currentFiles.soul.length > 32_768 && patch.soul === currentFiles.soul.slice(0, 32_768);
+      if (!truncatedUnchanged) {
+        await writeAtomicFile(this.#soulPath, patch.soul, 0o600);
+        changed = true;
+      }
     }
     if (patch.memory !== undefined && patch.memory !== currentFiles.memory) {
-      internal.forgotten = recordForgottenDiff(currentFiles.memory, patch.memory, internal.forgotten);
-      if (options?.actor === "owner" && internal.forgotten.length) {
-        const added = new Set(patch.memory.split("\n").map(normalizeMemoryFact));
-        for (const line of currentFiles.memory.split("\n")) added.delete(normalizeMemoryFact(line));
-        internal.forgotten = internal.forgotten.filter(f => !added.has(f.norm));
+      const truncatedUnchanged =
+        currentFiles.memory.length > 65_536 && patch.memory === currentFiles.memory.slice(0, 65_536);
+      if (!truncatedUnchanged) {
+        internal.forgotten = recordForgottenDiff(currentFiles.memory, patch.memory, internal.forgotten);
+        // Owner settings edits clear matching 14-day tombstones using the same >= 0.8 similarity threshold as applyReaddGuard.
+        if (options?.actor === "owner" && internal.forgotten.length) {
+          const nextNorms = patch.memory
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.length > 0 && !l.startsWith("#"))
+            .map(normalizeMemoryFact)
+            .filter((n) => n.length >= 2);
+          if (nextNorms.length > 0) {
+            internal.forgotten = internal.forgotten.filter(
+              (f) => !nextNorms.some((norm) => similarityScore(norm, f.norm) >= 0.8),
+            );
+          }
+        }
+        internalChanged = true;
+        await writeAtomicFile(this.#memoryPath, patch.memory, 0o600);
+        await this.#memoryHistory.append(options?.actor === "bot" ? "bot" : "owner", currentFiles.memory, patch.memory);
+        changed = true;
       }
-      internalChanged = true;
-      await writeAtomicFile(this.#memoryPath, patch.memory, 0o600);
-      await this.#memoryHistory.append(options?.actor === "bot" ? "bot" : "owner", currentFiles.memory, patch.memory);
-      changed = true;
+    }
+    if (parsedTopics && parsedTopics.length > 0) {
+      const memDir = join(this.#homeDir, "memory");
+      for (const item of parsedTopics) {
+        const slug = sanitizeTopicSlug(item.topic);
+        const topicPath = join(memDir, `${slug}.md`);
+        const existingRaw = await readFile(topicPath, "utf8").catch(() => null);
+        if (item.content === null) {
+          if (existingRaw !== null) {
+            await rm(topicPath, { force: true });
+            changed = true;
+          }
+          continue;
+        }
+        if (existingRaw !== null) {
+          if (item.content === existingRaw) continue;
+          if (existingRaw.length > 65_536 && item.content === existingRaw.slice(0, 65_536)) continue;
+        }
+        await writeAtomicFile(topicPath, item.content, 0o600);
+        changed = true;
+      }
     }
     if (permissions !== undefined) {
       if (patch.expectedRevision !== ledger.revision) return { status: "conflict", message: "Bot 配置已在其他端更新" };

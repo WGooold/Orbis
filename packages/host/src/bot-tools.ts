@@ -436,12 +436,12 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     ),
     makeTool(
       "memory_update",
-      "新增或原子替换准则与长期记忆",
-      "将提炼后的精简原则、规则、偏好、决策或持久事实记入 SOUL.md / MEMORY.md / 专题文件（最新在前自动去重）。传 replaceRef（来自 memory_show 的 L<n>#<hash>）可原子替换旧条目。",
+      "新增或替换长期记忆",
+      "记录或替换跨会话长期有效的精简原则、偏好或事实（最新在前，传 replaceRef 可原子替换旧行）。",
       Type.Object({
         target: Type.Union([Type.Literal("soul"), Type.Literal("memory"), Type.Literal("topic")]),
         topic: Type.Optional(Type.String({ description: "target=topic 时的专题名（不含 .md）" })),
-        entry: Type.String({ minLength: 1, description: "尽量精简、提炼原则后的单行内容；硬性要求写成指令，禁令不得软化" }),
+        entry: Type.String({ minLength: 1, description: "一句话精简内容；硬性要求写成指令，禁令不得软化" }),
         kind: Type.Optional(
           Type.Union([
             Type.Literal("rule"),
@@ -449,10 +449,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
             Type.Literal("decision"),
             Type.Literal("lesson"),
             Type.Literal("fact"),
-          ], { description: "MEMORY.md 条目类型：rule / preference / decision / lesson / fact" }),
+          ], { description: "可选分类：rule / preference / decision / lesson / fact" }),
         ),
-        scope: Type.Optional(Type.String({ description: "可选项目或领域标签，如 orbis / ios" })),
-        replaceRef: Type.Optional(Type.String({ description: "原子替换 MEMORY.md 中指定 L<n>#<hash> 行（须先 memory_show 获取）" })),
+        scope: Type.Optional(Type.String({ description: "可选项目或领域标签" })),
+        replaceRef: Type.Optional(Type.String({ description: "原子替换 MEMORY.md 中指定 L<n>#<hash> 行" })),
       }),
       (args: Parameters<BotForemanToolCallbacks["memoryUpdate"]>[0]) => cb.memoryUpdate(args),
     ),

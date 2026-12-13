@@ -229,4 +229,93 @@ describe("bot-memory experience-focused Orca alignment", () => {
       manager.dispose();
     }
   });
+
+  it("supports memoryTopics CRUD, fuzzy owner tombstone clearing, and oversized truncation guard", async () => {
+    const stateDir = await makeTempDir("orbis-bot-mem-edit-");
+    const faux = fauxProvider({
+      provider: "faux-edit-model",
+      models: [{ id: "faux-edit-1", name: "Faux Edit 1" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const resolver = new BotModelResolver({
+      modelsFactory: () => models,
+      preferredModelId: "faux-edit-model/faux-edit-1",
+    });
+    const manager = new BotManager(stateDir, { modelResolver: resolver });
+
+    try {
+      await manager.ensureHome();
+
+      // 1. memoryTopics create, read, edit, and delete
+      let snap = await manager.read();
+      expect(snap.memoryTopics).toEqual([]);
+
+      const createTopicRes = await manager.configure(
+        {
+          expectedRevision: snap.revision,
+          memoryTopics: [{ topic: "orbis", content: "- 2026-12-13 Rule: keep edits minimal\n" }],
+        },
+        { actor: "owner" },
+      );
+      expect(createTopicRes.status).toBe("applied");
+      expect(createTopicRes.snapshot.memoryTopics).toEqual([
+        { topic: "orbis", content: "- 2026-12-13 Rule: keep edits minimal\n" },
+      ]);
+
+      const deleteTopicRes = await manager.configure(
+        {
+          expectedRevision: createTopicRes.snapshot.revision,
+          memoryTopics: [{ topic: "orbis", content: null }],
+        },
+        { actor: "owner" },
+      );
+      expect(deleteTopicRes.status).toBe("applied");
+      expect(deleteTopicRes.snapshot.memoryTopics).toEqual([]);
+
+      // 2. Owner re-adding a forgotten fact with slight wording change clears the 14-day tombstone
+      snap = deleteTopicRes.snapshot;
+      const seedRes = await manager.configure(
+        {
+          expectedRevision: snap.revision,
+          memory: "# 记忆\n- 2026-12-13 Rule: 所有任务先在独立 worktree 开发验证\n",
+        },
+        { actor: "owner" },
+      );
+      const removeRes = await manager.configure(
+        {
+          expectedRevision: seedRes.snapshot.revision,
+          memory: "# 记忆\n",
+        },
+        { actor: "owner" },
+      );
+      // Owner manually re-adds with slight wording tweak (similarity >= 0.8)
+      const readdRes = await manager.configure(
+        {
+          expectedRevision: removeRes.snapshot.revision,
+          memory: "# 记忆\n- 2026-12-13 Rule: 所有任务都先在独立 worktree 开发验证\n",
+        },
+        { actor: "owner" },
+      );
+      expect(readdRes.status).toBe("applied");
+      // Next bot turn must NOT strip the owner's edited line via applyReaddGuard
+      faux.setResponses([fauxAssistantMessage([fauxText("好的，收到。")])]);
+      await manager.open({ prompt: "确认下记忆" });
+      expect((await manager.read()).memory).toContain("所有任务都先在独立 worktree 开发验证");
+
+      // 3. Oversized SOUL.md / MEMORY.md truncation guard: submitting truncated snapshot copy does not overwrite disk
+      const bigSoul = `${"A".repeat(33_000)}TAIL_MARKER`;
+      await writeFile(join(manager.homeDir, "SOUL.md"), bigSoul, "utf8");
+      const snapBig = await manager.read();
+      expect(snapBig.soul.length).toBe(32_768);
+      const noopRes = await manager.configure(
+        { expectedRevision: snapBig.revision, soul: snapBig.soul },
+        { actor: "owner" },
+      );
+      expect(noopRes.status).toBe("unchanged");
+      expect(await readFile(join(manager.homeDir, "SOUL.md"), "utf8")).toBe(bigSoul);
+    } finally {
+      manager.dispose();
+    }
+  });
 });

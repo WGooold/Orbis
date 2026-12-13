@@ -4300,6 +4300,7 @@ export class HostService {
           ...(message.worktreeRoot !== undefined ? { worktreeRoot: message.worktreeRoot } : {}),
           ...(message.soul !== undefined ? { soul: message.soul } : {}),
           ...(message.memory !== undefined ? { memory: message.memory } : {}),
+          ...(message.memoryTopics !== undefined ? { memoryTopics: message.memoryTopics } : {}),
           ...(message.modelId !== undefined ? { modelId: message.modelId } : {}),
           ...(message.thinkingLevel !== undefined ? { thinkingLevel: message.thinkingLevel } : {}),
           ...(message.projectDirs !== undefined ? { projectDirs: message.projectDirs } : {}),

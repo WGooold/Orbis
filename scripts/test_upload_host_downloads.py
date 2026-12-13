@@ -1,6 +1,8 @@
 """CI-PERF-04: incremental Host archive creation, parallel SCP retries, and remote cleanup."""
 import hashlib
 import importlib.util
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -89,8 +91,8 @@ class UploadHostDownloadsTests(unittest.TestCase):
             def fake_run(command, **kwargs):
                 if command[0] == "ssh":
                     ssh_calls.append((command, kwargs.get("input", "")))
-                    if "sha256sum" in kwargs.get("input", ""):
-                        return subprocess.CompletedProcess(command, 1, "", "checksum mismatch")
+                    if "sha256sum assembled" in kwargs.get("input", ""):
+                        return subprocess.CompletedProcess(command, 42, "", "checksum mismatch")
                 return subprocess.CompletedProcess(command, 0, "", "")
 
             with self.assertRaisesRegex(RuntimeError, "verification failed"):
@@ -107,6 +109,72 @@ class UploadHostDownloadsTests(unittest.TestCase):
                     sleep=lambda _: None,
                 )
             self.assertIn("rm -rf", ssh_calls[-1][0][-1])
+
+    # CI-PERF-15: reconnect from a clean runner with different extraction metadata.
+    def test_archive_is_stable_across_fresh_downloads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            name = "OrbisHost-0.1.30-windows-x64.zip"
+            binary = root / name
+            checksum = root / (name + ".sha256")
+            binary.write_bytes(b"fixture")
+            checksum.write_text(f"{UPLOAD.file_sha256(binary)}  {name}\n")
+            first = UPLOAD.build_incremental_archive([name], [root], {}, root / "first.tar")
+            for f in (binary, checksum):
+                os.utime(f, (900000000, 900000000))
+                f.chmod(0o600)
+            second = UPLOAD.build_incremental_archive([name], [root], {}, root / "second.tar")
+            self.assertEqual(first["sha256"], second["sha256"])
+
+    def test_interrupted_upload_resumes_verified_parts_and_ignores_stale_tail(self):
+        # Execute the real assembly scripts against an isolated directory, never SSH.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payload = b"AAAA" + b"BBBB" + b"CCCC" + b"D"
+            archive = root / "input.tar"
+            archive.write_bytes(payload)
+            remote = "/tmp/orbis-downloads-abc123.tar"
+            target = root / "host.tar"
+            parts = root / "host.tar.parts"
+            interrupt = True
+            sent = []
+
+            def local(command, **kwargs):
+                if command[0] == "scp":
+                    part = Path(command[-2])
+                    if interrupt and part.name == "part-0001":
+                        (parts / part.name).write_bytes(b"B")
+                        return subprocess.CompletedProcess(command, 1, "", "transfer interrupted")
+                    sent.append(part.name)
+                    shutil.copyfile(part, parts / part.name)
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                script = kwargs.get("input", command[-1]).replace(remote, str(target))
+                # macOS does not implement GNU mv -T. All destinations are files here.
+                script = script.replace("mv -fT ", "mv -f ")
+                return subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True)
+
+            def upload():
+                return UPLOAD.upload_archive(archive, UPLOAD.file_sha256(archive), "example.test", "22",
+                                             root / "key", remote, workers=2, chunk_bytes=4, run=local,
+                                             sleep=lambda _: None)
+
+            with self.assertRaisesRegex(RuntimeError, "transfer interrupted"):
+                upload()
+            self.assertFalse(target.exists())
+            self.assertTrue(parts.is_dir())
+            (parts / "part-0003").write_bytes(b"altered")
+            (parts / "part-0004").write_bytes(b"stale")
+            interrupt = False
+            sent.clear()
+            self.assertEqual(upload(), 2)
+            self.assertEqual(sorted(sent), ["part-0001", "part-0003"])
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertFalse(parts.exists())
+            self.assertEqual(upload(), 0)
+            self.assertFalse(parts.exists())
+            target.write_bytes(b"stale")
+            self.assertEqual(upload(), 4)
+            self.assertEqual(target.read_bytes(), payload)
 
 
 if __name__ == "__main__":

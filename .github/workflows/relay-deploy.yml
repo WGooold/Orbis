@@ -56,8 +56,6 @@ jobs:
       run_checks: ${{ steps.gate.outputs.run_checks }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
       - name: Check existing verified CI run for HEAD
         id: gate
         env:
@@ -65,9 +63,11 @@ jobs:
           SKIP_INPUT: ${{ inputs.skip_checks }}
         run: |
           set -euo pipefail
-          if [[ "$SKIP_INPUT" == "true" ]]; then
+          # Only the reusable call from the main push already depends on Platform checks.
+          # A manual request still needs a fully verified CI run for this exact SHA.
+          if [[ "$SKIP_INPUT" == "true" && "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             echo "run_checks=false" >> "$GITHUB_OUTPUT"
-            echo "Core checks skipped via workflow input."
+            echo "Core checks already passed in the calling main pipeline."
             exit 0
           fi
           verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode core-full)
@@ -113,7 +113,7 @@ jobs:
           set -euo pipefail
           release="$(git rev-parse --short=12 HEAD)"
           echo "RELEASE=$release" >> "$GITHUB_ENV"
-          git archive --format=tar.gz --output="/tmp/orbis-relay-$release.tar.gz" HEAD
+          bash deploy/archive-relay.sh "/tmp/orbis-relay-$release.tar.gz"
           echo "待部署版本：$release"
 
       - name: Validate requested Host builds
@@ -142,7 +142,7 @@ jobs:
               assert run['path'] == f'.github/workflows/{workflow}', f'unexpected workflow: {run["path"]}'
               # 装到官网上的产物必须就是这个 HEAD 构建的：版本号相同、提交不同
               # 的 run 会让下载页挂着一份与 deployed-commit 对不上的安装包。
-              assert run['head_sha'].startswith(release), f'{workflow} run is {run["head_sha"]}, release is {release}'
+              assert run['head_sha'] == os.environ['GITHUB_SHA'], f'{workflow} run is {run["head_sha"]}, release is {release}'
               print(f'Verified {workflow} run {run_id} ({run["head_sha"][:12]})')
           PY
           if [[ -n "$WINDOWS_BUILD_RUN" || -n "$MACOS_BUILD_RUN" || -n "$LINUX_BUILD_RUN" ]]; then
@@ -330,34 +330,11 @@ jobs:
             echo "服务器当前 ${deployed:-<无标记>} → 将部署 $RELEASE"
           fi
 
-      - name: 上传归档与远端部署脚本
+      - name: 上传 Relay 源码；有 Host 制品时并行构建镜像和上传制品
         if: steps.skip.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          scp -P "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            "/tmp/orbis-relay-$RELEASE.tar.gz" "$TARGET:/tmp/orbis-relay-$RELEASE.tar.gz"
-          scp -P "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
-            deploy/remote-deploy.sh "$TARGET:/tmp/orbis-remote-deploy-$RELEASE.sh"
-          if [[ -n "$WINDOWS_BUILD_RUN" || -n "$MACOS_BUILD_RUN" || -n "$LINUX_BUILD_RUN" ]]; then
-            upload_args=(
-              --archive "/tmp/orbis-downloads-$RELEASE.tar"
-              --remote-archive "/tmp/orbis-downloads-$RELEASE.tar"
-              --target "$TARGET"
-              --port "$PORT"
-              --key-file "$SSH_KEY_FILE"
-              --app-dir "$APP_DIR"
-              --root /tmp/orbis-windows-artifact
-              --root /tmp/orbis-macos-artifact
-              --root /tmp/orbis-linux-artifact
-              --workers 8
-            )
-            if [[ -n "$WINDOWS_BUILD_RUN" ]]; then upload_args+=(--windows-selected); fi
-            if [[ -n "$MACOS_BUILD_RUN" ]]; then upload_args+=(--macos-selected); fi
-            if [[ -n "$LINUX_BUILD_RUN" ]]; then upload_args+=(--linux-selected); fi
-            python3 deploy/upload-host-downloads.py "${upload_args[@]}"
-          fi
+        run: bash deploy/stage-relay.sh
 
-      - name: 在服务器上构建、健康检查并切换
+      - name: 在服务器上验证候选版本、健康检查并切换
         if: steps.skip.outputs.skip != 'true'
         run: |
           set -euo pipefail
@@ -366,7 +343,7 @@ jobs:
           ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             "$TARGET" "bash /tmp/orbis-remote-deploy-$RELEASE.sh '$RELEASE' \
-              '/tmp/orbis-relay-$RELEASE.tar.gz' '$APP_DIR' '$HEALTH_URL' '$downloads'"
+              '/tmp/orbis-relay-$RELEASE.tar.gz' '$APP_DIR' '$HEALTH_URL' '$downloads' '${PREPARED_RELAY_IMAGE:-}'"
           ssh -p "$PORT" -i "$SSH_KEY_FILE" -o BatchMode=yes -o ConnectTimeout=15 \
             -o ServerAliveInterval=15 -o ServerAliveCountMax=20 \
             "$TARGET" "rm -f /tmp/orbis-remote-deploy-$RELEASE.sh" || true
