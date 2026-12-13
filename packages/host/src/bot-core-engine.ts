@@ -24,6 +24,7 @@ export function botThinkingState(model: Model<Api> | null, preferred: BotThinkin
 
 export type BotCoreStreamEvent =
   | { type: "turn_start" }
+  | { type: "turn_boundary"; endedAt: number }
   | { type: "text_delta"; delta: string }
   | { type: "thinking_delta"; delta: string }
   | { type: "tool_start"; toolName: string; toolCallId: string; args?: Record<string, unknown> }
@@ -563,8 +564,18 @@ export class BotCoreEngine {
   }
 
   private attachEventForwarder(agent: Agent): void {
+    // A prompt can span many Pi turns. Only a subsequent native start confirms a
+    // continuation: the last end belongs to prompt(), including its retry handling.
+    let endedAt: number | undefined;
     this.unsubscribeEvents = agent.subscribe((ev: AgentEvent) => {
-      if (ev.type === "message_update") {
+      if (ev.type === "agent_start") {
+        endedAt = undefined;
+      } else if (ev.type === "turn_end") {
+        endedAt = Date.now();
+      } else if (ev.type === "turn_start" && endedAt !== undefined) {
+        this.emit({ type: "turn_boundary", endedAt });
+        endedAt = undefined;
+      } else if (ev.type === "message_update") {
         const sub = ev.assistantMessageEvent as { type?: string; delta?: unknown };
         if (sub.type === "text_delta" && typeof sub.delta === "string") {
           this.emit({ type: "text_delta", delta: sub.delta });

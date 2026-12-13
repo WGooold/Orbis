@@ -235,8 +235,7 @@ describe("ADR-0107 Phase 1 core modules (BotModelResolver, BotHistoryService, Bo
     expect(engine.getSessionId()).toBeTruthy();
     expect(engine.getModelState().modelReady).toBe(true);
     expect(engine.getModelState().modelLabel).toBe("Faux Foreman 1");
-    expect(events).toContain("turn_start");
-    expect(events).toContain("turn_end");
+    expect(events.filter(e => e.startsWith("turn_"))).toEqual(["turn_start", "turn_boundary", "turn_end"]);
 
     await engine.close();
   });
@@ -374,7 +373,8 @@ describe("Bot Pi auto-compaction", () => {
     expect(result.outcome).toBe(repeat ? "error" : "completed");
     expect(faux.state.callCount).toBe(4);
     expect(lookAround).toHaveBeenCalledOnce();
-    expect(events.filter(e => e === "turn_start" || e === "turn_end")).toEqual(["turn_start", "turn_end"]);
+    // Only the tool continuation opens a new turn, not the compact-and-retry request.
+    expect(events.filter(e => e.startsWith("turn_"))).toEqual(["turn_start", "turn_boundary", "turn_end"]);
     expect(inputs(retry[0]!)).toEqual([expect.stringContaining("checkpoint"), recent, "check"]);
     expect(getCurrentSystemPrompt(retry[0]!.messages)).toBe("dynamic:1");
     expect(retry[0]!.messages.slice(-2)).toMatchObject([
