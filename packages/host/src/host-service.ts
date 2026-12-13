@@ -847,7 +847,7 @@ export class HostService {
         attachedDevices: links.filter(link => link.paths.includes(kind)).length,
         activeDevices: links.filter(link => link.active === kind).length })), relayState: this.relayState, sequenceChannels: this.#eventSequences.size });
     facts.operations({ activationsPending: this.#activationsPending,
-      commandsPending: [...this.#commandOwners.values()].filter(owner => !owner.terminal && owner.at >= Date.now() - 300_000).length,
+      commandsPending: [...this.#commandOwners.values()].filter(owner => !owner.terminal).length,
       sync: this.#sessionSync.aggregateStats(), transfers: { uploads: this.#uploads.activeUploads, downloads: this.#downloads.activeDownloads }, retentionMs: 300_000,
       items: [...this.#sharedOperations.values()], truncated: this.#sharedOperationsTruncatedAt > Date.now() - 300_000 });
     facts.management({ lifecycle: this.#modelLifecycle, platform: process.platform, nodeVersion: process.version,
@@ -6575,7 +6575,10 @@ export class HostService {
       }
     }
     if (event.type === "command.result" || (event.type === "runtime.error" && event.commandId !== undefined)) {
-      const owner = this.#commandOwners.receive(runtimeId, event);
+      const turnBound = event.type === "command.result" && event.status === "pending" &&
+        (this.#botBackend?.ownsRuntime(runtimeId) || this.#agy?.ownsRuntime(runtimeId) ||
+          (this.#dsh.dsh.runtime?.usesAcp && this.#dsh.dsh.runtime.ownsRuntime(runtimeId)));
+      const owner = this.#commandOwners.receive(runtimeId, event, turnBound);
       if (owner !== undefined) {
         // Keep the device-scoped fallback for legacy clients and absent request cards; details stay in the receipt.
         if (owner.requestId !== undefined && (event.type === "runtime.error" || !event.ok && event.status !== "pending")) {

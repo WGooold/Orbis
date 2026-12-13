@@ -253,6 +253,34 @@ describe("OpenCode catalog and Agent state", () => {
     expect(wire).toContain('"readCapability":"none"');
   });
 
+  // OC-ISOLATION-01: a failed session read is not a stream failure.
+  it("recovers a failed live read without retiring the shared stream or sibling runtime", async () => {
+    const h = await harness({ active: true, messages: [partialAssistant("before")] });
+    await h.backend.activate({ type: "resume", sessionId: "s2" });
+    const epoch = h.sync().source?.epoch;
+    h.native.messages = [partialAssistant("recovered")];
+    h.client.session.message.get.mockRejectedValueOnce(new Error("read timed out"));
+    h.streams[0]!.push({ type: "session.text.delta", data: { sessionID: "s1", assistantMessageID: "assistant" } });
+    await vi.waitFor(() => expect(JSON.stringify(h.sync().live)).toContain("recovered"), { timeout: 3000 });
+    expect(h.sync().source?.epoch).toBe(epoch);
+    expect(h.streams).toHaveLength(1);
+    expect(h.onRuntimeOffline).not.toHaveBeenCalled();
+    expect(h.backend.ownsRuntime("opencode:s2")).toBe(true);
+  });
+
+  it("allows explicit sync to repair a failed final refresh without a new stream event", async () => {
+    const h = await harness({ active: true, messages: [userMessage("before")] });
+    h.native.active = false;
+    h.native.messages.push(userMessage("after"));
+    h.client.session.get.mockRejectedValueOnce(new Error("timeout")).mockRejectedValueOnce(new Error("timeout"));
+    h.streams[0]!.push({ type: "session.execution.succeeded", data: { sessionID: "s1" } });
+    await vi.waitFor(() => expect(h.events.some(e => e.type === "session.patch" && e.source.ready === false)).toBe(true));
+    h.sync();
+    await vi.waitFor(() => expect(h.sync().cursor.leafId).toBe("after"));
+    expect(h.streams).toHaveLength(1);
+    expect(h.onRuntimeOffline).not.toHaveBeenCalled();
+  });
+
   it("retires the old source and reads native state again after an event overflow", async () => {
     const h = await harness({ active: true, messages: [userMessage("before")] });
     const old = h.sync();

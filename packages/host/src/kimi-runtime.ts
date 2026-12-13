@@ -401,7 +401,7 @@ export class KimiRuntime implements AgentBackend {
         item.input = new KimiInput({ sessionId: item.id, nativeId: item.native.id, sessions: connection.sessions, journal: this.#journal, conversation,
           idle: () => !item.native.main_turn_active && !item.compacting, emit: event => this.#sink(event, item.id) });
         item.interactions = new KimiInteractions({ runtimeId: item.id, nativeId: item.native.id, client: connection.sessions.client,
-          emit: event => this.#sink(event, item.id), resubscribe: () => { if (this.#connection === connection) connection.socket.terminate(); },
+          emit: event => this.#sink(event, item.id), resubscribe: () => this.#resubscribe(connection, item),
           verifyLocal: async () => {
             const current = await connection.sessions.read(item.native.id);
             if (current.id !== item.native.id || current.archived) throw new Error();
@@ -417,7 +417,13 @@ export class KimiRuntime implements AgentBackend {
         this.announce();
         resolve();
       };
-      const timer = setTimeout(() => { finish(-1); connection.socket.terminate(); }, SUBSCRIBE_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        // A lost ACK can still leave a native subscription. Release only this ID
+        // on the ordered socket before allowing the caller to retry.
+        if (this.#connection === connection && this.#active.get(item.id) === item)
+          void this.#unsubscribe(connection, item).catch(() => {});
+        finish(-1);
+      }, SUBSCRIBE_TIMEOUT_MS);
       timer.unref();
       this.#requests.set(requestId, finish);
       connection.socket.send(JSON.stringify({ type: "subscribe", request_id: requestId, session_id: item.native.id, agent_ids: ["main"] }),
@@ -448,6 +454,25 @@ export class KimiRuntime implements AgentBackend {
       connection.socket.send(JSON.stringify({ type: "unsubscribe", request_id: requestId, session_id: item.native.id }),
         error => { if (error) finish(-1); });
     });
+  }
+
+  // Subscription replay restores the baseline and interaction cards, never the user's input.
+  #resubscribe(connection: Connection, item: Active): void {
+    const current = () => this.#connection === connection && this.#active.get(item.id) === item;
+    if (!current() || item.closing || !item.subscribed) return;
+    const pending = this.#unsubscribe(connection, item).then(async () => {
+      if (!current()) return;
+      this.#clearConversation(item);
+      await this.#subscribe(connection, item);
+      await item.conversation?.waitForBaseline();
+    }).catch(() => {
+      if (!current()) return;
+      this.#clearConversation(item);
+      this.#active.delete(item.id);
+      this.onOffline?.(this.#metadata(item), "Kimi Code 会话订阅未确认");
+    });
+    item.closing = pending;
+    void pending.finally(() => { if (item.closing === pending) delete item.closing; });
   }
 
   async #exitView(connection: Connection, item: Active, commandId: string): Promise<void> {
@@ -530,7 +555,7 @@ export class KimiRuntime implements AgentBackend {
       const ready = item.conversation?.ready;
       item.conversation?.frame(frame);
       if (frame.type === "turns") item.input?.requestPoll();
-      if (ready && !item.conversation?.ready && frame.type !== "turns.failed") connection.socket.terminate();
+      if (ready && !item.conversation?.ready && frame.type !== "turns.failed") this.#resubscribe(connection, item);
     }
   }
 

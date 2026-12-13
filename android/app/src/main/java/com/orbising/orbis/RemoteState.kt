@@ -890,7 +890,7 @@ data class PendingSessionSync(
     val historyPrefetch: SessionHistoryPrefetch? = null,
     /** Immutable refresh demand captured at task creation. */
     val demandGeneration: Long? = null,
-    /** 协调者回过 `session.sync.pending` 的次数（ADR-0037 §3）；用于给"重新计时"设上限。 */
+    /** 本次传输进展以来连续收到的 pending 次数（含进展通知本身，ADR-0037 §3）。 */
     val pendingNotices: Int = 0,
     /** 收到 pending 后待调度器把耗尽窗口重新计时（reducer 没有时钟，由 tick 消费）。 */
     val awaitingWindowReset: Boolean = false,
@@ -2846,11 +2846,13 @@ class RelayReducer(
             // ADR-0037 §3：协调者说"还在处理"就不再是静默。设备把耗尽窗口交给调度器重新计时，
             // 而不是等 150s 后把整场同步判成会话级失败。
             "session.sync.pending" -> {
-                val commandId = event.string("commandId")
-                val task = commandId?.let(state.sessionSyncCommands::get)
-                    ?: return state.copy(lastSequence = state.lastSequence + (sequenceKey to sequence))
+                val commandId = event.string("commandId") ?: return state.copy(lastSequence = state.lastSequence + (sequenceKey to sequence))
+                val task = state.sessionSyncCommands[commandId]?.takeIf {
+                    it.runtimeId == runtimeId && it.syncId == event.string("syncId") && it.exhaustedAt == null
+                } ?: return state.copy(lastSequence = state.lastSequence + (sequenceKey to sequence))
+                // The Host renews sending only on writes; a stalled sender loses its lease.
                 nextSessionSyncCommands = state.sessionSyncCommands + (commandId to task.copy(
-                    pendingNotices = task.pendingNotices + 1,
+                    pendingNotices = if (event.string("stage") == "sending") 1 else task.pendingNotices + 1,
                     awaitingWindowReset = true,
                     slow = true,
                 ))

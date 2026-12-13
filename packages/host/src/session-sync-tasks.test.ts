@@ -231,6 +231,25 @@ describe("SessionSyncTasks", () => {
     expect(h.dispatches).toHaveLength(1);
   });
 
+  // SYNC-LEASE-01: retention is not a deadline for a progressing transfer.
+  it("renews slow delivery past five minutes and starts the ACK lease at the last write", () => {
+    const h = harness(true);
+    h.manager.request("a", "runtime", "warmup", request("warmup")); h.manager.tick();
+    h.sends[0]!.done(true); h.manager.acknowledge("a", "warmup", "applied");
+    h.manager.request("a", "runtime", "cmd", request()); h.manager.tick();
+    const send = h.sends.at(-1)!;
+    for (let time = 40_000; time <= 320_000; time += 40_000) {
+      h.time(time); h.manager.tick(); send.onProgress?.();
+    }
+    expect(h.manager.stats("a").active).toBe(1);
+    expect(h.sendEvent).toHaveBeenCalledWith("a", "runtime", expect.objectContaining({ stage: "sending", syncId: "sync" }));
+    h.time(360_000); send.done(true); h.manager.tick();
+    h.time(385_000); h.manager.acknowledge("a", "sync", "applied"); h.manager.tick();
+    expect(h.error).not.toHaveBeenCalled();
+    expect(h.manager.stats("a").reservedBytes).toBe(0);
+    expect(h.dispatches).toHaveLength(2);
+  });
+
   it("aborts only when a stage stops making progress, not when it is merely slow", () => {
     const h = harness();
     h.manager.request("a", "runtime", "cmd", request());

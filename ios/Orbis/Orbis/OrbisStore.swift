@@ -2262,7 +2262,7 @@ final class HostConnection: ObservableObject {
             if force { syncDemands.insert(runtime.runtimeId) }
             var task = value
             let now = Date()
-            task.exhausted = false; task.attempts = 1; task.firstSentAt = now; task.sentAt = now; task.deadline = now.addingTimeInterval(150)
+            task.exhausted = false; task.pendingNotices = 0; task.attempts = 1; task.firstSentAt = now; task.sentAt = now; task.deadline = now.addingTimeInterval(150)
             pendingSyncs[id] = task
             _ = sendCommand(runtimeId: task.runtimeId, commandId: task.commandId, command: task.command)
             armSyncTimeout(id, seconds: 30); updateSyncing(); return
@@ -2318,7 +2318,7 @@ final class HostConnection: ObservableObject {
         if prefetch == nil, let (id, value) = pendingSyncs.first(where: { $0.value.runtimeId == runtime.runtimeId && $0.value.sessionId == sessionId && $0.value.range == "history" && $0.value.boundary == boundary && $0.value.leaf == sessionLeaves[runtime.runtimeId] && $0.value.exhausted }), recoverRead(id, runtime: runtime) {
             var task = value
             let now = Date()
-            task.exhausted = false; task.attempts = 1; task.firstSentAt = now; task.sentAt = now; task.deadline = now.addingTimeInterval(150)
+            task.exhausted = false; task.pendingNotices = 0; task.attempts = 1; task.firstSentAt = now; task.sentAt = now; task.deadline = now.addingTimeInterval(150)
             pendingSyncs[id] = task
             guard sendCommand(runtimeId: task.runtimeId, commandId: task.commandId, command: task.command) else {
                 finishSync(id); historyErrors[runtime.runtimeId] = L10n.tr("历史读取请求未送达。"); return false
@@ -5167,17 +5167,11 @@ final class HostConnection: ObservableObject {
         }
         if type == "session.sync.pending", let syncId = event["syncId"] as? String, var task = pendingSyncs[syncId], task.runtimeId == runtimeId {
             guard event["commandId"] == nil || event["commandId"] as? String == task.commandId else { return }
-            task.pendingNotices += 1
             let lease = min(600, max(0, Double(integer(event["leaseMs"]) ?? 120_000) / 1000))
             let now = Date()
-            if task.pendingNotices <= 10 {
-                task.firstSentAt = now
-                task.deadline = max(task.deadline, now.addingTimeInterval(lease + 30))
-            }
-            task.sentAt = now.addingTimeInterval(lease)
-            task.exhausted = false
+            guard task.renew(stage: event["stage"] as? String, lease: lease, now: now) else { return }
             pendingSyncs[syncId] = task
-            armSyncTimeout(syncId, seconds: lease + 30)
+            armSyncTimeout(syncId, seconds: task.deadline.timeIntervalSince(now))
             return
         }
         if type == "session.snapshot" {

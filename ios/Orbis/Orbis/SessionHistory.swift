@@ -318,6 +318,17 @@ struct SessionSyncTransaction {
     var sentAt: Date
     var deadline: Date
     var exhausted = false
+
+    // SYNC-LEASE-01: a writing Host has a separate no-progress lease. Empty
+    // processing notices still have a budget and cannot re-arm the timer forever.
+    mutating func renew(stage: String?, lease: TimeInterval, now: Date) -> Bool {
+        guard !exhausted, stage == "sending" || pendingNotices < 10 else { return false }
+        pendingNotices = stage == "sending" ? 1 : pendingNotices + 1
+        firstSentAt = now
+        deadline = max(deadline, now.addingTimeInterval(lease + 30))
+        sentAt = now.addingTimeInterval(lease)
+        return true
+    }
 }
 
 struct SessionSnapshotReceipt {
