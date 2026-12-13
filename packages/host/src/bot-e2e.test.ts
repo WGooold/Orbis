@@ -765,6 +765,125 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
   });
 
+  // Use native app-server notifications, not a simulated Bot status: both the
+  // finish and the live checkpoint can be followed by several idle heartbeats.
+  it.each(["interrupted", "patch-only", "steer", "failed"])("keeps afterIds tied to the task across a native turn (%s)", async scenario => {
+    const status = scenario === "failed" ? "failed" : "interrupted";
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-interrupt-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const internalStatePath = join(stateDir, "internal.json");
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver, internalStatePath });
+    const turns: string[] = [];
+    const interrupts: unknown[] = [];
+    let threads = 0;
+    const server = {
+      mode: "owned", notify: vi.fn(), stop: vi.fn(),
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
+        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
+        if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/start") return { thread: { id: `worker-${++threads}`, cwd: params.cwd, turns: [] },
+          model: "model-a", modelProvider: "fixture", approvalPolicy: "untrusted", approvalsReviewer: "user",
+          sandboxPolicy: { type: "dangerFullAccess" } };
+        if (method === "turn/interrupt") interrupts.push(params);
+        if (method === "turn/start") {
+          turns.push(JSON.stringify(params.input));
+          return { turn: { id: turns.length > 1 && params.threadId === "worker-1" ? "guided" : `turn-${params.threadId}` } };
+        }
+        return { data: [] };
+      },
+    } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    const sink = vi.spyOn(runtime, "setEventSink");
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: false, lan: false, reconnect: false, botManager: bot, codexRuntime: runtime });
+    await activeHost.start();
+    if (scenario === "patch-only") {
+      const publish = sink.mock.calls[0]![0]!;
+      runtime.setEventSink((event, id) => { if (event.type !== "turn.finished" && event.type !== "turn.started") publish(event, id); });
+    }
+    const dispatch = async (title: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: "codex", prompt: title, afterIds })]),
+        fauxAssistantMessage([fauxText("ok")])]);
+      await bot.open({ prompt: title });
+    };
+    const queue = async () => JSON.parse(await readFile(internalStatePath, "utf8")).queuedDispatches;
+    const flush = () => bot.observeRuntimeUpdate({ runtimeId: "test:barrier" });
+    const notify = (method: string, args: object) => server.onNotification?.(method, { threadId: "worker-1", ...args });
+    await dispatch("A");
+    await vi.waitFor(async () => {
+      expect(turns).toHaveLength(1);
+      expect((await bot.read()).items).toMatchObject([{ status: "running", sessionId: "worker-1" }]);
+    });
+    const a = (await bot.read()).items[0]!;
+    const first = { id: "turn-worker-1" };
+    notify("turn/started", { turn: first });
+    await flush();
+    await dispatch("B", [a.id]);
+    await vi.waitFor(async () => expect(await queue()).toHaveLength(1));
+    const [b] = await queue();
+    expect(b.afterIds).toEqual([a.id]);
+    expect(turns).toHaveLength(1);
+    const token = /--token ([a-f0-9]+)/u.exec(turns[0]!)![1]!;
+    const done = (auth = token) => bot.handleLoopbackRpc({ action: "worker-done",
+      flags: { item: a.id, token: auth, outcome: "succeeded", summary: "verified A" } });
+    notify("item/completed", { turnId: first.id, item: { id: "partial", type: "agentMessage", text: "partial work" } });
+    if (scenario === "steer") {
+      runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B", delivery: "steer" }, "guide", "worker-1");
+    } else if (scenario === "interrupted") {
+      runtime.handleCommand({ type: "stop" }, "manual-stop", "worker-1");
+    }
+    if (scenario === "steer" || scenario === "interrupted") {
+      await vi.waitFor(() => expect(interrupts).toEqual([{ threadId: "worker-1", turnId: first.id }]));
+    }
+    notify("turn/completed", { turn: { ...first, status } });
+    const next = { id: "guided" };
+    if (scenario === "steer") {
+      await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
+      notify("turn/started", { turn: next });
+    }
+    await flush();
+    const items = (await bot.read()).items;
+    if (status === "failed") {
+      expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "failed" }),
+        expect.objectContaining({ id: b.id, status: "failed", sessionId: null, runtimeId: null })]));
+      expect(await queue()).toEqual([]);
+      await done();
+      expect(turns).toHaveLength(1);
+      return;
+    }
+    if (scenario !== "steer") {
+      expect(items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "needs_you", summary: null, pendingAction: null }]);
+      expect((await done()).ok).toBe(false);
+      if (scenario === "interrupted") {
+        runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B" }, "guide", "worker-1");
+        await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
+      }
+      notify("turn/started", { turn: next });
+    }
+    expect(await queue()).toEqual([b]);
+    notify("item/completed", { turnId: next.id, item: { id: "guide", type: "userMessage", content: [{ type: "text", text: "Use plan B" }] } });
+    notify("turn/completed", { turn: { ...first, status: "interrupted" } });
+    await flush();
+    expect((await bot.read()).items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "running", pendingPrompt: null }]);
+    expect((await done("wrong")).ok).toBe(false);
+    expect(await queue()).toEqual([b]);
+    const sent = scenario === "patch-only" ? 1 : 2;
+    expect(turns).toHaveLength(sent);
+    expect((await done()).ok).toBe(true);
+    notify("turn/completed", { turn: { ...next, status: "completed" } });
+    await flush();
+    await done();
+    expect((await bot.read()).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "completed", summary: "verified A" }),
+      expect.objectContaining({ id: b.id, status: "running" })]));
+    expect(await queue()).toEqual([]);
+    expect(turns).toHaveLength(sent + 1);
+    expect(turns[sent]).toContain("verified A");
+  });
+
   it.each([
     ["codex", false], ["codex", true], ["codexDesktop", false], ["codexDesktop", true],
   ] as const)("confirms the default, owner choices and forced limits before the first %s worker turn (bound=%s)", async (kind, bound) => {
