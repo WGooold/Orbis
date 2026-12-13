@@ -14,11 +14,10 @@ describe("shared Bot prompt", () => {
     expect(prompt).toContain("不等用户指派，也不为协作而协作");
     expect(prompt).toContain("尊重用户指定的执行方式");
     expect(prompt).toContain("工作台只供查看和干预");
+    expect(prompt).toContain("只把跨会话长期有效、不记就会重复问重或踩坑的内容写入 MEMORY.md");
+    expect(prompt).toContain("提炼原则，尽量精简，相信 AI 能结合情境判断");
     expect(prompt).toContain("硬性要求必须写成指令，禁令不得软化，偏好不得擅自升级");
-    expect(prompt).toContain("尽量不写零散 case，尽量精简，提炼原则并保留必要边界");
-    expect(prompt).toContain("工作态不进记忆");
-    expect(prompt).toContain("先用 memory_search 检索");
-    expect(prompt).toContain("未找到记录");
+    expect(prompt).toContain("先用 memory_search 查记忆与日志");
     expect(prompt).toContain("记忆不构成操作授权");
     expect(prompt).toContain("无自动写入主分支的授权");
     expect(prompt).toContain("审批未委托");

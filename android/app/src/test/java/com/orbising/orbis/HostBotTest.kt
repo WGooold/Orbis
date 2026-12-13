@@ -1436,4 +1436,73 @@ class HostBotTest {
         assertEquals(HomeOverlayLayers(base = null, top = HomeOverlay.Chat), directChat)
         assertEquals(HomeOverlay.Chat, directChat.active)
     }
+
+    @Test
+    fun parsesMemoryTopicsSerializesPatchesAndSurfacesConflictResults() {
+        val snap = parseHostBotSnapshot(
+            Json.parseToJsonElement(
+                """
+                {
+                  "revision": 7,
+                  "enabled": true,
+                  "name": "Orbis Bot",
+                  "homeDir": "/tmp/bot",
+                  "status": "idle",
+                  "soul": "Keep concise",
+                  "memory": "- 2026-12-13 Rule: worktree\n",
+                  "memoryTopics": [
+                    { "topic": "orbis", "content": "- 2026-12-13 Fact: main\n" }
+                  ],
+                  "items": []
+                }
+                """.trimIndent()
+            ).jsonObject
+        )!!
+        assertEquals(
+            listOf(HostBotMemoryTopicUi(topic = "orbis", content = "- 2026-12-13 Fact: main\n")),
+            snap.memoryTopics,
+        )
+
+        val payload = buildHostBotConfigurePayload(
+            v = 19,
+            rev = 7,
+            reqId = "cfg-topics",
+            memory = "- updated\n",
+            memoryTopics = listOf(
+                HostBotMemoryTopicPatch(topic = "orbis", content = "- edited\n"),
+                HostBotMemoryTopicPatch(topic = "old", content = null),
+            ),
+        )
+        val topics = payload["memoryTopics"] as JsonArray
+        assertEquals(2, topics.size)
+        assertEquals("orbis", (topics[0] as JsonObject)["topic"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("- edited\n", (topics[0] as JsonObject)["content"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("old", (topics[1] as JsonObject)["topic"]?.jsonPrimitive?.contentOrNull)
+        assertTrue((topics[1] as JsonObject)["content"] is JsonNull)
+
+        val conflictWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "cfg-topics",
+              "status": "conflict",
+              "message": "Bot 配置已在其他端更新",
+              "snapshot": {
+                "revision": 8,
+                "enabled": true,
+                "name": "Orbis Bot",
+                "homeDir": "/tmp/bot",
+                "status": "idle",
+                "soul": "Keep concise",
+                "memory": "- 2026-12-13 Rule: worktree\n",
+                "items": []
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val reduced = reduceHostBotWireMessage(RemoteState(botSnapshot = snap), conflictWire, "cfg-topics", "失败")!!
+        assertEquals(1, reduced.nextState.botResultSequence)
+        assertEquals("conflict", reduced.nextState.botLastResultStatus)
+        assertEquals("Bot 配置已在其他端更新", reduced.nextState.botError)
+    }
 }

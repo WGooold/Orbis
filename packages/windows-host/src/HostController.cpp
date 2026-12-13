@@ -2346,6 +2346,8 @@ void HostController::saveBot(const QVariantMap &draft) {
         const auto status = res.value("status").toString();
         const auto msg = res.value("message").toString();
         if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
+        else if (status == "error") setMessage(msg.isEmpty() ? "保存 Bot 设置失败" : msg);
+        else if (status == "unchanged") setMessage(msg.isEmpty() ? "未检测到变更" : msg);
         else setMessage(msg.isEmpty() ? "Bot 设置已保存" : msg);
     });
 }

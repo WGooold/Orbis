@@ -2532,18 +2532,69 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @State private var allowDelegation = false
+    @State private var savedAllowDelegation = false
+    @State private var autoTidyUp = true
+    @State private var savedAutoTidyUp = true
     @State private var workerPermissions: [String: String] = [:]
+    @State private var savedWorkerPermissions: [String: String] = [:]
     @State private var proposedPermissions: [String: String] = [:]
     @State private var editingPermissions = false
+    @State private var activeDocKey: String = "soul"
     @State private var soulText: String = ""
+    @State private var savedSoul: String = ""
+    @State private var memoryText: String = ""
+    @State private var savedMemory: String = ""
+    @State private var topicNames: [String] = []
+    @State private var draftTopics: [String: String] = [:]
+    @State private var savedTopics: [String: String] = [:]
     @State private var selectedAvatarId: String = "mochi"
+    @State private var savedAvatarId: String = "mochi"
     @State private var editedProjectDirs: [String] = []
+    @State private var savedProjectDirs: [String] = []
     @State private var loadedBotId: String = ""
     @State private var loadedRevision: Int = -1
-    @State private var pendingSaveFromRevision: Int?
+    @State private var pendingSaveResultSeq: Int?
     @State private var confirmResetOpen = false
     @State private var confirmDeleteOpen = false
+    @State private var confirmDeleteTopic: String?
     @State private var showCodexPermissionInfo = false
+
+    private var activeTopicName: String? {
+        activeDocKey.hasPrefix("topic:") ? String(activeDocKey.dropFirst(6)) : nil
+    }
+
+    private func isTopicDirty(_ topic: String) -> Bool {
+        (draftTopics[topic] ?? savedTopics[topic] ?? "") != (savedTopics[topic] ?? "")
+    }
+
+    private var activeDocBinding: Binding<String> {
+        if activeDocKey == "soul" {
+            return $soulText
+        }
+        if activeDocKey == "memory" {
+            return $memoryText
+        }
+        if let topic = activeTopicName {
+            return Binding(
+                get: { draftTopics[topic] ?? savedTopics[topic] ?? "" },
+                set: { draftTopics[topic] = $0 }
+            )
+        }
+        return $soulText
+    }
+
+    private var activeDocAccessibilityId: String {
+        if activeDocKey == "soul" { return "orbis-bot-soul-editor" }
+        if activeDocKey == "memory" { return "orbis-bot-memory-editor" }
+        return "orbis-bot-topic-editor"
+    }
+
+    private var activeDocCharCount: Int {
+        if activeDocKey == "soul" { return soulText.count }
+        if activeDocKey == "memory" { return memoryText.count }
+        if let topic = activeTopicName { return (draftTopics[topic] ?? savedTopics[topic] ?? "").count }
+        return 0
+    }
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -2663,64 +2714,22 @@ struct OrbisBotSettingsSheet: View {
                         }
                         .toggleStyle(NeuToggleStyle())
                         .accessibilityIdentifier("orbis-bot-delegation-toggle")
+
+                        Toggle(isOn: $autoTidyUp) {
+                            Text(L10n.tr("自动整理记忆"))
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(palette.text)
+                        }
+                        .toggleStyle(NeuToggleStyle())
+                        .accessibilityIdentifier("orbis-bot-autotidy-toggle")
                     }
                     .padding(16)
                     .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
 
-                    // Section 3: Persona & Guidelines
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(L10n.tr("偏好与准则"))
-                            .font(.orbisCaption(.semibold))
-                            .foregroundStyle(palette.secondary)
-                        TextEditor(text: $soulText)
-                            .font(.orbisBody())
-                            .scrollContentBackground(.hidden)
-                            .frame(minHeight: 116)
-                            .neuSurface(inset: true, radius: OrbisRadius.control, padding: 12)
-                            .accessibilityIdentifier("orbis-bot-soul-editor")
-                    }
+                    // Section 3: Rules & Memory (SOUL.md / MEMORY.md / memory/*.md)
+                    rulesAndMemorySection(palette: palette, snap: snap)
 
-                    if let snap, !snap.isDefault {
-                        Button { confirmDeleteOpen = true } label: {
-                            Text(L10n.tr("删除 Bot"))
-                                .font(.orbisLabel(.semibold))
-                                .foregroundStyle(palette.error)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                                .neuSurface(inset: false, radius: OrbisRadius.control)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.botBusy)
-                    }
-
-                    HStack(spacing: 12) {
-                        Button { confirmResetOpen = true } label: {
-                            Text(L10n.tr("开启新对话")).font(.orbisLabel(.semibold)).foregroundStyle(palette.secondary)
-                                .frame(maxWidth: .infinity, minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.botBusy || snap == nil)
-                        .accessibilityIdentifier("orbis-bot-reset")
-
-                        Button {
-                            guard let snap, loadedBotId == snap.botId, loadedRevision == snap.revision else { return }
-                            let rev = snap.revision
-                            pendingSaveFromRevision = rev
-                            store.configureHostBot(
-                                expectedRevision: rev,
-                                soul: soulText,
-                                allowApprovalDelegation: allowDelegation,
-                                avatarId: selectedAvatarId,
-                                projectDirs: editedProjectDirs,
-                                codexWorkerPermissions: !snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions ? workerPermissions : nil
-                            )
-                        } label: {
-                            Text(L10n.tr("保存")).font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
-                                .frame(maxWidth: .infinity, minHeight: 48).neuSurface(inset: false, radius: OrbisRadius.control)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(store.botBusy || snap == nil)
-                        .accessibilityIdentifier("orbis-bot-save")
-                    }
+                    settingsActionsSection(palette: palette, snap: snap)
                 }
                 .padding(.vertical, 2)
             }
@@ -2758,19 +2767,222 @@ struct OrbisBotSettingsSheet: View {
         } message: {
             Text(L10n.tr("将创建一个新的 Bot 对话。"))
         }
+        .confirmationDialog(L10n.tr("确认删除专题"), isPresented: Binding(
+            get: { confirmDeleteTopic != nil },
+            set: { if !$0 { confirmDeleteTopic = nil } }
+        ), titleVisibility: .visible) {
+            Button(L10n.tr("确认删除"), role: .destructive) {
+                if let topic = confirmDeleteTopic, let snap = store.botSnapshot {
+                    confirmDeleteTopic = nil
+                    activeDocKey = "memory"
+                    store.configureHostBot(
+                        expectedRevision: snap.revision,
+                        memoryTopics: [HostBotMemoryTopicPatch(topic: topic, content: nil)]
+                    )
+                }
+            }
+            Button(L10n.tr("取消"), role: .cancel) { confirmDeleteTopic = nil }
+        } message: {
+            if let topic = confirmDeleteTopic {
+                Text("memory/\(topic).md")
+            }
+        }
         .onChange(of: snap?.codexWorkerPermissionSettings) { _, _ in
             editingPermissions = false
-            workerPermissions = snap?.codexWorkerPermissions ?? [:]
-        }
-        .onAppear { syncDraft(snap) }
-        .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
-            if let cur = store.botSnapshot, cur.botId == loadedBotId, let savedFrom = pendingSaveFromRevision, cur.revision > savedFrom {
-                pendingSaveFromRevision = nil
-                dismiss()
-                return
+            let next = snap?.codexWorkerPermissions ?? [:]
+            if workerPermissions == savedWorkerPermissions {
+                workerPermissions = next
             }
-            syncDraft(store.botSnapshot)
+            savedWorkerPermissions = next
         }
+        .onAppear {
+            syncDraft(snap, forceReset: true)
+            store.refreshHostBot()
+        }
+        .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
+            syncDraft(store.botSnapshot, forceReset: false)
+        }
+        .onChange(of: store.botResultSequence) { _, nextSeq in
+            guard let waitingSeq = pendingSaveResultSeq, nextSeq > waitingSeq else { return }
+            pendingSaveResultSeq = nil
+            let status = store.botLastResultStatus
+            if status == "applied" || status == "unchanged" {
+                dismiss()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settingsActionsSection(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
+        if let err = store.botError, !err.isEmpty {
+            Text(err)
+                .font(.orbisCaption(.medium))
+                .foregroundStyle(palette.error)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+        }
+
+        if let snap, !snap.isDefault {
+            Button { confirmDeleteOpen = true } label: {
+                Text(L10n.tr("删除 Bot"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.error)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.botBusy)
+        }
+
+        HStack(spacing: 12) {
+            Button { confirmResetOpen = true } label: {
+                Text(L10n.tr("开启新对话"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.botBusy || snap == nil)
+            .accessibilityIdentifier("orbis-bot-reset")
+
+            Button {
+                if let snap { performSave(snap) }
+            } label: {
+                Text(L10n.tr("保存"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .neuSurface(inset: false, radius: OrbisRadius.control)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.botBusy || snap == nil)
+            .accessibilityIdentifier("orbis-bot-save")
+        }
+    }
+
+    private func performSave(_ snap: HostBotSnapshotUi) {
+        guard loadedBotId == snap.botId else { return }
+        let rev = snap.revision
+        let soulPatch = soulText != savedSoul ? soulText : nil
+        let memoryPatch = memoryText != savedMemory ? memoryText : nil
+        let topicPatches: [HostBotMemoryTopicPatch] = topicNames.compactMap { topic in
+            let draftVal = draftTopics[topic] ?? savedTopics[topic] ?? ""
+            guard draftVal != (savedTopics[topic] ?? "") else { return nil }
+            return HostBotMemoryTopicPatch(topic: topic, content: draftVal)
+        }
+        let delegationPatch = allowDelegation != savedAllowDelegation ? allowDelegation : nil
+        let tidyPatch = autoTidyUp != savedAutoTidyUp ? autoTidyUp : nil
+        let avatarPatch = selectedAvatarId != savedAvatarId ? selectedAvatarId : nil
+        let dirsPatch = editedProjectDirs != savedProjectDirs ? editedProjectDirs : nil
+        let permPatch = !snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions ? workerPermissions : nil
+
+        if soulPatch == nil && memoryPatch == nil && topicPatches.isEmpty &&
+           delegationPatch == nil && tidyPatch == nil && avatarPatch == nil &&
+           dirsPatch == nil && permPatch == nil {
+            dismiss()
+            return
+        }
+        pendingSaveResultSeq = store.botResultSequence
+        store.configureHostBot(
+            expectedRevision: rev,
+            soul: soulPatch,
+            memory: memoryPatch,
+            memoryTopics: topicPatches.isEmpty ? nil : topicPatches,
+            allowApprovalDelegation: delegationPatch,
+            autoTidyUp: tidyPatch,
+            avatarId: avatarPatch,
+            projectDirs: dirsPatch,
+            codexWorkerPermissions: permPatch
+        )
+    }
+
+    @ViewBuilder
+    private func rulesAndMemorySection(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(L10n.tr("准则与记忆"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.secondary)
+                Spacer()
+                Text("\(activeDocCharCount)")
+                    .font(.orbisCaption(mono: true))
+                    .foregroundStyle(palette.secondary)
+                    .monospacedDigit()
+                if let topic = activeTopicName {
+                    Button {
+                        confirmDeleteTopic = topic
+                    } label: {
+                        Text(L10n.tr("删除专题"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.error)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.botBusy || snap == nil)
+                    .accessibilityIdentifier("orbis-bot-delete-topic")
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    docTabButton(
+                        key: "soul",
+                        label: "SOUL.md",
+                        dirty: soulText != savedSoul,
+                        palette: palette
+                    )
+                    docTabButton(
+                        key: "memory",
+                        label: "MEMORY.md",
+                        dirty: memoryText != savedMemory,
+                        palette: palette
+                    )
+                    ForEach(topicNames, id: \.self) { topic in
+                        docTabButton(
+                            key: "topic:\(topic)",
+                            label: "\(topic).md",
+                            dirty: isTopicDirty(topic),
+                            palette: palette
+                        )
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+
+            TextEditor(text: activeDocBinding)
+                .font(.orbisBody())
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 180)
+                .neuSurface(inset: true, radius: OrbisRadius.control, padding: 12)
+                .accessibilityIdentifier(activeDocAccessibilityId)
+        }
+        .padding(16)
+        .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+    }
+
+    @ViewBuilder
+    private func docTabButton(key: String, label: String, dirty: Bool, palette: OrbisPalette) -> some View {
+        let selected = activeDocKey == key
+        Button {
+            OrbisHaptics.selectionChanged()
+            activeDocKey = key
+        } label: {
+            HStack(spacing: 5) {
+                Text(label)
+                    .font(.orbisCaption(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? palette.accent : palette.secondary)
+                if dirty {
+                    Circle()
+                        .fill(palette.warning)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .neuSurface(inset: selected, radius: 14, intensity: selected ? 0.5 : 0.25)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("orbis-bot-doc-tab-\(key)")
     }
 
     private func workerPermissionSummary(_ snap: HostBotSnapshotUi) -> String {
@@ -2781,17 +2993,63 @@ struct OrbisBotSettingsSheet: View {
         return selected.isEmpty ? L10n.hostText("跟随原生默认") : selected.joined(separator: " · ")
     }
 
-    private func syncDraft(_ snap: HostBotSnapshotUi?) {
-        guard let snap, (snap.botId != loadedBotId || snap.revision != loadedRevision) else { return }
-        pendingSaveFromRevision = nil
+    private func syncDraft(_ snap: HostBotSnapshotUi?, forceReset: Bool) {
+        guard let snap else { return }
+        let botSwitched = !loadedBotId.isEmpty && loadedBotId != snap.botId
+        if !forceReset && !botSwitched && snap.revision == loadedRevision { return }
+        let isInitial = forceReset || botSwitched || loadedRevision < 0
+
+        let nextTopicNames = snap.memoryTopics.map(\.topic)
+        let nextSavedTopics = Dictionary(uniqueKeysWithValues: snap.memoryTopics.map { ($0.topic, $0.content) })
+        let nextAvatarId = resolvedBotAvatarId(snap.avatarId)
+        let nextPerms = snap.codexWorkerPermissions
+
+        if isInitial {
+            allowDelegation = snap.allowApprovalDelegation
+            autoTidyUp = snap.autoTidyUp
+            editingPermissions = false
+            workerPermissions = nextPerms
+            soulText = snap.soul
+            memoryText = snap.memory
+            draftTopics = nextSavedTopics
+            selectedAvatarId = nextAvatarId
+            editedProjectDirs = snap.projectDirs
+            if botSwitched || (activeTopicName != nil && nextSavedTopics[activeTopicName!] == nil) {
+                activeDocKey = "soul"
+            }
+        } else {
+            // Preserve locally modified fields when a background snapshot arrives for the same bot.
+            if allowDelegation == savedAllowDelegation { allowDelegation = snap.allowApprovalDelegation }
+            if autoTidyUp == savedAutoTidyUp { autoTidyUp = snap.autoTidyUp }
+            if workerPermissions == savedWorkerPermissions { workerPermissions = nextPerms }
+            if soulText == savedSoul { soulText = snap.soul }
+            if memoryText == savedMemory { memoryText = snap.memory }
+            if selectedAvatarId == savedAvatarId { selectedAvatarId = nextAvatarId }
+            if editedProjectDirs == savedProjectDirs { editedProjectDirs = snap.projectDirs }
+            var mergedTopics: [String: String] = [:]
+            for topic in nextTopicNames {
+                let prevDraft = draftTopics[topic]
+                let prevSaved = savedTopics[topic]
+                let wasDirty = prevDraft != nil && prevSaved != nil && prevDraft != prevSaved
+                mergedTopics[topic] = wasDirty ? prevDraft! : (nextSavedTopics[topic] ?? "")
+            }
+            draftTopics = mergedTopics
+            if let topic = activeTopicName, nextSavedTopics[topic] == nil {
+                activeDocKey = "memory"
+            }
+        }
+
+        savedAllowDelegation = snap.allowApprovalDelegation
+        savedAutoTidyUp = snap.autoTidyUp
+        savedWorkerPermissions = nextPerms
+        savedSoul = snap.soul
+        savedMemory = snap.memory
+        topicNames = nextTopicNames
+        savedTopics = nextSavedTopics
+        savedAvatarId = nextAvatarId
+        savedProjectDirs = snap.projectDirs
         loadedBotId = snap.botId
         loadedRevision = snap.revision
-        allowDelegation = snap.allowApprovalDelegation
-        editingPermissions = false
-        workerPermissions = snap.codexWorkerPermissions
-        soulText = snap.soul
-        selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
-        editedProjectDirs = snap.projectDirs
     }
 }
 

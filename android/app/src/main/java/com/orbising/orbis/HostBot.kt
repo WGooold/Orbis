@@ -238,6 +238,16 @@ data class BotSummaryUi(
     val projectDirs: List<String> = emptyList(),
 )
 
+data class HostBotMemoryTopicUi(
+    val topic: String,
+    val content: String,
+)
+
+data class HostBotMemoryTopicPatch(
+    val topic: String,
+    val content: String?,
+)
+
 data class HostBotSnapshotUi(
     val revision: Int = 0,
     val enabled: Boolean = true,
@@ -254,6 +264,7 @@ data class HostBotSnapshotUi(
     val status: String = "idle",
     val soul: String = "",
     val memory: String = "",
+    val memoryTopics: List<HostBotMemoryTopicUi> = emptyList(),
     val runningCount: Int = 0,
     val needsYouCount: Int = 0,
     val items: List<BotDispatchItemUi> = emptyList(),
@@ -433,6 +444,14 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
             worktreeCleaned = rec["worktreeCleaned"]?.jsonPrimitive?.booleanOrNull ?: false,
         )
     }
+    val memoryTopics = (obj["memoryTopics"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val topic = row["topic"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+        HostBotMemoryTopicUi(
+            topic = topic,
+            content = row["content"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        )
+    }
     return HostBotSnapshotUi(
         revision = revision, enabled = enabled,
         allowApprovalDelegation = obj["allowApprovalDelegation"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -447,6 +466,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         runtimeId = runtimeId,
         status = status, soul = obj["soul"]?.jsonPrimitive?.contentOrNull ?: "",
         memory = obj["memory"]?.jsonPrimitive?.contentOrNull ?: "",
+        memoryTopics = memoryTopics,
         runningCount = obj["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
         needsYouCount = obj["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
         items = items,
@@ -682,6 +702,7 @@ internal fun buildHostBotConfigurePayload(
     projectDirs: List<String>? = null, botId: String? = null,
     codexWorkerPermissions: Map<String, String>? = null,
     decisionMode: String? = null,
+    memoryTopics: List<HostBotMemoryTopicPatch>? = null,
 ): JsonObject = buildJsonObject {
     if (!botId.isNullOrBlank()) put("botId", botId)
     if (codexWorkerPermissions != null) put("codexWorkerPermissions", buildJsonObject {
@@ -690,6 +711,14 @@ internal fun buildHostBotConfigurePayload(
     put("type", "host.bot.configure"); put("protocolVersion", v); put("requestId", reqId); put("expectedRevision", rev)
     if (soul != null) put("soul", soul)
     if (memory != null) put("memory", memory)
+    if (!memoryTopics.isNullOrEmpty()) {
+        put("memoryTopics", JsonArray(memoryTopics.map { patch ->
+            buildJsonObject {
+                put("topic", patch.topic)
+                if (patch.content == null) put("content", JsonNull) else put("content", patch.content)
+            }
+        }))
+    }
     if (decisionMode in setOf("manual", "smart", "full")) put("decisionMode", decisionMode)
     if (allowApprovalDelegation != null) put("allowApprovalDelegation", allowApprovalDelegation)
     if (autoTidyUp != null) put("autoTidyUp", autoTidyUp)
@@ -1073,7 +1102,11 @@ internal fun reduceHostBotWireMessage(
             }
             val actObj = incomingMessage["activated"] as? JsonObject
             val rt = actObj?.get("runtimeId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull
-            val nextBotError = if (status == "error") (errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError) else null
+            val nextBotError = when (status) {
+                "error" -> errMessage?.takeIf(String::isNotBlank) ?: defaultWakeError
+                "conflict" -> errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("Bot 配置已在其他端更新，请重试")
+                else -> null
+            }
             val prevSnap = current.botSnapshot
             val effectiveRtId = rt ?: b?.let { snap ->
                 if (snap.enabled) (snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)) else null
@@ -1102,6 +1135,8 @@ internal fun reduceHostBotWireMessage(
                 nextState = current.copy(
                     botBusy = false,
                     botError = nextBotError,
+                    botLastResultStatus = status,
+                    botResultSequence = current.botResultSequence + 1,
                     botSnapshot = effectiveSnap,
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,

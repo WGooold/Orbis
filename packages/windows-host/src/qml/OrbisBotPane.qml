@@ -3315,15 +3315,69 @@ Item {
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
 
-        property int activeDocTab: 0
+        property string activeDocKey: "soul"
+        readonly property int activeDocTab: activeDocKey === "soul" ? 0 : (activeDocKey === "memory" ? 1 : 2)
+        readonly property string activeTopicName: activeDocKey.indexOf("topic:") === 0 ? activeDocKey.slice(6) : ""
         property string draftSoul: ""
         property string draftMemory: ""
         property string savedSoul: ""
         property string savedMemory: ""
+        property var topicNames: []
+        property var savedTopics: ({})
+        property var draftTopics: ({})
+        property int draftTopicsVersion: 0
         property string loadedBotId: ""
         property int loadedRevision: -1
-        readonly property bool docsDirty: loadedRevision >= 0 && (draftSoul !== savedSoul || draftMemory !== savedMemory)
+        readonly property bool anyTopicDirty: {
+            void draftTopicsVersion
+            for (let i = 0; i < topicNames.length; i++) {
+                const t = topicNames[i]
+                const draftVal = draftTopics[t] !== undefined ? draftTopics[t] : (savedTopics[t] || "")
+                if (draftVal !== (savedTopics[t] || "")) return true
+            }
+            return false
+        }
+        readonly property bool docsDirty: loadedRevision >= 0 && (draftSoul !== savedSoul || draftMemory !== savedMemory || anyTopicDirty)
+        readonly property string activeTopicDraft: {
+            void draftTopicsVersion
+            if (!activeTopicName) return ""
+            return draftTopics[activeTopicName] !== undefined ? draftTopics[activeTopicName] : (savedTopics[activeTopicName] || "")
+        }
         readonly property string homeDir: root.liveHomeDir
+
+        function isTopicDirty(topic) {
+            void draftTopicsVersion
+            if (!topic) return false
+            const draftVal = draftTopics[topic] !== undefined ? draftTopics[topic] : (savedTopics[topic] || "")
+            return draftVal !== (savedTopics[topic] || "")
+        }
+
+        function setTopicDraft(topic, text) {
+            if (!topic) return
+            const next = Object.assign({}, draftTopics)
+            next[topic] = text
+            draftTopics = next
+            draftTopicsVersion += 1
+        }
+
+        function docTabModel() {
+            void draftTopicsVersion
+            const tabs = [
+                { key: "soul", id: "soul", label: "SOUL.md", dirty: draftSoul !== savedSoul },
+                { key: "memory", id: "memory", label: "MEMORY.md", dirty: draftMemory !== savedMemory }
+            ]
+            for (let i = 0; i < topicNames.length; i++) {
+                const t = topicNames[i]
+                const draftVal = draftTopics[t] !== undefined ? draftTopics[t] : (savedTopics[t] || "")
+                tabs.push({
+                    key: "topic:" + t,
+                    id: "topic_" + t,
+                    label: t + ".md",
+                    dirty: draftVal !== (savedTopics[t] || "")
+                })
+            }
+            return tabs
+        }
 
         function syncFromSnapshot(forceReset) {
             const rev = root.loadedRevision
@@ -3333,12 +3387,45 @@ Item {
             const botSwitched = loadedBotId.length > 0 && loadedBotId !== bid
             const nextSoul = root.snapshot.soul || ""
             const nextMemory = root.snapshot.memory || ""
-            if (forceReset || botSwitched || loadedRevision < 0 || !docsDirty) {
+            const rawTopics = Array.isArray(root.snapshot.memoryTopics) ? root.snapshot.memoryTopics : []
+            const nextTopicNames = []
+            const nextSavedTopics = {}
+            for (let i = 0; i < rawTopics.length; i++) {
+                const item = rawTopics[i]
+                if (!item || typeof item.topic !== "string" || !item.topic) continue
+                nextTopicNames.push(item.topic)
+                nextSavedTopics[item.topic] = typeof item.content === "string" ? item.content : ""
+            }
+
+            if (forceReset || botSwitched || loadedRevision < 0) {
                 draftSoul = nextSoul
                 draftMemory = nextMemory
+                draftTopics = Object.assign({}, nextSavedTopics)
+                if (botSwitched || (activeTopicName && nextSavedTopics[activeTopicName] === undefined)) {
+                    activeDocKey = "soul"
+                }
+            } else {
+                // Preserve per-document local edits while refreshing untouched files.
+                if (draftSoul === savedSoul) draftSoul = nextSoul
+                if (draftMemory === savedMemory) draftMemory = nextMemory
+                const nextDraftTopics = {}
+                for (let i = 0; i < nextTopicNames.length; i++) {
+                    const t = nextTopicNames[i]
+                    const prevDraft = draftTopics[t]
+                    const prevSaved = savedTopics[t]
+                    const wasDirty = prevDraft !== undefined && prevSaved !== undefined && prevDraft !== prevSaved
+                    nextDraftTopics[t] = wasDirty ? prevDraft : nextSavedTopics[t]
+                }
+                draftTopics = nextDraftTopics
+                if (activeTopicName && nextSavedTopics[activeTopicName] === undefined) {
+                    activeDocKey = "memory"
+                }
             }
             savedSoul = nextSoul
             savedMemory = nextMemory
+            topicNames = nextTopicNames
+            savedTopics = nextSavedTopics
+            draftTopicsVersion += 1
             loadedBotId = bid
             loadedRevision = rev
         }
@@ -3346,21 +3433,47 @@ Item {
         function openEditor() {
             syncFromSnapshot(true)
             open()
+            // Re-read latest disk files in case SOUL.md / MEMORY.md / memory/*.md were edited externally.
+            if (root.controller) root.controller.loadBot(root.liveBotId)
         }
 
         function saveDocs() {
             if (root.busyWrite || root.loadedRevision < 0 || !docsDirty || !root.controller) return
+            const payload = {
+                botId: loadedBotId || root.liveBotId,
+                expectedRevision: root.loadedRevision
+            }
+            if (draftSoul !== savedSoul) payload.soul = draftSoul
+            if (draftMemory !== savedMemory) payload.memory = draftMemory
+            const topicPatches = []
+            for (let i = 0; i < topicNames.length; i++) {
+                const t = topicNames[i]
+                const draftVal = draftTopics[t] !== undefined ? draftTopics[t] : (savedTopics[t] || "")
+                if (draftVal !== (savedTopics[t] || "")) {
+                    topicPatches.push({ topic: t, content: draftVal })
+                }
+            }
+            if (topicPatches.length > 0) payload.memoryTopics = topicPatches
+            if (payload.soul === undefined && payload.memory === undefined && !payload.memoryTopics) return
+            root.controller.saveBot(payload)
+        }
+
+        function deleteActiveTopic() {
+            if (root.busyWrite || root.loadedRevision < 0 || !activeTopicName || !root.controller) return
+            const targetTopic = activeTopicName
+            activeDocKey = "memory"
             root.controller.saveBot({
                 botId: loadedBotId || root.liveBotId,
                 expectedRevision: root.loadedRevision,
-                soul: draftSoul,
-                memory: draftMemory
+                memoryTopics: [{ topic: targetTopic, content: null }]
             })
         }
 
         function discardDocs() {
             draftSoul = savedSoul
             draftMemory = savedMemory
+            draftTopics = Object.assign({}, savedTopics)
+            draftTopicsVersion += 1
         }
 
         Connections {
@@ -3447,7 +3560,11 @@ Item {
                     font.pixelSize: Theme.caption
                     enabled: botDocsPopup.homeDir.length > 0 && root.controller !== null
                     onClicked: {
-                        const fileName = botDocsPopup.activeDocTab === 0 ? "SOUL.md" : "MEMORY.md"
+                        const fileName = botDocsPopup.activeDocKey === "soul"
+                            ? "SOUL.md"
+                            : (botDocsPopup.activeDocKey === "memory"
+                                ? "MEMORY.md"
+                                : "memory/" + botDocsPopup.activeTopicName + ".md")
                         root.controller.openBotPath(botDocsPopup.homeDir + "/" + fileName)
                     }
                 }
@@ -3457,59 +3574,67 @@ Item {
                 Layout.fillWidth: true
                 spacing: 10
 
-                Item {
+                Flickable {
+                    Layout.fillWidth: true
                     Layout.preferredHeight: 40
-                    Layout.preferredWidth: popupDocTabRow.implicitWidth + 12
-                    Surface {
-                        anchors.fill: parent
-                        anchors.margins: -6
-                        margin: 6
-                        cornerRadius: 20
-                        inset: true
-                        shadowScale: 0.4
-                    }
-                    RowLayout {
-                        id: popupDocTabRow
-                        anchors.centerIn: parent
-                        spacing: 4
-                        Repeater {
-                            model: [
-                                { idx: 0, id: "soul", label: "行事准则 SOUL.md", dirty: botDocsPopup.draftSoul !== botDocsPopup.savedSoul },
-                                { idx: 1, id: "memory", label: "长期记忆 MEMORY.md", dirty: botDocsPopup.draftMemory !== botDocsPopup.savedMemory }
-                            ]
-                            delegate: AbstractButton {
-                                required property var modelData
-                                readonly property bool selected: botDocsPopup.activeDocTab === modelData.idx
-                                objectName: "botDocTab_" + modelData.id
-                                implicitHeight: 32
-                                implicitWidth: popupDocPillRow.implicitWidth + 24
-                                padding: 0
-                                hoverEnabled: true
-                                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                onClicked: botDocsPopup.activeDocTab = modelData.idx
-                                background: Rectangle {
-                                    radius: 16
-                                    color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
-                                }
-                                contentItem: Item {
-                                    Row {
-                                        id: popupDocPillRow
-                                        anchors.centerIn: parent
-                                        spacing: 6
-                                        Label {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: modelData.label
-                                            color: selected ? Theme.accent : Theme.inkMuted
-                                            font.pixelSize: Theme.label
-                                            font.weight: selected ? Font.DemiBold : Font.Medium
-                                        }
-                                        Rectangle {
-                                            visible: modelData.dirty
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: 6
-                                            height: 6
-                                            radius: 3
-                                            color: Theme.warning
+                    contentWidth: popupDocTabContainer.width
+                    contentHeight: 40
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    flickableDirection: Flickable.HorizontalFlick
+
+                    Item {
+                        id: popupDocTabContainer
+                        height: 40
+                        width: popupDocTabRow.implicitWidth + 12
+                        Surface {
+                            anchors.fill: parent
+                            anchors.margins: -6
+                            margin: 6
+                            cornerRadius: 20
+                            inset: true
+                            shadowScale: 0.4
+                        }
+                        RowLayout {
+                            id: popupDocTabRow
+                            anchors.centerIn: parent
+                            spacing: 4
+                            Repeater {
+                                model: botDocsPopup.docTabModel()
+                                delegate: AbstractButton {
+                                    required property var modelData
+                                    readonly property bool selected: botDocsPopup.activeDocKey === modelData.key
+                                    objectName: "botDocTab_" + modelData.id
+                                    implicitHeight: 32
+                                    implicitWidth: popupDocPillRow.implicitWidth + 24
+                                    padding: 0
+                                    hoverEnabled: true
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: botDocsPopup.activeDocKey = modelData.key
+                                    background: Rectangle {
+                                        radius: 16
+                                        color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
+                                    }
+                                    contentItem: Item {
+                                        Row {
+                                            id: popupDocPillRow
+                                            anchors.centerIn: parent
+                                            spacing: 6
+                                            Label {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.label
+                                                color: selected ? Theme.accent : Theme.inkMuted
+                                                font.pixelSize: Theme.label
+                                                font.weight: selected ? Font.DemiBold : Font.Medium
+                                            }
+                                            Rectangle {
+                                                visible: modelData.dirty
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                width: 6
+                                                height: 6
+                                                radius: 3
+                                                color: Theme.warning
+                                            }
                                         }
                                     }
                                 }
@@ -3518,10 +3643,12 @@ Item {
                     }
                 }
 
-                Item { Layout.fillWidth: true }
-
                 Label {
-                    text: (botDocsPopup.activeDocTab === 0 ? botDocsPopup.draftSoul.length : botDocsPopup.draftMemory.length) + " 字符"
+                    text: (botDocsPopup.activeDocTab === 0
+                        ? botDocsPopup.draftSoul.length
+                        : (botDocsPopup.activeDocTab === 1
+                            ? botDocsPopup.draftMemory.length
+                            : botDocsPopup.activeTopicDraft.length)) + " 字符"
                     color: Theme.inkMuted
                     font.pixelSize: Theme.caption
                     font.features: ({ "tnum": 1 })
@@ -3588,6 +3715,38 @@ Item {
                         placeholderTextColor: Theme.inkFaint
                     }
                 }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    background: Surface {
+                        anchors.fill: parent
+                        anchors.margins: -8
+                        margin: 8
+                        cornerRadius: Theme.radiusMd
+                        inset: true
+                        focused: popupTopicEditor.activeFocus
+                    }
+                    TextArea {
+                        id: popupTopicEditor
+                        objectName: "botTopicEditor"
+                        text: botDocsPopup.activeTopicDraft
+                        onTextChanged: {
+                            if (botDocsPopup.activeTopicName && text !== botDocsPopup.activeTopicDraft) {
+                                botDocsPopup.setTopicDraft(botDocsPopup.activeTopicName, text)
+                            }
+                        }
+                        wrapMode: TextArea.Wrap
+                        selectByMouse: true
+                        leftPadding: 18; rightPadding: 18; topPadding: 14; bottomPadding: 14
+                        color: Theme.ink
+                        font.pixelSize: Theme.body
+                        background: null
+                        placeholderText: botDocsPopup.activeTopicName ? ("memory/" + botDocsPopup.activeTopicName + ".md") : ""
+                        placeholderTextColor: Theme.inkFaint
+                    }
+                }
             }
 
             RowLayout {
@@ -3603,6 +3762,16 @@ Item {
                 }
 
                 Item { Layout.fillWidth: true }
+
+                ActionButton {
+                    objectName: "deleteBotTopicBtn"
+                    visible: botDocsPopup.activeDocTab === 2 && botDocsPopup.activeTopicName.length > 0
+                    text: "删除专题"
+                    danger: true
+                    implicitHeight: 40
+                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                    onClicked: botDocsPopup.deleteActiveTopic()
+                }
 
                 ActionButton {
                     objectName: "discardBotDocsBtn"

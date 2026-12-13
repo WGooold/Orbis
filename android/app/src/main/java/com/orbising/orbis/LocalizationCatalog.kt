@@ -70,6 +70,7 @@ internal object LocalizationCatalog {
         "Bot 模式" to "Bot mode",
         "Bot 模式（总管模式）" to "Bot mode (Foreman)",
         "Bot 设置" to "Bot settings",
+        "Bot 配置已在其他端更新，请重试" to "Bot settings changed elsewhere, please retry",
         "Claude Code 不支持插入当前任务" to "Claude Code does not support interrupting the current task",
         "Claude Code 报告的权限模式" to "Permission mode reported by Claude Code",
         "Codex 子会话权限" to "Codex worker permissions",
@@ -172,9 +173,9 @@ internal object LocalizationCatalog {
         "{0} 不是合法的 base64url" to "{0} is not valid base64url",
         "{0} 个会话" to "{0} sessions",
         "{0} 个会话{1}" to "{0} sessions{1}",
-        "{0} 个会话（" to "{0} sessions (",
     )
     private fun part1(): Map<String, String> = mapOf(
+        "{0} 个会话（" to "{0} sessions (",
         "{0} 个会话（读取中）" to "{0} sessions (loading)",
         "{0} 个会话（部分）" to "{0} sessions (partial)",
         "{0} 个匹配节点" to "{0} matching nodes",
@@ -324,9 +325,9 @@ internal object LocalizationCatalog {
         "下载临时文件长度无效" to "Invalid temporary download file length",
         "下载传输标识无效" to "Invalid download transfer ID",
         "下载传输标识无效，请重新下载" to "Invalid download transfer ID. Download again.",
-        "下载内容校验失败，请重试" to "The download could not be verified. Try again.",
     )
     private fun part2(): Map<String, String> = mapOf(
+        "下载内容校验失败，请重试" to "The download could not be verified. Try again.",
         "下载分片与已写范围重叠" to "Download chunk overlaps existing data",
         "下载分片偏移或长度无效" to "Invalid download chunk offset or length",
         "下载分片尚未连续" to "Download chunks are not yet contiguous",
@@ -476,9 +477,9 @@ internal object LocalizationCatalog {
         "会话权限：{0}" to "Session permissions: {0}",
         "会话来源版本无效，请重试。" to "Invalid session source version. Try again.",
         "会话检查点尚未完整" to "Session checkpoint is incomplete",
-        "会话正在执行任务或有待处理审批，请完成后再修改权限。" to "The session is running or has pending approvals. Finish them before changing permissions.",
     )
     private fun part3(): Map<String, String> = mapOf(
+        "会话正在执行任务或有待处理审批，请完成后再修改权限。" to "The session is running or has pending approvals. Finish them before changing permissions.",
         "会话正在运行，请选择插入或完成后发送" to "Session is running. Choose to interrupt or send when done.",
         "会话活动已变化，请重新确认关闭。" to "Session activity changed. Review it before closing.",
         "会话状态" to "Session status",
@@ -525,6 +526,7 @@ internal object LocalizationCatalog {
         "供应商清单格式无法识别，请刷新后重试" to "Unrecognized provider list format. Refresh and try again.",
         "保存" to "Save",
         "保存 Bot 设置" to "Save Bot settings",
+        "保存 Bot 设置失败" to "Failed to save Bot settings",
         "保存中" to "Saving",
         "保存到相册" to "Save to Photos",
         "保存到：{0}" to "Saved to: {0}",
@@ -627,11 +629,12 @@ internal object LocalizationCatalog {
         "内容读取超时，请重试。" to "Content read timed out. Try again.",
         "内容超过大小或数量上限" to "Content exceeds the size or item limit",
         "内置只读" to "Built-in",
-        "再显示 {0} 个会话" to "Show {0} more sessions",
-        "再跑一轮" to "Run another round",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "再显示 {0} 个会话" to "Show {0} more sessions",
+        "再跑一轮" to "Run another round",
         "写 + 审" to "Write + Review",
+        "准则与记忆" to "Rules & memory",
         "分享" to "Share",
         "分享内容" to "Shared content",
         "分享导出文件" to "Share exported file",
@@ -673,6 +676,7 @@ internal object LocalizationCatalog {
         "删除 Bot" to "Delete Bot",
         "删除 {0} 项" to "Delete {0} items",
         "删除下载记录与本机文件？" to "Delete download records and local files?",
+        "删除专题" to "Delete topic",
         "删除待导入内容？" to "Delete this import?",
         "删除所选下载" to "Delete selected downloads",
         "删除这条内容？" to "Delete this item?",
@@ -777,12 +781,12 @@ internal object LocalizationCatalog {
         "原生权限预设：自动审查。预设名称只标识配置，实际范围以原生报告的权限事实为准。" to "Native permission preset: Automatic review. The name only identifies a configuration; the effective scope is determined by native permission facts.",
         "原生权限预设：自定义。预设名称只标识配置，实际范围以原生报告的权限事实为准。" to "Native permission preset: Custom. The name only identifies a configuration; the effective scope is determined by native permission facts.",
         "原路径 {0}" to "Original path {0}",
+    )
+    private fun part5(): Map<String, String> = mapOf(
         "原路径：" to "Original path: ",
         "参数" to "Arguments",
         "参数接收中" to "Receiving arguments",
         "双模型比稿" to "Dual-model compare",
-    )
-    private fun part5(): Map<String, String> = mapOf(
         "发出第一句话并创建会话" to "Send the first message and create the session",
         "发现新版本 {0}" to "New version {0}",
         "发给 {0}" to "Message {0}",
@@ -929,12 +933,12 @@ internal object LocalizationCatalog {
         "在哪个目录里开始" to "Where would you like to start?",
         "在手机或电脑上查看并决定。" to "Review and decide on your phone or computer.",
         "在此目录新建 {0} 会话" to "New {0} session in this folder",
+    )
+    private fun part6(): Map<String, String> = mapOf(
         "在此目录新建会话" to "New session in this folder",
         "在浏览器打开" to "Open in browser",
         "在电脑上的 Orbis 里填写连接配置。" to "Enter the connection settings in Orbis on your computer.",
         "在电脑上的 Orbis 里安装，完成后自动接入。" to "Install it in Orbis on your computer to connect automatically.",
-    )
-    private fun part6(): Map<String, String> = mapOf(
         "在电脑继续会话" to "Continue session on computer",
         "在线" to "Online",
         "在这里新建 {0} 会话" to "New {0} session here",
@@ -1081,12 +1085,12 @@ internal object LocalizationCatalog {
         "工作台 跟踪 {0} 项" to "Workbench · {0} tracked",
         "工作模式" to "Workspace mode",
         "工作目录" to "Working directory",
+    )
+    private fun part7(): Map<String, String> = mapOf(
         "工具" to "Tools",
         "工具审批" to "Tool approvals",
         "工具执行失败" to "Tool failed",
         "工具清单代次超限" to "Tool inventory generation limit exceeded",
-    )
-    private fun part7(): Map<String, String> = mapOf(
         "工具清单代次超限。" to "Tool inventory generation limit exceeded.",
         "工具清单分页无效" to "Invalid tool inventory pagination",
         "工具清单分页无效。" to "Invalid tool inventory pagination.",
@@ -1233,12 +1237,12 @@ internal object LocalizationCatalog {
         "应用到新会话" to "Apply to new session",
         "应用已重新启动，可继续下载" to "App restarted. You can resume the download.",
         "应用已重新启动，可继续发送" to "App restarted. You can resume sending.",
+    )
+    private fun part8(): Map<String, String> = mapOf(
         "开" to "On",
         "开启后，总管可替子会话单次批准权限请求；你仍可在手机端亲自拍板。" to "When enabled, Orbis Bot can grant one-time permissions for child sessions. You can still approve or deny on your phone.",
         "开启新对话" to "Start fresh chat",
         "开始 {0}" to "Start {0}",
-    )
-    private fun part8(): Map<String, String> = mapOf(
         "开始执行" to "Start execution",
         "开始新的 Codex 会话" to "Start a new Codex session",
         "开始语音输入" to "Start voice input",
@@ -1385,12 +1389,12 @@ internal object LocalizationCatalog {
         "手机系统“下载”目录，{0}" to "Phone's Downloads folder, {0}",
         "打开" to "Open",
         "打开下载" to "Open downloads",
+    )
+    private fun part9(): Map<String, String> = mapOf(
         "打开下载页" to "Open download page",
         "打开会话" to "Open session",
         "打开会话目录" to "Open session drawer",
         "打开原会话" to "Open session",
-    )
-    private fun part9(): Map<String, String> = mapOf(
         "打开图片" to "Open image",
         "打开工作台" to "Open workbench",
         "打开拓扑画布" to "Open Topology",
@@ -1495,6 +1499,7 @@ internal object LocalizationCatalog {
         "改用 {0} 并重新连接" to "Use {0} and reconnect",
         "放回输入框" to "Restore to composer",
         "放大 1.75x" to "Zoom 1.75x",
+        "放弃更改" to "Discard changes",
         "敏捷" to "Low",
         "整理中" to "Organizing",
         "文件" to "File",
@@ -1536,13 +1541,13 @@ internal object LocalizationCatalog {
         "文稿" to "Documents",
         "斜杠命令只能从当前会话提供的菜单中选择" to "Choose slash commands from this session's command menu",
         "新 {0}" to "New {0}",
+    )
+    private fun part10(): Map<String, String> = mapOf(
         "新会话" to "New session",
         "新会话未确认" to "New session unconfirmed",
         "新会话权限" to "New session permissions",
         "新会话没有启动" to "New session didn’t start",
         "新会话配置" to "New session settings",
-    )
-    private fun part10(): Map<String, String> = mapOf(
         "新增" to "Added",
         "新增 {0} 行，删除 {1} 行" to "Lines added: {0}, deleted: {1}",
         "新建" to "New",
@@ -1688,13 +1693,13 @@ internal object LocalizationCatalog {
         "未获取到 Git 分支" to "Git branch not available",
         "未记录目录" to "Folder not recorded",
         "未连接" to "Not connected",
+    )
+    private fun part11(): Map<String, String> = mapOf(
         "未连接到电脑" to "Not connected to computer",
         "未连接到电脑，连接恢复后可重试。" to "Not connected to the computer. Retry after reconnecting.",
         "未选择" to "Not selected",
         "未选择电脑" to "No computer selected",
         "未配对" to "Not paired",
-    )
-    private fun part11(): Map<String, String> = mapOf(
         "未配置" to "Not configured",
         "未配置模型，工作台与审批功能仍可正常使用" to "No model configured; workbench and approvals remain available",
         "未预先允许的操作直接拒绝" to "Operations without prior permission are rejected directly",
@@ -1840,13 +1845,13 @@ internal object LocalizationCatalog {
         "正在加载更早的历史…" to "Loading earlier history…",
         "正在加载预览" to "Loading preview",
         "正在压缩上下文。" to "Context is being compacted.",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "正在发送" to "Sending",
         "正在发送…" to "Sending…",
         "正在取回…" to "Retrieving…",
         "正在同步" to "Syncing",
         "正在同步对话…" to "Syncing conversation…",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "正在同步工具活动…" to "Syncing tool activity…",
         "正在启动 Bot…" to "Starting Bot…",
         "正在启用" to "Enabling",
@@ -1992,13 +1997,13 @@ internal object LocalizationCatalog {
         "添加附件" to "Add attachment",
         "清单不完整" to "Incomplete list",
         "清单不完整，显示已知任务" to "Incomplete list. Showing known tasks.",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "清单未读到" to "List not loaded",
         "清单被截断" to "List truncated",
         "清单里没有这个领域" to "This domain is absent from the list",
         "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
         "清理孤儿" to "Clean Orphans",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "清理已完成" to "Clear finished",
         "清理已完成任务" to "Clear finished tasks",
         "清空" to "Clear",
@@ -2144,16 +2149,17 @@ internal object LocalizationCatalog {
         "直达总管工作台 顶栏汇总派单与盯守 通知单通道归口" to "Opens into the foreman workspace with top live workbench and single-pipe notifications",
         "相机权限未开启" to "Camera access is off",
         "相机设置" to "Camera settings",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "知晓结项" to "Acknowledge",
         "知道了" to "Got it",
         "确定取消与 {0} 的配对？" to "Unpair from {0}?",
         "确定开启新的 Bot 对话？当前对话仍保留在历史记录中。" to "Start a new Bot conversation? The current conversation stays in history.",
         "确认" to "Confirm",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "确认供应商切换" to "Confirm provider change",
         "确认关闭" to "Confirm close",
         "确认删除" to "Delete",
+        "确认删除专题" to "Delete topic?",
         "确认添加" to "Confirm addition",
         "确认清空目录" to "Clear folders",
         "确认结束" to "End",
@@ -2295,14 +2301,14 @@ internal object LocalizationCatalog {
         "草案待确认" to "Draft ready",
         "草案待确认  {0}" to "Draft ready  {0}",
         "草案待确认，零 Token 预览" to "Draft ready · 0-token preview",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "草稿已保留" to "Draft saved",
         "草稿已保留，下次新建时还在" to "Draft saved for the next time you create a session",
         "落盘失败 " to "Save failed ",
         "行为准则 (SOUL.md)" to "Behavior rules (SOUL.md)",
         "行事准则" to "Soul rules",
         "行数未知" to "Line count unknown",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "补充要求（可选）" to "Instructions (optional)",
         "补充说明（可选）" to "Additional notes (optional)",
         "补齐历史无法保存，请重试。" to "Could not save catch-up history. Try again.",
@@ -2447,14 +2453,14 @@ internal object LocalizationCatalog {
         "轻点暂停" to "Tap to pause",
         "轻点查询当前订阅剩余配额" to "Tap to check remaining subscription quota",
         "轻点继续" to "Tap to resume",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "轻点翻面查看" to "Tap to flip",
         "轻点选择" to "Tap to select",
         "轻点重试" to "Tap to retry",
         "载入更多文件" to "Load more files",
         "较早内容已清空" to "Earlier content cleared",
         "辅助子进程" to "Helper Processes",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "输入内容" to "Enter text",
         "输入新名称" to "Enter new name",
         "输入消息" to "Enter a message",
@@ -2599,14 +2605,14 @@ internal object LocalizationCatalog {
         "配对响应格式无效或主机身份不匹配" to "Invalid pairing response or Host identity mismatch",
         "配对失败（HTTP {0}{1}）" to "Pairing failed (HTTP {0}{1})",
         "配对失败，请检查中继服务器地址、配对码和网络连接" to "Pairing failed. Check the relay address, pairing code and network.",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "配对未完成，请确认电脑上的配对窗口仍打开后重试" to "Pairing did not complete. Keep the pairing window open on your computer and try again.",
         "配对未完成：连接在电脑确认之前断开。请确认电脑上的配对窗口还开着，再扫一次" to "Pairing incomplete: disconnected before the computer confirmed. Make sure its pairing window is open and scan again.",
         "配对材料无效，请重新扫码" to "Invalid pairing material. Scan again.",
         "配对没有完成：电脑没有回确认（配对窗口可能已关闭或过期）。" to "Pairing incomplete: the computer did not confirm. The pairing window may be closed or expired.",
         "配对状态" to "Pairing status",
         "配对电脑 hostId {0}    名称 {1}" to "Paired computer hostId {0}    Name {1}",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "配对电脑 hostPub {0}" to "Paired computer hostPub {0}",
         "配对码已失效、已被使用或电脑端账号已停用：请确认电脑端可用并重新生成二维码" to "Pairing code expired, already used or the computer account is disabled. Check the computer and generate a new code.",
         "配对确认失败：电脑身份不匹配" to "Pairing confirmation failed: computer identity mismatch",

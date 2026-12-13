@@ -328,6 +328,28 @@ export const BotSummarySchema = z.strictObject({
 });
 export type BotSummary = z.infer<typeof BotSummarySchema>;
 
+export const BotMemoryTopicNameSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9._\-\u4e00-\u9fff]{1,64}$/u, "invalid topic name")
+  .refine(
+    (v) => v !== "." && v !== ".." && v.toLowerCase() !== "archive" && v.toLowerCase() !== "journal",
+    "reserved topic name",
+  );
+
+export const BotMemoryTopicSchema = z.strictObject({
+  topic: BotMemoryTopicNameSchema,
+  content: z.string().max(65_536),
+});
+export type BotMemoryTopic = z.infer<typeof BotMemoryTopicSchema>;
+
+export const BotMemoryTopicPatchSchema = z.strictObject({
+  topic: BotMemoryTopicNameSchema,
+  content: z.string().max(65_536).nullable(),
+});
+export type BotMemoryTopicPatch = z.infer<typeof BotMemoryTopicPatchSchema>;
+
 export const HostBotSnapshotSchema = z.strictObject({
   decisionMode: BotDecisionModeSchema.optional(),
   botId: BotIdSchema.optional(),
@@ -352,6 +374,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   status: BotStatusSchema,
   soul: z.string().max(32_768),
   memory: z.string().max(65_536),
+  memoryTopics: z.array(BotMemoryTopicSchema).max(100).optional(),
   runningCount: z.number().int().nonnegative().max(1024),
   needsYouCount: z.number().int().nonnegative().max(1024),
   items: z.array(BotDispatchItemSchema).max(64),
@@ -435,6 +458,7 @@ export const HostBotConfigureSchema = z.strictObject({
   worktreeRoot: z.string().max(4096).nullable().optional(),
   soul: z.string().max(32_768).optional(),
   memory: z.string().max(65_536).optional(),
+  memoryTopics: z.array(BotMemoryTopicPatchSchema).max(32).optional(),
   modelId: z.string().min(1).max(160).nullable().optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
