@@ -210,9 +210,17 @@ type PersistedItemMeta = {
 };
 
 // Reused sessions can still emit turn.finished for the preceding assignment.
-function previousWorkerTurns(meta?: PersistedItemMeta): string[] {
+function previousWorkerTurns(meta?: PersistedItemMeta, turnId = meta?.turnId): string[] {
   const turns = meta?.previousTurns ?? [];
-  return meta?.turnId ? [...turns, meta.turnId].slice(-12) : turns;
+  return turnId ? [...turns, turnId].slice(-12) : turns;
+}
+
+// Retire only the execution. The caller owns the assignment and its receipt requirements.
+function awaitNextWorkerTurn(meta: PersistedItemMeta, turnId = meta.turnId) {
+  meta.previousTurns = previousWorkerTurns(meta, turnId);
+  delete meta.turnId;
+  delete meta.finished;
+  meta.awaitingTurnStart = true;
 }
 
 function workerDisplayText(text: string, meta: PersistedItemMeta): string {
@@ -1774,7 +1782,7 @@ export class BotManager {
     // Before retry was available an empty turn only set inferredIdle and a prompt.
     for (const item of this.#ledgerCache!.items) {
       const meta = this.#internalCache.itemMeta[item.id];
-      if (meta?.inferredIdle && !meta.activeQuestion && !meta.approval && !meta.reportedOutcome &&
+      if (meta?.inferredIdle && !meta.awaitingTurnStart && !meta.activeQuestion && !meta.approval && !meta.reportedOutcome &&
           item.status === "needs_you" && !item.pendingAction && item.origin !== "watched") {
         this.#offerReceipt(item, meta);
       }
@@ -2581,15 +2589,12 @@ export class BotManager {
     this.#cancelAutoRelease(item.id);
     if (meta) {
       delete meta.invalidReceipt;
-      meta.previousTurns = previousWorkerTurns(meta);
-      delete meta.turnId;
+      awaitNextWorkerTurn(meta);
       delete meta.inferredIdle;
-      delete meta.finished;
       delete meta.activeQuestion;
       delete meta.reportedOutcome;
     delete meta.result;
       delete meta.autoReleaseAt;
-      meta.awaitingTurnStart = true;
       if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
       await this.#saveInternalState(internal);
     }
@@ -4992,6 +4997,7 @@ export class BotManager {
     pendingPrompt?: string | null;
     lastAssistantSummary?: string | null;
     turnCompleted?: boolean;
+    turnCancelled?: boolean;
     claude?: ClaudeWorkerEvidence;
     localWait?: boolean;
     turnId?: string;
@@ -5166,11 +5172,28 @@ export class BotManager {
         this.#cancelEdges(item);
         meta.previousTurns = previousWorkerTurns(meta);
         meta.turnId = update.turnId;
+        if (meta.awaitingTurnStart && item.status === "needs_you" && !meta.approval && !item.pendingAction) {
+          item.status = "running";
+          item.pendingPrompt = null;
+          recordActivity(item, "已在原会话继续");
+        }
         delete meta.finished;
         delete meta.awaitingTurnStart;
         await this.#commitEvent(ledger, internal, item);
       }
       if (update.turnId && meta.turnId && update.turnId !== meta.turnId) return;
+      // Intervention is not a settlement or a request to replay the prompt.
+      // A duplicate live patch or trailing idle belongs to the retired turn.
+      if (update.turnCancelled && update.turnId) {
+        if (meta.approval || (item.pendingAction && !meta.inferredIdle)) return;
+        this.#cancelEdges(item);
+        awaitNextWorkerTurn(meta, update.turnId);
+        item.status = "needs_you";
+        item.pendingAction = null;
+        item.pendingPrompt = "本轮已中断，可在原会话继续。";
+        recordActivity(item, "本轮已中断");
+        return this.#commitEvent(ledger, internal, item);
+      }
       if (update.status || update.turnStarted || update.turnCompleted) {
         this.#progress.get(update.runtimeId)?.sync(!update.turnCompleted && (update.status === "running" || !!update.turnStarted));
       }
@@ -5194,7 +5217,8 @@ export class BotManager {
       if (update.online || update.status === "running" || update.status === "idle" || update.turnStarted) {
         this.#cancelEdges(item, "offline");
       }
-      if (update.status === "running" || update.turnStarted) {
+      // An unkeyed heartbeat cannot establish a new turn after an interruption.
+      if ((update.status === "running" || update.turnStarted) && !(meta.awaitingTurnStart && item.status === "needs_you")) {
         this.#cancelEdges(item, "idle");
         this.#sawRunning.add(item);
         if (meta.inferredIdle && item.status === "needs_you" && !meta.approval &&
@@ -5673,11 +5697,8 @@ export class BotManager {
         return { status: "error", message: item.pendingPrompt!, snapshot: await this.read() };
       }
       this.#cancelEdges(item);
-      meta.previousTurns = previousWorkerTurns(meta);
-      delete meta.turnId;
-      delete meta.finished;
+      awaitNextWorkerTurn(meta);
       delete meta.invalidReceipt;
-      meta.awaitingTurnStart = true;
       item.status = "running";
       item.pendingAction = null;
       item.pendingPrompt = null;

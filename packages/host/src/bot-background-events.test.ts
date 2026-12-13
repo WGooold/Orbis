@@ -453,7 +453,7 @@ describe("worker edge debounce", () => {
   });
 
   // Empty idle is a request for evidence, never a settlement. A retry is not a new task or grant.
-  it("requests only the original receipt once and requires a real report even after a prose reply", async () => {
+  it.each([false, true])("requests only the original receipt once and requires a real report even after a prose reply (interrupted: %s)", async interrupted => {
     const f = await setup();
     await f.edge("running", { turnStarted: true, turnId: "first" });
     await f.edge("idle");
@@ -475,7 +475,18 @@ describe("worker edge debounce", () => {
     expect(sent.text).not.toContain("worker-ask");
     await f.edge("idle", { turnId: "first", turnCompleted: true });
     await f.edge("running", { turnId: "retry", turnStarted: true });
-    await f.edge("idle", { turnId: "retry", turnCompleted: true, lastAssistantSummary: "声称已完成" });
+    if (interrupted) {
+      // A pending idle and a late heartbeat must not settle or weaken a receipt-only retry.
+      await f.edge("idle");
+      await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, turnId: "retry", turnCancelled: true });
+      await f.edge("running");
+      await f.edge("idle");
+      await f.advance(3_000);
+      expect((await f.manager.read()).items[0]).toMatchObject({ status: "needs_you", pendingAction: null });
+      await f.edge("running", { turnId: "guided", turnStarted: true });
+    }
+    const turnId = interrupted ? "guided" : "retry";
+    await f.edge("idle", { turnId, turnCompleted: true, lastAssistantSummary: "声称已完成" });
     await f.advance(3000);
     const again = (await f.manager.read()).items[0]!;
     expect(again.status).toBe("needs_you");
@@ -483,13 +494,38 @@ describe("worker edge debounce", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
     await f.manager.handleLoopbackRpc(f.done);
-    await f.edge("idle", { turnId: "retry", turnCompleted: true });
+    await f.edge("idle", { turnId, turnCompleted: true });
     await f.advance(5000);
     const snap = await f.manager.read();
     expect(snap.items[0]).toMatchObject({ status: "completed", pendingAction: null, pendingPrompt: null });
     expect(snap.needsYouCount).toBe(0);
     expect(JSON.stringify(snap)).not.toContain(f.done.flags.token);
     expect(f.notices.filter(n => n.kind === "result")).toHaveLength(1);
+  });
+
+  // Reloading must not convert an interrupted retry into a new action. An explicit
+  // stop, unlike a native turn interruption, remains terminal even after guidance.
+  it("persists interrupted receipt waits and respects a subsequent stop_worker", async () => {
+    const f = await setup();
+    const runtimeId = f.runtimeId;
+    await f.edge("running", { turnId: "first", turnStarted: true });
+    await f.edge("idle");
+    await f.advance(3000);
+    const retry = resubmit((await f.manager.read()).items[0]!);
+    expect((await f.manager.respondPendingAction(retry)).status).toBe("applied");
+    await f.edge("running", { turnId: "retry", turnStarted: true });
+    await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "retry", turnCancelled: true });
+    await f.manager.dispose();
+    f.status.set(runtimeId, "idle");
+    const manager = await f.start();
+    await manager.observeRuntimeUpdate({ runtimeId, turnId: "retry", status: "error", turnCompleted: true });
+    expect((await manager.read()).items[0]).toMatchObject({ status: "needs_you", pendingAction: null });
+    expect((await manager.handleControl({ action: "stop_worker", itemId: "item-A" })).status).toBe("applied");
+    await manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", turnStarted: true, status: "running" });
+    await manager.handleLoopbackRpc(f.done);
+    expect((await manager.read()).items[0]).toMatchObject({ status: "failed", pendingAction: null });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.activate).not.toHaveBeenCalled();
   });
 
   // Even a handoff accepted by the transport may never produce a native turn.

@@ -4112,33 +4112,20 @@ export class HostService {
       }).catch(() => undefined);
       return;
     }
-    if (event.type === "turn.finished") {
-      if (!event.outcome || event.outcome === "unknown") return;
-      const recent = scope ? this.#conversationState.recentTranscript(scope, 8, event.startedAt) : [];
-      const last = [...recent].reverse().find(e => e.role !== "tool");
-      const lastAssistant = last?.role === "assistant" ? last.text : null;
-      void manager.observeRuntimeUpdate({
-        ...target, turnId: event.turnId,
-        status: event.outcome === "completed" ? "idle" : "error",
-        pendingPrompt: null,
-        turnCompleted: true,
-        ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
-      }).catch(() => undefined);
+    const turn = event.type === "turn.finished" ? event : event.type === "session.patch" ? event.live?.turn : null;
+    if (!turn?.outcome || turn.outcome === "unknown") return;
+    const worker = { ...target, ...(event.type === "session.patch" ? { sessionId: event.sessionId } : {}), turnId: turn.turnId };
+    // An interrupted turn has neither a task outcome nor a usable assistant summary.
+    if (turn.outcome === "cancelled") {
+      void manager.observeRuntimeUpdate({ ...worker, turnCancelled: true }).catch(() => undefined);
       return;
     }
-    if (event.type === "session.patch" && event.live?.turn?.outcome && event.live.turn.outcome !== "unknown") {
-      const recent = scope ? this.#conversationState.recentTranscript(scope, 8, event.live.turn.startedAt) : [];
-      const last = [...recent].reverse().find(e => e.role !== "tool");
-      const lastAssistant = last?.role === "assistant" ? last.text : null;
-      void manager.observeRuntimeUpdate({
-        ...target, turnId: event.live.turn.turnId,
-        sessionId: event.sessionId,
-        status: event.live.turn.outcome === "completed" ? "idle" : "error",
-        pendingPrompt: null,
-        turnCompleted: true,
-        ...(lastAssistant ? { lastAssistantSummary: lastAssistant } : {}),
-      }).catch(() => undefined);
-    }
+    const recent = scope ? this.#conversationState.recentTranscript(scope, 8, turn.startedAt) : [];
+    const last = [...recent].reverse().find(e => e.role !== "tool");
+    void manager.observeRuntimeUpdate({
+      ...worker, status: turn.outcome === "failed" ? "error" : "idle", pendingPrompt: null, turnCompleted: true,
+      ...(last?.role === "assistant" && last.text ? { lastAssistantSummary: last.text } : {}),
+    }).catch(() => undefined);
   }
 
   async #handleHostBot(
