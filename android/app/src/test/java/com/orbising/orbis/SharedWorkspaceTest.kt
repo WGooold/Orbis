@@ -161,4 +161,95 @@ class SharedWorkspaceTest {
         assertEquals("C:\\Users", sharedWorkspaceParentDirectory("C:\\Users\\demo"))
         assertEquals("C:\\", sharedWorkspaceParentDirectory("C:\\Users"))
     }
+
+    @Test
+    fun contextMenuDownloadQueuesFilesDeduplicatesActiveTasksAndRejectsDirectories() {
+        val hostId = "host-1"
+        val fileEntry = SharedWorkspaceEntryUi(
+            name = "report.pdf",
+            path = "/Projects/design/report.pdf",
+            kind = "file",
+            sizeBytes = 4096L,
+            modifiedAtMs = 1_700_000_000_000L,
+            mimeType = "application/pdf",
+            previewKind = "pdf",
+            itemCount = null,
+        )
+        val dirEntry = SharedWorkspaceEntryUi(
+            name = "design",
+            path = "/Projects/design",
+            kind = "directory",
+            sizeBytes = 0L,
+            modifiedAtMs = 1_700_000_000_000L,
+            mimeType = null,
+            previewKind = "none",
+            itemCount = 3,
+        )
+
+        val requestedPaths = mutableListOf<String>()
+        assertEquals(
+            SharedWorkspaceDownloadTriggerResult.Unavailable,
+            triggerSharedWorkspaceEntryDownload(dirEntry, hostId, emptyMap()) {
+                requestedPaths.add(it)
+                true
+            },
+        )
+        assertTrue(requestedPaths.isEmpty())
+
+        assertEquals(
+            SharedWorkspaceDownloadTriggerResult.Queued,
+            triggerSharedWorkspaceEntryDownload(fileEntry, hostId, emptyMap()) {
+                requestedPaths.add(it)
+                true
+            },
+        )
+        assertEquals(listOf("/Projects/design/report.pdf"), requestedPaths)
+
+        val taskId = fileDownloadTaskId(hostId, fileEntry.path)
+        val activeDownloads = mapOf(
+            taskId to ArtifactDownload(
+                taskId = taskId,
+                runtimeId = hostId,
+                hostId = hostId,
+                displayName = fileEntry.name,
+                sourcePath = fileEntry.path,
+                commandId = "cmd-1",
+                status = "downloading",
+            ),
+        )
+        assertEquals(
+            SharedWorkspaceDownloadTriggerResult.AlreadyInProgress,
+            triggerSharedWorkspaceEntryDownload(fileEntry, hostId, activeDownloads) {
+                requestedPaths.add(it)
+                true
+            },
+        )
+        assertEquals(1, requestedPaths.size)
+
+        // Failed or completed task can be triggered again; offline returns Unavailable.
+        val failedDownloads = mapOf(
+            taskId to ArtifactDownload(
+                taskId = taskId,
+                runtimeId = hostId,
+                hostId = hostId,
+                displayName = fileEntry.name,
+                sourcePath = fileEntry.path,
+                commandId = null,
+                status = "failed",
+            ),
+        )
+        assertEquals(
+            SharedWorkspaceDownloadTriggerResult.Queued,
+            triggerSharedWorkspaceEntryDownload(fileEntry, hostId, failedDownloads) {
+                requestedPaths.add(it)
+                true
+            },
+        )
+        assertEquals(2, requestedPaths.size)
+
+        assertEquals(
+            SharedWorkspaceDownloadTriggerResult.Unavailable,
+            triggerSharedWorkspaceEntryDownload(fileEntry, hostId, emptyMap()) { false },
+        )
+    }
 }
