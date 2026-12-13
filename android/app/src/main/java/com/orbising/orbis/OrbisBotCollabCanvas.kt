@@ -179,7 +179,7 @@ internal fun pendingWinnerCandidates(group: BotCollabGroupUi): List<BotCollabNod
 
 internal fun pendingEscalatedReviewer(group: BotCollabGroupUi): BotCollabNodeUi? =
     group.nodes.firstOrNull {
-        it.status == "needs_you" && (it.role == "reviewer" || !it.reworkTargetNodeId.isNullOrBlank())
+        !it.isDispatchNode && it.status == "needs_you" && (it.role == "reviewer" || !it.reworkTargetNodeId.isNullOrBlank())
     }
 
 @Composable
@@ -495,13 +495,13 @@ internal fun OrbisBotCollabCanvasDialog(
 
         // Selected Node Tap-to-Tweak Inspector
         if (selectedNode != null) {
-            val linkedItem = selectedNode.itemId?.let { id -> items.firstOrNull { it.id == id } }
-            val canSwapAgent = group.status == "draft" || selectedNode.status == "queued"
+            val linkedItem = selectedNode.originalItem(items)
+            val canSwapAgent = !selectedNode.isDispatchNode && (group.status == "draft" || selectedNode.status == "queued")
             val alreadyHasReviewer = group.nodes.any {
                 (it.role == "reviewer" || !it.reworkTargetNodeId.isNullOrBlank()) &&
                     it.dependsOn.contains(selectedNode.nodeId)
             }
-            val canAttachReviewer = selectedNode.role != "reviewer" &&
+            val canAttachReviewer = !selectedNode.isDispatchNode && selectedNode.role != "reviewer" &&
                 !alreadyHasReviewer &&
                 group.status in setOf("draft", "running", "needs_you")
 
@@ -511,6 +511,9 @@ internal fun OrbisBotCollabCanvasDialog(
                     .clip(RoundedCornerShape(14.dp))
                     .background(palette.material.lift)
                     .border(1.dp, palette.hairline, RoundedCornerShape(14.dp))
+                    .clickable(enabled = connected && linkedItem != null) {
+                        linkedItem?.let { onDismiss(); onOpenItem(it) }
+                    }
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -537,6 +540,11 @@ internal fun OrbisBotCollabCanvasDialog(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(L10n.tr("角色 {0}", collabRoleDisplayName(selectedNode.role)), color = palette.muted, fontSize = 12.sp)
+                    if (selectedNode.isDispatchNode && selectedNode.verdict != null) {
+                        val approved = selectedNode.verdict == "approve"
+                        Text(L10n.tr(if (approved) "审查通过" else "需要修改"),
+                            color = if (approved) palette.accent else palette.warning, fontSize = 12.sp)
+                    }
                     if (!selectedNode.branch.isNullOrBlank()) {
                         Text(selectedNode.branch, color = palette.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -613,12 +621,6 @@ internal fun OrbisBotCollabCanvasDialog(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (linkedItem != null) {
-                        CollabActionButton(L10n.tr("打开原会话"), primary = false, enabled = connected, palette = palette) {
-                            onDismiss()
-                            onOpenItem(linkedItem)
-                        }
-                    }
                     if (canAttachReviewer) {
                         CollabActionButton(
                             label = L10n.tr("加道只读审查"),
@@ -630,7 +632,7 @@ internal fun OrbisBotCollabCanvasDialog(
                             onControl("attach_collab_reviewer", group.groupId, selectedNode.nodeId, null)
                         }
                     }
-                    if (selectedNode.status == "failed") {
+                    if (!selectedNode.isDispatchNode && selectedNode.status == "failed") {
                         CollabActionButton(L10n.tr("重跑节点"), primary = true, enabled = connected, palette = palette) {
                             onControl("retry_collab_node", group.groupId, selectedNode.nodeId, null)
                         }
@@ -675,7 +677,7 @@ internal fun OrbisBotCollabCanvasDialog(
                     onControl("retry_collab_node", group.groupId, escalatedRev.nodeId, null)
                 }
             }
-            if (group.status == "running" || group.status == "needs_you") {
+            if (group.nodes.none { it.isDispatchNode } && (group.status == "running" || group.status == "needs_you")) {
                 CollabActionButton(L10n.tr("停止协作组"), primary = false, enabled = connected, palette = palette) {
                     onControl("stop_collab_group", group.groupId, null, null)
                 }

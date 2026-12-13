@@ -1879,6 +1879,8 @@ Item {
 
     OrbisBotCollabCanvas {
         group: root.activeCollabGroup
+        members: (root.workbench.groups.find(card => card.group.groupId === root.activeCollabGroupId) || {}).members || []
+        onOriginRequested: function(item) { itemPreview.showItem(item) }
         connected: root.controller && root.controller.bridgeReady
         onCloseRequested: root.activeCollabGroupId = ""
         onControlRequested: function(action, gid, nid) {

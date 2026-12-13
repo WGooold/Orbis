@@ -90,7 +90,7 @@ function normalizeNodeInput(n: CollabNodeInput) {
   };
 }
 
-function computeTopologicalLayersAndAncestors(
+export function computeTopologicalLayersAndAncestors(
   nodes: Array<{ nodeId: string; dependsOn: string[] }>,
 ): { layers: Map<string, number>; ancestors: Map<string, Set<string>> } {
   const byId = new Map<string, { nodeId: string; dependsOn: string[] }>();

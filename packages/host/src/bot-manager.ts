@@ -40,6 +40,7 @@ import {
 } from "./bot-delivery.js";
 import { CLAUDE_LOCAL_WAIT, observeClaudePrompt, type ClaudeWorkerPrompt } from "./claude-worker.js";
 import type { ClaudeWorkerEvidence } from "./claude-mods-bridge.js";
+import { dispatchLink, dispatchTopology, validParents, type DispatchLink } from "./bot-dispatch-topology.js";
 import { WorkerProgress, WORKER_WAIT_HINT } from "./bot-worker-progress.js";
 import { approvalKey, BotBackgroundQueue, eligibleApproval, eventKey, recordActivity, type BotNotice } from "./bot-background-events.js";
 import {
@@ -192,6 +193,10 @@ type PersistedBotLedger = {
   thinkingLevel?: BotThinkingLevel;
   settledRecords?: BotSettledRecord[];
   collabGroups?: PersistedCollabGroupRecord[];
+  // Snapshot-only topology is reconstructed from these facts, never from scheduler ownership.
+  dispatchLinks?: Record<string, DispatchLink>;
+  // A checkout observed at completion, not a path or hash supplied by a worker.
+  dispatchResults?: Record<string, { head: string; root: string; gitDir: string; branch: string }>;
 };
 
 type PersistedItemMeta = {
@@ -207,7 +212,7 @@ type PersistedItemMeta = {
   invalidReceipt?: boolean;
   handled?: string[];
   approval?: { key: string; requestId: string; extensionId: string; phase: "checking" | "manual" | "submitted" };
-  chainId?: string;
+
   taskPrompt?: string;
   keepOpen?: boolean;
   awaitingTurnStart?: boolean;
@@ -235,6 +240,8 @@ export type QueuedDispatchSpec = {
   readOnly?: boolean;
   id: string;
   afterIds: string[];
+  dependencyKind?: "relay" | "review";
+  dispatchEpoch?: string;
   title: string;
   repoPath: string;
   branch: string | null;
@@ -1261,8 +1268,8 @@ export class BotManager {
       }
     }
     if (interrupted) await this.#checkpoint(ledger);
-    if (ledger.enabled && this.#callbacks && internal.queuedDispatches.some(q => q.grant)) {
-      await this.#advanceDependentDispatches(ledger, true);
+    if (ledger.enabled && this.#callbacks && internal.queuedDispatches.length) {
+      await this.#advanceDependentDispatches(ledger);
     }
     if (ledger.enabled && this.#callbacks) await this.#recoverEvents();
   }
@@ -1564,6 +1571,11 @@ export class BotManager {
         settledRecords: Array.isArray(raw.settledRecords)
           ? (raw.settledRecords as BotSettledRecord[]).slice(-64)
           : [],
+        dispatchResults: Object.fromEntries(Object.entries(raw.dispatchResults ?? {}).filter(([, result]) =>
+          result && [result.head, result.root, result.gitDir, result.branch].every(v => typeof v === "string"))),
+        dispatchLinks: Object.fromEntries(Object.entries(raw.dispatchLinks ?? {}).filter(([, link]) =>
+          link && validParents(link.afterIds) && (link.dependencyKind === "relay" ||
+            (link.dependencyKind === "review" && link.afterIds.length === 1)))),
         collabGroups: Array.isArray(raw.collabGroups)
           ? raw.collabGroups as PersistedCollabGroupRecord[]
           : [],
@@ -1694,13 +1706,16 @@ export class BotManager {
     const available = Math.max(0, MAX_ITEMS - active.length);
     if (pending.size > available) pending = new Map([...pending].slice(0, available));
     const items = this.#withWatches(active, pending);
+    const retained = new Set(active.map(i => i.id));
+    const dispatchResults = Object.fromEntries(Object.entries(next.dispatchResults ?? {}).filter(([id]) => retained.has(id)));
+    const dispatchLinks = Object.fromEntries(Object.entries(next.dispatchLinks ?? {}).filter(([id]) => retained.has(id)));
     const json = JSON.stringify({
-      ...next,
+      ...next, dispatchLinks, dispatchResults,
       items: [...items, ...this.#cancelledGroups.flatMap(c => c.members)],
       collabGroups: [...this.#cancelledGroups.map(c => c.record), ...(next.collabGroups ?? [])],
     }, null, 2);
     await writeAtomicFile(this.#ledgerPath, `${json}\n`, 0o600);
-    Object.assign(ledger, changes, { revision });
+    Object.assign(ledger, changes, { revision, dispatchLinks, dispatchResults });
     ledger.items = editItems(ledger.items).filter(i => !removed.has(i));
     this.#pendingWatches = pending;
     this.#syncProgress(ledger);
@@ -1778,7 +1793,6 @@ export class BotManager {
               ...(v.invalidReceipt ? { invalidReceipt: true } : {}),
               ...(v.finished && typeof v.finished.summary === "string" ? { finished: { summary: v.finished.summary.slice(0, 1024) } } : {}),
               ...(v.turnId ? { turnId: v.turnId } : {}),
-              ...(v.chainId ? { chainId: v.chainId } : {}),
               ...(v.approval?.key ? { approval: v.approval } : {}),
               ...(Array.isArray(v.previousTurns) ? { previousTurns: v.previousTurns.slice(-12) } : {}),
               ...(Array.isArray(v.handled) ? { handled: v.handled.slice(-32) } : {}),
@@ -1819,7 +1833,8 @@ export class BotManager {
               Boolean(
                 q &&
                   typeof (q as QueuedDispatchSpec).id === "string" &&
-                  Array.isArray((q as QueuedDispatchSpec).afterIds) &&
+                  validParents((q as QueuedDispatchSpec).afterIds) &&
+                  AgentKindSchema.safeParse((q as QueuedDispatchSpec).agentKind).success &&
                   typeof (q as QueuedDispatchSpec).repoPath === "string" &&
                   typeof (q as QueuedDispatchSpec).prompt === "string",
               ),
@@ -1954,9 +1969,9 @@ export class BotManager {
           ...(s.description ? { description: s.description } : {}),
           ...(s.builtin ? { builtin: true } : {}),
         })),
-      items: ledger.items,
-      collabGroups: (ledger.collabGroups ?? []).map((r) => r.group),
-      queuedCount: internal.queuedDispatches.length,
+      items: ledger.items.filter(i => this.#canManageItem(ledger, i)),
+      collabGroups: (ledger.collabGroups ?? []).filter(r => this.#isPathWithinProjectScope(r.group.repoPath, ledger)).map(r => r.group),
+      queuedCount: internal.queuedDispatches.filter(q => this.#inDispatchScope(ledger, q)).length,
       waitsCount: internal.waits.length,
       peerBots: peers,
     }) + (proposal ? suggestionContext(proposal) : "");
@@ -2246,14 +2261,6 @@ export class BotManager {
       },
 
       cancelQueuedWorker: async ({ itemId }) => {
-        const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
-        const before = internal.queuedDispatches.length;
-        internal.queuedDispatches = internal.queuedDispatches.filter((q) => q.id !== itemId);
-        if (internal.queuedDispatches.length < before) {
-          await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
-          this.#notify(await this.read());
-          return { status: "applied", message: `已取消排队任务 ${itemId}` };
-        }
         const res = await this.handleControl({ action: "cancel_queued", itemId });
         return { status: res.status, message: res.message };
       },
@@ -2556,7 +2563,7 @@ export class BotManager {
       needsYouItems,
       runningItems,
       failedItems,
-      queuedDispatches: internal.queuedDispatches,
+      queuedDispatches: internal.queuedDispatches.filter(q => this.#inDispatchScope(ledger, q)),
       waits: internal.waits,
       untrackedSessions,
       repos,
@@ -2570,34 +2577,40 @@ export class BotManager {
     agentKind?: AgentKind;
     branch?: string;
     afterIds?: string[];
+    dependencyKind?: "relay" | "review";
     attachments?: string[];
     inheritCwd?: string;
   }): Promise<unknown> {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
-    const afterIds = args.afterIds ? [...new Set(args.afterIds.map((s) => s.trim()).filter(Boolean))] : [];
+    if (args.afterIds?.some(id => !id.trim()) || (args.dependencyKind != null && !["review", "relay"].includes(args.dependencyKind))) {
+      return { ok: false, error: "请指定有效的任务 ID 和依赖类型" };
+    }
+    const afterIds = [...new Set(args.afterIds?.map(id => id.trim()))];
+    const dependencyKind = args.dependencyKind ?? "relay";
+    const review = dependencyKind === "review";
+    if (review && (afterIds.length !== 1 || args.inheritCwd || args.branch || ledger.decisionMode !== "manual")) {
+      return { ok: false, error: "独立只读审查仅支持手动交付下的一个原任务，不能另指定分支或目录；托管请沿用写审流程" };
+    }
+    const resolvedRepo = await this.#resolveProjectRepoInput(args.repoPath, ledger);
+    if (!resolvedRepo.ok) return { ok: false, error: resolvedRepo.error };
+    const repoPath = resolvedRepo.repoPath;
+    await this.#ledgerTail;
+    this.#requireProjectScope(ledger, repoPath);
     const byItemId = new Map(ledger.items.map((i) => [i.id, i]));
     const byQueuedId = new Map(internal.queuedDispatches.map((q) => [q.id, q]));
 
     for (const depId of afterIds) {
       const liveDep = byItemId.get(depId);
-      const queuedDep = byQueuedId.get(depId);
-      if (!liveDep && !queuedDep) {
-        return { ok: false, error: `未知的前置任务: ${depId}` };
+      if (!this.#validDispatchParent(ledger, internal, repoPath, depId)) {
+        return { ok: false, error: `未知、重复或不在本项目内的前置任务: ${depId}` };
       }
       if (liveDep?.status === "failed") {
         return { ok: false, error: `前置任务 ${depId} 已失败` };
       }
     }
 
-    const resolvedRepo = await this.#resolveProjectRepoInput(args.repoPath, ledger);
-    if (!resolvedRepo.ok) {
-      return { ok: false, error: resolvedRepo.error };
-    }
-    const repoPath = resolvedRepo.repoPath;
-    await this.#ledgerTail;
-    this.#requireProjectScope(ledger, repoPath);
     let grant: Grant | undefined;
     if (ledger.decisionMode !== "manual") {
       const owner = this.#ownerTurn.getStore();
@@ -2612,14 +2625,20 @@ export class BotManager {
     }
 
     const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
-    const agentKind = this.#selectWorkerAgent(args.agentKind, dispatchable);
+    if (afterIds.length && args.agentKind && !dispatchable.includes(args.agentKind)) {
+      return { ok: false, error: "指定的接续引擎不可用，未切换到其他引擎" };
+    }
+    const agentKind = review ? (args.agentKind ?? dispatchable.find(isCodexKind)) : this.#selectWorkerAgent(args.agentKind, dispatchable);
+    if (review && (!isCodexKind(agentKind) || !dispatchable.includes(agentKind))) {
+      return { ok: false, error: "该引擎不能确认独立的原生只读沙箱；请选择可用的 Codex 或 Codex Desktop" };
+    }
     if (!agentKind) {
       return { ok: false, error: "电脑端当前没有可用的编码 Agent，请先在 Orbis Host 中启用至少一种编码 Agent" };
     }
 
     const ownerText = this.#ownerTurn.getStore()?.text;
-    const isolated = !grant && !args.inheritCwd && ownerText &&
-      !readOnlyIntent(ownerText) && ledger.projectDirs?.includes(repoPath) && existsSync(join(repoPath, ".git"));
+    const isolated = !review && !grant && !args.inheritCwd && existsSync(join(repoPath, ".git")) &&
+      (afterIds.length > 0 || (ownerText && !readOnlyIntent(ownerText) && ledger.projectDirs?.includes(repoPath)));
     const branch = !grant && args.branch?.trim() && (!isolated || args.branch.trim() !== "main") ? sanitizeBranchName(args.branch)
       : isolated ? `orbis-task-${randomUUID()}` : null;
     const inheritCwd = args.inheritCwd?.trim() ? resolve(args.inheritCwd.trim()) : null;
@@ -2642,7 +2661,8 @@ export class BotManager {
         return { ok: false, error: `排队任务已达上限 (${MAX_QUEUED_DISPATCHES})` };
       }
       const queued: QueuedDispatchSpec = {
-        ...(ownerText && readOnlyIntent(ownerText) ? { readOnly: true } : {}),
+        dependencyKind, dispatchEpoch: ledger.decisionEpoch,
+        ...(review || (ownerText && readOnlyIntent(ownerText)) ? { readOnly: true } : {}),
         ...(grant ? { grant } : {}),
         id: itemId,
         afterIds,
@@ -2669,6 +2689,7 @@ export class BotManager {
     });
     const item = await this.#launchWorkerItem(ledger, internal, {
       id: itemId,
+      ...(afterIds.length ? { link: { afterIds, dependencyKind } } : {}),
       ...(grant ? { grant } : {}),
       title,
       repoPath,
@@ -2709,6 +2730,15 @@ export class BotManager {
     }
 
     if (this.#delivery(ledger, item.id)) return { ok: false, error: "请通过托管验收与返工流程处理" };
+    const reviewLink = ledger.dispatchLinks?.[item.id];
+    if (reviewLink?.dependencyKind === "review") {
+      if (!item.runtimeId || !item.sessionId || cb.runtimeStatus(item.runtimeId, item.sessionId) === "offline" ||
+          reviewLink.verdict || item.status === "failed" || item.status === "completed") {
+        return { ok: false, error: "离线或已结束的审查不能恢复为写入任务，请针对原任务重新派审" };
+      }
+      try { await this.#reviewSource(ledger, item.repoPath, reviewLink); }
+      catch { return { ok: false, error: "审查原成果已变化" }; }
+    }
     const priorMeta = internal.itemMeta[item.id];
     if (priorMeta?.handoff) { delete priorMeta.handoff; await this.#saveInternalState(internal); }
     const meta = internal.itemMeta[item.id];
@@ -2773,6 +2803,7 @@ export class BotManager {
     if (!ledger.items.includes(item) || internal.itemMeta[item.id] !== meta) return { ok: false, error: "任务已结束" };
     this.#cancelEdges(item);
     this.#cancelAutoRelease(item.id);
+    if (reviewLink) delete reviewLink.verdict;
     if (meta) {
       delete meta.invalidReceipt;
       meta.previousTurns = previousWorkerTurns(meta);
@@ -3305,12 +3336,19 @@ export class BotManager {
     const liveSessions = cb ? await cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : [];
     // Preserve the offline display of in-scope history without making an
     // unverified watch available to controls, notices or runtime updates.
-    const items = !cb && this.#pendingWatches.size
+    const allItems = !cb && this.#pendingWatches.size
       ? this.#withWatches(ledger.items).filter(i => i.origin !== "watched" || this.#isPathWithinProjectScope(i.cwd, ledger))
       : ledger.items;
+    // Retain historical drafts and failed startup receipts for the owner, never
+    // make either an authority for a new edge across a scope change.
+    const inScope = (i: BotDispatchItem) => this.#isPathWithinProjectScope(i.repoPath, ledger) &&
+      this.#isPathWithinProjectScope(i.cwd, ledger);
+    const items = allItems.filter(i => inScope(i) || (i.status === "failed" && !i.branch && !ledger.dispatchLinks?.[i.id]));
+    const visibleGroups = (ledger.collabGroups ?? []).filter(({ group }) => group.status === "draft" ||
+      this.#isPathWithinProjectScope(group.repoPath, ledger));
     const runningCount = items.filter((i) => i.status === "running").length;
     const itemNeedsYouIds = new Set(items.filter((i) => i.status === "needs_you").map((i) => i.id));
-    const groupActionableCount = (ledger.collabGroups ?? []).filter(
+    const groupActionableCount = visibleGroups.filter(
       (r) =>
         (r.group.status === "needs_you" || r.group.status === "draft") &&
         !r.group.nodes.some((n) => n.itemId !== null && itemNeedsYouIds.has(n.itemId)),
@@ -3338,7 +3376,7 @@ export class BotManager {
     const dispatchedRuntimeIds = new Set<string>();
     const dispatchedSessionIds = new Set<string>();
     const watchedRuntimeIds = new Set<string>();
-    for (const item of items) {
+    for (const item of allItems) {
       if (item.origin === "watched") {
         if (item.runtimeId) watchedRuntimeIds.add(item.runtimeId);
       } else {
@@ -3455,13 +3493,14 @@ export class BotManager {
         recentWorkspaces,
       },
       settledRecords: (ledger.settledRecords ?? []).slice(-64),
-      collabGroups: (ledger.collabGroups ?? []).map(({ group }) => ({
+      collabGroups: dispatchTopology(items.slice(0, MAX_ITEMS).filter(inScope), visibleGroups.map(({ group }) => ({
         ...group, nodes: group.nodes.map(n => {
           const item = ledger.items.find(i => i.id === n.itemId);
           return { ...n, activityLog: item?.activityLog ?? n.activityLog ?? [],
             ...(n.status === "running" && item && this.#waitingHint(item) ? { activitySummary: WORKER_WAIT_HINT } : {}) };
         }),
-      })).slice(-MAX_GROUPS),
+      })).slice(-MAX_GROUPS), internal.queuedDispatches.filter(q => this.#inDispatchScope(ledger, q) && !items.some(i => i.id === q.id)),
+      ledger.dispatchLinks ?? {}, MAX_GROUPS),
       projectDirs: [...boundDirs],
       knownDirectories,
     };
@@ -3790,7 +3829,7 @@ export class BotManager {
     }
     if (input.itemId) {
       internal.queuedDispatches = internal.queuedDispatches.filter((q) => {
-        if (q.id === input.itemId) {
+        if (q.id === input.itemId && this.#inDispatchScope(ledger, q)) {
           removedIds.add(q.id);
           return false;
         }
@@ -3805,6 +3844,7 @@ export class BotManager {
     }
     await this.#saveInternalState(internal);
     await this.#saveLedger(ledger);
+    await this.#advanceDependentDispatches(ledger);
     const snapshot = await this.read();
     this.#notify(snapshot);
     return { status: "applied", snapshot };
@@ -4301,6 +4341,68 @@ export class BotManager {
     });
   }
 
+  #inDispatchScope(ledger: PersistedBotLedger, q: QueuedDispatchSpec): boolean {
+    return this.#isPathWithinProjectScope(q.repoPath, ledger) && (!q.inheritCwd || this.#isPathWithinProjectScope(q.inheritCwd, ledger));
+  }
+
+  #validDispatchParent(ledger: PersistedBotLedger, internal: PersistedBotInternalState, repo: string, id: string): boolean {
+    const items = ledger.items.filter(i => i.id === id);
+    const queued = internal.queuedDispatches.filter(q => q.id === id);
+    if (items.length + queued.length !== 1) return false;
+    const [item] = items;
+    if (!item) return queued[0]!.repoPath === repo && this.#inDispatchScope(ledger, queued[0]!);
+    return item.origin !== "watched" && item.repoPath === repo && this.#canManageItem(ledger, item);
+  }
+
+  // A summary, a branch name and a nearby checkout are not proof of the reviewed tree.
+  async #reviewSource(ledger: PersistedBotLedger, repo: string, link: DispatchLink) {
+    const parents = ledger.items.filter(i => i.id === link.afterIds[0]);
+    const [parent] = parents;
+    if (link.afterIds.length !== 1 || parents.length !== 1 || !parent || parent.status !== "completed" ||
+        parent.origin === "watched" || parent.worktreeCleaned || parent.repoPath !== repo || parent.pendingAction ||
+        ledger.decisionMode !== "manual" || this.#delivery(ledger, parent.id) || !this.#canManageItem(ledger, parent)) {
+      throw new BotError("无法核实唯一的原审查任务");
+    }
+    const saved = ledger.dispatchResults?.[parent.id];
+    if (!saved || ledger.items.some(i => i !== parent && (i.status === "running" || i.status === "needs_you") &&
+        ledger.dispatchLinks?.[i.id]?.dependencyKind !== "review" && this.#canonicalPrimaryPath(i.cwd) === saved.root)) {
+      throw new BotError("没有可验证的独立交卷位置，不能派审");
+    }
+    const current = await this.#dispatchCheckout(parent);
+    if (current.root !== saved.root || current.gitDir !== saved.gitDir || current.branch !== saved.branch ||
+        current.head !== saved.head || (link.reviewHead && link.reviewHead !== current.head)) {
+      throw new BotError("审查成果位置、分支或提交已变化");
+    }
+    return { parent, cwd: parent.cwd, head: current.head };
+  }
+
+  async #rememberDispatchResult(ledger: PersistedBotLedger, internal: PersistedBotInternalState,
+    item: BotDispatchItem, meta: PersistedItemMeta, succeeded: boolean) {
+    // Do not treat a later HEAD as the result of an earlier task. A failed probe
+    // only prevents a future review; it never changes the delivery outcome.
+    const result = succeeded && item.origin !== "watched" && ledger.decisionMode === "manual" &&
+      ledger.dispatchLinks?.[item.id]?.dependencyKind !== "review" && existsSync(join(item.cwd, ".git"))
+      ? await this.#dispatchCheckout(item).catch(() => null) : null;
+    if (internal.itemMeta[item.id] !== meta || meta.reportedOutcome || !this.#canManageItem(ledger, item) ||
+        !["running", "needs_you"].includes(item.status)) return false;
+    if (result) (ledger.dispatchResults ??= {})[item.id] = result;
+    else if (ledger.dispatchResults) delete ledger.dispatchResults[item.id];
+    return true;
+  }
+
+  async #dispatchCheckout({ repoPath: repo, cwd, branch: expected }: BotDispatchItem) {
+    const git = async (dir: string, ...args: string[]) => (await execFileAsync("git", ["-C", dir, ...args], { timeout: 3000 })).stdout.trim();
+    const common = async (dir: string) => realpath(await git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+    const [root, repoGit, treeGit, top, head, branch, changes] = await Promise.all([
+      realpath(cwd), common(repo), common(cwd), git(cwd, "rev-parse", "--show-toplevel"), git(cwd, "rev-parse", "--verify", "HEAD"),
+      git(cwd, "branch", "--show-current"), git(cwd, "--no-optional-locks", "status", "--porcelain"),
+    ]);
+    if (root !== await realpath(top) || repoGit !== treeGit || (expected && expected !== branch) || changes) {
+      throw new BotError("审查成果位置或工作树状态已变化");
+    }
+    return { root, head, gitDir: treeGit, branch };
+  }
+
   #launchSlots = 0;
 
   async #launchWorkerItem(
@@ -4309,7 +4411,9 @@ export class BotManager {
     spec: {
       id: string;
       grant?: Grant;
+      queuedClaim?: QueuedDispatchSpec;
       reviewFor?: Delivery;
+      link?: DispatchLink;
       title: string;
       repoPath: string;
       branch: string | null;
@@ -4333,6 +4437,19 @@ export class BotManager {
     await this.#ledgerTail;
     this.#requireProjectScope(ledger, spec.repoPath, spec.inheritCwd);
     const initialRoot = ledger.worktreeRoot;
+    const epoch = ledger.decisionEpoch;
+    const link = spec.link;
+    const review = link?.dependencyKind === "review";
+    if (review) {
+      if (!isCodexKind(spec.agentKind) || spec.grant || spec.inheritCwd || spec.branch || spec.noEnvelope) {
+        throw new BotError("只读审查配置无效，未派工");
+      }
+      const { parent, head, cwd } = await this.#reviewSource(ledger, spec.repoPath, link);
+      link.reviewHead = head;
+      spec = { ...spec, inheritCwd: cwd, branch: null, readOnly: true,
+        prompt: `独立只读审查任务 ${parent.id} 的原成果 ${head}（${cwd}）。不得改动文件、分支、审批或合入，交卷必须附 --verdict approve 或 --verdict request_changes。\n${spec.prompt}` };
+    }
+    const relation = () => link ? { dispatchLinks: { ...ledger.dispatchLinks, [spec.id]: link } } : {};
     let checkedWorktree = false;
     // Reserve space before awaiting git or starting a runtime. Concurrent
     // launches and watch events must not displace a pending decision. Archived
@@ -4389,6 +4506,10 @@ export class BotManager {
           throw new BotError("工作树目录已变更，请重试");
         }
       }
+      if (link && !review && !spec.inheritCwd && existsSync(join(targetCwd, ".git")) && ledger.items.some(i => link.afterIds.includes(i.id) &&
+          this.#canonicalPrimaryPath(i.cwd) === this.#canonicalPrimaryPath(targetCwd))) {
+        throw new BotError("接力不能隐式复用上游分支，请指定独立分支");
+      }
       if (spec.reviewFor) {
         this.#checkGrant(ledger, spec.repoPath, spec.reviewFor);
         if (spec.reviewFor.phase !== "reviewing" || targetCwd !== spec.reviewFor.cwd) throw new BotError("审查授权已失效");
@@ -4413,8 +4534,15 @@ export class BotManager {
           });
 
     let checkPermission: (() => void) | undefined;
+    let claim = spec.queuedClaim;
     const requireCurrent = () => {
+      if (claim && (!claim.launchStarted || !internal.queuedDispatches.includes(claim))) throw new BotError("接力任务已取消，未启动工人");
       checkPermission?.();
+      if (link && (ledger.decisionEpoch !== epoch || (!spec.grant && link.afterIds.some(id => {
+        const parent = ledger.items.find(i => i.id === id);
+        return !parent || parent.status !== "completed" || !this.#validDispatchParent(ledger, internal, spec.repoPath, id) ||
+          (review && parent.cwd !== spec.inheritCwd);
+      })))) throw new BotError("前置任务或授权已变化，未派工");
       if (delivery || spec.reviewFor) this.#checkGrant(ledger, spec.repoPath, (delivery ?? spec.reviewFor)!);
       if (spec.collaboration && !ledger.collabGroups?.some(r => r.group.groupId === spec.collaboration!.groupId && !r.stopPending)) {
         throw new BotError("协作组已停止");
@@ -4478,7 +4606,7 @@ export class BotManager {
           branch: null, agentKind: spec.agentKind, sessionId: error.sessionId, runtimeId: error.runtimeId,
           status: "failed", summary: error.message, pendingPrompt: null, createdAt: now, updatedAt: now,
         };
-        await this.#queueLedgerWrite(() => this.#commitLedger(ledger, {}, items => [failed, ...items].slice(0, MAX_ITEMS)));
+        await this.#queueLedgerWrite(() => this.#commitLedger(ledger, relation(), items => [failed, ...items].slice(0, MAX_ITEMS)));
       }
       throw error;
     });
@@ -4507,6 +4635,7 @@ export class BotManager {
     }
     let registered = false;
     try {
+      if (review) await this.#reviewSource(ledger, spec.repoPath, link);
       const { delivery: sent, droppedToClose } = await this.#queueLedgerWrite(async () => {
         requireCurrent();
         if (ledger.items.some(i => i.id === item.id)) throw new BotError("任务已登记");
@@ -4518,8 +4647,8 @@ export class BotManager {
           ...(spec.keepOpen ? { keepOpen: true } : {}),
           ...(spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
         };
-        // Do not replay a dependent dispatch after a successful handoff/reload.
-        internal.queuedDispatches = internal.queuedDispatches.filter(q => q.id !== item.id);
+        // Keep the durable launch claim until its item and dependency facts are
+        // committed. Restart de-duplicates by item ID, never replays a claim.
         try {
           await this.#saveInternalState(internal);
           requireCurrent();
@@ -4529,7 +4658,7 @@ export class BotManager {
           }
           if (collab) Object.assign(collab.node, { status: "running", itemId: item.id, cwd: item.cwd,
             branch: item.branch, activitySummary: collab.activity, updatedAt: now });
-          await this.#commitLedger(ledger, {}, items => [item, ...items].slice(0, MAX_ITEMS));
+          await this.#commitLedger(ledger, relation(), items => [item, ...items].slice(0, MAX_ITEMS));
           registered = true;
         } catch (err) {
           if (delivery) delete ledger.deliveries[item.id];
@@ -4537,6 +4666,11 @@ export class BotManager {
           delete internal.itemMeta[item.id];
           await this.#saveInternalState(internal);
           throw err;
+        }
+        if (claim) {
+          internal.queuedDispatches = internal.queuedDispatches.filter(q => q !== claim);
+          claim = undefined;
+          await this.#saveInternalState(internal);
         }
         const droppedToClose: BotDispatchItem[] = [];
         if (dropped.length) {
@@ -4590,7 +4724,7 @@ export class BotManager {
           // It must not confer a derived worktree grant or a usable task token.
           const failed: BotDispatchItem = { ...item, status: "failed", branch: null, updatedAt: Date.now(),
             summary: closed ? "任务未送达，已关闭新工人" : "任务未送达，未确认新工人已关闭" };
-          await this.#commitLedger(ledger, {}, items => [failed, ...items.filter(i => i !== item)].slice(0, MAX_ITEMS));
+          await this.#commitLedger(ledger, relation(), items => [failed, ...items.filter(i => i !== item)].slice(0, MAX_ITEMS));
           if (registered) await this.#saveInternalState(internal);
         });
       }
@@ -4601,13 +4735,13 @@ export class BotManager {
     }
   }
 
-  async #advanceDependentDispatches(ledger: PersistedBotLedger, recovering = false): Promise<CascadeResult> {
-    const result = this.#cascade.then(() => this.#drainDependents(ledger, recovering));
+  async #advanceDependentDispatches(ledger: PersistedBotLedger): Promise<CascadeResult> {
+    const result = this.#cascade.then(() => this.#drainDependents(ledger));
     this.#cascade = result.catch(() => {});
     return result;
   }
 
-  async #drainDependents(ledger: PersistedBotLedger, recovering: boolean): Promise<CascadeResult> {
+  async #drainDependents(ledger: PersistedBotLedger): Promise<CascadeResult> {
     const internal = await this.#loadInternalState();
     const launched: BotDispatchItem[] = [];
     const cancelled: Array<{ id: string; title: string; failedDepId: string }> = [];
@@ -4621,18 +4755,17 @@ export class BotManager {
       progress = false;
       const byId = new Map(ledger.items.map((i) => [i.id, i]));
       const verified = new Map(ledger.settledRecords?.filter(r => r.delivery || r.finding).map(r => [r.id, r]));
-      const queuedIds = new Set(internal.queuedDispatches.map((q) => q.id));
       const remaining: QueuedDispatchSpec[] = [];
       const batch = [...internal.queuedDispatches];
       for (const q of batch) {
         if (!internal.queuedDispatches.includes(q)) continue;
-        if ((recovering && !q.grant) || ledger.items.length + this.#launchSlots >= MAX_ITEMS) { remaining.push(q); continue; }
         if (byId.has(q.id) || verified.has(q.id)) { mutated = true; continue; }
+        if (ledger.items.length + this.#launchSlots >= MAX_ITEMS) { remaining.push(q); continue; }
 
         const failedDep = q.afterIds.find((depId) => {
           const depItem = byId.get(depId);
-          if (depItem) return depItem.status === "failed";
-          return !queuedIds.has(depId) && !verified.has(depId);
+          if (!depItem && verified.has(depId)) return !q.grant;
+          return depItem?.status === "failed" || !this.#validDispatchParent(ledger, internal, q.repoPath, depId);
         });
         if (failedDep) {
           mutated = true;
@@ -4654,6 +4787,7 @@ export class BotManager {
             createdAt: q.createdAt,
             updatedAt: now,
           };
+          (ledger.dispatchLinks ??= {})[q.id] = dispatchLink(q);
           ledger.items = [failedItem, ...ledger.items].slice(0, MAX_ITEMS);
           await appendJournalEntry(this.#homeDir, { ...failedItem, summary: null }).catch(() => false);
           continue;
@@ -4672,15 +4806,15 @@ export class BotManager {
           return { id: dep.id, title: dep.title, summary: dep.summary };
         });
         try {
-          if (q.grant) {
-            // A crash between activation and saving runtime IDs must never
-            // launch a second worker. An ambiguous claim is surfaced instead.
-            if (q.launchStarted) throw new BotError("接力启动曾中断，请核对会话后重新派单");
-            q.launchStarted = true;
-            await this.#saveInternalState(internal);
-          }
+          // A crash between activation and saving runtime IDs must never
+          // launch a second worker. An ambiguous claim is surfaced instead.
+          if ((q.dispatchEpoch && q.dispatchEpoch !== ledger.decisionEpoch) || !this.#inDispatchScope(ledger, q) ||
+              (q.dependencyKind && q.dependencyKind !== "relay" && q.dependencyKind !== "review")) throw new BotError("排队任务的授权或配置失效");
+          if (q.launchStarted) throw new BotError("接力启动曾中断，请核对会话后重新派单");
+          q.launchStarted = true;
+          await this.#saveInternalState(internal);
           const item = await this.#launchWorkerItem(ledger, internal, {
-            id: q.id,
+            id: q.id, queuedClaim: q, link: dispatchLink(q),
             title: q.title,
             repoPath: q.repoPath,
             branch: q.branch,
@@ -4695,13 +4829,6 @@ export class BotManager {
             ...(q.readOnly ? { readOnly: true } : {}),
             upstreamSummaries,
           });
-          const meta = internal.itemMeta[item.id];
-          const root = internal.itemMeta[q.afterIds[0] ?? ""]?.chainId ?? q.afterIds[0] ?? item.id;
-          if (meta) meta.chainId = root;
-          for (const id of q.afterIds) {
-            const parent = internal.itemMeta[id];
-            if (parent) parent.chainId = root;
-          }
           launched.push(item);
         } catch (err) {
           const now = Date.now();
@@ -4720,7 +4847,10 @@ export class BotManager {
             createdAt: q.createdAt,
             updatedAt: now,
           };
-          if (!ledger.items.some(i => i.id === q.id)) ledger.items = [errItem, ...ledger.items].slice(0, MAX_ITEMS);
+          if (!ledger.items.some(i => i.id === q.id) && internal.queuedDispatches.includes(q)) {
+            (ledger.dispatchLinks ??= {})[q.id] = dispatchLink(q);
+            ledger.items = [errItem, ...ledger.items].slice(0, MAX_ITEMS);
+          }
           cancelled.push({ id: q.id, title: q.title, failedDepId: q.id });
         }
       }
@@ -4822,8 +4952,10 @@ export class BotManager {
         if (group.status === "running") recordActivity(item, "协作已自动推进");
         await this.#groupNotice(ledger, group);
       } else if (!item.pipelineGroupId) {
-        const root = internal.itemMeta[item.id]?.chainId ?? item.id;
-        const members = ledger.items.filter(i => i.id === root || internal.itemMeta[i.id]?.chainId === root);
+        const related = dispatchTopology(ledger.items, [], internal.queuedDispatches, ledger.dispatchLinks ?? {}, MAX_ITEMS)
+          .find(g => g.nodes.some(n => n.itemId === item.id));
+        const root = related?.nodes[0]?.itemId ?? item.id;
+        const members = ledger.items.filter(i => i === item || related?.nodes.some(n => n.itemId === i.id));
         const unfinished = internal.queuedDispatches.some(q => q.afterIds.some(id => members.some(i => i.id === id))) ||
           members.some(i => i.status === "running" || i.status === "needs_you");
         if (unfinished) {
@@ -4832,7 +4964,7 @@ export class BotManager {
           const failed = members.some(i => i.status === "failed") || cascade.cancelled.some(c => members.some(i => i.id === c.failedDepId));
           const detail = failed ? "执行失败，已保留现场。" : item.origin === "watched" ? "原会话已结束，未改动其工作树。"
             : internal.itemMeta[item.id]?.result ?? "已交卷，未核实独立提交或集成结果，保留现场。";
-          await this.#publish(ledger, "result", root, String(item.round ?? 1), `任务 ${root} ${detail}详情见工作台。`);
+          await this.#publish(ledger, "result", root, related ? `${item.id}:${item.round ?? 1}` : String(item.round ?? 1), `任务 ${root} ${detail}详情见工作台。`);
         }
       }
     } catch {
@@ -5470,7 +5602,7 @@ export class BotManager {
     meta: PersistedItemMeta, failed: boolean, summary?: string | null) {
     this.#cancelEdges(item);
     delete meta.finished;
-    if (!failed && (!summary || meta.invalidReceipt || meta.inferredIdle)) {
+    if (!failed && (!summary || meta.invalidReceipt || meta.inferredIdle || ledger.dispatchLinks?.[item.id]?.dependencyKind === "review")) {
       if (item.status === "needs_you") return;
       this.#offerReceipt(item, meta);
       recordActivity(item, meta.invalidReceipt ? "回执格式有误" : "未收到有效回执");
@@ -5478,6 +5610,7 @@ export class BotManager {
       await this.#publish(ledger, "blocked", item.id, meta.turnId ?? String(item.round), `任务 ${item.id} 未收到有效回执，请在工作台处理。`);
       return;
     }
+    if (item.origin !== "watched" && !await this.#rememberDispatchResult(ledger, internal, item, meta, !failed)) return;
     delete meta.inferredIdle;
     const now = Date.now();
     item.status = failed ? "failed" : "completed";
@@ -5686,6 +5819,16 @@ export class BotManager {
     if (meta.reportedOutcome || meta.activeQuestion || (item.status !== "running" && item.status !== "needs_you")) {
       return { ok: true, text: "Already handled" };
     }
+    const reviewLink = ledger.dispatchLinks?.[item.id];
+    if (reviewLink?.dependencyKind === "review" && outcome === "succeeded") {
+      if (!verdict) return { ok: false, error: "只读审查需要明确的 verdict" };
+      try { await this.#reviewSource(ledger, item.repoPath, reviewLink); }
+      catch { return { ok: false, error: "原审查成果已变化，不能确认本轮审查" }; }
+      if (internal.itemMeta[item.id] !== meta || !this.#canManageItem(ledger, item) || !["running", "needs_you"].includes(item.status)) {
+        return { ok: false, error: "审查已失效" };
+      }
+      reviewLink.verdict = verdict;
+    }
     if (meta.approval) this.#clearApproval(item, meta);
     return await this.#settleWorkerReport(ledger, internal, item, outcome, summary, verdict);
   }
@@ -5695,6 +5838,9 @@ export class BotManager {
     outcome: "succeeded" | "failed", summary: string, explicitVerdict?: BotCollabVerdict,
   ) {
     const meta = internal.itemMeta[item.id]!;
+    if (!await this.#rememberDispatchResult(ledger, internal, item, meta, outcome === "succeeded")) {
+      return { ok: false, error: "交卷已失效" };
+    }
     this.#cancelEdges(item);
     const now = Date.now();
     item.status = outcome === "failed" ? "failed" : "completed";
@@ -6243,6 +6389,18 @@ export class BotManager {
       return { status: "error", message: "缺少目标任务编号", snapshot: await this.read() };
     }
     const idx = ledger.items.findIndex((i) => i.id === input.itemId);
+    if (input.action === "cancel_queued" && idx < 0) {
+      const pending = internal.queuedDispatches.filter(q => q.id === input.itemId);
+      if (pending.length === 1 && this.#inDispatchScope(ledger, pending[0]!)) {
+        internal.queuedDispatches = internal.queuedDispatches.filter(q => q !== pending[0]);
+        await this.#saveInternalState(internal);
+        await this.#saveLedger(ledger);
+        await this.#advanceDependentDispatches(ledger);
+        const snapshot = await this.read();
+        this.#notify(snapshot);
+        return { status: "applied", message: `已取消排队任务 ${input.itemId}`, snapshot };
+      }
+    }
     if (idx < 0) {
       return { status: "already_resolved", message: "任务已结项", snapshot: await this.read() };
     }
@@ -6261,6 +6419,9 @@ export class BotManager {
     }
 
     if (input.action === "upgrade_item_review" || input.action === "upgrade_item_compare") {
+      if (ledger.dispatchLinks?.[item.id]?.dependencyKind === "review") {
+        return { status: "conflict", message: "只读审查不是可升级的写入任务", snapshot: await this.read() };
+      }
       if (item.origin === "watched") {
         return { status: "error", message: "外部旁路会话不支持原地升级协作组", snapshot: await this.read() };
       }
@@ -6430,7 +6591,7 @@ export class BotManager {
       item.pendingPrompt = null;
       item.updatedAt = now;
       await this.#saveLedger(ledger);
-      if (delivery) await this.#advanceDependentDispatches(ledger);
+      await this.#advanceDependentDispatches(ledger);
       const snap = await this.read();
       this.#notify(snap);
       return { status: "applied", snapshot: snap };

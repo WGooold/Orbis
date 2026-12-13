@@ -343,12 +343,12 @@ struct OrbisBotCollabCanvasSheet: View {
 
     @ViewBuilder
     private func nodeInspectorCard(group: BotCollabGroupUi, node: BotCollabNodeUi, palette: OrbisPalette) -> some View {
-        let linkedItem = node.itemId.flatMap { id in groupCard?.members.first(where: { $0.id == id }) }
-        let canSwapAgent = group.status == "draft" || node.status == "queued"
+        let linkedItem = node.originalItem(in: groupCard?.members ?? [])
+        let canSwapAgent = !node.isDispatchNode && (group.status == "draft" || node.status == "queued")
         let alreadyHasReviewer = group.nodes.contains {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)
         }
-        let canAttachReviewer = node.role != "reviewer" && !alreadyHasReviewer && ["draft", "running", "needs_you"].contains(group.status)
+        let canAttachReviewer = !node.isDispatchNode && node.role != "reviewer" && !alreadyHasReviewer && ["draft", "running", "needs_you"].contains(group.status)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -366,6 +366,11 @@ struct OrbisBotCollabCanvasSheet: View {
                 Text(L10n.tr("角色 {0}", collabRoleDisplayName(node.role)))
                     .font(.orbisCaption())
                     .foregroundStyle(palette.secondary)
+                if node.isDispatchNode, let verdict = node.verdict {
+                    Text(L10n.tr(verdict == "approve" ? "审查通过" : "需要修改"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(verdict == "approve" ? palette.accent : palette.warning)
+                }
                 if let branch = node.branch, !branch.isEmpty {
                     Text(branch)
                         .font(.orbisCaption())
@@ -432,12 +437,6 @@ struct OrbisBotCollabCanvasSheet: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    if let linkedItem {
-                        actionButton(L10n.tr("打开原会话"), primary: false, palette: palette) {
-                            dismiss()
-                            onOpenNodeItem(linkedItem)
-                        }
-                    }
                     if canAttachReviewer {
                         actionButton(
                             L10n.tr("加道只读审查"),
@@ -448,7 +447,7 @@ struct OrbisBotCollabCanvasSheet: View {
                             store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
                         }
                     }
-                    if node.status == "failed" {
+                    if !node.isDispatchNode && node.status == "failed" {
                         actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
                             store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
                         }
@@ -461,6 +460,10 @@ struct OrbisBotCollabCanvasSheet: View {
         }
         .padding(12)
         .neuSurface(inset: false, radius: 14, intensity: 0.4)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let linkedItem { dismiss(); onOpenNodeItem(linkedItem) }
+        }
     }
 
     @ViewBuilder
@@ -488,7 +491,7 @@ struct OrbisBotCollabCanvasSheet: View {
                         store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: escalatedRev.nodeId)
                     }
                 }
-                if group.status == "running" || group.status == "needs_you" {
+                if !group.nodes.contains(where: \.isDispatchNode) && (group.status == "running" || group.status == "needs_you") {
                     actionButton(L10n.tr("停止协作组"), primary: false, palette: palette) {
                         store.controlHostBot(action: "stop_collab_group", groupId: group.groupId)
                     }

@@ -17,6 +17,18 @@ Popup {
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     property var group: null
+    property var members: []
+    signal originRequested(var item)
+    readonly property bool hasDispatchNodes: nodes.some(n => String(n.nodeId).startsWith("dispatch:"))
+    readonly property var originalItem: {
+        const node = selectedNode
+        if (!node || !node.itemId || node.status === "queued") return null
+        const matches = members.filter(i => i.id === node.itemId)
+        if (matches.length !== 1) return null
+        const item = matches[0]
+        if (item.origin === "watched" || item.agentKind !== node.agentKind) return null
+        return String(item.sessionId || "").trim() || String(item.runtimeId || "").trim() ? item : null
+    }
     property bool connected: true
     signal closeRequested()
     signal controlRequested(string action, string groupId, string nodeId)
@@ -133,92 +145,105 @@ Popup {
             border.color: Theme.hairline
             border.width: 1
 
-            Canvas {
-                id: graphCanvas
+            Flickable {
+                id: viewport
                 anchors.fill: parent
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                onPaint: {
-                    const ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-                    const pos = root.computePositions(width, height)
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                contentWidth: Math.max(width, (1 + Math.max(0, ...root.nodes.map(n => Number(n.layer || 0)))) * 154)
+                contentHeight: Math.max(height, 32 + 65 * Math.max(1, ...root.nodes.map(n =>
+                    1 + root.nodes.filter(other => other.layer === n.layer).length)))
+                ScrollBar.horizontal: ScrollBar {}
+                ScrollBar.vertical: ScrollBar {}
+                Canvas {
+                    id: graphCanvas
+                    onVisibleChanged: if (visible) requestPaint()
+                    width: viewport.contentWidth
+                    height: viewport.contentHeight
+                    onWidthChanged: requestPaint()
+                    onHeightChanged: requestPaint()
+                    onPaint: {
+                        const ctx = getContext("2d")
+                        ctx.clearRect(0, 0, width, height)
+                        const pos = root.computePositions(width, height)
 
-                    for (let i = 0; i < root.edges.length; ++i) {
-                        const e = root.edges[i]
-                        const a = pos[e.fromNodeId]
-                        const b = pos[e.toNodeId]
-                        if (!a || !b) continue
-                        ctx.save()
-                        ctx.beginPath()
-                        if (e.kind === "review_feedback") {
-                            ctx.strokeStyle = e.active ? String(Theme.warning) : String(Theme.hairline)
-                            ctx.lineWidth = 2
-                            ctx.setLineDash([5, 4])
-                            ctx.moveTo(a.x, a.y + 22)
-                            ctx.quadraticCurveTo((a.x + b.x) / 2, height - 10, b.x, b.y + 22)
-                        } else {
-                            ctx.strokeStyle = e.active ? String(Theme.accent) : String(Theme.hairline)
-                            ctx.lineWidth = e.active ? 2 : 1.4
-                            const midX = (a.x + b.x) / 2
-                            ctx.moveTo(a.x + 56, a.y)
-                            ctx.bezierCurveTo(midX, a.y, midX, b.y, b.x - 56, b.y)
+                        for (let i = 0; i < root.edges.length; ++i) {
+                            const e = root.edges[i]
+                            const a = pos[e.fromNodeId]
+                            const b = pos[e.toNodeId]
+                            if (!a || !b) continue
+                            ctx.save()
+                            ctx.beginPath()
+                            if (e.kind === "review_feedback") {
+                                ctx.strokeStyle = e.active ? String(Theme.warning) : String(Theme.hairline)
+                                ctx.lineWidth = 2
+                                ctx.setLineDash([5, 4])
+                                ctx.moveTo(a.x, a.y + 22)
+                                ctx.quadraticCurveTo((a.x + b.x) / 2, height - 10, b.x, b.y + 22)
+                            } else {
+                                ctx.strokeStyle = e.active ? String(Theme.accent) : String(Theme.hairline)
+                                ctx.lineWidth = e.active ? 2 : 1.4
+                                const midX = (a.x + b.x) / 2
+                                ctx.moveTo(a.x + 56, a.y)
+                                ctx.bezierCurveTo(midX, a.y, midX, b.y, b.x - 56, b.y)
+                            }
+                            ctx.stroke()
+                            ctx.restore()
                         }
-                        ctx.stroke()
-                        ctx.restore()
                     }
                 }
-            }
 
-            Repeater {
-                model: root.nodes
-                delegate: Rectangle {
-                    readonly property var nodeObj: modelData
-                    readonly property var pt: root.computePositions(graphCanvas.width, graphCanvas.height)[nodeObj.nodeId] || { x: 80, y: 80 }
-                    readonly property bool isSel: nodeObj.nodeId === root.selectedNodeId
-                    x: pt.x - width / 2
-                    y: pt.y - height / 2
-                    width: 118
-                    height: 48
-                    radius: 12
-                    color: Theme.surfaceLift
-                    opacity: nodeObj.status === "skipped" ? 0.5 : 1.0
-                    border.width: isSel ? 2 : 1.2
-                    border.color: isSel ? Theme.accent : root.statusColor(nodeObj.status)
+                Repeater {
+                    model: root.nodes
+                    delegate: Rectangle {
+                        readonly property var nodeObj: modelData
+                        readonly property var pt: root.computePositions(graphCanvas.width, graphCanvas.height)[nodeObj.nodeId] || { x: 80, y: 80 }
+                        readonly property bool isSel: nodeObj.nodeId === root.selectedNodeId
+                        x: pt.x - width / 2
+                        y: pt.y - height / 2
+                        width: 118
+                        height: 48
+                        radius: 12
+                        color: Theme.surfaceLift
+                        opacity: nodeObj.status === "skipped" ? 0.5 : 1.0
+                        border.width: isSel ? 2 : 1.2
+                        border.color: isSel ? Theme.accent : root.statusColor(nodeObj.status)
 
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 6
-                        spacing: 2
-                        RowLayout {
-                            spacing: 5
-                            Rectangle {
-                                width: 7; height: 7; radius: 4
-                                color: root.statusColor(nodeObj.status)
+                        ColumnLayout {
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            spacing: 2
+                            RowLayout {
+                                spacing: 5
+                                Rectangle {
+                                    width: 7; height: 7; radius: 4
+                                    color: root.statusColor(nodeObj.status)
+                                }
+                                Label {
+                                    text: nodeObj.title || nodeObj.nodeId
+                                    font.pixelSize: 12
+                                    font.weight: Font.DemiBold
+                                    color: Theme.ink
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
                             }
                             Label {
-                                text: nodeObj.title || nodeObj.nodeId
+                                text: AgentCatalog.botDisplayName(nodeObj.agentKind || "codex") + "  " + Workbench.statusLabel(nodeObj.status)
                                 font.pixelSize: 12
-                                font.weight: Font.DemiBold
-                                color: Theme.ink
+                                color: Theme.inkMuted
                                 elide: Text.ElideRight
                                 Layout.fillWidth: true
                             }
                         }
-                        Label {
-                            text: AgentCatalog.botDisplayName(nodeObj.agentKind || "codex") + "  " + Workbench.statusLabel(nodeObj.status)
-                            font.pixelSize: 12
-                            color: Theme.inkMuted
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
-                        }
-                    }
 
-                    MouseArea {
-                        anchors.fill: parent
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            root.selectedNodeId = nodeObj.nodeId
-                            graphCanvas.requestPaint()
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                root.selectedNodeId = nodeObj.nodeId
+                                graphCanvas.requestPaint()
+                            }
                         }
                     }
                 }
@@ -227,6 +252,21 @@ Popup {
 
         Rectangle {
             visible: root.selectedNode !== null
+            clip: true
+            Button {
+                objectName: "botCanvasOrigin"
+                anchors.fill: parent
+                enabled: root.connected && root.originalItem !== null
+                Accessible.ignored: !enabled
+                Accessible.name: enabled ? "查看原会话与 Diff：" + root.originalItem.title : ""
+                onClicked: {
+                    const item = root.originalItem
+                    if (!item) return
+                    root.close()
+                    root.originRequested(item)
+                }
+                background: Rectangle { radius: 14; color: parent.down ? Theme.surfaceBase : "transparent" }
+            }
             Layout.fillWidth: true
             Layout.fillHeight: true
             radius: 14
@@ -257,7 +297,9 @@ Popup {
                 }
 
                 Label {
-                    text: root.selectedNode ? ("分支 " + (root.selectedNode.branch || "主目录") + (root.selectedNode.diffAdditions !== undefined ? ("  +" + root.selectedNode.diffAdditions + " / -" + root.selectedNode.diffDeletions) : "")) : ""
+                    text: root.selectedNode ? ((root.selectedNode.role === "reviewer" ? "审查" : root.selectedNode.role === "implementer" ? "实现" : root.selectedNode.role || "")
+                        + (root.selectedNode.verdict === "request_changes" ? "  ·  需要修改" : root.selectedNode.verdict === "approve" ? "  ·  审查通过" : "")
+                        + "  ·  " + (root.selectedNode.status === "queued" ? "排队中" : "分支 " + (root.selectedNode.branch || "主目录")) + (root.selectedNode.diffAdditions !== undefined ? ("  +" + root.selectedNode.diffAdditions + " / -" + root.selectedNode.diffDeletions) : "")) : ""
                     font.pixelSize: 12
                     color: Theme.inkMuted
                     Layout.fillWidth: true
@@ -283,7 +325,10 @@ Popup {
                 }
                 Label {
                     text: root.selectedNode ? ((root.selectedNode.status === "running" && root.selectedNode.activitySummary)
-                        || root.selectedNode.summary || root.selectedNode.activitySummary || "等待调度中") : ""
+                        || root.selectedNode.summary || root.selectedNode.activitySummary
+                        || (root.selectedNode.status === "queued" ? "等待调度中" : "")) : ""
+                    visible: text.length > 0
+                    textFormat: Text.PlainText
                     font.pixelSize: 12
                     color: Theme.inkMuted
                     wrapMode: Text.WordWrap
@@ -295,7 +340,8 @@ Popup {
                 RowLayout {
                     spacing: 8
                     ActionButton {
-                        visible: root.group && (root.group.status === "running" || root.group.status === "needs_you")
+                        objectName: "botCanvasStop"
+                        visible: root.group && !root.hasDispatchNodes && (root.group.status === "running" || root.group.status === "needs_you")
                         text: "停止协作组"
                         implicitHeight: 40
                         enabled: root.connected

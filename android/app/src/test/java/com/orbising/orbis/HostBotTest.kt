@@ -220,6 +220,28 @@ class HostBotTest {
     }
 
     @Test
+    fun incrementalWorkbenchKeepsSessionIdentityAndNeverOpensQueuedNodes() {
+        fun task(id: String) = BotDispatchItemUi(id = id, title = "same", repoPath = "/repo", cwd = "/repo",
+            agentKind = "codex", sessionId = "s-$id", status = "completed")
+        val a = task("A")
+        val b = task("B")
+        assertEquals(listOf(a), BotWorkbench(listOf(a), emptyList()).items)
+        val first = BotCollabNodeUi("dispatch:A", "A", "same", "implementer", "codex", "completed")
+        val next = BotCollabNodeUi("dispatch:B", null, "same", "reviewer", "codex", "queued", dependsOn = listOf(first.nodeId))
+        val group = BotCollabGroupUi("dispatch:A", "same", "graph", "running", nodes = listOf(first, next),
+            edges = listOf(BotCollabEdgeUi(first.nodeId, next.nodeId, "depends_on")))
+        val queued = BotWorkbench(listOf(a), listOf(group))
+        assertTrue(queued.items.isEmpty() && queued.runningCount == 1 && queued.groups.single().group.edges.size == 1)
+        assertTrue(next.isDispatchNode && next.originalItem(listOf(a)) == null)
+        assertNull(next.copy(itemId = "B").originalItem(listOf(b, a)))
+        val running = next.copy(itemId = "B", status = "running")
+        val card = BotWorkbench(listOf(b, a), listOf(group.copy(nodes = listOf(first, running)))).groups.single()
+        assertEquals(listOf("s-A", "s-B"), card.sequence.map { it.originalItem(card.members)?.sessionId })
+        assertNull(running.originalItem(listOf(b, b)))
+        assertNull(running.originalItem(listOf(b.copy(agentKind = "claude"))))
+    }
+
+    @Test
     fun workbenchGroupsAllRoundsButRetainsStandaloneWatchedAndOrphanItems() {
         fun task(id: String, status: String, group: String? = null) = BotDispatchItemUi(
             id = id, title = "same", repoPath = "/repo", cwd = "/repo", agentKind = "codex",
