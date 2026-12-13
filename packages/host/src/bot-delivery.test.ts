@@ -113,6 +113,7 @@ it("waits for idle, independently reviews actual content, settles once, safely r
   const snapshot = HostBotSnapshotSchema.parse(await f.manager.read());
   expect(review).toContain("+ok");
   expect(review).not.toContain("forged");
+  expect(review).toContain("not-run");
   expect(snapshot.settledRecords, JSON.stringify(snapshot.items)).toHaveLength(1);
   expect(snapshot.settledRecords?.[0]).toMatchObject({ worktreeCleaned: true, delivery: { base: f.start, head, commit: head } });
   expect(snapshot.settledRecords?.[0]?.summary).toContain("未推送或部署");
@@ -516,6 +517,89 @@ async function project(f: Fixture, test = regression) {
 }
 const fix = "export const title = (s: string) => s.trim();";
 
+it("shows the independent reviewer the baseline result on the exact squash of the peer-reviewed tree", async () => {
+  const f = await fixture("full");
+  const base = await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'CYAN9\\n'; }`);
+  const writer = await writeReview(f);
+  await change(writer.cwd, "note.txt", "CYAN");
+  const head = await change(writer.cwd, "note.txt", "CYAN9");
+  const peer = await reviewItem(f, writer);
+  let input: unknown;
+  f.faux.setResponses([ctx => {
+    const message = ctx.messages.find(m => m.role === "user");
+    if (typeof message?.content === "string") input = JSON.parse(message.content);
+    return verdict();
+  }]);
+  await f.done(peer, f.token(peer), "核对修正后的提交");
+  await f.idle(peer);
+  const commit = await git(f.repo, "rev-parse", "main");
+  const tree = await git(f.repo, "rev-parse", `${head}^{tree}`);
+  expect(commit).not.toBe(head);
+  expect(await git(f.repo, "rev-parse", "main^{tree}")).toBe(tree);
+  expect(input).toMatchObject({
+    binding: `${base}:${head}:${tree}`, peerReview: { head, verdict: "approve" },
+    integration: { start: base, head, headTree: tree, method: "squash" },
+    verification: { base, commit, tree, diffCheck: "passed", test: { kind: "verify.js", result: "passed", returned: true, emptyInput: "not-true" } },
+  });
+  expect((await f.manager.read()).settledRecords).toHaveLength(1);
+});
+
+it.each(["missing", "failed", "wrong-base", "same-tree-wrong-commit", "wrong-tree", "wrong-review", "no-control", "static-only", "wrong-runner"])(
+  "pauses before publishing a same-tree squash if evidence is %s", async fault => {
+    const f = await fixture("full");
+    const base = await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'ok\\n'; }`);
+    const writer = await writeReview(f);
+    await change(writer.cwd, "note.txt", "first");
+    const head = await change(writer.cwd, "note.txt");
+    const peer = await reviewItem(f, writer);
+    const original = delivery.publish;
+    const publish = vi.spyOn(delivery, "publish").mockImplementationOnce(async (d, c, guard) => {
+      const evidence = c.verification;
+      if (fault === "missing") Reflect.deleteProperty(c, "verification");
+      if (fault === "failed" && evidence) Object.assign(evidence.test, { result: "failed" });
+      if (fault === "no-control") Reflect.deleteProperty(evidence.test, "emptyInput");
+      if (fault === "wrong-runner") evidence.test = { kind: "Vitest", result: "passed", summary: c.checks };
+      if (fault === "static-only") evidence.test = { kind: "documents", result: "not-run" };
+      if (fault === "wrong-base" && evidence) evidence.base = f.start;
+      if (fault === "same-tree-wrong-commit" && evidence) evidence.commit = head;
+      if (fault === "wrong-tree" && evidence) evidence.tree = await git(f.repo, "rev-parse", "main^{tree}");
+      if (fault === "wrong-review") d.pair!.review!.head = base;
+      await original(d, c, guard);
+    });
+    f.faux.setResponses([verdict()]);
+    await f.done(peer);
+    await f.idle(peer);
+    expect(publish).toHaveBeenCalledOnce();
+    const candidate = publish.mock.calls[0]![1];
+    expect(candidate.commit).not.toBe(head);
+    expect(await git(f.repo, "rev-parse", `${candidate.commit}^{tree}`)).toBe(await git(f.repo, "rev-parse", `${head}^{tree}`));
+    const snapshot = await f.manager.read();
+    expect(snapshot.items.find(i => i.id === writer.id)).toMatchObject({ status: "needs_you" });
+    expect(snapshot.settledRecords).toEqual([]);
+    expect(await git(f.repo, "rev-parse", "main")).toBe(base);
+    expect(await git(writer.cwd, "rev-parse", "HEAD")).toBe(head);
+  });
+
+it("does not archive if the real rerun disagrees with the recorded empty-input control", async () => {
+  const f = await fixture("full");
+  await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'ok\\n'; }`);
+  const item = await f.dispatch();
+  const head = await change(item.cwd, "note.txt");
+  const original = delivery.verifyPublished;
+  vi.spyOn(delivery, "verifyPublished").mockImplementationOnce(async (d, c) => {
+    if (c.verification.test.kind === "verify.js") c.verification.test.emptyInput = "threw";
+    await original(d, c);
+  });
+  f.faux.setResponses([verdict()]);
+  await f.done(item);
+  await f.idle(item);
+  expect(await git(f.repo, "rev-parse", "main")).toBe(head);
+  const snapshot = await f.manager.read();
+  expect(snapshot.items[0]?.pendingPrompt).toContain("合并后复验不一致");
+  expect(snapshot.settledRecords).toEqual([]);
+  expect(await git(item.cwd, "rev-parse", "HEAD")).toBe(head);
+});
+
 it.runIf(process.platform === "darwin")("delivers a real Vitest regression as one reviewed group without a custom hook or human confirmation", async () => {
   const f = await fixture("full");
   const base = await project(f);
@@ -534,6 +618,9 @@ it.runIf(process.platform === "darwin")("delivers a real Vitest regression as on
   const snapshot = HostBotSnapshotSchema.parse(await f.manager.read());
   expect(snapshot.items, JSON.stringify(snapshot.items) + JSON.stringify([...f.prompts])).toEqual([]);
   expect(input).toContain("核对标题去空格");
+  expect(input).toContain("merge-tree");
+  expect(input).toContain(await git(f.repo, "rev-parse", "main^{tree}"));
+  expect(input).toContain(await git(f.repo, "rev-parse", `${head}^{tree}`));
   expect(input).toContain("Vitest 1 通过，旧实现 1 失败");
   expect(snapshot.collabGroups).toEqual([]);
   expect(snapshot.settledRecords).toHaveLength(1);
