@@ -32,9 +32,11 @@ class SessionDraftConfigurationInstrumentedTest {
             sessionConfigurationSupported = true, openClawNegotiated = true,
             sessionConfiguration = SessionConfigurationState("openclaw", "/fixture", requestId = "openclaw-config"))
         val state = androidx.compose.runtime.mutableStateOf(waiting)
+        val stableDraft = SessionDraftStore()
+        val starts = mutableListOf<Pair<String, String>>()
         compose.setContent { OrbisTheme {
-            SessionDraftCard(state.value, true, "/fixture", {}, {}, {}, drafts = SessionDraftStore(),
-                onSubmit = { _, _, _, _, _ -> false })
+            SessionDraftCard(state.value, true, "/fixture", {}, {}, {}, drafts = stableDraft,
+                onSubmit = { agent, cwd, _, _, _ -> starts.add(agent to cwd); false })
         } }
 
         compose.onNodeWithText("正在确认配置…").assertIsDisplayed()
@@ -45,7 +47,8 @@ class SessionDraftConfigurationInstrumentedTest {
             snapshot = SessionConfigurationSnapshot("openclaw", "/fixture", "gateway-defaults", 0, SessionConfigurationValues(), catalog))) }
         compose.waitForIdle()
         compose.onNodeWithText("正在确认配置…").assertDoesNotExist()
-        compose.onNodeWithTag("draft-send").assertIsEnabled()
+        compose.onNodeWithTag("draft-send").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf("openclaw" to "/fixture"), starts) }
     }
 
     // OPENCLAW-DRAFT-FEEDBACK-01: the blocked draft shows next steps without tapping info,
@@ -141,7 +144,13 @@ class SessionDraftConfigurationInstrumentedTest {
         val thinkingBounds = compose.onNodeWithTag("draft-config-thinking").assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().boundsInRoot
         val permissionsBounds = compose.onNodeWithTag("draft-config-permissions").assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().boundsInRoot
         assertTrue(modelBounds.bottom <= thinkingBounds.top)
-        assertTrue(thinkingBounds.right < permissionsBounds.left)
+        if (language == AppLanguage.English) {
+            assertTrue(thinkingBounds.bottom < permissionsBounds.top)
+            assertEquals(modelBounds.width, thinkingBounds.width, 1f)
+        } else {
+            assertTrue(thinkingBounds.right < permissionsBounds.left)
+            assertEquals(thinkingBounds.top, permissionsBounds.top, 1f)
+        }
         assertEquals(thinkingBounds.width, permissionsBounds.width, 1f)
         assertEquals(modelBounds.left, thinkingBounds.left, 1f)
         assertEquals(modelBounds.right, permissionsBounds.right, 1f)
@@ -153,6 +162,14 @@ class SessionDraftConfigurationInstrumentedTest {
             assertFalse("$field is fully readable", layouts.single().isLineEllipsized(0))
         }
         compose.onNodeWithTag("draft-config-thinking-value", useUnmergedTree = true).assertTextEquals(L10n.hostText("高"))
+        for ((panel, label) in listOf("thinking" to L10n.tr("思考深度"), "permissions" to L10n.tr("权限"))) {
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            compose.onNode(hasText(label) and hasAnyAncestor(hasTestTag("draft-config-$panel")), useUnmergedTree = true)
+                .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            assertEquals(label, 1, layouts.single().lineCount)
+            assertFalse(label, layouts.single().isLineEllipsized(0))
+            assertEquals(label, label.length, layouts.single().getLineEnd(0, visibleEnd = true))
+        }
         capture("draft-config-${language.key}")
         compose.onNodeWithTag("draft-config-permissions").performClick()
         compose.onNodeWithTag("draft-permissions-apply").assertIsDisplayed().assertIsNotEnabled()
@@ -160,10 +177,17 @@ class SessionDraftConfigurationInstrumentedTest {
 
     private fun capture(name: String) {
         val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
-        val screenshot = instrumentation.uiAutomation.takeScreenshot()
+        compose.mainClock.advanceTimeBy(1200)
+        compose.waitForIdle()
+        instrumentation.waitForIdleSync()
+        // SessionDraftCard defers its content behind the sheet entrance on the Android clock.
+        android.os.SystemClock.sleep(550)
+        compose.waitForIdle()
+        val screenshot = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
         java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "$name.png").outputStream().use {
             screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
         }
+        screenshot.recycle()
     }
 
     @Test fun permissionChoicesStayOpenAndApplyOnceAfterMultipleEdits() {
@@ -187,17 +211,21 @@ class SessionDraftConfigurationInstrumentedTest {
                 onSubmit = { _, _, _, _, _ -> false })
         } }
         compose.onNodeWithTag("draft-config-permissions").performClick()
-        val top = compose.onNodeWithTag("orbis-sheet-surface").fetchSemanticsNode().positionInWindow.y
+        compose.mainClock.advanceTimeBy(1200)
+        val top = compose.onNodeWithTag("session-control-sheet").fetchSemanticsNode().positionInWindow.y
         compose.onNodeWithTag("draft-permissions-apply").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithText("完全访问").performClick()
         compose.waitForIdle()
         assertEquals("Choosing a staged permission must not start the sheet's exit", top,
-            compose.onNodeWithTag("orbis-sheet-surface").fetchSemanticsNode().positionInWindow.y, 1f)
+            compose.onNodeWithTag("session-control-sheet").fetchSemanticsNode().positionInWindow.y, 1f)
         compose.onNodeWithText("只读").performClick()
         compose.onNodeWithText("只能读取文件").assertDoesNotExist()
         compose.onNodeWithContentDescription("查看只读说明").performClick()
+        compose.mainClock.advanceTimeBy(1200)
         compose.onNodeWithText("只能读取文件").assertIsDisplayed()
         compose.onNodeWithText("知道了").performClick()
+        compose.mainClock.advanceTimeBy(1200)
+        compose.onNodeWithText("只能读取文件").assertDoesNotExist()
         compose.onNodeWithTag("permission-tab-network").performClick()
         compose.onNodeWithTag("permission-option-network-enabled").assertIsSelected()
         compose.onNodeWithTag("permission-tab-sandbox").performClick()
@@ -213,14 +241,14 @@ class SessionDraftConfigurationInstrumentedTest {
         compose.runOnIdle {
             assertEquals(listOf(values.copy(permissions = mapOf("sandbox" to "readOnly", "network" to "enabled"))), saved)
         }
-        compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
+        compose.onNodeWithTag("session-control-sheet").assertDoesNotExist()
         // A second opening and real back dismissal prove no invisible modal keeps consuming input.
         compose.onNodeWithTag("draft-config-permissions").performClick()
         compose.onNodeWithTag("permission-tab-network").performClick()
         compose.onNodeWithText("启用网络").performClick()
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
             .sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
-        compose.onNodeWithTag("orbis-sheet-window").assertDoesNotExist()
+        compose.onNodeWithTag("session-control-sheet").assertDoesNotExist()
         compose.runOnIdle { assertEquals(1, saved.size) }
         compose.onNodeWithTag("draft-send").assertIsDisplayed().assertIsEnabled()
     }

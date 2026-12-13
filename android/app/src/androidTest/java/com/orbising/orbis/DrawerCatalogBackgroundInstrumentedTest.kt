@@ -28,9 +28,12 @@ class DrawerCatalogBackgroundInstrumentedTest {
         compose.onNodeWithTag("drawer-directory-/repo").performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("drawer-session-s").assertDoesNotExist()
-        compose.runOnIdle { state.value = state.value.copy(sessions = state.value.sessions +
-            ("s" to state.value.sessions.getValue("s").copy(name = "Renamed", modifiedAt = 100))) }
-        compose.waitUntil(10_000) { compose.onAllNodesWithText("1 个目录，1 个会话").fetchSemanticsNodes().isNotEmpty() }
+        // A second directory proves the async projection has actually published the update.
+        compose.runOnIdle { state.value = state.value.copy(sessions = state.value.sessions + mapOf(
+            "s" to state.value.sessions.getValue("s").copy(name = "Renamed", modifiedAt = 100),
+            "other" to SessionCatalogEntry("other", name = "Other", cwd = "/other", agentKind = "pi"),
+        )) }
+        compose.waitUntil(10_000) { compose.onAllNodesWithTag("drawer-directory-/other").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("drawer-session-s").assertDoesNotExist()
         compose.onNodeWithTag("drawer-directory-/repo").performClick()
         awaitRow("s")

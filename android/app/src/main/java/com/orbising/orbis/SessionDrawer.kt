@@ -1,7 +1,10 @@
 package com.orbising.orbis
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -53,6 +56,8 @@ import com.orbising.orbis.NeumorphTextField as OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -271,12 +276,28 @@ private fun DrawerAgentFilterMenu(
     }
 }
 
-/** The lazy items and viewport keys must describe exactly the same rows, including closed slots. */
+// Only the opening and closing branches need lazy rows. Keep the exit alive until the shared
+// transition completes; scrolling an already-open directory must not replay its entrance.
+@Composable
+private fun drawerBranchFractions(expandedKey: String?): Map<String, State<Float>> {
+    val transition = updateTransition(expandedKey, label = "drawerDirectory")
+    return listOfNotNull(transition.currentState, expandedKey).distinct().associateWith { branch ->
+        key(branch) {
+            transition.animateFloat(
+                transitionSpec = { tween(InteractionMotion.duration(InteractionMotion.Collapse)) },
+                label = "branchHeight",
+            ) { if (it == branch) 1f else 0f }
+        }
+    }
+}
+
+/** Both viewport keys and lazy content include children only while their branch is mounted. */
 private data class DrawerDirectoryItems(
     val hostId: String,
     val directory: CachedDirectoryGroup,
     val branchKey: String,
     val expanded: Boolean,
+    val fraction: State<Float>?,
     val sessions: List<CachedSessionRow>,
     val hasMore: Boolean,
 )
@@ -399,12 +420,18 @@ internal fun SessionDrawer(
             if (wanted && total > 0 && last >= total - 3) onNextCatalogPage(activeHostId)
         }
     }
-    val allDirectoryItems = remember(sections, expandedKey, showAllSessions, searchTerm, queryResult) {
+    val branchFractions = drawerBranchFractions(expandedKey)
+    val allDirectoryItems = remember(sections, expandedKey, branchFractions, showAllSessions, searchTerm, queryResult) {
         sections.flatMap { section -> section.directories.map { directory ->
             val branchKey = section.hostId + '\u0000' + directory.cwd
             val expanded = branchKey == expandedKey
-            DrawerDirectoryItems(section.hostId, directory, branchKey, expanded,
-                if (expanded && (showAllSessions || searchTerm.isNotEmpty())) directory.sessions else directory.sessions.take(3),
+            val fraction = branchFractions[branchKey]
+            DrawerDirectoryItems(section.hostId, directory, branchKey, expanded, fraction,
+                when {
+                    fraction == null -> emptyList()
+                    expanded && (showAllSessions || searchTerm.isNotEmpty()) -> directory.sessions
+                    else -> directory.sessions.take(3)
+                },
                 maxOf(directory.sessions.size, queryResult?.directoryTotals?.get(directory.cwd) ?: 0) > 3 && searchTerm.isEmpty())
         } }
     }
@@ -414,7 +441,7 @@ internal fun SessionDrawer(
             directoryItems.forEach { branch ->
                 add("directory:${branch.branchKey}")
                 branch.sessions.forEach { add("session:${branch.hostId}:${it.sessionId}") }
-                add("more:${branch.branchKey}")
+                if (branch.fraction != null) add("more:${branch.branchKey}")
                 add("gap:${branch.branchKey}")
             }
             if (allDirectoryItems.size > 3 && searchTerm.isEmpty()) add("directory-preview-more")
@@ -610,49 +637,49 @@ internal fun SessionDrawer(
                             focusManager.clearFocus()
                         } } }
                     }
-                    itemsIndexed(branch.sessions, key = { _, row -> "session:$hostId:${row.sessionId}" }, contentType = { _, _ -> "session" }) { index, row ->
-                        Box { DrawerDirectorySlice { OrbisCollapse(expanded = expanded, animateInitialExpansion = false) {
-                            DrawerBranch(first = index == 0, last = false) {
-                                DrawerSessionRow(
-                                    row = row,
-                                    runtimeStatus = row.runtimeId?.let(state.runtimes::get)?.presentationStatus,
-                                    runtimeStatusTitle = row.runtimeId?.let(state.runtimes::get)?.presentationTitle,
-                                    operationError = state.sessionOperationErrors[row.sessionId] ?: row.runtimeId?.let(state.sessionOperationErrors::get),
-                                    otherProvider = sessionOtherProvider(row, state.currentProviders[row.agentKind]),
-                                    onOpenSession = {
-                                        if (isActiveHost && state.codexProviderMismatch(row.sessionId) != null) {
-                                            blockedSession = hostId to row.sessionId
-                                        } else if (isCodexCatalogId(row.sessionId) && !row.isOnline) {
-                                            val modes = state.codexResumeModes(row.sessionId).takeIf { state.e2eReady }.orEmpty()
-                                            when {
-                                                modes.size > 1 -> launchChoice = hostId to row.sessionId
-                                                modes.size == 1 -> onResumeCodex(hostId, row.sessionId, modes.single())
-                                                row.catalogEntry?.hasHistoryCache == true -> onOpenHistory(hostId, row.sessionId)
+                    branch.fraction?.let { fraction ->
+                        itemsIndexed(branch.sessions, key = { _, row -> "session:$hostId:${row.sessionId}" }, contentType = { _, _ -> "session" }) { index, row ->
+                            Box { DrawerDirectorySlice { OrbisCollapseLayout(expanded, fraction) {
+                                DrawerBranch(first = index == 0, last = false) {
+                                    DrawerSessionRow(
+                                        row = row,
+                                        runtimeStatus = row.runtimeId?.let(state.runtimes::get)?.presentationStatus,
+                                        runtimeStatusTitle = row.runtimeId?.let(state.runtimes::get)?.presentationTitle,
+                                        operationError = state.sessionOperationErrors[row.sessionId] ?: row.runtimeId?.let(state.sessionOperationErrors::get),
+                                        otherProvider = sessionOtherProvider(row, state.currentProviders[row.agentKind]),
+                                        onOpenSession = {
+                                            if (isActiveHost && state.codexProviderMismatch(row.sessionId) != null) {
+                                                blockedSession = hostId to row.sessionId
+                                            } else if (isCodexCatalogId(row.sessionId) && !row.isOnline) {
+                                                val modes = state.codexResumeModes(row.sessionId).takeIf { state.e2eReady }.orEmpty()
+                                                when {
+                                                    modes.size > 1 -> launchChoice = hostId to row.sessionId
+                                                    modes.size == 1 -> onResumeCodex(hostId, row.sessionId, modes.single())
+                                                    row.catalogEntry?.hasHistoryCache == true -> onOpenHistory(hostId, row.sessionId)
+                                                }
+                                            } else {
+                                                onOpenSession(hostId, row.sessionId)
                                             }
-                                        } else {
-                                            onOpenSession(hostId, row.sessionId)
-                                        }
-                                    },
-                                    onOpenHistory = { onOpenHistory(hostId, row.sessionId) },
-                                    selecting = selecting,
-                                    selected = row.sessionId in selectedIds,
-                                    archiveUnavailableReason = drawerArchiveUnavailableReason(row, state),
-                                    onToggleSelection = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        selectedSessionIds = if (row.sessionId in selectedIds) selectedIds - row.sessionId else selectedIds + row.sessionId
-                                    },
-                                    onBeginSelection = {
-                                        if (row.sessionId !in selectedIds) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        focusManager.clearFocus()
-                                        selectedSessionIds = selectedIds + row.sessionId
-                                    },
-                                )
-                            }
-                        } } }
-                    }
-                    run {
+                                        },
+                                        onOpenHistory = { onOpenHistory(hostId, row.sessionId) },
+                                        selecting = selecting,
+                                        selected = row.sessionId in selectedIds,
+                                        archiveUnavailableReason = drawerArchiveUnavailableReason(row, state),
+                                        onToggleSelection = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            selectedSessionIds = if (row.sessionId in selectedIds) selectedIds - row.sessionId else selectedIds + row.sessionId
+                                        },
+                                        onBeginSelection = {
+                                            if (row.sessionId !in selectedIds) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            focusManager.clearFocus()
+                                            selectedSessionIds = selectedIds + row.sessionId
+                                        },
+                                    )
+                                }
+                            } } }
+                        }
                         item(key = "more:$branchKey", contentType = "more") {
-                            DrawerDirectorySlice { OrbisCollapse(expanded = expanded, animateInitialExpansion = false) {
+                            DrawerDirectorySlice { OrbisCollapseLayout(expanded, fraction) {
                                 DrawerBranch(first = branch.sessions.isEmpty(), last = true) {
                                     Column(Modifier.fillMaxWidth()) {
                                         if (branch.hasMore) {

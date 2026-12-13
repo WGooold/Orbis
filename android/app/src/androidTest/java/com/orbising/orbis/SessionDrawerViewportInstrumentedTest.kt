@@ -46,8 +46,13 @@ class SessionDrawerViewportInstrumentedTest {
         show()
         compose.onNodeWithTag("drawer-session-list").performScrollToNode(hasText("查看全部 16 个工作目录"))
         compose.onNodeWithText("查看全部 16 个工作目录").performClick()
-        // Footer and preview rows change lazy indices; anchor the actual directory being read.
-        compose.onNodeWithTag("drawer-session-list").performScrollToNode(hasTestTag("drawer-directory-/d07"))
+        // Merely revealing d07 can leave a tall phone at the top, where new rows should
+        // remain visible. Scroll d06 to the leading edge before promoting it.
+        val list = compose.onNodeWithTag("drawer-session-list")
+        list.performScrollToNode(hasTestTag("drawer-directory-/d07"))
+        val distance = y("drawer-directory-/d06") - y("drawer-session-list")
+        list.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(0f, distance) }
+        compose.onNodeWithTag("drawer-directory-/d00").assertIsNotDisplayed()
         val before = y("drawer-directory-/d07")
         compose.runOnIdle { state.value = catalog(listOf("d06") + ids.filter { it != "d06" }) }
         assertEquals(before, y("drawer-directory-/d07"), 1f)

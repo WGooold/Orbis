@@ -17,6 +17,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
@@ -519,21 +520,29 @@ class SharedWorkspaceInstrumentedTest {
             compose.onNodeWithText("home-preview.png").assertIsDisplayed()
             assertTrue(compose.onAllNodesWithText("outputs").fetchSemanticsNodes().size >= 2)
 
+            // Pinning a folder can move Downloads beyond the composed part of the shortcut row.
+            fun openShortcut(label: String) {
+                compose.onNodeWithTag("sw-shortcuts").performScrollToNode(hasText(label))
+                compose.onNode(hasAnyAncestor(hasTestTag("sw-shortcuts")) and hasText(label))
+                    .assertIsDisplayed().performClick()
+            }
+            val searchField = hasAnyAncestor(hasTestTag("sw-search")) and hasSetTextAction()
             // 2D. Massive 2,500-file directory (/Users/demo/Downloads) in half-screen sheet: auto-reveals search bar + 200 / 2500 badge
-            compose.onAllNodes(hasAnyAncestor(hasTestTag("orbis-sheet-window")) and hasText("下载")).onFirst().performClick()
+            openShortcut("下载")
             compose.onNodeWithText("搜索当前目录全部文件").assertIsDisplayed()
             compose.onNodeWithText("200 / 2500").assertIsDisplayed()
             compose.onNodeWithText("build-0001.log").assertIsDisplayed()
             capture("sw-android-02e-massive-2500-half").recycle()
-            compose.onAllNodesWithText("当前会话").onFirst().performClick()
+            openShortcut("当前会话")
             compose.onNodeWithText("home-preview.png").assertIsDisplayed()
 
             // 3. Switch to List view & exercise inline Rename on draft.txt -> draft-v2.txt
             compose.onNodeWithContentDescription("切换为列表").performClick()
+            compose.onNodeWithTag("sw-entries-list").performScrollToNode(hasText("引用"))
             compose.onAllNodesWithText("引用").onFirst().assertIsDisplayed()
             capture("sw-android-03-list-view").recycle()
 
-            compose.onNodeWithTag("sw-entries-list").performScrollToIndex(4)
+            compose.onNodeWithTag("sw-entries-list").performScrollToNode(hasText("draft.txt"))
             compose.onNodeWithText("draft.txt").performTouchInput { longClick() }
             compose.onNodeWithText("重命名").performClick()
             val renameInput = compose.onNode(hasSetTextAction() and hasText("draft.txt"))
@@ -543,17 +552,22 @@ class SharedWorkspaceInstrumentedTest {
             compose.onNodeWithText("draft-v2.txt").assertIsDisplayed()
 
             // 4. Expand to full-screen and filter via search bar
-            compose.onNodeWithContentDescription("展开全屏").performClick()
-            compose.onNodeWithText("搜索当前目录文件").performTextInput("spec")
+            // The current sheet expands by dragging its grip, not by a toolbar button.
+            val drag = with(compose.density) { 160.dp.toPx() }
+            compose.onNodeWithTag("orbis-sheet-grip").performTouchInput {
+                swipe(center, center - androidx.compose.ui.geometry.Offset(0f, drag), 240)
+            }
+            compose.onNodeWithText("搜索当前目录文件").assertIsDisplayed()
+            compose.onNode(searchField, useUnmergedTree = true).performTextInput("spec")
             compose.onNodeWithText("spec.md").assertIsDisplayed()
             capture("sw-android-04-fullscreen-search").recycle()
 
             // Clear search & switch back to grid
-            compose.onNodeWithText("spec").performTextClearance()
+            compose.onNode(searchField, useUnmergedTree = true).performTextClearance()
             compose.onNodeWithContentDescription("切换为网格").performClick()
 
             // 4B. Massive 2,500-file directory full-screen pagination (200 -> 400) & server-side search for item #2,488
-            compose.onAllNodes(hasAnyAncestor(hasTestTag("orbis-sheet-window")) and hasText("下载")).onFirst().performClick()
+            openShortcut("下载")
             compose.onNodeWithText("200 / 2500").assertIsDisplayed()
             compose.onNodeWithTag("sw-entries-grid").performScrollToKey("__sw_truncated_footer__")
             compose.onNodeWithText("已显示 200 / 2500 项").assertIsDisplayed()
@@ -566,14 +580,14 @@ class SharedWorkspaceInstrumentedTest {
             compose.onNodeWithText("build-0201.log").assertIsDisplayed()
             capture("sw-android-04c-massive-2500-page2-loaded").recycle()
 
-            compose.onNodeWithText("搜索当前目录全部文件").performTextInput("build-2488")
+            compose.onNode(searchField, useUnmergedTree = true).performTextInput("build-2488")
             compose.waitUntil(4_000) {
                 compose.onAllNodesWithText("build-2488.log").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("build-2488.log").assertIsDisplayed()
             capture("sw-android-04d-massive-2500-remote-search").recycle()
 
-            compose.onAllNodesWithText("当前会话").onFirst().performClick()
+            openShortcut("当前会话")
             compose.waitUntil(4_000) {
                 compose.onAllNodesWithText("home-preview.png").fetchSemanticsNodes().isNotEmpty()
             }

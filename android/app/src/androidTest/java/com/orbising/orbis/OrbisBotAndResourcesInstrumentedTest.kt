@@ -717,12 +717,16 @@ class OrbisBotAndResourcesInstrumentedTest {
             capture("multibot-03-switched-to-secondary-bot", wholeWindow = true)
             compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()
             compose.onAllNodesWithText("审查助手").onFirst().assertIsDisplayed()
-            compose.onNodeWithText("电脑其他运行会话 1 个").assertIsDisplayed()
+            compose.onNodeWithTag("home-runtime-pi:default-bot").assertDoesNotExist()
+            compose.onNodeWithContentDescription("返回").assertDoesNotExist()
             compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
 
             // Also verify clicking "新建" from the unwoken Bot workspace drawer works without crashing!
             compose.onNodeWithTag("orbis-bot-drawer-btn").performClick()
             compose.waitForIdle()
+            compose.onNodeWithText("活跃普通会话").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-runtime-codex:user-1").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-runtime-pi:default-bot").assertDoesNotExist()
             compose.onNodeWithTag("orbis-bot-drawer-create-btn").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-create-dialog").assertIsDisplayed()
@@ -737,12 +741,12 @@ class OrbisBotAndResourcesInstrumentedTest {
             // 4. BUG 3 & BUG 8 REGRESSION: Open Settings on Secondary Bot (also revision = 1!):
             //    - Verify Secondary Bot's own soul ("审查助手专属准则：严查回归与边界") is loaded, NOT Default Bot's!
             //    - Verify "删除 Bot" confirmation dialog opens cleanly without crashing!
-            //    - Open Direct Sessions sheet: verify "用户主仓库会话" exists, while "我是电脑上的常驻总管 Orbis Bot" is EXCLUDED!
+            //    - Direct sessions are reached through the drawer, never through Bot settings.
             compose.onNodeWithTag("orbis-bot-settings").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
             compose.onNodeWithText("审查助手专属准则：严查回归与边界").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("删除 Bot").assertIsDisplayed().performClick()
+            compose.onNodeWithTag("orbis-bot-delete").assertIsDisplayed().performClick()
             compose.waitForIdle()
             compose.onNodeWithText("确认删除").assertIsDisplayed()
             compose.onNodeWithText("取消").performClick()

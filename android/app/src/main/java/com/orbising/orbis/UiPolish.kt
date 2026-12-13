@@ -68,7 +68,20 @@ internal fun OrbisCollapse(
     // A zero-height Layout still composes and measures its children. Do not create them
     // until requested, especially long thinking/tool text in an otherwise visible turn.
     if (!expanded && !hasExpanded) return
-    Layout(content = content, modifier = (if (clipExpanded || fraction.value < 0.999f) Modifier.clipToBounds() else Modifier).then(if (!expanded) Modifier.clearAndSetSemantics {} else Modifier)) { measurables, constraints ->
+    OrbisCollapseLayout(expanded, fraction.asState(), clipExpanded, content)
+}
+
+/** Lazy siblings share a single transition so recycled rows measure at the current height. */
+@Composable
+internal fun OrbisCollapseLayout(
+    expanded: Boolean,
+    fraction: androidx.compose.runtime.State<Float>,
+    clipExpanded: Boolean = true,
+    content: @Composable () -> Unit,
+) {
+    val clip = if (clipExpanded || fraction.value < 0.999f) Modifier.clipToBounds() else Modifier
+    val modifier = if (expanded) clip else clip.clearAndSetSemantics {}
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
         val children = measurables.map { it.measure(constraints.copy(minHeight = 0)) }
         val width = children.maxOfOrNull { it.width } ?: constraints.minWidth
         val fullHeight = children.maxOfOrNull { it.height } ?: 0

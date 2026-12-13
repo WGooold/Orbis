@@ -468,6 +468,7 @@ internal fun ChoiceRow(title: String, sub: String, selected: Boolean, tag: Strin
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AppearancePicker() {
     val systemDark = isSystemInDarkTheme()
@@ -568,45 +569,49 @@ internal fun AppearancePicker() {
                 }
             }
         }
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        // Wrap the swatches as a group before squeezing the heading into fragments.
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(L10n.tr("材质"), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            OrbisMaterial.entries.forEach { material ->
-                val selected = AppAppearance.material == material
-                val p = orbisPalette(actualDark, material)
-                Row(
-                    Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
-                        .testTag("appearance-material-${material.name.lowercase()}")
-                        .orbisKeyboardFocus().clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.RadioButton,
-                        ) { AppAppearance.selectMaterial(material) }
-                        .semantics { this.selected = selected },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CompositionLocalProvider(LocalNeumorphColors provides p.material, LocalOrbisSurface provides null) {
-                        NeumorphSurface(
-                            Modifier.size(28.dp),
-                            shape = CircleShape,
-                            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
-                            shadowScale = 0.4f,
-                        ) {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Box(Modifier.size(10.dp).background(p.accent, CircleShape))
+            Text(L10n.tr("材质"), Modifier.align(Alignment.CenterVertically).padding(end = 12.dp),
+                style = MaterialTheme.typography.titleMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OrbisMaterial.entries.forEach { material ->
+                    val selected = AppAppearance.material == material
+                    val p = orbisPalette(actualDark, material)
+                    Row(
+                        Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp)
+                            .testTag("appearance-material-${material.name.lowercase()}")
+                            .orbisKeyboardFocus().clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.RadioButton,
+                            ) { AppAppearance.selectMaterial(material) }
+                            .semantics { this.selected = selected },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CompositionLocalProvider(LocalNeumorphColors provides p.material, LocalOrbisSurface provides null) {
+                            NeumorphSurface(
+                                Modifier.size(28.dp),
+                                shape = CircleShape,
+                                style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                shadowScale = 0.4f,
+                            ) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Box(Modifier.size(10.dp).background(p.accent, CircleShape))
+                                }
                             }
                         }
+                        Text(
+                            if (material == OrbisMaterial.Mist) L10n.tr("雾蓝") else L10n.tr("灰绿"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    Text(
-                        if (material == OrbisMaterial.Mist) L10n.tr("雾蓝") else L10n.tr("灰绿"),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
         }

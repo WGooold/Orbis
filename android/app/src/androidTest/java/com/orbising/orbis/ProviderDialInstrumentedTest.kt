@@ -46,7 +46,7 @@ class ProviderDialInstrumentedTest {
     /** S42 / SC63: browsing stays local until the exact selection is explicitly confirmed. */
     @Test fun browsingAndCancelledConfirmationNeverWriteAndApplyingNamesBothAgentAndProfile() {
         show(mutableStateOf(ready()))
-        compose.onNodeWithText("供应商").assertIsDisplayed()
+        compose.onNodeWithText("Agent").assertIsDisplayed()
         val computer = compose.onNodeWithText("workstation").fetchSemanticsNode().boundsInRoot
         val summary = compose.onNodeWithTag("provider-summary").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertEquals(computer.center.y,summary.center.y,1f)
@@ -316,11 +316,13 @@ class ProviderDialInstrumentedTest {
             up()
         }
         compose.runOnIdle {
-            assertEquals(listOf(Triple("pi", false, null)), enablementChanges)
+            assertEquals(listOf(Triple("codex", true, null)), enablementChanges)
             assertTrue(changes.isEmpty())
         }
         val selection = compose.onNodeWithTag("provider-agent-reel")
-        selection.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(1f)) }
+        selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Codex CLI"))
+        selection.performSemanticsAction(SemanticsActions.SetProgress) { assertTrue(it(0f)) }
+        selection.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "Pi"))
         compose.waitForIdle()
         compose.runOnIdle {
             assertEquals(1, enablementChanges.size)
@@ -408,7 +410,10 @@ class ProviderDialInstrumentedTest {
         }
         focus("provider-agent-reel")
         compose.onNodeWithTag("provider-agent-reel").performKeyInput { pressKey(androidx.compose.ui.input.key.Key.MoveEnd) }
-        compose.onNodeWithTag("provider-agent-reel").assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription,"Pi"))
+        val lastKind = AgentCatalog.dialProviderGroups.last()
+        val lastLabel = desktopAgentTitle(lastKind) ?: knownAgentBrand(lastKind)?.title ?: lastKind
+        compose.onNodeWithTag("provider-agent-reel").assert(SemanticsMatcher.expectValue(
+            androidx.compose.ui.semantics.SemanticsProperties.StateDescription, lastLabel))
         compose.onNodeWithTag("provider-agent-reel").performKeyInput { pressKey(androidx.compose.ui.input.key.Key.MoveHome) }
         compose.onNodeWithTag("provider-agent-reel").assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.StateDescription,"Codex"))
         focus("provider-arc")

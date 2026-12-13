@@ -56,7 +56,11 @@ class CodexPermissionsInstrumentedTest {
                 questions = listOf(QuestionnaireQuestion("q", "需要保存到哪个目录？", emptyList(), allowOther = true))),
             false, null, onSubmit = { answers.add(it) }, onCancel = {},
         ) } }
-        compose.onNodeWithText("填写回答").performScrollTo().performTextInput("D:/reports")
+        val answer = hasTestTag("questionnaire-answer-q")
+        compose.onNode(answer).performScrollTo()
+        compose.onNodeWithText("填写回答").assertIsDisplayed()
+        compose.onNode(hasSetTextAction() and (answer or hasAnyAncestor(answer)), useUnmergedTree = true)
+            .assertIsDisplayed().performClick().performTextInput("D:/reports")
         compose.onNodeWithText("提交答案").performClick()
         compose.runOnIdle { assertEquals(listOf(QuestionnaireAnswer("q", emptyList(), "D:/reports")), answers.single()) }
     }

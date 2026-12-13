@@ -192,10 +192,13 @@ class AgentExtensionsInstrumentedTest {
                 }
             }
 
-            compose.onNodeWithTag("settings-open-agent").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("settings-language").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("settings-open-agent").assertDoesNotExist()
+            compose.onNodeWithText("Skill 与 MCP").assertDoesNotExist()
             compose.onNodeWithTag("settings-open-extensions").assertDoesNotExist()
 
             compose.runOnIdle { mode.value = "dial" }
+            compose.onNodeWithTag("provider-dual-dial").assertIsDisplayed()
             compose.onNodeWithTag("provider-open-extensions").assertDoesNotExist()
 
             compose.runOnIdle { mode.value = "legacy-sheet" }

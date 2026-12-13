@@ -13,6 +13,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
@@ -295,13 +296,13 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             DraftConfigurationButton(L10n.tr("模型"), config?.model?.label ?: L10n.tr(if (config?.snapshot == null) "模型" else "电脑端默认"),
                                 panel = "model", enabled = config?.snapshot?.catalog?.models?.isNotEmpty() == true && config.requestId == null,
                                 modifier = Modifier.fillMaxWidth(), onClick = { configurationPanel = "model" })
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            DraftConfigurationOptions(showPermissions = kind != "opencode") { slot ->
                                 DraftConfigurationButton(L10n.tr("思考深度"), thinking, panel = "thinking",
                                     enabled = config?.model?.thinking?.isNotEmpty() == true && config.requestId == null,
-                                    modifier = Modifier.weight(1f), onClick = { configurationPanel = "thinking" })
+                                    modifier = slot, onClick = { configurationPanel = "thinking" })
                                 if (kind != "opencode") {
                                     DraftConfigurationButton(L10n.tr("权限"), null, panel = "permissions", accessibilityValue = permissionSummary,
-                                        enabled = config?.snapshot != null && config.requestId == null, modifier = Modifier.weight(1f),
+                                        enabled = config?.snapshot != null && config.requestId == null, modifier = slot,
                                         onClick = { proposedPermissions = config?.values?.permissions.orEmpty(); configurationPanel = "permissions" })
                                 }
                             }
@@ -379,6 +380,30 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                 browse?.path?.takeIf(String::isNotBlank)?.let { cwd = it; directoryOpen = false }
             }, enabled = browse != null && !browse.isLoading && browse.error == null && !browse.path.isNullOrBlank(),
                 modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+// Two equal slots when both labels fit, otherwise two full-width touch targets.
+// The selected permission summary is for accessibility only and never affects width.
+@Composable
+private fun DraftConfigurationOptions(showPermissions: Boolean, content: @Composable (Modifier) -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val measurer = rememberTextMeasurer()
+        val thinking = measurer.measure(L10n.tr("思考深度"), MaterialTheme.typography.labelSmall).size.width
+        val permissions = measurer.measure(L10n.tr("权限"), MaterialTheme.typography.titleSmall).size.width
+        // Horizontal padding, chevron and gap; the permission slot also has a shield and gap.
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val common = with(density) { 12.dp.roundToPx() * 2 + 14.dp.roundToPx() + 8.dp.roundToPx() }
+        val needed = with(density) { common + maxOf(thinking, permissions + 16.dp.roundToPx() + 8.dp.roundToPx()) }
+        if (!showPermissions || (constraints.maxWidth - with(density) { 8.dp.roundToPx() }) / 2 < needed) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                content(Modifier.fillMaxWidth())
+            }
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                content(Modifier.weight(1f))
+            }
         }
     }
 }

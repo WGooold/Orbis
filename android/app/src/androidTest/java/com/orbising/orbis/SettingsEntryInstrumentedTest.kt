@@ -135,6 +135,17 @@ class SettingsEntryInstrumentedTest {
                     }
                 }
             }
+            val material = compose.onNodeWithText("Material", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            material.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            assertEquals(1, layouts.single().lineCount)
+            assertTrue(!layouts.single().isLineEllipsized(0))
+            assertEquals("Material".length, layouts.single().getLineEnd(0, visibleEnd = true))
+            OrbisMaterial.entries.forEach { material ->
+                compose.onNodeWithTag("appearance-material-${material.name.lowercase()}").performScrollTo().assertIsDisplayed()
+            }
+            material.assertIsDisplayed()
+            capture("material-english-dark-large-type")
             compose.onNodeWithTag("settings-language").performScrollTo().performClick()
             for (key in listOf("system", "zh-Hans", "en")) {
                 val choice = compose.onNodeWithTag("language-$key")

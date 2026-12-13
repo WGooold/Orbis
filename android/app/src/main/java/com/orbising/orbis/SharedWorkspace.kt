@@ -81,6 +81,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -101,6 +102,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -812,15 +814,12 @@ fun SharedWorkspaceSheetContent(
     val palette = LocalOrbisPalette.current
     val accent = MaterialTheme.colorScheme.primary
     val closeAction = sheetCloseAction(onClose)
+    val focusManager = LocalFocusManager.current
 
     var isGridView by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var hadActiveRemoteSearch by remember { mutableStateOf(false) }
-    var quickAskExpanded by remember { mutableStateOf(false) }
-    var quickAskText by remember { mutableStateOf("") }
-    var imageScale by remember { mutableFloatStateOf(1f) }
-    var imageOffset by remember { mutableStateOf(Offset.Zero) }
-    var markdownRendered by remember { mutableStateOf(true) }
+    val quickAskDraft = remember { mutableStateOf("") }
     var feedbackToast by remember { mutableStateOf<String?>(null) }
     var lastToastText by remember { mutableStateOf("") }
     var toastNonce by remember { mutableIntStateOf(0) }
@@ -919,9 +918,16 @@ fun SharedWorkspaceSheetContent(
         }
     }
 
+    // OrbisCollapse keeps the field mounted after closing. Release its input connection
+    // before hiding it, otherwise the keyboard covers the new directory.
+    fun closePathJump() {
+        focusManager.clearFocus()
+        pathJumpEditing = false
+    }
+
     fun submitPathJump() {
         val target = pathJumpDraft.trim()
-        pathJumpEditing = false
+        closePathJump()
         onClearHighlight()
         onListDirectory(target)
     }
@@ -937,60 +943,7 @@ fun SharedWorkspaceSheetContent(
     }
 
     val quickPills = remember(sessionCwd, sessionCwds, roots, favoritePaths) {
-        val list = ArrayList<WorkspaceQuickPill>()
-        val seen = HashSet<String>()
-        val cleanedCwds = sessionCwds.map { it.trim() }.filter { it.isNotEmpty() }
-        if (cleanedCwds.isNotEmpty()) {
-            cleanedCwds.forEachIndexed { idx, dir ->
-                if (seen.add(dir)) {
-                    list.add(
-                        WorkspaceQuickPill(
-                            id = "bot-dir-$idx",
-                            title = sharedWorkspaceFolderDisplayName(dir),
-                            icon = OrbisSymbols.FolderFill,
-                            path = dir,
-                        ),
-                    )
-                }
-            }
-        } else {
-            val trimmedCwd = sessionCwd.trim()
-            if (trimmedCwd.isNotEmpty()) {
-                seen.add(trimmedCwd)
-                list.add(
-                    WorkspaceQuickPill(
-                        id = "session-cwd",
-                        title = L10n.tr("当前会话"),
-                        icon = OrbisSymbols.Terminal,
-                        path = trimmedCwd,
-                    ),
-                )
-            }
-        }
-        for (fav in favoritePaths) {
-            if (!seen.add(fav)) continue
-            list.add(
-                WorkspaceQuickPill(
-                    id = "fav:$fav",
-                    title = sharedWorkspaceFolderDisplayName(fav),
-                    icon = Icons.Rounded.Star,
-                    path = fav,
-                    isFavorite = true,
-                ),
-            )
-        }
-        for (root in roots) {
-            if (!seen.add(root.path)) continue
-            list.add(
-                WorkspaceQuickPill(
-                    id = root.id,
-                    title = L10n.tr(root.name),
-                    icon = quickRootIcon(root.kind),
-                    path = root.path,
-                ),
-            )
-        }
-        list
+        workspaceQuickPills(sessionCwd, sessionCwds, roots, favoritePaths)
     }
 
     LaunchedEffect(toastNonce) {
@@ -1196,644 +1149,35 @@ fun SharedWorkspaceSheetContent(
             .background(MaterialTheme.colorScheme.surface),
     ) {
         if (previewFile != null) {
-            val siblingImages = remember(entries) { entries.filter { !it.isDirectory && it.previewKind == "image" } }
-            val currentIdx = siblingImages.indexOfFirst { it.path == previewFile.path }
-            val relTime = formatSharedWorkspaceRelativeTime(previewFile.modifiedAtMs)
-            val metaLine = if (relTime.isEmpty()) formatSharedFileSize(previewFile.sizeBytes)
-            else "${formatSharedFileSize(previewFile.sizeBytes)}  $relTime"
-
-            val fullHostPath = previewFile.path
-            val downloadTask = remember(downloads, hostId, fullHostPath) {
-                if (hostId != null && fullHostPath.isNotBlank()) {
-                    downloads[fileDownloadTaskId(hostId, fullHostPath)]
-                } else null
-            }
-
-            var downloadedPreviewBytes by remember(previewFile.path, downloadTask?.savedLocation) {
-                mutableStateOf<ByteArray?>(null)
-            }
-
-            LaunchedEffect(previewFile.tooLarge, downloadTask?.status, downloadTask?.savedLocation) {
-                if (previewFile.tooLarge && downloadTask?.status == "completed" && !downloadTask.savedLocation.isNullOrBlank()) {
-                    downloadedPreviewBytes = readSavedLocationBytes(context, downloadTask.savedLocation)
-                }
-            }
-
-            val effectiveBytes = remember(previewFile.content, previewFile.sha256, downloadedPreviewBytes) {
-                downloadedPreviewBytes ?: previewFile.decodedBytes()
-            }
-
-            val quickPrompts = remember(previewFile.previewKind) {
-                if (previewFile.previewKind == "image") {
-                    listOf(
-                        L10n.tr("检查圆角与阴影") to L10n.tr("检查这张图的圆角、留白与阴影细节是否符合设计规范"),
-                        L10n.tr("生成深色版对比") to L10n.tr("基于这张图的效果生成对应的深色模式版本"),
-                        L10n.tr("总结画面要点") to L10n.tr("总结这张图片展示的核心界面结构与要点"),
-                    )
-                } else {
-                    listOf(
-                        L10n.tr("总结核心改动") to L10n.tr("总结这份文件的核心职责与近期改动"),
-                        L10n.tr("检查边界问题") to L10n.tr("检查这份文件是否存在边界条件或并发隐患"),
-                        L10n.tr("解释实现逻辑") to L10n.tr("简明解释这份文件的关键实现逻辑"),
-                    )
-                }
-            }
-
-            fun submitQuickQuestion() {
-                val trimmed = quickAskText.trim()
-                if (trimmed.isEmpty()) return
-                val mention = computerPathReferenceText(fullHostPath)
-                onQuickAsk("$mention $trimmed")
-                quickAskText = ""
-                quickAskExpanded = false
-                showToast(L10n.tr("已发给 {0}，可继续浏览文件", agentDisplayTitle))
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                // Preview Top Bar
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = if (isDockedSplit) 8.dp else 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    NeumorphIconButton(
-                        onClick = {
-                            feedbackToast = null
-                            quickAskExpanded = false
-                            imageScale = 1f
-                            imageOffset = Offset.Zero
-                            onClosePreview()
-                        },
-                        icon = OrbisSymbols.ArrowBack,
-                        contentDescription = L10n.tr("返回目录"),
-                        compact = true,
-                    )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            previewFile.name,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            metaLine,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = FontFamily.Monospace,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                    }
-
-                    if (previewFile.isMarkdown && (previewFile.encoding == "utf8" || effectiveBytes != null)) {
-                        NeumorphIconButton(
-                            onClick = { markdownRendered = !markdownRendered },
-                            icon = if (markdownRendered) Icons.Rounded.Code else OrbisSymbols.Description,
-                            contentDescription = if (markdownRendered) L10n.tr("查看源码") else L10n.tr("渲染预览"),
-                            tint = accent,
-                            compact = true,
-                        )
-                    }
-
-                    if (previewFile.previewKind == "image" && effectiveBytes != null) {
-                        NeumorphIconButton(
-                            onClick = {
-                                scope.launch {
-                                    val saved = saveSharedImageToGallery(context, previewFile.name, previewFile.mimeType, effectiveBytes)
-                                    if (saved) showToast(L10n.tr("已保存到相册"))
-                                }
-                            },
-                            icon = OrbisSymbols.Download,
-                            contentDescription = L10n.tr("保存到相册"),
-                            tint = accent,
-                            compact = true,
-                        )
-                    } else if (previewFile.encoding == "utf8") {
-                        if (previewFile.truncated && fullHostPath.isNotBlank()) {
-                            NeumorphIconButton(
-                                onClick = {
-                                    if (onDownloadFile(fullHostPath)) {
-                                        showToast(L10n.tr("已加入下载队列"))
-                                    }
-                                },
-                                icon = OrbisSymbols.Download,
-                                contentDescription = L10n.tr("下载完整文件"),
-                                tint = accent,
-                                compact = true,
-                            )
-                        }
-                        CopyIconButton(
-                            label = L10n.tr("复制"),
-                            size = 36.dp,
-                            identity = previewFile.path,
-                        ) {
-                            previewFile.content
+            SharedWorkspaceFilePreview(
+                previewFile = previewFile,
+                entries = entries,
+                hostId = hostId,
+                downloads = downloads,
+                previewLoading = previewLoading,
+                agentDisplayTitle = agentDisplayTitle,
+                isDockedSplit = isDockedSplit,
+                quickAskDraft = quickAskDraft,
+                onClosePreview = {
+                    feedbackToast = null
+                    onClosePreview()
+                },
+                onOpenFile = onOpenFile,
+                onSaveImage = { bytes ->
+                    scope.launch {
+                        if (saveSharedImageToGallery(context, previewFile.name, previewFile.mimeType, bytes)) {
+                            showToast(L10n.tr("已保存到相册"))
                         }
                     }
-                }
-
-                LiveChatStatusBanner()
-
-                // Main Preview Stage
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                ) {
-                    if (previewLoading) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                        }
-                    } else if (previewFile.tooLarge && effectiveBytes == null) {
-                        val isTransferring = downloadTask?.status in setOf("queued", "downloading")
-                        val totalBytes = downloadTask?.artifact?.size?.takeIf { it > 0L } ?: previewFile.sizeBytes
-                        val receivedBytes = downloadTask?.receivedBytes ?: 0L
-                        val progress = if (totalBytes > 0L) (receivedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-
-                        NeumorphSurface(
-                            modifier = Modifier.fillMaxSize(),
-                            shape = RemoteUi.CardShape,
-                            style = NeumorphStyle.Pressed,
-                            shadowScale = 0.65f,
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
-                            ) {
-                                Icon(
-                                    when (previewFile.previewKind) {
-                                        "image" -> Icons.Rounded.Image
-                                        "pdf" -> Icons.Rounded.PictureAsPdf
-                                        "text", "html" -> Icons.Rounded.Code
-                                        else -> Icons.Rounded.InsertDriveFile
-                                    },
-                                    contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(36.dp),
-                                )
-                                Text(
-                                    L10n.tr("文件较大（{0}），为保持对话流畅，请通过分片通道加载", formatSharedFileSize(previewFile.sizeBytes)),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    textAlign = TextAlign.Center,
-                                )
-
-                                if (isTransferring) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth(0.82f),
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        LinearProgressIndicator(
-                                            progress = { progress },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(6.dp)
-                                                .clip(CircleShape),
-                                        )
-                                        Text(
-                                            if (receivedBytes > 0L && totalBytes > 0L) {
-                                                L10n.tr(
-                                                    "正在分片加载 {0} / {1}",
-                                                    formatSharedFileSize(receivedBytes),
-                                                    formatSharedFileSize(totalBytes),
-                                                )
-                                            } else {
-                                                L10n.tr("正在准备分片传输…")
-                                            },
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (downloadTask != null) {
-                                        NeumorphTextButton(
-                                            text = L10n.tr("取消加载"),
-                                            dismissOnClick = false,
-                                            onClick = { onCancelDownload(downloadTask.taskId) },
-                                        )
-                                    }
-                                } else {
-                                    if (downloadTask?.status == "failed") {
-                                        Text(
-                                            downloadTask.error ?: L10n.tr("分片加载未完成，点击重试"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.error,
-                                            textAlign = TextAlign.Center,
-                                        )
-                                    }
-                                    if (fullHostPath.isNotBlank()) {
-                                        NeumorphTextButton(
-                                            text = if (previewFile.previewKind in setOf("image", "pdf", "text", "html")) {
-                                                L10n.tr("分片加载预览")
-                                            } else {
-                                                L10n.tr("下载到手机")
-                                            },
-                                            filled = true,
-                                            dismissOnClick = false,
-                                            onClick = {
-                                                if (onDownloadFile(fullHostPath) && previewFile.previewKind == "none") {
-                                                    showToast(L10n.tr("已加入下载队列"))
-                                                }
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } else if (previewFile.previewKind == "image" && effectiveBytes != null) {
-                        val decodedBitmap = remember(effectiveBytes) {
-                            downsampleSharedWorkspaceThumbnail(effectiveBytes, 2048)
-                                ?: BitmapFactory.decodeByteArray(effectiveBytes, 0, effectiveBytes.size)?.asImageBitmap()
-                        }
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                shape = RemoteUi.CardShape,
-                                style = NeumorphStyle.Pressed,
-                                shadowScale = 0.65f,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(10.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .pointerInput(previewFile.path) {
-                                            detectTapGestures(
-                                                onTap = {
-                                                    if (imageScale > 1.05f) {
-                                                        imageScale = 1f
-                                                        imageOffset = Offset.Zero
-                                                    } else {
-                                                        imageScale = 1.75f
-                                                    }
-                                                },
-                                            )
-                                        }
-                                        .pointerInput(previewFile.path) {
-                                            detectTransformGestures { _, pan, zoom, _ ->
-                                                val nextScale = (imageScale * zoom).coerceIn(1f, 4f)
-                                                imageScale = nextScale
-                                                imageOffset = if (nextScale <= 1.02f) Offset.Zero else imageOffset + pan
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (decodedBitmap != null) {
-                                        Image(
-                                            bitmap = decodedBitmap,
-                                            contentDescription = previewFile.name,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .graphicsLayer(
-                                                    scaleX = imageScale,
-                                                    scaleY = imageScale,
-                                                    translationX = imageOffset.x,
-                                                    translationY = imageOffset.y,
-                                                ),
-                                        )
-                                    } else {
-                                        Text(
-                                            L10n.tr("图片解码失败"),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-
-                                    NeumorphSurface(
-                                        modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(6.dp),
-                                        shape = CircleShape,
-                                        shadowScale = 0.4f,
-                                        onClick = {
-                                            if (imageScale > 1.05f) {
-                                                imageScale = 1f
-                                                imageOffset = Offset.Zero
-                                            } else {
-                                                imageScale = 1.75f
-                                            }
-                                        },
-                                    ) {
-                                        Text(
-                                            text = if (imageScale > 1.05f) "1x" else "1.75x",
-                                            style = MaterialTheme.typography.labelSmall.copy(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.SemiBold,
-                                                fontFeatureSettings = "tnum",
-                                            ),
-                                            color = if (imageScale > 1.05f) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (currentIdx >= 0 && siblingImages.size > 1) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    NeumorphTextButton(
-                                        text = L10n.tr("上一张"),
-                                        enabled = currentIdx > 0,
-                                        dismissOnClick = false,
-                                        onClick = {
-                                            imageScale = 1f
-                                            imageOffset = Offset.Zero
-                                            onOpenFile(siblingImages[currentIdx - 1].path)
-                                        },
-                                    )
-                                    Text(
-                                        "${currentIdx + 1} / ${siblingImages.size}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontFeatureSettings = "tnum",
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    NeumorphTextButton(
-                                        text = L10n.tr("下一张"),
-                                        enabled = currentIdx < siblingImages.size - 1,
-                                        dismissOnClick = false,
-                                        onClick = {
-                                            imageScale = 1f
-                                            imageOffset = Offset.Zero
-                                            onOpenFile(siblingImages[currentIdx + 1].path)
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                    } else if (previewFile.previewKind == "pdf" && effectiveBytes != null) {
-                        SharedWorkspacePdfPreview(
-                            bytes = effectiveBytes,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else if (previewFile.encoding == "utf8" || (previewFile.previewKind in setOf("text", "html") && effectiveBytes != null)) {
-                        val displayText = remember(previewFile.content, effectiveBytes) {
-                            if (downloadedPreviewBytes != null) {
-                                runCatching { String(downloadedPreviewBytes!!, Charsets.UTF_8) }.getOrDefault(previewFile.content)
-                            } else previewFile.content
-                        }
-                        Column(
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (previewFile.truncated && downloadedPreviewBytes == null) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    Text(
-                                        L10n.tr("文件较大，当前仅展示首尾片段"),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    if (fullHostPath.isNotBlank()) {
-                                        Text(
-                                            L10n.tr("下载完整文件"),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = accent,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable {
-                                                    if (onDownloadFile(fullHostPath)) {
-                                                        showToast(L10n.tr("已加入下载队列"))
-                                                    }
-                                                }
-                                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                                        )
-                                    }
-                                }
-                            }
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxWidth(),
-                                shape = RemoteUi.CardShape,
-                                style = NeumorphStyle.Pressed,
-                                shadowScale = 0.65f,
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(14.dp),
-                                ) {
-                                    if (previewFile.isMarkdown && markdownRendered) {
-                                        MarkdownText(
-                                            markdown = displayText,
-                                            downloadFile = {},
-                                        )
-                                    } else {
-                                        SelectionContainer {
-                                            Text(
-                                                text = displayText,
-                                                style = MaterialTheme.typography.bodySmall.copy(
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 19.sp,
-                                                    fontFeatureSettings = "tnum",
-                                                ),
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                L10n.tr("暂不支持直接预览此文件类型"),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-
-                // Bottom Lightweight Quick-Chat Dock ("围绕此文件提问")
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                ) {
-                    if (quickAskExpanded) {
-                        NeumorphSurface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RemoteUi.CardShape,
-                            shadowScale = 0.65f,
-                            contentPadding = 14.dp,
-                            contentInset = 2.dp,
-                        ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        "@${previewFile.name}",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = accent,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        L10n.tr("收起"),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { quickAskExpanded = false }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    quickPrompts.forEach { (label, prompt) ->
-                                        NeumorphSurface(
-                                            shape = CircleShape,
-                                            shadowScale = 0.4f,
-                                            onClick = { quickAskText = prompt },
-                                        ) {
-                                            Text(
-                                                label,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    NeumorphTextField(
-                                        value = quickAskText,
-                                        onValueChange = { quickAskText = it },
-                                        placeholder = {
-                                            Text(
-                                                L10n.tr("直接发给 {0}，无需切回聊天", agentDisplayTitle),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                        singleLine = false,
-                                        maxLines = 4,
-                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                        keyboardActions = KeyboardActions(onSend = { submitQuickQuestion() }),
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    NeumorphIconButton(
-                                        onClick = ::submitQuickQuestion,
-                                        icon = OrbisSymbols.ArrowUpward,
-                                        contentDescription = L10n.tr("发送"),
-                                        tint = accent,
-                                        enabled = quickAskText.isNotBlank(),
-                                        compact = true,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            NeumorphSurface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp),
-                                shape = RemoteUi.ControlShape,
-                                style = NeumorphStyle.Pressed,
-                                shadowScale = 0.5f,
-                                onClick = { quickAskExpanded = true },
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        "@",
-                                        style = MaterialTheme.typography.labelLarge.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                        color = accent,
-                                    )
-                                    Text(
-                                        L10n.tr("围绕此文件提问"),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-
-                            NeumorphTextButton(
-                                text = L10n.tr("引用"),
-                                dismissOnClick = false,
-                                onClick = {
-                                    onInsertReference(previewFile.path)
-                                    showToast(L10n.tr("已引用 {0}", previewFile.name))
-                                },
-                            )
-
-                            if (!isDockedSplit) {
-                                NeumorphTextButton(
-                                    text = L10n.tr("回对话"),
-                                    filled = true,
-                                    dismissOnClick = false,
-                                    onClick = closeAction,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+                },
+                onDownloadFile = onDownloadFile,
+                onCancelDownload = onCancelDownload,
+                onInsertReference = onInsertReference,
+                onQuickAsk = onQuickAsk,
+                showToast = ::showToast,
+                closeAction = closeAction,
+                liveChatStatusBanner = { LiveChatStatusBanner() },
+            )
         } else {
             // Browser View
             Column(
@@ -1895,7 +1239,7 @@ fun SharedWorkspaceSheetContent(
                     NeumorphIconButton(
                         onClick = {
                             if (pathJumpEditing) {
-                                pathJumpEditing = false
+                                closePathJump()
                             } else {
                                 pathJumpDraft = if (currentPath == SHARED_WORKSPACE_DRIVES_PATH) "" else currentPath
                                 pathJumpEditing = true
@@ -1968,6 +1312,7 @@ fun SharedWorkspaceSheetContent(
                     ) {
                         NeumorphTextField(
                             value = pathJumpDraft,
+                            enabled = pathJumpEditing,
                             onValueChange = { pathJumpDraft = it },
                             placeholder = { Text(L10n.tr("输入电脑目录路径")) },
                             singleLine = true,
@@ -1984,7 +1329,7 @@ fun SharedWorkspaceSheetContent(
                         NeumorphTextButton(
                             text = L10n.tr("取消"),
                             dismissOnClick = false,
-                            onClick = { pathJumpEditing = false },
+                            onClick = ::closePathJump,
                         )
                     }
                 }
@@ -1993,7 +1338,7 @@ fun SharedWorkspaceSheetContent(
                 if (quickPills.isNotEmpty()) {
                     LazyRow(
                         state = quickPillsListState,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("sw-shortcuts"),
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -2038,6 +1383,7 @@ fun SharedWorkspaceSheetContent(
                                 shadowScale = 0.45f,
                                 onClick = {
                                     onClearHighlight()
+                                    focusManager.clearFocus()
                                     onListDirectory(pill.path)
                                 },
                                 onLongClick = if (pill.isFavorite) {
@@ -2185,6 +1531,7 @@ fun SharedWorkspaceSheetContent(
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .testTag("sw-search")
                             .padding(horizontal = 16.dp),
                     )
                 }
@@ -2211,6 +1558,7 @@ fun SharedWorkspaceSheetContent(
                             filled = true,
                             dismissOnClick = false,
                             onClick = {
+                                focusManager.clearFocus()
                                 val trimmed = renameDraft.trim()
                                 if (trimmed.isNotEmpty()) {
                                     onRenameEntry(activeRenameTarget, trimmed)
@@ -2221,7 +1569,7 @@ fun SharedWorkspaceSheetContent(
                         NeumorphTextButton(
                             text = L10n.tr("取消"),
                             dismissOnClick = false,
-                            onClick = { renamingPath = null },
+                            onClick = { focusManager.clearFocus(); renamingPath = null },
                         )
                     }
                 }
@@ -2319,9 +1667,6 @@ fun SharedWorkspaceSheetContent(
                                                         onListDirectory(entry.path)
                                                     } else {
                                                         if (!isDockedSplit) onToggleFullScreen(true)
-                                                        imageScale = 1f
-                                                        imageOffset = Offset.Zero
-                                                        markdownRendered = true
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
@@ -2370,9 +1715,6 @@ fun SharedWorkspaceSheetContent(
                                                         onListDirectory(entry.path)
                                                     } else {
                                                         if (!isDockedSplit) onToggleFullScreen(true)
-                                                        imageScale = 1f
-                                                        imageOffset = Offset.Zero
-                                                        markdownRendered = true
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
@@ -2429,6 +1771,727 @@ fun SharedWorkspaceSheetContent(
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 )
+            }
+        }
+    }
+}
+
+private fun workspaceQuickPills(
+    sessionCwd: String,
+    sessionCwds: List<String>,
+    roots: List<SharedWorkspaceRootUi>,
+    favoritePaths: Collection<String>,
+): List<WorkspaceQuickPill> {
+    val list = ArrayList<WorkspaceQuickPill>()
+    val seen = HashSet<String>()
+    val cleanedCwds = sessionCwds.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleanedCwds.isNotEmpty()) {
+        cleanedCwds.forEachIndexed { idx, dir ->
+            if (seen.add(dir)) {
+                list.add(
+                    WorkspaceQuickPill(
+                        id = "bot-dir-$idx",
+                        title = sharedWorkspaceFolderDisplayName(dir),
+                        icon = OrbisSymbols.FolderFill,
+                        path = dir,
+                    ),
+                )
+            }
+        }
+    } else {
+        val trimmedCwd = sessionCwd.trim()
+        if (trimmedCwd.isNotEmpty()) {
+            seen.add(trimmedCwd)
+            list.add(
+                WorkspaceQuickPill(
+                    id = "session-cwd",
+                    title = L10n.tr("当前会话"),
+                    icon = OrbisSymbols.Terminal,
+                    path = trimmedCwd,
+                ),
+            )
+        }
+    }
+    for (fav in favoritePaths) {
+        if (!seen.add(fav)) continue
+        list.add(
+            WorkspaceQuickPill(
+                id = "fav:$fav",
+                title = sharedWorkspaceFolderDisplayName(fav),
+                icon = Icons.Rounded.Star,
+                path = fav,
+                isFavorite = true,
+            ),
+        )
+    }
+    for (root in roots) {
+        if (!seen.add(root.path)) continue
+        list.add(
+            WorkspaceQuickPill(
+                id = root.id,
+                title = L10n.tr(root.name),
+                icon = quickRootIcon(root.kind),
+                path = root.path,
+            ),
+        )
+    }
+    return list
+}
+
+// Keep preview rendering separate from the browser: inlining both into a single Compose
+// method produced DEX rejected by ART when opening even an empty workspace on API 35.
+@Composable
+private fun SharedWorkspaceFilePreview(
+    previewFile: SharedWorkspaceFileContentUi,
+    entries: List<SharedWorkspaceEntryUi>,
+    hostId: String?,
+    downloads: Map<String, ArtifactDownload>,
+    previewLoading: Boolean,
+    agentDisplayTitle: String,
+    isDockedSplit: Boolean,
+    quickAskDraft: MutableState<String>,
+    onClosePreview: () -> Unit,
+    onOpenFile: (String) -> Unit,
+    onSaveImage: (ByteArray) -> Unit,
+    onDownloadFile: (String) -> Boolean,
+    onCancelDownload: (String) -> Unit,
+    onInsertReference: (String) -> Unit,
+    onQuickAsk: (String) -> Unit,
+    showToast: (String) -> Unit,
+    closeAction: () -> Unit,
+    liveChatStatusBanner: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val accent = MaterialTheme.colorScheme.primary
+    var quickAskText by quickAskDraft
+    var quickAskExpanded by remember { mutableStateOf(false) }
+    var imageScale by remember(previewFile.path) { mutableFloatStateOf(1f) }
+    var imageOffset by remember(previewFile.path) { mutableStateOf(Offset.Zero) }
+    var markdownRendered by remember(previewFile.path) { mutableStateOf(true) }
+    val siblingImages = remember(entries) { entries.filter { !it.isDirectory && it.previewKind == "image" } }
+    val currentIdx = siblingImages.indexOfFirst { it.path == previewFile.path }
+    val relTime = formatSharedWorkspaceRelativeTime(previewFile.modifiedAtMs)
+    val metaLine = if (relTime.isEmpty()) formatSharedFileSize(previewFile.sizeBytes)
+    else "${formatSharedFileSize(previewFile.sizeBytes)}  $relTime"
+
+    val fullHostPath = previewFile.path
+    val downloadTask = remember(downloads, hostId, fullHostPath) {
+        if (hostId != null && fullHostPath.isNotBlank()) {
+            downloads[fileDownloadTaskId(hostId, fullHostPath)]
+        } else null
+    }
+
+    var downloadedPreviewBytes by remember(previewFile.path, downloadTask?.savedLocation) {
+        mutableStateOf<ByteArray?>(null)
+    }
+
+    LaunchedEffect(previewFile.tooLarge, downloadTask?.status, downloadTask?.savedLocation) {
+        if (previewFile.tooLarge && downloadTask?.status == "completed" && !downloadTask.savedLocation.isNullOrBlank()) {
+            downloadedPreviewBytes = readSavedLocationBytes(context, downloadTask.savedLocation)
+        }
+    }
+
+    val effectiveBytes = remember(previewFile.content, previewFile.sha256, downloadedPreviewBytes) {
+        downloadedPreviewBytes ?: previewFile.decodedBytes()
+    }
+
+    val quickPrompts = remember(previewFile.previewKind) {
+        if (previewFile.previewKind == "image") {
+            listOf(
+                L10n.tr("检查圆角与阴影") to L10n.tr("检查这张图的圆角、留白与阴影细节是否符合设计规范"),
+                L10n.tr("生成深色版对比") to L10n.tr("基于这张图的效果生成对应的深色模式版本"),
+                L10n.tr("总结画面要点") to L10n.tr("总结这张图片展示的核心界面结构与要点"),
+            )
+        } else {
+            listOf(
+                L10n.tr("总结核心改动") to L10n.tr("总结这份文件的核心职责与近期改动"),
+                L10n.tr("检查边界问题") to L10n.tr("检查这份文件是否存在边界条件或并发隐患"),
+                L10n.tr("解释实现逻辑") to L10n.tr("简明解释这份文件的关键实现逻辑"),
+            )
+        }
+    }
+
+    fun submitQuickQuestion() {
+        val trimmed = quickAskText.trim()
+        if (trimmed.isEmpty()) return
+        val mention = computerPathReferenceText(fullHostPath)
+        onQuickAsk("$mention $trimmed")
+        quickAskText = ""
+        quickAskExpanded = false
+        showToast(L10n.tr("已发给 {0}，可继续浏览文件", agentDisplayTitle))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Preview Top Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = if (isDockedSplit) 8.dp else 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            NeumorphIconButton(
+                onClick = onClosePreview,
+                icon = OrbisSymbols.ArrowBack,
+                contentDescription = L10n.tr("返回目录"),
+                compact = true,
+            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    previewFile.name,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    metaLine,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+
+            if (previewFile.isMarkdown && (previewFile.encoding == "utf8" || effectiveBytes != null)) {
+                NeumorphIconButton(
+                    onClick = { markdownRendered = !markdownRendered },
+                    icon = if (markdownRendered) Icons.Rounded.Code else OrbisSymbols.Description,
+                    contentDescription = if (markdownRendered) L10n.tr("查看源码") else L10n.tr("渲染预览"),
+                    tint = accent,
+                    compact = true,
+                )
+            }
+
+            if (previewFile.previewKind == "image" && effectiveBytes != null) {
+                NeumorphIconButton(
+                    onClick = { onSaveImage(effectiveBytes) },
+                    icon = OrbisSymbols.Download,
+                    contentDescription = L10n.tr("保存到相册"),
+                    tint = accent,
+                    compact = true,
+                )
+            } else if (previewFile.encoding == "utf8") {
+                if (previewFile.truncated && fullHostPath.isNotBlank()) {
+                    NeumorphIconButton(
+                        onClick = {
+                            if (onDownloadFile(fullHostPath)) {
+                                showToast(L10n.tr("已加入下载队列"))
+                            }
+                        },
+                        icon = OrbisSymbols.Download,
+                        contentDescription = L10n.tr("下载完整文件"),
+                        tint = accent,
+                        compact = true,
+                    )
+                }
+                CopyIconButton(
+                    label = L10n.tr("复制"),
+                    size = 36.dp,
+                    identity = previewFile.path,
+                ) {
+                    previewFile.content
+                }
+            }
+        }
+
+        liveChatStatusBanner()
+
+        // Main Preview Stage
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+        ) {
+            if (previewLoading) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                }
+            } else if (previewFile.tooLarge && effectiveBytes == null) {
+                val isTransferring = downloadTask?.status in setOf("queued", "downloading")
+                val totalBytes = downloadTask?.artifact?.size?.takeIf { it > 0L } ?: previewFile.sizeBytes
+                val receivedBytes = downloadTask?.receivedBytes ?: 0L
+                val progress = if (totalBytes > 0L) (receivedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+
+                NeumorphSurface(
+                    modifier = Modifier.fillMaxSize(),
+                    shape = RemoteUi.CardShape,
+                    style = NeumorphStyle.Pressed,
+                    shadowScale = 0.65f,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+                    ) {
+                        Icon(
+                            when (previewFile.previewKind) {
+                                "image" -> Icons.Rounded.Image
+                                "pdf" -> Icons.Rounded.PictureAsPdf
+                                "text", "html" -> Icons.Rounded.Code
+                                else -> Icons.Rounded.InsertDriveFile
+                            },
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            L10n.tr("文件较大（{0}），为保持对话流畅，请通过分片通道加载", formatSharedFileSize(previewFile.sizeBytes)),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
+
+                        if (isTransferring) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(0.82f),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape),
+                                )
+                                Text(
+                                    if (receivedBytes > 0L && totalBytes > 0L) {
+                                        L10n.tr(
+                                            "正在分片加载 {0} / {1}",
+                                            formatSharedFileSize(receivedBytes),
+                                            formatSharedFileSize(totalBytes),
+                                        )
+                                    } else {
+                                        L10n.tr("正在准备分片传输…")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (downloadTask != null) {
+                                NeumorphTextButton(
+                                    text = L10n.tr("取消加载"),
+                                    dismissOnClick = false,
+                                    onClick = { onCancelDownload(downloadTask.taskId) },
+                                )
+                            }
+                        } else {
+                            if (downloadTask?.status == "failed") {
+                                Text(
+                                    downloadTask.error ?: L10n.tr("分片加载未完成，点击重试"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                            if (fullHostPath.isNotBlank()) {
+                                NeumorphTextButton(
+                                    text = if (previewFile.previewKind in setOf("image", "pdf", "text", "html")) {
+                                        L10n.tr("分片加载预览")
+                                    } else {
+                                        L10n.tr("下载到手机")
+                                    },
+                                    filled = true,
+                                    dismissOnClick = false,
+                                    onClick = {
+                                        if (onDownloadFile(fullHostPath) && previewFile.previewKind == "none") {
+                                            showToast(L10n.tr("已加入下载队列"))
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (previewFile.previewKind == "image" && effectiveBytes != null) {
+                val decodedBitmap = remember(effectiveBytes) {
+                    downsampleSharedWorkspaceThumbnail(effectiveBytes, 2048)
+                        ?: BitmapFactory.decodeByteArray(effectiveBytes, 0, effectiveBytes.size)?.asImageBitmap()
+                }
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        shape = RemoteUi.CardShape,
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.65f,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .pointerInput(previewFile.path) {
+                                    detectTapGestures(
+                                        onTap = {
+                                            if (imageScale > 1.05f) {
+                                                imageScale = 1f
+                                                imageOffset = Offset.Zero
+                                            } else {
+                                                imageScale = 1.75f
+                                            }
+                                        },
+                                    )
+                                }
+                                .pointerInput(previewFile.path) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        val nextScale = (imageScale * zoom).coerceIn(1f, 4f)
+                                        imageScale = nextScale
+                                        imageOffset = if (nextScale <= 1.02f) Offset.Zero else imageOffset + pan
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (decodedBitmap != null) {
+                                Image(
+                                    bitmap = decodedBitmap,
+                                    contentDescription = previewFile.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(
+                                            scaleX = imageScale,
+                                            scaleY = imageScale,
+                                            translationX = imageOffset.x,
+                                            translationY = imageOffset.y,
+                                        ),
+                                )
+                            } else {
+                                Text(
+                                    L10n.tr("图片解码失败"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(6.dp),
+                                shape = CircleShape,
+                                shadowScale = 0.4f,
+                                onClick = {
+                                    if (imageScale > 1.05f) {
+                                        imageScale = 1f
+                                        imageOffset = Offset.Zero
+                                    } else {
+                                        imageScale = 1.75f
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    text = if (imageScale > 1.05f) "1x" else "1.75x",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = if (imageScale > 1.05f) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    if (currentIdx >= 0 && siblingImages.size > 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            NeumorphTextButton(
+                                text = L10n.tr("上一张"),
+                                enabled = currentIdx > 0,
+                                dismissOnClick = false,
+                                onClick = {
+                                    imageScale = 1f
+                                    imageOffset = Offset.Zero
+                                    onOpenFile(siblingImages[currentIdx - 1].path)
+                                },
+                            )
+                            Text(
+                                "${currentIdx + 1} / ${siblingImages.size}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            NeumorphTextButton(
+                                text = L10n.tr("下一张"),
+                                enabled = currentIdx < siblingImages.size - 1,
+                                dismissOnClick = false,
+                                onClick = {
+                                    imageScale = 1f
+                                    imageOffset = Offset.Zero
+                                    onOpenFile(siblingImages[currentIdx + 1].path)
+                                },
+                            )
+                        }
+                    }
+                }
+            } else if (previewFile.previewKind == "pdf" && effectiveBytes != null) {
+                SharedWorkspacePdfPreview(
+                    bytes = effectiveBytes,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (previewFile.encoding == "utf8" || (previewFile.previewKind in setOf("text", "html") && effectiveBytes != null)) {
+                val displayText = remember(previewFile.content, effectiveBytes) {
+                    if (downloadedPreviewBytes != null) {
+                        runCatching { String(downloadedPreviewBytes!!, Charsets.UTF_8) }.getOrDefault(previewFile.content)
+                    } else previewFile.content
+                }
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (previewFile.truncated && downloadedPreviewBytes == null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                L10n.tr("文件较大，当前仅展示首尾片段"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (fullHostPath.isNotBlank()) {
+                                Text(
+                                    L10n.tr("下载完整文件"),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = accent,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            if (onDownloadFile(fullHostPath)) {
+                                                showToast(L10n.tr("已加入下载队列"))
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        shape = RemoteUi.CardShape,
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.65f,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp),
+                        ) {
+                            if (previewFile.isMarkdown && markdownRendered) {
+                                MarkdownText(
+                                    markdown = displayText,
+                                    downloadFile = {},
+                                )
+                            } else {
+                                SelectionContainer {
+                                    Text(
+                                        text = displayText,
+                                        style = MaterialTheme.typography.bodySmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            lineHeight = 19.sp,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        L10n.tr("暂不支持直接预览此文件类型"),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        // Bottom Lightweight Quick-Chat Dock ("围绕此文件提问")
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+        ) {
+            if (quickAskExpanded) {
+                NeumorphSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RemoteUi.CardShape,
+                    shadowScale = 0.65f,
+                    contentPadding = 14.dp,
+                    contentInset = 2.dp,
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "@${previewFile.name}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                L10n.tr("收起"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { quickAskExpanded = false }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            quickPrompts.forEach { (label, prompt) ->
+                                NeumorphSurface(
+                                    shape = CircleShape,
+                                    shadowScale = 0.4f,
+                                    onClick = { quickAskText = prompt },
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            NeumorphTextField(
+                                value = quickAskText,
+                                onValueChange = { quickAskText = it },
+                                placeholder = {
+                                    Text(
+                                        L10n.tr("直接发给 {0}，无需切回聊天", agentDisplayTitle),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                singleLine = false,
+                                maxLines = 4,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { submitQuickQuestion() }),
+                                modifier = Modifier.weight(1f),
+                            )
+                            NeumorphIconButton(
+                                onClick = ::submitQuickQuestion,
+                                icon = OrbisSymbols.ArrowUpward,
+                                contentDescription = L10n.tr("发送"),
+                                tint = accent,
+                                enabled = quickAskText.isNotBlank(),
+                                compact = true,
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp),
+                        shape = RemoteUi.ControlShape,
+                        style = NeumorphStyle.Pressed,
+                        shadowScale = 0.5f,
+                        onClick = { quickAskExpanded = true },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                "@",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = accent,
+                            )
+                            Text(
+                                L10n.tr("围绕此文件提问"),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    NeumorphTextButton(
+                        text = L10n.tr("引用"),
+                        dismissOnClick = false,
+                        onClick = {
+                            onInsertReference(previewFile.path)
+                            showToast(L10n.tr("已引用 {0}", previewFile.name))
+                        },
+                    )
+
+                    if (!isDockedSplit) {
+                        NeumorphTextButton(
+                            text = L10n.tr("回对话"),
+                            filled = true,
+                            dismissOnClick = false,
+                            onClick = closeAction,
+                        )
+                    }
+                }
             }
         }
     }
