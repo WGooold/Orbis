@@ -60,6 +60,7 @@ internal interface SharedWorkspaceTestHarness {
     fun onRenameEntry(path: String, newName: String) {}
     fun onClearHighlight() {}
     fun onClearPreview() {}
+    fun onDownloadFile(path: String): Boolean = false
     fun onSendMessage(text: String): String? = null
 }
 
@@ -684,7 +685,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun downloadArtifact(artifact: RemoteArtifact): Boolean = active()?.downloadArtifact(artifact) == true
 
     fun downloadFile(path: String, fromSharedWorkspace: Boolean = false): Boolean =
-        active()?.downloadFile(path, fromSharedWorkspace) == true
+        sharedWorkspaceTestHarness?.takeIf { fromSharedWorkspace }?.onDownloadFile(path)
+            ?: (active()?.downloadFile(path, fromSharedWorkspace) == true)
 
     fun cancelDownload(taskId: String) = active()?.cancelDownload(taskId)
 

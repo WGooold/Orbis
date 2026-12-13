@@ -448,6 +448,39 @@ func formatSharedWorkspaceRelativeTime(_ modifiedAtMs: Int64, now: Date = Date()
     return sessionTimeTitle(modifiedAtMs, now: now)
 }
 
+enum SharedWorkspaceDownloadTriggerResult: Equatable {
+    case queued
+    case alreadyInProgress
+    case unavailable(String)
+}
+
+@MainActor
+func triggerSharedWorkspaceEntryDownload(
+    entry: SharedWorkspaceEntryUi,
+    transfers: FileTransfers
+) -> SharedWorkspaceDownloadTriggerResult {
+    let path = entry.path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !entry.isDirectory, !path.isEmpty else {
+        return .unavailable(L10n.tr("连接电脑后可下载文件。"))
+    }
+    if let existing = transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == path }) {
+        if ["queued", "downloading", "verifying"].contains(existing.status) {
+            return .alreadyInProgress
+        }
+        if ["failed", "paused", "cancelled"].contains(existing.status) {
+            guard transfers.isConnected else {
+                return .unavailable(L10n.tr("连接电脑后可下载文件。"))
+            }
+            transfers.restart(existing.id)
+            return .queued
+        }
+    }
+    if transfers.download(path: path, displayName: entry.name) {
+        return .queued
+    }
+    return .unavailable(transfers.error ?? L10n.tr("连接电脑后可下载文件。"))
+}
+
 #if canImport(UIKit)
 private struct SharedWorkspacePDFView: UIViewRepresentable {
     let data: Data
@@ -1311,6 +1344,12 @@ struct SharedWorkspaceSheetView: View {
             } label: {
                 Label(L10n.tr("直接预览"), systemImage: "eye")
             }
+            Button {
+                downloadEntry(entry)
+            } label: {
+                Label(L10n.tr("下载到手机"), systemImage: "arrow.down.to.line")
+            }
+            .accessibilityIdentifier("workspace-download-entry")
         } else {
             botFolderAction(path: entry.path)
             let pinned = favoritePaths.contains(entry.path)
@@ -1334,6 +1373,17 @@ struct SharedWorkspaceSheetView: View {
             } label: {
                 Label(L10n.tr("重命名"), systemImage: "pencil")
             }
+        }
+    }
+
+    private func downloadEntry(_ entry: SharedWorkspaceEntryUi) {
+        switch triggerSharedWorkspaceEntryDownload(entry: entry, transfers: transfers) {
+        case .queued:
+            showTransientFeedback(L10n.tr("已加入下载队列"))
+        case .alreadyInProgress:
+            showTransientFeedback(L10n.tr("正在下载"))
+        case .unavailable(let message):
+            showTransientFeedback(message)
         }
     }
 

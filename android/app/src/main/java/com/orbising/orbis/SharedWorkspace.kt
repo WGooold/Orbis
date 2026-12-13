@@ -573,6 +573,31 @@ fun formatSharedWorkspaceRelativeTime(modifiedAtMs: Long, nowMs: Long = System.c
     }
 }
 
+internal enum class SharedWorkspaceDownloadTriggerResult {
+    Queued,
+    AlreadyInProgress,
+    Unavailable,
+}
+
+internal fun triggerSharedWorkspaceEntryDownload(
+    entry: SharedWorkspaceEntryUi,
+    hostId: String?,
+    downloads: Map<String, ArtifactDownload>,
+    onDownloadFile: (String) -> Boolean,
+): SharedWorkspaceDownloadTriggerResult {
+    val path = entry.path.trim()
+    if (entry.isDirectory || path.isEmpty()) return SharedWorkspaceDownloadTriggerResult.Unavailable
+    val existing = if (hostId != null) downloads[fileDownloadTaskId(hostId, path)] else null
+    if (existing != null && existing.commandId != null && existing.status in setOf("queued", "downloading")) {
+        return SharedWorkspaceDownloadTriggerResult.AlreadyInProgress
+    }
+    return if (onDownloadFile(path)) {
+        SharedWorkspaceDownloadTriggerResult.Queued
+    } else {
+        SharedWorkspaceDownloadTriggerResult.Unavailable
+    }
+}
+
 private suspend fun readSavedLocationBytes(
     context: Context,
     savedLocation: String,
@@ -855,6 +880,14 @@ fun SharedWorkspaceSheetContent(
         lastToastText = message
         feedbackToast = message
         toastNonce++
+    }
+
+    fun downloadEntry(entry: SharedWorkspaceEntryUi) {
+        when (triggerSharedWorkspaceEntryDownload(entry, hostId, downloads, onDownloadFile)) {
+            SharedWorkspaceDownloadTriggerResult.Queued -> showToast(L10n.tr("已加入下载队列"))
+            SharedWorkspaceDownloadTriggerResult.AlreadyInProgress -> showToast(L10n.tr("正在下载"))
+            SharedWorkspaceDownloadTriggerResult.Unavailable -> showToast(L10n.tr("连接电脑后可下载文件。"))
+        }
     }
 
     folderToAdd?.let { save ->
@@ -1670,6 +1703,7 @@ fun SharedWorkspaceSheetContent(
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
+                                                onDownload = { downloadEntry(entry) },
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
@@ -1718,6 +1752,7 @@ fun SharedWorkspaceSheetContent(
                                                         onOpenFile(entry.path)
                                                     }
                                                 },
+                                                onDownload = { downloadEntry(entry) },
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
@@ -2530,6 +2565,72 @@ private fun BotFolderMenuItem(target: BotFolderTarget?, path: String, onChoose: 
 }
 
 @Composable
+private fun SharedWorkspaceEntryMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    entry: SharedWorkspaceEntryUi,
+    canRename: Boolean,
+    isPinned: Boolean,
+    onTap: () -> Unit,
+    onDownload: () -> Unit,
+    botFolderTarget: BotFolderTarget?,
+    onChooseBotFolder: (BotFolderSave) -> Unit,
+    onToggleFavorite: () -> Unit,
+    onInsertReference: () -> Unit,
+    onStartRename: () -> Unit,
+) {
+    NeumorphMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+    ) {
+        if (!entry.isDirectory) {
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("直接预览")) },
+                onClick = {
+                    onDismissRequest()
+                    onTap()
+                },
+            )
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("下载到手机"), Modifier.testTag("workspace-download-entry")) },
+                onClick = {
+                    onDismissRequest()
+                    onDownload()
+                },
+            )
+        } else {
+            BotFolderMenuItem(botFolderTarget, entry.path) {
+                onDismissRequest()
+                onChooseBotFolder(it)
+            }
+            NeumorphMenuItem(
+                text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
+                onClick = {
+                    onDismissRequest()
+                    onToggleFavorite()
+                },
+            )
+        }
+        NeumorphMenuItem(
+            text = { Text(L10n.tr("引用到输入框")) },
+            onClick = {
+                onDismissRequest()
+                onInsertReference()
+            },
+        )
+        if (canRename) {
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("重命名")) },
+                onClick = {
+                    onDismissRequest()
+                    onStartRename()
+                },
+            )
+        }
+    }
+}
+
+@Composable
 private fun SharedWorkspaceGridCard(
     entry: SharedWorkspaceEntryUi,
     canRename: Boolean,
@@ -2538,6 +2639,7 @@ private fun SharedWorkspaceGridCard(
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    onDownload: () -> Unit,
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -2629,48 +2731,20 @@ private fun SharedWorkspaceGridCard(
             }
         }
 
-        NeumorphMenu(
+        SharedWorkspaceEntryMenu(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
-        ) {
-            if (!entry.isDirectory) {
-                NeumorphMenuItem(
-                    text = { Text(L10n.tr("直接预览")) },
-                    onClick = {
-                        menuOpen = false
-                        onTap()
-                    },
-                )
-            } else {
-                BotFolderMenuItem(botFolderTarget, entry.path) {
-                    menuOpen = false
-                    onChooseBotFolder(it)
-                }
-                NeumorphMenuItem(
-                    text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
-                    onClick = {
-                        menuOpen = false
-                        onToggleFavorite()
-                    },
-                )
-            }
-            NeumorphMenuItem(
-                text = { Text(L10n.tr("引用到输入框")) },
-                onClick = {
-                    menuOpen = false
-                    onInsertReference()
-                },
-            )
-            if (canRename) {
-                NeumorphMenuItem(
-                    text = { Text(L10n.tr("重命名")) },
-                    onClick = {
-                        menuOpen = false
-                        onStartRename()
-                    },
-                )
-            }
-        }
+            entry = entry,
+            canRename = canRename,
+            isPinned = isPinned,
+            onTap = onTap,
+            onDownload = onDownload,
+            botFolderTarget = botFolderTarget,
+            onChooseBotFolder = onChooseBotFolder,
+            onToggleFavorite = onToggleFavorite,
+            onInsertReference = onInsertReference,
+            onStartRename = onStartRename,
+        )
     }
 }
 
@@ -2683,6 +2757,7 @@ private fun SharedWorkspaceListRow(
     highlighted: Boolean,
     accent: Color,
     onTap: () -> Unit,
+    onDownload: () -> Unit,
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -2797,47 +2872,19 @@ private fun SharedWorkspaceListRow(
             }
         }
 
-        NeumorphMenu(
+        SharedWorkspaceEntryMenu(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
-        ) {
-            if (!entry.isDirectory) {
-                NeumorphMenuItem(
-                    text = { Text(L10n.tr("直接预览")) },
-                    onClick = {
-                        menuOpen = false
-                        onTap()
-                    },
-                )
-            } else {
-                BotFolderMenuItem(botFolderTarget, entry.path) {
-                    menuOpen = false
-                    onChooseBotFolder(it)
-                }
-                NeumorphMenuItem(
-                    text = { Text(if (isPinned) L10n.tr("取消常用目录") else L10n.tr("收藏当前目录")) },
-                    onClick = {
-                        menuOpen = false
-                        onToggleFavorite()
-                    },
-                )
-            }
-            NeumorphMenuItem(
-                text = { Text(L10n.tr("引用到输入框")) },
-                onClick = {
-                    menuOpen = false
-                    onInsertReference()
-                },
-            )
-            if (canRename) {
-                NeumorphMenuItem(
-                    text = { Text(L10n.tr("重命名")) },
-                    onClick = {
-                        menuOpen = false
-                        onStartRename()
-                    },
-                )
-            }
-        }
+            entry = entry,
+            canRename = canRename,
+            isPinned = isPinned,
+            onTap = onTap,
+            onDownload = onDownload,
+            botFolderTarget = botFolderTarget,
+            onChooseBotFolder = onChooseBotFolder,
+            onToggleFavorite = onToggleFavorite,
+            onInsertReference = onInsertReference,
+            onStartRename = onStartRename,
+        )
     }
 }

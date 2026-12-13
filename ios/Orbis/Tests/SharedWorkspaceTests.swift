@@ -97,4 +97,98 @@ struct SharedWorkspaceTests {
         #expect(renameMsg["path"] as? String == "/Users/demo/notes.md")
         #expect(renameMsg["newName"] as? String == "notes-final.md")
     }
+
+    @Test("Context-menu download queues files, deduplicates active tasks, restarts paused/failed tasks, and rejects folders or offline state")
+    @MainActor
+    func contextMenuDownloadLifecycle() async {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-sw-dl-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = HostPairing(
+            hostId: "host-1",
+            hostName: "电脑",
+            hostPub: "test-pub",
+            pskRoot: "test-root",
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "dev-1", credential: "cred-1"),
+            lan: []
+        )
+        let store = FileTransfers(root: root)
+        var sentPaths: [String] = []
+        store.send = { payload in
+            if let command = payload["command"] as? [String: Any],
+               command["type"] as? String == "file.download",
+               let path = command["path"] as? String {
+                sentPaths.append(path)
+            }
+            return true
+        }
+
+        let fileEntry = SharedWorkspaceEntryUi(
+            name: "report.pdf",
+            path: "/Projects/design/report.pdf",
+            kind: "file",
+            sizeBytes: 4096,
+            modifiedAtMs: 1_700_000_000_000,
+            mimeType: "application/pdf",
+            previewKind: "pdf",
+            itemCount: nil
+        )
+        let dirEntry = SharedWorkspaceEntryUi(
+            name: "design",
+            path: "/Projects/design",
+            kind: "directory",
+            sizeBytes: 0,
+            modifiedAtMs: 1_700_000_000_000,
+            mimeType: nil,
+            previewKind: "none",
+            itemCount: 3
+        )
+
+        // Offline cannot start download
+        store.setConnection(host, connected: false)
+        await store.waitForPendingIO()
+        if case .unavailable = triggerSharedWorkspaceEntryDownload(entry: fileEntry, transfers: store) {
+            // expected
+        } else {
+            Issue.record("Expected unavailable when disconnected")
+        }
+        #expect(store.currentTasks.isEmpty)
+
+        // Connected: directories are rejected, files queue once and deduplicate while active
+        store.setConnection(host, connected: true)
+        await store.waitForPendingIO()
+        if case .unavailable = triggerSharedWorkspaceEntryDownload(entry: dirEntry, transfers: store) {
+            // expected
+        } else {
+            Issue.record("Expected unavailable for directories")
+        }
+        #expect(store.currentTasks.isEmpty)
+
+        #expect(triggerSharedWorkspaceEntryDownload(entry: fileEntry, transfers: store) == .queued)
+        await store.waitForPendingIO()
+        #expect(store.currentTasks.count == 1)
+        #expect(store.currentTasks[0].sourcePath == fileEntry.path)
+        #expect(store.currentTasks[0].name == fileEntry.name)
+        #expect(sentPaths == [fileEntry.path])
+
+        // Second tap while queued/downloading must not spawn a duplicate transfer
+        #expect(triggerSharedWorkspaceEntryDownload(entry: fileEntry, transfers: store) == .alreadyInProgress)
+        #expect(store.currentTasks.count == 1)
+
+        // Disconnecting pauses the active task; retrying while offline stays unavailable, then online restarts the same task
+        store.setConnection(host, connected: false)
+        await store.waitForPendingIO()
+        #expect(store.currentTasks[0].status == "paused")
+        if case .unavailable = triggerSharedWorkspaceEntryDownload(entry: fileEntry, transfers: store) {
+            // expected
+        } else {
+            Issue.record("Expected unavailable when restarting a paused task offline")
+        }
+
+        store.setConnection(host, connected: true)
+        await store.waitForPendingIO()
+        #expect(triggerSharedWorkspaceEntryDownload(entry: fileEntry, transfers: store) == .queued)
+        await store.waitForPendingIO()
+        #expect(store.currentTasks.count == 1)
+        #expect(sentPaths == [fileEntry.path, fileEntry.path])
+    }
 }
