@@ -82,6 +82,18 @@ done
     return verified
 
 
+def stable_metadata(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    # CI-PERF-15: a fresh artifact download changes mtimes/owners but not its payload.
+    # Canonical headers keep the archive and its part hashes stable across runners.
+    if not info.isfile():
+        raise ValueError(f"Expected a regular Host artifact: {info.name}")
+    info.uid = info.gid = info.mtime = 0
+    info.uname = info.gname = ""
+    info.mode = 0o644
+    info.pax_headers.clear()
+    return info
+
+
 def build_incremental_archive(
     wanted: list[str],
     roots: list[Path],
@@ -108,11 +120,11 @@ def build_incremental_archive(
             digest = file_sha256(binary)
             if digest != fields[0]:
                 raise ValueError(f"Checksum mismatch for {name}")
-            archive.add(checksum, arcname=name + ".sha256")
+            archive.add(checksum, arcname=name + ".sha256", filter=stable_metadata)
             if remote_hashes.get(name) == digest:
                 reused_binaries.append(name)
             else:
-                archive.add(binary, arcname=name)
+                archive.add(binary, arcname=name, filter=stable_metadata)
                 included_binaries.append(name)
     return {
         "archive": str(archive_path),
@@ -171,49 +183,83 @@ def upload_archive(
         raise ValueError(f"Unexpected remote archive path: {remote_archive}")
     if not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
         raise ValueError("Invalid archive SHA-256")
+    if chunk_bytes <= 0:
+        raise ValueError("Expected a positive chunk size")
+    # The relay-deploy group owns one resume slot per release. It is
+    # never a live download directory. Only verified bytes are used, even on retry.
     remote_parts = f"{remote_archive}.parts"
+    ssh = ["ssh", *ssh_base(port, key_file), target]
+    setup = f"""
+set -euo pipefail
+umask 077
+parts={shlex.quote(remote_parts)}
+archive={shlex.quote(remote_archive)}
+if [[ ! -e "$parts" ]]; then mkdir -m 700 "$parts"; fi
+[[ -d "$parts" && ! -L "$parts" && -O "$parts" ]] || exit 1
+chmod 700 "$parts"
+if [[ -f "$archive" && ! -L "$archive" && -O "$archive" ]] &&
+   [[ $(sha256sum < "$archive") == {expected_sha256}* ]]; then
+  rm -rf "$parts"
+  echo verified-archive
+  exit 0
+fi
+cd "$parts"
+for part in part-*; do
+  [[ ! -L "$part" ]] || exit 1
+  [[ -f "$part" ]] || continue
+  sha256sum "$part"
+done
+"""
+    probe = run([*ssh, "bash -s"], input=setup, capture_output=True, text=True)
+    if probe.returncode != 0:
+        raise RuntimeError(f"Cannot prepare remote upload staging: {probe.stderr.strip()}")
+    if probe.stdout.strip() == "verified-archive":
+        print("Reusing the complete SHA-256 verified Host archive; no transfer needed")
+        return 0
+    remote_hashes = {}
+    for line in probe.stdout.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  (part-[0-9]{4,})", line)
+        if match:
+            remote_hashes[match[2]] = match[1]
+
     with tempfile.TemporaryDirectory(prefix="orbis-dl-parts-") as temp:
         parts = split_file(archive_path, Path(temp), chunk_bytes=chunk_bytes)
-        setup = run(
-            ["ssh", *ssh_base(port, key_file), target, f"rm -rf {shlex.quote(remote_parts)} {shlex.quote(remote_archive)} && install -d -m 700 {shlex.quote(remote_parts)}"],
-            capture_output=True,
-            text=True,
-        )
-        if setup.returncode != 0:
-            raise RuntimeError(f"Cannot prepare remote upload staging: {setup.stderr.strip()}")
-        try:
-            # Independent SCP processes open separate TCP congestion windows across high-RTT links.
-            pool_size = max(1, min(workers, len(parts)))
-            with ThreadPoolExecutor(max_workers=pool_size) as executor:
-                futures = [
-                    executor.submit(upload_part, part, target, port, key_file, remote_parts, run, sleep)
-                    for part in parts
-                ]
-                for future in as_completed(futures):
-                    future.result()
-            assemble = f"""
+        missing = [part for part in parts if remote_hashes.get(part.name) != file_sha256(part)]
+        # Interrupted SCP can leave a partial file. Retain progress on transport
+        # errors; the next attempt hashes every part before deciding what to resend.
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(missing)))) as executor:
+            futures = [executor.submit(upload_part, part, target, port, key_file, remote_parts, run, sleep)
+                       for part in missing]
+            for future in as_completed(futures):
+                future.result()
+
+        # Explicit names exclude stale tail parts. A bad assembly never replaces
+        # the verified archive or the files currently mounted by the running Host.
+        assemble = f"""
 set -euo pipefail
-cat {shlex.quote(remote_parts)}/part-* > {shlex.quote(remote_archive)}
-actual=$(sha256sum {shlex.quote(remote_archive)} | awk '{{print $1}}')
-test "$actual" = {shlex.quote(expected_sha256)}
+umask 077
+cd {shlex.quote(remote_parts)}
+cat {' '.join(part.name for part in parts)} > assembled
+actual=$(sha256sum assembled | awk '{{print $1}}')
+if [[ "$actual" != {shlex.quote(expected_sha256)} ]]; then
+  echo "Host archive checksum mismatch" >&2
+  exit 42
+fi
+mv -fT assembled {shlex.quote(remote_archive)}
 rm -rf {shlex.quote(remote_parts)}
 """
-            verify = run(
-                ["ssh", *ssh_base(port, key_file), target, "bash -s"],
-                input=assemble,
-                capture_output=True,
-                text=True,
-            )
-            if verify.returncode != 0:
-                raise RuntimeError(f"Remote archive verification failed: {(verify.stderr or verify.stdout).strip()}")
-        except BaseException:
-            run(
-                ["ssh", *ssh_base(port, key_file), target, f"rm -rf {shlex.quote(remote_parts)} {shlex.quote(remote_archive)}"],
-                capture_output=True,
-                text=True,
-            )
-            raise
-        return len(parts)
+        verify = run([*ssh, "bash -s"], input=assemble, capture_output=True, text=True)
+        if verify.returncode != 0:
+            # Keep good parts after an SSH disconnect. A proven hash mismatch
+            # must discard the bad staging area instead of reusing it on retry.
+            if verify.returncode == 42:
+                run([*ssh, f"rm -rf {shlex.quote(remote_parts)} {shlex.quote(remote_archive)}"],
+                    capture_output=True, text=True)
+            raise RuntimeError(f"Remote archive verification failed: {(verify.stderr or verify.stdout).strip()}")
+        sent = sum(part.stat().st_size for part in missing)
+        print(f"Host transfer: sent {len(missing)}/{len(parts)} parts ({sent} bytes), "
+              f"reused {len(parts) - len(missing)} verified parts")
+        return len(missing)
 
 
 def main() -> None:
@@ -260,7 +306,7 @@ def main() -> None:
         workers=args.workers,
     )
     print(
-        f"Uploaded Host download archive ({summary['bytes']} bytes across {chunks} chunk(s)); "
+        f"Verified Host download archive ({summary['bytes']} bytes, {chunks} chunk(s) sent); "
         f"uploaded={len(summary['included'])}, reused_on_server={len(summary['reused'])}"
     )
 

@@ -15,7 +15,7 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       run_checks: ${{ steps.gate.outputs.run_checks }}
     steps:
@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode core)
+          verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode core --wait-seconds 360)
           echo "$verdict"
           if printf '%s' "$verdict" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("verified") else 1)'; then
             echo "run_checks=false" >> "$GITHUB_OUTPUT"
@@ -225,6 +225,7 @@ jobs:
           }
       - uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: OrbisHost-windows-x64
           include-hidden-files: true
           if-no-files-found: error

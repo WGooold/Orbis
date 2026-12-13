@@ -10,3 +10,6 @@ docs
 native
 AGENTS.md
 CLAUDE.md
+packages/windows-host
+packages/protocol/src/**/*.test.ts
+packages/relay/src/**/*.test.ts

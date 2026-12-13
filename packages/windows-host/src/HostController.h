@@ -1,5 +1,6 @@
 #pragma once
 #include "HostBridgeOutput.h"
+#include "HostVersion.h"
 #include <QObject>
 #include <optional>
 #include <QJsonObject>
@@ -175,7 +176,7 @@ public:
     QString appDownloadQr() const { return m_appDownloadQr; }
     QString iosAppDownloadQr() const { return m_iosAppDownloadQr; }
     QAbstractItemModel *logModel() { return &m_logs; }
-    QString version() const { return ORBIS_VERSION; }
+    QString version() const { return orbisHostVersion(); }
     bool hostUpdateAvailable() const { return !m_updateVersion.isEmpty() && !m_updateInstallerUrl.isEmpty() && !m_updateChecksumUrl.isEmpty(); }
     QString hostUpdateVersion() const { return m_updateVersion; }
     bool hostUpdatePromptVisible() const { return m_hostUpdatePromptVisible; }

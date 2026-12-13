@@ -19,9 +19,17 @@ describe("CI change selection", () => {
       .toEqual({ core: true, ios: false, hostNative: true, relay: false });
   });
   it("covers the complete Docker workspace dependency graph and its configuration", () => {
-    for (const path of ["packages/e2e/src/index.ts", "packages/runtime-bridge/src/index.ts", "package-lock.json", ".dockerignore", "scripts/build-relay-web.mjs"]) {
+    for (const path of ["packages/protocol/src/index.ts", "packages/relay/src/web/styles.css", "packages/relay/tsconfig.json",
+      "packages/e2e/package.json", "packages/runtime-bridge/package.json", "tsconfig.base.json", "LICENSE", "THIRD-PARTY-NOTICES.md", "package-lock.json", ".dockerignore", "scripts/build-relay-web.mjs"]) {
       expect(classifyChanges([path])).toEqual({ core: true, ios: false, hostNative: false, relay: true });
     }
+  });
+  it("does not redeploy the production Relay for independent Host or review sources", () => {
+    for (const path of ["packages/host/src/index.ts", "packages/e2e/src/index.ts", "packages/runtime-bridge/src/index.ts",
+      "scripts/review-demo/host.mjs", "packages/relay/src/admin.test.ts", "packages/protocol/src/check.test.ts"]) {
+      expect(classifyChanges([path])).toEqual({ core: true, ios: false, hostNative: false, relay: false });
+    }
+    expect(classifyChanges([{ filename: "packages/host/src/x.ts", previous_filename: "packages/protocol/src/x.ts" }]).relay).toBe(true);
   });
   it("runs all relevant checks when CI itself changes", () => {
     expect(classifyChanges([".github/workflows/ci-pipeline.yml"]))

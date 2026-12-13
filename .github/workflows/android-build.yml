@@ -95,6 +95,7 @@ jobs:
           cat .artifacts/android/orbis.apk.sha256 .artifacts/android/orbis-universal.apk.sha256
       - uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: Orbis-android
           if-no-files-found: error
           path: |
