@@ -278,20 +278,134 @@ func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
     return L10n.tr("空闲")
 }
 
+/// Only mounted from the live ChatView, so the menu inherits the actual workspace,
+/// transfer flight and session owner. Settings and the workbench remain one tap away.
+private struct BotChatMenu: View {
+    let model: ChatScreenModel
+    let actions: ChatSessionActions
+    let onDownloads: () -> Void
+    @Environment(\.sharedWorkspacePresentation) private var workspace
+    @Environment(\.downloadFlight) private var downloadFlight
+    @State private var historyOpen = false
+
+    var body: some View {
+        let button = OrbisMenuIconButton(symbol: "ellipsis", label: L10n.tr("会话操作")) {
+            var items = [OrbisMenuItem(title: L10n.tr("会话历史"), symbol: "clock.arrow.circlepath",
+                                       identifier: "bot-chat-history") {
+                guard actions.isCurrent else { return }
+                historyOpen = true
+            }]
+            if let workspace, actions.connection.supportsSharedWorkspace {
+                items.append(OrbisMenuItem(title: L10n.tr("工作区"), symbol: "folder",
+                                           checked: workspace.isOpen, disabled: actions.connection.connection != .secured,
+                                           identifier: "orbis-bot-workspace-btn") {
+                    guard actions.isCurrent, actions.connection.supportsSharedWorkspace,
+                          actions.connection.connection == .secured else { return }
+                    workspace.toggle()
+                })
+            }
+            items.append(OrbisMenuItem(title: L10n.tr("下载"), symbol: "arrow.down.to.line", identifier: "chat-downloads") {
+                if actions.isCurrent { onDownloads() }
+            })
+            items.append(OrbisMenuItem(title: L10n.tr("刷新会话"), symbol: "arrow.clockwise", identifier: "bot-chat-refresh") {
+                guard actions.isCurrent else { return }
+                actions.connection.refreshHostBot()
+                actions.refresh()
+            })
+            return items
+        }
+        .accessibilityIdentifier("bot-chat-menu")
+        .orbisBottomSheet(isPresented: $historyOpen) {
+            BotTranscriptHistory(model: model, actions: actions, close: { historyOpen = false })
+                .orbisSheet([.medium, .large])
+        }
+        if let downloadFlight { button.downloadFlightTarget(downloadFlight) } else { button }
+    }
+}
+
+private struct BotTranscriptHistory: View {
+    let model: ChatScreenModel
+    let actions: ChatSessionActions
+    let close: () -> Void
+    @State private var query = ""
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let state = model.transcript
+        let entries = BotHistoryEntry.entries(in: state.transcript, matching: query)
+        let palette = OrbisPalette(scheme)
+        VStack(spacing: 12) {
+            OrbisPageHeader(title: L10n.tr("会话历史"), back: close) {}
+            HStack(spacing: 10) {
+                OrbisActionSymbol(systemName: "magnifyingglass").foregroundStyle(palette.secondary)
+                TextField(L10n.tr("搜索消息"), text: $query)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never).focused($focused)
+                    .accessibilityIdentifier("bot-history-search")
+                if !query.isEmpty {
+                    OrbisIconButton(symbol: "xmark", label: L10n.tr("清除搜索"), size: 28) { query = "" }
+                }
+            }.padding(.horizontal, 14).frame(minHeight: 52).orbisField(focused: focused).padding(.horizontal, 16)
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(entries) { entry in
+                        OrbisMotionButton {
+                            guard actions.isCurrent, model.transcript.target == actions.target,
+                                  model.transcript.transcript.rowIndex[entry.id] != nil else { return }
+                            focused = false
+                            close()
+                            let viewport = model.viewport
+                            viewport.update { $0.locateQuestion(entry.id, bottomDistance: viewport.bottomDistance) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.isUser ? L10n.tr("你的消息") : (actions.connection.botSnapshot?.name ?? "Orbis Bot"))
+                                    .font(.orbisCaption(.medium)).foregroundStyle(palette.secondary)
+                                Text(verbatim: entry.text).font(.orbisBody()).lineLimit(3).foregroundStyle(palette.text)
+                            }.multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier("bot-history-row-\(entry.id)")
+                    }
+                    if entries.isEmpty && !state.syncing && !state.historyLoading {
+                        Text(L10n.tr("没有匹配的消息")).font(.orbisLabel()).foregroundStyle(palette.secondary)
+                    }
+                    if state.syncing || state.historyLoading || model.viewport.awaitingOlderPage {
+                        ProgressView(L10n.tr("读取中…"))
+                    } else if let error = state.historyError {
+                        OrbisNotice(text: error, error: true)
+                        OrbisTextButton(title: L10n.tr("重试")) {
+                            if state.hasOlder { loadEarlier(retrying: true) } else { actions.refresh() }
+                        }
+                    } else if state.hasOlder {
+                        OrbisTextButton(title: L10n.tr("更早的消息")) { loadEarlier(retrying: false) }
+                            .disabled(!state.canSend && !state.cached)
+                    }
+                }.padding(16)
+            }.scrollDismissesKeyboard(.interactively)
+        }.background(palette.base)
+    }
+
+    private func loadEarlier(retrying: Bool) {
+        guard actions.isCurrent, model.viewport.canLoadHistory(retrying: retrying), actions.loadOlderHistory() else { return }
+        model.viewport.acceptedHistory()
+        OrbisHaptics.commit()
+    }
+}
+
 struct OrbisBotTopBar: View {
     @ObservedObject var store: OrbisStore
     @ObservedObject private var updates = AppUpdateCoordinator.shared
     @State private var switcherSheetOpen = false
     @State private var createSheetOpen = false
     @State private var modelConfigOpen = false
+    @Environment(\.sharedWorkspacePresentation) private var workspace
     let runtime: RuntimeSummary?
     let onOpenSettings: () -> Void
     var onOpenDrawer: (() -> Void)? = nil
     var showDrawerButton: Bool = false
     let onOpenWorkbench: () -> Void
+    let onDownloads: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
-    @Environment(\.sharedWorkspacePresentation) private var sharedWorkspaceState
+
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -409,12 +523,18 @@ struct OrbisBotTopBar: View {
                 .accessibilityIdentifier("orbis-bot-topbar-title")
             }
         } trailing: {
-            if store.activeConnection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
-                SharedWorkspaceHeaderButton(state: wsState, accent: palette.accent) {
-                    wsState.toggle()
+            if let runtime, store.chatScreens.actions.runtimeId == runtime.runtimeId {
+                BotChatMenu(model: store.chatScreens, actions: store.chatScreens.actions, onDownloads: onDownloads)
+            } else {
+                if store.activeConnection.supportsSharedWorkspace, let workspace {
+                    SharedWorkspaceHeaderButton(state: workspace, accent: palette.accent) { workspace.toggle() }
+                        .disabled(store.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-workspace-btn")
                 }
-                .disabled(store.connection != .secured)
-                .accessibilityIdentifier("orbis-bot-workspace-btn")
+                if store.selectedHostId != nil {
+                    OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
+                        .accessibilityIdentifier("chat-downloads")
+                }
             }
             OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                 .disabled(store.connection != .secured)
@@ -2526,13 +2646,15 @@ struct OrbisBotWorkspaceView: View {
     @Environment(\.orbisAppearance) private var appearance
     @State private var settingsOpen = false
     @State private var autoWokenSessionId: String?
+    @Environment(\.orbisVisualActive) private var visualActive
+    @StateObject private var coldWorkspace = SharedWorkspacePresentationState()
     @State private var coldInput = ""
     @State private var coldFormation: BotFormationPreset = .auto
     @State private var formationCoordinator = OrbisBotFormationCoordinator()
     var pageCovered = false
     @Binding var page: BotWorkspacePage?
     @Environment(\.orbisReduceMotion) private var reduceMotion
-    @FocusState private var coldFocused: Bool
+    @State private var coldFocused = false
 
     private var activeBotRuntime: RuntimeSummary? {
         resolveEffectiveBotRuntime(runtimes: store.runtimes, snapshot: store.botSnapshot)
@@ -2555,41 +2677,68 @@ struct OrbisBotWorkspaceView: View {
         }
     }
 
+    private func header(runtime: RuntimeSummary?, palette: OrbisPalette) -> some View {
+        VStack(spacing: 0) {
+            OrbisBotTopBar(store: store, runtime: runtime, onOpenSettings: {
+                store.refreshHostBot()
+                settingsOpen = true
+            }, onOpenDrawer: onOpenDrawer, showDrawerButton: showDrawerButton,
+               onOpenWorkbench: { navigate(.workbench) }, onDownloads: onDownloads)
+            OrbisBotConnectionStrip(store: store, palette: palette)
+        }
+    }
+
     @ViewBuilder private var chatPage: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
-        let rt = activeBotRuntime
-        let selectedMatchesAnyBot = store.selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: snap) } ?? false
-        VStack(spacing: 0) {
-            OrbisBotTopBar(store: store, runtime: snap?.enabled == true ? rt : nil, onOpenSettings: {
-                store.refreshHostBot()
-                settingsOpen = true
-            }, onOpenDrawer: onOpenDrawer, showDrawerButton: showDrawerButton, onOpenWorkbench: { navigate(.workbench) })
-            OrbisBotConnectionStrip(store: store, palette: palette)
-            if let rt, snap?.enabled == true {
-                if (store.selectedRuntimeId == rt.runtimeId || selectedMatchesAnyBot),
-                   let chat = ChatView(
-                       model: store.chatScreens,
-                       onBack: {},
-                       onHistory: onHistory,
-                       onDownloads: onDownloads,
-                       onReturnToNewSession: {},
-                       customTopBar: AnyView(Color.clear.frame(height: 0))
-                   ) {
-                    chat
-                        .environment(\.orbisIsBotMainChat, true)
-                        .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
-                        .environment(\.orbisBotFormationCoordinator, formationCoordinator)
-                        .environment(\.openChatFilePreview, onOpenFilePreview)
-                        .id(store.chatScreens.navigation.target.pageIdentity)
-                } else {
-                    Spacer(minLength: 0)
-                }
-            } else {
+        let actions = store.chatScreens.actions
+        if let rt = activeBotRuntime, actions.isCurrent, actions.runtimeId == rt.runtimeId,
+           actions.sessionId == rt.sessionId,
+           let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
+                               onDownloads: onDownloads, onReturnToNewSession: {},
+                               customTopBar: AnyView(header(runtime: rt, palette: palette))) {
+            chat
+                .environment(\.orbisIsBotMainChat, true)
+                .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
+                .environment(\.orbisBotFormationCoordinator, formationCoordinator)
+                .environment(\.openChatFilePreview, onOpenFilePreview)
+                .environment(\.orbisVisible, visualActive && page != .workbench)
+                .id(actions.target.pageIdentity)
+        } else {
+            // No ChatView yet: the Host still owns downloads and the shared workspace.
+            let owner = store.activeConnection
+            let key = owner.botOpeningDraftKey
+            VStack(spacing: 0) {
+                header(runtime: nil, palette: palette)
                 coldShell(palette: palette, snap: snap)
             }
+            .background(palette.base.ignoresSafeArea())
+            .environment(\.sharedWorkspacePresentation, coldWorkspace)
+            .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
+                if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
+                    SharedWorkspaceSheetView(
+                        connection: owner, agentKind: nil, agentTitleOverride: snap?.name ?? "Orbis Bot",
+                        runtimeStatus: snap?.status ?? "idle", sessionCwds: snap?.projectDirs ?? [],
+                        fullScreen: $coldWorkspace.fullScreen,
+                        onQuickAsk: owner.supportsHostBot && !owner.botBusy && snap?.enabled != false ? { text in
+                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                            sendColdPrompt(text)
+                        } : nil,
+                        onInsertReference: { path in
+                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                            coldInput = ComputerPathMention.appendingReference(path, to: coldInput)
+                            owner.editBotOpeningDraft(coldInput, key: key)
+                        }, onClose: { coldWorkspace.isOpen = false }
+                    )
+                    .orbisSheet([.medium, .large])
+                }
+            }
+            .onDisappear { coldWorkspace.isOpen = false }
+            .onChange(of: key) { _, _ in coldWorkspace.isOpen = false }
+            .onChange(of: owner.supportsSharedWorkspace && owner.connection == .secured) { _, ready in
+                if !ready { coldWorkspace.isOpen = false }
+            }
         }
-        .background(palette.base.ignoresSafeArea())
     }
 
     private func navigate(_ destination: BotWorkspacePage) {
@@ -2640,15 +2789,19 @@ struct OrbisBotWorkspaceView: View {
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             }
         }
-        .onChange(of: store.selectedHostId) { _, _ in
-            coldInput = ""
+        .onChange(of: store.activeConnection.botOpeningDraftKey, initial: true) { old, next in
+            if old != next { page = .chat }
+            coldFocused = false
+            coldInput = store.activeConnection.botOpeningDraft
             coldFormation = .auto
+            formationCoordinator.selected = .auto
+            autoWokenSessionId = nil
         }
-        .onChange(of: snap?.botId) { old, next in
-            guard let old, let next, next != old else { return }
-            page = .chat
-            coldInput = ""
-            coldFormation = .auto
+        .onChange(of: store.chatScreens.navigation.target.pageIdentity, initial: true) { _, _ in
+            adoptOpeningDraft()
+        }
+        .onChange(of: store.botBusy) { _, busy in
+            if !busy { adoptOpeningDraft() }
         }
         .sheet(isPresented: $settingsOpen) {
             OrbisBotSettingsSheet(store: store)
@@ -2697,19 +2850,25 @@ struct OrbisBotWorkspaceView: View {
               !store.botBusy,
               autoWokenSessionId != sessionId else { return }
         autoWokenSessionId = sessionId
-        store.openHostBot(prompt: nil) { rid in
-            if let rid { store.selectRuntime(rid) }
-        }
+        store.openHostBot()
     }
 
-    private func sendColdPrompt(_ prompt: String) {
-        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, store.connection == .secured, !store.botBusy else { return }
-        let outgoing = applyBotFormationPrefix(coldFormation, rawInput: trimmed)
+    private func adoptOpeningDraft() {
+        let connection = store.activeConnection
+        guard connection.adoptBotOpeningDraft() else { return }
+        coldInput = ""
+        formationCoordinator.selected = coldFormation
         coldFormation = .auto
+    }
+
+    private func sendColdPrompt(_ quickPrompt: String? = nil) {
+        let connection = store.activeConnection
         coldFocused = false
-        store.openHostBot(prompt: outgoing) { rid in
-            if let rid { store.selectRuntime(rid) }
+        connection.sendBotOpeningDraft(formation: coldFormation, quickPrompt: quickPrompt) { [weak connection] in
+            guard let connection, store.activeConnection === connection else { return }
+            coldInput = connection.botOpeningDraft
+            coldFormation = .auto
+            OrbisHaptics.commit()
         }
     }
 
@@ -2720,7 +2879,9 @@ struct OrbisBotWorkspaceView: View {
             store.botError == nil && autoWokenSessionId != snap?.sessionId
         let waking = store.botBusy || autoWakePending
         let trimmed = coldInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = store.connection == .secured && !store.botBusy && !trimmed.isEmpty && snap?.enabled != false
+        let owner = store.activeConnection
+        let key = owner.botOpeningDraftKey
+        let canSend = key != nil && store.connection == .secured && store.supportsHostBot && !store.botBusy && !trimmed.isEmpty && snap?.enabled != false
         let quickPrompts = [
             L10n.tr("汇报当前所有项目进展"),
             L10n.tr("查看待确认事项"),
@@ -2760,9 +2921,7 @@ struct OrbisBotWorkspaceView: View {
                             .foregroundStyle(palette.error)
                             .multilineTextAlignment(.center)
                         Button {
-                            store.openHostBot(prompt: nil) { rid in
-                                if let rid { store.selectRuntime(rid) }
-                            }
+                            store.openHostBot()
                         } label: {
                             Text(L10n.tr("重试"))
                                 .font(.orbisLabel(.semibold))
@@ -2821,16 +2980,20 @@ struct OrbisBotWorkspaceView: View {
 
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    TextField(L10n.tr("向 {0} 发送指令或提问…", snap?.name ?? "Orbis Bot"), text: $coldInput, axis: .vertical)
-                        .lineLimit(1...5)
-                        .font(.orbisBody())
-                        .focused($coldFocused)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
-                        .padding(.bottom, 6)
-                        .frame(minHeight: 44, alignment: .topLeading)
-                        .disabled(store.connection != .secured || store.botBusy)
-                        .accessibilityIdentifier("orbis-bot-cold-input")
+                    OrbisDraftEditor(text: $coldInput, focused: $coldFocused,
+                                     placeholder: L10n.tr("向 {0} 发送指令或提问…", snap?.name ?? "Orbis Bot"),
+                                     ink: UIColor(palette.text), placeholderInk: UIColor(palette.secondary), tint: UIColor(palette.accent),
+                                     font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
+                                     lineFragmentPadding: 0, submitsOnSoftwareReturn: false, identifier: "orbis-bot-cold-input",
+                                     onEdit: { text, marked, _, _ in
+                                         guard let key, store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                                         coldInput = text
+                                         owner.editBotOpeningDraft(text, key: key, persist: !marked)
+                                     }, onSubmit: { if canSend { sendColdPrompt() } }, onCancel: { coldFocused = false })
+                        .id(key)
+                        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 6)
+                        .fixedSize(horizontal: false, vertical: true).frame(minHeight: 44)
+                        .disabled(key == nil || store.botBusy)
 
                     HStack(alignment: .center, spacing: 8) {
                         if store.connection == .secured && snap?.enabled != false {
@@ -2841,10 +3004,7 @@ struct OrbisBotWorkspaceView: View {
                         }
                         Spacer(minLength: 0)
                         OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: palette.accent, compact: true) {
-                            let prompt = trimmed
-                            guard !prompt.isEmpty else { return }
-                            coldInput = ""
-                            sendColdPrompt(prompt)
+                            if canSend { sendColdPrompt() }
                         }
                         .disabled(!canSend)
                         .accessibilityIdentifier("orbis-bot-cold-send")

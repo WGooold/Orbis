@@ -566,7 +566,7 @@ struct SharedWorkspaceSheetView: View {
     let botRuntimeId: String?
     @Binding var fullScreen: Bool
     var isDockedSplit: Bool
-    let onQuickAsk: (String) -> Void
+    let onQuickAsk: ((String) -> Void)?
     let onInsertReference: (String) -> Void
     let onClose: () -> Void
 
@@ -580,7 +580,7 @@ struct SharedWorkspaceSheetView: View {
         botRuntimeId: String? = nil,
         fullScreen: Binding<Bool>,
         isDockedSplit: Bool = false,
-        onQuickAsk: @escaping (String) -> Void,
+        onQuickAsk: ((String) -> Void)?,
         onInsertReference: @escaping (String) -> Void,
         onClose: @escaping () -> Void
     ) {
@@ -1866,7 +1866,7 @@ struct SharedWorkspaceSheetView: View {
 
             // Bottom Lightweight Quick-Chat Dock ("围绕此文件提问")
             VStack(spacing: 10) {
-                if quickAskExpanded {
+                if quickAskExpanded, onQuickAsk != nil {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("@\(file.name)")
@@ -1946,6 +1946,7 @@ struct SharedWorkspaceSheetView: View {
                             .frame(minHeight: 48)
                         }
                         .buttonStyle(NeuButtonStyle(selected: true, radius: OrbisRadius.control))
+                        .disabled(onQuickAsk == nil)
 
                         OrbisTextButton(title: L10n.tr("引用")) {
                             onInsertReference(file.path)
@@ -1965,7 +1966,7 @@ struct SharedWorkspaceSheetView: View {
 
     private func submitQuickAsk(file: SharedWorkspaceFileContentUi) {
         let trimmed = quickAskText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard let onQuickAsk, !trimmed.isEmpty else { return }
         let mention = ComputerPathMention.referenceText(file.path)
         onQuickAsk("\(mention) \(trimmed)")
         quickAskText = ""

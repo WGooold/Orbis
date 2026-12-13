@@ -588,6 +588,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                 ?: HistoryReadAcceptance(rejection = L10n.tr("没有选中的历史窗口"))
         }
 
+    internal fun ownsBotComposer(host: String?, runtimeId: String, sessionId: String?): Boolean =
+        active()?.let { it.hostId == host && it.state.value.ownsBotComposer(runtimeId, sessionId) } == true
+
     fun loadDraft(runtimeId: String): String = active()?.loadDraft(runtimeId).orEmpty()
 
     fun saveDraft(runtimeId: String, value: String) = active()?.saveDraft(runtimeId, value)

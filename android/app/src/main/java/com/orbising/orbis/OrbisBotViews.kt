@@ -488,6 +488,7 @@ internal fun OrbisBotTopBar(
     thinkingLevel: String? = null,
     isChatSyncing: Boolean = false,
     chipScrollState: androidx.compose.foundation.ScrollState? = null,
+    sessionActions: @Composable () -> Unit = {},
     onOpenModelConfig: (() -> Unit)? = null,
     onOpenBotSettings: () -> Unit,
     onOpenWorkbench: () -> Unit,
@@ -689,6 +690,7 @@ internal fun OrbisBotTopBar(
                             }
                         }
                     }
+                    sessionActions()
                     NeumorphIconButton(
                         onClick = onOpenBotSettings,
                         icon = OrbisSymbols.Settings,
@@ -2817,7 +2819,7 @@ internal fun OrbisBotWorkspaceScreen(
     onFirstDraftSend: () -> Unit = {},
     onAbandonLaunch: (String) -> Unit = {},
     onOpenBotSettings: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onOpenDownloads: () -> Unit,
+    onOpenDownloads: () -> Unit,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
     onOpenExternalSession: ((String) -> Unit)? = null,
@@ -2910,7 +2912,7 @@ internal fun OrbisBotWorkspaceScreen(
                 return@BotWorkspacePages
             }
 
-            OrbisBotColdChat(state, model, activeBotRuntime, autoWokenSessionKey, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton)
+            OrbisBotColdChat(state, model, activeBotRuntime, autoWokenSessionKey, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
         }
     }
 }
@@ -2925,31 +2927,30 @@ private fun OrbisBotColdChat(
     onOpenWorkbench: () -> Unit,
     onOpenDrawer: (() -> Unit)?,
     showDrawerButton: Boolean,
+    onOpenDownloads: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
-    var directiveInput by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf("") }
+    val owner = state.hostId?.let(model::connectionFor)
+    val botId = snap?.botId ?: owner?.openingBotId ?: "default"
+    var directiveInput by remember(owner, botId) { mutableStateOf(owner?.openingDraft(botId).orEmpty()) }
     var selectedFormationId by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf(BotFormationPreset.Auto.id) }
     val selectedFormation = BotFormationPreset.entries.firstOrNull { it.id == selectedFormationId } ?: BotFormationPreset.Auto
     val coldInputFocusRequester = remember { FocusRequester() }
 
     fun issueDirective(overrideText: String? = null) {
         val rawTrimmed = (overrideText ?: directiveInput).trim()
-        if (rawTrimmed.isEmpty() || !state.e2eReady || state.botBusy) return
-        val finalPrompt = applyBotFormationPrefix(selectedFormation, rawTrimmed)
-        if (overrideText == null) directiveInput = ""
-        selectedFormationId = BotFormationPreset.Auto.id
-        if (activeBotRuntime != null && state.selectedRuntimeId == activeBotRuntime.runtimeId) {
-            model.sendMessage(finalPrompt)
-        } else {
-            model.openHostBot(finalPrompt)
-        }
+        if (rawTrimmed.isEmpty() || !state.e2eReady || state.botBusy || snap?.enabled == false || owner == null) return
+        owner.openHostBot(applyBotFormationPrefix(selectedFormation, rawTrimmed), botId,
+            draft = directiveInput.takeIf { overrideText == null })
     }
 
     val autoWakePending = state.e2eReady && snap?.enabled == true && !snap.sessionId.isNullOrBlank() &&
         activeBotRuntime == null && state.botError == null && autoWokenSessionKey != snap.sessionId
     val waking = state.botBusy || autoWakePending
-    val canSendDirective = state.e2eReady && !state.botBusy && directiveInput.isNotBlank() && snap?.enabled != false
+    val canCompose = owner != null && state.supportsHostBot && snap?.enabled != false && !state.botBusy
+    val canSend = canCompose && state.e2eReady
+    val canSendDirective = canSend && directiveInput.isNotBlank()
 
     OrbisBotTheme {
         Scaffold(
@@ -2962,6 +2963,12 @@ private fun OrbisBotColdChat(
                         onOpenWorkbench = onOpenWorkbench,
                         runtime = activeBotRuntime,
                         model = model,
+                        sessionActions = {
+                            if (state.hostId != null) DownloadStatusButton(
+                                activeCount = state.downloads.values.count { it.status == "queued" || it.status == "downloading" },
+                                enabled = true, onClick = onOpenDownloads,
+                            )
+                        },
                         onOpenBotSettings = onOpenBotSettings,
                         onSelectBot = { model.selectHostBot(it) },
                         onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
@@ -2977,7 +2984,7 @@ private fun OrbisBotColdChat(
                     color = MaterialTheme.colorScheme.surface,
                 ) {
                     Column {
-                        val coldComposerEnabled = state.e2eReady && !state.botBusy && snap?.enabled != false
+                        val coldComposerEnabled = canCompose
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2995,7 +3002,7 @@ private fun OrbisBotColdChat(
                                 Column(Modifier.fillMaxWidth()) {
                                     androidx.compose.foundation.text.BasicTextField(
                                         value = directiveInput,
-                                        onValueChange = { directiveInput = it },
+                                        onValueChange = { directiveInput = it; owner?.saveOpeningDraft(botId, it) },
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .focusRequester(coldInputFocusRequester)
@@ -3140,7 +3147,7 @@ private fun OrbisBotColdChat(
                             modifier = Modifier.heightIn(min = RemoteUi.TouchTarget),
                             shape = RoundedCornerShape(999.dp),
                             shadowScale = 0.28f,
-                            enabled = state.e2eReady && !state.botBusy && snap?.enabled != false,
+                            enabled = canSend,
                             onClick = { issueDirective(prompt) },
                         ) {
                             Box(

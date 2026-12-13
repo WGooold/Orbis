@@ -2032,10 +2032,13 @@ internal fun ChatScreen(
     val actionHaptic = rememberActionHaptic()
     val runtime = state.runtimes[runtimeId] ?: (if (isBotMainChat) resolveEffectiveBotRuntime(state.runtimes, state.botSnapshot)?.takeIf { it.runtimeId == runtimeId } else null)
     // ADR-0049 §6.8：启动中的会话用占位身份进入聊天页，可以写草稿和发送，消息等会话上线后再提交。
-    val launch = state.launchPage
+    val launch = state.launchPage.takeUnless { isBotMainChat }
     val launchOpen = launch != null && launch.failure == null && !launch.endingWait
     val kimiCode = isKimiCode(runtime?.agentKind ?: launch?.target?.get("agentKind"), runtimeId)
     val sessionId = runtime?.sessionId
+    // The embedded page may outlive selection (drawer, worker overlay, switching bots).
+    val ownsComposer = !isBotMainChat || state.ownsBotComposer(runtimeId, sessionId)
+    fun ownsCurrentComposer(): Boolean = !isBotMainChat || model.ownsBotComposer(state.hostId, runtimeId, sessionId)
     // 启动页还没有 Runtime：本地行与发送飞入按启动请求的会话归属（恢复时是原会话，新建时是占位身份）。
     val pageSessionId = sessionId ?: launch?.let { it.resumed ?: it.placeholder }
     val conversation = state.conversations[runtimeId] ?: RuntimeConversation()
@@ -2228,6 +2231,11 @@ internal fun ChatScreen(
     fun setComposerInput(text: String, selectionUtf16: Int = text.length) {
         composerValue = TextFieldValue(text, selection = TextRange(selectionUtf16.coerceIn(0, text.length)))
     }
+    if (isBotMainChat) LaunchedEffect(presentationIdentity, state.botBusy, ownsComposer) {
+        if (!state.botBusy && ownsComposer) {
+            state.hostId?.let(model::connectionFor)?.adoptOpeningDraft(runtimeId, sessionId)?.let { setComposerInput(it) }
+        }
+    }
     fun insertWorkspaceReference(hostPath: String) {
         val mention = computerPathReferenceText(hostPath)
         val current = composerValue.text
@@ -2266,7 +2274,12 @@ internal fun ChatScreen(
     // 节点 ID 只在页面内部流转，不会再被拼进输入框。
     var historyOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val canReturnToLaunchDraft by rememberUpdatedState(LocalPageActive.current && !historyOpen && !downloadManagerOpen)
-    val optionCommand = if (historyOpen) "tree" else if (modelConfigurationOpen) modelConfigurationSetting else selectedSlashCommandName
+    // A foreman has a linear transcript. Reading it must not request /tree or send a branch command.
+    val optionCommand = when {
+        historyOpen -> "tree".takeUnless { isBotMainChat }
+        modelConfigurationOpen -> modelConfigurationSetting
+        else -> selectedSlashCommandName
+    }
     val optionCatalogId = state.capabilities[runtimeId]?.commands?.find { it.name == optionCommand }?.argument?.optionCatalog?.id
     DisposableEffect(model, state.hostId, runtimeId, optionCommand, optionCatalogId) {
         val originHost = state.hostId
@@ -2333,7 +2346,7 @@ internal fun ChatScreen(
         cancelVoiceCleanup()
         val expectedHost = state.hostId
         voiceInput.start { recognized ->
-            if (model.state.value.hostId == expectedHost && model.state.value.selectedRuntimeId == runtimeId) {
+            if (model.state.value.hostId == expectedHost && model.state.value.selectedRuntimeId == runtimeId && ownsCurrentComposer()) {
                 val base = input
                 val prefix = base + if (base.isBlank() || base.endsWith("\n")) "" else "\n"
                 val rawDraft = prefix + recognized
@@ -2376,7 +2389,8 @@ internal fun ChatScreen(
     // 这个 composer 上挂着的上传任务（taskId）。只有传完的才能随消息发出。
     // 关联记在 ViewModel（按会话）：退出会话窗口再回来，chip 原样恢复——上传不因退出窗口取消。
     val sessionKey = "$runtimeId/$sessionId"
-    var attachedTaskIds by remember(runtimeId, sessionId) { mutableStateOf(model.attachedTaskIds(sessionKey)) }
+    val uploadOwner = state.hostId?.let(model::connectionFor)
+    var attachedTaskIds by remember(state.hostId, runtimeId, sessionId) { mutableStateOf(model.attachedTaskIds(sessionKey)) }
     val transferPageActive = LocalPageActive.current && !historyOpen && !downloadManagerOpen
     DisposableEffect(state.hostId, runtimeId, transferPageActive, attachedTaskIds) {
         if (transferPageActive) model.setTransferFeedbackScope(downloads = false, uploadIds = attachedTaskIds)
@@ -2384,13 +2398,15 @@ internal fun ChatScreen(
     }
     fun updateAttachedTaskIds(newIds: Set<String>) {
         attachedTaskIds = newIds
-        model.setAttachedTaskIds(sessionKey, newIds)
+        // Inspection runs on IO. Its callback can arrive after the user changes computers.
+        if (uploadOwner != null) uploadOwner.setAttachedTaskIds(sessionKey, newIds)
+        else model.setAttachedTaskIds(sessionKey, newIds)
     }
-    val runtimeUploads = state.uploads.values.filter { it.runtimeId == runtimeId }
+    val runtimeUploads = state.uploads.values.filter { it.runtimeId == runtimeId && (it.hostId == null || it.hostId == state.hostId) }
     val attachedUploads = runtimeUploads.filter { it.taskId in attachedTaskIds }
     val attachablePaths = attachedUploads.filter { it.status == "completed" }.mapNotNull(UploadTask::remotePath)
     // 基础协议支持附件路径，不使用 `messageAttachments` 能力位（ADR-0012）。
-    val canAttachFiles = !kimiCode && !openClawComposer && runtime != null && state.hostId != null
+    val canAttachFiles = ownsComposer && !kimiCode && !openClawComposer && runtime != null && state.hostId != null
     val hasComposerAttachments = canAttachFiles && attachedTaskIds.isNotEmpty()
     val composerMode = composerAction(
         isWorking = runtime?.status == "running",
@@ -2402,7 +2418,7 @@ internal fun ChatScreen(
         if (!canAttachFiles) attachmentMenuExpanded = false
     }
     val queueSelectedAttachments: (List<android.net.Uri>) -> Unit = queueAttachments@{ uris ->
-        if (!canAttachFiles || uris.isEmpty()) return@queueAttachments
+        if (!canAttachFiles || uris.isEmpty() || !ownsCurrentComposer()) return@queueAttachments
         val remaining = (MAX_ATTACHMENTS_PER_MESSAGE - attachedTaskIds.size).coerceAtLeast(0)
         uris.take(remaining).forEach { uri ->
             // 登记完立刻把任务挂到 composer 的附件 chip 上——上传进度必须可见，
@@ -2413,14 +2429,11 @@ internal fun ChatScreen(
             model.setComposerError(runtimeId, L10n.tr("一次最多发送 {0} 个文件", MAX_ATTACHMENTS_PER_MESSAGE))
         }
     }
-    val filePicker = rememberLauncherForActivityResult(
-        LocalDocumentsPicker(),
-        onResult = queueSelectedAttachments,
-    )
-    val photoPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS_PER_MESSAGE),
-        onResult = queueSelectedAttachments,
-    )
+    // An activity result belongs to the page that launched it, not whichever bot is visible now.
+    val (filePicker, photoPicker) = key(state.hostId, runtimeId, sessionId) {
+        rememberLauncherForActivityResult(LocalDocumentsPicker(), queueSelectedAttachments) to
+            rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS_PER_MESSAGE), queueSelectedAttachments)
+    }
     // Refresh replaces the visible conversation with a fresh projection. Remember the row the
     // user is looking at so the viewport can stay put instead of jumping to the newest message.
     var refreshAnchorMessageId by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
@@ -2430,7 +2443,7 @@ internal fun ChatScreen(
     var refreshAnchorGeneration by remember(runtimeId, sessionId) { mutableStateOf(0L) }
     fun refreshConversation() {
         model.refreshRuntime(runtimeId)
-        model.refreshWorkingBranch(runtimeId)
+        if (!isBotMainChat) model.refreshWorkingBranch(runtimeId)
     }
     /** ADR-0049：消息写入通道即显示本地行，输入框立即清空；结果落在那一行上，不再锁住发送键。 */
     fun animateSend(commandId: String?) {
@@ -2450,6 +2463,7 @@ internal fun ChatScreen(
     val botFormation = BotFormationPreset.entries.firstOrNull { it.id == botFormationId } ?: BotFormationPreset.Auto
     fun submitComposerMessage(delivery: String? = null) {
         showDeliveryChoices = false
+        if (!ownsCurrentComposer()) return
         val outgoingText = if (isBotMainChat) applyBotFormationPrefix(botFormation, input) else input
         val commandId = model.sendMessage(
             outgoingText,
@@ -2512,13 +2526,14 @@ internal fun ChatScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     // Business admission also runs immediately before the load, not just at gesture start.
-    fun canLoadHistory(retrying: Boolean = false): Boolean = initialPositioned && !historyOpen &&
+    fun canLoadHistory(retrying: Boolean = false, fromHistory: Boolean = false): Boolean = initialPositioned &&
+        (!historyOpen || (isBotMainChat && fromHistory)) &&
         projection != null && sessionId != null && historyState?.hasOlder == true && historyState.oldestEntryId != null && !displayReadPending &&
         !historyAnchorPending && historyRead?.phase?.active != true &&
         (if (retrying) historyFailure else !historyFailure)
 
-    fun loadHistoryPage(retrying: Boolean = false, hapticOnAcceptance: Boolean = false): Boolean {
-        if (!canLoadHistory(retrying)) return false
+    fun loadHistoryPage(retrying: Boolean = false, hapticOnAcceptance: Boolean = false, fromHistory: Boolean = false): Boolean {
+        if (!canLoadHistory(retrying, fromHistory)) return false
         val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { projection?.byKey?.containsKey(it.key) == true }
         historyAnchorMessageId = anchor?.key as? String
         historyAnchorIndex = anchor?.index ?: listState.firstVisibleItemIndex
@@ -2625,8 +2640,38 @@ internal fun ChatScreen(
         model.refreshWorkingBranch(runtimeId)
     }
 
+    fun locateCard(key: String) {
+        val index = chatItemIndexById[key] ?: return
+        userScrolling = false
+        following = false
+        viewportMotion.moved()
+        scope.launch { listState.animateScrollToItem(chatHeaderCount + index) }
+    }
+
     val historyPage: @Composable () -> Unit = {
-        HistoryTreePage(
+        if (isBotMainChat) {
+            key(presentationIdentity) {
+                TranscriptHistoryPage(
+                    projection = projection,
+                    onBack = { historyOpen = false },
+                    onLocate = { key ->
+                        if (key in chatItemIndexById) {
+                            historyOpen = false
+                            hasBrowsed = true
+                            lastScrollTowardEarlier = false
+                            locateCard(key)
+                        }
+                    },
+                    paging = {
+                        if (historyRead?.phase?.active == true || canLoadHistory(historyFailure, fromHistory = true)) {
+                            HistoryPagingHeader(historyRead?.phase, historyRead?.error, historyPagingFeedback) {
+                                loadHistoryPage(historyFailure, hapticOnAcceptance = true, fromHistory = true)
+                            }
+                        }
+                    },
+                )
+            }
+        } else HistoryTreePage(
             state = state,
             runtimeId = runtimeId,
             sessionId = sessionId,
@@ -2770,7 +2815,7 @@ internal fun ChatScreen(
     if (modelConfigurationOpen) SessionModelConfigurationSheet(state, runtimeId,
         onClose = { modelConfigurationOpen = false; modelConfigurationSetting = null },
         setting = modelConfigurationSetting, onSettingChange = { modelConfigurationSetting = it },
-        onSelect = { name, value -> executeSlash(name, value) }, onVerify = ::refreshConversation,
+        onSelect = { name, value -> if (ownsCurrentComposer()) executeSlash(name, value) else null }, onVerify = ::refreshConversation,
         onRetryOptions = { settingName -> model.setMenuOptionInterest(state.hostId, runtimeId, settingName) })
 
     // 历史与分支和下载页一样盖在原聊天实例上，右滑时露出原聊天，保留列表、草稿与展开状态。
@@ -2785,6 +2830,7 @@ internal fun ChatScreen(
         open = downloadManagerOpen,
         underlay = { DownloadFlightHost(chatFlight) { MessageSendFlightHost(sendFlight,
             active = !historyOpen && !downloadManagerOpen && LocalPageActive.current) {
+    AttachmentReaderHost(presentationIdentity, attachedUploads) { openAttachment ->
     ChatFilePreviewHost(previewActions) {
     Row(Modifier.fillMaxSize()) {
     Scaffold(
@@ -2798,9 +2844,38 @@ internal fun ChatScreen(
                     model = model,
                     modelLabel = sessionModel.model,
                     thinkingLevel = sessionModel.thinking,
-                    isChatSyncing = displayReadPending && !conversation.hasLiveSnapshot && chatItems.isEmpty(),
+                    isChatSyncing = displayReadPending,
+                    sessionActions = {
+                        var expanded by remember(presentationIdentity) { mutableStateOf(false) }
+                        Box {
+                            NeumorphIconButton(
+                                onClick = { expanded = true }, icon = Icons.Rounded.MoreVert,
+                                contentDescription = L10n.tr("会话操作"), size = 40.dp,
+                                modifier = Modifier.testTag("bot-session-actions"),
+                            )
+                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                if (chatItems.isNotEmpty()) DropdownMenuItem(
+                                    text = { Text(L10n.tr("会话历史")) },
+                                    onClick = { expanded = false; historyOpen = true },
+                                )
+                                if (state.hostId != null) DropdownMenuItem(
+                                    text = { Text(if (activeDownloadCount > 0) L10n.tr("{0} 个文件正在下载", activeDownloadCount) else L10n.tr("打开下载")) },
+                                    onClick = { expanded = false; downloadManagerOpen = true },
+                                )
+                                if (state.e2eReady) DropdownMenuItem(
+                                    enabled = !displayReadPending,
+                                    text = { Text(L10n.tr("刷新会话")) },
+                                    onClick = {
+                                        expanded = false
+                                        model.refreshHostBot()
+                                        if (ownsCurrentComposer()) model.refreshRuntime(runtimeId, explicitRetry = true)
+                                    },
+                                )
+                            }
+                        }
+                    },
                     chipScrollState = botChipScrollState,
-                    onOpenModelConfig = if (runtime != null) { { modelConfigurationOpen = true } } else null,
+                    onOpenModelConfig = if (ownsComposer && rewindCommands.any { it.name == "model" || it.name == "thinking" }) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
                     onOpenWorkbench = onOpenWorkbench,
                     onToggleSharedWorkspace = if (state.supportsSharedWorkspace) {
@@ -3046,6 +3121,8 @@ internal fun ChatScreen(
                     }
                     if (canAttachFiles && attachedUploads.isNotEmpty()) {
                         AttachmentChips(
+                            owner = presentationIdentity,
+                            onPreview = openAttachment,
                             uploads = attachedUploads,
                             onRemove = { taskId ->
                                 updateAttachedTaskIds(attachedTaskIds - taskId)
@@ -3122,7 +3199,7 @@ internal fun ChatScreen(
                             focusManager.clearFocus()
                         }
                     }
-                    val sendEnabled = when (composerMode) {
+                    val sendEnabled = ownsComposer && when (composerMode) {
                         ComposerAction.Abort -> runtime != null
                         ComposerAction.Send -> (runtime != null || launchOpen) && (!openClawComposer || runtime?.status != "running") && canSubmitInput(
                             input,
@@ -3134,7 +3211,8 @@ internal fun ChatScreen(
                             attachedUploads.none { it.status == "failed" || it.status == "cancelled" }
                     }
                     var composerActivation by remember { mutableIntStateOf(0) }
-                    val onPrimaryComposerAction: () -> Unit = {
+                    val onPrimaryComposerAction: () -> Unit = submit@{
+                        if (!ownsCurrentComposer()) return@submit
                         composerActivation++
                         when (composerMode) {
                             ComposerAction.Abort -> {
@@ -3472,7 +3550,8 @@ internal fun ChatScreen(
                             pendingSubmissionConfirmed = state.pendingSends[item.message.messageId]?.submissionConfirmed == true,
                             uploads = state.pendingSends[item.message.messageId]?.uploadIds.orEmpty().mapNotNull(state.uploads::get),
                             canResend = state.e2eReady && runtime != null,
-                            onPendingAction = { action ->
+                            onPendingAction = pending@{ action ->
+                                if (!ownsCurrentComposer()) return@pending
                                 when (action) {
                                     PendingSendAction.Resend -> model.resendPendingSend(item.message.messageId)?.let { animateSend(it); actionHaptic() }
                                     PendingSendAction.Restore -> {
@@ -3484,7 +3563,7 @@ internal fun ChatScreen(
                                         }
                                     }
                                     PendingSendAction.Discard -> model.discardPendingSend(item.message.messageId)
-                                    PendingSendAction.Check -> model.refreshRuntime(explicitRetry = true)
+                                    PendingSendAction.Check -> model.refreshRuntime(runtimeId, explicitRetry = true)
                                     PendingSendAction.Cancel -> model.cancelQueuedMessage(item.message.messageId)
                                 }
                             },
@@ -3593,14 +3672,7 @@ internal fun ChatScreen(
                                 question = readingQuestion,
                                 visible = initialPositioned && hasBrowsed && lastScrollTowardEarlier && !following && distanceToBottom > lineHeightPx * 3,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                                onClick = { question ->
-                                    chatItemIndexById[question.messageId]?.let { index ->
-                                        userScrolling = false
-                                        following = false
-                                        viewportMotion.moved()
-                                        scope.launch { listState.animateScrollToItem(chatHeaderCount + index) }
-                                    }
-                                },
+                                onClick = { question -> locateCard(question.messageId) },
                             )
                         }
                         key(historyOwner) {
@@ -3733,7 +3805,7 @@ internal fun ChatScreen(
                 onRenameEntry = model::renameSharedWorkspaceEntry,
                 onClearHighlight = model::clearSharedWorkspaceHighlight,
                 onClosePreview = model::clearSharedWorkspacePreview,
-                onQuickAsk = { text -> model.sendMessage(text) },
+                onQuickAsk = { text -> if (ownsCurrentComposer()) model.sendMessage(text) },
                 onInsertReference = ::insertWorkspaceReference,
                 onClose = {
                     model.clearSharedWorkspacePreview()
@@ -3743,7 +3815,7 @@ internal fun ChatScreen(
         }
     }
     }
-        } } } },
+        } } } } },
     ) { HostDownloadsScreen(state, model, onBack = { downloadManagerOpen = false }) }
         },
         content = historyPage,
@@ -3802,7 +3874,7 @@ internal fun ChatScreen(
                 onRenameEntry = model::renameSharedWorkspaceEntry,
                 onClearHighlight = model::clearSharedWorkspaceHighlight,
                 onClosePreview = model::clearSharedWorkspacePreview,
-                onQuickAsk = { text -> model.sendMessage(text) },
+                onQuickAsk = { text -> if (ownsCurrentComposer()) model.sendMessage(text) },
                 onInsertReference = ::insertWorkspaceReference,
                 onClose = {
                     model.clearSharedWorkspacePreview()
@@ -5945,37 +6017,32 @@ private fun toolStateText(state: String): String = when (state) {
 /**
  * composer 上方的附件条：名字 + 进度 + 可单个删除。
  *
- * 传完之前不允许发送（见调用点），所以这里的状态直接就是「用户看到的传输进度」。
+ * 只预览本条草稿中已检查的本机文件，上传与移除独立于预览。
  */
 @Composable
-private fun AttachmentChips(uploads: List<UploadTask>, onRemove: (String) -> Unit) {
+internal fun AttachmentChips(uploads: List<UploadTask>, owner: ChatPresentationIdentity,
+                             onPreview: (String) -> Unit, onRemove: (String) -> Unit) {
     Column(
         Modifier.fillMaxWidth().padding(horizontal = RemoteUi.PagePadding, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         for (upload in uploads) {
             val failed = upload.status == "failed"
-            val done = upload.status == "completed"
+            val preview = upload.previewFormat(owner)
             Row(
                 Modifier
                     .fillMaxWidth()
                     .clip(RemoteUi.ControlShape)
                     .background(rememberNeumorphColors().insetBase)
                     .neumorphInsetOverlay(RemoteUi.ControlShape)
+                    .then(if (preview == null) Modifier else Modifier
+                        .testTag("attachment-preview-${upload.taskId}")
+                        .clickable(onClickLabel = L10n.tr("预览")) { onPreview(upload.taskId) })
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    Icons.Rounded.InsertDriveFile,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = when {
-                        failed -> MaterialTheme.colorScheme.error
-                        done -> MaterialTheme.colorScheme.tertiary
-                        else -> MaterialTheme.colorScheme.primary
-                    },
-                )
+                key(upload.taskId) { AttachmentThumbnail(upload) }
                 Column(Modifier.weight(1f)) {
                     FileNameText(upload.displayName, style = MaterialTheme.typography.labelMedium)
                     Text(

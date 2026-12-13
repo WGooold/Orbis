@@ -1041,6 +1041,7 @@ final class HostConnection: ObservableObject {
     private var botRequestTimeout: Task<Void, Never>?
     var botOpenTimeoutNanoseconds: UInt64 = 35_000_000_000
     var botControlTimeoutNanoseconds: UInt64 = 20_000_000_000
+    private var openingBotId: String?
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
@@ -1123,6 +1124,7 @@ final class HostConnection: ObservableObject {
         botPendingRequestId = nil
         botRequestTimeout?.cancel()
         botRequestTimeout = nil
+        openingBotId = nil
         let pendingBotCallbacks = Array(botOpenCallbacks.values)
         botOpenCallbacks.removeAll()
         for cb in pendingBotCallbacks { cb(nil) }
@@ -1864,6 +1866,48 @@ final class HostConnection: ObservableObject {
         let key = localSessionKey(host: selectedHost, runtime: runtime)
         updateDrafts(reload: true) { $0[key] = text.isEmpty ? nil : text }
     }
+    // Before the first snapshot there is no session key yet. Keep this in the
+    // same pairing-owned dictionary, but outside every runtime's namespace.
+    var botOpeningDraftKey: String? {
+        selectedHost.map { hostKeyPrefix($0) + "bot-opening:\(selectedBotId.utf8.count):\(selectedBotId)" }
+    }
+    var botOpeningDraft: String { botOpeningDraftKey.flatMap { drafts[$0] } ?? "" }
+    func editBotOpeningDraft(_ text: String, key: String, persist: Bool = true) {
+        guard key == botOpeningDraftKey else { return }
+        updateDrafts(reload: false, persist: persist) { $0[key] = text.isEmpty ? nil : text }
+    }
+
+    /// Move once, after resolution (never into a worker or a different Bot). An
+    /// existing session draft must survive an intervening reconnect or quick prompt.
+    @discardableResult
+    func adoptBotOpeningDraft() -> Bool {
+        guard !botBusy, let key = botOpeningDraftKey, drafts[key] != nil,
+              let runtime = selectedRuntime, let snapshot = botSnapshot, snapshot.botId == selectedBotId,
+              isBotMainRuntime(runtime, snapshot: snapshot) else { return false }
+        let destination = localSessionKey(host: selectedHost, runtime: runtime)
+        updateDrafts(reload: true) { values in
+            guard let text = values.removeValue(forKey: key), !text.isEmpty else { return }
+            values[destination] = [values[destination], text].compactMap { $0 }.joined(separator: "\n\n")
+        }
+        return true
+    }
+
+    /// host.bot.open is not a user_message acknowledgement. Keep the input until
+    /// this specific open is accepted. Do not resend on timeout/reconnect.
+    func sendBotOpeningDraft(formation: BotFormationPreset, quickPrompt: String? = nil,
+                             accepted: @escaping () -> Void = {}) {
+        guard let key = botOpeningDraftKey, connection == .secured, supportsHostBot,
+              !botBusy, botSnapshot?.enabled != false else { return }
+        let original = botOpeningDraft
+        let text = (quickPrompt ?? original).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        openHostBot(prompt: applyBotFormationPrefix(formation, rawInput: text)) { [weak self] runtimeID in
+            guard let self, runtimeID != nil, self.botOpeningDraftKey == key else { return }
+            if quickPrompt == nil, self.botOpeningDraft == original { self.editBotOpeningDraft("", key: key) }
+            accepted()
+        }
+    }
+
     /// Every Host connection shares one preferences entry, so a write merges into what is stored now.
     private func updateDrafts(reload: Bool, persist: Bool = true, _ change: (inout [String: String]) -> Void) {
         var next = persist
@@ -4343,6 +4387,7 @@ final class HostConnection: ObservableObject {
             return true
         }
         if let requestId, (requestId == botPendingRequestId || requestId.hasPrefix("host-bot")) {
+            if requestId.hasPrefix("host-bot-open:") && requestId != botPendingRequestId { return true }
             if requestId == botPendingRequestId {
                 botRequestTimeout?.cancel()
                 botRequestTimeout = nil
@@ -4847,12 +4892,24 @@ final class HostConnection: ObservableObject {
                                     error: message["message"] as? String)
                 return
             }
+            let isOpen = reqId.hasPrefix("host-bot-open:")
+            if isOpen {
+                // Late results must not reselect a Bot, clear a new draft, or end a newer request.
+                guard reqId == botPendingRequestId else { return }
+                guard openingBotId == selectedBotId else {
+                    botRequestTimeout?.cancel()
+                    botPendingRequestId = nil
+                    botBusy = false
+                    botOpenCallbacks.removeValue(forKey: reqId)?(nil)
+                    return
+                }
+            }
             if reqId == botPendingRequestId || botPendingRequestId == nil {
                 botRequestTimeout?.cancel()
                 botRequestTimeout = nil
                 botPendingRequestId = nil
+                botBusy = false
             }
-            botBusy = false
             let status = message["status"] as? String
             let errMessage = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             if status == "error" {
@@ -4871,7 +4928,8 @@ final class HostConnection: ObservableObject {
                 botSnapshot = parsed
             }
             let rawAct = message["activated"] as? [String: Any]
-            let act = parseHostBotActivated(rawAct)
+            let act = status == "error" || status == "conflict" ? nil : parseHostBotActivated(rawAct)
+            if isOpen, act == nil, botError == nil { botError = L10n.tr("唤醒 Bot 失败，请重试") }
             let effectiveRid = act?.runtimeId ?? (botSnapshot?.enabled == true ? ((botSnapshot?.runtimeId?.isEmpty == false) ? botSnapshot?.runtimeId : canonicalBotRuntimeId(botSnapshot?.botId)) : nil)
             if let actRid = effectiveRid, !actRid.isEmpty {
                 if !runtimes.contains(where: { $0.runtimeId == actRid }) {
@@ -6335,6 +6393,13 @@ final class HostConnection: ObservableObject {
     func selectHostBot(_ botId: String) {
         let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = trimmed.isEmpty ? "default" : trimmed
+        if target != selectedBotId, let request = botPendingRequestId, request.hasPrefix("host-bot-open:") {
+            botRequestTimeout?.cancel()
+            botRequestTimeout = nil
+            botPendingRequestId = nil
+            botBusy = false
+            botOpenCallbacks.removeValue(forKey: request)?(nil)
+        }
         let prevSnap = botSnapshot
         let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: prevSnap) } ?? false
         selectedBotId = target
@@ -6431,6 +6496,7 @@ final class HostConnection: ObservableObject {
         botBusy = true
         botError = nil
         let reqId = "host-bot-open:" + UUID().uuidString
+        openingBotId = selectedBotId
         if let completion { botOpenCallbacks[reqId] = completion }
         if !transport.send(buildHostBotOpenMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, prompt: prompt, botId: selectedBotId)) {
             botBusy = false

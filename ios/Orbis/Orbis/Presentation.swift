@@ -588,6 +588,7 @@ struct ChatRow: Identifiable {
     var cardId: String? = nil
     var completedMessageIds: Set<String>? = nil
     var id: String { cardId ?? messages[0].messageId }
+    var plainText: String { copyText ?? (copyMessages ?? messages).map(\.text).joined(separator: "\n\n") }
     var isUser: Bool { messages[0].role == "user" }
     var completedIds: Set<String> { completedMessageIds ?? Set(messages.map(\.messageId)) }
 }
@@ -1617,6 +1618,11 @@ actor SessionDirectoryWorker {
 
 /// CHAT-PATH-01: recognizes a just-typed @ at the editor caret and replaces it with a computer path.
 enum ComputerPathMention {
+    static func appendingReference(_ path: String, to draft: String) -> String {
+        let separator = draft.last?.isWhitespace == false ? " " : ""
+        return draft + separator + referenceText(path) + " "
+    }
+
     struct Insertion: Equatable {
         let text: String
         let caretUTF16: Int

@@ -37,6 +37,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -305,12 +308,13 @@ private fun HistorySearchField(
     onQueryChange: (String) -> Unit,
     focusManager: FocusManager,
     modifier: Modifier = Modifier,
+    placeholder: String = L10n.tr("搜索消息、分支或书签"),
 ) {
     OutlinedTextField(
         value = query,
         onValueChange = onQueryChange,
         modifier = modifier.fillMaxWidth(),
-        placeholder = { Text(L10n.tr("搜索消息、分支或书签"), style = MaterialTheme.typography.bodyMedium) },
+        placeholder = { Text(placeholder, style = MaterialTheme.typography.bodyMedium) },
         leadingIcon = { Icon(OrbisSymbols.Search, contentDescription = null, modifier = Modifier.size(20.dp)) },
         trailingIcon = if (query.isEmpty()) {
             null
@@ -707,5 +711,75 @@ private fun Modifier.historyIndent(depth: Int): Modifier = if (depth <= 0) {
             end = Offset(4.dp.toPx(), size.height),
             strokeWidth = 2.dp.toPx(),
         )
+    }
+}
+
+/** Linear history uses the same local visual card keys as the transcript, not a synthetic /tree. */
+internal data class TranscriptHit(val key: String, val text: String, val user: Boolean)
+
+internal fun transcriptHits(items: List<ChatListItem>, query: String): List<TranscriptHit> {
+    val needle = query.trim()
+    return items.asReversed().mapNotNull { item ->
+        val messages = when (item) {
+            is ChatListItem.UserMessage -> listOf(item.message)
+            is ChatListItem.AssistantTurn -> item.copyMessages
+        }
+        val body = messages.flatMap { message ->
+            message.content.mapNotNull { it.replyCopyText() ?: it.artifact?.fileName ?: it.toolName }
+        }.joinToString("\n")
+        if (body.isBlank()) return@mapNotNull null
+        val match = body.indexOf(needle, ignoreCase = true)
+        if (match < 0) return@mapNotNull null
+        val start = (match - 32).coerceAtLeast(0)
+        val excerpt = compactActivitySummary(body.substring(start, minOf(body.length, start + 320)), 160)
+        TranscriptHit(item.key, if (start == 0) excerpt else "…$excerpt", item is ChatListItem.UserMessage)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TranscriptHistoryPage(
+    projection: ChatPresentationProjection?,
+    onBack: () -> Unit,
+    onLocate: (String) -> Unit,
+    paging: @Composable () -> Unit,
+) {
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { focusManager.clearFocus(); keyboard?.hide() }
+    var query by rememberSaveable { mutableStateOf("") }
+    val results by produceState<List<TranscriptHit>?>(null, projection, query, AppLocalization.language) {
+        val text = query
+        value = withContext(Dispatchers.Default) { transcriptHits(projection?.items.orEmpty(), text) }
+    }
+    val listState = remember(query) { LazyListState() }
+    Scaffold(topBar = {
+        TopAppBar(
+            navigationIcon = {
+                NeumorphIconButton(onClick = onBack, icon = OrbisSymbols.ArrowBack,
+                    contentDescription = L10n.tr("返回聊天"), size = RemoteUi.IconButtonSize)
+            },
+            title = { Text(L10n.tr("会话历史"), fontWeight = FontWeight.SemiBold) },
+        )
+    }) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding).imePadding().padding(horizontal = RemoteUi.PagePadding)) {
+            HistorySearchField(query, { query = it }, focusManager, Modifier.padding(vertical = 8.dp)
+                .testTag("transcript-search"), placeholder = L10n.tr("搜索消息"))
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize().testTag("transcript-results"),
+                contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(HistoryRowSpacing)) {
+                if (results.isNullOrEmpty()) item {
+                    Text(if (results == null) L10n.tr("读取中…") else L10n.tr("没有匹配的消息"))
+                }
+                items(results.orEmpty(), key = TranscriptHit::key) { hit ->
+                    NeumorphSurface(onClick = { onLocate(hit.key) }, shape = RemoteUi.ControlShape,
+                        modifier = Modifier.fillMaxWidth().testTag("transcript-hit-${hit.key}")) {
+                        Text(hit.text, modifier = Modifier.fillMaxWidth().padding(14.dp), maxLines = 3,
+                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+                            color = if (hit.user) LocalOrbisPalette.current.accent else LocalOrbisPalette.current.ink)
+                    }
+                }
+                item { paging() }
+            }
+        }
     }
 }

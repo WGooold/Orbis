@@ -5,6 +5,160 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    @Test fun attachmentPreviewRequiresItsOriginalHostRuntimeAndBoundedPickerSource() {
+        val page = ChatPresentationIdentity("fixture", "orbis-bot", "s", 0)
+        val task = UploadTask("file", page.runtime, page.host, "content://provider/doc", "file.txt", 14, "a".repeat(64), "/fixture")
+        assertEquals(FilePreviewFormat.TEXT, task.previewFormat(page))
+        assertNull(task.previewFormat(page.copy(host = "other")))
+        assertNull(task.previewFormat(page.copy(runtime = "worker")))
+        assertNull(task.copy(sourceUri = "file:///other").previewFormat(page))
+        assertNull(task.copy(displayName = "file.bin").previewFormat(page))
+        assertNull(task.copy(size = Long.MAX_VALUE).previewFormat(page))
+    }
+
+    @Test fun openingOnlyConfirmsItsOwnUnchangedDraftAndActivatedBot() {
+        val request = BotOpening("host-bot-open:a", "dev", "text")
+        val reply = buildJsonObject {
+            put("requestId", request.requestId); put("status", "applied")
+            putJsonObject("snapshot") { put("botId", "dev") }
+            putJsonObject("activated") { put("runtimeId", "orbis-bot:dev") }
+        }
+        assertTrue(request.accepts(reply, "text"))
+        assertFalse(request.accepts(reply, "new text"))
+        assertFalse(request.copy(requestId = "b").accepts(reply, "text"))
+        assertFalse(request.copy(botId = "other").accepts(reply, "text"))
+        assertFalse(request.copy(draft = null).accepts(reply, "text"))
+        assertFalse(request.accepts(JsonObject(reply - "activated"), "text"))
+        assertFalse(request.accepts(JsonObject(reply + ("status" to JsonPrimitive("error"))), "text"))
+    }
+
+    private fun openResult(id: String?, bot: String, status: String = "applied") = buildJsonObject {
+        put("type", "host.bot.result"); if (id != null) put("requestId", id)
+        put("status", status); put("message", "refused")
+        putJsonObject("snapshot") {
+            put("botId", bot); put("name", bot); put("enabled", true); put("revision", 5)
+            put("runtimeId", canonicalBotRuntimeId(bot))
+        }
+        if (status == "applied") putJsonObject("activated") { put("runtimeId", canonicalBotRuntimeId(bot)) }
+    }
+
+    private fun botError(id: String) = buildJsonObject {
+        put("type", "protocol.error"); put("requestId", id); put("message", "late error")
+    }
+
+    @Test fun unrelatedResultsCannotCompleteOrRedirectAnOpen() {
+        val requests = HostBotRequests()
+        val wake = BotOpening("host-bot-open:1", "dev", "draft")
+        val pending = requests.begin(folderState(), wake.requestId, wake)
+        for (message in listOf(openResult("watch", "other"), openResult("dismiss", "dev", "error"),
+            openResult(null, "dev"), openResult("host-bot:old", "dev"), openResult(wake.requestId, "other"),
+            botError("host-bot:old"), botError("host-bot-open:old"))) {
+            val step = requests.receive(pending, message, "dev", "failure") { fail("unrelated draft confirmation") }!!
+            assertSame(pending, step.nextState)
+            assertEquals(wake.requestId, requests.pendingId)
+            assertNull(step.selectRuntimeId)
+            assertFalse(step.deselectOldBot)
+            assertEquals("dev", step.nextSelectedBotId)
+        }
+        assertFalse(botError("session:1").isTrackedBotError())
+        assertNull(reduceHostBotWireMessage(pending, botError("session:1"), wake.requestId, "failure"))
+        val failed = requests.receive(pending, botError(wake.requestId), "dev", "failure") { fail() }!!
+        assertNull(requests.pendingId)
+        assertFalse(failed.nextState.botBusy)
+        assertEquals("late error", failed.nextState.botError)
+        val late = requests.receive(failed.nextState, openResult(wake.requestId, "dev"), "dev", "failure") { fail() }!!
+        assertSame(failed.nextState, late.nextState)
+    }
+
+    @Test fun switchingAwayAndBackInvalidatesEvenAnIdenticalOpeningDraft() {
+        val requests = HostBotRequests()
+        val dev = requireNotNull(folderState().botSnapshot).copy(enabled = true)
+        val other = dev.copy(botId = "other", runtimeId = "orbis-bot:other")
+        var state = folderState().copy(botSnapshot = dev, botSnapshotsById = mapOf("dev" to dev, "other" to other))
+        val drafts = mutableMapOf("dev" to "same", "other" to "independent")
+        fun start(bot: String, id: String) {
+            state = requests.begin(state, id, BotOpening(id, bot, drafts.getValue(bot)))
+        }
+        fun receive(message: JsonObject): HostBotWireReduction {
+            val step = requests.receive(state, message, state.botSnapshot!!.botId, "failure") { wake ->
+                if (wake.accepts(message, drafts.getValue(wake.botId))) drafts.remove(wake.botId)
+            }!!
+            state = step.nextState
+            return step
+        }
+        val first = "host-bot-open:dev1"
+        start("dev", first)
+        state = requests.select(state, "dev").nextState
+        assertEquals(first, requests.pendingId)
+        state = requests.select(state, "other").nextState
+        assertEquals("other", state.botSnapshot?.botId)
+        assertFalse(state.botBusy); assertNull(requests.pendingId)
+        start("other", "host-bot-open:other")
+        val busyOther = state
+        assertNull(receive(openResult(first, "dev")).selectRuntimeId)
+        receive(botError(first))
+        assertSame(busyOther, state)
+        assertSame(state, requests.finish(state, first, "timeout"))
+        state = requests.select(state, "dev").nextState
+        assertFalse(state.botBusy); assertNull(requests.pendingId)
+        receive(openResult(first, "dev"))
+        assertNull(state.botError)
+        val current = "host-bot-open:dev2"
+        start("dev", current)
+        val busyDev = state
+        receive(botError(first)); receive(openResult(first, "dev")); receive(botError("host-bot-open:other"))
+        assertSame(busyDev, state); assertEquals(current, requests.pendingId)
+        assertEquals("same", drafts["dev"])
+        assertEquals("orbis-bot:dev", receive(openResult(current, "dev")).selectRuntimeId)
+        assertNull(requests.pendingId); assertFalse(state.botBusy)
+        assertEquals(mapOf("other" to "independent"), drafts)
+        val settled = state
+        receive(botError(current)); receive(openResult(current, "dev"))
+        assertSame(settled, state)
+    }
+
+    @Test fun supersededOpenCannotRetireConfigurationAndRejectedOpenRetainsDraft() {
+        val requests = HostBotRequests()
+        val wake = BotOpening("host-bot-open:1", "dev", "draft")
+        val pending = requests.begin(folderState(), wake.requestId, wake)
+        val saved = requests.begin(pending, "host-bot:config")
+        val selected = requests.select(saved, "other").nextState
+        assertTrue(selected.botBusy)
+        assertSame(selected, requests.receive(selected, botError(wake.requestId), "other", "error") { fail() }!!.nextState)
+        assertEquals("host-bot:config", requests.pendingId)
+        val error = requests.receive(selected, botError("host-bot:config"), "other", "error") { fail() }!!.nextState
+        assertFalse(error.botBusy); assertEquals("late error", error.botError)
+        val retryWake = wake.copy(requestId = "host-bot-open:retry")
+        val retry = requests.begin(error, retryWake.requestId, retryWake)
+        val denied = openResult(retryWake.requestId, "dev", "error")
+        val step = requests.receive(retry, denied, "dev", "error") { assertFalse(it.accepts(denied, "draft")) }!!
+        assertFalse(step.nextState.botBusy); assertEquals("refused", step.nextState.botError)
+    }
+
+    @Test fun embeddedCommandsRequireTheSelectedSessionEvenDuringBotSwitches() {
+        val state = folderState()
+        val actual = requireNotNull(resolveEffectiveBotRuntime(emptyMap(), state.botSnapshot))
+        val rid = actual.runtimeId
+        val live = state.copy(selectedRuntimeId = rid, runtimes = mapOf(rid to actual))
+        assertTrue(live.ownsBotComposer(rid, actual.sessionId))
+        assertFalse(live.copy(selectedRuntimeId = "worker").ownsBotComposer(rid, actual.sessionId))
+        assertFalse(live.copy(runtimes = emptyMap()).ownsBotComposer(rid, actual.sessionId))
+        assertFalse(live.ownsBotComposer(rid, "new-session"))
+        assertFalse(live.copy(botSnapshot = HostBotSnapshotUi(botId = "other")).ownsBotComposer(rid, actual.sessionId))
+    }
+
+    @Test fun transcriptSearchUsesVisibleCardKeysAndNeverLeaksPrivateFileTargets() {
+        val id = "orbis-message-file:" + "a".repeat(64)
+        val msg = ChatMessage("native", "assistant", listOf(RemoteContent("text", "[ReadMe](<$id>)"),
+            RemoteContent("thinking", "hidden"), RemoteContent("artifact", artifact = RemoteArtifact("art", "note.txt", "text/plain", 1))), 1)
+        val card = ChatListItem.AssistantTurn(listOf(msg), key = "split-card")
+        val user = ChatListItem.UserMessage(ChatMessage("question", "user", listOf(RemoteContent("text", "readme")), 2))
+        assertEquals(listOf("question", "split-card"), transcriptHits(listOf(card, user), " README ").map { it.key })
+        assertEquals("split-card", transcriptHits(listOf(card), "note.txt").single().key)
+        assertTrue(transcriptHits(listOf(card), "hidden").isEmpty())
+        assertTrue(transcriptHits(listOf(card), id).isEmpty())
+    }
+
     // A stale runtime must never open the next task that reused it, or fall back to a draft.
     @Test
     fun workbenchTargetsOnlyTheOriginalSession() {

@@ -263,7 +263,6 @@ struct ChatComposerView: View, Equatable {
 
     private var editor: some View {
         let p = OrbisPalette(scheme)
-        let presentation = activePresentation
         let focused = composerFocus.focused
         return VStack(spacing: 0) {
             if let tasks = runtime.backgroundTasks, tasks.visible {
@@ -378,23 +377,7 @@ struct ChatComposerView: View, Equatable {
             if slash && !textOnly && !voiceInput.isActive { SlashPickerView(commands: facts.commands, selected: $selectedCommand, input: draft, onHistory: onHistory).padding(.top, 10) }
             if isBotMainChat {
                 VStack(spacing: 0) {
-                    OrbisDraftEditor(text: editorDraft,
-                                     focused: Binding(get: { focused }, set: { if composerFocus.focused != $0 { composerFocus.focused = $0 } }),
-                                     placeholder: L10n.tr("向 {0} 发送指令或提问…", actions.connection.botSnapshot?.name ?? "Orbis Bot"),
-                                     ink: UIColor(p.text), placeholderInk: UIColor(p.secondary),
-                                     tint: UIColor(accent),
-                                     font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
-                                     lineFragmentPadding: 0, submitsOnSoftwareReturn: false,
-                                     identifier: "chat-composer",
-                                     programmaticRevision: facts.draftRevision &+ presentation.programmaticRevision &+ voiceInput.draftRevision,
-                                     programmaticSelectionUTF16: draftStorage.programmaticSelectionUTF16,
-                                     measuredHeight: presentation.measuredHeight,
-                                     onEdit: { text, marked, height, selectionUTF16 in
-                                         handleUserDraftEdit(text, marked: marked, height: height, selectionUTF16: selectionUTF16)
-                                     },
-                                     onSubmit: handleReturnSubmit,
-                                     onCancel: { composerFocus.focused = false })
-                        .allowsHitTesting(!voiceInput.isActive)
+                    draftField
                         .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 40)
@@ -406,32 +389,7 @@ struct ChatComposerView: View, Equatable {
                                 composerFocus.focused = false
                             }
                         } else if !textOnly {
-                            let canAttach = facts.canSend && !facts.preparing && attachments.count < 10
-                            Menu {
-                                Button {
-                                    guard actions.isCurrent else { return }
-                                    photoSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
-                                    composerFocus.focused = false
-                                    photoPickerOpen = true
-                                } label: {
-                                    Label(L10n.tr("照片"), systemImage: "photo.on.rectangle")
-                                }
-                                Button {
-                                    guard actions.isCurrent else { return }
-                                    fileSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
-                                    composerFocus.focused = false
-                                    filePickerOpen = true
-                                } label: {
-                                    Label(L10n.tr("文件"), systemImage: "folder")
-                                }
-                            } label: {
-                                OrbisMotionGlyph(symbol: "paperclip", size: 20, activation: 0)
-                                    .foregroundStyle(canAttach ? p.secondary : p.faint)
-                                    .frame(width: 48, height: 48)
-                                    .contentShape(Rectangle())
-                            }
-                            .disabled(!canAttach)
-                            .accessibilityLabel(L10n.tr("添加附件"))
+                            attachmentMenu
                         }
                         if let coord = botFormationCoordinator {
                             OrbisBotCoordinatorFormationSelector(
@@ -440,25 +398,8 @@ struct ChatComposerView: View, Equatable {
                             )
                         }
                         Spacer(minLength: 0)
-                        OrbisIconButton(symbol: voiceInput.isListening || voiceInput.isFinishing ? "stop.fill" : "mic.fill",
-                                        label: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
-                                        tint: voiceInput.isListening ? p.error : p.secondary,
-                                        compact: true) {
-                            guard actions.isCurrent else { return }
-                            composerFocus.focused = false
-                            if voiceInput.isListening { finishVoiceInput() }
-                            else if !voiceInput.isActive { startVoiceInput() }
-                        }.disabled(!voiceInput.isListening && (!facts.canSend || voiceInput.isActive))
-                            .accessibilityIdentifier("chat-voice-input")
-                        if !voiceInput.isActive && runtime.status == "running" && (textOnly || !hasText && attachments.isEmpty) {
-                            OrbisIconButton(symbol: "stop.fill", label: L10n.tr("停止生成"), tint: p.error, compact: true) {
-                                if actions.isCurrent, actions.stopRuntime() { OrbisHaptics.commit() }
-                            }.disabled(!facts.canSend)
-                        } else {
-                            OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: accent, compact: true) {
-                                handleReturnSubmit()
-                            }.disabled(!canSubmit)
-                        }
+                        voiceButton
+                        submitButton
                     }
                     .padding(.horizontal, 4).padding(.bottom, 4)
                 }
@@ -479,79 +420,17 @@ struct ChatComposerView: View, Equatable {
                     } else if textOnly {
                         Color.clear.frame(width: 0, height: 0).accessibilityHidden(true)
                     } else {
-                        let canAttach = facts.canSend && !facts.preparing && attachments.count < 10
-                        Menu {
-                            Button {
-                                guard actions.isCurrent else { return }
-                                photoSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
-                                composerFocus.focused = false
-                                photoPickerOpen = true
-                            } label: {
-                                Label(L10n.tr("照片"), systemImage: "photo.on.rectangle")
-                            }
-                            Button {
-                                guard actions.isCurrent else { return }
-                                fileSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
-                                composerFocus.focused = false
-                                filePickerOpen = true
-                            } label: {
-                                Label(L10n.tr("文件"), systemImage: "folder")
-                            }
-                        } label: {
-                            OrbisMotionGlyph(symbol: "paperclip", size: 22, activation: 0)
-                                .foregroundStyle(canAttach ? accent : p.faint)
-                                .frame(width: 40, height: 40)
-                                .neuSurface(inset: false, radius: 20, intensity: canAttach ? 0.65 : 0, concentric: false, press: false)
-                                .overlay { if !canAttach { Circle().strokeBorder(p.outline, lineWidth: 1) } }
-                                .frame(width: 48, height: 48)
-                                .contentShape(Rectangle())
-                        }
-                        .disabled(!canAttach)
-                        .accessibilityLabel(L10n.tr("添加附件"))
+                        attachmentMenu
                     }
-                    OrbisDraftEditor(text: editorDraft,
-                                     focused: Binding(get: { focused }, set: { if composerFocus.focused != $0 { composerFocus.focused = $0 } }),
-                                     placeholder: L10n.tr(textOnly ? "发给 {0}" : "发给 {0}，/ 命令", agentTitle(kind)),
-                                     ink: UIColor(p.text), placeholderInk: UIColor(p.secondary),
-                                     tint: UIColor(accent),
-                                     font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
-                                     lineFragmentPadding: 0, submitsOnSoftwareReturn: false,
-                                     identifier: "chat-composer",
-                                     programmaticRevision: facts.draftRevision &+ presentation.programmaticRevision &+ voiceInput.draftRevision,
-                                     programmaticSelectionUTF16: draftStorage.programmaticSelectionUTF16,
-                                     measuredHeight: presentation.measuredHeight,
-                                     onEdit: { text, marked, height, selectionUTF16 in
-                                         handleUserDraftEdit(text, marked: marked, height: height, selectionUTF16: selectionUTF16)
-                                     },
-                                     onSubmit: handleReturnSubmit,
-                                     onCancel: { composerFocus.focused = false })
-                        .allowsHitTesting(!voiceInput.isActive)
+                    draftField
                         .padding(.horizontal, 16).padding(.vertical, 16).padding(.trailing, 40)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 56)
                         .orbisField(focused: focused).orbisAnchor(sendFlight.composer)
                         .overlay(alignment: .trailing) {
-                            OrbisIconButton(symbol: voiceInput.isListening || voiceInput.isFinishing ? "stop.fill" : "mic.fill",
-                                            label: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
-                                            tint: voiceInput.isListening ? p.error : accent,
-                                            compact: true) {
-                                guard actions.isCurrent else { return }
-                                composerFocus.focused = false
-                                if voiceInput.isListening { finishVoiceInput() }
-                                else if !voiceInput.isActive { startVoiceInput() }
-                            }.disabled(!voiceInput.isListening && (!facts.canSend || voiceInput.isActive))
-                                .accessibilityIdentifier("chat-voice-input")
-                                .padding(.trailing, 2)
+                            voiceButton.padding(.trailing, 2)
                         }
-                    if !voiceInput.isActive && runtime.status == "running" && (textOnly || !hasText && attachments.isEmpty) {
-                        OrbisIconButton(symbol: "stop.fill", label: L10n.tr("停止生成"), tint: p.error) {
-                            if actions.isCurrent, actions.stopRuntime() { OrbisHaptics.commit() }
-                        }.disabled(!facts.canSend)
-                    } else {
-                        OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: accent) {
-                            handleReturnSubmit()
-                        }.disabled(!canSubmit)
-                    }
+                    submitButton
                 }.padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
             }
         }.padding(.top, 4).background(p.base)
@@ -621,6 +500,93 @@ struct ChatComposerView: View, Equatable {
                 if phase != .active && voiceInput.isListening { finishVoiceInput() }
             }
             .onChange(of: runtime.status) { _, status in if status != "running" { deliveryChoices = false } }
+    }
+
+    // The Bot toolbar has a different layout, not a different editor/IME, voice,
+    // send or interrupt state machine.
+    private var draftField: some View {
+        let p = OrbisPalette(scheme)
+        let presentation = activePresentation
+        let focused = composerFocus.focused
+        let placeholder = isBotMainChat
+            ? L10n.tr("向 {0} 发送指令或提问…", actions.connection.botSnapshot?.name ?? "Orbis Bot")
+            : L10n.tr(textOnly ? "发给 {0}" : "发给 {0}，/ 命令", agentTitle(kind))
+        return OrbisDraftEditor(text: editorDraft,
+                                focused: Binding(get: { focused }, set: { if composerFocus.focused != $0 { composerFocus.focused = $0 } }),
+                                placeholder: placeholder, ink: UIColor(p.text), placeholderInk: UIColor(p.secondary), tint: UIColor(accent),
+                                font: .monospacedDigitSystemFont(ofSize: OrbisTextSize.body, weight: .regular),
+                                lineFragmentPadding: 0, submitsOnSoftwareReturn: false, identifier: "chat-composer",
+                                programmaticRevision: facts.draftRevision &+ presentation.programmaticRevision &+ voiceInput.draftRevision,
+                                programmaticSelectionUTF16: draftStorage.programmaticSelectionUTF16,
+                                measuredHeight: presentation.measuredHeight,
+                                onEdit: { text, marked, height, selectionUTF16 in
+                                    handleUserDraftEdit(text, marked: marked, height: height, selectionUTF16: selectionUTF16)
+                                }, onSubmit: handleReturnSubmit, onCancel: { composerFocus.focused = false })
+            .allowsHitTesting(!voiceInput.isActive)
+    }
+
+    private var voiceButton: some View {
+        let p = OrbisPalette(scheme)
+        return OrbisIconButton(symbol: voiceInput.isListening || voiceInput.isFinishing ? "stop.fill" : "mic.fill",
+                               label: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
+                               tint: voiceInput.isListening ? p.error : (isBotMainChat ? p.secondary : accent), compact: true) {
+            guard actions.isCurrent else { return }
+            composerFocus.focused = false
+            if voiceInput.isListening { finishVoiceInput() }
+            else if !voiceInput.isActive { startVoiceInput() }
+        }.disabled(!voiceInput.isListening && (!facts.canSend || voiceInput.isActive))
+            .accessibilityIdentifier("chat-voice-input")
+    }
+
+    @ViewBuilder private var submitButton: some View {
+        if !voiceInput.isActive && runtime.status == "running" && (textOnly || !hasText && attachments.isEmpty) {
+            OrbisIconButton(symbol: "stop.fill", label: L10n.tr("停止生成"), tint: OrbisPalette(scheme).error, compact: isBotMainChat) {
+                if actions.stopRuntime() { OrbisHaptics.commit() }
+            }.disabled(!facts.canSend)
+        } else {
+            OrbisIconButton(symbol: "arrow.up", label: L10n.tr("发送消息"), tint: accent, compact: isBotMainChat) {
+                handleReturnSubmit()
+            }.disabled(!canSubmit)
+        }
+    }
+
+    private var attachmentMenu: some View {
+        let p = OrbisPalette(scheme)
+        let canAttach = facts.canSend && !facts.preparing && attachments.count < 10
+        return Menu {
+            Button {
+                guard actions.isCurrent else { return }
+                photoSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
+                composerFocus.focused = false
+                photoPickerOpen = true
+            } label: {
+                Label(L10n.tr("照片"), systemImage: "photo.on.rectangle")
+            }
+            Button {
+                guard actions.isCurrent else { return }
+                fileSelection = ChatFileSelection(actions: actions, capacity: max(0, 10 - attachments.count))
+                composerFocus.focused = false
+                filePickerOpen = true
+            } label: {
+                Label(L10n.tr("文件"), systemImage: "folder")
+            }
+        } label: {
+            if isBotMainChat {
+                OrbisMotionGlyph(symbol: "paperclip", size: 20, activation: 0)
+                    .foregroundStyle(canAttach ? p.secondary : p.faint)
+                    .frame(width: 48, height: 48).contentShape(Rectangle())
+            } else {
+                OrbisMotionGlyph(symbol: "paperclip", size: 22, activation: 0)
+                    .foregroundStyle(canAttach ? accent : p.faint)
+                    .frame(width: 40, height: 40)
+                    .neuSurface(inset: false, radius: 20, intensity: canAttach ? 0.65 : 0, concentric: false, press: false)
+                    .overlay { if !canAttach { Circle().strokeBorder(p.outline, lineWidth: 1) } }
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
+            }
+        }
+        .disabled(!canAttach)
+        .accessibilityLabel(L10n.tr("添加附件"))
     }
 
     private func startVoiceInput() {
@@ -811,18 +777,15 @@ struct ChatComposerView: View, Equatable {
             return
         }
         let text = currentDraft
-        let outgoingText: String = {
-            if isBotMainChat && !slash && !text.isEmpty, let coord = botFormationCoordinator {
-                return applyBotFormationPrefix(coord.selected, rawInput: text)
-            }
-            return text
-        }()
+        let body = hasText ? text : L10n.tr("请查看附件。")
+        let outgoingText = isBotMainChat && !slash
+            ? applyBotFormationPrefix(botFormationCoordinator?.selected ?? .auto, rawInput: body) : body
         let existing = Set(actions.pendingSends.items.map(\.messageId))
         let accepted: Bool
         // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
         let messageSlash = slash && command.map(actions.producesMessage) == true
         if slash, let command { accepted = actions.executeSlash(command.name, args: commandArguments(command), composerDraft: messageSlash ? nil : text) }
-        else { accepted = actions.sendMessage(text.isEmpty ? "请查看附件。" : outgoingText, delivery: delivery, attachmentIds: Set(attachments.map(\.id))) }
+        else { accepted = actions.sendMessage(outgoingText, delivery: delivery, attachmentIds: Set(attachments.map(\.id))) }
         if accepted {
             if isBotMainChat && !slash {
                 botFormationCoordinator?.selected = .auto
@@ -833,7 +796,9 @@ struct ChatComposerView: View, Equatable {
             OrbisHaptics.commit()
             if !slash || messageSlash {
                 // 交给消息的附件离开输入框，仍在上传的继续上传（不取消）。
-                actions.releaseUploads(Set(attachments.map(\.id))); setProgrammaticDraft(""); selectedCommand = nil
+                // Slash commands do not carry upload IDs. Never detach unsent files.
+                if !slash { actions.releaseUploads(Set(attachments.map(\.id))) }
+                setProgrammaticDraft(""); selectedCommand = nil
             }
             deliveryChoices = false
         }

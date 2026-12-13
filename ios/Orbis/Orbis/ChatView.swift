@@ -229,7 +229,7 @@ struct ChatView: View {
                 model.unmount(target: target, token: mountToken)
             }
             .task(id: ChatGitPollKey(target: target, active: pageActivity.pollsGit(sceneActive: scenePhase == .active))) {
-                guard !Task.isCancelled, pageActivity.pollsGit(sceneActive: scenePhase == .active), actions.isCurrent else { return }
+                guard resolvedBotIdentity == nil, !Task.isCancelled, pageActivity.pollsGit(sceneActive: scenePhase == .active), actions.isCurrent else { return }
                 ChatDebugProbes.gitPolling()
                 actions.refreshWorkingBranch()
                 while !Task.isCancelled {
@@ -272,11 +272,7 @@ struct ChatView: View {
 
     private func insertWorkspaceReference(_ hostPath: String) {
         guard actions.isCurrent else { return }
-        let mention = ComputerPathMention.referenceText(hostPath)
-        let existing = actions.draft
-        let needsLeadingSpace = !existing.isEmpty && !(existing.last?.isWhitespace ?? true)
-        let updated = existing + (needsLeadingSpace ? " " : "") + mention + " "
-        actions.saveDraft(updated)
+        actions.saveDraft(ComputerPathMention.appendingReference(hostPath, to: actions.draft))
         composerFocus.focused = true
     }
 }
