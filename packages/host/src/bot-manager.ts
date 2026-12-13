@@ -1,3 +1,4 @@
+import { workerSelection, type WorkerBinding, type WorkerSelection } from "./bot-worker-selection.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { exec, execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -195,6 +196,8 @@ type PersistedBotLedger = {
 };
 
 type PersistedItemMeta = {
+  pendingWorkerPrompt?: string;
+  binding?: WorkerBinding;
   result?: string;
   handoff?: Workspace & { requirement: string; submitted?: string };
   workerToken: string;
@@ -343,8 +346,14 @@ export type BotHostCallbacks = {
     prompt?: string;
     configuration?: SessionConfigurationValues;
     savedCodexPermissionIds?: readonly string[];
-  }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string; localWait?: boolean }>;
+    binding?: WorkerBinding;
+  }) => Promise<{ binding?: WorkerBinding; agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string; localWait?: boolean }>;
+  workerTurn?: (runtimeId: string, sessionId: string, kind: AgentKind, turnId: string) => unknown;
+  prepareWorker?: (params: {
+    runtimeId: string; sessionId: string; expectedCwd: string; binding: WorkerBinding; requested: WorkerSelection;
+  }) => Promise<WorkerBinding>;
   sendPrompt: (params: {
+    binding?: WorkerBinding;
     promptCommandId?: string;
     runtimeId: string;
     agentKind: AgentKind;
@@ -1261,8 +1270,8 @@ export class BotManager {
       }
     }
     if (interrupted) await this.#checkpoint(ledger);
-    if (ledger.enabled && this.#callbacks && internal.queuedDispatches.some(q => q.grant)) {
-      await this.#advanceDependentDispatches(ledger, true);
+    if (ledger.enabled && this.#callbacks && internal.queuedDispatches.length) {
+      await this.#advanceDependentDispatches(ledger);
     }
     if (ledger.enabled && this.#callbacks) await this.#recoverEvents();
   }
@@ -1772,6 +1781,8 @@ export class BotManager {
             itemMeta[k] = {
               workerToken: v.workerToken,
               ...(typeof v.result === "string" ? { result: v.result.slice(0, 256) } : {}),
+              ...(typeof v.pendingWorkerPrompt === "string" ? { pendingWorkerPrompt: v.pendingWorkerPrompt } : {}),
+              ...(v.binding ? { binding: v.binding } : {}),
               ...(v.handoff?.manualTree === true ? { handoff: v.handoff } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
               ...(v.inferredIdle ? { inferredIdle: true } : {}),
@@ -2235,6 +2246,7 @@ export class BotManager {
       },
 
       dispatchWorker: async (args) => this.#dispatchWorkerFromTool(args),
+      retryWorkerConfiguration: async args => this.#retryWorkerConfiguration(args),
 
       // Dock replies already run in this queue. A direct follow-up must use it too:
       // the worker can report before the Host returns from sending the prompt.
@@ -2273,12 +2285,14 @@ export class BotManager {
           mode: res.group.mode,
           status: res.group.status,
           launchedNodeIds: res.launchedNodeIds,
+          ...this.#nodeConfigurationFeedback(res.group.nodes, await this.#loadInternalState()),
         };
       },
 
       addCollabNode: async ({ groupId, ...n }) => {
         const res = await this.addCollabNode(groupId, collabNodeFromTool(n));
-        return { nodeId: res.node.nodeId, launched: res.launched };
+        return { nodeId: res.node.nodeId, launched: res.launched,
+          ...this.#nodeConfigurationFeedback([res.node], await this.#loadInternalState()) };
       },
 
       selectRaceWinner: async ({ groupId, nodeId }) => {
@@ -2530,6 +2544,17 @@ export class BotManager {
     }));
   }
 
+  #nodeConfigurationFeedback(nodes: BotCollabNode[], internal: PersistedBotInternalState) {
+    const selections = nodes.flatMap(node => {
+      const binding = node.itemId ? internal.itemMeta[node.itemId]?.binding : undefined;
+      if (!binding) return [];
+      const { requested, confirmed, blocked } = binding;
+      return [{ nodeId: node.nodeId, itemId: node.itemId, requested, confirmed,
+        ...(blocked ? { error: blocked, retry: "retry_worker_configuration" } : {}) }];
+    });
+    return selections.length ? { selections } : {};
+  }
+
   async #inspectWorkbench() {
     const cb = this.#callbacks;
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
@@ -2556,6 +2581,15 @@ export class BotManager {
       needsYouItems,
       runningItems,
       failedItems,
+      workerSelections: items.flatMap(item => {
+        const meta = internal.itemMeta[item.id];
+        if (!meta?.binding) return [];
+        const { requested, confirmed, blocked } = meta.binding;
+        const actualTurn = item.runtimeId && item.sessionId && meta.turnId && item.status === "running"
+          ? cb?.workerTurn?.(item.runtimeId, item.sessionId, item.agentKind, meta.turnId) : null;
+        return [{ itemId: item.id, agentKind: item.agentKind, requested, confirmed, actualTurn: actualTurn ?? null,
+          ...(blocked ? { error: blocked, retry: "retry_worker_configuration" } : {}) }];
+      }),
       queuedDispatches: internal.queuedDispatches,
       waits: internal.waits,
       untrackedSessions,
@@ -2563,7 +2597,7 @@ export class BotManager {
     };
   }
 
-  async #dispatchWorkerFromTool(args: {
+  async #dispatchWorkerFromTool(args: WorkerSelection & {
     title: string;
     repoPath?: string;
     prompt: string;
@@ -2613,7 +2647,9 @@ export class BotManager {
 
     const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
     const agentKind = this.#selectWorkerAgent(args.agentKind, dispatchable);
+    const configuration = workerSelection(args);
     if (!agentKind) {
+      if (args.agentKind) return { ok: false, error: `指定 Agent ${args.agentKind} 不可用`, available: dispatchable };
       return { ok: false, error: "电脑端当前没有可用的编码 Agent，请先在 Orbis Host 中启用至少一种编码 Agent" };
     }
 
@@ -2652,6 +2688,7 @@ export class BotManager {
         worktreeRoot: ledger.worktreeRoot,
         inheritCwd,
         agentKind,
+        ...(configuration ? { configuration } : {}),
         keepOpen: false,
         noEnvelope: false,
         prompt: promptWithFiles,
@@ -2660,7 +2697,7 @@ export class BotManager {
       internal.queuedDispatches.push(queued);
       await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
       this.#notify(await this.read());
-      return { ok: true, status: "queued", itemId: queued.id, agentKind, afterIds };
+      return { ok: true, status: "queued", itemId: queued.id, agentKind, afterIds, ...(configuration ? { requested: configuration } : {}) };
     }
 
     const upstreamSummaries = afterIds.map((depId) => {
@@ -2675,15 +2712,19 @@ export class BotManager {
       branch,
       inheritCwd,
       agentKind,
+      ...(configuration ? { configuration } : {}),
       keepOpen: false,
       noEnvelope: false,
       prompt: promptWithFiles,
       upstreamSummaries,
     });
     this.#notify(await this.read());
+    const blocked = internal.itemMeta[item.id]?.binding?.blocked;
     return {
-      ok: true,
+      ok: !blocked,
+      ...(blocked ? { error: blocked, retry: "retry_worker_configuration" } : {}),
       status: item.status,
+      ...(configuration ? { requested: configuration, confirmed: internal.itemMeta[item.id]?.binding?.confirmed } : {}),
       itemId: item.id,
       ...(item.activitySummary ? { message: item.activitySummary } : {}),
       agentKind: item.agentKind,
@@ -2692,6 +2733,79 @@ export class BotManager {
       runtimeId: item.runtimeId,
       sessionId: item.sessionId,
     };
+  }
+
+  readonly #preparingWorkers = new Set<string>();
+
+  async #retryWorkerConfiguration(args: WorkerSelection & { itemId: string }): Promise<unknown> {
+    const cb = this.#callbacks;
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    const item = ledger.items.find(i => i.id === args.itemId);
+    const meta = internal.itemMeta[args.itemId];
+    const prior = meta?.binding;
+    if (!cb?.prepareWorker || !item?.runtimeId || !item.sessionId || item.agentKind !== "agy" || item.origin === "watched" ||
+      !meta?.pendingWorkerPrompt || !prior?.blocked || item.status !== "needs_you" || this.#preparingWorkers.has(item.id)) {
+      return { ok: false, error: "没有可接续的未发送配置，请核对原会话" };
+    }
+    const { runtimeId, sessionId } = item;
+    const requested = { ...prior.requested, ...workerSelection(args) };
+    const check = () => {
+      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || !ledger.items.includes(item) ||
+        internal.itemMeta[item.id] !== meta || meta.binding !== prior || item.runtimeId !== runtimeId || item.sessionId !== sessionId ||
+        item.status !== "needs_you" || !this.#canManageItem(ledger, item) || cb.runtimeStatus(runtimeId, sessionId) !== "idle") {
+        throw new BotError("任务状态或范围已变化，不能接续");
+      }
+      const d = this.#delivery(ledger, item.id);
+      if (d) {
+        this.#checkGrant(ledger, item.repoPath, d);
+        if (d.phase !== "working") throw new BotError("请先核对托管任务状态");
+      }
+    };
+    this.#preparingWorkers.add(item.id);
+    try {
+      check();
+      const binding = await cb.prepareWorker({ runtimeId, sessionId, expectedCwd: item.cwd, binding: prior, requested });
+      const result = await this.#queueLedgerWrite(async () => {
+        check();
+        meta.binding = binding;
+        if (binding.blocked) {
+          item.pendingPrompt = binding.blocked.slice(0, 512);
+          await this.#saveInternalState(internal);
+          await this.#commitLedger(ledger, {});
+          return { ok: false, error: binding.blocked, itemId: item.id };
+        }
+        const text = meta.pendingWorkerPrompt!;
+        // Claim durably before handing off. An ambiguous send must not be replayed.
+        delete meta.pendingWorkerPrompt;
+        meta.awaitingTurnStart = true;
+        item.status = "running";
+        item.pendingPrompt = null;
+        item.activitySummary = "已确认原生配置";
+        const record = ledger.collabGroups?.find(r => r.group.groupId === item.pipelineGroupId);
+        const node = record?.group.nodes.find(n => n.itemId === item.id);
+        if (record && node) {
+          record.nodeMeta[node.nodeId]!.configuration = requested;
+          node.status = "running";
+          node.activitySummary = item.activitySummary;
+          refreshEdgeActivity(record.group);
+        }
+        await this.#saveInternalState(internal);
+        await this.#commitLedger(ledger, {});
+        if (this.#callbacks !== cb || !ledger.enabled || !this.#canManageItem(ledger, item)) throw new BotError("任务状态已变化");
+        return { ok: true, delivery: cb.sendPrompt({ runtimeId, sessionId, expectedCwd: item.cwd, agentKind: "agy", text, binding }) };
+      });
+      if (!result.delivery) return result;
+      if (!await result.delivery.catch(() => false)) {
+        item.status = "failed";
+        item.summary = "未确认首句送达，请核对原会话";
+        await this.#saveLedger(ledger);
+        return { ok: false, error: item.summary };
+      }
+      return { ok: true, itemId: item.id, requested, confirmed: binding.confirmed };
+    } finally {
+      this.#preparingWorkers.delete(item.id);
+      this.#notify(await this.read());
+    }
   }
 
   async #sendToWorkerFromTool(args: {
@@ -2710,6 +2824,7 @@ export class BotManager {
 
     if (this.#delivery(ledger, item.id)) return { ok: false, error: "请通过托管验收与返工流程处理" };
     const priorMeta = internal.itemMeta[item.id];
+    if (priorMeta?.binding?.blocked || this.#preparingWorkers.has(item.id)) return { ok: false, error: "请先用 retry_worker_configuration 确认原会话配置" };
     if (priorMeta?.handoff) { delete priorMeta.handoff; await this.#saveInternalState(internal); }
     const meta = internal.itemMeta[item.id];
     if (meta?.approval) return { ok: false, error: "请先处理当前请求" };
@@ -2741,6 +2856,7 @@ export class BotManager {
         const resumed = await cb.activateSession({
           target: { type: "resume", agentKind: item.agentKind, sessionId },
           purpose: item.origin === "watched" ? "user" : "worker",
+          ...(meta?.binding ? { binding: meta.binding } : {}),
           prompt: promptText,
           ...(promptCommandId ? { promptCommandId } : {}),
         });
@@ -2759,6 +2875,7 @@ export class BotManager {
           agentKind: item.agentKind,
           sessionId,
           ...(token ? { expectedCwd: item.cwd } : {}),
+          ...(meta?.binding ? { binding: meta.binding } : {}),
           text: promptText,
         });
         if (!sent) return { ok: false, error: `任务 ${item.id} 会话不在线` };
@@ -2847,7 +2964,7 @@ export class BotManager {
   }
 
   #selectWorkerAgent(requested: AgentKind | undefined, available: readonly AgentKind[]): AgentKind | null {
-    if (requested && available.includes(requested)) return requested;
+    if (requested !== undefined) return available.includes(requested) ? requested : null;
     for (const candidate of PREFERRED_WORKER_AGENTS) {
       if (available.includes(candidate)) return candidate;
     }
@@ -3980,6 +4097,7 @@ export class BotManager {
     if (!pair.reviewerId) {
       const peer = await this.#launchWorkerItem(ledger, internal, {
         id: `${item.id}-review`, title: reviewer.title, agentKind: reviewer.agentKind, prompt,
+        ...nodeConfiguration(record, reviewer),
         repoPath: d.repo, inheritCwd: d.cwd, branch: d.branch,
         keepOpen: true, noEnvelope: false, readOnly: true, reviewFor: d,
       });
@@ -3988,6 +4106,7 @@ export class BotManager {
       pair.reviewerId = reviewer.itemId = peer.id;
       reviewer.cwd = peer.cwd;
       reviewer.branch = peer.branch;
+      if (internal.itemMeta[peer.id]?.binding?.blocked) reviewer.status = "needs_you";
     } else {
       const peer = ledger.items.find(i => i.id === pair.reviewerId);
       if (!peer?.runtimeId || !peer.sessionId || !this.#callbacks || this.#callbacks.runtimeStatus(peer.runtimeId, peer.sessionId) !== "idle") {
@@ -3995,7 +4114,7 @@ export class BotManager {
       }
       const workerToken = randomBytes(24).toString("hex");
       const promptCommandId = peer.agentKind === "claude" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
-      internal.itemMeta[peer.id] = { workerToken, taskPrompt: prompt, keepOpen: true,
+      internal.itemMeta[peer.id] = { ...workerGuard(internal.itemMeta[peer.id]), workerToken, taskPrompt: prompt, keepOpen: true,
         previousTurns: previousWorkerTurns(internal.itemMeta[peer.id]),
         ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId } } : {}) };
       peer.status = "running";
@@ -4006,7 +4125,7 @@ export class BotManager {
       pair.waiting = true;
       d.phase = "working";
       if (!await this.#callbacks.sendPrompt({ runtimeId: peer.runtimeId, sessionId: peer.sessionId, agentKind: peer.agentKind,
-        expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}),
+        ...workerGuard(internal.itemMeta[peer.id]), expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}),
         text: renderWorkerDispatchPrompt({ itemId: peer.id, binPath: this.#binPath, targetCwd: d.cwd, workerToken, prompt }) })) {
         throw new BotError("无法送达复审任务");
       }
@@ -4089,7 +4208,7 @@ export class BotManager {
       this.#checkGrant(ledger, item.repoPath, d);
       if (d.phase !== "working" || item.pendingAction) return;
       if (cb.runtimeStatus(runtimeId, sessionId) !== "idle" || !await cb.sendPrompt({ runtimeId, sessionId, agentKind, text,
-        expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}) })) {
+        ...workerGuard(meta), expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}) })) {
         throw new BotError("答复未送达");
       }
     } catch {
@@ -4284,7 +4403,7 @@ export class BotManager {
             delete d.submitted;
             delete d.report;
             const sent = await cb.sendPrompt({ runtimeId: item.runtimeId, sessionId: item.sessionId, agentKind: item.agentKind,
-              expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}),
+              ...workerGuard(internal.itemMeta[item.id]), expectedCwd: d.cwd, ...(promptCommandId ? { promptCommandId } : {}),
               text: renderWorkerDispatchPrompt({ itemId: item.id, binPath: this.#binPath, targetCwd: d.cwd, workerToken,
                 prompt: `原始目标：${d.requirement}\n沿用当前成果，不重复已完成的步骤，只补足以下差距（第 ${d.round}/${limit} 轮）：${reason}\n${DELIVERY_RULES}` }) });
             if (!sent) throw new BotError("返工消息无法送达");
@@ -4316,6 +4435,7 @@ export class BotManager {
       inheritCwd: string | null;
       agentKind: AgentKind;
       configuration?: SessionConfigurationValues;
+      queuedClaim?: QueuedDispatchSpec;
       readOnly?: boolean;
       keepOpen: boolean;
       noEnvelope: boolean;
@@ -4326,6 +4446,8 @@ export class BotManager {
   ): Promise<BotDispatchItem> {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("Service unavailable");
+    const available = cb.dispatchableAgents?.();
+    if (available && !available.includes(spec.agentKind)) throw new BotError(`指定 Agent ${spec.agentKind} 不可用；可用：${available.join("、")}`);
     await this.ensureHome();
 
     // Deferred dependencies and collaboration retries can outlive their initial
@@ -4351,9 +4473,6 @@ export class BotManager {
         this.#checkGrant(ledger, spec.repoPath, spec.grant);
         const workspace = await createWorkspace(spec.repoPath, ledger.worktreeRoot);
         this.#checkGrant(ledger, spec.repoPath, spec.grant);
-        if (spec.upstreamSummaries?.length && !internal.queuedDispatches.some(q => q.id === spec.id && q.launchStarted)) {
-          throw new BotError("接力任务已取消，未启动工人");
-        }
         delivery = { ...workspace, ...spec.grant, phase: "working", round: 1, log: [] };
         targetCwd = workspace.cwd;
       } else if (!spec.inheritCwd && spec.branch) {
@@ -4413,7 +4532,9 @@ export class BotManager {
           });
 
     let checkPermission: (() => void) | undefined;
+    let claim = spec.queuedClaim;
     const requireCurrent = () => {
+      if (claim && (!claim.launchStarted || !internal.queuedDispatches.includes(claim))) throw new BotError("接力任务已取消，未启动工人");
       checkPermission?.();
       if (delivery || spec.reviewFor) this.#checkGrant(ledger, spec.repoPath, (delivery ?? spec.reviewFor)!);
       if (spec.collaboration && !ledger.collabGroups?.some(r => r.group.groupId === spec.collaboration!.groupId && !r.stopPending)) {
@@ -4433,7 +4554,7 @@ export class BotManager {
     // entry is an authority for Codex worker permissions. Keep unrelated launch options.
     // Only Codex exposes a sandbox independent of approvals. DeepSeek's full preset
     // also selects `never`; Claude's bypass mode skips permission checks.
-    let configuration = spec.configuration;
+    let configuration: SessionConfigurationValues | undefined = spec.configuration ? workerSelection(spec.configuration) : undefined;
     const savedCodexPermissionIds: string[] = [];
     if (isCodexKind(spec.agentKind)) {
       const { model, thinking } = configuration ?? {};
@@ -4500,35 +4621,44 @@ export class BotManager {
       ...(collab ? { pipelineGroupId: collab.groupId, round: collab.node.round } : {}),
       ...(spec.reviewFor?.pair ? { pipelineGroupId: spec.reviewFor.pair.id } : {}),
     };
-    recordActivity(item, "已派发");
+    const blocked = activated.binding?.blocked;
+    if (blocked) {
+      item.status = "needs_you";
+      item.pendingPrompt = blocked.slice(0, 512);
+      item.activitySummary = "等待原生配置确认，未发送首句";
+    }
+    recordActivity(item, blocked ? "配置受阻" : "已派发");
     if (activated.localWait && agentKind === "claude") {
       item.status = "needs_you";
       item.pendingPrompt = CLAUDE_LOCAL_WAIT;
     }
     let registered = false;
     try {
+      if (configuration && workerSelection(configuration) && !activated.binding) throw new BotError("工人未确认指定模型或思考档，首句未发送");
       const { delivery: sent, droppedToClose } = await this.#queueLedgerWrite(async () => {
         requireCurrent();
         if (ledger.items.some(i => i.id === item.id)) throw new BotError("任务已登记");
         const dropped = ledger.items.slice(MAX_ITEMS - 1);
         internal.itemMeta[item.id] = {
+          ...(activated.binding ? { binding: activated.binding } : {}),
           workerToken, taskPrompt: spec.prompt.slice(0, 4096),
           ...(handoff ? { handoff } : {}),
           ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId, localWait: !!activated.localWait } } : {}),
           ...(spec.keepOpen ? { keepOpen: true } : {}),
-          ...(spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
+          ...(blocked ? { pendingWorkerPrompt: deliveredPrompt } : spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
         };
         // Do not replay a dependent dispatch after a successful handoff/reload.
+        claim = undefined;
         internal.queuedDispatches = internal.queuedDispatches.filter(q => q.id !== item.id);
         try {
           await this.#saveInternalState(internal);
           requireCurrent();
           if (delivery) {
             ledger.deliveries[item.id] = delivery;
-            item.activitySummary = readOnly ? "正在只读核查" : "在隔离工作树中处理，尚未集成";
+            if (!blocked) item.activitySummary = readOnly ? "正在只读核查" : "在隔离工作树中处理，尚未集成";
           }
-          if (collab) Object.assign(collab.node, { status: "running", itemId: item.id, cwd: item.cwd,
-            branch: item.branch, activitySummary: collab.activity, updatedAt: now });
+          if (collab) Object.assign(collab.node, { status: blocked ? "needs_you" : "running", itemId: item.id, cwd: item.cwd,
+            branch: item.branch, activitySummary: blocked ? item.activitySummary : collab.activity, updatedAt: now });
           await this.#commitLedger(ledger, {}, items => [item, ...items].slice(0, MAX_ITEMS));
           registered = true;
         } catch (err) {
@@ -4559,7 +4689,7 @@ export class BotManager {
         // The Host validates identity/cwd and hands off synchronously. Return the
         // promise boxed: never hold the ledger queue waiting on a Host callback.
         return {
-          delivery: cb.sendPrompt({ runtimeId, agentKind, sessionId, expectedCwd: targetCwd, text: deliveredPrompt, ...(promptCommandId ? { promptCommandId } : {}) }),
+          delivery: blocked ? undefined : cb.sendPrompt({ ...(activated.binding ? { binding: activated.binding } : {}), runtimeId, agentKind, sessionId, expectedCwd: targetCwd, text: deliveredPrompt, ...(promptCommandId ? { promptCommandId } : {}) }),
           droppedToClose,
         };
       });
@@ -4572,10 +4702,12 @@ export class BotManager {
           });
         }
       }
-      if (!(await sent)) throw new BotError("工人任务未能送达");
+      if (sent && !(await sent)) throw new BotError("工人任务未能送达");
       return item;
     } catch (error) {
-      const closed = await cb.closeRuntime?.({ runtimeId, agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
+      // A changed AGY attachment might now be user-owned, even under the same native id.
+      const closed = agentKind === "agy" && activated.binding ? false
+        : await cb.closeRuntime?.({ runtimeId, agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
       if (registered || !closed) {
         await this.#queueLedgerWrite(async () => {
           // A stop can retire a registered member while sendPrompt is pending.
@@ -4601,13 +4733,13 @@ export class BotManager {
     }
   }
 
-  async #advanceDependentDispatches(ledger: PersistedBotLedger, recovering = false): Promise<CascadeResult> {
-    const result = this.#cascade.then(() => this.#drainDependents(ledger, recovering));
+  async #advanceDependentDispatches(ledger: PersistedBotLedger): Promise<CascadeResult> {
+    const result = this.#cascade.then(() => this.#drainDependents(ledger));
     this.#cascade = result.catch(() => {});
     return result;
   }
 
-  async #drainDependents(ledger: PersistedBotLedger, recovering: boolean): Promise<CascadeResult> {
+  async #drainDependents(ledger: PersistedBotLedger): Promise<CascadeResult> {
     const internal = await this.#loadInternalState();
     const launched: BotDispatchItem[] = [];
     const cancelled: Array<{ id: string; title: string; failedDepId: string }> = [];
@@ -4626,7 +4758,7 @@ export class BotManager {
       const batch = [...internal.queuedDispatches];
       for (const q of batch) {
         if (!internal.queuedDispatches.includes(q)) continue;
-        if ((recovering && !q.grant) || ledger.items.length + this.#launchSlots >= MAX_ITEMS) { remaining.push(q); continue; }
+        if (ledger.items.length + this.#launchSlots >= MAX_ITEMS) { remaining.push(q); continue; }
         if (byId.has(q.id) || verified.has(q.id)) { mutated = true; continue; }
 
         const failedDep = q.afterIds.find((depId) => {
@@ -4672,15 +4804,13 @@ export class BotManager {
           return { id: dep.id, title: dep.title, summary: dep.summary };
         });
         try {
-          if (q.grant) {
-            // A crash between activation and saving runtime IDs must never
-            // launch a second worker. An ambiguous claim is surfaced instead.
-            if (q.launchStarted) throw new BotError("接力启动曾中断，请核对会话后重新派单");
-            q.launchStarted = true;
-            await this.#saveInternalState(internal);
-          }
+          // A crash between activation and saving runtime IDs must never
+          // launch a second worker. An ambiguous claim is surfaced instead.
+          if (q.launchStarted) throw new BotError("接力启动曾中断，请核对会话后重新派单");
+          q.launchStarted = true;
+          await this.#saveInternalState(internal);
           const item = await this.#launchWorkerItem(ledger, internal, {
-            id: q.id,
+            id: q.id, queuedClaim: q,
             title: q.title,
             repoPath: q.repoPath,
             branch: q.branch,
@@ -5243,6 +5373,7 @@ export class BotManager {
         return;
       }
       const meta = internal.itemMeta[item.id] ??= { workerToken: "" };
+      if (meta.binding?.blocked) return; // Idle metadata is not a first turn or a configuration acknowledgement.
       if (update.turnId && meta.previousTurns?.includes(update.turnId)) return;
       const delivery = this.#delivery(ledger, item.id);
       if (delivery) {
@@ -5868,7 +5999,7 @@ export class BotManager {
       // Same round, token, native session and checked directory. Do not activate a
       // replacement session, replay the task, or treat delivery of this message as success.
       const idle = cb.runtimeStatus(runtimeId, sessionId) === "idle";
-      const sent = idle && await cb.sendPrompt({ runtimeId, sessionId, agentKind, expectedCwd: item.cwd,
+      const sent = idle && await cb.sendPrompt({ runtimeId, sessionId, agentKind, ...workerGuard(meta), expectedCwd: item.cwd,
         text: renderWorkerReceiptPrompt(this.#binPath, item.id, meta.workerToken),
       }).catch(() => false);
       if (item.pendingAction !== pending || !this.#canManageItem(ledger, item)) return unavailable();
@@ -6293,6 +6424,7 @@ export class BotManager {
                 title: item.title,
                 role: "implementer",
                 agentKind: item.agentKind,
+                ...internal.itemMeta[item.id]?.binding?.requested,
                 prompt: originalPrompt,
                 branch: item.branch,
               },
@@ -6353,6 +6485,7 @@ export class BotManager {
               title: `方案甲 · ${item.agentKind}`,
               role: "contestant",
               agentKind: item.agentKind,
+              ...internal.itemMeta[item.id]?.binding?.requested,
               prompt: originalPrompt,
               branch: item.branch,
             },
@@ -6516,6 +6649,7 @@ export class BotManager {
       const task = [input.initialContract, record.nodeMeta[writer.nodeId]!.prompt].filter(Boolean).join("\n");
       if (task.length > 4096 || reviewOnly(task)) throw new BotError("写审任务范围不明确");
       const item = await this.#launchWorkerItem(ledger, internal, { id: groupId, title: writer.title, prompt: task,
+        ...nodeConfiguration(record, writer),
         grant: { epoch: owner.epoch, requirement: owner.text, mode: ledger.decisionMode },
         repoPath: record.group.repoPath, agentKind: writer.agentKind, branch: null, inheritCwd: null,
         keepOpen: true, noEnvelope: false });
@@ -6523,8 +6657,8 @@ export class BotManager {
       writer.itemId = item.pipelineGroupId = groupId;
       writer.cwd = item.cwd;
       writer.branch = item.branch;
-      writer.status = "running";
-      writer.activitySummary = "在隔离工作树中实现";
+      writer.status = item.status === "needs_you" ? "needs_you" : "running";
+      writer.activitySummary = item.status === "needs_you" ? "等待配置确认" : "在隔离工作树中实现";
       refreshEdgeActivity(record.group);
       ledger.collabGroups = [...(ledger.collabGroups ?? []), record];
       await this.#saveInternalState(internal);
@@ -6664,7 +6798,7 @@ export class BotManager {
     try {
       const item = await this.#launchWorkerItem(ledger, internal, {
         id: itemId, title: node.title, repoPath: group.repoPath, branch, inheritCwd,
-        agentKind: node.agentKind, readOnly: isReadOnlyReviewer, keepOpen: false, noEnvelope: false, prompt,
+        ...nodeConfiguration(record, node), agentKind: node.agentKind, readOnly: isReadOnlyReviewer, keepOpen: false, noEnvelope: false, prompt,
         collaboration: { groupId: group.groupId, node,
           activity: isReadOnlyReviewer ? "正在只读审查工作树" : "在隔离工作树中执行" },
       });
@@ -6722,10 +6856,20 @@ async function runShellPrecheck(command: string, cwd: string): Promise<boolean> 
   }
 }
 
+function workerGuard(meta: PersistedItemMeta | undefined) {
+  return meta?.binding ? { binding: meta.binding } : {};
+}
+
+function nodeConfiguration(record: PersistedCollabGroupRecord, node: BotCollabNode) {
+  const configuration = record.nodeMeta[node.nodeId]?.configuration;
+  return configuration ? { configuration } : {};
+}
+
 function collabNodeFromTool(n: BotForemanCollabNodeToolInput): CollabNodeInput {
   const workspaceFrom = n.workspaceFrom?.trim();
   const reworkToNodeId = n.reworkToNodeId?.trim();
   return {
+    ...workerSelection(n),
     nodeId: n.nodeId,
     title: n.title,
     role: n.role,

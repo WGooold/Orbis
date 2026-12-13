@@ -641,3 +641,20 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     manager.dispose();
   });
 });
+
+it("keeps native choices private and distinct on appended review and writer rework", () => {
+  const record = createCollabGroup({ groupId: "configured", title: "group", mode: "graph", repoPath: "/tmp/repo", nodes: [
+    { nodeId: "a", title: "writer", agentKind: "agy", role: "implementer", prompt: "write", model: "Neon", thinking: "highest" },
+  ] });
+  addNodeToCollabGroup(record, { nodeId: "b", title: "review", role: "reviewer", agentKind: "codex", prompt: "review",
+    model: "different", thinking: "medium", dependsOn: ["a"], workspaceFrom: "a", readOnly: true, reworkTarget: { nodeId: "a", maxRounds: 2 } });
+  const restored = JSON.parse(JSON.stringify(record)) as typeof record;
+  restored.group.nodes[0]!.status = "running";
+  applyNodeOutcome(restored, "a", { status: "completed", summary: "done" });
+  restored.group.nodes[1]!.status = "running";
+  applyNodeOutcome(restored, "b", { status: "completed", verdict: "request_changes", summary: "fix" });
+  expect(restored.group.nodes[0]?.round).toBe(2);
+  expect(restored.nodeMeta.a?.configuration).toEqual({ model: "Neon", thinking: "highest" });
+  expect(restored.nodeMeta.b?.configuration).toEqual({ model: "different", thinking: "medium" });
+  expect(JSON.stringify(restored.group)).not.toContain("Neon");
+});

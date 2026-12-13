@@ -288,3 +288,11 @@ describe("DeepSeek Harness backend", () => {
     expect(JSON.stringify(history.entries)).not.toContain('"arguments":');
   });
 });
+
+it("resolves DSH ACP worker names in the new session and preserves opaque wire values", async () => {
+  const { runtime, cwd, client } = await fixture();
+  const result = await runtime.activate({ type: "new", cwd }, { workerSelection: { model: "Next model" } });
+  expect(result.workerBinding?.confirmed).toEqual({ model: JSON.stringify("next-model") });
+  expect(client.request).toHaveBeenCalledWith("session/set_config_option", { sessionId: "two", configId: "model", value: "next-model" });
+  expect(runtime.directoryEntries().find(item => item.runtimeId === "dsh:one")?.modelSelection?.model).toBe(JSON.stringify("opaque-model"));
+});

@@ -1,3 +1,4 @@
+import type { WorkerSelection, WorkerBinding } from "./bot-worker-selection.js";
 /**
  * Host 的 agent 后端统一端口（spec §7.4 的适配器收口）。
  *
@@ -36,6 +37,7 @@ export type AgentActivateTarget =
   | { type: "resume"; sessionId: string };
 
 export type BackendActivation = {
+  workerBinding?: WorkerBinding;
   /** Actual native restriction observed instead of a requested Bot preset. */
   workerPermissionNotice?: string;
   sessionId?: string;
@@ -52,6 +54,8 @@ export class AgentLaunchRevoked extends ActivationError {
 }
 
 export type AgentActivateContext = {
+  /** Host-only, for ACP engines without a pre-launch catalog. */
+  workerSelection?: WorkerSelection;
   /** Invoke after asynchronous preflight, just before issuing a native launch. */
   requireCurrent?: () => void;
   deviceId?: string;

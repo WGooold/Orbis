@@ -1,3 +1,4 @@
+import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind, BotCollabJoinMode, BotCollabMode, BotCollabRole } from "@orbis/protocol";
 import Type from "typebox";
@@ -5,7 +6,7 @@ import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
 
 export const MAX_BOT_ARCHIVE_BATCH = 20;
 
-export interface BotForemanCollabNodeToolInput {
+export interface BotForemanCollabNodeToolInput extends WorkerSelection {
   nodeId: string;
   title: string;
   role: BotCollabRole;
@@ -36,7 +37,7 @@ export interface BotForemanToolCallbacks {
   watchSession(args: { runtimeId: string }): Promise<unknown>;
   unwatchSession(args: { runtimeId: string }): Promise<unknown>;
   resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
-  dispatchWorker(args: {
+  dispatchWorker(args: WorkerSelection & {
     title: string;
     repoPath?: string;
     prompt: string;
@@ -46,6 +47,7 @@ export interface BotForemanToolCallbacks {
     attachments?: string[];
     inheritCwd?: string;
   }): Promise<unknown>;
+  retryWorkerConfiguration?(args: WorkerSelection & { itemId: string }): Promise<unknown>;
   sendToWorker(args: {
     itemId: string;
     message: string;
@@ -186,7 +188,12 @@ function optionalAncestorId(description: string) {
   );
 }
 
+const WorkerSelectionFields = {
+  model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 1024 }), Type.Null()], { description: "用户指定的原生模型值或完整名称；不猜 ID" })),
+  thinking: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()], { description: "原生思考档值或完整名称；最高档传 highest，不可确认时阻止派发" })),
+};
 const CollabNodeToolFields = {
+  ...WorkerSelectionFields,
   nodeId: Type.String({ minLength: 1 }),
   title: Type.String({ minLength: 1 }),
   role: CollabRoleUnion,
@@ -306,12 +313,13 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
         prompt: Type.String({ minLength: 1 }),
         agentKind: Type.Optional(AgentKindUnion),
+        ...WorkerSelectionFields,
         branch: Type.Optional(Type.String()),
         afterIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         inheritCwd: Type.Optional(Type.String()),
       }),
-      (args: {
+      (args: WorkerSelection & {
         title: string;
         repoPath?: string;
         prompt: string;
@@ -322,6 +330,13 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         inheritCwd?: string;
       }) => cb.dispatchWorker(args),
     ),
+    ...(cb.retryWorkerConfiguration ? [makeTool(
+      "retry_worker_configuration",
+      "接续未发首句的 AGY 工人",
+      "只对配置受阻的原空会话重试，保留原任务和所有省略的约束。仅按用户明确修改的要求覆盖选项。",
+      Type.Object({ itemId: Type.String({ minLength: 1 }), ...WorkerSelectionFields }),
+      (args: WorkerSelection & { itemId: string }) => cb.retryWorkerConfiguration!(args),
+    )] : []),
     makeTool(
       "send_to_worker",
       "向工人发送纠偏或返工指令",
