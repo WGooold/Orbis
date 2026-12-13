@@ -46,13 +46,20 @@ type Receipt = {
 type ActiveTurn = {
   id: string;
   startedAt: number;
-  user: ChatMessage;
+  user?: ChatMessage;
   assistant: ChatMessage;
+  tools: Map<string, ToolSummary>;
+};
+
+// The queue, receipts and stop requests belong to the entire prompt, not to an
+// individual Pi model/tool turn. Only the first turn owns the user message.
+type ActiveRun = {
+  userId: string;
+  turn: ActiveTurn;
   commands: Set<string>;
   stops: Set<string>;
   stopping: boolean;
   queued?: QueuedMessage;
-  tools: Map<string, ToolSummary>;
 };
 
 type ActiveBotSession = {
@@ -70,7 +77,7 @@ type ActiveBotSession = {
   receipts: Map<string, Receipt>;
   queue: QueuedMessage[];
   deliveries: Map<string, QueueEvent>;
-  turn: ActiveTurn | undefined;
+  run: ActiveRun | undefined;
   unsubscribeEngine: () => void;
 };
 
@@ -193,7 +200,7 @@ export class BotForemanBackend {
     if (!runtimeId) return "offline";
     const session = this.#active.get(runtimeId);
     if (!session) return "offline";
-    return session.turn ? "running" : "idle";
+    return session.run ? "running" : "idle";
   }
 
   async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
@@ -308,7 +315,7 @@ export class BotForemanBackend {
         receipts: new Map(),
         queue: [],
         deliveries: new Map(),
-        turn: undefined,
+        run: undefined,
         unsubscribeEngine: () => {},
       };
 
@@ -371,10 +378,10 @@ export class BotForemanBackend {
     const runtimeId = botRuntimeId(botId);
     const session = this.#active.get(runtimeId);
     const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
-    if (session?.turn) {
-      session.turn.stopping = true;
+    if (session?.run) {
+      session.run.stopping = true;
       await session.manager.coreEngine.abort();
-      this.#finishTurn(session, "cancelled");
+      this.#finishRun(session, "cancelled");
     }
     if (session) {
       this.#declineQueue(session);
@@ -398,10 +405,10 @@ export class BotForemanBackend {
     const session = this.#active.get(runtimeId);
     if (!session) return;
     session.unsubscribeEngine();
-    if (session.turn) {
-      session.turn.stopping = true;
+    if (session.run) {
+      session.run.stopping = true;
       await session.manager.coreEngine.abort();
-      this.#finishTurn(session, "cancelled");
+      this.#finishRun(session, "cancelled");
     }
     this.#declineQueue(session);
     session.source.flushPending();
@@ -444,7 +451,7 @@ export class BotForemanBackend {
     };
 
     if (!options?.directOwner) this.#backgroundCommands.add(syntheticCommand);
-    if (session.turn || session.queue.length > 0) {
+    if (session.run || session.queue.length > 0) {
       const item: QueuedMessage = {
         id: syntheticCommand.messageId!,
         command: syntheticCommand,
@@ -452,7 +459,7 @@ export class BotForemanBackend {
         ...(options?.displayText ? { internalPrompt: promptText } : {}),
       };
       if (item.delivery === "steer") {
-        if (session.turn) session.turn.stopping = true;
+        if (session.run) session.run.stopping = true;
         void session.manager.coreEngine.abort();
         session.queue.unshift(item);
       } else {
@@ -462,7 +469,7 @@ export class BotForemanBackend {
       return true;
     }
 
-    void this.#runTurn(
+    void this.#runPrompt(
       session,
       syntheticCommand.messageId!,
       syntheticCommand,
@@ -551,11 +558,11 @@ export class BotForemanBackend {
       }
 
       case "stop": {
-        if (!session.turn) {
+        if (!session.run) {
           this.#result(session, commandId, "not_cancelable");
         } else {
-          session.turn.stopping = true;
-          session.turn.stops.add(commandId);
+          session.run.stopping = true;
+          session.run.stops.add(commandId);
           this.#result(session, commandId, "pending");
           void session.manager.coreEngine.abort();
         }
@@ -643,14 +650,14 @@ export class BotForemanBackend {
         this.#result(session, commandId, "success");
         return;
       }
-      if (previous.status === "pending" && session.turn?.user.messageId === userId) {
-        session.turn.commands.add(commandId);
+      if (previous.status === "pending" && session.run?.userId === userId) {
+        session.run.commands.add(commandId);
       }
       this.#result(session, commandId, previous.status === "success" ? "already_delivered" : previous.status);
       return;
     }
 
-    if (!command.delivery && (session.turn || session.queue.length > 0)) {
+    if (!command.delivery && (session.run || session.queue.length > 0)) {
       this.#result(session, commandId, "failure", "runtime_busy");
       return;
     }
@@ -661,10 +668,10 @@ export class BotForemanBackend {
       if (oldest) session.receipts.delete(oldest);
     }
 
-    if (command.delivery && (session.turn || session.queue.length > 0)) {
+    if (command.delivery && (session.run || session.queue.length > 0)) {
       const item: QueuedMessage = { id: userId, command, delivery: command.delivery };
       if (command.delivery === "steer") {
-        if (session.turn) session.turn.stopping = true;
+        if (session.run) session.run.stopping = true;
         void session.manager.coreEngine.abort();
         session.queue.unshift(item);
       } else {
@@ -675,10 +682,10 @@ export class BotForemanBackend {
       return;
     }
 
-    void this.#runTurn(session, userId, command, commandId);
+    void this.#runPrompt(session, userId, command, commandId);
   }
 
-  async #runTurn(
+  async #runPrompt(
     session: ActiveBotSession,
     userId: string,
     command: PromptCommand,
@@ -694,34 +701,20 @@ export class BotForemanBackend {
       content: [{ type: "text", text: command.text }],
       timestamp: startedAt,
     };
-    const assistantMessage: ChatMessage = {
-      messageId: randomUUID(),
-      role: "assistant",
-      content: [],
-      timestamp: startedAt,
-    };
-    const turn: ActiveTurn = {
-      id: randomUUID(),
-      startedAt,
-      user: userMessage,
-      assistant: assistantMessage,
+    const run: ActiveRun = {
+      userId,
+      turn: this.#newTurn(userMessage),
       commands: new Set(commandId ? [commandId] : []),
       stops: new Set(),
       stopping: false,
       ...(queued ? { queued } : {}),
-      tools: new Map(),
     };
-    session.turn = turn;
+    session.run = run;
 
     if (commandId) this.#result(session, commandId, "pending");
-    this.#upsertLiveMessage(session, turn.user);
-    const startedEvent: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt };
-    session.source.observe(startedEvent);
-    this.#send(session, startedEvent);
+    this.#startTurn(session, run.turn);
     if (queued) {
-      // The turn now owns this input. Publish its live bubble before retiring the
-      // queue row, without waiting for the model to finish (or even stream).
-      session.source.flushPending();
+      // The first turn has published its live bubble before retiring the queue row.
       this.#recordDelivery(session, queued, "delivered");
     }
     this.#publishMetadata(session);
@@ -751,40 +744,63 @@ export class BotForemanBackend {
         void this.#emitCapabilities(session);
       }
 
-      if (res.outcome === "aborted" || turn.stopping) {
+      if (res.outcome === "aborted" || run.stopping) {
         receiptStatus = "cancelled";
       } else if (!res.ok) {
         const fallbackReply =
           res.errorMessage === "no_configured_model_credentials"
             ? NO_MODEL_REPLY
             : `模型调用未能完成：${res.errorMessage ?? "未知错误"}`;
-        if (turn.assistant.content.length === 0) {
-          this.#appendAssistantChunk(session, turn, "text", fallbackReply);
+        if (run.turn.assistant.content.length === 0) {
+          this.#appendAssistantChunk(session, run.turn, "text", fallbackReply);
         }
         receiptStatus = res.errorMessage === "no_configured_model_credentials" ? "success" : "failure";
       } else {
-        if (turn.assistant.content.length === 0 && res.text.trim()) {
-          this.#appendAssistantChunk(session, turn, "text", res.text);
+        if (run.turn.assistant.content.length === 0 && res.text.trim()) {
+          this.#appendAssistantChunk(session, run.turn, "text", res.text);
         }
         receiptStatus = "success";
       }
     } catch (error) {
-      if (turn.assistant.content.length === 0 && !turn.stopping) {
+      if (run.turn.assistant.content.length === 0 && !run.stopping) {
         const detail = error instanceof Error ? error.message : String(error);
-        this.#appendAssistantChunk(session, turn, "text", `模型执行异常：${detail}`);
+        this.#appendAssistantChunk(session, run.turn, "text", `模型执行异常：${detail}`);
       }
-      receiptStatus = turn.stopping ? "cancelled" : "failure";
+      receiptStatus = run.stopping ? "cancelled" : "failure";
     }
 
-    if (session.turn === turn) {
-      this.#finishTurn(session, receiptStatus);
+    if (session.run === run) {
+      this.#finishRun(session, receiptStatus);
     }
   }
 
+  #newTurn(user?: ChatMessage): ActiveTurn {
+    const startedAt = user?.timestamp ?? Date.now();
+    return {
+      id: randomUUID(), startedAt, ...(user ? { user } : {}),
+      assistant: { messageId: randomUUID(), role: "assistant", content: [], timestamp: startedAt },
+      tools: new Map(),
+    };
+  }
+
+  #startTurn(session: ActiveBotSession, turn: ActiveTurn): void {
+    if (turn.user) this.#upsertLiveMessage(session, turn.user);
+    const started: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt: turn.startedAt };
+    session.source.observe(started);
+    session.source.flushPending();
+    this.#send(session, started);
+  }
+
   #handleEngineEvent(session: ActiveBotSession, event: BotCoreStreamEvent): void {
-    const turn = session.turn;
-    if (!turn) return;
-    if (event.type === "text_delta" && event.delta) {
+    const run = session.run;
+    if (!run) return;
+    const { turn } = run;
+    if (event.type === "turn_boundary") {
+      // Like the Pi adapter, close a tool turn without claiming task completion.
+      this.#finishTurn(session, turn, "unknown", event.endedAt);
+      run.turn = this.#newTurn();
+      this.#startTurn(session, run.turn);
+    } else if (event.type === "text_delta" && event.delta) {
       this.#appendAssistantChunk(session, turn, "text", event.delta);
     } else if (event.type === "thinking_delta" && event.delta) {
       this.#appendAssistantChunk(session, turn, "thinking", event.delta);
@@ -882,82 +898,59 @@ export class BotForemanBackend {
     });
   }
 
-  #finishTurn(session: ActiveBotSession, status: Receipt["status"]): void {
-    const turn = session.turn;
-    if (!turn) return;
-    const receipt = session.receipts.get(turn.user.messageId);
-    if (receipt) receipt.status = status;
-
-    for (const cmdId of turn.commands) {
-      this.#result(session, cmdId, status, status === "failure" ? "Bot 回合未能完成" : undefined);
-    }
-
+  #finishTurn(
+    session: ActiveBotSession,
+    turn: ActiveTurn,
+    outcome: "unknown" | "completed" | "failed" | "cancelled",
+    endedAt = Date.now(),
+  ): void {
     const persistedMessages: { messageId: string; entryId: string }[] = [];
-    const keepMessages =
-      status === "success" ||
-      (status === "cancelled" && turn.assistant.content.length > 0) ||
-      turn.assistant.content.length > 0;
-
-    if (turn.queued && !keepMessages) {
-      this.#recordDelivery(session, turn.queued, status === "cancelled" ? "cancelled" : "rejected");
-    }
-
+    const keepMessages = outcome === "completed" || outcome === "unknown" || turn.assistant.content.length > 0;
+    const commit = (message: ChatMessage) => {
+      persistedMessages.push({ messageId: message.messageId, entryId: appendEntry(session.entries, message) });
+      if (message.role !== "tool") this.#send(session, { type: "message.finished", message });
+    };
     if (keepMessages) {
-      if (turn.user.content.length > 0) {
-        persistedMessages.push({
-          messageId: turn.user.messageId,
-          entryId: appendEntry(session.entries, turn.user),
-        });
-        this.#send(session, { type: "message.finished", message: turn.user });
-      }
-      for (const toolSummary of turn.tools.values()) {
-        session.source.discardLiveMessage(toolSummary.tool.toolCallId);
-        if (toolSummary.phase === "finished") {
-          const toolMessage: ChatMessage = {
-            messageId: toolSummary.tool.toolCallId,
-            role: "tool",
-            timestamp: Date.now(),
-            content: [],
-            toolSummary,
-          };
-          persistedMessages.push({
-            messageId: toolMessage.messageId,
-            entryId: appendEntry(session.entries, toolMessage),
-          });
+      if (turn.user) commit(turn.user);
+      if (turn.assistant.content.length > 0) commit(turn.assistant);
+      for (const summary of turn.tools.values()) {
+        if (summary.phase === "finished") {
+          commit({ messageId: summary.tool.toolCallId, role: "tool", timestamp: endedAt, content: [], toolSummary: summary });
         }
       }
-      if (turn.assistant.content.length > 0) {
-        persistedMessages.push({
-          messageId: turn.assistant.messageId,
-          entryId: appendEntry(session.entries, turn.assistant),
-        });
-        this.#send(session, { type: "message.finished", message: turn.assistant });
-      }
-    } else {
-      for (const toolSummary of turn.tools.values()) {
-        session.source.discardLiveMessage(toolSummary.tool.toolCallId);
-      }
     }
 
-    session.turn = undefined;
     const finishedEvent: RuntimeEvent = {
-      type: "turn.finished",
-      turnId: turn.id,
-      startedAt: turn.startedAt,
-      durationMs: Math.max(0, Date.now() - turn.startedAt),
-      outcome: status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
-      persistedMessages,
+      type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,
+      durationMs: Math.max(0, endedAt - turn.startedAt), outcome, persistedMessages,
     };
     session.source.transaction(() => {
       session.source.observe(finishedEvent);
-      session.source.discardLiveMessage(turn.user.messageId);
+      if (turn.user) session.source.discardLiveMessage(turn.user.messageId);
       session.source.discardLiveMessage(turn.assistant.messageId);
+      for (const summary of turn.tools.values()) session.source.discardLiveMessage(summary.tool.toolCallId);
       session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null, persistedMessages);
     });
     session.source.flushPending();
     this.#send(session, finishedEvent);
+  }
 
-    for (const stopId of turn.stops) {
+  #finishRun(session: ActiveBotSession, status: Receipt["status"]): void {
+    const run = session.run;
+    if (!run) return;
+    const receipt = session.receipts.get(run.userId);
+    if (receipt) receipt.status = status;
+
+    for (const cmdId of run.commands) {
+      this.#result(session, cmdId, status, status === "failure" ? "Bot 回合未能完成" : undefined);
+    }
+    // A previous native turn may already have committed the queued user message.
+    if (run.queued && run.turn.user && status !== "success" && !run.turn.assistant.content.length) {
+      this.#recordDelivery(session, run.queued, status === "cancelled" ? "cancelled" : "rejected");
+    }
+    session.run = undefined;
+    this.#finishTurn(session, run.turn, status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed");
+    for (const stopId of run.stops) {
       this.#result(session, stopId, status === "cancelled" ? "success" : "not_cancelable");
     }
 
@@ -967,10 +960,10 @@ export class BotForemanBackend {
     this.#options.onBotStateChanged?.(session.botId);
 
     queueMicrotask(() => {
-      if (this.#stopped || session.turn || this.#active.get(session.runtimeId) !== session) return;
+      if (this.#stopped || session.run || this.#active.get(session.runtimeId) !== session) return;
       const nextItem = session.queue.shift();
       if (nextItem) {
-        void this.#runTurn(
+        void this.#runPrompt(
           session,
           nextItem.id,
           nextItem.command,
@@ -1074,7 +1067,7 @@ export class BotForemanBackend {
       sessionName: session.botName,
       cwd: session.homeDir,
       hostname: session.hostname,
-      status: session.turn ? "running" : "idle",
+      status: session.run ? "running" : "idle",
       sessionGraphSync: true,
       sessionLeafId: session.entries.at(-1)?.entryId ?? null,
       // Mobile selectors match exact /model values, not the resolved provider's bare model ID.
