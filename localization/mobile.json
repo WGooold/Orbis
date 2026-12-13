@@ -2484,5 +2484,18 @@
   "协作已暂停，可在对话中说明下一步": "Collaboration paused. You can follow up in chat.",
   "等待电脑端处理，请检查 Claude Code 终端": "Action needed on your computer. Check the Claude Code terminal.",
   "任务活动": "Task activity",
-  "可能在等待电脑端操作": "May need attention on the computer"
+  "可能在等待电脑端操作": "May need attention on the computer",
+  "需要你确认": "Needs your confirmation",
+  "等待电脑端处理": "Action needed on computer",
+  "进行中与协作": "Active & collaboration",
+  "已完成与结果": "Completed & results",
+  "近期结项记录": "Recent settled records",
+  "已交卷": "Delivered",
+  "原会话就绪": "Session ready",
+  "异常待检": "Needs check",
+  "权限与自动化": "Permissions & automation",
+  "身份与范围": "Identity & scope",
+  "负责目录 ({0})": "Assigned folders ({0})",
+  "切换执行模型": "Switch execution agent",
+  "节点详情": "Node details"
 }

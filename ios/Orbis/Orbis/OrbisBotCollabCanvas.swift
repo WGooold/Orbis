@@ -46,70 +46,164 @@ func collabStatusColor(_ status: String, palette: OrbisPalette) -> Color {
     }
 }
 
-/// Compact embedded mini topology strip inside a Top Live Workbench Collaboration Group Card.
+/// Resolves effective edges for dynamic topologies even when `group.edges` is omitted
+/// and dependencies/feedback are expressed only through `dependsOn` / `reworkTargetNodeId`.
+private func resolvedCollabEdges(_ group: BotCollabGroupUi) -> [BotCollabEdgeUi] {
+    if !group.edges.isEmpty { return group.edges }
+    let byId = Dictionary(uniqueKeysWithValues: group.nodes.map { ($0.nodeId, $0) })
+    var out: [BotCollabEdgeUi] = []
+    for node in group.nodes {
+        for depId in node.dependsOn {
+            guard let src = byId[depId] else { continue }
+            out.append(BotCollabEdgeUi(
+                fromNodeId: depId,
+                toNodeId: node.nodeId,
+                kind: group.mode == "race" ? "race_compete" : "data",
+                label: nil,
+                active: src.status == "completed" || node.status == "running" || node.status == "completed"
+            ))
+        }
+        if let rw = node.reworkTargetNodeId, !rw.isEmpty, byId[rw] != nil {
+            out.append(BotCollabEdgeUi(
+                fromNodeId: node.nodeId,
+                toNodeId: rw,
+                kind: "review_feedback",
+                label: nil,
+                active: node.status == "running" || node.status == "needs_you"
+            ))
+        }
+    }
+    return out
+}
+
+/// Resolves topological layers when explicit `node.layer` values are all zero.
+private func resolvedCollabLayers(_ group: BotCollabGroupUi, edges: [BotCollabEdgeUi]) -> [Int: [BotCollabNodeUi]] {
+    let hasExplicit = group.nodes.contains { $0.layer > 0 }
+    if hasExplicit {
+        return Dictionary(grouping: group.nodes, by: { $0.layer })
+    }
+    var layerOf: [String: Int] = [:]
+    var incoming: [String: [String]] = [:]
+    for node in group.nodes {
+        layerOf[node.nodeId] = 0
+        incoming[node.nodeId] = []
+    }
+    for edge in edges where edge.kind != "review_feedback" {
+        if incoming[edge.toNodeId] != nil, layerOf[edge.fromNodeId] != nil, edge.fromNodeId != edge.toNodeId {
+            incoming[edge.toNodeId]?.append(edge.fromNodeId)
+        }
+    }
+    let cap = max(1, group.nodes.count)
+    for _ in 0..<cap {
+        var changed = false
+        for node in group.nodes {
+            var best = layerOf[node.nodeId] ?? 0
+            for dep in incoming[node.nodeId] ?? [] {
+                let cand = (layerOf[dep] ?? 0) + 1
+                if cand > best && cand < cap { best = cand }
+            }
+            if best != (layerOf[node.nodeId] ?? 0) {
+                layerOf[node.nodeId] = best
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    return Dictionary(grouping: group.nodes, by: { layerOf[$0.nodeId] ?? 0 })
+}
+
+/// Compact embedded mini topology strip inside a Live Workbench Collaboration Group Card.
 struct OrbisBotCollabMiniStrip: View {
     let group: BotCollabGroupUi
     let palette: OrbisPalette
     let onOpenCanvas: () -> Void
 
     var body: some View {
+        let edges = resolvedCollabEdges(group)
+        let grouped = resolvedCollabLayers(group, edges: edges)
+        let layers = grouped.keys.sorted()
+
         Button(action: onOpenCanvas) {
             HStack(spacing: 10) {
                 Canvas { ctx, size in
-                    let grouped = Dictionary(grouping: group.nodes, by: { $0.layer })
-                    let layers = grouped.keys.sorted()
                     guard !layers.isEmpty else { return }
+                    let hasFeedback = edges.contains { $0.kind == "review_feedback" }
                     let padX: CGFloat = 14
                     let stepX = layers.count > 1 ? (size.width - padX * 2) / CGFloat(layers.count - 1) : 0
+                    let usableH = hasFeedback ? max(18, size.height - 8) : size.height
                     var positions: [String: CGPoint] = [:]
 
                     for (li, layer) in layers.enumerated() {
                         let nodes = grouped[layer] ?? []
                         let x = layers.count == 1 ? size.width / 2 : padX + CGFloat(li) * stepX
-                        let stepY = size.height / CGFloat(nodes.count + 1)
+                        let stepY = usableH / CGFloat(nodes.count + 1)
                         for (ni, node) in nodes.enumerated() {
                             positions[node.nodeId] = CGPoint(x: x, y: stepY * CGFloat(ni + 1))
                         }
                     }
 
-                    for edge in group.edges {
+                    for edge in edges {
                         guard let a = positions[edge.fromNodeId], let b = positions[edge.toNodeId] else { continue }
                         var path = Path()
                         if edge.kind == "review_feedback" {
-                            path.move(to: a)
-                            path.addQuadCurve(to: b, control: CGPoint(x: (a.x + b.x) / 2, y: size.height - 2))
+                            path.move(to: CGPoint(x: a.x, y: a.y + 4))
+                            path.addQuadCurve(to: CGPoint(x: b.x, y: b.y + 4), control: CGPoint(x: (a.x + b.x) / 2, y: size.height - 2))
                             ctx.stroke(
                                 path,
                                 with: .color(edge.active ? palette.warning : palette.outline),
-                                style: StrokeStyle(lineWidth: 1.5, dash: [3, 3])
+                                style: StrokeStyle(lineWidth: 1.5, dash: [3.5, 2.5])
                             )
                         } else {
-                            let midX = (a.x + b.x) / 2
-                            path.move(to: a)
-                            path.addCurve(to: b, control1: CGPoint(x: midX, y: a.y), control2: CGPoint(x: midX, y: b.y))
+                            let sx = a.x + 6
+                            let ex = b.x - 6
+                            let midX = (sx + ex) / 2
+                            path.move(to: CGPoint(x: sx, y: a.y))
+                            path.addCurve(to: CGPoint(x: ex - 2, y: b.y), control1: CGPoint(x: midX, y: a.y), control2: CGPoint(x: midX, y: b.y))
+                            let strokeColor = edge.active ? palette.accent : palette.outline
                             ctx.stroke(
                                 path,
-                                with: .color(edge.active ? palette.accent : palette.outline),
+                                with: .color(strokeColor),
                                 style: StrokeStyle(
                                     lineWidth: edge.active ? 1.8 : 1.3,
                                     dash: (edge.kind == "race_compete" && !edge.active) ? [3, 3] : []
                                 )
                             )
+                            if ex > sx + 8 {
+                                var arrow = Path()
+                                arrow.move(to: CGPoint(x: ex, y: b.y))
+                                arrow.addLine(to: CGPoint(x: ex - 4.5, y: b.y - 2.8))
+                                arrow.addLine(to: CGPoint(x: ex - 4.5, y: b.y + 2.8))
+                                arrow.closeSubpath()
+                                ctx.fill(arrow, with: .color(strokeColor))
+                            }
                         }
                     }
 
                     for node in group.nodes {
                         guard let pt = positions[node.nodeId] else { continue }
-                        let col = group.status == "draft" ? palette.accent.opacity(0.68) : collabStatusColor(node.status, palette: palette)
-                        ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9)), with: .color(col))
+                        let col = group.status == "draft" ? palette.accent : collabStatusColor(node.status, palette: palette)
+                        if node.status == "running" || node.status == "needs_you" {
+                            ctx.fill(Path(ellipseIn: CGRect(x: pt.x - 7.5, y: pt.y - 7.5, width: 15, height: 15)), with: .color(col.opacity(0.20)))
+                        }
+                        let circle = Path(ellipseIn: CGRect(x: pt.x - 4.2, y: pt.y - 4.2, width: 8.4, height: 8.4))
+                        if node.status == "queued" || node.status == "skipped" {
+                            ctx.stroke(circle, with: .color(palette.faint), style: StrokeStyle(lineWidth: 1.5))
+                        } else {
+                            ctx.fill(circle, with: .color(col))
+                        }
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
 
-                Text(L10n.tr(group.status == "draft" ? "调整阵型" : "拓扑画布"))
-                    .font(.orbisCaption(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .lineLimit(1)
+                HStack(spacing: 3) {
+                    Text(L10n.tr(group.status == "draft" ? "调整阵型" : "拓扑画布"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.accent.opacity(0.8))
+                }
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 48)
@@ -153,44 +247,69 @@ struct OrbisBotCollabCanvasSheet: View {
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         VStack(spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr(group?.status == "draft" ? "协作阵型草案" : "协作拓扑画布"))
-                        .font(.orbisTitle())
-                        .foregroundStyle(palette.text)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(L10n.tr(group?.status == "draft" ? "协作阵型草案" : "协作拓扑画布"))
+                            .font(.orbisTitle())
+                            .foregroundStyle(palette.text)
+                        if let g = group {
+                            let doneCount = g.nodes.filter { $0.status == "completed" }.count
+                            Text(collabModeDisplayName(g.mode))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(palette.accentSoft, in: Capsule())
+                            Text("\(doneCount)/\(g.nodes.count)")
+                                .font(.orbisCaption())
+                                .monospacedDigit()
+                                .foregroundStyle(palette.secondary)
+                        }
+                    }
                     if let g = group {
-                        Text("\(collabModeDisplayName(g.mode))  \(g.title)")
+                        Text(g.title)
                             .font(.orbisCaption())
                             .foregroundStyle(palette.secondary)
                             .lineLimit(1)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismiss() }
                     .accessibilityIdentifier("orbis-bot-collab-canvas-close")
             }
 
             if let g = group {
+                let edges = resolvedCollabEdges(g)
                 let selectedNode = g.nodes.first(where: { $0.nodeId == selectedNodeId }) ?? g.nodes.first
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 16) {
                         if g.status == "draft" {
                             Text(L10n.tr("零 Token 预览中：点选任意节点可直接切换执行模型或加挂只读审查，确认无误后点击开始执行"))
                                 .font(.orbisCaption())
                                 .foregroundStyle(palette.accent)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 10)
                                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.accentSoft))
                         }
 
-                        layeredGraphView(group: g, selectedId: selectedNode?.nodeId, palette: palette)
+                        layeredGraphView(group: g, edges: edges, selectedId: selectedNode?.nodeId, palette: palette)
 
-                        let feedbackEdges = g.edges.filter { $0.kind == "review_feedback" }
+                        let feedbackEdges = edges.filter { $0.kind == "review_feedback" }
                         if !feedbackEdges.isEmpty {
-                            Text(feedbackEdges.compactMap(\.label).first ?? L10n.tr("审查闭环  第 {0}/{1} 轮", "\(g.currentRound)", "\(g.maxRounds)"))
-                                .font(.orbisCaption(.medium))
-                                .foregroundStyle(g.status == "needs_you" ? palette.warning : palette.secondary)
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.warning)
+                                Text(feedbackEdges.compactMap(\.label).first ?? L10n.tr("审查闭环  第 {0}/{1} 轮", "\(g.currentRound)", "\(g.maxRounds)"))
+                                    .font(.orbisCaption(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(palette.warning)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(palette.warning.opacity(0.14), in: Capsule())
                         }
 
                         if let node = selectedNode {
@@ -198,12 +317,12 @@ struct OrbisBotCollabCanvasSheet: View {
                         }
 
                         if !g.sharedArtifacts.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 Text(L10n.tr("共享交接包"))
                                     .font(.orbisCaption(.semibold))
                                     .foregroundStyle(palette.secondary)
                                 ForEach(g.sharedArtifacts.suffix(4)) { art in
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: 3) {
                                         Text("\(art.nodeId)  \(art.kind)")
                                             .font(.orbisCaption(.semibold))
                                             .foregroundStyle(palette.accent)
@@ -212,14 +331,15 @@ struct OrbisBotCollabCanvasSheet: View {
                                             .foregroundStyle(palette.secondary)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                                    .padding(12)
+                                    .neuSurface(inset: true, radius: 12, intensity: 0.3)
                                 }
                             }
                         }
 
                         groupFooterActions(group: g, palette: palette)
                     }
+                    .padding(.vertical, 2)
                 }
             } else {
                 Spacer()
@@ -241,14 +361,14 @@ struct OrbisBotCollabCanvasSheet: View {
     }
 
     @ViewBuilder
-    private func layeredGraphView(group: BotCollabGroupUi, selectedId: String?, palette: OrbisPalette) -> some View {
-        let grouped = Dictionary(grouping: group.nodes, by: { $0.layer })
+    private func layeredGraphView(group: BotCollabGroupUi, edges: [BotCollabEdgeUi], selectedId: String?, palette: OrbisPalette) -> some View {
+        let grouped = resolvedCollabLayers(group, edges: edges)
         let layers = grouped.keys.sorted()
 
-        VStack(spacing: 22) {
+        VStack(spacing: 26) {
             ForEach(layers, id: \.self) { layer in
                 let rowNodes = grouped[layer] ?? []
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     ForEach(rowNodes) { node in
                         let isSelected = node.nodeId == selectedId
                         let statusCol = group.status == "draft" ? palette.accent : collabStatusColor(node.status, palette: palette)
@@ -260,20 +380,32 @@ struct OrbisBotCollabCanvasSheet: View {
                         }()
 
                         Button {
+                            OrbisHaptics.selectionChanged()
                             selectedNodeId = node.nodeId
                         } label: {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 6) {
-                                    Circle().fill(statusCol).frame(width: 7, height: 7)
+                                    AgentEmblem(kind: node.agentKind, size: 16, recessed: false)
                                     Text(node.title)
                                         .font(.orbisCaption(.semibold))
-                                        .foregroundStyle(palette.text)
+                                        .foregroundStyle(isSelected ? palette.accent : palette.text)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    OrbisBotStatusDot(status: group.status == "draft" ? "idle" : node.status, palette: palette)
+                                        .scaleEffect(0.85)
+                                        .frame(width: 14, height: 14)
+                                }
+                                HStack(spacing: 6) {
+                                    Text(AgentCatalog.botDisplayName(for: node.agentKind))
+                                        .font(.orbisCaption(.medium))
+                                        .foregroundStyle(palette.agent(node.agentKind))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    Text(group.status == "draft" ? L10n.tr("待启动") : collabNodeStatusDisplayName(node.status))
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(statusCol)
                                         .lineLimit(1)
                                 }
-                                Text("\(AgentCatalog.botDisplayName(for: node.agentKind))  \(group.status == "draft" ? L10n.tr("待启动") : collabNodeStatusDisplayName(node.status))")
-                                    .font(.orbisCaption())
-                                    .foregroundStyle(palette.secondary)
-                                    .lineLimit(1)
                                 if let traitTag {
                                     Text(traitTag)
                                         .font(.orbisCaption())
@@ -281,14 +413,16 @@ struct OrbisBotCollabCanvasSheet: View {
                                         .lineLimit(1)
                                 }
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.base))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(isSelected ? palette.accent : statusCol.opacity(0.65), lineWidth: isSelected ? 2 : 1)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 9)
+                            .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+                            .background {
+                                if !isSelected {
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(palette.lift)
+                                }
                             }
+                            .modifier(OptionalInsetSurface(active: isSelected, radius: 12))
                             .opacity(node.status == "skipped" ? 0.52 : 1.0)
                         }
                         .buttonStyle(.plain)
@@ -298,92 +432,134 @@ struct OrbisBotCollabCanvasSheet: View {
                 }
             }
         }
-        .padding(12)
+        .padding(14)
         .backgroundPreferenceValue(CollabNodeBoundsPreferenceKey.self) { anchors in
             GeometryReader { proxy in
                 Canvas { ctx, size in
-                    for edge in group.edges {
+                    for edge in edges {
                         guard let fromAnchor = anchors[edge.fromNodeId],
                               let toAnchor = anchors[edge.toNodeId] else { continue }
                         let fromRect = proxy[fromAnchor]
                         let toRect = proxy[toAnchor]
                         var path = Path()
                         if edge.kind == "review_feedback" {
-                            let start = CGPoint(x: fromRect.maxX - 6, y: fromRect.midY)
-                            let end = CGPoint(x: toRect.maxX - 6, y: toRect.midY)
-                            let ctrlX = min(size.width - 2, max(fromRect.maxX, toRect.maxX) + 22)
+                            let col = edge.active ? palette.warning : palette.warning.opacity(0.45)
+                            let start = CGPoint(x: fromRect.maxX - 4, y: fromRect.midY)
+                            let end = CGPoint(x: toRect.maxX - 4, y: toRect.midY)
+                            let ctrlX = min(size.width - 2, max(fromRect.maxX, toRect.maxX) + 20)
                             path.move(to: start)
                             path.addCurve(to: end, control1: CGPoint(x: ctrlX, y: start.y), control2: CGPoint(x: ctrlX, y: end.y))
                             ctx.stroke(
                                 path,
-                                with: .color(edge.active ? palette.warning : palette.warning.opacity(0.45)),
-                                style: StrokeStyle(lineWidth: 2, dash: [6, 4])
+                                with: .color(col),
+                                style: StrokeStyle(lineWidth: 2, dash: [5, 4])
                             )
+                            var arrow = Path()
+                            arrow.move(to: end)
+                            arrow.addLine(to: CGPoint(x: end.x + 6, y: end.y - 3.5))
+                            arrow.addLine(to: CGPoint(x: end.x + 6, y: end.y + 3.5))
+                            arrow.closeSubpath()
+                            ctx.fill(arrow, with: .color(col))
                         } else {
+                            let col = edge.active ? palette.accent : palette.outline
                             let start = CGPoint(x: fromRect.midX, y: fromRect.maxY)
                             let end = CGPoint(x: toRect.midX, y: toRect.minY)
                             let midY = (start.y + end.y) / 2
                             path.move(to: start)
-                            path.addCurve(to: end, control1: CGPoint(x: start.x, y: midY), control2: CGPoint(x: end.x, y: midY))
+                            path.addCurve(to: CGPoint(x: end.x, y: end.y - 4), control1: CGPoint(x: start.x, y: midY), control2: CGPoint(x: end.x, y: midY))
                             ctx.stroke(
                                 path,
-                                with: .color(edge.active ? palette.accent : palette.outline),
+                                with: .color(col),
                                 style: StrokeStyle(
                                     lineWidth: edge.active ? 2.2 : 1.4,
                                     dash: (edge.kind == "race_compete" && !edge.active) ? [5, 4] : []
                                 )
                             )
+                            var arrow = Path()
+                            arrow.move(to: end)
+                            arrow.addLine(to: CGPoint(x: end.x - 4, y: end.y - 6.5))
+                            arrow.addLine(to: CGPoint(x: end.x + 4, y: end.y - 6.5))
+                            arrow.closeSubpath()
+                            ctx.fill(arrow, with: .color(col))
                         }
                     }
                 }
             }
         }
-        .neuSurface(inset: true, radius: 16, intensity: 0.4)
+        .neuSurface(inset: true, radius: 18, intensity: 0.42)
     }
 
     @ViewBuilder
     private func nodeInspectorCard(group: BotCollabGroupUi, node: BotCollabNodeUi, palette: OrbisPalette) -> some View {
-        let linkedItem = node.itemId.flatMap { id in groupCard?.members.first(where: { $0.id == id }) }
-        let canSwapAgent = group.status == "draft" || node.status == "queued"
+        let linkedItem = node.originalItem(in: groupCard?.members ?? [])
+        let open: (() -> Void)? = linkedItem.flatMap { item in
+            guard store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil else { return nil }
+            return { dismiss(); onOpenNodeItem(item) }
+        }
+        let canSwapAgent = !node.isDispatchNode && (group.status == "draft" || node.status == "queued")
         let alreadyHasReviewer = group.nodes.contains {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)
         }
-        let canAttachReviewer = node.role != "reviewer" && !alreadyHasReviewer && ["draft", "running", "needs_you"].contains(group.status)
+        let canAttachReviewer = !node.isDispatchNode && node.role != "reviewer" && !alreadyHasReviewer && ["draft", "running", "needs_you"].contains(group.status)
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("\(node.title)  \(AgentCatalog.botDisplayName(for: node.agentKind))")
-                    .font(.orbisLabel(.semibold))
-                    .foregroundStyle(palette.text)
-                    .lineLimit(1)
-                Spacer()
-                Text(group.status == "draft" ? L10n.tr("草案待确认") : collabNodeStatusDisplayName(node.status))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                AgentEmblem(kind: node.agentKind, size: 22, recessed: false)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(node.title)
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(2)
+                    HStack(spacing: 8) {
+                        Text(AgentCatalog.botDisplayName(for: node.agentKind))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.agent(node.agentKind))
+                        Text(collabRoleDisplayName(node.role))
+                            .font(.orbisCaption())
+                            .foregroundStyle(palette.secondary)
+                    }
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 5) {
+                    OrbisBotStatusDot(status: group.status == "draft" ? "idle" : node.status, palette: palette)
+                        .scaleEffect(0.85)
+                        .frame(width: 14, height: 14)
+                    Text(group.status == "draft" ? L10n.tr("草案待确认") : collabNodeStatusDisplayName(node.status))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(group.status == "draft" ? palette.accent : collabStatusColor(node.status, palette: palette))
+                }
+            }
+            .allowsHitTesting(false)
+
+            if node.isDispatchNode, let verdict = node.verdict {
+                Text(L10n.tr(verdict == "approve" ? "审查通过" : "需要修改"))
                     .font(.orbisCaption(.semibold))
-                    .foregroundStyle(group.status == "draft" ? palette.accent : collabStatusColor(node.status, palette: palette))
+                    .foregroundStyle(verdict == "approve" ? palette.accent : palette.warning)
+                    .allowsHitTesting(false)
             }
 
-            HStack(spacing: 8) {
-                Text(L10n.tr("角色 {0}", collabRoleDisplayName(node.role)))
-                    .font(.orbisCaption())
-                    .foregroundStyle(palette.secondary)
-                if let branch = node.branch, !branch.isEmpty {
-                    Text(branch)
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
+            if (node.branch?.isEmpty == false) || (node.diffAdditions != nil && node.diffDeletions != nil) {
+                HStack(spacing: 10) {
+                    if let branch = node.branch, !branch.isEmpty {
+                        Text(branch)
+                            .font(.orbisCaption(mono: true))
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
+                    if let add = node.diffAdditions, let del = node.diffDeletions {
+                        Text("+\(add) / -\(del)")
+                            .font(.orbisCaption(.semibold, mono: true))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.accent)
+                    }
                 }
-                if let add = node.diffAdditions, let del = node.diffDeletions {
-                    Text("+\(add) / -\(del)")
-                        .font(.orbisCaption())
-                        .monospacedDigit()
-                        .foregroundStyle(palette.accent)
-                }
+                .allowsHitTesting(false)
             }
 
             if canSwapAgent && candidateAgents.count > 1 {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.tr("切换执行模型（零 Token 即时生效）"))
-                        .font(.orbisCaption(.medium))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L10n.tr("切换执行模型"))
+                        .font(.orbisCaption(.semibold))
                         .foregroundStyle(palette.secondary)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -391,6 +567,7 @@ struct OrbisBotCollabCanvasSheet: View {
                                 let active = agent == node.agentKind
                                 Button {
                                     guard !active else { return }
+                                    OrbisHaptics.selectionChanged()
                                     store.controlHostBot(
                                         action: "set_collab_node_agent",
                                         groupId: group.groupId,
@@ -398,22 +575,22 @@ struct OrbisBotCollabCanvasSheet: View {
                                         agentKind: agent
                                     )
                                 } label: {
-                                    Text(AgentCatalog.botDisplayName(for: agent))
-                                        .font(.orbisCaption(active ? .semibold : .medium))
-                                        .foregroundStyle(active ? palette.accent : palette.text)
-                                        .padding(.horizontal, 12)
-                                        .frame(minHeight: 48)
-                                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(active ? palette.accentSoft : palette.base))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(active ? palette.accent : palette.outline, lineWidth: active ? 1.5 : 1)
-                                        }
+                                    HStack(spacing: 6) {
+                                        AgentEmblem(kind: agent, size: 15, recessed: false)
+                                        Text(AgentCatalog.botDisplayName(for: agent))
+                                            .font(.orbisCaption(active ? .semibold : .medium))
+                                            .foregroundStyle(active ? palette.accent : palette.text)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 44)
+                                    .neuSurface(inset: active, radius: 12, intensity: 0.38)
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(store.connection != .secured || active)
                                 .accessibilityIdentifier("orbis-bot-collab-swap-agent-\(node.nodeId)-\(agent)")
                             }
                         }
+                        .padding(.vertical, 2)
                     }
                 }
             }
@@ -428,46 +605,42 @@ struct OrbisBotCollabCanvasSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                    .allowsHitTesting(false)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let linkedItem {
-                        actionButton(L10n.tr("打开原会话"), primary: false, palette: palette) {
-                            dismiss()
-                            onOpenNodeItem(linkedItem)
+            if !node.isDispatchNode && (canAttachReviewer || node.status == "failed") {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if canAttachReviewer {
+                            actionButton(
+                                L10n.tr("加道只读审查"),
+                                primary: false,
+                                palette: palette,
+                                identifier: "orbis-bot-collab-attach-review-\(node.nodeId)"
+                            ) {
+                                store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
+                            }
                         }
-                    }
-                    if canAttachReviewer {
-                        actionButton(
-                            L10n.tr("加道只读审查"),
-                            primary: false,
-                            palette: palette,
-                            identifier: "orbis-bot-collab-attach-review-\(node.nodeId)"
-                        ) {
-                            store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
-                        }
-                    }
-                    if node.status == "failed" {
-                        actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
-                            store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
-                        }
-                        actionButton(L10n.tr("跳过节点"), primary: false, palette: palette) {
-                            store.controlHostBot(action: "skip_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                        if node.status == "failed" {
+                            actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
+                                store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                            }
+                            actionButton(L10n.tr("跳过节点"), primary: false, palette: palette) {
+                                store.controlHostBot(action: "skip_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                            }
                         }
                     }
                 }
             }
         }
-        .padding(12)
-        .neuSurface(inset: false, radius: 14, intensity: 0.4)
+        .modifier(WorkbenchCard(title: node.title, identifier: "orbis-bot-node-\(node.nodeId)", open: open))
     }
 
     @ViewBuilder
     private func groupFooterActions(group: BotCollabGroupUi, palette: OrbisPalette) -> some View {
         let escalatedRev = pendingEscalatedReviewer(group)
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if group.status == "draft" {
                     actionButton(
                         L10n.tr("开始执行"),
@@ -488,27 +661,25 @@ struct OrbisBotCollabCanvasSheet: View {
                         store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: escalatedRev.nodeId)
                     }
                 }
-                if group.status == "running" || group.status == "needs_you" {
-                    actionButton(L10n.tr("停止协作组"), primary: false, palette: palette) {
+                if !group.nodes.contains(where: \.isDispatchNode) && (group.status == "running" || group.status == "needs_you") {
+                    actionButton(L10n.tr("停止协作组"), primary: false, danger: true, palette: palette) {
                         store.controlHostBot(action: "stop_collab_group", groupId: group.groupId)
                     }
                 }
             }
+            .padding(.vertical, 2)
         }
     }
 
-    private func actionButton(_ title: String, primary: Bool, palette: OrbisPalette, identifier: String? = nil, action: @escaping () -> Void) -> some View {
+    private func actionButton(_ title: String, primary: Bool, danger: Bool = false, palette: OrbisPalette, identifier: String? = nil, action: @escaping () -> Void) -> some View {
+        let tint = danger ? palette.error : (primary ? palette.accent : palette.text)
         let btn = Button(action: action) {
             Text(title)
-                .font(.orbisCaption(.semibold))
-                .foregroundStyle(primary ? palette.accent : palette.text)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 48)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(primary ? palette.accentSoft : palette.base))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(primary ? palette.accent.opacity(0.55) : palette.outline, lineWidth: 1)
-                }
+                .font(.orbisLabel(.semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 46)
+                .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.4)
         }
         .buttonStyle(.plain)
         .disabled(store.connection != .secured)
@@ -517,6 +688,19 @@ struct OrbisBotCollabCanvasSheet: View {
             return AnyView(btn.accessibilityIdentifier(identifier))
         } else {
             return AnyView(btn)
+        }
+    }
+}
+
+private struct OptionalInsetSurface: ViewModifier {
+    let active: Bool
+    let radius: CGFloat
+
+    func body(content: Content) -> some View {
+        if active {
+            content.neuSurface(inset: true, radius: radius, intensity: 0.45)
+        } else {
+            content
         }
     }
 }

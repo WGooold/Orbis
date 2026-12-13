@@ -59,3 +59,5 @@ Update (2026-11-12, implemented; deployment and user acceptance pending): DSH-AC
 ## Verification
 
 [测试规则](../../AGENTS.md#测试)；[dsh-recovery.test.ts](../../packages/host/src/dsh-recovery.test.ts)；[dsh-runtime-recovery.test.ts](../../packages/host/src/dsh-runtime-recovery.test.ts)；[原始证据](../../.artifacts/)。
+
+DSH-ACP-ISOLATION-01: A control RPC timeout cancels only that request and reports an unconfirmed result. A confirmed session close retires only its own pending prompt; actual transport failure still rejects all requests. This does not change Web or Desktop queue admission. See `dsh-client.test.ts`.

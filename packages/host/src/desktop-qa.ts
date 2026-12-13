@@ -4,7 +4,7 @@ import { parseQaActivation, type QaActivation } from "@orbis/protocol";
 
 export interface DesktopQaConfiguration { activation: QaActivation; home: string }
 
-/** Only the explicitly QA-compiled desktop supplies these variables to its private bridge. */
+/** An explicit activation file requires absolute home and state paths. */
 export async function loadDesktopQa(env: NodeJS.ProcessEnv): Promise<DesktopQaConfiguration | undefined> {
   if (!env.ORBIS_QA_ACTIVATION_FILE) return undefined;
   if (!env.ORBIS_QA_HOME || !isAbsolute(env.ORBIS_QA_HOME) || !env.ORBIS_HOST_STATE_DIR || !isAbsolute(env.ORBIS_HOST_STATE_DIR)) {

@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.focus.FocusRequester
@@ -1752,6 +1753,28 @@ internal fun OrbisBotEmptyFormationCards(
     }
 }
 
+// Match the ordinary session surface. The click target encloses the padding, but
+// nested controls and the parent scroll/pager keep their own gestures.
+@Composable
+internal fun BotWorkbenchCard(
+    modifier: Modifier = Modifier,
+    onOpen: (() -> Unit)? = null,
+    spacing: Dp = 8.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val openLabel = if (onOpen != null) L10n.tr("打开原会话") else null
+    NeumorphSurface(
+        modifier = modifier.fillMaxWidth().then(
+            if (openLabel == null) Modifier else Modifier.semantics { onClick(label = openLabel, action = null) },
+        ),
+        onClick = onOpen,
+        contentPadding = 16.dp,
+        pressedColor = androidx.compose.ui.graphics.lerp(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface, 0.05f),
+    ) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(spacing), content = content)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OrbisBotLiveWorkbench(
@@ -1760,7 +1783,6 @@ internal fun OrbisBotLiveWorkbench(
     onOpenExternalRuntime: (String, String?) -> Unit,
     onWatchSession: (String, Boolean) -> Unit,
     onControlCollab: (action: String, groupId: String, nodeId: String?, agentKind: String?) -> Unit = { _, _, _, _ -> },
-    onUpgradeItem: (action: String, itemId: String) -> Unit = { _, _ -> },
     onStopWorker: (String) -> Unit = {},
     onRespond: (BotDispatchItemUi, String, String?) -> Unit,
     onReturn: () -> Unit,
@@ -1777,15 +1799,16 @@ internal fun OrbisBotLiveWorkbench(
     }
     var canvasGroupId by rememberSaveable { mutableStateOf<String?>(null) }
     fun setCanvasGroup(id: String?) { canvasGroupId = id }
-    val activeCollabGroup = board.groups.firstOrNull { it.group.groupId == canvasGroupId }?.group
-    LaunchedEffect(canvasGroupId, activeCollabGroup?.groupId) {
+    val activeCollabGroup = board.groups.firstOrNull { it.group.groupId == canvasGroupId }
+    LaunchedEffect(canvasGroupId, activeCollabGroup?.group?.groupId) {
         if (canvasGroupId != null && activeCollabGroup == null) setCanvasGroup(null)
     }
     if (activeCollabGroup != null && snap != null) {
         OrbisBottomSheet(onDismissRequest = { setCanvasGroup(null) }, maxHeightFraction = 0.88f) {
             OrbisBotCollabCanvasDialog(
-                group = activeCollabGroup,
-                items = board.visibleItems,
+                group = activeCollabGroup.group,
+                items = activeCollabGroup.members,
+                canOpen = { state.workbenchTarget(it.runtimeId, it.sessionId) != null },
                 availableAgents = snap.availableAgents,
                 connected = state.e2eReady,
                 palette = LocalOrbisPalette.current,
@@ -1837,36 +1860,25 @@ internal fun OrbisBotLiveWorkbench(
                     Text(headerSummary, style = MaterialTheme.typography.labelLarge, color = palette.muted)
                 }
                 val renderItem: @Composable (BotDispatchItemUi, Boolean) -> Unit = { item, grouped ->
-                    OrbisBotWorkbenchItemRow(
-                        grouped = grouped,
-                        state = state,
-                        item = item,
-                        palette = palette,
-                        onOpen = { onOpenItem(item) },
-                        onUnwatch = { item.runtimeId?.let { onWatchSession(it, false) } },
-                        onStop = { onStopWorker(item.id) },
-                        onUpgrade = { act -> onUpgradeItem(act, item.id) },
-                    )
+                    // A snapshot can reorder the board between pointer down and release.
+                    key(item.id, item.runtimeId, item.sessionId) {
+                        OrbisBotWorkbenchItemRow(
+                            grouped = grouped,
+                            state = state,
+                            item = item,
+                            palette = palette,
+                            onOpen = { onOpenItem(item) },
+                            onUnwatch = { item.runtimeId?.let { onWatchSession(it, false) } },
+                            onStop = { onStopWorker(item.id) },
+                        )
+                    }
                 }
                 val (pending, other) = board.items.partition { it.needsPersonalDecision(delegating) }
                 pending.forEach { item -> renderItem(item, false) }
                 board.groups.sortedByDescending { it.needsPersonalDecision(delegating) }.forEach { card ->
                     val group = card.group
                     var showingMembers by rememberSaveable(group.groupId) { mutableStateOf(false) }
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.material.lift)
-                            .border(
-                                1.dp,
-                                if (group.status == "draft") palette.accent.copy(alpha = 0.5f) else palette.hairline,
-                                RoundedCornerShape(12.dp),
-                            )
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
-                            .testTag("orbis-bot-collab-group-${group.groupId}"),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    BotWorkbenchCard(Modifier.testTag("orbis-bot-collab-group-${group.groupId}")) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1956,46 +1968,45 @@ internal fun OrbisBotLiveWorkbench(
                         modifier = Modifier.padding(start = 4.dp, top = 4.dp),
                     )
                     unwatchedExternals.forEach { ext ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = RemoteUi.TouchTarget)
-                                .background(palette.material.lift, RoundedCornerShape(12.dp))
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
-                                .testTag("orbis-bot-external-${ext.runtimeId}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        val canOpen = state.workbenchTarget(ext.runtimeId, ext.sessionId) != null
+                        BotWorkbenchCard(
+                            modifier = Modifier.testTag("orbis-bot-external-${ext.runtimeId}"),
+                            onOpen = if (canOpen) ({ onOpenExternalRuntime(ext.runtimeId, ext.sessionId) }) else null,
                         ) {
-                            AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable(role = Role.Button) { onOpenExternalRuntime(ext.runtimeId, ext.sessionId) },
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    ext.title,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    botShortRepoName(ext.cwd),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = palette.muted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                AgentIcon(agentBrand(ext.agentKind), Modifier.size(18.dp))
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        ext.title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        botShortRepoName(ext.cwd),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = palette.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                NeumorphTextButton(
+                                    text = L10n.tr("加入跟踪"),
+                                    onClick = { onWatchSession(ext.runtimeId, true) },
+                                    enabled = state.e2eReady && !state.botBusy,
+                                    dismissOnClick = false,
+                                    modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
                                 )
                             }
-                            NeumorphTextButton(
-                                text = L10n.tr("加入跟踪"),
-                                onClick = { onWatchSession(ext.runtimeId, true) },
-                                enabled = state.e2eReady && !state.botBusy,
-                                dismissOnClick = false,
-                                modifier = Modifier.testTag("orbis-bot-watch-${ext.runtimeId}"),
-                            )
                         }
                     }
 
@@ -2043,9 +2054,8 @@ private fun OrbisBotWorkbenchItemRow(
     onOpen: () -> Unit,
     onUnwatch: () -> Unit,
     onStop: () -> Unit,
-    onUpgrade: (String) -> Unit = {},
 ) {
-    val canOpen = (!item.runtimeId.isNullOrBlank() && item.runtimeId in state.runtimes) || !item.sessionId.isNullOrBlank()
+    val canOpen = state.workbenchTarget(item.runtimeId, item.sessionId) != null
     val originLabel = if (item.isWatched) L10n.tr("跟踪") else L10n.tr("任务")
     val statusLabel = when (item.status) {
         "needs_you" -> L10n.tr("待确认")
@@ -2072,19 +2082,10 @@ private fun OrbisBotWorkbenchItemRow(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(palette.material.lift)
-            .border(
-                1.dp,
-                if (item.status == "needs_you") palette.warning.copy(alpha = 0.4f) else palette.hairline,
-                RoundedCornerShape(12.dp),
-            )
-            .padding(horizontal = 12.dp, vertical = 10.dp)
-            .testTag("orbis-bot-item-${item.id}"),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    BotWorkbenchCard(
+        modifier = Modifier.testTag("orbis-bot-item-${item.id}"),
+        onOpen = if (canOpen) onOpen else null,
+        spacing = 6.dp,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2157,47 +2158,13 @@ private fun OrbisBotWorkbenchItemRow(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (canOpen) {
-                NeumorphTextButton(
-                    text = L10n.tr("打开原会话"),
-                    onClick = onOpen,
-                    dismissOnClick = false,
-                    modifier = Modifier.testTag("orbis-bot-open-origin-${item.id}"),
-                )
-            }
-            if (item.status == "running") {
-                if (!item.isWatched || !item.runtimeId.isNullOrBlank()) {
-                    NeumorphTextButton(
-                        text = if (item.isWatched) L10n.tr("取消跟踪") else L10n.tr("停止"),
-                        onClick = if (item.isWatched) onUnwatch else onStop,
-                        dismissOnClick = false,
-                    )
-                }
-            } else if (item.status == "completed" || item.status == "failed") {
-                if (!grouped && !item.isWatched && item.status == "completed" && item.pipelineGroupId.isNullOrBlank()) {
-                    NeumorphTextButton(
-                        text = L10n.tr("找人审查"),
-                        onClick = { onUpgrade("upgrade_item_review") },
-                        enabled = state.e2eReady && !state.botBusy,
-                        dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-upgrade-review-${item.id}"),
-                    )
-                    NeumorphTextButton(
-                        text = L10n.tr("换模型对比"),
-                        onClick = { onUpgrade("upgrade_item_compare") },
-                        enabled = state.e2eReady && !state.botBusy,
-                        dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-upgrade-compare-${item.id}"),
-                    )
-                }
-            }
+        if (item.status == "running" && (!item.isWatched || !item.runtimeId.isNullOrBlank())) {
+            NeumorphTextButton(
+                text = if (item.isWatched) L10n.tr("取消跟踪") else L10n.tr("停止"),
+                onClick = if (item.isWatched) onUnwatch else onStop,
+                dismissOnClick = false,
+                modifier = Modifier.align(Alignment.End),
+            )
         }
     }
 }
@@ -2277,6 +2244,12 @@ internal fun OrbisBotSettledArchiveBar(
     }
 }
 
+internal fun botDockDecision(kind: String, optionId: String): String = when {
+    kind == "approval" && optionId == "approve_once" -> "approve_once"
+    optionId == "reject" || optionId == "deny" -> "reject"
+    else -> "select"
+}
+
 /**
  * Floating 0-Token Decision Dock (`吸底拍板坞`) anchored directly above the composer
  * whenever an active dispatch or watched session enters `needs_you`.
@@ -2303,19 +2276,11 @@ internal fun OrbisBotDecisionDock(
 
     if (pendingItem != null) {
         val action = pendingItem.pendingAction
-        val canOpen = (!pendingItem.runtimeId.isNullOrBlank() && pendingItem.runtimeId in state.runtimes) || !pendingItem.sessionId.isNullOrBlank()
-        NeumorphSurface(
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .border(1.dp, palette.warning.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                .testTag("orbis-bot-decision-dock"),
-            shape = RoundedCornerShape(16.dp),
-            shadowScale = 0.45f,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        val canOpen = state.workbenchTarget(pendingItem.runtimeId, pendingItem.sessionId) != null
+        key(pendingItem.id, action?.requestId) {
+            BotWorkbenchCard(
+                modifier = modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("orbis-bot-decision-dock"),
+                onOpen = if (canOpen) ({ onOpenItem(pendingItem) }) else null,
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2343,16 +2308,6 @@ internal fun OrbisBotDecisionDock(
                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
-                    if (canOpen) {
-                        Text(
-                            L10n.tr("打开原会话"),
-                            modifier = Modifier
-                                .clickable(role = Role.Button) { onOpenItem(pendingItem) }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.accent,
-                        )
-                    }
                 }
                 Text(
                     if (action == null && pendingItem.agentKind == "claude") L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
@@ -2362,7 +2317,7 @@ internal fun OrbisBotDecisionDock(
                         ?: L10n.tr("需要你确认下一步操作"),
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.ink,
-                    maxLines = 3,
+                    maxLines = if (action?.options?.firstOrNull()?.id == "delegate_mcp_always") Int.MAX_VALUE else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
                 action?.commandPreview?.takeIf(String::isNotBlank)?.let { cmd ->
@@ -2379,27 +2334,23 @@ internal fun OrbisBotDecisionDock(
                             .padding(8.dp),
                     )
                 }
-                Row(
+                if (action != null) Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (action?.requestId?.startsWith("delivery-") == true) {
+                    if (action.requestId.startsWith("delivery-")) {
                         NeumorphTextButton(
                             text = L10n.tr("停止"),
                             onClick = { onRespond(pendingItem, "reject", null) },
                             enabled = state.e2eReady && !state.botBusy,
                             dismissOnClick = false,
                         )
-                    } else if (action != null && action.options.isNotEmpty()) {
+                    } else if (action.options.isNotEmpty()) {
                         action.options.take(3).forEach { opt ->
                             val isApprove = opt.tone == "primary" || opt.id == "approve" || opt.id == "allow"
                             val isDanger = opt.tone == "danger" || opt.id == "reject" || opt.id == "deny"
-                            val decision = when {
-                                opt.id == "approve" || opt.id == "allow" -> "approve"
-                                opt.id == "reject" || opt.id == "deny" -> "reject"
-                                else -> "select"
-                            }
+                            val decision = botDockDecision(action.kind, opt.id)
                             NeumorphTextButton(
                                 text = opt.label,
                                 onClick = { onRespond(pendingItem, decision, opt.id) },
@@ -2410,7 +2361,7 @@ internal fun OrbisBotDecisionDock(
                                 modifier = Modifier.testTag("orbis-bot-dock-opt-${opt.id}"),
                             )
                         }
-                    } else if (action != null) {
+                    } else if (action.kind != "approval") {
                         NeumorphTextButton(
                             text = L10n.tr("拒绝"),
                             onClick = { onRespond(pendingItem, "reject", null) },
@@ -2427,13 +2378,6 @@ internal fun OrbisBotDecisionDock(
                             dismissOnClick = false,
                             modifier = Modifier.testTag("orbis-bot-dock-approve"),
                         )
-                    } else if (canOpen) {
-                        NeumorphTextButton(
-                            text = L10n.tr("前往原会话处理"),
-                            onClick = { onOpenItem(pendingItem) },
-                            filled = true,
-                            dismissOnClick = false,
-                        )
                     }
                 }
             }
@@ -2444,100 +2388,88 @@ internal fun OrbisBotDecisionDock(
     val group = actionableGroup ?: return
     val isDraft = group.status == "draft"
     val escalatedRev = remember(group) { pendingEscalatedReviewer(group) }
-    val dockBorder = if (isDraft) palette.accent.copy(alpha = 0.5f) else palette.warning.copy(alpha = 0.5f)
 
-    NeumorphSurface(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp)
-            .border(1.dp, dockBorder, RoundedCornerShape(16.dp))
-            .testTag("orbis-bot-decision-dock"),
-        shape = RoundedCornerShape(16.dp),
-        shadowScale = 0.45f,
+    BotWorkbenchCard(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 6.dp).testTag("orbis-bot-decision-dock"),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OrbisBotStatusDot(status = if (isDraft) "running" else "needs_you", palette = palette)
+            OrbisBotStatusDot(status = if (isDraft) "running" else "needs_you", palette = palette)
+            Text(
+                text = when {
+                    isDraft -> L10n.tr("阵型草案已就绪 · {0}", group.title)
+                    escalatedRev != null -> L10n.tr("审查已达轮次上限 · {0}", group.title)
+                    else -> group.title
+                },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (pendingCount > 1) {
                 Text(
-                    text = when {
-                        isDraft -> L10n.tr("阵型草案已就绪 · {0}", group.title)
-                        escalatedRev != null -> L10n.tr("审查已达轮次上限 · {0}", group.title)
-                        else -> group.title
-                    },
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.titleSmall,
+                    "+${pendingCount - 1}",
+                    style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = palette.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (pendingCount > 1) {
-                    Text(
-                        "+${pendingCount - 1}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (isDraft) palette.accent else palette.warning,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background((if (isDraft) palette.accent else palette.warning).copy(alpha = 0.16f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-                Text(
-                    L10n.tr("查看画布"),
+                    color = if (isDraft) palette.accent else palette.warning,
                     modifier = Modifier
-                        .clickable(role = Role.Button) { onInspectCollabGroup(group.groupId) }
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.accent,
+                        .clip(RoundedCornerShape(999.dp))
+                        .background((if (isDraft) palette.accent else palette.warning).copy(alpha = 0.16f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
             Text(
-                text = when {
-                    isDraft -> L10n.tr("共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动", group.nodes.size)
-                    escalatedRev != null -> escalatedRev.summary ?: escalatedRev.activitySummary ?: L10n.tr("审查未通过，已保留现场")
-                    else -> L10n.tr("协作已暂停，可在对话中说明下一步")
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(
+                L10n.tr("查看画布"),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (isDraft) {
-                    NeumorphTextButton(
-                        text = L10n.tr("调整阵型"),
-                        onClick = { onInspectCollabGroup(group.groupId) },
-                        dismissOnClick = false,
-                    )
-                    NeumorphTextButton(
-                        text = L10n.tr("开始执行"),
-                        onClick = { onControlCollab("start_collab_group", group.groupId, null, null) },
-                        enabled = state.e2eReady && !state.botBusy,
-                        filled = true,
-                        dismissOnClick = false,
-                        modifier = Modifier.testTag("orbis-bot-dock-start-draft"),
-                    )
-                } else if (escalatedRev != null) {
-                    NeumorphTextButton(
-                        text = L10n.tr("再跑一轮"),
-                        onClick = { onControlCollab("retry_collab_node", group.groupId, escalatedRev.nodeId, null) },
-                        enabled = state.e2eReady && !state.botBusy,
-                        dismissOnClick = false,
-                    )
-                }
+                    .clickable(role = Role.Button) { onInspectCollabGroup(group.groupId) }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.accent,
+            )
+        }
+        Text(
+            text = when {
+                isDraft -> L10n.tr("共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动", group.nodes.size)
+                escalatedRev != null -> escalatedRev.summary ?: escalatedRev.activitySummary ?: L10n.tr("审查未通过，已保留现场")
+                else -> L10n.tr("协作已暂停，可在对话中说明下一步")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.ink,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (isDraft) {
+                NeumorphTextButton(
+                    text = L10n.tr("调整阵型"),
+                    onClick = { onInspectCollabGroup(group.groupId) },
+                    dismissOnClick = false,
+                )
+                NeumorphTextButton(
+                    text = L10n.tr("开始执行"),
+                    onClick = { onControlCollab("start_collab_group", group.groupId, null, null) },
+                    enabled = state.e2eReady && !state.botBusy,
+                    filled = true,
+                    dismissOnClick = false,
+                    modifier = Modifier.testTag("orbis-bot-dock-start-draft"),
+                )
+            } else if (escalatedRev != null) {
+                NeumorphTextButton(
+                    text = L10n.tr("再跑一轮"),
+                    onClick = { onControlCollab("retry_collab_node", group.groupId, escalatedRev.nodeId, null) },
+                    enabled = state.e2eReady && !state.botBusy,
+                    dismissOnClick = false,
+                )
             }
         }
     }
@@ -2680,20 +2612,19 @@ internal fun OrbisBotWorkspaceScreen(
                         state = state,
                         onOpenItem = onOpenWorkerItem,
                         onOpenExternalRuntime = { rid, sid ->
-                            val rt = state.runtimes[rid]
-                            if (rt != null) onOpenDirectRuntime(rt)
-                            else if (!sid.isNullOrBlank()) {
-                                if (onOpenExternalSession != null) onOpenExternalSession(sid)
-                                else if (state.hostId != null) model.openSession(state.hostId, sid)
+                            when (val target = state.workbenchTarget(rid, sid)) {
+                                is WorkbenchTarget.Live -> onOpenDirectRuntime(target.runtime)
+                                is WorkbenchTarget.Saved -> {
+                                    if (onOpenExternalSession != null) onOpenExternalSession(target.sessionId)
+                                    else model.openSession(target.hostId, target.sessionId)
+                                }
+                                null -> Unit
                             }
                         },
                         onWatchSession = { rid, watch -> model.watchHostBotSession(rid, watch) },
                         onStopWorker = { itemId -> model.controlHostBot(action = "stop_worker", itemId = itemId) },
                         onControlCollab = { action, groupId, nodeId, agentKind ->
                             model.controlHostBot(action = action, groupId = groupId, nodeId = nodeId, agentKind = agentKind)
-                        },
-                        onUpgradeItem = { action, itemId ->
-                            model.controlHostBot(action = action, itemId = itemId)
                         },
                         onRespond = { item, decision, optionId ->
                             val reqId = item.pendingAction?.requestId ?: return@OrbisBotLiveWorkbench

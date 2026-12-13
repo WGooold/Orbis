@@ -33,7 +33,7 @@ export function agyOptions(native: unknown): AgyOptions | undefined {
     for (const item of nativeValues) {
       const option = record(item);
       if (typeof option.value !== "string" || !option.value || option.value.length > maxLength || values.has(option.value)
-        || typeof option.name !== "string" || !option.name.trim()) continue;
+        || typeof option.name !== "string" || !option.name.trim()) return undefined;
       values.add(option.value);
       choices.push({ value: option.value, label: option.name.trim().slice(0, 128),
         ...(typeof option.description === "string" ? { description: option.description.slice(0, 256) } : {}) });

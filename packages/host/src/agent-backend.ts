@@ -1,3 +1,4 @@
+import type { WorkerSelection, WorkerBinding } from "./bot-worker-selection.js";
 /**
  * Host 的 agent 后端统一端口（spec §7.4 的适配器收口）。
  *
@@ -36,6 +37,7 @@ export type AgentActivateTarget =
   | { type: "resume"; sessionId: string };
 
 export type BackendActivation = {
+  workerBinding?: WorkerBinding;
   /** Actual native restriction observed instead of a requested Bot preset. */
   workerPermissionNotice?: string;
   sessionId?: string;
@@ -52,6 +54,8 @@ export class AgentLaunchRevoked extends ActivationError {
 }
 
 export type AgentActivateContext = {
+  /** Host-only, for ACP engines without a pre-launch catalog. */
+  workerSelection?: WorkerSelection;
   /** Invoke after asynchronous preflight, just before issuing a native launch. */
   requireCurrent?: () => void;
   deviceId?: string;
@@ -85,9 +89,11 @@ export interface AgentBackend {
   setToolContentStore?(store: ToolContentStore, hostId: string): void;
   /** 后端进程就绪、能承接请求。未就绪的后端不进 agents 快照、不拉目录、不认领命令。 */
   isReady(): boolean;
-  /** 该 runtimeId 是否归本后端（命令路由的归属判定，一次命中）。 */
+  /** Only a live, native Codex Apps approval may supply this policy key. */
+  mcpAlways?(runtimeId: string, requestId: string): import("./codex-interactions.js").CodexMcpAlways | undefined;
   /** Optional native proof for a specific pending, non-standing permission. */
   delegableRead?(runtimeId: string, requestId: string): { operation: string; cwd: string; once: string } | undefined;
+  /** 该 runtimeId 是否归本后端（命令路由的归属判定，一次命中）。 */
   ownsRuntime(runtimeId: string): boolean;
   /** Reconcile a backend-owned notification inventory without issuing a chat command. */
   syncNotifications?(runtimeId: string): void;

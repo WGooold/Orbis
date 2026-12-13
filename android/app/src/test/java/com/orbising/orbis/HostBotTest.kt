@@ -5,6 +5,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    // A stale runtime must never open the next task that reused it, or fall back to a draft.
+    @Test
+    fun workbenchTargetsOnlyTheOriginalSession() {
+        val live = RuntimeSummary(runtimeId = "r", name = "worker", cwd = "/repo", status = "running",
+            sessionId = "native", codexCatalogId = "codex-history:original")
+        val state = RemoteState(hostId = "h", e2eReady = true, runtimes = mapOf("r" to live))
+        for (id in listOf(null, "native", "codex-history:original")) {
+            assertEquals(WorkbenchTarget.Live(live), state.workbenchTarget("r", id))
+        }
+        assertEquals(WorkbenchTarget.Saved("h", "original"), state.workbenchTarget("r", "original"))
+        assertEquals(WorkbenchTarget.Saved("h", "original"), state.workbenchTarget(null, "original"))
+        assertNull(state.workbenchTarget("missing", "  "))
+        assertNull(state.workbenchTarget(null, null))
+        assertNull(state.copy(hostId = null).workbenchTarget(null, "original"))
+        assertNull(state.copy(e2eReady = false).workbenchTarget(null, "original"))
+    }
+
+    // Only the explicit one-shot dock action is an approval. A selection is not.
+    @Test
+    fun nativeChoicesAreNotDockGrants() {
+        assertEquals("approve_once", botDockDecision("approval", "approve_once"))
+        assertEquals("reject", botDockDecision("approval", "reject"))
+        assertEquals("select", botDockDecision("select", "approve_once"))
+        assertEquals("select", botDockDecision("select", "resubmit_receipt"))
+    }
+
     // Recovery is a selection in the existing dock, not a delegable approval.
     @Test
     fun receiptSelectionReachesPersonalDockAndPreservesRequestIdentity() {
@@ -205,6 +231,10 @@ class HostBotTest {
         assertEquals(1, BotWorkbench(tasks + ask, listOf(group), delegating = true).personalCount)
         assertTrue(permission.copy(pendingAction = null).needsPersonalDecision(true))
         assertTrue(permission.copy(origin = "watched").needsPersonalDecision(true))
+        // Delegated reads must not hide or convert a persistent policy selection.
+        val opt = BotPendingActionOptionUi("delegate_mcp_always", "委托 Bot 判断始终允许")
+        assertTrue(permission.copy(pendingAction = permission.pendingAction!!.copy(options = listOf(opt))).needsPersonalDecision(true))
+        assertEquals("select", botDockDecision("approval", opt.id))
         assertEquals(0, BotWorkbench(emptyList(), emptyList()).hintCount)
     }
 
@@ -217,6 +247,28 @@ class HostBotTest {
         assertNotEquals(label, botWorkbenchTime(created, watched = true))
         assertNull(botWorkbenchTime(0))
         assertNull(botWorkbenchTime(-1))
+    }
+
+    @Test
+    fun incrementalWorkbenchKeepsSessionIdentityAndNeverOpensQueuedNodes() {
+        fun task(id: String) = BotDispatchItemUi(id = id, title = "same", repoPath = "/repo", cwd = "/repo",
+            agentKind = "codex", sessionId = "s-$id", status = "completed")
+        val a = task("A")
+        val b = task("B")
+        assertEquals(listOf(a), BotWorkbench(listOf(a), emptyList()).items)
+        val first = BotCollabNodeUi("dispatch:A", "A", "same", "implementer", "codex", "completed")
+        val next = BotCollabNodeUi("dispatch:B", null, "same", "reviewer", "codex", "queued", dependsOn = listOf(first.nodeId))
+        val group = BotCollabGroupUi("dispatch:A", "same", "graph", "running", nodes = listOf(first, next),
+            edges = listOf(BotCollabEdgeUi(first.nodeId, next.nodeId, "depends_on")))
+        val queued = BotWorkbench(listOf(a), listOf(group))
+        assertTrue(queued.items.isEmpty() && queued.runningCount == 1 && queued.groups.single().group.edges.size == 1)
+        assertTrue(next.isDispatchNode && next.originalItem(listOf(a)) == null)
+        assertNull(next.copy(itemId = "B").originalItem(listOf(b, a)))
+        val running = next.copy(itemId = "B", status = "running")
+        val card = BotWorkbench(listOf(b, a), listOf(group.copy(nodes = listOf(first, running)))).groups.single()
+        assertEquals(listOf("s-A", "s-B"), card.sequence.map { it.originalItem(card.members)?.sessionId })
+        assertNull(running.originalItem(listOf(b, b)))
+        assertNull(running.originalItem(listOf(b.copy(agentKind = "claude"))))
     }
 
     @Test

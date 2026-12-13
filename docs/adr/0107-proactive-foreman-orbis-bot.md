@@ -194,3 +194,36 @@
 - 桌面端：`packages/windows-host/src/qml/OrbisBotPane.qml`、`packages/windows-host/src/qml/OrbisBotCollabCanvas.qml`、`packages/windows-host/src/qml/OrbisBotMascot.qml`、`packages/windows-host/src/qml/Main.qml`
 - iOS 客户端：`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`、`ios/Orbis/Orbis/OrbisBotCollabCanvas.swift`、`ios/Orbis/Orbis/OrbisStore.swift`、`ios/Orbis/Orbis/ChatView.swift`、`ios/Orbis/Orbis/ExternalImport.swift`、`ios/Orbis/Tests/HostBotTests.swift`
 - Android 客户端：`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotCollabCanvas.kt`、`android/app/src/main/java/com/orbising/orbis/MainActivity.kt`、`android/app/src/main/java/com/orbising/orbis/ExternalImport.kt`、`android/app/src/test/java/com/orbising/orbis/HostBotTest.kt`
+
+### BOT-LONG-01｜显式命令时长
+
+内置 bash 按指定秒数执行，不将较长的显式预算截为 30 分钟；未指定不加总时限，用户中止仍生效。验证：`bot-coding-tools.test.ts`。
+
+## 2026-12-13 补充：工人级原生模型和思考约束
+
+总管依据用户语义在 `dispatch_worker`、`orchestrate_collaboration.nodes[]` 和 `add_collab_node` 上逐项填写 `agentKind`、`model`、`thinking`。模型、思考为可选字符串，严格工具提供商可用 `null` 表示省略；`thinking: "highest"` 要求验证最高档。禁止按用户文本关键词选模型、把选项拼进工人 prompt、推断虚构 ID 或在不可用时静默改派。未指定 Agent 保留原选择策略；指定 Agent 不可用则报告可用来源。未指定模型和思考时不额外读取目录或写入选择。权限预设、项目范围、审批和授权独立校验。
+
+接入示例（仅为工具参数，不保证本机提供相关模型）：
+
+```json
+{"title":"实现功能","prompt":"按需求实现并自测","agentKind":"agy","model":"Neon","thinking":"highest"}
+```
+
+- 普通、已满足 `afterIds` 和待接力派工使用同一启动路径。队列保存请求而非当前目录快照；重启后重查前置和作用域，先保存启动占位，已有占位但无可靠交付记录时拒绝再建。协作初建和追加均将选择放在私有 `nodeMeta`，新一轮重用节点请求，不把实现者配置强加给审查者。原位复审、返工、补交和追问使用 `itemMeta` 的绑定，发送前复核原会话，不自动重配已运行会话。
+- `look_around.workerSelections` 分开报告 `requested`、`confirmed` 和 `actualTurn`。前两项是请求和会话选择，不保证后端单轮路由；只有同一工人和当前 turn ID 的原生执行事实可填第三项，缺失为 `null`。AGY 失败返回原 `itemId`、原因和选项；用户澄清后用 `retry_worker_configuration({itemId, model?, thinking?})`，省略项沿用原请求，仅提交原首句。已发生不确定发送时不得自动重放。
+- 后续拓扑编辑器应复用节点字段和反馈，不从显示文本或跨节点默认值推导配置。本次不增加公开协议字段、不改工作台布局。见 [ADR-0099](0099-antigravity-cli-acp-integration.md)。
+
+| 可派发 Agent | 模型 | 思考档与限制 |
+| --- | --- | --- |
+| Codex / Codex Desktop | 当前后端、供应商和 cwd 的 `model/list` | 对应模型的 `supportedReasoningEfforts`，等待线程设置确认 |
+| Pi | 原生 provider/model | 仅目录提供的 `thinkingLevelMap` 档位；核对 runtime |
+| Claude Code | 原生目录和已确认别名 | 模型声明的 effort，需支持原生 turn 配置的插件 |
+| DeepSeek Harness Web / Desktop | provider 与模型组合 | 原生 reasoning efforts，核对会话选择 |
+| DeepSeek 旧 ACP | 新会话 `model` | 新目录 `reasoning_effort`，原生值按既有合同编码 |
+| OpenCode | provider 与模型组合 | 模型自己的 variant；自定义无序名称不推断最高 |
+| Hermes | 当前已认证供应商的原生选项 | 仅模型；拒绝显式思考要求 |
+| Antigravity CLI | 仅新会话模型选择器 | 按模型刷新后的 `thought_level`；不声明本轮执行证据 |
+
+思考单独指定时，建会前目录须能唯一确认默认模型，不能用列表第一项代替；无默认时返回选项要求明确模型。`highest` 只识别原生语义明确的等级（如 low / medium / high / xhigh / max），混合未知、同级最高冲突及仅关闭思考均拒绝。OpenClaw 与两种 Kimi 不属于本合同的可派发工人。目录和能力随实际引擎而变，表格不是本机可用性声明。
+
+回归入口：`bot-e2e.test.ts`（真实工具、Host 和 runtime，模拟前端模型与 ACP / Codex app-server）、`agy-runtime.test.ts`、`dsh-runtime.test.ts`、`bot-worker-selection.test.ts`、`bot-manager.test.ts` 和 `bot-collab.test.ts`。这些 fixture 不证明真实账户有某模型或服务端按所选模型执行。

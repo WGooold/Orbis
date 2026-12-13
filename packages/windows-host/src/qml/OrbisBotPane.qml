@@ -22,12 +22,14 @@ Item {
         expandedSettlementIds = []
         activeCollabGroupId = ""
     }
-    readonly property var activeCollabGroup: {
+    readonly property var activeCollabCard: {
         for (const card of workbench.groups) {
-            if (card.group.groupId === activeCollabGroupId) return card.group
+            if (card.group.groupId === activeCollabGroupId) return card
         }
         return null
     }
+    readonly property var activeCollabGroup: activeCollabCard ? activeCollabCard.group : null
+    readonly property var activeCollabMembers: activeCollabCard ? activeCollabCard.members : []
     readonly property var settledRecords: (snapshot.settledRecords || []).slice().sort(
         (a, b) => (b.settledAt || 0) - (a.settledAt || 0))
     readonly property var deskDigest: snapshot.deskDigest || ({})
@@ -53,6 +55,8 @@ Item {
     readonly property string liveHomeDir: snapshot.homeDir || ""
     readonly property bool receiptPending: Boolean(primaryNeedsYouItem?.pendingAction?.requestId?.startsWith("receipt-")
         && primaryNeedsYouItem.pendingAction.options?.[0]?.id === "resubmit_receipt")
+    readonly property bool dockSelection: receiptPending || (primaryNeedsYouItem?.pendingAction?.kind === "approval"
+        && primaryNeedsYouItem.pendingAction.options?.[0]?.id === "delegate_mcp_always")
     readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
@@ -73,18 +77,23 @@ Item {
     readonly property int runningCount: workbench.running
     readonly property int needsYouCount: workbench.pending
     readonly property int completedCount: workbench.completed
+    readonly property int totalTaskCount: workbench.groups.length + workbench.items.length
+    readonly property int activeTaskCount: runningCount + needsYouCount
     readonly property var unwatchedExternalSessions: externalSessions.filter(it => !it.watched && !workbench.runtimes.has(it.runtimeId))
     readonly property var filteredExternalSessions: taskFilter === "done" ? [] : unwatchedExternalSessions
     readonly property var filteredCollabGroups: Workbench.filter(workbench.groups, taskFilter)
     readonly property var filteredDispatchItems: Workbench.filter(workbench.items, taskFilter)
     readonly property bool workbenchEmpty: !workbench.items.length && !workbench.groups.length && !unwatchedExternalSessions.length
+    readonly property bool hasSecondaryLaneContent: filteredExternalSessions.length > 0 || settledRecords.length > 0
+    readonly property bool sideBySideRoster: root.width >= 760
+    readonly property bool splitWorkbenchLanes: workspaceColumn.width >= 780 && hasSecondaryLaneContent && (filteredCollabGroups.length > 0 || filteredDispatchItems.length > 0)
     readonly property string workbenchSummary: {
         const parts = []
         const dispatched = workbench.items.length - workbench.watched
         if (workbench.groups.length) parts.push(workbench.groups.length + " 个协作组")
         if (dispatched) parts.push(dispatched + " 项任务")
         if (workbench.watched) parts.push(workbench.watched + " 项跟踪")
-        return parts.join(" · ")
+        return parts.join("  ")
     }
     readonly property var primaryNeedsYouItem: {
         return dispatchItems.find(it => Workbench.personalItem(it, liveDelegation) && (it.agentKind !== "claude" || it.pendingAction)) ||
@@ -92,6 +101,7 @@ Item {
             dispatchItems.find(it => it.status === "needs_you") || null
     }
     readonly property bool localClaudeWait: !!primaryNeedsYouItem && primaryNeedsYouItem.agentKind === "claude" && !primaryNeedsYouItem.pendingAction
+
     implicitHeight: studioGrid.implicitHeight
     Layout.fillWidth: true
 
@@ -137,7 +147,7 @@ Item {
 
     function effectiveBotStatus(enabledFlag, st, runCnt, needCnt) {
         if (enabledFlag === false) return "offline"
-        if (needCnt > 0 || st === "needs_you") return "needs_you"
+        if (needCnt > 0) return "needs_you"
         if (runCnt > 0 || st === "running") return "running"
         return "idle"
     }
@@ -162,19 +172,21 @@ Item {
             }
             if (!base) base = liveModelLabel || liveModelId
         }
-        return liveThinkingLevel ? base + " · " + thinkingLabel(liveThinkingLevel) : base
+        return liveThinkingLevel && liveThinkingLevel !== "off"
+            ? base + "  " + thinkingLabel(liveThinkingLevel)
+            : base
     }
 
     function currentModelSummary() {
         if (!liveModelReady) return "未检测到可用模型凭据"
         if (!liveModelId) {
-            return liveModelLabel ? ("自动跟随 · " + liveModelLabel) : "自动跟随默认供应商"
+            return liveModelLabel ? ("自动跟随  " + liveModelLabel) : "自动跟随默认供应商"
         }
         for (let i = 0; i < availableModels.length; ++i) {
             const item = availableModels[i]
             if (item && item.id === liveModelId) {
                 const p = item.providerLabel || item.provider || ""
-                return (item.label || item.modelId || liveModelId) + (p ? (" · " + p) : "")
+                return (item.label || item.modelId || liveModelId) + (p ? ("  " + p) : "")
             }
         }
         return liveModelLabel || liveModelId
@@ -191,10 +203,17 @@ Item {
 
     function statusColor() {
         if (!liveEnabled) return Theme.inkFaint
-        if (needsYouCount > 0 || snapshot.status === "needs_you") return Theme.warning
+        if (needsYouCount > 0) return Theme.warning
         if (runningCount > 0 || snapshot.status === "running") return Theme.success
         if (!liveModelReady) return Theme.warning
         return Theme.inkMuted
+    }
+
+    function headerScopeCaption() {
+        if (!liveEnabled) return "已暂停，不再接管新任务"
+        if (!liveModelReady) return "未配置模型，工作台与审批仍可正常使用"
+        if (liveProjectDirs.length > 0) return "负责 " + liveProjectDirs.length + " 个项目目录"
+        return "全部工作区"
     }
 
     function rosterSubtitle(bot) {
@@ -203,8 +222,11 @@ Item {
         const run = bot.id === root.liveBotId ? root.runningCount : Number(bot.runningCount || 0)
         if (need > 0) return need + " 项待确认"
         if (run > 0) return run + " 项进行中"
-        if (bot.specialty && String(bot.specialty).trim().length > 0) return String(bot.specialty).trim()
-        return "空闲待命"
+        const dirs = bot.projectDirs || []
+        if (dirs.length === 1) return pathBasename(dirs[0])
+        if (dirs.length === 2) return pathBasename(dirs[0]) + "、" + pathBasename(dirs[1])
+        if (dirs.length > 2) return pathBasename(dirs[0]) + " 等 " + dirs.length + " 个目录"
+        return "全部工作区"
     }
 
     function itemStatusLabel(status, isWatched) {
@@ -262,30 +284,29 @@ Item {
         }
     }
 
-    // ─── Master-Detail Bot Studio Layout ─────────────────────────────────────
+    // ─── Responsive Desktop Master-Detail Bot Studio ─────────────────────────
     GridLayout {
         id: studioGrid
-        width: parent.width
-        columns: root.width >= 680 ? 2 : 1
-        columnSpacing: 16
-        rowSpacing: 16
+        width: root.width
+        columns: root.sideBySideRoster ? 2 : 1
+        columnSpacing: 20
+        rowSpacing: 20
 
-        // ─── LEFT COLUMN: Bot Team Roster ────────────────────────────────────
+        // ─── LEFT RAIL: Bot Team Selector ────────────────────────────────────
         Card {
             id: botRosterCard
             objectName: "botFleetBar"
-            Layout.preferredWidth: studioGrid.columns === 2 ? 248 : -1
+            Layout.preferredWidth: root.sideBySideRoster ? (root.width >= 1080 ? 240 : 216) : -1
             Layout.minimumWidth: 0
-            Layout.fillWidth: studioGrid.columns === 1
+            Layout.fillWidth: !root.sideBySideRoster
             Layout.alignment: Qt.AlignTop
-            padding: 12
-            contentWidth: availableWidth
-            contentHeight: rosterCol.implicitHeight
+            padding: 16
 
             ColumnLayout {
                 id: rosterCol
-                width: botRosterCard.availableWidth
-                spacing: 10
+                anchors.left: parent.left
+                anchors.right: parent.right
+                spacing: 12
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -298,22 +319,12 @@ Item {
                         font.weight: Font.DemiBold
                     }
 
-                    Rectangle {
-                        implicitHeight: 22
-                        implicitWidth: Math.max(22, Theme.capsuleWidth(22, countLbl.implicitWidth, false, false, 0, 0))
-                        radius: 11
-                        color: Theme.surfaceLift
-                        border.width: 1
-                        border.color: Theme.hairline
-                        Label {
-                            id: countLbl
-                            anchors.centerIn: parent
-                            text: String(Math.max(1, root.botList.length))
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                            font.weight: Font.DemiBold
-                            font.features: ({ "tnum": 1 })
-                        }
+                    Label {
+                        text: String(Math.max(1, root.botList.length))
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.caption
+                        font.weight: Font.DemiBold
+                        font.features: ({ "tnum": 1 })
                     }
 
                     Item { Layout.fillWidth: true }
@@ -321,34 +332,46 @@ Item {
                     AbstractButton {
                         id: createBotIconBtn
                         objectName: "createBotBtn"
-                        implicitWidth: 28
-                        implicitHeight: 28
+                        implicitWidth: 32
+                        implicitHeight: 32
                         padding: 0
                         hoverEnabled: true
                         enabled: !root.busyWrite && root.controller && root.controller.bridgeReady
+                        Accessible.role: Accessible.Button
                         Accessible.name: "新建 Bot"
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 350
+                        ToolTip.text: "新建项目 Bot"
+                        HoverHandler { cursorShape: createBotIconBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                         onClicked: root.openCreateBotDialog()
-                        background: Rectangle {
-                            radius: Theme.concentricRadius(Theme.radiusLg, botRosterCard.padding)
-                            color: createBotIconBtn.pressed ? Theme.accentSoft : (createBotIconBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                            border.width: 1
-                            border.color: createBotIconBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
+                        background: Surface {
+                            anchors.fill: parent
+                            anchors.margins: -6
+                            margin: 6
+                            cornerRadius: 16
+                            inset: createBotIconBtn.down
+                            hovered: createBotIconBtn.hovered
+                            focused: createBotIconBtn.activeFocus
+                            disabled: !createBotIconBtn.enabled
+                            shadowScale: 0.4
                         }
                         contentItem: Item {
                             SymbolIcon {
                                 anchors.centerIn: parent
                                 name: "add"
-                                color: createBotIconBtn.hovered ? Theme.accent : Theme.ink
-                                width: 15
-                                height: 15
+                                color: !createBotIconBtn.enabled ? Theme.inkFaint : (createBotIconBtn.hovered ? Theme.accent : Theme.ink)
+                                width: 16
+                                height: 16
                             }
                         }
                     }
                 }
 
-                ColumnLayout {
+                // Vertical list on desktop side rail; horizontal wrap on narrow single-column windows
+                Flow {
+                    id: rosterFlow
                     Layout.fillWidth: true
-                    spacing: 6
+                    spacing: 8
 
                     Repeater {
                         model: root.botList
@@ -361,136 +384,139 @@ Item {
                             readonly property int activeCount: itemBotId === root.liveBotId ? root.runningCount : Number(modelData.runningCount || 0)
                             readonly property string itemStatus: root.effectiveBotStatus(modelData.enabled, modelData.status, activeCount, pendingCount)
                             objectName: "botChip_" + itemBotId
-                            Layout.fillWidth: true
-                            implicitHeight: 62
-                            leftPadding: 12
-                            rightPadding: 12
+                            width: root.sideBySideRoster ? rosterFlow.width : Math.min(220, Math.max(168, rosterItemRow.implicitWidth + 28))
+                            implicitHeight: 58
+                            leftPadding: 10
+                            rightPadding: 10
                             topPadding: 0
                             bottomPadding: 0
                             hoverEnabled: true
+                            Accessible.role: Accessible.Button
+                            Accessible.name: (modelData.name || itemBotId) + " " + root.rosterSubtitle(modelData)
+                            Accessible.selected: selected
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: if (root.controller) root.controller.selectBot(itemBotId)
 
-                            background: Rectangle {
-                                radius: Theme.concentricRadius(Theme.radiusLg, botRosterCard.padding)
-                                color: rosterItem.selected
-                                    ? Theme.surfaceTop
-                                    : (rosterItem.hovered ? Qt.alpha(Theme.surfaceTop, 0.65) : "transparent")
-                                border.width: rosterItem.selected ? 1.5 : 1
-                                border.color: rosterItem.selected
-                                    ? Qt.alpha(Theme.accent, 0.5)
-                                    : (rosterItem.hovered ? Theme.hairline : "transparent")
-
+                            background: Item {
+                                Surface {
+                                    anchors.fill: parent
+                                    anchors.margins: -6
+                                    margin: 6
+                                    cornerRadius: Theme.concentricRadius(Theme.radiusLg, botRosterCard.padding, 10)
+                                    inset: true
+                                    shadowScale: 0.4
+                                    opacity: rosterItem.selected || rosterItem.down ? 1 : 0
+                                    focused: rosterItem.activeFocus
+                                    Behavior on opacity { enabled: Theme.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
+                                }
                                 Rectangle {
-                                    visible: rosterItem.selected
-                                    width: 3
-                                    height: 24
-                                    radius: 1.5
-                                    color: Theme.accent
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 4
-                                    anchors.verticalCenter: parent.verticalCenter
+                                    anchors.fill: parent
+                                    radius: Theme.concentricRadius(Theme.radiusLg, botRosterCard.padding, 10)
+                                    color: !rosterItem.selected && rosterItem.hovered ? Theme.surfaceLift : "transparent"
+                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                 }
                             }
 
                             contentItem: Item {
                                 clip: true
                                 RowLayout {
+                                    id: rosterItemRow
                                     anchors.fill: parent
                                     spacing: 10
 
-                                OrbisBotAvatar {
-                                    Layout.preferredWidth: 42
-                                    Layout.preferredHeight: 42
-                                    avatarId: modelData.avatarId || "mochi"
-                                    status: rosterItem.itemStatus
-                                    showStatusDot: true
-                                    ringColor: rosterItem.selected ? Theme.surfaceTop : Theme.surfaceLift
-                                }
+                                    OrbisBotAvatar {
+                                        Layout.preferredWidth: 38
+                                        Layout.preferredHeight: 38
+                                        avatarId: modelData.avatarId || "mochi"
+                                        status: rosterItem.itemStatus
+                                        showStatusDot: true
+                                        ringColor: Theme.surfaceBase
+                                    }
 
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    spacing: 2
-
-                                    Label {
+                                    ColumnLayout {
                                         Layout.fillWidth: true
-                                        text: modelData.name || rosterItem.itemBotId
-                                        color: rosterItem.selected ? Theme.ink : Theme.ink
-                                        font.pixelSize: Theme.label
-                                        font.weight: rosterItem.selected ? Font.DemiBold : Font.Medium
-                                        elide: Text.ElideRight
+                                        Layout.minimumWidth: 0
+                                        spacing: 2
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.name || rosterItem.itemBotId
+                                            color: rosterItem.selected ? Theme.accent : Theme.ink
+                                            font.pixelSize: Theme.label
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: root.rosterSubtitle(modelData)
+                                            color: rosterItem.pendingCount > 0 ? Theme.warning
+                                                : (rosterItem.activeCount > 0 ? Theme.success : Theme.inkMuted)
+                                            font.pixelSize: Theme.caption
+                                            elide: Text.ElideRight
+                                        }
                                     }
 
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: root.rosterSubtitle(modelData)
-                                        color: rosterItem.pendingCount > 0 ? Theme.warning
-                                            : (rosterItem.activeCount > 0 ? Theme.success : Theme.inkMuted)
-                                        font.pixelSize: 11
-                                        elide: Text.ElideRight
+                                    Rectangle {
+                                        visible: rosterItem.pendingCount > 0
+                                        implicitHeight: 22
+                                        implicitWidth: Math.max(22, Theme.capsuleWidth(22, rosterBadgeLbl.implicitWidth, false, false, 0, 0))
+                                        radius: 11
+                                        color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
+                                        Label {
+                                            id: rosterBadgeLbl
+                                            anchors.centerIn: parent
+                                            text: String(rosterItem.pendingCount)
+                                            color: Theme.warning
+                                            font.pixelSize: Theme.caption
+                                            font.weight: Font.DemiBold
+                                            font.features: ({ "tnum": 1 })
+                                        }
                                     }
-                                }
-
-                                Rectangle {
-                                    visible: rosterItem.pendingCount > 0
-                                    implicitHeight: 20
-                                    implicitWidth: Math.max(20, Theme.capsuleWidth(20, rosterBadgeLbl.implicitWidth, false, false, 0, 0))
-                                    radius: 10
-                                    color: Theme.warning
-                                    Label {
-                                        id: rosterBadgeLbl
-                                        anchors.centerIn: parent
-                                        text: String(rosterItem.pendingCount)
-                                        color: "#FFFFFF"
-                                        font.pixelSize: 11
-                                        font.weight: Font.DemiBold
-                                        font.features: ({ "tnum": 1 })
-                                    }
-                                }
                                 }
                             }
                         }
                     }
                 }
-
             }
         }
 
-        // ─── RIGHT COLUMN: Focused Bot Workspace ─────────────────────────────
+        // ─── RIGHT WORKSPACE: Focused Bot Header + Attention + Multi-Lane Workbench ─
         ColumnLayout {
+            id: workspaceColumn
             Layout.fillWidth: true
             Layout.preferredWidth: 1
             Layout.minimumWidth: 0
             Layout.alignment: Qt.AlignTop
-            spacing: 16
+            spacing: 20
 
-            // 1. Compact Focused Bot Hero Card
+            // 1. Calm Focused Bot Command Header
             Card {
                 id: botHeaderCard
                 objectName: "botHeaderCard"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                padding: 16
-                contentWidth: availableWidth
-                contentHeight: heroCol.implicitHeight
+                padding: 20
 
                 ColumnLayout {
                     id: heroCol
-                    width: botHeaderCard.availableWidth
-                    spacing: 10
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    spacing: 14
 
+                    // Tier 1: Identity, Live Status & Primary Controls
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 14
 
                         OrbisBotAvatar {
                             objectName: "botHeaderMascot"
-                            Layout.preferredWidth: 52
-                            Layout.preferredHeight: 52
+                            Layout.preferredWidth: 54
+                            Layout.preferredHeight: 54
                             avatarId: root.liveAvatarId
                             interactive: !root.busyWrite && root.loadedRevision >= 0
                             showStatusDot: true
-                            ringColor: Theme.surfaceLift
+                            ringColor: Theme.surfaceBase
                             status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
                             animated: status === "running"
                             onClicked: avatarPickerPopup.open()
@@ -499,15 +525,15 @@ Item {
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 6
+                            spacing: 4
 
                             RowLayout {
                                 id: heroTitleRow
                                 Layout.fillWidth: true
-                                spacing: 10
+                                spacing: 12
 
                                 Label {
-                                    Layout.maximumWidth: Math.max(72, heroTitleRow.width - botStatusCapsule.implicitWidth - 10)
+                                    Layout.maximumWidth: Math.max(96, heroTitleRow.width - statusBadgeWrap.implicitWidth - 12)
                                     text: root.liveName
                                     color: Theme.ink
                                     font.pixelSize: Theme.title
@@ -515,177 +541,36 @@ Item {
                                     elide: Text.ElideRight
                                 }
 
-                                Rectangle {
-                                    id: botStatusCapsule
-                                    implicitHeight: 24
-                                    implicitWidth: Theme.capsuleWidth(24, statusPillRow.implicitWidth, true, false, 8, 0)
-                                    radius: 12
-                                    color: Qt.alpha(root.statusColor(), Theme.dark ? 0.18 : 0.10)
-                                    border.width: 1
-                                    border.color: Qt.alpha(root.statusColor(), 0.28)
-                                    RowLayout {
-                                        id: statusPillRow
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        anchors.left: parent.left
-                                        anchors.leftMargin: Theme.capsuleIconPadding(24, 8)
-                                        anchors.right: parent.right
-                                        anchors.rightMargin: Theme.capsuleTextPadding(24)
-                                        spacing: 6
-                                        StatusDot {
-                                            color: root.statusColor()
-                                            idle: !root.liveEnabled || (root.snapshot.status !== "running" && root.runningCount === 0 && root.needsYouCount === 0)
-                                            syncing: root.liveEnabled && root.needsYouCount === 0 && (root.snapshot.status === "running" || root.runningCount > 0)
-                                        }
-                                        Label {
-                                            objectName: "botStatusLabel"
-                                            text: root.statusText()
-                                            color: root.statusColor()
-                                            font.pixelSize: Theme.caption
-                                            font.weight: Font.DemiBold
-                                            font.features: ({ "tnum": 1 })
-                                        }
-                                    }
+                                StatusLabel {
+                                    id: statusBadgeWrap
+                                    labelObjectName: "botStatusLabel"
+                                    text: root.statusText()
+                                    color: root.statusColor()
+                                    dotColor: root.statusColor()
+                                    idle: !root.liveEnabled || (root.snapshot.status !== "running" && root.runningCount === 0 && root.needsYouCount === 0)
+                                    syncing: root.liveEnabled && root.needsYouCount === 0 && (root.snapshot.status === "running" || root.runningCount > 0)
+                                    font.pixelSize: Theme.label
+                                    font.weight: Font.DemiBold
+                                    font.features: ({ "tnum": 1 })
                                 }
 
                                 Item { Layout.fillWidth: true }
                             }
 
                             Label {
-                                visible: root.liveProjectDirs.length === 0
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: root.liveSpecialty
-                                color: Theme.inkMuted
+                                text: root.headerScopeCaption()
+                                color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
                                 font.pixelSize: Theme.caption
                                 elide: Text.ElideRight
                                 maximumLineCount: 1
-                            }
-
-                            Flow {
-                                id: heroMetaFlow
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                spacing: 6
-
-                                Repeater {
-                                    model: root.liveProjectDirs
-                                    delegate: AbstractButton {
-                                        id: projDirChip
-                                        required property string modelData
-                                        required property int index
-                                        objectName: "botProjectDirChip_" + index
-                                        implicitHeight: 24
-                                        leftPadding: 8
-                                        rightPadding: 9
-                                        hoverEnabled: true
-                                        onClicked: if (root.controller) root.controller.openBotPath(modelData)
-                                        background: Rectangle {
-                                            radius: 12
-                                            color: projDirChip.hovered ? Theme.surfaceTop : Theme.surfaceLift
-                                            border.width: 1
-                                            border.color: projDirChip.hovered ? Qt.alpha(Theme.accent, 0.4) : Theme.hairline
-                                        }
-                                        contentItem: Row {
-                                            spacing: 5
-                                            SymbolIcon {
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                name: "folder"
-                                                color: projDirChip.hovered ? Theme.accent : Theme.inkMuted
-                                                width: 13
-                                                height: 13
-                                            }
-                                            Label {
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                text: root.pathBasename(modelData)
-                                                color: projDirChip.hovered ? Theme.accent : Theme.inkMuted
-                                                font.pixelSize: Theme.caption
-                                                font.weight: Font.Medium
-                                            }
-                                        }
-                                    }
-                                }
-
-
-
-                                AbstractButton {
-                                    id: botModelSelectBtn
-                                    objectName: "botModelSelectBtn"
-                                    implicitHeight: 24
-                                    width: Math.min(implicitWidth, Math.max(120, heroMetaFlow.width))
-                                    leftPadding: 9
-                                    rightPadding: 7
-                                    hoverEnabled: true
-                                    enabled: !root.busyWrite && root.loadedRevision >= 0
-                                    onClicked: modelPickerPopup.open()
-                                    background: Rectangle {
-                                        radius: 12
-                                        color: !root.liveModelReady
-                                            ? Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
-                                            : (botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                        border.width: 1
-                                        border.color: !root.liveModelReady
-                                            ? Qt.alpha(Theme.warning, 0.45)
-                                            : (botModelSelectBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline)
-                                    }
-                                    contentItem: RowLayout {
-                                        spacing: 4
-                                        Label {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 0
-                                            text: root.heroModelSummary()
-                                            color: !root.liveModelReady ? Theme.warning : (botModelSelectBtn.hovered ? Theme.ink : Theme.inkMuted)
-                                            font.pixelSize: Theme.caption
-                                            font.weight: Font.Medium
-                                            elide: Text.ElideRight
-                                        }
-                                        SymbolIcon {
-                                            Layout.preferredWidth: 14
-                                            Layout.preferredHeight: 14
-                                            name: "keyboard_arrow_down"
-                                            color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
-                                        }
-                                    }
-                                }
-
-                                AbstractButton {
-                                    id: openBotDocsBtn
-                                    objectName: "openBotDocsBtn"
-                                    implicitHeight: 24
-                                    leftPadding: 8
-                                    rightPadding: 9
-                                    hoverEnabled: true
-                                    enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
-                                    onClicked: botDocsPopup.openEditor()
-                                    background: Rectangle {
-                                        radius: 12
-                                        color: openBotDocsBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
-                                        border.width: 1
-                                        border.color: openBotDocsBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
-                                    }
-                                    contentItem: Row {
-                                        spacing: 5
-                                        SymbolIcon {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            name: "description"
-                                            color: openBotDocsBtn.hovered ? Theme.accent : Theme.inkMuted
-                                            width: 13
-                                            height: 13
-                                        }
-                                        Label {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: "准则与记忆"
-                                            color: openBotDocsBtn.hovered ? Theme.ink : Theme.inkMuted
-                                            font.pixelSize: Theme.caption
-                                            font.weight: Font.Medium
-                                        }
-                                    }
-                                }
                             }
                         }
 
                         RowLayout {
                             Layout.alignment: Qt.AlignVCenter
-                            spacing: 8
+                            spacing: 10
 
                             AgentLatch {
                                 objectName: "toggleBotEnabledBtn"
@@ -700,8 +585,8 @@ Item {
                                 text: "新对话"
                                 compact: true
                                 pill: true
-                                implicitHeight: 32
-                                font.pixelSize: Theme.caption
+                                implicitHeight: 36
+                                font.pixelSize: Theme.label
                                 enabled: !root.busyWrite && root.loadedRevision >= 0
                                 onClicked: confirmResetPopup.open()
                             }
@@ -709,99 +594,348 @@ Item {
                             AbstractButton {
                                 id: openBotSettingsBtn
                                 objectName: "openBotSettingsBtn"
-                                implicitWidth: 32
-                                implicitHeight: 32
+                                implicitWidth: 36
+                                implicitHeight: 36
                                 padding: 0
                                 hoverEnabled: true
                                 enabled: root.loadedRevision >= 0
+                                Accessible.role: Accessible.Button
                                 Accessible.name: "Bot 设置"
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 350
+                                ToolTip.text: "Bot 设置"
+                                HoverHandler { cursorShape: openBotSettingsBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                                 onClicked: botSettingsPopup.open()
-                                background: Rectangle {
-                                    radius: 16
-                                    color: openBotSettingsBtn.pressed ? Theme.accentSoft : (openBotSettingsBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                    border.width: 1
-                                    border.color: openBotSettingsBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
+                                background: Surface {
+                                    anchors.fill: parent
+                                    anchors.margins: -6
+                                    margin: 6
+                                    cornerRadius: 18
+                                    inset: openBotSettingsBtn.down
+                                    hovered: openBotSettingsBtn.hovered
+                                    focused: openBotSettingsBtn.activeFocus
+                                    disabled: !openBotSettingsBtn.enabled
+                                    shadowScale: 0.4
                                 }
                                 contentItem: Item {
                                     SymbolIcon {
                                         anchors.centerIn: parent
                                         name: "settings"
                                         color: openBotSettingsBtn.hovered ? Theme.accent : Theme.inkMuted
-                                        width: 16
-                                        height: 16
+                                        width: 18
+                                        height: 18
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // Tier 2: Quiet Context & Config Strip (Flat nested lift surfaces, zero hard borders)
+                    Flow {
+                        id: heroMetaFlow
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: 8
+
+                        Repeater {
+                            model: root.liveProjectDirs
+                            delegate: AbstractButton {
+                                id: projDirChip
+                                required property string modelData
+                                required property int index
+                                objectName: "botProjectDirChip_" + index
+                                implicitHeight: 30
+                                leftPadding: 10
+                                rightPadding: 12
+                                hoverEnabled: true
+                                ToolTip.visible: hovered
+                                ToolTip.delay: 350
+                                ToolTip.text: root.shortPath(modelData)
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: if (root.controller) root.controller.openBotPath(modelData)
+                                background: Rectangle {
+                                    radius: 15
+                                    color: projDirChip.down ? Theme.surfaceBase : (projDirChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                }
+                                contentItem: Row {
+                                    spacing: 6
+                                    SymbolIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        name: "folder"
+                                        color: projDirChip.hovered ? Theme.accent : Theme.inkMuted
+                                        width: 14
+                                        height: 14
+                                    }
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: root.pathBasename(modelData)
+                                        color: projDirChip.hovered ? Theme.accent : Theme.ink
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.Medium
+                                    }
+                                }
+                            }
+                        }
+
+                        AbstractButton {
+                            id: botModelSelectBtn
+                            objectName: "botModelSelectBtn"
+                            implicitHeight: 30
+                            width: Math.min(implicitWidth, Math.max(140, heroMetaFlow.width))
+                            leftPadding: 10
+                            rightPadding: 8
+                            hoverEnabled: true
+                            enabled: !root.busyWrite && root.loadedRevision >= 0
+                            HoverHandler { cursorShape: botModelSelectBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: modelPickerPopup.open()
+                            background: Rectangle {
+                                radius: 15
+                                color: !root.liveModelReady
+                                    ? Qt.alpha(Theme.warning, Theme.dark ? 0.18 : 0.11)
+                                    : (botModelSelectBtn.down ? Theme.surfaceBase : (botModelSelectBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift))
+                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            }
+                            contentItem: RowLayout {
+                                spacing: 5
+                                SymbolIcon {
+                                    Layout.preferredWidth: 14
+                                    Layout.preferredHeight: 14
+                                    name: "tune"
+                                    color: !root.liveModelReady ? Theme.warning : (botModelSelectBtn.hovered ? Theme.accent : Theme.inkMuted)
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    text: root.heroModelSummary()
+                                    color: !root.liveModelReady ? Theme.warning : (botModelSelectBtn.hovered ? Theme.ink : Theme.inkMuted)
+                                    font.pixelSize: Theme.caption
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                }
+                                SymbolIcon {
+                                    Layout.preferredWidth: 14
+                                    Layout.preferredHeight: 14
+                                    name: "keyboard_arrow_down"
+                                    color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
+                                }
+                            }
+                        }
+
+                        AbstractButton {
+                            id: openBotDocsBtn
+                            objectName: "openBotDocsBtn"
+                            implicitHeight: 30
+                            leftPadding: 10
+                            rightPadding: 12
+                            hoverEnabled: true
+                            enabled: root.loadedRevision >= 0 && root.liveDocsReady && !root.reading
+                            HoverHandler { cursorShape: openBotDocsBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: botDocsPopup.openEditor()
+                            background: Rectangle {
+                                radius: 15
+                                color: openBotDocsBtn.down ? Theme.surfaceBase : (openBotDocsBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            }
+                            contentItem: Row {
+                                spacing: 6
+                                SymbolIcon {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    name: "description"
+                                    color: openBotDocsBtn.hovered ? Theme.accent : Theme.inkMuted
+                                    width: 14
+                                    height: 14
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "准则与记忆"
+                                    color: openBotDocsBtn.hovered ? Theme.ink : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: Font.Medium
+                                }
+                            }
+                        }
+
+                        Item {
+                            visible: root.liveDelegation && root.liveEnabled
+                            implicitHeight: 30
+                            implicitWidth: delegationMetaRow.implicitWidth + 12
+                            Row {
+                                id: delegationMetaRow
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.left: parent.left
+                                anchors.leftMargin: 4
+                                spacing: 5
+                                SymbolIcon {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    name: "shield"
+                                    color: Theme.inkMuted
+                                    width: 14
+                                    height: 14
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: "低风险自动审批"
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
                                 }
                             }
                         }
                     }
                 }
             }
-            // 2. 0-Token Decision Dock
-            Card {
+
+            // 2. Attention First: 0-Token Decision Dock
+            Item {
                 id: botDecisionDockCard
                 objectName: "botDecisionDockCard"
                 visible: root.primaryNeedsYouItem !== null
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                padding: 14
-                contentWidth: availableWidth
-                contentHeight: dockCol.implicitHeight
+                implicitHeight: dockCol.implicitHeight + 36
+                readonly property var pendingActionObj: root.primaryNeedsYouItem ? root.primaryNeedsYouItem.pendingAction : null
+                readonly property string pendingCommand: pendingActionObj
+                    ? String(pendingActionObj.commandPreview || pendingActionObj.command || "").trim()
+                    : ""
+
+                WorkbenchOrigin {
+                    objectName: "botDecisionOrigin"
+                    origin: root.primaryNeedsYouItem
+                }
 
                 ColumnLayout {
                     id: dockCol
-                    width: botDecisionDockCard.availableWidth
-                    spacing: 10
+                    readonly property int orbisSurfaceLevel: 0
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 12
 
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 12
+                        spacing: 8
 
                         SymbolIcon {
                             name: "warning"
                             color: Theme.warning
-                            Layout.preferredWidth: 20
-                            Layout.preferredHeight: 20
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 2
+                            Layout.preferredWidth: 16
+                            Layout.preferredHeight: 16
                         }
 
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            spacing: 3
+                        Label {
+                            text: root.localClaudeWait ? "等待电脑端处理" : "需要你确认"
+                            color: Theme.warning
+                            font.pixelSize: Theme.label
+                            font.weight: Font.DemiBold
+                        }
+
+                        Rectangle {
+                            visible: root.needsYouCount > 1
+                            implicitHeight: 22
+                            implicitWidth: Theme.capsuleWidth(22, morePendingLbl.implicitWidth, false, false, 0, 0)
+                            radius: 11
+                            color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
                             Label {
-                                text: root.primaryNeedsYouItem ? ((root.localClaudeWait ? "等待电脑端处理  " : "待确认  ") + (root.primaryNeedsYouItem.title || "")) : ""
-                                color: Theme.ink
-                                font.pixelSize: Theme.body
+                                id: morePendingLbl
+                                anchors.centerIn: parent
+                                text: "+" + (root.needsYouCount - 1)
+                                color: Theme.warning
+                                font.pixelSize: Theme.caption
                                 font.weight: Font.DemiBold
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
+                                font.features: ({ "tnum": 1 })
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        RowLayout {
+                            visible: root.primaryNeedsYouItem !== null
+                            spacing: 6
+                            AgentMark {
+                                kind: root.primaryNeedsYouItem ? (root.primaryNeedsYouItem.agentKind || "codex") : "codex"
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
                             }
                             Label {
-                                text: root.primaryNeedsYouItem
-                                    ? String((root.primaryNeedsYouItem.pendingAction && root.primaryNeedsYouItem.pendingAction.prompt) || root.primaryNeedsYouItem.pendingPrompt || "等待确认")
-                                    : ""
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.label
-                                wrapMode: Text.WordWrap
-                                Layout.fillWidth: true
+                                text: root.primaryNeedsYouItem ? root.agentDisplayName(root.primaryNeedsYouItem.agentKind) : ""
+                                color: root.primaryNeedsYouItem ? Theme.agent(root.primaryNeedsYouItem.agentKind) : Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                font.weight: Font.DemiBold
                             }
                         }
                     }
 
-                    RowLayout {
-                        visible: !root.localClaudeWait
+                    ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 8
+                        Layout.minimumWidth: 0
+                        spacing: 4
+
+                        Label {
+                            text: root.primaryNeedsYouItem ? (root.primaryNeedsYouItem.title || "") : ""
+                            color: Theme.ink
+                            font.pixelSize: Theme.body
+                            font.weight: Font.DemiBold
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        Label {
+                            text: root.primaryNeedsYouItem
+                                ? String((root.primaryNeedsYouItem.pendingAction && root.primaryNeedsYouItem.pendingAction.prompt) || root.primaryNeedsYouItem.pendingPrompt || "等待确认")
+                                : ""
+                            color: Theme.inkMuted
+                            font.pixelSize: Theme.label
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+                    }
+
+                    // Optional command preview in recessed ceramic trough
+                    Item {
+                        visible: botDecisionDockCard.pendingCommand.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: dockCmdLbl.implicitHeight + 16
+                        Surface {
+                            anchors.fill: parent
+                            anchors.margins: -6
+                            margin: 6
+                            cornerRadius: Theme.radiusSm
+                            inset: true
+                            shadowScale: 0.35
+                        }
+                        Label {
+                            id: dockCmdLbl
+                            anchors.fill: parent
+                            anchors.margins: 8
+                            text: botDecisionDockCard.pendingCommand
+                            textFormat: Text.PlainText
+                            color: Theme.inkMuted
+                            font.family: "monospace"
+                            font.pixelSize: Theme.caption
+                            wrapMode: Text.WrapAnywhere
+                            maximumLineCount: 3
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    RowLayout {
+                        visible: !root.localClaudeWait && !(root.primaryNeedsYouItem?.pendingAction?.kind === "approval"
+                                && !root.primaryNeedsYouItem.pendingAction.options?.length)
+                        Layout.fillWidth: true
+                        spacing: 10
                         Item { Layout.fillWidth: true }
+
                         ActionButton {
                             objectName: "dockRejectBtn"
-                            visible: !root.receiptPending
+                            visible: !root.dockSelection
                             text: root.deliveryPending ? "停止" : "驳回"
+                            danger: !root.deliveryPending
                             compact: true
                             pill: true
-                            implicitHeight: 34
-                            font.pixelSize: Theme.caption
+                            implicitHeight: 38
+                            font.pixelSize: Theme.label
                             enabled: !root.busyWrite && root.primaryNeedsYouItem !== null
                             onClicked: {
                                 const it = root.primaryNeedsYouItem
@@ -810,21 +944,22 @@ Item {
                                 root.controller.respondBotAction(it.id, reqId, "reject", "", "")
                             }
                         }
+
                         ActionButton {
                             objectName: "dockApproveBtn"
                             visible: !root.deliveryPending
-                            text: root.receiptPending ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
+                            text: root.dockSelection ? root.primaryNeedsYouItem.pendingAction.options[0].label : "批准一次"
                             primary: true
                             compact: true
                             pill: true
-                            implicitHeight: 34
-                            font.pixelSize: Theme.caption
+                            implicitHeight: 38
+                            font.pixelSize: Theme.label
                             enabled: !root.busyWrite && root.primaryNeedsYouItem !== null
                             onClicked: {
                                 const it = root.primaryNeedsYouItem
                                 if (!it) return
                                 const reqId = (it.pendingAction && it.pendingAction.requestId) ? it.pendingAction.requestId : ("act-" + it.id)
-                                if (root.receiptPending)
+                                if (root.dockSelection)
                                     root.controller.respondBotAction(it.id, reqId, "select", it.pendingAction.options[0].id, "")
                                 else
                                     root.controller.respondBotAction(it.id, reqId, "approve_once", "", "")
@@ -834,279 +969,859 @@ Item {
                 }
             }
 
-            // 3. Focused Live Workbench Card
-            Card {
+            // 3. Focused Live Workbench (Adaptive Single or Dual Desktop Lane)
+            Pane {
                 id: botDispatchCard
+                background: null
                 objectName: "botDispatchCard"
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                padding: 14
-                contentWidth: availableWidth
-                contentHeight: dispatchCol.implicitHeight
+                padding: 0
 
                 ColumnLayout {
                     id: dispatchCol
-                    width: botDispatchCard.availableWidth
-                    spacing: 14
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    spacing: 16
 
+                    // Workbench Toolbar: Title + Summary + Recessed Segmented Filter
                     RowLayout {
                         Layout.fillWidth: true
-                        spacing: 10
+                        spacing: 12
 
-                        Label {
-                            text: "工作台"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.DemiBold
-                        }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            spacing: 2
 
-                        RowLayout {
-                            spacing: 6
-                            Repeater {
-                                model: [
-                                    { id: "all", label: "全部" },
-                                    { id: "active", label: "进行中" },
-                                    { id: "done", label: "已结束" }
-                                ]
-                                delegate: AbstractButton {
-                                    required property var modelData
-                                    readonly property bool selected: root.taskFilter === modelData.id
-                                    objectName: "botTaskFilter_" + modelData.id
-                                    implicitHeight: 28
-                                    implicitWidth: Theme.capsuleWidth(28, filterLbl.implicitWidth, false, false, 0, 0)
-                                    padding: 0
-                                    hoverEnabled: true
-                                    onClicked: root.taskFilter = modelData.id
-                                    background: Rectangle {
-                                        radius: 14
-                                        color: selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : "transparent")
-                                        border.width: 1
-                                        border.color: selected ? Qt.alpha(Theme.accent, 0.35) : Theme.hairline
-                                    }
-                                    contentItem: Label {
-                                        id: filterLbl
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        text: modelData.label
-                                        color: selected ? Theme.accent : Theme.inkMuted
-                                        font.pixelSize: Theme.caption
-                                        font.weight: selected ? Font.DemiBold : Font.Normal
-                                    }
-                                }
+                            Label {
+                                text: "工作台"
+                                color: Theme.ink
+                                font.pixelSize: Theme.title
+                                font.weight: Font.DemiBold
+                            }
+
+                            Label {
+                                objectName: "botWorkbenchSummary"
+                                text: root.workbenchSummary
+                                visible: text.length > 0
+                                color: Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                font.features: ({ "tnum": 1 })
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
                             }
                         }
 
-                        Item { Layout.fillWidth: true }
-
-                    }
-
-                    Label {
-                        objectName: "botWorkbenchSummary"
-                        text: root.workbenchSummary
-                        visible: text.length > 0
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.caption
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                    }
-
-                    // Collaboration groups
-                    Repeater {
-                        model: root.filteredCollabGroups
-                        delegate: Rectangle {
-                            id: groupCard
-                            required property var modelData
-                            readonly property var group: modelData.group
-                            readonly property bool showingMembers: root.expandedGroupIds.includes(group.groupId)
-                            objectName: "botCollabGroup_" + (groupCard.group.groupId || "")
-                            Layout.fillWidth: true
-                            implicitHeight: collabCol.implicitHeight + 28
-                            radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                            color: Theme.surfaceTop
-                            border.width: 1
-                            border.color: (modelData.status === "needs_you" || modelData.status === "draft") ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
-
-                            ColumnLayout {
-                                id: collabCol
+                        // True Orbis recessed segmented filter trough
+                        Item {
+                            Layout.preferredHeight: 38
+                            Layout.preferredWidth: filterBarRow.implicitWidth + 12
+                            Surface {
                                 anchors.fill: parent
-                                anchors.margins: 14
-                                spacing: 10
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 8
-                                    Rectangle {
-                                        implicitHeight: 22
-                                        implicitWidth: Theme.capsuleWidth(22, modeLbl.implicitWidth, false, false, 0, 0)
-                                        radius: 11
-                                        color: Theme.accentSoft
-                                        Label {
-                                            id: modeLbl
-                                            anchors.centerIn: parent
-                                            text: groupCard.group.mode === "dag" ? "并行分治" : (groupCard.group.mode === "review_loop" ? "审查闭环" : (groupCard.group.mode === "race" ? "多方案并行" : "自由编排"))
-                                            color: Theme.accent
-                                            font.pixelSize: Theme.caption
-                                            font.weight: Font.DemiBold
+                                anchors.margins: -6
+                                margin: 6
+                                cornerRadius: 19
+                                inset: true
+                                shadowScale: 0.4
+                            }
+                            RowLayout {
+                                id: filterBarRow
+                                anchors.centerIn: parent
+                                spacing: 4
+                                Repeater {
+                                    model: [
+                                        { id: "all", label: "全部", count: root.totalTaskCount },
+                                        { id: "active", label: "进行中", count: root.activeTaskCount },
+                                        { id: "done", label: "已结束", count: root.completedCount }
+                                    ]
+                                    delegate: AbstractButton {
+                                        required property var modelData
+                                        readonly property bool selected: root.taskFilter === modelData.id
+                                        objectName: "botTaskFilter_" + modelData.id
+                                        implicitHeight: 30
+                                        implicitWidth: Theme.capsuleWidth(30, filterSegRow.implicitWidth, false, false, 0, 0)
+                                        padding: 0
+                                        hoverEnabled: true
+                                        Accessible.role: Accessible.RadioButton
+                                        Accessible.name: modelData.label + (modelData.count > 0 ? " " + modelData.count : "")
+                                        Accessible.checked: selected
+                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                        onClicked: root.taskFilter = modelData.id
+                                        background: Rectangle {
+                                            radius: 15
+                                            color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent")
+                                            Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durSelection } }
                                         }
-                                    }
-                                    Label {
-                                        text: groupCard.group.title || ""
-                                        color: Theme.ink
-                                        font.pixelSize: Theme.body
-                                        font.weight: Font.DemiBold
-                                        elide: Text.ElideRight
-                                        Layout.fillWidth: true
-                                    }
-                                    ActionButton {
-                                        objectName: "startCollabGroup_" + groupCard.group.groupId
-                                        visible: groupCard.group.status === "draft"
-                                        enabled: !root.busyWrite
-                                        text: "开始执行"
-                                        compact: true
-                                        pill: true
-                                        primary: true
-                                        implicitHeight: 30
-                                        font.pixelSize: Theme.caption
-                                        onClicked: root.controller.controlBot("start_collab_group", "", "", false, groupCard.group.groupId, "")
-                                    }
-                                    ActionButton {
-                                        objectName: "openCollabCanvasBtn_" + (groupCard.group.groupId || "")
-                                        text: "拓扑画布"
-                                        compact: true
-                                        pill: true
-                                        implicitHeight: 30
-                                        font.pixelSize: Theme.caption
-                                        onClicked: root.activeCollabGroupId = groupCard.group.groupId
-                                    }
-                                }
-
-                                Label {
-                                    objectName: "botGroupTime_" + groupCard.group.groupId
-                                    text: Workbench.creationTime(groupCard.group.createdAt, false)
-                                    visible: text.length > 0
-                                    color: Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Label {
-                                        objectName: "botGroupProgress_" + groupCard.group.groupId
-                                        Layout.fillWidth: true
-                                        text: Workbench.progress(groupCard.modelData, root.agentDisplayName)
-                                        color: groupCard.modelData.status === "needs_you" ? Theme.warning : Theme.inkMuted
-                                        font.pixelSize: Theme.caption
-                                        wrapMode: Text.WordWrap
-                                    }
-                                    ActionButton {
-                                        objectName: "botMembers_" + groupCard.group.groupId
-                                        visible: groupCard.modelData.members.length > 0
-                                        text: (groupCard.showingMembers ? "收起" : "展开") + "节点任务（" + groupCard.modelData.members.length + "）"
-                                        compact: true
-                                        pill: true
-                                        implicitHeight: 30
-                                        font.pixelSize: Theme.caption
-                                        onClicked: {
-                                            const gid = groupCard.group.groupId
-                                            root.expandedGroupIds = groupCard.showingMembers
-                                                ? root.expandedGroupIds.filter(id => id !== gid)
-                                                : root.expandedGroupIds.concat([gid])
-                                        }
-                                    }
-                                }
-
-                                Flow {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-                                    Repeater {
-                                        model: groupCard.group.nodes || []
-                                        delegate: Rectangle {
-                                            required property var modelData
-                                            implicitHeight: 26
-                                            implicitWidth: Theme.capsuleWidth(26, nodeStripRow.implicitWidth, true, false, 8, 0)
-                                            radius: 13
-                                            color: Theme.surfaceLift
-                                            border.width: 1
-                                            border.color: Theme.hairline
-                                            RowLayout {
-                                                id: nodeStripRow
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                anchors.left: parent.left
-                                                anchors.leftMargin: Theme.capsuleIconPadding(26, 8)
-                                                anchors.right: parent.right
-                                                anchors.rightMargin: Theme.capsuleTextPadding(26)
-                                                spacing: 6
-                                                StatusDot {
-                                                    color: root.itemStatusColor(modelData.status)
-                                                    idle: modelData.status === "completed" || modelData.status === "queued" || modelData.status === "skipped"
-                                                    syncing: modelData.status === "running"
+                                        contentItem: Item {
+                                            Row {
+                                                id: filterSegRow
+                                                anchors.centerIn: parent
+                                                spacing: 5
+                                                Label {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: modelData.label
+                                                    color: selected ? Theme.accent : Theme.inkMuted
+                                                    font.pixelSize: Theme.caption
+                                                    font.weight: selected ? Font.DemiBold : Font.Medium
                                                 }
                                                 Label {
-                                                    text: modelData.title || modelData.nodeId
-                                                    color: Theme.inkMuted
+                                                    visible: modelData.count > 0
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: String(modelData.count)
+                                                    color: selected ? Theme.accent : Theme.inkFaint
                                                     font.pixelSize: Theme.caption
+                                                    font.weight: Font.DemiBold
+                                                    font.features: ({ "tnum": 1 })
                                                 }
                                             }
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Adaptive Two-Lane Grid on Wide Desktop; Single Column on Narrow/Medium
+                    GridLayout {
+                        id: workbenchLaneGrid
+                        Layout.fillWidth: true
+                        columns: root.splitWorkbenchLanes ? 2 : 1
+                        columnSpacing: 20
+                        rowSpacing: 20
+
+                        // PRIMARY LANE: Collaborations + Active & Completed Tasks + Empty State
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: root.splitWorkbenchLanes ? 62 : 1
+                            Layout.minimumWidth: 0
+                            Layout.alignment: Qt.AlignTop
+                            spacing: 14
+
+                            // Collaboration Groups
+                            Repeater {
+                                model: root.filteredCollabGroups
+                                delegate: Card {
+                                    id: groupCard
+                                    required property var modelData
+                                    readonly property var group: modelData.group
+                                    readonly property bool showingMembers: root.expandedGroupIds.includes(group.groupId)
+                                    readonly property int doneNodes: (group.nodes || []).filter(n => n.status === "completed").length
+                                    readonly property int totalNodes: (group.nodes || []).length
+                                    objectName: "botCollabGroup_" + (groupCard.group.groupId || "")
+                                    Layout.fillWidth: true
+                                    padding: 18
+
+                                    ColumnLayout {
+                                        id: collabCol
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        spacing: 12
+
+                                        // Group Title + Mode + Primary Action
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+
+                                            Rectangle {
+                                                implicitHeight: 24
+                                                implicitWidth: Theme.capsuleWidth(24, modeLbl.implicitWidth, false, false, 0, 0)
+                                                radius: 12
+                                                color: Theme.accentSoft
+                                                Label {
+                                                    id: modeLbl
+                                                    anchors.centerIn: parent
+                                                    text: groupCard.group.mode === "dag" ? "并行分治" : (groupCard.group.mode === "review_loop" ? "写 + 审" : (groupCard.group.mode === "race" ? "双模型比稿" : "自由编排"))
+                                                    color: Theme.accent
+                                                    font.pixelSize: Theme.caption
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+
+                                            Label {
+                                                text: groupCard.group.title || ""
+                                                color: Theme.ink
+                                                font.pixelSize: Theme.body
+                                                font.weight: Font.DemiBold
+                                                wrapMode: Text.WordWrap
+                                                maximumLineCount: 2
+                                                elide: Text.ElideRight
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                            }
+
+                                            Label {
+                                                visible: groupCard.totalNodes > 0
+                                                text: groupCard.doneNodes + "/" + groupCard.totalNodes
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
+                                                font.features: ({ "tnum": 1 })
+                                            }
+
+                                            ActionButton {
+                                                objectName: "startCollabGroup_" + groupCard.group.groupId
+                                                visible: groupCard.group.status === "draft"
+                                                enabled: !root.busyWrite
+                                                text: "开始执行"
+                                                compact: true
+                                                pill: true
+                                                primary: true
+                                                implicitHeight: 34
+                                                font.pixelSize: Theme.caption
+                                                onClicked: root.controller.controlBot("start_collab_group", "", "", false, groupCard.group.groupId, "")
+                                            }
+
+                                            ActionButton {
+                                                objectName: "openCollabCanvasBtn_" + (groupCard.group.groupId || "")
+                                                text: groupCard.group.status === "draft" ? "调整阵型" : "拓扑画布"
+                                                compact: true
+                                                pill: true
+                                                implicitHeight: 34
+                                                font.pixelSize: Theme.caption
+                                                onClicked: root.activeCollabGroupId = groupCard.group.groupId
+                                            }
+                                        }
+
+                                        // Progress & Timestamp
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 12
+
+                                            Label {
+                                                objectName: "botGroupProgress_" + groupCard.group.groupId
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                text: Workbench.progress(groupCard.modelData, root.agentDisplayName)
+                                                color: groupCard.modelData.status === "needs_you" ? Theme.warning : Theme.inkMuted
+                                                font.pixelSize: Theme.label
+                                                wrapMode: Text.WordWrap
+                                            }
+
+                                            Label {
+                                                objectName: "botGroupTime_" + groupCard.group.groupId
+                                                text: Workbench.creationTime(groupCard.group.createdAt, false)
+                                                visible: text.length > 0
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.features: ({ "tnum": 1 })
+                                            }
+                                        }
+
+                                        // Interactive Recessed Mini Topology Strip (visual graph preview)
+                                        AbstractButton {
+                                            id: miniStripBtn
+                                            visible: (groupCard.group.nodes || []).length > 0
+                                            Layout.fillWidth: true
+                                            implicitHeight: 54
+                                            padding: 0
+                                            hoverEnabled: true
+                                            Accessible.role: Accessible.Button
+                                            Accessible.name: "打开协作拓扑画布 " + (groupCard.group.title || "")
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            onClicked: root.activeCollabGroupId = groupCard.group.groupId
+
+                                            background: Surface {
+                                                anchors.fill: parent
+                                                anchors.margins: -6
+                                                margin: 6
+                                                cornerRadius: Theme.radiusSm
+                                                inset: true
+                                                shadowScale: 0.35
+                                                focused: miniStripBtn.activeFocus
+                                            }
+
+                                            contentItem: RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 12
+                                                anchors.rightMargin: 12
+                                                spacing: 12
+
+                                                Canvas {
+                                                    id: miniGraphCanvas
+                                                    Layout.fillWidth: true
+                                                    Layout.fillHeight: true
+                                                    readonly property var gNodes: groupCard.group.nodes || []
+                                                    readonly property var gEdges: groupCard.group.edges || []
+                                                    readonly property string gMode: groupCard.group.mode || ""
+                                                    readonly property string gStatus: groupCard.group.status || ""
+                                                    onWidthChanged: requestPaint()
+                                                    onHeightChanged: requestPaint()
+                                                    onGNodesChanged: requestPaint()
+                                                    onGEdgesChanged: requestPaint()
+                                                    Connections {
+                                                        target: Theme
+                                                        function onThemeIdChanged() { miniGraphCanvas.requestPaint() }
+                                                    }
+                                                    onPaint: {
+                                                        const ctx = getContext("2d")
+                                                        ctx.clearRect(0, 0, width, height)
+                                                        if (!gNodes.length || width < 48) return
+                                                        // Resolve effective edges (explicit or synthesized from dependsOn / reworkTarget)
+                                                        const byId = {}
+                                                        for (let i = 0; i < gNodes.length; ++i) {
+                                                            if (gNodes[i] && gNodes[i].nodeId) byId[gNodes[i].nodeId] = gNodes[i]
+                                                        }
+                                                        let effEdges = gEdges.length > 0 ? gEdges : []
+                                                        if (effEdges.length === 0) {
+                                                            effEdges = []
+                                                            for (let i = 0; i < gNodes.length; ++i) {
+                                                                const n = gNodes[i]
+                                                                if (!n || !n.nodeId) continue
+                                                                const deps = n.dependsOn || []
+                                                                for (let di = 0; di < deps.length; ++di) {
+                                                                    const depId = String(deps[di] || "")
+                                                                    if (!depId || !byId[depId]) continue
+                                                                    const src = byId[depId]
+                                                                    effEdges.push({
+                                                                        fromNodeId: depId,
+                                                                        toNodeId: n.nodeId,
+                                                                        kind: gMode === "race" ? "race_compete" : "data",
+                                                                        active: src.status === "completed" || n.status === "running" || n.status === "completed"
+                                                                    })
+                                                                }
+                                                                const rw = n.reworkTarget
+                                                                const rwTarget = typeof rw === "string" ? rw : (rw && rw.targetNodeId ? String(rw.targetNodeId) : "")
+                                                                if (rwTarget && byId[rwTarget]) {
+                                                                    effEdges.push({
+                                                                        fromNodeId: n.nodeId,
+                                                                        toNodeId: rwTarget,
+                                                                        kind: "review_feedback",
+                                                                        active: n.status === "running" || n.status === "needs_you"
+                                                                    })
+                                                                }
+                                                            }
+                                                        }
+                                                        // Resolve topological layers when node.layer is omitted
+                                                        const hasExplicit = gNodes.some(n => n && Number(n.layer || 0) > 0)
+                                                        const layerOf = {}
+                                                        if (hasExplicit) {
+                                                            for (let i = 0; i < gNodes.length; ++i) layerOf[gNodes[i].nodeId] = Math.max(0, Number(gNodes[i].layer || 0))
+                                                        } else {
+                                                            const incoming = {}
+                                                            for (let i = 0; i < gNodes.length; ++i) { layerOf[gNodes[i].nodeId] = 0; incoming[gNodes[i].nodeId] = [] }
+                                                            for (let ei = 0; ei < effEdges.length; ++ei) {
+                                                                const e = effEdges[ei]
+                                                                if (!e || e.kind === "review_feedback") continue
+                                                                if (incoming[e.toNodeId] !== undefined && layerOf[e.fromNodeId] !== undefined && e.fromNodeId !== e.toNodeId) {
+                                                                    incoming[e.toNodeId].push(e.fromNodeId)
+                                                                }
+                                                            }
+                                                            for (let it = 0; it < gNodes.length; ++it) {
+                                                                let changed = false
+                                                                for (let i = 0; i < gNodes.length; ++i) {
+                                                                    const id = gNodes[i].nodeId
+                                                                    const deps = incoming[id] || []
+                                                                    let best = layerOf[id]
+                                                                    for (let di = 0; di < deps.length; ++di) {
+                                                                        const c = layerOf[deps[di]] + 1
+                                                                        if (c > best && c < gNodes.length) best = c
+                                                                    }
+                                                                    if (best !== layerOf[id]) { layerOf[id] = best; changed = true }
+                                                                }
+                                                                if (!changed) break
+                                                            }
+                                                        }
+                                                        const byLayer = {}
+                                                        const layers = []
+                                                        let maxPerLayer = 1
+                                                        for (let i = 0; i < gNodes.length; ++i) {
+                                                            const l = layerOf[gNodes[i].nodeId] || 0
+                                                            if (!byLayer[l]) { byLayer[l] = []; layers.push(l) }
+                                                            byLayer[l].push(gNodes[i])
+                                                            if (byLayer[l].length > maxPerLayer) maxPerLayer = byLayer[l].length
+                                                        }
+                                                        layers.sort((a, b) => a - b)
+                                                        const showPillLabels = maxPerLayer === 1 && layers.length >= 2 && layers.length <= 4 && width >= layers.length * 108
+                                                        const pillW = showPillLabels ? Math.min(132, Math.floor((width - 24 - (layers.length - 1) * 28) / layers.length)) : 0
+                                                        const pillH = 26
+                                                        const pos = {}
+                                                        const padX = showPillLabels ? Math.round(pillW / 2 + 8) : 22
+                                                        const stepX = layers.length > 1 ? (width - padX * 2) / (layers.length - 1) : 0
+                                                        const hasFeedback = effEdges.some(e => e && e.kind === "review_feedback")
+                                                        const usableH = hasFeedback ? height - 10 : height
+                                                        for (let li = 0; li < layers.length; ++li) {
+                                                            const list = byLayer[layers[li]]
+                                                            const x = layers.length === 1 ? width / 2 : padX + li * stepX
+                                                            const stepY = usableH / (list.length + 1)
+                                                            for (let ni = 0; ni < list.length; ++ni) {
+                                                                pos[list[ni].nodeId] = { x: x, y: stepY * (ni + 1) }
+                                                            }
+                                                        }
+                                                        // Draw edges
+                                                        for (let ei = 0; ei < effEdges.length; ++ei) {
+                                                            const e = effEdges[ei]
+                                                            const a = pos[e.fromNodeId]
+                                                            const b = pos[e.toNodeId]
+                                                            if (!a || !b) continue
+                                                            ctx.save()
+                                                            ctx.beginPath()
+                                                            if (e.kind === "review_feedback") {
+                                                                ctx.strokeStyle = e.active ? String(Theme.warning) : String(Theme.hairline)
+                                                                ctx.lineWidth = 1.5
+                                                                ctx.setLineDash([4, 3])
+                                                                const sy = a.y + (showPillLabels ? pillH / 2 : 5)
+                                                                const ey = b.y + (showPillLabels ? pillH / 2 : 5)
+                                                                ctx.moveTo(a.x, sy)
+                                                                ctx.quadraticCurveTo((a.x + b.x) / 2, height - 3, b.x, ey)
+                                                                ctx.stroke()
+                                                            } else {
+                                                                const col = e.active ? String(Theme.accent) : String(Theme.hairline)
+                                                                ctx.strokeStyle = col
+                                                                ctx.fillStyle = col
+                                                                ctx.lineWidth = e.active ? 1.8 : 1.3
+                                                                const sx = a.x + (showPillLabels ? pillW / 2 : 6)
+                                                                const ex = b.x - (showPillLabels ? pillW / 2 : 6)
+                                                                const mx = (sx + ex) / 2
+                                                                ctx.moveTo(sx, a.y)
+                                                                ctx.bezierCurveTo(mx, a.y, mx, b.y, ex - 3, b.y)
+                                                                ctx.stroke()
+                                                                ctx.beginPath()
+                                                                ctx.moveTo(ex, b.y)
+                                                                ctx.lineTo(ex - 5, b.y - 3.2)
+                                                                ctx.lineTo(ex - 5, b.y + 3.2)
+                                                                ctx.closePath()
+                                                                ctx.fill()
+                                                            }
+                                                            ctx.restore()
+                                                        }
+                                                        // Draw nodes (crisp micro-pills when spacious, clean semantic dots when dense)
+                                                        for (let ni = 0; ni < gNodes.length; ++ni) {
+                                                            const n = gNodes[ni]
+                                                            const pt = pos[n.nodeId]
+                                                            if (!pt) continue
+                                                            const col = gStatus === "draft" ? String(Theme.accent)
+                                                                : (n.status === "completed" ? String(Theme.success)
+                                                                : (n.status === "running" ? String(Theme.accent)
+                                                                : (n.status === "needs_you" ? String(Theme.warning)
+                                                                : ((n.status === "failed" || n.status === "rejected" || n.status === "cancelled") ? String(Theme.danger)
+                                                                : String(Theme.inkFaint)))))
+                                                            ctx.save()
+                                                            if (showPillLabels) {
+                                                                const rx = pt.x - pillW / 2
+                                                                const ry = pt.y - pillH / 2
+                                                                const r = pillH / 2
+                                                                ctx.beginPath()
+                                                                ctx.moveTo(rx + r, ry)
+                                                                ctx.lineTo(rx + pillW - r, ry)
+                                                                ctx.arcTo(rx + pillW, ry, rx + pillW, ry + r, r)
+                                                                ctx.arcTo(rx + pillW, ry + pillH, rx + pillW - r, ry + pillH, r)
+                                                                ctx.lineTo(rx + r, ry + pillH)
+                                                                ctx.arcTo(rx, ry + pillH, rx, ry + r, r)
+                                                                ctx.arcTo(rx, ry, rx + r, ry, r)
+                                                                ctx.closePath()
+                                                                ctx.fillStyle = String(Theme.surfaceTop)
+                                                                ctx.fill()
+                                                                const dotX = rx + 12
+                                                                ctx.beginPath()
+                                                                ctx.arc(dotX, pt.y, 3.6, 0, Math.PI * 2)
+                                                                if (n.status === "queued" || n.status === "skipped") {
+                                                                    ctx.strokeStyle = String(Theme.inkFaint)
+                                                                    ctx.lineWidth = 1.4
+                                                                    ctx.stroke()
+                                                                } else {
+                                                                    ctx.fillStyle = col
+                                                                    ctx.fill()
+                                                                }
+                                                                ctx.font = "500 12px sans-serif"
+                                                                ctx.fillStyle = String(n.status === "skipped" ? Theme.inkFaint : Theme.ink)
+                                                                ctx.textBaseline = "middle"
+                                                                let label = String(n.title || n.nodeId || "")
+                                                                const maxTextW = pillW - 28
+                                                                while (label.length > 1 && ctx.measureText(label).width > maxTextW) {
+                                                                    label = label.slice(0, -1)
+                                                                }
+                                                                if (label !== String(n.title || n.nodeId || "") && label.length > 1) {
+                                                                    label = label.slice(0, -1) + "…"
+                                                                }
+                                                                ctx.fillText(label, dotX + 8, pt.y + 0.5)
+                                                            } else {
+                                                                if (n.status === "running" || n.status === "needs_you") {
+                                                                    ctx.beginPath()
+                                                                    ctx.arc(pt.x, pt.y, 8, 0, Math.PI * 2)
+                                                                    ctx.fillStyle = Qt.alpha(col, 0.2)
+                                                                    ctx.fill()
+                                                                }
+                                                                ctx.beginPath()
+                                                                ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2)
+                                                                if (n.status === "queued" || n.status === "skipped") {
+                                                                    ctx.strokeStyle = String(Theme.inkFaint)
+                                                                    ctx.lineWidth = 1.5
+                                                                    ctx.stroke()
+                                                                } else {
+                                                                    ctx.fillStyle = col
+                                                                    ctx.fill()
+                                                                }
+                                                            }
+                                                            ctx.restore()
+                                                        }
+                                                    }
+                                                }
+
+                                                RowLayout {
+                                                    spacing: 4
+                                                    Label {
+                                                        text: groupCard.group.status === "draft" ? "调整阵型" : "查看画布"
+                                                        color: miniStripBtn.hovered ? Theme.accent : Theme.inkMuted
+                                                        font.pixelSize: Theme.caption
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                    SymbolIcon {
+                                                        name: "chevron_right"
+                                                        color: miniStripBtn.hovered ? Theme.accent : Theme.inkFaint
+                                                        Layout.preferredWidth: 14
+                                                        Layout.preferredHeight: 14
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Member Task Disclosure Bar
+                                        RowLayout {
+                                            visible: groupCard.modelData.members.length > 0
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            ActionButton {
+                                                objectName: "botMembers_" + groupCard.group.groupId
+                                                text: (groupCard.showingMembers ? "收起" : "展开") + "节点任务（" + groupCard.modelData.members.length + "）"
+                                                compact: true
+                                                pill: true
+                                                implicitHeight: 32
+                                                font.pixelSize: Theme.caption
+                                                onClicked: {
+                                                    const gid = groupCard.group.groupId
+                                                    root.expandedGroupIds = groupCard.showingMembers
+                                                        ? root.expandedGroupIds.filter(id => id !== gid)
+                                                        : root.expandedGroupIds.concat([gid])
+                                                }
+                                            }
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        // Expanded Member Cards (full-surface clickable for original session & Diff)
+                                        ColumnLayout {
+                                            visible: groupCard.showingMembers && groupCard.modelData.members.length > 0
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            Repeater {
+                                                model: groupCard.showingMembers ? groupCard.modelData.members : []
+                                                delegate: workbenchItemRow
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Friendly Empty State
+                            Card {
+                                objectName: "botWorkbenchEmpty"
+                                visible: !root.filteredCollabGroups.length && !root.filteredDispatchItems.length && !root.filteredExternalSessions.length
+                                Layout.fillWidth: true
+                                padding: 32
+
+                                ColumnLayout {
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    spacing: 10
+
+                                    OrbisBotAvatar {
+                                        Layout.alignment: Qt.AlignHCenter
+                                        Layout.preferredWidth: 56
+                                        Layout.preferredHeight: 56
+                                        avatarId: root.liveAvatarId
+                                        animated: true
+                                        opacity: 0.9
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.WordWrap
+                                        text: root.workbenchEmpty
+                                            ? (root.liveName + " 准备就绪")
+                                            : "当前筛选下暂无事项"
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.body
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.WordWrap
+                                        text: root.workbenchEmpty
+                                            ? "派发跨仓库任务或跟踪电脑会话后，进展与审批将在此汇总"
+                                            : "切换筛选查看其他状态的任务"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.label
+                                    }
+
+                                    ActionButton {
+                                        visible: !root.workbenchEmpty && root.taskFilter !== "all"
+                                        Layout.alignment: Qt.AlignHCenter
+                                        Layout.topMargin: 4
+                                        text: "查看全部"
+                                        compact: true
+                                        pill: true
+                                        implicitHeight: 36
+                                        font.pixelSize: Theme.caption
+                                        onClicked: root.taskFilter = "all"
+                                    }
+                                }
+                            }
+
+                            // Standalone Dispatched & Watched Task Cards
+                            Repeater {
+                                model: root.filteredDispatchItems
+                                delegate: workbenchItemRow
+                            }
+                        }
+
+                        // SECONDARY LANE: Unwatched External Computer Sessions + Recent Settled Archive
+                        ColumnLayout {
+                            visible: root.hasSecondaryLaneContent
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: root.splitWorkbenchLanes ? 38 : 1
+                            Layout.minimumWidth: 0
+                            Layout.alignment: Qt.AlignTop
+                            spacing: 18
+
+                            // External unwatched sessions
+                            ColumnLayout {
+                                visible: root.filteredExternalSessions.length > 0
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 10
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Label {
+                                        text: "电脑其他运行会话"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.label
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Label {
+                                        text: String(root.filteredExternalSessions.length)
+                                        color: Theme.inkFaint
+                                        font.pixelSize: Theme.caption
+                                        font.features: ({ "tnum": 1 })
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+
                                 Repeater {
-                                    model: groupCard.showingMembers ? groupCard.modelData.members : []
-                                    delegate: workbenchItemRow
+                                    model: root.filteredExternalSessions
+                                    delegate: Card {
+                                        required property var modelData
+                                        objectName: "extSession_" + (modelData.runtimeId || "")
+                                        Layout.fillWidth: true
+                                        padding: 14
+
+                                        RowLayout {
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            spacing: 10
+
+                                            AgentMark {
+                                                kind: modelData.agentKind || "codex"
+                                                Layout.preferredWidth: 20
+                                                Layout.preferredHeight: 20
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                spacing: 2
+
+                                                Label {
+                                                    text: modelData.title || ""
+                                                    color: Theme.ink
+                                                    font.pixelSize: Theme.label
+                                                    font.weight: Font.DemiBold
+                                                    elide: Text.ElideRight
+                                                    Layout.fillWidth: true
+                                                }
+
+                                                Label {
+                                                    text: root.agentDisplayName(modelData.agentKind) + "  " + root.shortPath(modelData.cwd || "")
+                                                    color: Theme.inkMuted
+                                                    font.family: "monospace"
+                                                    font.pixelSize: Theme.caption
+                                                    elide: Text.ElideMiddle
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+
+                                            ActionButton {
+                                                objectName: "watchSessionBtn_" + (modelData.runtimeId || "")
+                                                text: "加入跟踪"
+                                                primary: true
+                                                compact: true
+                                                pill: true
+                                                implicitHeight: 34
+                                                font.pixelSize: Theme.caption
+                                                enabled: !root.busyWrite && Boolean(modelData.runtimeId)
+                                                onClicked: root.controller.watchBotSession(modelData.runtimeId, true)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Recent settled archive
+                            ColumnLayout {
+                                visible: root.settledRecords.length > 0
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 10
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Label {
+                                        text: "近期结项记录"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.label
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Label {
+                                        text: String(root.settledRecords.length)
+                                        color: Theme.inkFaint
+                                        font.pixelSize: Theme.caption
+                                        font.features: ({ "tnum": 1 })
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                }
+
+                                Repeater {
+                                    model: root.settledRecords
+                                    delegate: Item {
+                                        id: receipt
+                                        required property var modelData
+                                        readonly property string key: modelData.id || ""
+                                        readonly property bool expanded: root.expandedSettlementIds.includes(key)
+                                        readonly property string summary: modelData.summary || ""
+                                        objectName: "settledRow_" + key
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        implicitHeight: receiptContent.implicitHeight + 24
+
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            radius: Theme.radiusMd
+                                            color: Theme.surfaceLift
+                                        }
+
+                                        ColumnLayout {
+                                            id: receiptContent
+                                            readonly property int orbisSurfaceLevel: 1
+                                            anchors.fill: parent
+                                            anchors.margins: 12
+                                            spacing: 6
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 8
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    Layout.minimumWidth: 0
+                                                    spacing: 3
+                                                    Label {
+                                                        objectName: "settledTitle_" + receipt.key
+                                                        Layout.fillWidth: true
+                                                        Layout.minimumWidth: 0
+                                                        text: receipt.modelData.title || receipt.key
+                                                        textFormat: Text.PlainText
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.body
+                                                        font.weight: Font.DemiBold
+                                                        wrapMode: Text.Wrap
+                                                        maximumLineCount: receipt.expanded ? 2147483647 : 1
+                                                        elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
+                                                    }
+                                                    Label {
+                                                        objectName: "settledMeta_" + receipt.key
+                                                        Layout.fillWidth: true
+                                                        Layout.minimumWidth: 0
+                                                        text: {
+                                                            const r = receipt.modelData
+                                                            const fields = [r.delivery ? "已合并" : r.finding ? "调研结论" : "已结项"]
+                                                            if (r.worktreeCleaned === true) fields.push("工作树已清理")
+                                                            const date = new Date(Number(r.settledAt))
+                                                            if (r.settledAt > 0 && isFinite(date.getTime()))
+                                                                fields.push(Qt.formatDateTime(date, "yyyy-MM-dd hh:mm"))
+                                                            return fields.join("  ")
+                                                        }
+                                                        textFormat: Text.PlainText
+                                                        color: Theme.inkMuted
+                                                        font.pixelSize: Theme.caption
+                                                        font.features: ({ "tnum": 1 })
+                                                        wrapMode: Text.Wrap
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    objectName: "settledToggle_" + receipt.key
+                                                    text: receipt.expanded ? "收起" : "展开"
+                                                    compact: true
+                                                    pill: true
+                                                    implicitHeight: 30
+                                                    font.pixelSize: Theme.caption
+                                                    onClicked: root.expandedSettlementIds = receipt.expanded
+                                                        ? root.expandedSettlementIds.filter(id => id !== receipt.key)
+                                                        : root.expandedSettlementIds.concat([receipt.key])
+                                                }
+                                            }
+                                            Label {
+                                                objectName: "settledSummary_" + receipt.key
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                visible: receipt.summary.trim().length > 0
+                                                text: receipt.summary
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.label
+                                                textFormat: Text.PlainText
+                                                wrapMode: Text.Wrap
+                                                maximumLineCount: receipt.expanded ? 2147483647 : 2
+                                                elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
+                                            }
+                                            Label {
+                                                objectName: "settledDetails_" + receipt.key
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                visible: receipt.expanded
+                                                text: {
+                                                    if (!receipt.expanded) return ""
+                                                    const r = receipt.modelData
+                                                    const fields = [receipt.key]
+                                                    if (r.delivery) {
+                                                        const d = r.delivery
+                                                        fields.push(d.target + "@" + d.commit, d.base + " → " + d.head, d.checks, d.review)
+                                                    } else if (r.finding) {
+                                                        fields.push(r.finding.source + " @ " + r.finding.base)
+                                                    }
+                                                    return fields.filter(Boolean).join("\n")
+                                                }
+                                                color: Theme.inkMuted
+                                                font.family: "monospace"
+                                                font.pixelSize: Theme.caption
+                                                textFormat: Text.PlainText
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Friendly Empty State
-                    ColumnLayout {
-                        objectName: "botWorkbenchEmpty"
-                        visible: !root.filteredCollabGroups.length && !root.filteredDispatchItems.length && !root.filteredExternalSessions.length
-                        Layout.fillWidth: true
-                        Layout.topMargin: 20
-                        Layout.bottomMargin: 20
-                        spacing: 10
-
-                        OrbisBotAvatar {
-                            Layout.alignment: Qt.AlignHCenter
-                            Layout.preferredWidth: 52
-                            Layout.preferredHeight: 52
-                            avatarId: root.liveAvatarId
-                            animated: true
-                            opacity: 0.85
-                        }
-
-                        Label {
-                            Layout.fillWidth: true
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            text: root.workbenchEmpty
-                                ? (root.liveName + " 准备就绪")
-                                : "当前筛选下暂无事项"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.DemiBold
-                        }
-
-                        Label {
-                            Layout.fillWidth: true
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            text: root.workbenchEmpty
-                                ? "派发跨仓库任务或跟踪电脑会话后，进展与审批将在此汇总"
-                                : "切换上方筛选查看其他状态的任务"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                        }
-                    }
-
-                    // Dispatched & Watched Items
-                    Repeater {
-                        model: root.filteredDispatchItems
-                        delegate: workbenchItemRow
-                    }
+                    // Task Card Delegate (BOT-CARD-01: full raised surface opens original session & Diff preview)
                     Component {
                         id: workbenchItemRow
-                        Rectangle {
+                        Item {
+                            id: itemCard
                             required property var modelData
                             readonly property bool isWatched: modelData.origin === "watched"
                             readonly property bool needsYou: modelData.status === "needs_you"
@@ -1114,97 +1829,189 @@ Item {
                             readonly property bool hasPrompt: (!root.primaryNeedsYouItem || root.primaryNeedsYouItem.id !== modelData.id) && Boolean(modelData.pendingPrompt && String(modelData.pendingPrompt).trim().length > 0)
                             readonly property string itemSummary: String((isRunningItem && !isWatched && modelData.activitySummary) || modelData.summary || "")
                             readonly property bool hasSummary: itemSummary.trim().length > 0
+                            readonly property bool hasDiff: modelData.diffAdditions != null || modelData.diffDeletions != null
                             objectName: "botItem_" + (modelData.id || "")
                             Layout.fillWidth: true
-                            implicitHeight: itemCol.implicitHeight + 28
-                            radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                            color: Theme.surfaceTop
-                            border.width: 1
-                            border.color: needsYou ? Qt.alpha(Theme.warning, 0.45) : Theme.hairline
+                            Layout.minimumWidth: 0
+                            implicitHeight: itemCol.implicitHeight + 32
+
+                            WorkbenchOrigin {
+                                id: itemOrigin
+                                objectName: "botItemHit_" + itemCard.modelData.id
+                                origin: itemCard.modelData
+                            }
 
                             ColumnLayout {
                                 id: itemCol
+                                readonly property int orbisSurfaceLevel: itemOrigin.background.orbisSurfaceLevel
                                 anchors.fill: parent
-                                anchors.margins: 14
+                                anchors.margins: 16
                                 spacing: 10
 
+                                // Tier 1: AgentMark + Readable 2-Line Title + Pure Semantic StatusLabel
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: 10
+                                    spacing: 12
 
                                     AgentMark {
                                         kind: modelData.agentKind || "codex"
-                                        width: 20
-                                        height: 20
+                                        Layout.preferredWidth: 22
+                                        Layout.preferredHeight: 22
+                                        Layout.alignment: Qt.AlignTop
+                                        Layout.topMargin: 2
                                     }
 
                                     ColumnLayout {
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        spacing: 3
+                                        spacing: 4
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 8
+                                            spacing: 10
+
                                             Label {
                                                 text: modelData.title || ""
                                                 color: Theme.ink
                                                 font.pixelSize: Theme.body
                                                 font.weight: Font.DemiBold
+                                                wrapMode: Text.WordWrap
+                                                maximumLineCount: 2
                                                 elide: Text.ElideRight
                                                 Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
                                             }
-                                            Rectangle {
-                                                implicitHeight: 20
-                                                implicitWidth: Theme.capsuleWidth(20, originLbl.implicitWidth, false, false, 0, 0)
-                                                radius: 10
-                                                color: isWatched ? Theme.surfaceLift : Theme.accentSoft
-                                                Label {
-                                                    id: originLbl
-                                                    anchors.centerIn: parent
-                                                    text: isWatched ? "跟踪" : "任务"
-                                                    color: isWatched ? Theme.inkMuted : Theme.accent
-                                                    font.pixelSize: 11
-                                                    font.weight: Font.Medium
-                                                }
-                                            }
-                                            Rectangle {
-                                                implicitHeight: 22
-                                                implicitWidth: stRow.implicitWidth + 14
-                                                radius: 11
-                                                color: Qt.alpha(root.itemStatusColor(modelData.status), Theme.dark ? 0.18 : 0.10)
-                                                RowLayout {
-                                                    id: stRow
-                                                    anchors.centerIn: parent
-                                                    spacing: 5
-                                                    StatusDot {
-                                                        color: root.itemStatusColor(modelData.status)
-                                                        idle: modelData.status === "completed" || modelData.status === "failed"
-                                                        syncing: modelData.status === "running"
-                                                    }
-                                                    Label {
-                                                        text: root.itemStatusLabel(modelData.status, isWatched)
-                                                        color: root.itemStatusColor(modelData.status)
-                                                        font.pixelSize: 11
-                                                        font.weight: Font.Medium
-                                                    }
-                                                }
+
+                                            StatusLabel {
+                                                Layout.alignment: Qt.AlignTop
+                                                Layout.topMargin: 2
+                                                text: root.itemStatusLabel(modelData.status, isWatched)
+                                                color: root.itemStatusColor(modelData.status)
+                                                dotColor: root.itemStatusColor(modelData.status)
+                                                idle: modelData.status === "completed" || modelData.status === "failed"
+                                                syncing: modelData.status === "running"
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
                                             }
                                         }
 
+                                        // Quiet Context Line: Agent Name (brand ink) + Watched/Round + Branch/Path + Diff
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            Label {
+                                                text: root.agentDisplayName(modelData.agentKind)
+                                                color: Theme.agent(modelData.agentKind)
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
+                                            }
+
+                                            Label {
+                                                visible: isWatched
+                                                text: "跟踪会话"
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                            }
+
+                                            Label {
+                                                visible: modelData.round > 1
+                                                text: "第 " + modelData.round + " 轮"
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.features: ({ "tnum": 1 })
+                                            }
+
+                                            Label {
+                                                text: modelData.branch || root.shortPath(modelData.cwd || "")
+                                                color: Theme.inkMuted
+                                                font.family: "monospace"
+                                                font.pixelSize: Theme.caption
+                                                elide: Text.ElideMiddle
+                                            }
+
+                                            Label {
+                                                visible: hasDiff
+                                                text: "+" + (modelData.diffAdditions || 0) + " / -" + (modelData.diffDeletions || 0)
+                                                color: Theme.accent
+                                                font.family: "monospace"
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.DemiBold
+                                                font.features: ({ "tnum": 1 })
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Tier 2: Inline Prompt OR Live Activity / Final Result
+                                Rectangle {
+                                    visible: hasPrompt
+                                    Layout.fillWidth: true
+                                    implicitHeight: promptRow.implicitHeight + 16
+                                    radius: Theme.radiusSm
+                                    color: Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
+                                    RowLayout {
+                                        id: promptRow
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        spacing: 8
+                                        SymbolIcon {
+                                            name: "warning"
+                                            color: Theme.warning
+                                            Layout.preferredWidth: 16
+                                            Layout.preferredHeight: 16
+                                        }
                                         Label {
-                                            text: root.agentDisplayName(modelData.agentKind)
-                                                  + (modelData.round > 1 ? " · 第 " + modelData.round + " 轮" : "")
-                                                  + "  " + (modelData.branch || root.shortPath(modelData.cwd || ""))
-                                                  + (modelData.diffAdditions != null || modelData.diffDeletions != null
-                                                     ? "  +" + (modelData.diffAdditions || 0) + " / -" + (modelData.diffDeletions || 0) : "")
-                                            color: Theme.inkMuted
-                                            font.family: "monospace"
-                                            font.pixelSize: Theme.caption
-                                            elide: Text.ElideMiddle
+                                            text: String(modelData.pendingPrompt || "")
+                                            color: Theme.ink
+                                            font.pixelSize: Theme.label
+                                            wrapMode: Text.WordWrap
                                             Layout.fillWidth: true
                                         }
                                     }
+                                }
+
+                                Label {
+                                    visible: hasSummary && !hasPrompt
+                                    text: itemSummary
+                                    color: modelData.status === "completed" ? Theme.ink : Theme.inkMuted
+                                    font.pixelSize: Theme.label
+                                    wrapMode: Text.WordWrap
+                                    maximumLineCount: 3
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 34
+                                }
+
+                                // Tier 3: Quiet Timestamp + On-Demand Activity Log + Relevant Controls
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.leftMargin: 34
+                                    spacing: 8
+
+                                    Label {
+                                        objectName: "botItemTime_" + modelData.id
+                                        text: Workbench.creationTime(modelData.createdAt, isWatched)
+                                        visible: text.length > 0
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        font.features: ({ "tnum": 1 })
+                                    }
+
+                                    ActionButton {
+                                        id: activityToggle
+                                        readonly property var lines: modelData && modelData.activityLog || []
+                                        property bool expanded: false
+                                        visible: lines.length > 0
+                                        text: (expanded ? "收起活动" : "任务活动") + " (" + lines.length + ")"
+                                        compact: true
+                                        pill: true
+                                        implicitHeight: 30
+                                        font.pixelSize: Theme.caption
+                                        onClicked: expanded = !expanded
+                                    }
+
+                                    Item { Layout.fillWidth: true }
 
                                     ActionButton {
                                         visible: Boolean(modelData.cwd)
@@ -1233,6 +2040,7 @@ Item {
                                         objectName: "stopBotItem_" + (modelData.id || "")
                                         visible: !isWatched && isRunningItem
                                         text: "停止"
+                                        danger: true
                                         compact: true
                                         pill: true
                                         implicitHeight: 30
@@ -1242,270 +2050,30 @@ Item {
                                     }
                                 }
 
-                                Label {
-                                    objectName: "botItemTime_" + modelData.id
-                                    text: Workbench.creationTime(modelData.createdAt, isWatched)
-                                    visible: text.length > 0
-                                    color: Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                }
-                                ActionButton {
-                                    objectName: "botOrigin_" + modelData.id
-                                    visible: Boolean(modelData.sessionId || modelData.runtimeId)
-                                    text: "查看原会话与 Diff"
-                                    compact: true
-                                    enabled: root.controller && root.controller.bridgeReady
-                                    onClicked: itemPreview.showItem(modelData)
-                                }
-
-                                Rectangle {
-                                    visible: hasPrompt
-                                    Layout.fillWidth: true
-                                    implicitHeight: promptRow.implicitHeight + 16
-                                    radius: Theme.radiusSm
-                                    color: Qt.alpha(Theme.warning, Theme.dark ? 0.16 : 0.10)
-                                    border.width: 1
-                                    border.color: Qt.alpha(Theme.warning, 0.35)
-                                    RowLayout {
-                                        id: promptRow
-                                        anchors.fill: parent
-                                        anchors.margins: 10
-                                        spacing: 8
-                                        SymbolIcon {
-                                            name: "warning"
-                                            color: Theme.warning
-                                            Layout.preferredWidth: 16
-                                            Layout.preferredHeight: 16
-                                        }
-                                        Label {
-                                            text: String(modelData.pendingPrompt || "")
-                                            color: Theme.ink
-                                            font.pixelSize: Theme.label
-                                            wrapMode: Text.WordWrap
-                                            Layout.fillWidth: true
-                                        }
-                                    }
-                                }
-
-                                ActionButton {
-                                    id: activityToggle
-                                    readonly property var lines: modelData && modelData.activityLog || []
-                                    property bool expanded: false
-                                    visible: lines.length > 0
-                                    text: (expanded ? "▾ " : "▸ ") + "任务活动"
-                                    onClicked: expanded = !expanded
-                                }
-                                Label {
+                                // Collapsible Technical Activity Log in Recessed Ceramic Trough
+                                Item {
                                     visible: activityToggle.visible && activityToggle.expanded
-                                    text: Array.prototype.join.call(activityToggle.lines, "\n")
-                                    textFormat: Text.PlainText
-                                    color: Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                    wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
-                                }
-                                Label {
-                                    visible: hasSummary && !hasPrompt
-                                    text: itemSummary
-                                    color: Theme.inkMuted
-                                    font.pixelSize: Theme.label
-                                    wrapMode: Text.WordWrap
-                                    Layout.fillWidth: true
-                                }
-                            }
-                        }
-                    }
-
-                    // External unwatched sessions
-                    ColumnLayout {
-                        visible: root.filteredExternalSessions.length > 0
-                        Layout.fillWidth: true
-                        Layout.topMargin: 6
-                        spacing: 8
-
-                        Label {
-                            text: "电脑其他运行会话"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                            font.weight: Font.DemiBold
-                        }
-
-                        Repeater {
-                            model: root.filteredExternalSessions
-                            delegate: Rectangle {
-                                required property var modelData
-                                objectName: "extSession_" + (modelData.runtimeId || "")
-                                Layout.fillWidth: true
-                                implicitHeight: 48
-                                radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                                color: Theme.surfaceLift
-                                border.width: 1
-                                border.color: Theme.hairline
-
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 12
-                                    anchors.rightMargin: 12
-                                    spacing: 10
-
-                                    AgentMark {
-                                        kind: modelData.agentKind || "codex"
-                                        width: 18
-                                        height: 18
+                                    Layout.leftMargin: 34
+                                    implicitHeight: itemActivityLogLbl.implicitHeight + 16
+                                    Surface {
+                                        anchors.fill: parent
+                                        anchors.margins: -6
+                                        margin: 6
+                                        cornerRadius: Theme.radiusSm
+                                        inset: true
+                                        shadowScale: 0.35
                                     }
-
                                     Label {
-                                        text: modelData.title || ""
-                                        color: Theme.ink
-                                        font.pixelSize: Theme.label
-                                        font.weight: Font.Medium
-                                        elide: Text.ElideRight
-                                        Layout.fillWidth: true
-                                    }
-
-                                    Label {
-                                        text: root.shortPath(modelData.cwd || "")
+                                        id: itemActivityLogLbl
+                                        anchors.fill: parent
+                                        anchors.margins: 8
+                                        text: Array.prototype.join.call(activityToggle.lines, "\n")
+                                        textFormat: Text.PlainText
                                         color: Theme.inkMuted
                                         font.family: "monospace"
                                         font.pixelSize: Theme.caption
-                                        elide: Text.ElideMiddle
-                                    }
-
-                                    ActionButton {
-                                        objectName: "watchSessionBtn_" + (modelData.runtimeId || "")
-                                        text: "加入跟踪"
-                                        implicitHeight: 30
-                                        implicitWidth: 92
-                                        enabled: !root.busyWrite && Boolean(modelData.runtimeId)
-                                        onClicked: root.controller.watchBotSession(modelData.runtimeId, true)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Recent settled archive
-                    ColumnLayout {
-                        visible: root.settledRecords.length > 0
-                        Layout.fillWidth: true
-                        Layout.topMargin: 4
-                        Layout.minimumWidth: 0
-                        spacing: 8
-
-                        Label {
-                            text: "近期结项记录"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                            font.weight: Font.DemiBold
-                        }
-
-                        Repeater {
-                            model: root.settledRecords
-                            delegate: Rectangle {
-                                id: receipt
-                                required property var modelData
-                                readonly property string key: modelData.id || ""
-                                readonly property bool expanded: root.expandedSettlementIds.includes(key)
-                                readonly property string summary: modelData.summary || ""
-                                objectName: "settledRow_" + key
-                                Layout.fillWidth: true
-                                Layout.minimumWidth: 0
-                                implicitHeight: receiptContent.implicitHeight + 20
-                                radius: Theme.concentricRadius(Theme.radiusLg, botDispatchCard.padding, 10)
-                                color: Theme.surfaceTop
-                                border.color: Theme.hairline
-
-                                ColumnLayout {
-                                    id: receiptContent
-                                    anchors.fill: parent
-                                    anchors.margins: 10
-                                    spacing: 5
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 8
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            Layout.minimumWidth: 0
-                                            spacing: 3
-                                            Label {
-                                                objectName: "settledTitle_" + receipt.key
-                                                Layout.fillWidth: true
-                                                Layout.minimumWidth: 0
-                                                text: receipt.modelData.title || receipt.key
-                                                textFormat: Text.PlainText
-                                                color: Theme.ink
-                                                font.pixelSize: Theme.body
-                                                font.weight: Font.DemiBold
-                                                wrapMode: Text.Wrap
-                                                maximumLineCount: receipt.expanded ? 2147483647 : 1
-                                                elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
-                                            }
-                                            Label {
-                                                objectName: "settledMeta_" + receipt.key
-                                                Layout.fillWidth: true
-                                                Layout.minimumWidth: 0
-                                                text: {
-                                                    const r = receipt.modelData
-                                                    const fields = [r.delivery ? "已合并" : r.finding ? "调研结论" : "已结项"]
-                                                    if (r.worktreeCleaned === true) fields.push("工作树已清理")
-                                                    const date = new Date(Number(r.settledAt))
-                                                    if (r.settledAt > 0 && isFinite(date.getTime()))
-                                                        fields.push(Qt.formatDateTime(date, "yyyy-MM-dd hh:mm"))
-                                                    return fields.join(" · ")
-                                                }
-                                                textFormat: Text.PlainText
-                                                color: Theme.inkMuted
-                                                font.pixelSize: Theme.caption
-                                                wrapMode: Text.Wrap
-                                            }
-                                        }
-                                        ActionButton {
-                                            objectName: "settledToggle_" + receipt.key
-                                            text: receipt.expanded ? "收起" : "展开"
-                                            compact: true
-                                            pill: true
-                                            implicitHeight: 28
-                                            font.pixelSize: Theme.caption
-                                            onClicked: root.expandedSettlementIds = receipt.expanded
-                                                ? root.expandedSettlementIds.filter(id => id !== receipt.key)
-                                                : root.expandedSettlementIds.concat([receipt.key])
-                                        }
-                                    }
-                                    Label {
-                                        objectName: "settledSummary_" + receipt.key
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        visible: receipt.summary.trim().length > 0
-                                        text: receipt.summary
-                                        color: Theme.inkMuted
-                                        font.pixelSize: Theme.body
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
-                                        maximumLineCount: receipt.expanded ? 2147483647 : 2
-                                        elide: receipt.expanded ? Text.ElideNone : Text.ElideRight
-                                    }
-                                    Label {
-                                        objectName: "settledDetails_" + receipt.key
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        visible: receipt.expanded
-                                        text: {
-                                            if (!receipt.expanded) return ""
-                                            const r = receipt.modelData
-                                            const fields = [receipt.key]
-                                            if (r.delivery) {
-                                                const d = r.delivery
-                                                fields.push(d.target + "@" + d.commit, d.base + " → " + d.head, d.checks, d.review)
-                                            } else if (r.finding) {
-                                                fields.push(r.finding.source + " @ " + r.finding.base)
-                                            }
-                                            return fields.filter(Boolean).join("\n")
-                                        }
-                                        color: Theme.inkMuted
-                                        font.pixelSize: Theme.caption
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
+                                        wrapMode: Text.WordWrap
                                     }
                                 }
                             }
@@ -1521,21 +2089,24 @@ Item {
         id: modelPickerPopup
         objectName: "botModelPickerPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: 460
-        padding: 20
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: Math.min(480, parent ? parent.width - 56 : 480)
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
         contentItem: ColumnLayout {
-            spacing: 12
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 14
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 10
                 Label {
                     text: "Bot 模型"
                     font.pixelSize: Theme.title
@@ -1544,70 +2115,95 @@ Item {
                     Layout.fillWidth: true
                 }
                 ActionButton {
-                    visible: !root.liveModelReady || root.availableModels.length === 0
-                    text: "配置供应商"
-                    primary: true
+                    text: "管理供应商"
                     compact: true
                     pill: true
-                    implicitHeight: 30
+                    implicitHeight: 34
                     font.pixelSize: Theme.caption
                     onClicked: {
                         modelPickerPopup.close()
                         root.openProvidersRequested()
                     }
                 }
+                ActionButton {
+                    text: "关闭"
+                    compact: true
+                    pill: true
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
+                    onClicked: modelPickerPopup.close()
+                }
             }
 
-            ScrollView {
-                id: modelScroll
+            Flickable {
+                id: modelListFlick
                 Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(360, modelOptionsCol.implicitHeight)
-                contentWidth: availableWidth
+                Layout.preferredHeight: Math.min(modelListCol.implicitHeight, 360)
+                contentWidth: width
+                contentHeight: modelListCol.implicitHeight
                 clip: true
-                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 ColumnLayout {
-                    id: modelOptionsCol
-                    width: modelScroll.availableWidth
-                    spacing: 6
+                    id: modelListCol
+                    width: modelListFlick.width
+                    spacing: 8
 
                     AbstractButton {
-                        id: autoModelOptionBtn
-                        objectName: "botModelOption_auto"
+                        id: autoModelOpt
                         readonly property bool chosen: root.liveModelId === ""
+                        objectName: "botModelOption_auto"
                         Layout.fillWidth: true
-                        implicitHeight: 54
-                        leftPadding: 12
-                        rightPadding: 12
+                        implicitHeight: 56
+                        leftPadding: 14
+                        rightPadding: 14
                         hoverEnabled: true
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
                         onClicked: {
-                            root.savePatch({ modelId: "" })
+                            root.savePatch({ modelId: null })
                             modelPickerPopup.close()
                         }
-                        background: Rectangle {
-                            radius: Theme.radiusSm
-                            color: autoModelOptionBtn.chosen ? Theme.accentSoft : (autoModelOptionBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                            border.width: autoModelOptionBtn.chosen ? 1.5 : 1
-                            border.color: autoModelOptionBtn.chosen ? Qt.alpha(Theme.accent, 0.5) : Theme.hairline
-                        }
-                        contentItem: ColumnLayout {
-                            spacing: 2
-                            Label {
-                                Layout.fillWidth: true
-                                text: "自动跟随默认供应商"
-                                color: autoModelOptionBtn.chosen ? Theme.accent : Theme.ink
-                                font.pixelSize: Theme.label
-                                font.weight: autoModelOptionBtn.chosen ? Font.DemiBold : Font.Medium
-                                elide: Text.ElideRight
+                        background: Item {
+                            Surface {
+                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
+                                opacity: autoModelOpt.chosen || autoModelOpt.down ? 1 : 0
+                                focused: autoModelOpt.activeFocus
                             }
-                            Label {
+                            Rectangle {
+                                anchors.fill: parent; radius: Theme.radiusMd
+                                color: autoModelOpt.chosen ? "transparent" : (autoModelOpt.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                            }
+                        }
+                        contentItem: RowLayout {
+                            spacing: 10
+                            ColumnLayout {
                                 Layout.fillWidth: true
-                                text: root.liveModelReady && root.liveModelLabel
-                                    ? ("当前生效：" + root.liveModelLabel)
-                                    : "自动复用已启用供应商的默认模型与凭据"
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.caption
-                                elide: Text.ElideRight
+                                Layout.minimumWidth: 0
+                                spacing: 2
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: "自动跟随默认供应商"
+                                    color: autoModelOpt.chosen ? Theme.accent : Theme.ink
+                                    font.pixelSize: Theme.label
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: root.liveModelLabel ? ("当前生效：" + root.liveModelLabel) : "使用电脑端默认可用模型"
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    elide: Text.ElideRight
+                                }
+                            }
+                            SymbolIcon {
+                                visible: autoModelOpt.chosen
+                                name: "check"
+                                color: Theme.accent
+                                Layout.preferredWidth: 16
+                                Layout.preferredHeight: 16
                             }
                         }
                     }
@@ -1621,31 +2217,39 @@ Item {
                             readonly property bool chosen: optId.length > 0 && root.liveModelId === optId
                             objectName: "botModelOption_" + optId
                             Layout.fillWidth: true
-                            implicitHeight: 52
-                            leftPadding: 12
-                            rightPadding: 12
+                            implicitHeight: 56
+                            leftPadding: 14
+                            rightPadding: 14
                             hoverEnabled: true
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: {
                                 if (optId.length > 0) root.savePatch({ modelId: optId })
                                 modelPickerPopup.close()
                             }
-                            background: Rectangle {
-                                radius: Theme.radiusSm
-                                color: modelOptBtn.chosen ? Theme.accentSoft : (modelOptBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                border.width: modelOptBtn.chosen ? 1.5 : 1
-                                border.color: modelOptBtn.chosen ? Qt.alpha(Theme.accent, 0.5) : Theme.hairline
+                            background: Item {
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -6; margin: 6
+                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
+                                    opacity: modelOptBtn.chosen || modelOptBtn.down ? 1 : 0
+                                    focused: modelOptBtn.activeFocus
+                                }
+                                Rectangle {
+                                    anchors.fill: parent; radius: Theme.radiusMd
+                                    color: modelOptBtn.chosen ? "transparent" : (modelOptBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                }
                             }
                             contentItem: RowLayout {
                                 spacing: 10
                                 ColumnLayout {
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     spacing: 2
                                     Label {
                                         Layout.fillWidth: true
                                         text: modelData.label || modelData.modelId || optId
                                         color: modelOptBtn.chosen ? Theme.accent : Theme.ink
                                         font.pixelSize: Theme.label
-                                        font.weight: modelOptBtn.chosen ? Font.DemiBold : Font.Medium
+                                        font.weight: Font.DemiBold
                                         elide: Text.ElideRight
                                     }
                                     Label {
@@ -1656,6 +2260,13 @@ Item {
                                         elide: Text.ElideRight
                                     }
                                 }
+                                SymbolIcon {
+                                    visible: modelOptBtn.chosen
+                                    name: "check"
+                                    color: Theme.accent
+                                    Layout.preferredWidth: 16
+                                    Layout.preferredHeight: 16
+                                }
                             }
                         }
                     }
@@ -1663,10 +2274,10 @@ Item {
                     Label {
                         visible: root.availableModels.length === 0
                         Layout.fillWidth: true
-                        Layout.topMargin: 6
+                        Layout.topMargin: 8
                         Layout.bottomMargin: 4
                         wrapMode: Text.WordWrap
-                        text: "暂未检测到可用模型凭据。点击右上角管理供应商，配置 Claude、Codex、DeepSeek 等任意供应商后会自动同步。"
+                        text: "暂未检测到可用模型凭据。点击右上角管理供应商，配置 Claude、Codex、DeepSeek 等供应商后会自动同步。"
                         color: Theme.inkMuted
                         font.pixelSize: Theme.caption
                     }
@@ -1680,24 +2291,38 @@ Item {
         id: avatarPickerPopup
         objectName: "avatarPickerPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: 420
-        padding: 22
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: Math.min(440, parent ? parent.width - 56 : 440)
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
         contentItem: ColumnLayout {
-            spacing: 14
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 16
 
-            Label {
-                text: "选择 " + root.liveName + " 的头像"
-                font.pixelSize: Theme.title
-                font.weight: Font.DemiBold
-                color: Theme.ink
+            RowLayout {
                 Layout.fillWidth: true
+                Label {
+                    text: "选择 " + root.liveName + " 的头像"
+                    font.pixelSize: Theme.title
+                    font.weight: Font.DemiBold
+                    color: Theme.ink
+                    Layout.fillWidth: true
+                }
+                ActionButton {
+                    text: "关闭"
+                    compact: true
+                    pill: true
+                    implicitHeight: 34
+                    font.pixelSize: Theme.caption
+                    onClicked: avatarPickerPopup.close()
+                }
             }
 
             GridLayout {
@@ -1716,34 +2341,41 @@ Item {
                         implicitHeight: 92
                         padding: 0
                         hoverEnabled: true
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
                         onClicked: {
                             root.savePatch({ avatarId: modelData.id })
                             avatarPickerPopup.close()
                         }
-                        background: Rectangle {
-                            radius: Theme.concentricRadius(Theme.radiusLg, 14, 10)
-                            color: parent.chosen ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                            border.width: parent.chosen ? 1.5 : 1
-                            border.color: parent.chosen ? Qt.alpha(Theme.accent, 0.55) : Theme.hairline
+                        background: Item {
+                            Surface {
+                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
+                                opacity: avatarOptionBtn.chosen || avatarOptionBtn.down ? 1 : 0
+                                focused: avatarOptionBtn.activeFocus
+                            }
+                            Rectangle {
+                                anchors.fill: parent; radius: Theme.radiusMd
+                                color: avatarOptionBtn.chosen ? "transparent" : (avatarOptionBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                            }
                         }
                         contentItem: Item {
                             ColumnLayout {
                                 anchors.centerIn: parent
                                 spacing: 6
-                            OrbisBotAvatar {
-                                Layout.alignment: Qt.AlignHCenter
-                                Layout.preferredWidth: 52
-                                Layout.preferredHeight: 52
-                                avatarId: modelData.id
-                                animated: avatarOptionBtn.chosen || avatarOptionBtn.hovered
-                            }
-                            Label {
-                                Layout.alignment: Qt.AlignHCenter
-                                text: modelData.label
-                                color: parent.parent.chosen ? Theme.accent : Theme.inkMuted
-                                font.pixelSize: Theme.caption
-                                font.weight: parent.parent.parent.chosen ? Font.DemiBold : Font.Normal
-                            }
+                                OrbisBotAvatar {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.preferredWidth: 50
+                                    Layout.preferredHeight: 50
+                                    avatarId: modelData.id
+                                    animated: avatarOptionBtn.chosen || avatarOptionBtn.hovered
+                                }
+                                Label {
+                                    Layout.alignment: Qt.AlignHCenter
+                                    text: modelData.label
+                                    color: avatarOptionBtn.chosen ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: avatarOptionBtn.chosen ? Font.DemiBold : Font.Normal
+                                }
                             }
                         }
                     }
@@ -1757,16 +2389,19 @@ Item {
         id: confirmResetPopup
         objectName: "confirmResetBotPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: 390
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: 400
         padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
         contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
             spacing: 16
             Label {
                 text: "开启新的 " + root.liveName + " 对话"
@@ -1790,12 +2425,14 @@ Item {
                 ActionButton {
                     objectName: "cancelResetBotBtn"
                     text: "取消"
+                    implicitHeight: 40
                     onClicked: confirmResetPopup.close()
                 }
                 ActionButton {
                     objectName: "confirmResetBotBtn"
                     text: "确认开启"
                     primary: true
+                    implicitHeight: 40
                     onClicked: {
                         confirmResetPopup.close()
                         root.controller.resetBotSession()
@@ -1805,73 +2442,354 @@ Item {
         }
     }
 
+    // ─── Structured Desktop Original Session & Diff Inspector ────────────────
     Popup {
         id: itemPreview
         objectName: "botItemPreview"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min((parent ? parent.width : 800) - 40, 680)
-        height: Math.min((parent ? parent.height : 640) - 40, 560)
-        padding: 20
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: Math.min(Math.max(460, (parent ? parent.width : 920) - 56), 860)
+        height: Math.min(Math.max(440, (parent ? parent.height : 680) - 56), 620)
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
+
         property int generation: 0
         property string botId: ""
         property string itemId: ""
+        property string itemTitle: ""
+        property string itemAgentKind: "codex"
+        property string itemCwd: ""
         property string sessionId: ""
+        property string runtimeId: ""
         property string content: ""
+        property bool loadingPreview: false
+        property bool unavailable: false
+        property var previewMessages: []
+        property string previewDiff: ""
+        property int activeTab: 0
+
         function showItem(item) {
             ++generation
             botId = root.liveBotId
             itemId = item.id
+            itemTitle = item.title || item.id || ""
+            itemAgentKind = item.agentKind || "codex"
+            itemCwd = item.cwd || ""
             sessionId = item.sessionId || ""
+            runtimeId = item.runtimeId || ""
+            loadingPreview = true
+            unavailable = false
+            previewMessages = []
+            previewDiff = ""
+            activeTab = 0
             content = "正在读取原会话…"
             open()
             root.controller.readBotItemPreview(itemId, generation)
         }
-        onClosed: { ++generation; content = ""; itemId = ""; sessionId = "" }
+
+        onClosed: {
+            ++generation
+            content = ""
+            itemId = ""
+            itemTitle = ""
+            itemCwd = ""
+            sessionId = ""
+            runtimeId = ""
+            loadingPreview = false
+            unavailable = false
+            previewMessages = []
+            previewDiff = ""
+        }
+
         Connections {
             target: root.controller
             function onHostBotChanged() {
                 if (itemPreview.visible && (itemPreview.botId !== root.liveBotId || !root.dispatchItems.some(
-                    it => it.id === itemPreview.itemId && (it.sessionId || "") === itemPreview.sessionId))) itemPreview.close()
+                    it => it.id === itemPreview.itemId && (it.sessionId || "") === itemPreview.sessionId &&
+                        (itemPreview.sessionId || it.runtimeId === itemPreview.runtimeId)))) itemPreview.close()
             }
             function onBotItemPreviewReady(generation, itemId, preview) {
                 if (itemPreview.generation !== generation || itemPreview.itemId !== itemId || itemPreview.botId !== root.liveBotId) return
-                if (itemPreview.sessionId && preview.sessionId !== itemPreview.sessionId) {
+                itemPreview.loadingPreview = false
+                if (!preview.sessionId || (itemPreview.sessionId && preview.sessionId !== itemPreview.sessionId)) {
+                    itemPreview.unavailable = true
+                    itemPreview.previewMessages = []
+                    itemPreview.previewDiff = ""
                     itemPreview.content = "原会话暂不可用"
                     return
                 }
-                const messages = (preview.messages || []).map(m => (m.role === "user" ? "用户" : "助手") + "\n" + m.text)
+                itemPreview.unavailable = false
+                const rawMessages = preview.messages || []
+                itemPreview.previewMessages = rawMessages
+                itemPreview.previewDiff = String(preview.diff || "")
+                const messages = rawMessages.map(m => (m.role === "user" ? "用户" : "助手") + "\n" + m.text)
                 itemPreview.content = (itemPreview.sessionId || preview.sessionId || "") + "\n\n"
                     + (messages.join("\n\n") || "暂无可预览的会话消息")
-                    + "\n\n最近一次已记录的 Diff（预览）\n" + (preview.diff || "暂无可用的 Diff")
+                    + "\n\n最近一次已记录的 Diff（预览）\n" + (itemPreview.previewDiff || "暂无可用的 Diff")
+                if (rawMessages.length === 0 && itemPreview.previewDiff.trim().length > 0) {
+                    itemPreview.activeTab = 1
+                }
             }
         }
+
         contentItem: ColumnLayout {
-            spacing: 12
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 14
+
             RowLayout {
-                Label { text: "原会话 · 近期消息与 Diff"; color: Theme.ink; font.pixelSize: Theme.title; Layout.fillWidth: true }
-                ActionButton { text: "关闭"; compact: true; onClicked: itemPreview.close() }
+                Layout.fillWidth: true
+                spacing: 12
+
+                AgentMark {
+                    kind: itemPreview.itemAgentKind
+                    Layout.preferredWidth: 24
+                    Layout.preferredHeight: 24
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: 2
+                    Label {
+                        text: itemPreview.itemTitle || "原会话与 Diff"
+                        color: Theme.ink
+                        font.pixelSize: Theme.title
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        visible: itemPreview.sessionId.length > 0
+                        text: root.agentDisplayName(itemPreview.itemAgentKind) + "  " + itemPreview.sessionId
+                        color: Theme.inkMuted
+                        font.family: "monospace"
+                        font.pixelSize: Theme.caption
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                    }
+                }
+
+                ActionButton {
+                    visible: itemPreview.itemCwd.length > 0
+                    text: "目录"
+                    symbol: "folder"
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
+                    font.pixelSize: Theme.caption
+                    onClicked: root.controller.openBotPath(itemPreview.itemCwd)
+                }
+
+                ActionButton {
+                    text: "关闭"
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
+                    font.pixelSize: Theme.caption
+                    onClicked: itemPreview.close()
+                }
             }
-            ScrollView {
+
+            // Segmented Switch: Conversation vs Diff
+            RowLayout {
+                visible: !itemPreview.loadingPreview && !itemPreview.unavailable
+                Layout.fillWidth: true
+                spacing: 10
+
+                Item {
+                    Layout.preferredHeight: 38
+                    Layout.preferredWidth: previewTabRow.implicitWidth + 12
+                    Surface {
+                        anchors.fill: parent; anchors.margins: -6; margin: 6
+                        cornerRadius: 19; inset: true; shadowScale: 0.4
+                    }
+                    RowLayout {
+                        id: previewTabRow
+                        anchors.centerIn: parent
+                        spacing: 4
+                        Repeater {
+                            model: [
+                                { idx: 0, label: "近期消息", count: itemPreview.previewMessages.length },
+                                { idx: 1, label: "改动 Diff", count: itemPreview.previewDiff.trim().length > 0 ? 1 : 0 }
+                            ]
+                            delegate: AbstractButton {
+                                required property var modelData
+                                readonly property bool selected: itemPreview.activeTab === modelData.idx
+                                implicitHeight: 30
+                                implicitWidth: Theme.capsuleWidth(30, pTabLbl.implicitWidth, false, false, 0, 0)
+                                padding: 0
+                                hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                onClicked: itemPreview.activeTab = modelData.idx
+                                background: Rectangle {
+                                    radius: 15
+                                    color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
+                                }
+                                contentItem: Label {
+                                    id: pTabLbl
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: modelData.idx === 0 && modelData.count > 0 ? (modelData.label + " (" + modelData.count + ")") : modelData.label
+                                    color: selected ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: selected ? Font.DemiBold : Font.Medium
+                                    font.features: ({ "tnum": 1 })
+                                }
+                            }
+                        }
+                    }
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            // Body: Loading / Unavailable / Conversation / Diff
+            Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                contentWidth: availableWidth
-                clip: true
-                TextArea {
-                    text: itemPreview.content
-                    textFormat: TextEdit.PlainText
-                    readOnly: true
-                    selectByMouse: true
-                    wrapMode: TextEdit.Wrap
-                    color: Theme.ink
-                    font.pixelSize: Theme.body
-                    background: null
+
+                Surface {
+                    anchors.fill: parent
+                    anchors.margins: -8
+                    margin: 8
+                    cornerRadius: Theme.radiusMd
+                    inset: true
+                    shadowScale: 0.4
+                }
+
+                // Loading or Unavailable State
+                ColumnLayout {
+                    visible: itemPreview.loadingPreview || itemPreview.unavailable
+                    anchors.centerIn: parent
+                    spacing: 10
+                    StatusDot {
+                        Layout.alignment: Qt.AlignHCenter
+                        color: itemPreview.unavailable ? Theme.warning : Theme.accent
+                        idle: itemPreview.unavailable
+                        syncing: itemPreview.loadingPreview
+                    }
+                    Label {
+                        Layout.alignment: Qt.AlignHCenter
+                        text: itemPreview.loadingPreview ? "正在读取原会话…" : "原会话暂不可用"
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.body
+                    }
+                }
+
+                // Tab 0: Structured Conversation View
+                Flickable {
+                    id: msgPreviewFlick
+                    visible: !itemPreview.loadingPreview && !itemPreview.unavailable && itemPreview.activeTab === 0
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    contentWidth: width
+                    contentHeight: msgPreviewCol.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    ColumnLayout {
+                        id: msgPreviewCol
+                        width: msgPreviewFlick.width
+                        spacing: 12
+
+                        Label {
+                            visible: itemPreview.previewMessages.length === 0
+                            Layout.fillWidth: true
+                            Layout.topMargin: 24
+                            horizontalAlignment: Text.AlignHCenter
+                            text: "暂无可预览的会话消息"
+                            color: Theme.inkMuted
+                            font.pixelSize: Theme.label
+                        }
+
+                        Repeater {
+                            model: itemPreview.previewMessages
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool isUser: modelData.role === "user"
+                                Layout.fillWidth: true
+                                implicitHeight: msgEntryCol.implicitHeight + 20
+                                radius: Theme.radiusSm
+                                color: isUser ? Theme.surfaceBase : Theme.surfaceLift
+
+                                ColumnLayout {
+                                    id: msgEntryCol
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 4
+                                    Label {
+                                        text: isUser ? "用户" : root.agentDisplayName(itemPreview.itemAgentKind)
+                                        color: isUser ? Theme.inkMuted : Theme.agent(itemPreview.itemAgentKind)
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.DemiBold
+                                    }
+                                    TextEdit {
+                                        Layout.fillWidth: true
+                                        text: String(modelData.text || "")
+                                        textFormat: TextEdit.PlainText
+                                        readOnly: true
+                                        selectByMouse: true
+                                        wrapMode: TextEdit.Wrap
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.body
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 1: Semantic Diff Preview
+                Flickable {
+                    id: diffPreviewFlick
+                    visible: !itemPreview.loadingPreview && !itemPreview.unavailable && itemPreview.activeTab === 1
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    contentWidth: width
+                    contentHeight: diffPreviewCol.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    ColumnLayout {
+                        id: diffPreviewCol
+                        width: diffPreviewFlick.width
+                        spacing: 2
+
+                        Label {
+                            visible: itemPreview.previewDiff.trim().length === 0
+                            Layout.fillWidth: true
+                            Layout.topMargin: 24
+                            horizontalAlignment: Text.AlignHCenter
+                            text: "暂无可用的 Diff"
+                            color: Theme.inkMuted
+                            font.pixelSize: Theme.label
+                        }
+
+                        Repeater {
+                            model: itemPreview.previewDiff.trim().length > 0 ? itemPreview.previewDiff.split("\n") : []
+                            delegate: Label {
+                                required property string modelData
+                                readonly property bool isAdd: modelData.startsWith("+") && !modelData.startsWith("+++")
+                                readonly property bool isDel: modelData.startsWith("-") && !modelData.startsWith("---")
+                                readonly property bool isHunk: modelData.startsWith("@@") || modelData.startsWith("diff ")
+                                Layout.fillWidth: true
+                                text: modelData
+                                textFormat: Text.PlainText
+                                font.family: "monospace"
+                                font.pixelSize: Theme.caption
+                                wrapMode: Text.WrapAnywhere
+                                color: isAdd ? Theme.success : isDel ? Theme.danger : isHunk ? Theme.accent : Theme.ink
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1879,6 +2797,7 @@ Item {
 
     OrbisBotCollabCanvas {
         group: root.activeCollabGroup
+        members: root.activeCollabMembers
         connected: root.controller && root.controller.bridgeReady
         onCloseRequested: root.activeCollabGroupId = ""
         onControlRequested: function(action, gid, nid) {
@@ -1886,9 +2805,37 @@ Item {
                 root.controller.controlBot(action, "", "", false, gid, nid)
             }
         }
+        onOpenItemRequested: function(item) {
+            if (item) itemPreview.showItem(item)
+        }
     }
 
-    // ─── Minimalist Multi-Directory Scope Selector (Create & Per-Bot Settings) ─
+    // A sibling behind the controls: nested buttons keep their own pointer and keyboard actions.
+    component WorkbenchOrigin: Button {
+        id: hit
+        anchors.fill: parent
+        required property var origin
+        readonly property bool hasTarget: !!origin && !!origin.id &&
+            (String(origin.sessionId || "").trim().length > 0 || String(origin.runtimeId || "").trim().length > 0)
+        enabled: hasTarget && root.controller && root.controller.bridgeReady
+        hoverEnabled: enabled
+        Accessible.ignored: !hasTarget
+        Accessible.name: hasTarget ? "查看原会话与 Diff：" + origin.title : ""
+        HoverHandler { cursorShape: hit.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        onClicked: if (enabled) itemPreview.showItem(origin)
+        contentItem: Item {}
+        background: Surface {
+            anchors.fill: parent
+            anchors.margins: -14
+            margin: 14
+            cornerRadius: containerSurface ? Theme.concentricRadius(Theme.radiusLg, 14, 10) : Theme.radiusLg
+            inset: hit.down
+            hovered: hit.hovered
+            focused: hit.activeFocus
+        }
+    }
+
+    // ─── Multi-Directory Scope Selector (Create & Per-Bot Settings) ──────────
     component BotProjectDirsEditor: ColumnLayout {
         id: dirsEditor
         property string idPrefix: "create"
@@ -1910,7 +2857,7 @@ Item {
         }
 
         Layout.fillWidth: true
-        spacing: 8
+        spacing: 10
 
         function addDirs(rawList) {
             if (!rawList || !rawList.length) return
@@ -1968,9 +2915,9 @@ Item {
             Label {
                 objectName: dirsEditor.idPrefix + "DirCountBadge"
                 text: dirsEditor.selectedDirs.length > 0
-                    ? ("负责目录 · " + dirsEditor.selectedDirs.length)
+                    ? ("负责目录 (" + dirsEditor.selectedDirs.length + ")")
                     : "负责目录"
-                font.pixelSize: Theme.caption
+                font.pixelSize: Theme.label
                 font.weight: Font.DemiBold
                 color: Theme.inkMuted
                 font.features: ({ "tnum": 1 })
@@ -1984,7 +2931,7 @@ Item {
                 symbol: "add"
                 compact: true
                 pill: true
-                implicitHeight: 28
+                implicitHeight: 32
                 font.pixelSize: Theme.caption
                 enabled: dirsEditor.controlsEnabled && root.controller !== null
                 onClicked: {
@@ -2010,7 +2957,7 @@ Item {
         Flow {
             visible: dirsEditor.selectedDirs.length > 0
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 8
 
             Repeater {
                 model: dirsEditor.selectedDirs
@@ -2019,43 +2966,41 @@ Item {
                     required property string modelData
                     required property int index
                     objectName: dirsEditor.idPrefix + "SelectedDir_" + index
-                    implicitHeight: 28
-                    implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + 14)
-                    radius: 14
+                    implicitHeight: 32
+                    implicitWidth: Math.min(dirsEditor.width, selectedChipRow.implicitWidth + 16)
+                    radius: 16
                     color: Theme.accentSoft
-                    border.width: 1
-                    border.color: Qt.alpha(Theme.accent, 0.36)
 
                     RowLayout {
                         id: selectedChipRow
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
-                        anchors.leftMargin: 9
+                        anchors.leftMargin: 10
                         anchors.right: parent.right
-                        anchors.rightMargin: 4
-                        spacing: 5
+                        anchors.rightMargin: 6
+                        spacing: 6
 
                         SymbolIcon {
                             name: "folder"
                             color: Theme.accent
-                            Layout.preferredWidth: 13
-                            Layout.preferredHeight: 13
+                            Layout.preferredWidth: 14
+                            Layout.preferredHeight: 14
                         }
 
                         Label {
                             text: root.pathBasename(modelData)
                             font.pixelSize: Theme.caption
-                            font.weight: Font.Medium
+                            font.weight: Font.DemiBold
                             color: Theme.accent
                             elide: Text.ElideRight
-                            Layout.maximumWidth: Math.max(80, dirsEditor.width - 70)
+                            Layout.maximumWidth: Math.max(80, dirsEditor.width - 78)
                         }
 
                         AbstractButton {
                             id: removeDirIconBtn
                             objectName: dirsEditor.idPrefix + "RemoveDirBtn_" + index
-                            implicitWidth: 20
-                            implicitHeight: 20
+                            implicitWidth: 22
+                            implicitHeight: 22
                             padding: 0
                             hoverEnabled: true
                             enabled: dirsEditor.controlsEnabled
@@ -2063,9 +3008,10 @@ Item {
                             ToolTip.visible: removeDirIconBtn.hovered
                             ToolTip.delay: 350
                             ToolTip.text: root.shortPath(modelData)
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: dirsEditor.removeDir(modelData)
                             background: Rectangle {
-                                radius: 10
+                                radius: 11
                                 color: removeDirIconBtn.hovered ? Qt.alpha(Theme.danger, 0.16) : "transparent"
                             }
                             contentItem: Item {
@@ -2073,8 +3019,8 @@ Item {
                                     anchors.centerIn: parent
                                     name: "close"
                                     color: removeDirIconBtn.hovered ? Theme.danger : Theme.accent
-                                    width: 11
-                                    height: 11
+                                    width: 12
+                                    height: 12
                                 }
                             }
                         }
@@ -2086,7 +3032,7 @@ Item {
         Flow {
             visible: dirsEditor.showSuggestions && dirsEditor.unselectedKnownDirs.length > 0
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 8
 
             Repeater {
                 model: dirsEditor.unselectedKnownDirs
@@ -2094,29 +3040,28 @@ Item {
                     id: dirSuggestChip
                     required property string modelData
                     objectName: dirsEditor.idPrefix + "KnownDir_" + root.pathBasename(modelData)
-                    implicitHeight: 26
-                    leftPadding: 8
-                    rightPadding: 9
+                    implicitHeight: 30
+                    leftPadding: 10
+                    rightPadding: 12
                     hoverEnabled: true
                     enabled: dirsEditor.controlsEnabled
                     ToolTip.visible: dirSuggestChip.hovered
                     ToolTip.delay: 350
                     ToolTip.text: root.shortPath(modelData)
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     onClicked: dirsEditor.toggleDir(modelData)
                     background: Rectangle {
-                        radius: 13
+                        radius: 15
                         color: dirSuggestChip.hovered ? Theme.surfaceTop : Theme.surfaceLift
-                        border.width: 1
-                        border.color: dirSuggestChip.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline
                     }
                     contentItem: Row {
-                        spacing: 4
+                        spacing: 5
                         SymbolIcon {
                             anchors.verticalCenter: parent.verticalCenter
                             name: "add"
                             color: dirSuggestChip.hovered ? Theme.accent : Theme.inkMuted
-                            width: 12
-                            height: 12
+                            width: 13
+                            height: 13
                         }
                         Label {
                             anchors.verticalCenter: parent.verticalCenter
@@ -2131,41 +3076,36 @@ Item {
         }
     }
 
-    // ─── Studio Create Project Bot Popup (ADR-0111 Multi-Directory Scope) ────
+    // ─── Studio Create Project Bot Popup ─────────────────────────────────────
     Popup {
         id: createBotPopup
         objectName: "createBotPopup"
         property var selectedDirs: []
         property string selectedAvatarId: "rocket"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: parent ? Math.min(parent.width - 80, 500) : 500
-        padding: 22
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: parent ? Math.min(parent.width - 56, 520) : 520
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
 
-        function toggleDir(dir) {
-            createDirsEditor.toggleDir(dir)
-        }
-
-        function addDir(dir) {
-            createDirsEditor.addDirs([dir])
-        }
-
-        function addDirs(list) {
-            createDirsEditor.addDirs(list)
-        }
+        function toggleDir(dir) { createDirsEditor.toggleDir(dir) }
+        function addDir(dir) { createDirsEditor.addDirs([dir]) }
+        function addDirs(list) { createDirsEditor.addDirs(list) }
 
         contentItem: ColumnLayout {
-            spacing: 14
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 16
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 12
+                spacing: 14
 
                 OrbisBotAvatar {
                     Layout.preferredWidth: 52
@@ -2176,7 +3116,7 @@ Item {
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 2
+                    spacing: 3
                     Label {
                         text: newBotNameField.text.trim().length > 0 ? newBotNameField.text.trim() : "新建项目 Bot"
                         font.pixelSize: Theme.title
@@ -2186,7 +3126,7 @@ Item {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: "可绑定一个或多个目录，独立隔离上下文与记忆"
+                        text: "绑定一个或多个项目目录，隔离上下文与记忆"
                         font.pixelSize: Theme.caption
                         color: Theme.inkMuted
                         Layout.fillWidth: true
@@ -2201,9 +3141,7 @@ Item {
                 allowUnrestricted: false
                 showSuggestions: true
                 controlsEnabled: !root.busyWrite
-                onDirsEdited: function(nextDirs) {
-                    createBotPopup.selectedDirs = nextDirs
-                }
+                onDirsEdited: function(nextDirs) { createBotPopup.selectedDirs = nextDirs }
                 onFirstDirPicked: function(folderName) {
                     if (!newBotNameField.text.trim()) {
                         newBotNameField.text = folderName
@@ -2216,26 +3154,25 @@ Item {
                 spacing: 6
                 Label {
                     text: "项目名称"
-                    font.pixelSize: Theme.caption
-                    font.weight: Font.Medium
+                    font.pixelSize: Theme.label
+                    font.weight: Font.DemiBold
                     color: Theme.inkMuted
                 }
                 TextField {
                     id: newBotNameField
                     objectName: "newBotNameField"
                     Layout.fillWidth: true
-                    implicitHeight: 40
+                    implicitHeight: 46
                     placeholderText: "留空则按首个负责目录自动命名"
                     color: Theme.ink
                     placeholderTextColor: Theme.inkMuted
                     font.pixelSize: Theme.body
-                    leftPadding: 12
-                    rightPadding: 12
-                    background: Rectangle {
-                        radius: Theme.radiusSm
-                        color: Theme.surfaceLift
-                        border.width: 1
-                        border.color: newBotNameField.activeFocus ? Theme.accent : Theme.hairline
+                    leftPadding: 14
+                    rightPadding: 14
+                    background: Surface {
+                        anchors.fill: parent; anchors.margins: -6; margin: 6
+                        cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
+                        focused: newBotNameField.activeFocus
                     }
                 }
             }
@@ -2245,8 +3182,8 @@ Item {
                 spacing: 8
                 Label {
                     text: "头像"
-                    font.pixelSize: Theme.caption
-                    font.weight: Font.Medium
+                    font.pixelSize: Theme.label
+                    font.weight: Font.DemiBold
                     color: Theme.inkMuted
                 }
                 RowLayout {
@@ -2255,21 +3192,27 @@ Item {
                     Repeater {
                         model: root.avatarCatalog
                         delegate: AbstractButton {
+                            id: createAvBtn
                             required property var modelData
                             readonly property bool chosen: createBotPopup.selectedAvatarId === modelData.id
                             Layout.fillWidth: true
-                            implicitHeight: 50
+                            implicitHeight: 54
                             padding: 0
                             hoverEnabled: true
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: createBotPopup.selectedAvatarId = modelData.id
-                            background: Item {}
+                            background: Surface {
+                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.4
+                                opacity: createAvBtn.chosen ? 1 : 0
+                                focused: createAvBtn.activeFocus
+                            }
                             contentItem: OrbisBotAvatar {
                                 anchors.centerIn: parent
-                                width: 44
-                                height: 44
+                                width: 42
+                                height: 42
                                 avatarId: modelData.id
-                                selected: parent.chosen
-                                animated: parent.chosen || parent.hovered
+                                animated: createAvBtn.chosen || createAvBtn.hovered
                                 interactive: false
                             }
                         }
@@ -2283,7 +3226,7 @@ Item {
                 Item { Layout.fillWidth: true }
                 ActionButton {
                     text: "取消"
-                    implicitHeight: 36
+                    implicitHeight: 40
                     onClicked: createBotPopup.close()
                 }
                 ActionButton {
@@ -2291,7 +3234,7 @@ Item {
                     text: "创建项目 Bot"
                     primary: true
                     enabled: createBotPopup.selectedDirs.length > 0 && !root.busyWrite
-                    implicitHeight: 36
+                    implicitHeight: 40
                     onClicked: {
                         if (root.controller) {
                             root.controller.createBot(newBotNameField.text, "", "", "", createBotPopup.selectedAvatarId, createBotPopup.selectedDirs)
@@ -2308,19 +3251,22 @@ Item {
         id: confirmDeleteBotPopup
         objectName: "confirmDeleteBotPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: 390
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: 400
         padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
         contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
             spacing: 16
             Label {
-                text: "删除 " + root.liveName
+                text: "删除 " + root.liveName + "？"
                 font.pixelSize: Theme.title
                 font.weight: Font.DemiBold
                 color: Theme.ink
@@ -2339,14 +3285,14 @@ Item {
                 Item { Layout.fillWidth: true }
                 ActionButton {
                     text: "取消"
-                    implicitHeight: 36
+                    implicitHeight: 40
                     onClicked: confirmDeleteBotPopup.close()
                 }
                 ActionButton {
                     objectName: "confirmDeleteBotBtn"
                     text: "确认删除"
                     danger: true
-                    implicitHeight: 36
+                    implicitHeight: 40
                     onClicked: {
                         if (root.controller) root.controller.deleteBot(root.liveBotId)
                         confirmDeleteBotPopup.close()
@@ -2361,11 +3307,13 @@ Item {
         id: botDocsPopup
         objectName: "botDocsPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: parent ? Math.min(parent.width - 80, 740) : 740
-        padding: 22
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: parent ? Math.min(parent.width - 56, 780) : 780
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
 
         property int activeDocTab: 0
         property string draftSoul: ""
@@ -2431,11 +3379,12 @@ Item {
         }
 
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
 
         contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
             spacing: 14
 
             RowLayout {
@@ -2443,8 +3392,8 @@ Item {
                 spacing: 12
 
                 OrbisBotAvatar {
-                    Layout.preferredWidth: 38
-                    Layout.preferredHeight: 38
+                    Layout.preferredWidth: 40
+                    Layout.preferredHeight: 40
                     avatarId: root.liveAvatarId
                     status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
                     showStatusDot: false
@@ -2458,7 +3407,7 @@ Item {
                     Label {
                         objectName: "botDocsTitleLabel"
                         Layout.fillWidth: true
-                        text: root.liveName + " · 准则与记忆"
+                        text: root.liveName + " 准则与记忆"
                         color: Theme.ink
                         font.pixelSize: Theme.title
                         font.weight: Font.DemiBold
@@ -2468,8 +3417,9 @@ Item {
                     Label {
                         objectName: "botDocsHomeDirLabel"
                         Layout.fillWidth: true
-                        text: (root.liveIsDefault ? "主 Bot 独立目录 · " : "项目 Bot 独立目录 · ") + root.shortPath(botDocsPopup.homeDir)
+                        text: (root.liveIsDefault ? "主 Bot 独立目录  " : "项目 Bot 独立目录  ") + root.shortPath(botDocsPopup.homeDir)
                         color: Theme.inkMuted
+                        font.family: "monospace"
                         font.pixelSize: Theme.caption
                         elide: Text.ElideMiddle
                     }
@@ -2479,7 +3429,9 @@ Item {
                     objectName: "openBotDocsHomeDirBtn"
                     text: "目录"
                     symbol: "folder"
-                    implicitHeight: 34
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
                     font.pixelSize: Theme.caption
                     enabled: botDocsPopup.homeDir.length > 0 && root.controller !== null
                     onClicked: root.controller.openBotPath(botDocsPopup.homeDir)
@@ -2489,7 +3441,9 @@ Item {
                     objectName: "openDocExternalBtn"
                     text: "外部打开"
                     symbol: "open_in_new"
-                    implicitHeight: 34
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
                     font.pixelSize: Theme.caption
                     enabled: botDocsPopup.homeDir.length > 0 && root.controller !== null
                     onClicked: {
@@ -2504,13 +3458,14 @@ Item {
                 spacing: 10
 
                 Item {
-                    Layout.preferredHeight: 44
-                    Layout.preferredWidth: popupDocTabRow.implicitWidth + 20
+                    Layout.preferredHeight: 40
+                    Layout.preferredWidth: popupDocTabRow.implicitWidth + 12
                     Surface {
                         anchors.fill: parent
-                        cornerRadius: 18
+                        anchors.margins: -6
+                        margin: 6
+                        cornerRadius: 20
                         inset: true
-                        margin: 5
                         shadowScale: 0.4
                     }
                     RowLayout {
@@ -2526,16 +3481,15 @@ Item {
                                 required property var modelData
                                 readonly property bool selected: botDocsPopup.activeDocTab === modelData.idx
                                 objectName: "botDocTab_" + modelData.id
-                                implicitHeight: 30
+                                implicitHeight: 32
                                 implicitWidth: popupDocPillRow.implicitWidth + 24
                                 padding: 0
                                 hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 onClicked: botDocsPopup.activeDocTab = modelData.idx
                                 background: Rectangle {
-                                    radius: 15
+                                    radius: 16
                                     color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
-                                    border.width: selected ? 1 : 0
-                                    border.color: selected ? Qt.alpha(Theme.hairline, 0.8) : "transparent"
                                 }
                                 contentItem: Item {
                                     Row {
@@ -2640,13 +3594,11 @@ Item {
                 Layout.fillWidth: true
                 spacing: 10
 
-                StatusDot {
-                    color: botDocsPopup.docsDirty ? Theme.warning : Theme.success
-                    idle: !botDocsPopup.docsDirty
-                }
-                Label {
+                StatusLabel {
                     text: botDocsPopup.docsDirty ? "未保存" : "已同步"
                     color: botDocsPopup.docsDirty ? Theme.warning : Theme.inkMuted
+                    dotColor: botDocsPopup.docsDirty ? Theme.warning : Theme.success
+                    idle: !botDocsPopup.docsDirty
                     font.pixelSize: Theme.label
                 }
 
@@ -2656,7 +3608,7 @@ Item {
                     objectName: "discardBotDocsBtn"
                     visible: botDocsPopup.docsDirty
                     text: "放弃更改"
-                    implicitHeight: 38
+                    implicitHeight: 40
                     enabled: !root.busyWrite
                     onClicked: botDocsPopup.discardDocs()
                 }
@@ -2664,7 +3616,7 @@ Item {
                 ActionButton {
                     objectName: "closeBotDocsBtn"
                     text: "关闭"
-                    implicitHeight: 38
+                    implicitHeight: 40
                     onClicked: botDocsPopup.close()
                 }
 
@@ -2672,7 +3624,7 @@ Item {
                     objectName: "saveBotBtn"
                     text: "保存文档"
                     primary: true
-                    implicitHeight: 38
+                    implicitHeight: 40
                     enabled: !root.busyWrite && root.loadedRevision >= 0 && botDocsPopup.docsDirty
                     loading: root.busyWrite
                     onClicked: botDocsPopup.saveDocs()
@@ -2686,22 +3638,27 @@ Item {
         id: botSettingsPopup
         objectName: "botSettingsPopup"
         parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: parent ? Math.min(parent.width - 80, 540) : 540
-        padding: 22
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: parent ? Math.min(parent.width - 56, 560) : 560
+        padding: 24
         modal: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
+
+        property bool showCodexPermissionInfo: false
 
         function addDirs(list) {
             settingsDirsEditor.addDirs(list)
         }
 
         background: Surface {
-            anchors.fill: parent; anchors.margins: -14; margin: 14
-            cornerRadius: Theme.radiusLg; floatsOverModal: true
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
         }
 
         contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
             spacing: 16
 
             RowLayout {
@@ -2709,8 +3666,8 @@ Item {
                 spacing: 12
 
                 OrbisBotAvatar {
-                    Layout.preferredWidth: 38
-                    Layout.preferredHeight: 38
+                    Layout.preferredWidth: 40
+                    Layout.preferredHeight: 40
                     avatarId: root.liveAvatarId
                     status: root.effectiveBotStatus(root.liveEnabled, root.snapshot.status, root.runningCount, root.needsYouCount)
                     showStatusDot: false
@@ -2724,7 +3681,7 @@ Item {
                     Label {
                         objectName: "botSettingsTitleLabel"
                         Layout.fillWidth: true
-                        text: root.liveName + " · Bot 设置"
+                        text: root.liveName + " 设置"
                         color: Theme.ink
                         font.pixelSize: Theme.title
                         font.weight: Font.DemiBold
@@ -2735,6 +3692,7 @@ Item {
                         Layout.fillWidth: true
                         text: root.shortPath(root.liveHomeDir)
                         color: Theme.inkMuted
+                        font.family: "monospace"
                         font.pixelSize: Theme.caption
                         elide: Text.ElideMiddle
                     }
@@ -2746,18 +3704,11 @@ Item {
                     symbol: "folder"
                     compact: true
                     pill: true
-                    implicitHeight: 32
+                    implicitHeight: 34
                     font.pixelSize: Theme.caption
                     enabled: root.liveHomeDir.length > 0 && root.controller !== null
                     onClicked: root.controller.openBotPath(root.liveHomeDir)
                 }
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                height: 1
-                color: Theme.hairline
-                opacity: 0.65
             }
 
             Flickable {
@@ -2765,8 +3716,9 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(
                     settingsScrollCol.implicitHeight,
-                    botSettingsPopup.parent ? Math.max(300, botSettingsPopup.parent.height - 220) : 500
+                    botSettingsPopup.parent ? Math.max(300, botSettingsPopup.parent.height - 220) : 520
                 )
+                contentWidth: width
                 contentHeight: settingsScrollCol.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
@@ -2775,345 +3727,440 @@ Item {
                 ColumnLayout {
                     id: settingsScrollCol
                     width: settingsScrollFlick.width
-                    spacing: 16
-
-                    BotProjectDirsEditor {
-                        id: settingsDirsEditor
-                        objectName: "botSettingsDirsSection"
-                        idPrefix: "settings"
-                        selectedDirs: root.liveProjectDirs
-                        allowUnrestricted: root.liveIsDefault
-                        showSuggestions: false
-                        controlsEnabled: !root.busyWrite && root.loadedRevision >= 0
-                        onDirsEdited: function(nextDirs) {
-                            root.savePatch({ projectDirs: nextDirs })
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: Theme.hairline
-                        opacity: 0.65
-                    }
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: "推理配置"
-                    color: Theme.inkMuted
-                    font.pixelSize: Theme.caption
-                    font.weight: Font.DemiBold
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-
-                    Label {
-                        text: "模型"
-                        color: Theme.ink
-                        font.pixelSize: Theme.label
-                        font.weight: Font.Medium
-                    }
-
-                    AbstractButton {
-                        id: botSettingsModelBtn
-                        objectName: "botSettingsModelBtn"
-                        Layout.fillWidth: true
-                        implicitHeight: 34
-                        leftPadding: 12
-                        rightPadding: 10
-                        hoverEnabled: true
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        onClicked: modelPickerPopup.open()
-                        background: Rectangle {
-                            radius: Theme.radiusSm
-                            color: botSettingsModelBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift
-                            border.width: 1
-                            border.color: !root.liveModelReady
-                                ? Qt.alpha(Theme.warning, 0.45)
-                                : (botSettingsModelBtn.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.hairline)
-                        }
-                        contentItem: RowLayout {
-                            spacing: 6
-                            Label {
-                                Layout.fillWidth: true
-                                text: root.currentModelSummary()
-                                color: !root.liveModelReady ? Theme.warning : Theme.ink
-                                font.pixelSize: Theme.caption
-                                font.weight: Font.Medium
-                                elide: Text.ElideRight
-                            }
-                            SymbolIcon {
-                                name: "keyboard_arrow_down"
-                                color: Theme.inkMuted
-                                Layout.preferredWidth: 16
-                                Layout.preferredHeight: 16
-                            }
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    visible: root.supportedThinkingLevels.length > 0
-                    spacing: 6
-
-                    Label {
-                        text: "思考深度"
-                        color: Theme.ink
-                        font.pixelSize: Theme.label
-                        font.weight: Font.Medium
-                    }
-
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 6
-                        Repeater {
-                            model: root.supportedThinkingLevels
-                            delegate: AbstractButton {
-                                required property string modelData
-                                readonly property bool selected: root.liveThinkingLevel === modelData
-                                objectName: "botThinkingBtn_" + modelData
-                                Accessible.name: root.thinkingLabel(modelData) + " (" + modelData + ")"
-                                ToolTip.text: modelData
-                                ToolTip.visible: hovered
-                                implicitHeight: 30
-                                implicitWidth: Theme.capsuleWidth(30, thinkLbl.implicitWidth, false, false, 0, 0)
-                                padding: 0
-                                hoverEnabled: true
-                                enabled: root.supportedThinkingLevels.length > 1 && !root.busyWrite && root.loadedRevision >= 0
-                                onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData })
-                                background: Rectangle {
-                                    radius: 15
-                                    color: parent.selected ? Theme.accentSoft : (parent.hovered ? Theme.surfaceTop : Theme.surfaceLift)
-                                    border.width: 1
-                                    border.color: parent.selected ? Qt.alpha(Theme.accent, 0.42) : Theme.hairline
-                                }
-                                contentItem: Label {
-                                    id: thinkLbl
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    text: root.thinkingLabel(modelData)
-                                    color: parent.selected ? Theme.accent : Theme.inkMuted
-                                    font.pixelSize: Theme.caption
-                                    font.weight: parent.selected ? Font.DemiBold : Font.Normal
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                height: 1
-                color: Theme.hairline
-                opacity: 0.65
-            }
-
-            ColumnLayout {
-                objectName: "botCodexWorkerPermissions"
-                Layout.fillWidth: true
-                visible: root.workerPermissionSettings.length > 0
-                spacing: 8
-                Label {
-                    text: "Codex 子会话权限"
-                    color: Theme.ink
-                    font.pixelSize: Theme.body
-                    font.weight: Font.Medium
-                }
-                Label {
-                    Layout.fillWidth: true
-                    text: "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。"
-                    color: Theme.inkMuted
-                    font.pixelSize: Theme.caption
-                    wrapMode: Text.WordWrap
-                }
-                Repeater {
-                    model: root.workerPermissionSettings
-                    delegate: RowLayout {
-                        id: permissionRow
-                        required property var modelData
-                        Layout.fillWidth: true
-                        Label {
-                            Layout.fillWidth: true
-                            text: permissionRow.modelData.label
-                            color: Theme.ink
-                            font.pixelSize: Theme.caption
-                            wrapMode: Text.WordWrap
-                        }
-                        ComboBox {
-                            objectName: "botCodexPermission-" + permissionRow.modelData.id
-                            Layout.preferredWidth: 200
-                            Accessible.name: permissionRow.modelData.label
-                            enabled: !root.busyWrite && root.loadedRevision >= 0 && !permissionRow.modelData.disabledReason
-                            model: permissionRow.modelData.options
-                            textRole: "label"
-                            valueRole: "value"
-                            currentIndex: {
-                                const options = permissionRow.modelData.options
-                                for (let i = 0; i < options.length; ++i) {
-                                    if (options[i].value === permissionRow.modelData.currentValue) return i
-                                }
-                                return -1
-                            }
-                            ToolTip.visible: hovered && ToolTip.text.length > 0
-                            ToolTip.text: permissionRow.modelData.disabledReason || (currentIndex >= 0 ? model[currentIndex].description || "" : "")
-                            onActivated: function(index) {
-                                root.saveWorkerPermission(permissionRow.modelData.id, model[index].value)
-                            }
-                        }
-                    }
-                }
-                Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.hairline; opacity: 0.65 }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 14
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 2
-
-                    Label {
-                        text: "低风险自动审批"
-                        color: Theme.ink
-                        font.pixelSize: Theme.body
-                        font.weight: Font.Medium
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: "允许该 Bot 自动放行只读与低风险工具调用"
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.caption
-                        wrapMode: Text.WordWrap
-                    }
-                }
-
-                AgentLatch {
-                    objectName: "toggleBotDelegationBtn"
-                    powered: root.liveDelegation
-                    enabled: !root.busyWrite && root.loadedRevision >= 0
-                    Accessible.name: "低风险自动审批"
-                    onClicked: root.savePatch({ allowApprovalDelegation: !root.liveDelegation })
-                }
-            }
-
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 10
-
-                RowLayout {
-                    Layout.fillWidth: true
                     spacing: 14
 
-                    ColumnLayout {
+                    // Group 1: Project Scope Directories
+                    Rectangle {
                         Layout.fillWidth: true
-                        spacing: 2
+                        implicitHeight: settingsDirsWrap.implicitHeight + 28
+                        radius: Theme.radiusMd
+                        color: Theme.surfaceLift
 
-                        Label {
-                            text: "定时巡检"
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.Medium
-                        }
-
-                        Label {
-                            Layout.fillWidth: true
-                            text: "按固定间隔自动检查关联工作区与待处理任务"
-                            color: Theme.inkMuted
-                            font.pixelSize: Theme.caption
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-
-                    AgentLatch {
-                        objectName: "toggleBotLookAroundBtn"
-                        powered: root.liveLookAroundEnabled
-                        enabled: !root.busyWrite && root.loadedRevision >= 0
-                        Accessible.name: "定时巡检"
-                        onClicked: root.savePatch({ lookAroundEnabled: !root.liveLookAroundEnabled })
-                    }
-                }
-
-                RowLayout {
-                    visible: root.liveLookAroundEnabled
-                    Layout.fillWidth: true
-                    spacing: 8
-
-                    Label {
-                        text: "巡检间隔"
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.caption
-                        font.weight: Font.Medium
-                    }
-
-                    Item { Layout.fillWidth: true }
-
-                    Item {
-                        Layout.preferredHeight: 40
-                        Layout.preferredWidth: botLookIntervalRow.implicitWidth + 16
-                        Surface {
+                        ColumnLayout {
+                            id: settingsDirsWrap
+                            readonly property int orbisSurfaceLevel: 1
                             anchors.fill: parent
-                            cornerRadius: 16
-                            inset: true
-                            margin: 4
-                            shadowScale: 0.4
+                            anchors.margins: 14
+                            spacing: 0
+
+                            BotProjectDirsEditor {
+                                id: settingsDirsEditor
+                                objectName: "botSettingsDirsSection"
+                                idPrefix: "settings"
+                                selectedDirs: root.liveProjectDirs
+                                allowUnrestricted: root.liveIsDefault
+                                showSuggestions: false
+                                controlsEnabled: !root.busyWrite && root.loadedRevision >= 0
+                                onDirsEdited: function(nextDirs) {
+                                    root.savePatch({ projectDirs: nextDirs })
+                                }
+                            }
                         }
-                        RowLayout {
-                            id: botLookIntervalRow
-                            anchors.centerIn: parent
-                            spacing: 4
-                            Repeater {
-                                model: [
-                                    { mins: 60, label: "1 小时" },
-                                    { mins: 120, label: "2 小时" },
-                                    { mins: 240, label: "4 小时" }
-                                ]
-                                delegate: AbstractButton {
-                                    required property var modelData
-                                    readonly property bool selected: root.liveLookAroundInterval === modelData.mins
-                                    objectName: "botLookInterval_" + modelData.mins
-                                    implicitHeight: 28
-                                    implicitWidth: botIvLbl.implicitWidth + 20
-                                    padding: 0
-                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                    }
+
+                    // Group 2: Model & Thinking
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: modelGroupCol.implicitHeight + 28
+                        radius: Theme.radiusMd
+                        color: Theme.surfaceLift
+
+                        ColumnLayout {
+                            id: modelGroupCol
+                            readonly property int orbisSurfaceLevel: 1
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 12
+
+                            Label {
+                                text: "推理配置"
+                                color: Theme.inkMuted
+                                font.pixelSize: Theme.label
+                                font.weight: Font.DemiBold
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 12
+
+                                Label {
+                                    text: "模型"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.body
+                                    font.weight: Font.Medium
+                                }
+
+                                AbstractButton {
+                                    id: botSettingsModelBtn
+                                    objectName: "botSettingsModelBtn"
+                                    Layout.fillWidth: true
+                                    implicitHeight: 40
+                                    leftPadding: 14
+                                    rightPadding: 10
                                     hoverEnabled: true
-                                    onClicked: if (!selected) root.savePatch({ lookAroundIntervalMinutes: modelData.mins })
+                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    HoverHandler { cursorShape: botSettingsModelBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                    onClicked: modelPickerPopup.open()
+                                    background: Surface {
+                                        anchors.fill: parent; anchors.margins: -6; margin: 6
+                                        cornerRadius: Theme.radiusSm; inset: botSettingsModelBtn.down
+                                        hovered: botSettingsModelBtn.hovered
+                                        focused: botSettingsModelBtn.activeFocus
+                                        disabled: !botSettingsModelBtn.enabled
+                                        shadowScale: 0.4
+                                    }
+                                    contentItem: RowLayout {
+                                        spacing: 6
+                                        Label {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: root.currentModelSummary()
+                                            color: !root.liveModelReady ? Theme.warning : Theme.ink
+                                            font.pixelSize: Theme.label
+                                            font.weight: Font.Medium
+                                            elide: Text.ElideRight
+                                        }
+                                        SymbolIcon {
+                                            name: "keyboard_arrow_down"
+                                            color: Theme.inkMuted
+                                            Layout.preferredWidth: 16
+                                            Layout.preferredHeight: 16
+                                        }
+                                    }
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                visible: root.supportedThinkingLevels.length > 0
+                                spacing: 8
+
+                                Label {
+                                    text: "思考深度"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.label
+                                    font.weight: Font.Medium
+                                }
+
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    Repeater {
+                                        model: root.supportedThinkingLevels
+                                        delegate: AbstractButton {
+                                            id: thinkChoiceBtn
+                                            required property string modelData
+                                            readonly property bool selected: root.liveThinkingLevel === modelData
+                                            objectName: "botThinkingBtn_" + modelData
+                                            Accessible.name: root.thinkingLabel(modelData) + " (" + modelData + ")"
+                                            ToolTip.text: modelData
+                                            ToolTip.visible: hovered
+                                            implicitHeight: 34
+                                            implicitWidth: Theme.capsuleWidth(34, thinkLbl.implicitWidth, false, false, 0, 0)
+                                            padding: 0
+                                            hoverEnabled: true
+                                            enabled: root.supportedThinkingLevels.length > 1 && !root.busyWrite && root.loadedRevision >= 0
+                                            HoverHandler { cursorShape: thinkChoiceBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                            onClicked: if (!selected) root.savePatch({ thinkingLevel: modelData })
+                                            background: Surface {
+                                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                cornerRadius: 17
+                                                inset: thinkChoiceBtn.selected || thinkChoiceBtn.down
+                                                hovered: thinkChoiceBtn.hovered
+                                                focused: thinkChoiceBtn.activeFocus
+                                                disabled: !thinkChoiceBtn.enabled
+                                                shadowScale: 0.4
+                                            }
+                                            contentItem: Label {
+                                                id: thinkLbl
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: root.thinkingLabel(modelData)
+                                                color: !thinkChoiceBtn.enabled ? Theme.inkFaint : (thinkChoiceBtn.selected ? Theme.accent : Theme.inkMuted)
+                                                font.pixelSize: Theme.caption
+                                                font.weight: thinkChoiceBtn.selected ? Font.DemiBold : Font.Medium
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Group 3: Codex Worker Permissions (with progressive info disclosure)
+                    Rectangle {
+                        objectName: "botCodexWorkerPermissions"
+                        visible: root.workerPermissionSettings.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: codexPermCol.implicitHeight + 28
+                        radius: Theme.radiusMd
+                        color: Theme.surfaceLift
+
+                        ColumnLayout {
+                            id: codexPermCol
+                            readonly property int orbisSurfaceLevel: 1
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 10
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Label {
+                                    text: "Codex 子会话权限"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.body
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+                                AbstractButton {
+                                    id: permInfoBtn
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    padding: 0
+                                    hoverEnabled: true
+                                    Accessible.name: "Codex 子会话权限说明"
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 300
+                                    ToolTip.text: "查看说明"
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: botSettingsPopup.showCodexPermissionInfo = !botSettingsPopup.showCodexPermissionInfo
                                     background: Rectangle {
                                         radius: 14
-                                        color: selected ? Theme.accent : (parent.hovered ? Theme.surfaceTop : "transparent")
+                                        color: botSettingsPopup.showCodexPermissionInfo ? Theme.accentSoft : (permInfoBtn.hovered ? Theme.surfaceTop : "transparent")
                                     }
-                                    contentItem: Label {
-                                        id: botIvLbl
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                        text: modelData.label
-                                        color: selected ? Theme.value("#ffffff", "#16233a", "#ffffff", "#173322") : Theme.inkMuted
+                                    contentItem: Item {
+                                        SymbolIcon {
+                                            anchors.centerIn: parent
+                                            name: "info"
+                                            color: botSettingsPopup.showCodexPermissionInfo ? Theme.accent : Theme.inkMuted
+                                            width: 16
+                                            height: 16
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: botSettingsPopup.showCodexPermissionInfo
+                                Layout.fillWidth: true
+                                text: "新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。"
+                                color: Theme.inkMuted
+                                font.pixelSize: Theme.caption
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Repeater {
+                                model: root.workerPermissionSettings
+                                delegate: RowLayout {
+                                    id: permissionRow
+                                    required property var modelData
+                                    Layout.fillWidth: true
+                                    spacing: 10
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: permissionRow.modelData.label
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.label
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    ComboBox {
+                                        id: permCombo
+                                        objectName: "botCodexPermission-" + permissionRow.modelData.id
+                                        Layout.preferredWidth: 210
+                                        implicitHeight: 38
+                                        Accessible.name: permissionRow.modelData.label
+                                        enabled: !root.busyWrite && root.loadedRevision >= 0 && !permissionRow.modelData.disabledReason
+                                        model: permissionRow.modelData.options
+                                        textRole: "label"
+                                        valueRole: "value"
+                                        currentIndex: {
+                                            const options = permissionRow.modelData.options
+                                            for (let i = 0; i < options.length; ++i) {
+                                                if (options[i].value === permissionRow.modelData.currentValue) return i
+                                            }
+                                            return -1
+                                        }
+                                        ToolTip.visible: hovered && ToolTip.text.length > 0
+                                        ToolTip.text: permissionRow.modelData.disabledReason || (currentIndex >= 0 ? model[currentIndex].description || "" : "")
+                                        onActivated: function(index) {
+                                            root.saveWorkerPermission(permissionRow.modelData.id, model[index].value)
+                                        }
+                                        background: Surface {
+                                            anchors.fill: parent; anchors.margins: -6; margin: 6
+                                            cornerRadius: Theme.radiusSm; inset: permCombo.down || permCombo.popup.visible
+                                            hovered: permCombo.hovered
+                                            focused: permCombo.activeFocus
+                                            disabled: !permCombo.enabled
+                                            shadowScale: 0.4
+                                        }
+                                        contentItem: Label {
+                                            leftPadding: 12
+                                            rightPadding: 28
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: permCombo.displayText
+                                            color: permCombo.enabled ? Theme.ink : Theme.inkFaint
+                                            font.pixelSize: Theme.caption
+                                            elide: Text.ElideRight
+                                        }
+                                        indicator: SymbolIcon {
+                                            x: permCombo.width - width - 10
+                                            y: (permCombo.height - height) / 2
+                                            width: 16; height: 16
+                                            name: "keyboard_arrow_down"
+                                            color: permCombo.enabled ? Theme.inkMuted : Theme.inkFaint
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Group 4: Automation & Approvals
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: autoGroupCol.implicitHeight + 28
+                        radius: Theme.radiusMd
+                        color: Theme.surfaceLift
+
+                        ColumnLayout {
+                            id: autoGroupCol
+                            readonly property int orbisSurfaceLevel: 1
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 14
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 14
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 2
+                                    Label {
+                                        text: "低风险自动审批"
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.body
+                                        font.weight: Font.Medium
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: "自动放行只读与工作树内低风险工具调用"
+                                        color: Theme.inkMuted
                                         font.pixelSize: Theme.caption
-                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                        wrapMode: Text.WordWrap
+                                    }
+                                }
+
+                                AgentLatch {
+                                    objectName: "toggleBotDelegationBtn"
+                                    powered: root.liveDelegation
+                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    Accessible.name: "低风险自动审批"
+                                    onClicked: root.savePatch({ allowApprovalDelegation: !root.liveDelegation })
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 14
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 2
+                                        Label {
+                                            text: "定时巡检"
+                                            color: Theme.ink
+                                            font.pixelSize: Theme.body
+                                            font.weight: Font.Medium
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: "按固定间隔检查关联工作区与待处理任务"
+                                            color: Theme.inkMuted
+                                            font.pixelSize: Theme.caption
+                                            wrapMode: Text.WordWrap
+                                        }
+                                    }
+
+                                    AgentLatch {
+                                        objectName: "toggleBotLookAroundBtn"
+                                        powered: root.liveLookAroundEnabled
+                                        enabled: !root.busyWrite && root.loadedRevision >= 0
+                                        Accessible.name: "定时巡检"
+                                        onClicked: root.savePatch({ lookAroundEnabled: !root.liveLookAroundEnabled })
+                                    }
+                                }
+
+                                RowLayout {
+                                    visible: root.liveLookAroundEnabled
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Label {
+                                        text: "巡检间隔"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.Medium
+                                    }
+
+                                    Item { Layout.fillWidth: true }
+
+                                    Item {
+                                        Layout.preferredHeight: 38
+                                        Layout.preferredWidth: botLookIntervalRow.implicitWidth + 12
+                                        Surface {
+                                            anchors.fill: parent; anchors.margins: -6; margin: 6
+                                            cornerRadius: 19; inset: true; shadowScale: 0.4
+                                        }
+                                        RowLayout {
+                                            id: botLookIntervalRow
+                                            anchors.centerIn: parent
+                                            spacing: 4
+                                            Repeater {
+                                                model: [
+                                                    { mins: 60, label: "1 小时" },
+                                                    { mins: 120, label: "2 小时" },
+                                                    { mins: 240, label: "4 小时" }
+                                                ]
+                                                delegate: AbstractButton {
+                                                    required property var modelData
+                                                    readonly property bool selected: root.liveLookAroundInterval === modelData.mins
+                                                    objectName: "botLookInterval_" + modelData.mins
+                                                    implicitHeight: 30
+                                                    implicitWidth: botIvLbl.implicitWidth + 20
+                                                    padding: 0
+                                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                                    hoverEnabled: true
+                                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                    onClicked: if (!selected) root.savePatch({ lookAroundIntervalMinutes: modelData.mins })
+                                                    background: Rectangle {
+                                                        radius: 15
+                                                        color: selected ? Theme.surfaceTop : (parent.hovered ? Qt.alpha(Theme.surfaceTop, 0.5) : "transparent")
+                                                    }
+                                                    contentItem: Label {
+                                                        id: botIvLbl
+                                                        horizontalAlignment: Text.AlignHCenter
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: modelData.label
+                                                        color: selected ? Theme.accent : Theme.inkMuted
+                                                        font.pixelSize: Theme.caption
+                                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                                        font.features: ({ "tnum": 1 })
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-
-                }
-            }
-
-            Rectangle {
-                Layout.fillWidth: true
-                height: 1
-                color: Theme.hairline
-                opacity: 0.65
             }
 
             RowLayout {
@@ -3127,8 +4174,8 @@ Item {
                     danger: true
                     compact: true
                     pill: true
-                    implicitHeight: 34
-                    font.pixelSize: Theme.caption
+                    implicitHeight: 38
+                    font.pixelSize: Theme.label
                     enabled: !root.busyWrite && root.loadedRevision >= 0
                     onClicked: {
                         botSettingsPopup.close()
@@ -3144,8 +4191,8 @@ Item {
                     primary: true
                     compact: true
                     pill: true
-                    implicitHeight: 34
-                    font.pixelSize: Theme.caption
+                    implicitHeight: 38
+                    font.pixelSize: Theme.label
                     onClicked: botSettingsPopup.close()
                 }
             }

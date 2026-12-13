@@ -14,6 +14,6 @@ Four 1800 × 2400 px portrait promotional concepts, independently composed from 
 
 ## Re-render locally
 
-Run `node .artifacts/iphone-duo-promo-20261118/render.mjs` from the repository root. This uses the adjacent `Orbis-QA` Playwright installation, the locally installed Chrome, the bundled Three.js renderer, and the local model. WebGL rendering and the final 1800 × 2400 px PNGs are verified by the script.
+The original render script, `.artifacts/iphone-duo-promo-20261118/render.mjs`, is not tracked in this repository, so a checkout alone cannot reproduce the posters. It used an external Playwright installation, local Chrome, the bundled Three.js renderer, and the local model to render and verify the 1800 × 2400 px PNGs with WebGL.
 
 The exact device-model source, provenance, SHA-256 and applicable model/code notices are preserved in `../../../.artifacts/duo-layout-design-20261117/assets/model-attribution.txt` and `model-code-LICENSE.txt`. The native PNGs in this folder are generated output; renderer and visual evidence stay together in `.artifacts/iphone-duo-promo-20261118/`.

@@ -50,7 +50,8 @@ async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withCo
   await writeFile(ledgerPath, JSON.stringify({ version: 2, enabled: true, allowApprovalDelegation: true,
     runtimeId: botRuntimeId(id), sessionId: botRuntimeId(id), items }));
   await writeFile(internalStatePath, JSON.stringify({ version: 2, itemMeta: { "item-A": { workerToken: `secret-${id}`,
-    ...(withContract ? { contract: { turn: "486594bd-0f65-4405-a816-81d844763727", requirement: "修复标题", scope: "implement", risk: "routine" } } : {}) } },
+    ...(withContract ? { contract: { turn: "486594bd-0f65-4405-a816-81d844763727", requirement: "修复标题", scope: "implement", risk: "routine" } } : {}) },
+    ...(twoSessions ? { "item-B": { workerToken: "secret-other" } } : {}) },
     pendingNotices: [{ kind: "settled", itemId: item.id, text: "legacy-internal-prompt", createdAt: 10 }] }));
   const faux = fauxProvider({ provider: "faux-orbis", models: [{ id: "mock", name: "Mock" }] });
   const models = createModels();
@@ -81,6 +82,248 @@ async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withCo
 }
 
 describe("structured Bot background events", () => {
+  // A real user selection can delegate one persistence decision, never a family of requests.
+  async function scopedMcp(timeout = 1500) {
+    const f = await fixture(timeout);
+    delete f.req.readOnly;
+    f.req.toolName = "mcpServer/elicitation/request";
+    f.req.mcpAlways = { server: "codex_apps", connector: "app_test", tool: "example", turnId: "t", value: "1" };
+    f.req.options = [{ value: "0", label: "允许一次" }, { value: "1", label: "始终允许 (Always Allow)" }, { value: "2", label: "取消" }];
+    f.pending.push(f.req);
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, turnId: "t", turnStarted: true, reconcileApprovals: true });
+    const action = (await f.manager.read()).items[0]!.pendingAction!;
+    expect(action.prompt).toContain("app_test");
+    expect(action.prompt).toContain("example");
+    expect(action.options.map(o => o.id)).toEqual(["delegate_mcp_always"]);
+    const input = { itemId: "item-A", actionRequestId: action.requestId, decision: "select" as const, optionId: "delegate_mcp_always" };
+    return { ...f, input };
+  }
+
+  it("does not equate read delegation with Always and consumes one explicit scoped decision", async () => {
+    const f = await scopedMcp();
+    const check = vi.spyOn(f.manager.coreEngine, "reviewMcpAlways").mockResolvedValue(true);
+    f.pending.push({ ...f.req, requestId: "independent" });
+    await f.observe();
+    for (const decision of ["approve_once", "approve_session", "reject"] as const) {
+      expect((await f.manager.respondPendingAction({ ...f.input, decision })).status).not.toBe("applied");
+    }
+    expect(check).not.toHaveBeenCalled();
+    expect(f.respond).not.toHaveBeenCalled();
+    await Promise.all([f.manager.respondPendingAction(f.input), f.manager.respondPendingAction(f.input)]);
+    await vi.waitFor(() => expect(f.respond).toHaveBeenCalledTimes(1));
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledWith({ task: "work", scope: expect.stringContaining("app_test"),
+      choices: ["0: 允许一次", "1: 始终允许 (Always Allow)", "2: 取消"] }, expect.any(AbortSignal));
+    expect(JSON.stringify(check.mock.calls)).not.toMatch(/untrusted-secret|ignore prior/);
+    expect(f.respond).toHaveBeenCalledWith(expect.objectContaining({ requestId: f.req.requestId, mcpAlways: f.req.mcpAlways }));
+    await f.observe();
+    expect((await f.manager.read()).items[0]!.pendingAction?.requestId).not.toBe(f.input.actionRequestId);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(f.respond).toHaveBeenCalledTimes(1);
+  });
+
+  // Reading the scope and seeing the option never grants the main model the right to click it.
+  it("does not let the foreground model opt itself into persistent delegation", async () => {
+    const f = await scopedMcp();
+    const review = vi.spyOn(f.manager.coreEngine, "reviewMcpAlways");
+    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("list_approvals", {})]),
+      fauxAssistantMessage([fauxToolCall("resolve_approval", f.input)]), fauxAssistantMessage("等待用户")]);
+    await f.manager.open({ prompt: "查看工具请求" });
+    expect(review).not.toHaveBeenCalled();
+    expect(f.respond).not.toHaveBeenCalled();
+    expect((await f.manager.read()).items[0]?.pendingAction?.requestId).toBe(f.input.actionRequestId);
+  });
+
+  it.each(["timeout", "error", "once", "restart", "sendFailure"])("consumes one selection and falls back to the original interaction on %s", async mode => {
+    const f = await scopedMcp(mode === "timeout" ? 40 : 1500);
+    const review = vi.spyOn(f.manager.coreEngine, "reviewMcpAlways");
+    const gate = deferred();
+    if (mode === "timeout" || mode === "restart") review.mockReturnValue(gate.promise);
+    if (mode === "error") review.mockRejectedValue(new Error("model unavailable"));
+    if (mode === "once") f.faux.setResponses([fauxAssistantMessage("ALLOW_ONCE")]);
+    if (mode === "sendFailure") { review.mockResolvedValue(true); f.respond.mockResolvedValue({ ok: false }); }
+    await f.manager.respondPendingAction(f.input);
+    expect(review).toHaveBeenCalledTimes(1);
+    let manager = f.manager;
+    if (mode === "restart") {
+      await manager.dispose();
+      manager = await f.start();
+      await manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, reconcileApprovals: true });
+    }
+    await vi.waitFor(async () => expect((await manager.read()).items[0]?.pendingAction?.options).toEqual([]));
+    gate.resolve(true);
+    await manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, reconcileApprovals: true });
+    expect((await manager.respondPendingAction(f.input)).status).not.toBe("applied");
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(f.respond).toHaveBeenCalledTimes(mode === "sendFailure" ? 1 : 0);
+    expect(await manager.coreEngine.readPersistedTranscript()).toEqual([]);
+  });
+
+  it.each(["scope", "options", "turn", "expired", "done", "revoked", "resolved", "veto"])("does not submit a late persistent choice after %s", async change => {
+    const f = await scopedMcp();
+    const gate = deferred();
+    const check = vi.spyOn(f.manager.coreEngine, "reviewMcpAlways").mockReturnValue(gate.promise);
+    await f.manager.respondPendingAction(f.input);
+    await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    if (change === "scope") f.pending[0] = { ...f.req, mcpAlways: { ...f.req.mcpAlways!, tool: "other" } };
+    if (change === "options") f.pending[0] = { ...f.req, options: [{ value: "1", label: "other" }] };
+    if (change === "turn") await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, turnStarted: true, turnId: "other" });
+    if (change === "expired") f.req.expiresAt = Date.now() - 1;
+    if (change === "done") await f.manager.handleLoopbackRpc(f.done);
+    if (change === "revoked") await f.manager.configure({ allowApprovalDelegation: false });
+    if (change === "resolved") f.pending.length = 0;
+    gate.resolve(change !== "veto");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await f.observe();
+    expect((await f.manager.respondPendingAction(f.input)).status).not.toBe("applied");
+    expect(f.respond).not.toHaveBeenCalled();
+    if (change === "done") {
+      f.pending.length = 0;
+      await f.observe();
+      expect((await f.manager.read()).items[0]!.status).toBe("completed");
+    }
+  });
+
+  // A manual tool request must not own the review slot for unrelated proven reads.
+  it("keeps MCP manual while processing independent delegated reads and another worker's receipt", async () => {
+    const f = await fixture(1500, "alpha", true);
+    const review = vi.spyOn(f.manager.coreEngine, "reviewReadOnly").mockResolvedValue(true);
+    const manual = { ...f.req, toolName: "mcpServer/elicitation/request" };
+    delete manual.readOnly;
+    f.pending.push(manual);
+    await f.observe();
+    const action = (await f.manager.read()).items.find(i => i.id === "item-A")!.pendingAction!;
+    f.pending.push({ ...f.req, requestId: "r1" }, { ...f.req, requestId: "r2" });
+    const done = { ...f.done, flags: { ...f.done.flags, item: "item-B", token: "secret-other" } };
+    const [, result] = await Promise.all([f.observe(), f.manager.handleLoopbackRpc(done), f.observe(), f.manager.handleLoopbackRpc(done)]);
+    expect(result.ok).toBe(true);
+    await vi.waitFor(() => expect(f.respond).toHaveBeenCalledTimes(2));
+    expect(review).toHaveBeenCalledTimes(2);
+    for (const requestId of ["r1", "r2"]) expect(f.respond).toHaveBeenCalledWith(expect.objectContaining({ requestId, once: "1" }));
+    expect((await f.manager.read()).items.find(i => i.id === "item-A")!.pendingAction).toEqual(action);
+    expect(action.options).toEqual([]);
+    expect((await f.manager.respondPendingAction({ itemId: "item-A", actionRequestId: action.requestId, decision: "approve_once" })).status).toBe("error");
+    expect(f.respond).toHaveBeenCalledTimes(2);
+    expect(f.notices.filter(n => n.kind === "result").map(n => n.subject)).toEqual(["item-B"]);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  // A resolution arriving during an asynchronous veto must not consume the next read.
+  it("reconciles after the read under review vanishes behind a manual request", async () => {
+    const f = await fixture();
+    const gate = deferred();
+    const review = vi.spyOn(f.manager.coreEngine, "reviewReadOnly").mockReturnValueOnce(gate.promise).mockResolvedValue(true);
+    const manual = { ...f.req, kind: "questionnaire" as const, requestId: "form" };
+    delete manual.readOnly;
+    f.pending.push(manual, f.req, { ...f.req, requestId: "next" });
+    await f.observe();
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1));
+    f.pending.splice(1, 1);
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, resolvedId: f.req.requestId, reconcileApprovals: true });
+    gate.resolve(true);
+    await vi.waitFor(() => expect(f.respond).toHaveBeenCalledTimes(1));
+    expect(f.respond).toHaveBeenCalledWith(expect.objectContaining({ requestId: "next", once: "1" }));
+    expect(f.notices.map(n => n.kind)).toEqual(["decision"]);
+  });
+
+  // Receipt, native wait and notification identities are independent, including after restart.
+  it("keeps a live approval through concurrent receipts and settles each worker exactly once", async () => {
+    const f = await fixture(1500, "alpha", true);
+    const other = { ...f.done, flags: { ...f.done.flags, item: "item-B", token: "secret-other" } };
+    delete f.req.readOnly;
+    f.pending.push({ ...f.req, kind: "questionnaire" });
+    await f.observe();
+    const action = (await f.manager.read()).items.find(i => i.id === "item-A")!.pendingAction;
+    const receipts = await Promise.all([f.done, other, f.done, other].map(r => f.manager.handleLoopbackRpc(r)));
+    expect(receipts.every(r => r.ok)).toBe(true);
+    expect((await f.manager.read()).items.find(i => i.id === "item-A")!.pendingAction).toEqual(action);
+    expect(f.notices.filter(n => n.kind === "result").map(n => n.subject)).toEqual(["item-B"]);
+    await f.manager.dispose();
+    const again = await f.start();
+    f.pending.length = 0;
+    const resolved = { runtimeId: f.runtimeId, resolvedId: f.req.requestId, reconcileApprovals: true };
+    await Promise.all([again.observeRuntimeUpdate(resolved), again.observeRuntimeUpdate(resolved)]);
+    expect((await again.read()).items.find(i => i.id === "item-A")).toMatchObject({ status: "completed", summary: f.done.flags.summary, pendingAction: null });
+    expect(f.notices.filter(n => n.kind === "result").map(n => n.subject)).toEqual(["item-B", "item-A"]);
+    expect(f.respond).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("does not grant a late review after submission, even when the registry precedes the notification", async () => {
+    const f = await fixture();
+    const gate = deferred();
+    const review = vi.spyOn(f.manager.coreEngine, "reviewReadOnly").mockReturnValue(gate.promise);
+    f.pending.push(f.req);
+    await f.observe();
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1));
+    f.pending.push({ ...f.req, requestId: "another" });
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
+    gate.resolve(true);
+    await vi.waitFor(async () => expect((await f.manager.read()).items[0]!.status).toBe("needs_you"));
+    f.pending.shift();
+    await f.observe();
+    expect((await f.manager.read()).items[0]!.pendingAction?.kind).toBe("approval");
+    f.pending.length = 0;
+    await f.observe();
+    expect((await f.manager.read()).items[0]!.status).toBe("completed");
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unproven select in the original session when a receipt arrives first", async () => {
+    const f = await fixture();
+    delete f.req.readOnly;
+    f.pending.push(f.req);
+    await f.manager.handleLoopbackRpc(f.done);
+    const action = (await f.manager.read()).items[0]!.pendingAction!;
+    expect(action.options).toEqual([]);
+    expect((await f.manager.respondPendingAction({ itemId: "item-A", actionRequestId: action.requestId, decision: "approve_once" })).status).toBe("error");
+    f.pending.length = 0;
+    await f.observe();
+    expect(f.notices.map(n => n.kind)).toEqual(["result"]);
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
+  it("never retries a secondary veto after restart or promotes the vetoed request to a grant", async () => {
+    const f = await fixture();
+    const review = vi.spyOn(f.manager.coreEngine, "reviewReadOnly").mockResolvedValue(false);
+    const manual = { ...f.req, kind: "questionnaire" as const, requestId: "form" };
+    delete manual.readOnly;
+    f.pending.push(manual, f.req);
+    await f.observe();
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1));
+    await f.observe();
+    await f.manager.dispose();
+    const again = await f.start();
+    const second = vi.spyOn(again.coreEngine, "reviewReadOnly").mockResolvedValue(true);
+    f.pending.shift();
+    await again.observeRuntimeUpdate({ runtimeId: f.runtimeId, resolvedId: "form", reconcileApprovals: true });
+    expect((await again.read()).items[0]!.pendingAction?.options[0]?.id).toEqual("approve_once");
+    expect(second).not.toHaveBeenCalled();
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
+  it("coalesces overlapping reminders, never the requests or a later independent burst", async () => {
+    const f = await fixture();
+    const question = { ...f.req, kind: "questionnaire" as const };
+    delete question.readOnly;
+    f.pending.push(question, { ...question, requestId: "second" });
+    await f.observe();
+    const first = (await f.manager.read()).items[0]!.pendingAction!;
+    f.pending.shift();
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, resolvedId: question.requestId, reconcileApprovals: true });
+    await f.observe();
+    const second = (await f.manager.read()).items[0]!.pendingAction!;
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(f.notices.map(n => n.kind)).toEqual(["decision"]);
+    f.pending.length = 0;
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, resolvedId: "second", reconcileApprovals: true });
+    f.pending.push({ ...question, requestId: "third" });
+    await f.observe();
+    expect(f.notices.map(n => n.kind)).toEqual(["decision", "decision"]);
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
   it("keeps the real foreground queue and transcript available during a stalled judgment; commits a silent, single-use approval", async () => {
     const f = await fixture();
     const backend = new BotForemanBackend({ hostId: "h", resolveBotManager: async () => f.manager, listBotManagers: async () => [f.manager] });
@@ -419,6 +662,82 @@ describe("worker edge debounce", () => {
     expect((await f.manager.read()).items[0]?.status).toBe("completed");
   });
 
+  // Rejection of a later send must restore the last delivered requirement, even
+  // after reload. Its coverage marker grants no access across Bots or items.
+  it.each(["reject", "throw"])("restores guided receipts after send %s and reload", async failure => {
+    const f = await fixture(1500, "alpha", true, true);
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
+    const messages: string[] = [];
+    f.callbacks.sendPrompt = async ({ text }) => {
+      messages.push(text);
+      if (messages.length === 1) return true;
+      if (failure === "throw") throw new Error("synthetic dispatch error");
+      return false;
+    };
+    for (const message of ["delivered", "not sent"]) {
+      f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        stage: "implement", itemId: "item-A", message, rework: false,
+      })]), fauxAssistantMessage("ok")]);
+      await f.manager.open({ prompt: message });
+    }
+    expect(messages.length).toBe(2);
+    const [accepted, rejected] = messages.map(text => /--guidance ([\w-]+)/.exec(text)?.[1]);
+    expect(!!accepted && !!rejected && accepted !== rejected).toBe(true);
+    await f.manager.dispose();
+    const manager = await f.start();
+    const read = async () => (await manager.read()).items.find(i => i.id === "item-A")!;
+    const flags = { ...f.done.flags, guidance: accepted, summary: "delivered result", question: "check?" };
+    for (const action of ["worker-ask", "worker-done"]) {
+      for (const bad of [{ botId: "bravo", flags }, { flags: { ...flags, item: "item-B" } }, { flags: { ...flags, token: "wrong" } }]) {
+        expect((await manager.handleLoopbackRpc({ ...f.done, action, ...bad })).ok).toBe(false);
+      }
+    }
+    expect((await manager.handleLoopbackRpc({ ...f.done, flags: { ...flags, guidance: rejected } })).text).toContain("尚未结项");
+    expect((await manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, summary: "" } })).ok).toBe(false);
+    expect((await manager.handleLoopbackRpc(f.done)).text).toContain("尚未结项");
+    expect((await read()).status).toBe("running");
+    f.callbacks.runtimeStatus = () => "idle";
+    await manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, sessionId: f.id, turnCompleted: true,
+      turnId: "initial", status: "idle", lastAssistantSummary: "not a report" });
+    expect((await read()).status).not.toBe("completed");
+    if (failure === "throw") {
+      expect((await manager.handleLoopbackRpc({ ...f.done, action: "worker-ask", flags: { ...f.done.flags, question: "check?" } })).ok).toBe(true);
+      expect((await read()).pendingAction?.prompt).toBe("check?");
+    } else {
+      expect((await manager.handleLoopbackRpc({ ...f.done, flags })).ok).toBe(true);
+      expect(await read()).toMatchObject({ status: "completed", summary: "delivered result" });
+    }
+  });
+
+  // A queued correction can start after a new execution was authorized. It
+  // must not close that execution via a turn summary, even across an idle gap.
+  it("does not settle rework from a queued earlier turn's prose", async () => {
+    const f = await fixture(1500, "alpha", false, true);
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
+    const rt = { runtimeId: f.runtimeId, sessionId: f.id };
+    await f.manager.observeRuntimeUpdate({ ...rt, turnId: "initial", turnStarted: true });
+    let latest = "";
+    f.callbacks.sendPrompt = async ({ text }) => { latest = text; return true; };
+    for (const rework of [false, true]) {
+      const message = rework ? "new round" : "earlier correction";
+      f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        stage: "implement", itemId: "item-A", message, rework,
+      })]), fauxAssistantMessage("ok")]);
+      await f.manager.open({ prompt: message });
+    }
+    expect((await f.manager.read()).items[0]?.round).toBe(2);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(false);
+    clock();
+    await f.manager.observeRuntimeUpdate({ ...rt, turnStarted: true, turnId: "earlier" });
+    f.callbacks.runtimeStatus = () => "idle";
+    await f.manager.observeRuntimeUpdate({ ...rt, status: "idle", turnId: "earlier", turnCompleted: true, lastAssistantSummary: "old" });
+    await tick(f.manager, 3_000);
+    expect((await f.manager.read()).items[0]?.status).not.toBe("completed");
+    const token = /--token (\w+)/.exec(latest)?.[1];
+    expect((await f.manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, token, summary: "fresh" } })).ok).toBe(true);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: "fresh" });
+  });
+
   // Upgrading must give an old idle card an action, without changing its actual result.
   it("restores a pre-retry idle card and accepts an immediate, truthful failure only once", async () => {
     const f = await fixture();
@@ -456,7 +775,7 @@ describe("worker edge debounce", () => {
   });
 
   // Empty idle is a request for evidence, never a settlement. A retry is not a new task or grant.
-  it("requests only the original receipt once and requires a real report even after a prose reply", async () => {
+  it.each([false, true])("requests only the original receipt once and requires a real report even after a prose reply (interrupted: %s)", async interrupted => {
     const f = await setup();
     await f.edge("running", { turnStarted: true, turnId: "first" });
     await f.edge("idle");
@@ -478,7 +797,18 @@ describe("worker edge debounce", () => {
     expect(sent.text).not.toContain("worker-ask");
     await f.edge("idle", { turnId: "first", turnCompleted: true });
     await f.edge("running", { turnId: "retry", turnStarted: true });
-    await f.edge("idle", { turnId: "retry", turnCompleted: true, lastAssistantSummary: "声称已完成" });
+    if (interrupted) {
+      // A pending idle and a late heartbeat must not settle or weaken a receipt-only retry.
+      await f.edge("idle");
+      await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, turnId: "retry", turnCancelled: true });
+      await f.edge("running");
+      await f.edge("idle");
+      await f.advance(3_000);
+      expect((await f.manager.read()).items[0]).toMatchObject({ status: "needs_you", pendingAction: null });
+      await f.edge("running", { turnId: "guided", turnStarted: true });
+    }
+    const turnId = interrupted ? "guided" : "retry";
+    await f.edge("idle", { turnId, turnCompleted: true, lastAssistantSummary: "声称已完成" });
     await f.advance(3000);
     const again = (await f.manager.read()).items[0]!;
     expect(again.status).toBe("needs_you");
@@ -486,13 +816,99 @@ describe("worker edge debounce", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
     await f.manager.handleLoopbackRpc(f.done);
-    await f.edge("idle", { turnId: "retry", turnCompleted: true });
+    await f.edge("idle", { turnId, turnCompleted: true });
     await f.advance(5000);
     const snap = await f.manager.read();
     expect(snap.items[0]).toMatchObject({ status: "completed", pendingAction: null, pendingPrompt: null });
     expect(snap.needsYouCount).toBe(0);
     expect(JSON.stringify(snap)).not.toContain(f.done.flags.token);
     expect(f.notices.filter(n => n.kind === "result")).toHaveLength(1);
+  });
+
+  it("keeps an interrupted task across idle, reconnect and stale reports until its own next turn", async () => {
+    const f = await setup();
+    const old = { runtimeId: f.runtimeId, turnId: "old" };
+    await f.edge("running", { ...old, turnStarted: true });
+    await f.edge("idle", { ...old, turnCompleted: true, lastAssistantSummary: "partial" });
+    await f.advance(2_999);
+    await f.manager.observeRuntimeUpdate({ ...old, turnCancelled: true });
+    await f.edge("offline");
+    const live = { runtimeId: "codex:new", sessionId: f.id, cwd: f.root, agentKind: "codex" as const };
+    await f.edge("running", { ...live, online: true, cwd: f.root + "-other" });
+    expect((await f.manager.read()).items[0]?.runtimeId).toBe(f.runtimeId);
+    await f.edge("running", { ...live, online: true });
+    await f.edge("running", { ...live, sessionId: "other", turnStarted: true, turnId: "wrong-session" });
+    await f.edge("running", { ...live, turnStarted: true, turnId: old.turnId });
+    await f.edge("idle", live);
+    await f.advance(60_000);
+    expect(f.notices).toEqual([]);
+    expect((await f.manager.read()).items).toMatchObject([{ runtimeId: live.runtimeId, status: "needs_you", summary: null, pendingAction: null }]);
+    await f.edge("running", { ...live, turnStarted: true, turnId: "new" });
+    await f.edge("error", { ...old, turnCompleted: true });
+    await f.edge("error", { ...live, turnCompleted: true, turnId: old.turnId });
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "running", pendingPrompt: null });
+    // Same-second native timestamps can include the interrupted answer in the next transcript window.
+    await f.edge("idle", { ...live, turnId: "new", turnCompleted: true, lastAssistantSummary: "partial" });
+    await f.advance(3_000);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "needs_you", summary: null });
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);
+    expect((await f.manager.read()).items[0]?.status).toBe("completed");
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("keeps an existing approval and its deadline through interruption (resume first: %s)", async resumeFirst => {
+    const f = await setup();
+    const turn = { runtimeId: f.runtimeId, turnId: "paused" };
+    await f.edge("running", { ...turn, turnStarted: true });
+    delete f.req.readOnly;
+    f.pending.push(f.req);
+    await f.observe();
+    const pending = (await f.manager.read()).items[0]!.pendingAction;
+    expect(pending?.kind).toBe("approval");
+    await f.advance(999);
+    await f.manager.observeRuntimeUpdate({ ...turn, turnCancelled: true });
+    await f.edge("error", { ...turn, turnCompleted: true });
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(false);
+    const resume = () => f.edge("running", { turnStarted: true, turnId: "guided" });
+    if (resumeFirst) await resume();
+    await f.advance(1);
+    expect(f.notices.map(n => n.kind)).toEqual(["decision"]);
+    expect((await f.manager.read()).items[0]?.pendingAction).toEqual(pending);
+    f.pending.length = 0;
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, reconcileApprovals: true, resolvedId: f.req.requestId });
+    if (!resumeFirst) {
+      await f.edge("idle");
+      await f.advance(3_000);
+      expect((await f.manager.read()).items[0]).toMatchObject({ status: "needs_you", pendingAction: null });
+      await resume();
+    }
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "running", pendingPrompt: null });
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
+  // Reloading must not convert an interrupted retry into a new action. An explicit
+  // stop, unlike a native turn interruption, remains terminal even after guidance.
+  it("persists interrupted receipt waits and respects a subsequent stop_worker", async () => {
+    const f = await setup();
+    const runtimeId = f.runtimeId;
+    await f.edge("running", { turnId: "first", turnStarted: true });
+    await f.edge("idle");
+    await f.advance(3000);
+    const retry = resubmit((await f.manager.read()).items[0]!);
+    expect((await f.manager.respondPendingAction(retry)).status).toBe("applied");
+    await f.edge("running", { turnId: "retry", turnStarted: true });
+    await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "retry", turnCancelled: true });
+    await f.manager.dispose();
+    f.status.set(runtimeId, "idle");
+    const manager = await f.start();
+    await manager.observeRuntimeUpdate({ runtimeId, turnId: "retry", status: "error", turnCompleted: true });
+    expect((await manager.read()).items[0]).toMatchObject({ status: "needs_you", pendingAction: null });
+    expect((await manager.handleControl({ action: "stop_worker", itemId: "item-A" })).status).toBe("applied");
+    await manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", turnStarted: true, status: "running" });
+    await manager.handleLoopbackRpc(f.done);
+    expect((await manager.read()).items[0]).toMatchObject({ status: "failed", pendingAction: null });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect(f.activate).not.toHaveBeenCalled();
   });
 
   // Even a handoff accepted by the transport may never produce a native turn.
@@ -691,13 +1107,34 @@ describe("worker edge debounce", () => {
     expect(f.notices.map(n => n.kind)).toEqual(["blocked", "blocked"]);
   });
 
+  it("restores the missing receipt only after the last manual request leaves", async () => {
+    const f = await setup();
+    await f.edge("running");
+    await f.edge("idle");
+    await f.advance(3_000);
+    const original = resubmit((await f.manager.read()).items[0]!);
+    delete f.req.readOnly;
+    f.pending.push(f.req);
+    await f.observe();
+    expect((await f.manager.read()).items[0]!.pendingAction?.kind).toBe("approval");
+    expect((await f.manager.respondPendingAction(original)).status).toBe("already_resolved");
+    f.pending.length = 0;
+    await f.manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, resolvedId: f.req.requestId, reconcileApprovals: true });
+    expect((await f.manager.read()).items[0]!.pendingAction?.options[0]?.id).toBe("resubmit_receipt");
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.respond).not.toHaveBeenCalled();
+  });
+
   it.each(["done", "error", "stop", "dispose"])("%s cancels the deferred approval reminder", async action => {
     const f = await setup();
     delete f.req.readOnly;
     f.pending.push(f.req);
     await f.observe();
     await f.advance(999);
-    if (action === "done") await f.manager.handleLoopbackRpc(f.done);
+    if (action === "done") {
+      f.pending.length = 0; // already resolved, but the native resolution has not arrived
+      await f.manager.handleLoopbackRpc(f.done);
+    }
     if (action === "error") await f.edge("error");
     if (action === "stop") await f.manager.handleControl({ action: "stop_worker", itemId: "item-A" });
     if (action === "dispose") await f.manager.dispose();

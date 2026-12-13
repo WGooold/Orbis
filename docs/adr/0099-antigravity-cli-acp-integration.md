@@ -74,13 +74,13 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 - 同版隔离 Host／Relay／ACP fixture 检查协商、新建、流式消息、历史、密钥更换时的 generation 撤回和同设备能力撤回；另有 ACP 进程 fixture 检查从认证、ready、创建到首条 prompt 的完整顺序及密钥不进入共享文本。夹具不等价于真实模型推理。测试见 [`agy-client.test.ts`](../../packages/host/src/agy-client.test.ts)、[`agy-credential.test.ts`](../../packages/host/src/agy-credential.test.ts)、[`agy-runtime.test.ts`](../../packages/host/src/agy-runtime.test.ts)、[`host-service.test.ts`](../../packages/host/src/host-service.test.ts)。
 - 代码验证：本轮完整 `npm test` 为 2,965 通过、22 跳过、9 失败，9 个失败均在 `67a062c` 独立基线复现；AGY 聚焦 Node 文件 [192 项通过、3 项跳过](../../.artifacts/agy-acp-20261125/setup-node-tests-final.log)，最终类型检查、打包和定向 lint 分别记录于 [`setup-node-types-final.log`](../../.artifacts/agy-acp-20261125/setup-node-types-final.log)、[`setup-node-build-final.log`](../../.artifacts/agy-acp-20261125/setup-node-build-final.log)、[`setup-node-lint-final.log`](../../.artifacts/agy-acp-20261125/setup-node-lint-final.log)；临时 ACP profile 清理加固后的补充类型检查、55 项聚焦测试与打包见 [`setup-node-types-hardening.log`](../../.artifacts/agy-acp-20261125/setup-node-types-hardening.log)、[`setup-node-hardening.log`](../../.artifacts/agy-acp-20261125/setup-node-hardening.log)、[`setup-node-build-hardening.log`](../../.artifacts/agy-acp-20261125/setup-node-build-hardening.log)。[iOS Swift](../../.artifacts/agy-acp-20261125/swift-final/run.log) 80 项通过，无签名 Simulator 构建成功；[Android](../../.artifacts/agy-acp-20261125/android-final/run.log) 35 项通过，另有已核验的 [Debug APK](../../.artifacts/agy-acp-20261125/android-debug/artifact-verification.log)；本轮 [Qt/macOS](../../.artifacts/agy-acp-20261125/setup-qt-final-2/run.log) Host live-change、AGY 启动和未启用时设置卡均通过，租约正常释放。旧 Kimi Web UI 断言也在此前 [基线](../../.artifacts/agy-acp-20261125/qt-baseline-kimi/run.log) 失败，未改断言。
 - 已发布 Relay `v0.1.24` 的 AGY 加密链路对照仍为通过（[先前证据](../../.artifacts/agy-acp-20261125/relay-release-delivery.log)；本轮重跑见 [`setup-relay-release.log`](../../.artifacts/agy-acp-20261125/setup-relay-release.log)）；不等价于运行旧 iOS／Android 安装包。完整 Node 基准为 2,965 项通过、22 项跳过、9 项失败；在原集成提交 `67a062c` 的独立归档基线中，四个相同测试文件的相同 9 项断言均复现（分别涉及发布站点中点字符、Codex 桌面 CLI 清理、DSH Desktop／OpenClaw 可见性以及两条 Agent Enablement 兼容断言）。对照日志见 [`setup-node-suite.log`](../../.artifacts/agy-acp-20261125/setup-node-suite.log) 和 [`setup-full-baseline.log`](../../.artifacts/agy-acp-20261125/setup-full-baseline.log)；保持失败原样、未改断言。实机 CLI 在无凭据隔离环境确认 `1.5.17`、ACP v1、list/load/close 能力；另证明 ACP 对占位 Key 可报告认证和空会话成功，但官方 Google `models.list` 拒绝该值（[证据](../../.artifacts/agy-acp-20261125/setup-native-auth-proof.log)）。未调用真实模型或使用个人账号。
-- [本地证据目录](../../.artifacts/agy-acp-20261125/)保留首次失败、构建租约清理、重跑和对照。本轮 macOS Host 预览包构建和签名完成，但包后 smoke 在必需的 Overview 操作按钮检查上以 exit 44 退出；未将未通过 smoke 的包作为可安装候选。QA 看板需要可拉取的候选提交，本地候选尚未发布到远端。
-- 待用户验证：安装未发布的本地候选，通过 Host UI 录入用户自行管理且获授权的 Gemini Developer API Key，检查真实 Key 的官方复验与 Keychain/DPAPI 往返，再跑首次 AGY 会话和首条真实模型响应、审批允许／拒绝、停止／排队、更换／移除、关闭后重开、断线恢复及旧 App 不出现 AGY。当前无真实 API Key，因此调用、配额、模型权限和端到端实际推理仍未验证；Android/iOS Host 设备矩阵也未完成。未签发、未部署；QA 候选受远端分支约束，本工作树不推送未在 origin 的父提交、不登记候选、不代领用户测试。
+- [本地证据目录](../../.artifacts/agy-acp-20261125/)保留首次失败、构建租约清理、重跑和对照。本轮 macOS Host 预览包构建和签名完成，但包后 smoke 在必需的 Overview 操作按钮检查上以 exit 44 退出；未将未通过 smoke 的包作为可安装候选。本地候选尚未发布到远端。
+- 待用户验证：安装未发布的本地候选，通过 Host UI 录入用户自行管理且获授权的 Gemini Developer API Key，检查真实 Key 的官方复验与 Keychain/DPAPI 往返，再跑首次 AGY 会话和首条真实模型响应、审批允许／拒绝、停止／排队、更换／移除、关闭后重开、断线恢复及旧 App 不出现 AGY。当前无真实 API Key，因此调用、配额、模型权限和端到端实际推理仍未验证；Android/iOS Host 设备矩阵也未完成。未签发、未部署。
 
 ### AGY-16 本轮验证与待办
 
 - `npm run typecheck` 与 AGY auth/login/client/desktop-runtime 定向 Vitest 在当前工作树执行；HostService 定向套件的两条既有 Codex 目录断言本轮仍失败，未改断言。Qt 6.8.3 构建成功，`HostLiveChangeTest` 的本机 Key／Google 登录用例及 `OverviewRowHoverTest` 的 AGY 设置卡用例通过；租约完成释放。
-- `npm run typecheck`、定向 ESLint 与 24 项 AGY／provider-quota Vitest 通过；Qt `HostLiveChangeTest` 的 API Key、个人 Google code 与 Enterprise browser-helper 用例以及设置卡用例通过（[证据](../../.artifacts/antigravity-google-auth/qt-final/run.log)）。iOS `HostStateTests`／`ProviderDialGeometryTests` 36 项通过并完成无签名 Simulator build（[证据](../../.artifacts/antigravity-google-auth/ios-final/run.log)）；Android `SubscriptionQuotaTest`／`AgentDialStateTest` 通过（[证据](../../.artifacts/antigravity-google-auth/android-final/run.log)）。QA build lease 均按归属清理；Xcode 留存的 `ibtoold` 完全退出后已定向恢复残留租约（[恢复记录](../../.artifacts/antigravity-google-auth/ios-final-recovery.json)）。
+- `npm run typecheck`、定向 ESLint 与 24 项 AGY／provider-quota Vitest 通过；Qt `HostLiveChangeTest` 的 API Key、个人 Google code 与 Enterprise browser-helper 用例以及设置卡用例通过（[证据](../../.artifacts/antigravity-google-auth/qt-final/run.log)）。iOS `HostStateTests`／`ProviderDialGeometryTests` 36 项通过并完成无签名 Simulator build（[证据](../../.artifacts/antigravity-google-auth/ios-final/run.log)）；Android `SubscriptionQuotaTest`／`AgentDialStateTest` 通过（[证据](../../.artifacts/antigravity-google-auth/android-final/run.log)）。构建租约均按归属清理；Xcode 留存的 `ibtoold` 完全退出后已定向恢复残留租约（[恢复记录](../../.artifacts/antigravity-google-auth/ios-final-recovery.json)）。
 - 配额按池解析、认证模式 gating、encrypted provider 路由与双端 UI 已有源级覆盖；本轮仍未使用真实 Google 账号／OAuth token／配额服务，真实授权与真实 quota 响应待验证。
 - 待用户验证：Host 上停用 AGY 后完成默认 Google 登录，检查取消、退出、Host 重启后的 CLI profile 恢复；分别核对 Gemini Enterprise project/location、Gemini API Key、Agent Platform Key/ADC。真实授权、模型响应、Windows DPAPI 和实际手机展示均待验证。
 
@@ -107,3 +107,17 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 [release]: https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.17
 [schema]: https://agentclientprotocol.com/protocol/schema
 [models-api]: https://ai.google.dev/api/models
+
+### AGY-20｜长回合和单请求隔离
+
+`session/prompt` 等待回合结束，不设总时长或静默时长；长工具和等待期间仍可同步、停止。`session/load` 仅由目标会话的 `session/update` 续期。控制请求超时只取消对应 ID 并报告未确认，不重发、不关闭共享进程。确认关闭会话时释放其未结 prompt；进程退出、协议损坏或显式停机仍清理整条连接。验证：`agy-long-turn.test.ts`、`agy-runtime.test.ts`。
+
+## 2026-12-13 补充：Bot 工人首句前的配置屏障
+
+AGY 仍没有建会前模型目录。不得为了探测而另建会话、借用活跃会话或改全局配置。仅在 Bot 要求模型或思考深度时，Host 在 `session/new` 得到的真实空会话上读取 `configOptions`。`AgyRuntime.prepareWorker` 独占该会话的配置阶段，按以下顺序完成：
+
+1. 只认原生 `select` 的选项值或唯一完整名称，保留原生 selector ID。指定模型时等待该次 `session/set_config_option` 的 JSON-RPC 响应，核对当前连接、会话对象、代际、配置修订和返回的选择。通知不能替代响应；与通知冲突的旧响应不覆盖新状态。
+2. 只从模型确认后的新目录解析思考档。`highest` 是 Bot 侧语义请求，不是 ACP ID。仅对全部选项均可确定等级且有唯一最高有效档的原生词表取最大值；不按位置、数字后缀或默认值猜测。设置后重新验证模型和档位，防止第二条命令撤销第一条选择。
+3. 先持久登记工人，再次核对代际、修订和选择；异步提交围栏之后、发出 `session/prompt` 之前再检查一次。不把 `dispatchCommand` 的 `handled` 当作送达。`modelSelection` 表示选择，`currentTurnConfigurationSupported: false` 仍然成立。
+
+选项缺失、歧义、拒绝或未确认时保留未发送的任务，提供原因及有界目录。单次选项写等待 15 秒；超时只隔离该工人，不让通用 ACP 超时逻辑终止共享连接。迟到响应不放行任务，原 RPC 未结束不得重试。仅在同一代际、同一目录、仍为空的原会话可用 `retry_worker_configuration` 接续。连接或身份丢失须人工核对，禁止自动重建、盲发或按目录清理会话。普通 App 和没有配置要求的工人不走选项写入路径。

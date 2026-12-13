@@ -25,7 +25,7 @@ export async function loadPackageQaActivation(path, parseActivation) {
 
 export async function stageQaActivation(output, activation) {
   const target = join(output, "qa-activation.json");
-  // Repackaging this directory as a release must not retain a previous QA secret.
+  // Repackaging this directory as a release must not retain a previous activation secret.
   if (!activation) { await rm(target, { force: true }); return; }
   await writeFile(target, JSON.stringify(activation, null, 2) + "\n", { mode: 0o600 });
   await chmod(target, 0o600);

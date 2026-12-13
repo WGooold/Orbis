@@ -1,4 +1,5 @@
 import type { TaskContract } from "./bot-task-intent.js";
+import { workerSelection, type WorkerSelection } from "./bot-worker-selection.js";
 import type {
   AgentKind,
   BotCollabArtifact,
@@ -12,7 +13,7 @@ import type {
   BotCollabVerdict,
 } from "@orbis/protocol";
 
-export interface CollabNodeInput {
+export interface CollabNodeInput extends WorkerSelection {
   nodeId: string;
   title: string;
   role: BotCollabRole;
@@ -39,6 +40,7 @@ export interface CreateCollabGroupInput {
 }
 
 export interface PersistedCollabNodeMeta {
+  configuration?: WorkerSelection;
   prompt: string;
   sharedWorktree?: boolean;
 }
@@ -92,7 +94,7 @@ function normalizeNodeInput(n: CollabNodeInput) {
   };
 }
 
-function computeTopologicalLayersAndAncestors(
+export function computeTopologicalLayersAndAncestors(
   nodes: Array<{ nodeId: string; dependsOn: string[] }>,
 ): { layers: Map<string, number>; ancestors: Map<string, Set<string>> } {
   const byId = new Map<string, { nodeId: string; dependsOn: string[] }>();
@@ -333,8 +335,10 @@ export function createCollabGroup(input: CreateCollabGroupInput): PersistedColla
   const nodes: BotCollabNode[] = normalizedInputs.map((n) => {
     const sharesWorktree =
       Boolean(n.workspaceFrom) || (mode === "review_loop" && (n.role === "implementer" || n.role === "reviewer"));
+    const configuration = workerSelection(n);
     nodeMeta[n.nodeId] = {
       prompt: n.prompt,
+      ...(configuration ? { configuration } : {}),
       ...(sharesWorktree ? { sharedWorktree: true } : {}),
     };
     return {
@@ -454,9 +458,11 @@ export function addNodeToCollabGroup(
     updatedAt: now,
   };
 
+  const configuration = workerSelection(nodeInput);
   group.nodes.push(newNode);
   record.nodeMeta[newNode.nodeId] = {
     prompt: nodeInput.prompt,
+    ...(configuration ? { configuration } : {}),
     ...(workspaceFrom || (group.mode === "review_loop" && (newNode.role === "implementer" || newNode.role === "reviewer"))
       ? { sharedWorktree: true }
       : {}),
@@ -508,6 +514,7 @@ export function setCollabNodeAgent(
   if (group.status !== "draft" && node.status !== "queued") {
     throw new Error(`节点「${node.title}」已启动或已结束，无法原地切换模型`);
   }
+  if (node.agentKind !== agentKind && record.nodeMeta[nodeId]?.configuration) throw new Error("此节点绑定了原生配置，请明确重新指定 Agent 和配置");
   node.agentKind = agentKind;
   node.updatedAt = now;
   group.updatedAt = now;

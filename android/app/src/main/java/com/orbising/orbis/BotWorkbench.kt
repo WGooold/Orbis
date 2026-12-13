@@ -1,5 +1,22 @@
 package com.orbising.orbis
 
+internal sealed interface WorkbenchTarget {
+    data class Live(val runtime: RuntimeSummary) : WorkbenchTarget
+    data class Saved(val hostId: String, val sessionId: String) : WorkbenchTarget
+}
+
+// A runtime may have moved on to another session by the time the user taps the card.
+// Dispatch IDs, node IDs and working directories are never session locators.
+internal fun RemoteState.workbenchTarget(runtimeId: String?, sessionId: String?): WorkbenchTarget? {
+    val sid = sessionId?.takeIf { it.isNotBlank() }
+    val live = runtimeId?.takeIf { it.isNotBlank() }?.let(runtimes::get)
+    if (live != null && (sid == null || live.sessionId == sid || live.directorySessionId == sid)) {
+        return WorkbenchTarget.Live(live)
+    }
+    if (sid == null || hostId.isNullOrBlank() || !e2eReady) return null
+    return WorkbenchTarget.Saved(hostId, sid)
+}
+
 // createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
 internal fun botWorkbenchTime(createdAt: Long, watched: Boolean = false): String? {
     if (createdAt <= 0) return null
@@ -8,7 +25,8 @@ internal fun botWorkbenchTime(createdAt: Long, watched: Boolean = false): String
 
 // A delegated permission prompt remains actionable; only the personal alert is suppressed.
 internal fun BotDispatchItemUi.needsPersonalDecision(delegating: Boolean): Boolean =
-    status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+    status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval" &&
+        pendingAction.options.firstOrNull()?.id != "delegate_mcp_always")
 
 internal val HostBotSnapshotUi.workbench: BotWorkbench
     get() = BotWorkbench(items, collabGroups, allowApprovalDelegation)
@@ -84,4 +102,14 @@ internal class BotWorkbenchGroup(val group: BotCollabGroupUi, val members: List<
                 else -> emptyList()
             }
         }
+}
+
+// Projected dispatch nodes are not scheduler nodes. Resolve the current member, never a cwd or another round.
+internal val BotCollabNodeUi.isDispatchNode: Boolean get() = nodeId.startsWith("dispatch:")
+
+internal fun BotCollabNodeUi.originalItem(members: List<BotDispatchItemUi>): BotDispatchItemUi? {
+    if (status == "queued" || itemId.isNullOrBlank()) return null
+    return members.singleOrNull { it.id == itemId }?.takeIf {
+        !it.isWatched && it.agentKind == agentKind && (!it.sessionId.isNullOrBlank() || !it.runtimeId.isNullOrBlank())
+    }
 }

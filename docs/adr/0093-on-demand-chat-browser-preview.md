@@ -122,7 +122,7 @@ Web 阅读器是 App 按需创建的系统组件实例：iOS `WKWebView`、Andro
 
 **自动验证（2026-11-22）：** [预览交互测试](../../android/app/src/androidTest/java/com/orbising/orbis/ChatFilePreviewInteractionTest.kt)新增入场取色（SC131）：用旧实现构建的对照包在全屏入场 160 ms 时取到纯白（255，页面底色 230），[对照失败](../../.artifacts/file-preview-05/android-device-baseline/instrumentation.log)；候选包该用例与原生阅读器、渲染器共 6 项[通过](../../.artifacts/file-preview-05/android-device/instrumentation.log)。[iOS 模拟器构建](../../.artifacts/file-preview-05/ios-build-3/run.log)通过，未跑 iOS 设备测试。双击缩放与淡入的手感待用户验证。
 
-**FILE-PREVIEW-05 安装包（待用户验证）：** 基于 `2cd60dd1` 加本节改动的 ARM64 Release，`0.1.60`（61），签名与既有发布一致，可覆盖升级；第二版（`-r2`）把「用其他 App 打开」移到顶栏，[下载页与预览设备测试](../../.artifacts/file-preview-05/android-device-2/instrumentation.log) 5 项通过；[包与摘要](../../.artifacts/file-preview-05/deliverable/)，[构建记录](../../.artifacts/file-preview-05/android-release/)。未登记共享 QA。
+**FILE-PREVIEW-05 安装包（待用户验证）：** 基于 `2cd60dd1` 加本节改动的 ARM64 Release，`0.1.60`（61），签名与既有发布一致，可覆盖升级；第二版（`-r2`）把「用其他 App 打开」移到顶栏，[下载页与预览设备测试](../../.artifacts/file-preview-05/android-device-2/instrumentation.log) 5 项通过；[包与摘要](../../.artifacts/file-preview-05/deliverable/)，[构建记录](../../.artifacts/file-preview-05/android-release/)。
 
 ## FILE-PREVIEW-06：全屏网页的横滑归属
 
@@ -178,4 +178,4 @@ Web 阅读器是 App 按需创建的系统组件实例：iOS `WKWebView`、Andro
 - 第二轮（SC129、SC130 及遗留问题）：Host 单测覆盖重写文件后新旧卡片可预览、读取中被替换仍拒绝；[全仓 Node](../../.artifacts/file-preview-03/node-full-2.log) 2806 项通过，[全仓 lint](../../.artifacts/file-preview-03/lint-full.log) 无错误（修复基线 `host-state-facts.ts` 未使用变量）。[iOS 预览设备测试](../../.artifacts/file-preview-03/ios-device-6/tests.xcresult) 7 项、[Android](../../.artifacts/file-preview-03/android-device-6/instrumentation.log) 9 项通过，含下载页离线打开 HTML（摘要不符不渲染）。电脑文件选择器原先在当前位置文字和预填的路径输入框里重复显示同一路径，两端合并为一个路径框（右侧按钮未改动时刷新、改动后跳转、加载时显示进度），此前基线失败的 `D:\` 选择器用例随之通过。`ChatNativeSnapshotTests` 自 `0d9d4fd4` 起漏改回调签名而无法编译，已修复，现可编译运行：9 项通过，剩余 1 项为 ADR-0082 已记录的展开中间帧失败。
 - 设备测试首次运行发现并修复：WebKit 资源规则不支持正则 `|`，规则编译失败导致不渲染（[首次结果](../../.artifacts/file-preview-03/ios-device-first/tests.xcresult)）；Android Chromium 自行请求 `/favicon.ico`，每页多一次 Host 往返，改为本地 404（[首次结果](../../.artifacts/file-preview-03/android-device-first/instrumentation.log)）。另有两次 Android 运行因工具参数（默认包名、重复的 Gradle 参数）无效，保留在同目录。Android 构建复用本工作树已生成的 QUIC AAR（Go 工具链不可用；原生源码自 11-16 未变），[哈希记录](../../.artifacts/file-preview-03/quic/reuse.json)。
 
-**待用户验证：** 真机上打开真实 Agent 页面（含同目录 css／js／图片）的内嵌截图、全屏交互和返回；Relay 弱网下的进度与输入延迟；Office Quick Look 和 Android 外部阅读器；已发布手机包的互通矩阵。未部署、未登记候选轮次；纳入可发布的独立候选后登记共享 QA，由用户领取、安装并记录验收。
+**待用户验证：** 真机上打开真实 Agent 页面（含同目录 css／js／图片）的内嵌截图、全屏交互和返回；Relay 弱网下的进度与输入延迟；Office Quick Look 和 Android 外部阅读器；已发布手机包的互通矩阵。未部署。

@@ -129,7 +129,8 @@ struct BotDispatchItemUi: Equatable, Identifiable {
 
     // Delegation is a presentation hint only. Keep all approvals actionable on the board.
     func needsPersonalDecision(delegating: Bool) -> Bool {
-        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval")
+        status == "needs_you" && !(delegating && !isWatched && pendingAction?.kind == "approval" &&
+            pendingAction?.options.first?.id != "delegate_mcp_always")
     }
 }
 
@@ -231,6 +232,19 @@ struct BotCollabEdgeUi: Equatable, Identifiable {
     let active: Bool
 }
 
+extension BotCollabNodeUi {
+    // Snapshot projection only: no scheduler controls or placeholder sessions.
+    var isDispatchNode: Bool { nodeId.hasPrefix("dispatch:") }
+
+    func originalItem(in members: [BotDispatchItemUi]) -> BotDispatchItemUi? {
+        guard status != "queued", let itemId, !itemId.isEmpty else { return nil }
+        let matches = members.filter { $0.id == itemId }
+        guard matches.count == 1, let item = matches.first, !item.isWatched, item.agentKind == agentKind,
+              [item.runtimeId, item.sessionId].contains(where: { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+        return item
+    }
+}
+
 struct BotCollabGroupUi: Equatable, Identifiable {
     var id: String { groupId }
     let groupId: String
@@ -284,6 +298,25 @@ struct BotSummaryUi: Equatable, Identifiable {
 func botWorkbenchTime(_ createdAt: Int64, watched: Bool = false) -> String? {
     guard createdAt > 0 else { return nil }
     return L10n.tr(watched ? "开始跟踪于 {0}" : "创建于 {0}", sessionTimeTitle(createdAt, absoluteTime: true))
+}
+
+// The runtime may have been reassigned since the Bot snapshot was produced.
+// A dispatch, node or directory alone never identifies a session.
+enum WorkbenchTarget: Equatable {
+    case live(RuntimeSummary)
+    case saved(String)
+
+    static func resolve(runtimeId: String?, sessionId: String?, runtimes: [RuntimeSummary],
+                        secured: Bool, cached: Set<String>) -> Self? {
+        let sid = sessionId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        if let runtimeId, !runtimeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }),
+           sid == nil || runtime.sessionId == sid || runtime.directorySessionId == sid {
+            return .live(runtime)
+        }
+        guard let sid, secured || cached.contains(sid) else { return nil }
+        return .saved(sid)
+    }
 }
 
 /// A display-only partition. Never filter the snapshot used by the canvas or decision dock.
@@ -961,7 +994,7 @@ func pendingWinnerCandidates(_ group: BotCollabGroupUi) -> [BotCollabNodeUi] {
 
 func pendingEscalatedReviewer(_ group: BotCollabGroupUi) -> BotCollabNodeUi? {
     group.nodes.first {
-        $0.status == "needs_you" && ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false))
+        !$0.isDispatchNode && $0.status == "needs_you" && ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false))
     }
 }
 

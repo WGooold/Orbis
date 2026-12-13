@@ -46,7 +46,10 @@ export class AcpClient implements AcpConnection {
   onRequest: AcpConnection["onRequest"];
   onExit: AcpConnection["onExit"];
   readonly #child: ChildProcess;
-  readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout | undefined }>();
+  readonly #pending = new Map<number, {
+    resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout | undefined;
+    method: string; sessionId: unknown;
+  }>();
   #nextId = 0;
   #closed = false;
   #stopping: Promise<void> | undefined;
@@ -167,13 +170,31 @@ export class AcpClient implements AcpConnection {
         else if (request.method === "session/request_permission") request.respond({ outcome: { outcome: "cancelled" } });
         else if (request.method === "elicitation/create") request.respond({ action: "decline" });
         else request.reject("Unsupported ACP client method");
-      } else this.onNotification?.(frame.method, record(frame.params));
+      } else {
+        const params = record(frame.params);
+        // Replay is a stream. Only progress from the requested session renews its idle timeout.
+        if (frame.method === "session/update" && typeof params.sessionId === "string" && typeof record(params.update).sessionUpdate === "string") {
+          for (const pending of this.#pending.values()) {
+            if (pending.method === "session/load" && pending.sessionId === params.sessionId) pending.timer?.refresh();
+          }
+        }
+        this.onNotification?.(frame.method, params);
+      }
       return;
     }
     if (typeof frame.id !== "number") return;
     const pending = this.#pending.get(frame.id);
     if (!pending) return;
     this.#pending.delete(frame.id);
+    // A peer may acknowledge close without separately answering the outstanding prompt.
+    if (pending.method === "session/close" && typeof pending.sessionId === "string" && !frame.error && Object.hasOwn(frame, "result")) {
+      for (const [id, other] of this.#pending) {
+        if (other.method !== "session/prompt" || other.sessionId !== pending.sessionId) continue;
+        this.#pending.delete(id);
+        clearTimeout(other.timer);
+        other.reject(new AcpUnconfirmedError("ACP session closed"));
+      }
+    }
     clearTimeout(pending.timer);
     if (frame.error) {
       const code = record(frame.error).code;
@@ -188,17 +209,12 @@ export class AcpClient implements AcpConnection {
     const id = ++this.#nextId;
     return new Promise((resolve, reject) => {
       const timer = timeoutMs > 0 ? setTimeout(() => {
+        // A missing reply is local to this request, not evidence of a dead shared transport.
         this.#pending.delete(id);
         try { this.notify("$/cancel_request", { requestId: id }); } catch { /* Already disconnected. */ }
         reject(new AcpUnconfirmedError(`${this.label} ${method} 超时`));
-        // A timed-out mutation may already have taken effect. Disconnecting tears
-        // down all connection-owned agents, including unpublished late sessions.
-        if (method !== "session/list") {
-          this.#fail(`${this.label} ${method} 超时，连接已关闭；请重启 Host 后恢复会话`);
-          void this.stop().catch(() => this.#child.kill());
-        }
       }, timeoutMs) : undefined;
-      this.#pending.set(id, { resolve, reject, timer });
+      this.#pending.set(id, { resolve, reject, timer, method, sessionId: params.sessionId });
       try { this.#send({ jsonrpc: "2.0", id, method, params }); }
       catch (error) { clearTimeout(timer); this.#pending.delete(id); reject(error); }
     });

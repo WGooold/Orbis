@@ -285,7 +285,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     const auto qa = QaActivation::load(m_runtimeRoot, &qaError);
     if (!qa || !QaActivation::prepareDirectories(m_dataDir)) {
         m_state = "error";
-        setMessage(qa ? "无法创建测试环境目录" : qaError);
+        setMessage(qa ? "无法创建数据目录" : qaError);
         return;
     }
     m_qaRelay = qa->relayUrl;
@@ -1155,7 +1155,7 @@ void HostController::afterStoredActivation(std::function<void()> next) {
 void HostController::restoreActivation(const QString &relay, std::function<void()> done) {
     if (m_qaMode) {
         if (CredentialStore::normalizedRelay(relay) != CredentialStore::normalizedRelay(m_qaRelay)) {
-            setMessage("测试版中继由打包配置固定"); return;
+            setMessage("中继地址由打包配置固定"); return;
         }
         done(); emit changed(); return;
     }
@@ -1188,7 +1188,7 @@ void HostController::invalidateActivation() {
     if (m_qaMode) {
         m_credential.clear(); setPairing({});
         m_state = "error";
-        setMessage("测试环境激活凭证不匹配，请使用同一套测试包");
+        setMessage("激活凭证不匹配");
         emit changed(); return;
     }
     const QJsonObject recovery{{"email", m_email}, {"hostId", m_hostId}, {"relayUrl", relayUrl()}};
@@ -2556,7 +2556,7 @@ void HostController::openAgentTui(const QString &kind) {
 }
 void HostController::setAutoStart(bool enabled) {
     if (m_qaMode) {
-        if (enabled) setMessage("测试版由 QA 启动");
+        if (enabled) setMessage("当前版本不支持登录时自动启动");
         return;
     }
     if (enabled == autoStart()) return;
@@ -2581,7 +2581,7 @@ void HostController::saveSettings(const QString &relay, bool startup, bool codex
     const auto normalized = CredentialStore::normalizedRelay(relay);
     if (!validRelay(normalized)) { setMessage("中继地址必须使用 wss://；本机测试可使用 ws://127.0.0.1"); return; }
     if (m_qaMode && normalized != CredentialStore::normalizedRelay(m_qaRelay)) {
-        setMessage("测试版中继由打包配置固定"); return;
+        setMessage("中继地址由打包配置固定"); return;
     }
     if (!dshUrl.trimmed().isEmpty()) {
         const QUrl web(dshUrl.trimmed());
@@ -2734,7 +2734,7 @@ void HostController::checkUpdatesIfStale() {
 }
 void HostController::checkUpdatesInternal(bool announce) {
     if (m_qaMode) {
-        if (announce) setMessage("测试版通过 QA 更新");
+        if (announce) setMessage("当前版本不支持检查更新");
         return;
     }
     if (m_updateCheckPending && !announce) return;

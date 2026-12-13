@@ -363,13 +363,13 @@ private slots:
 
         QVERIFY(QMetaObject::invokeMethod(createPopup, "addDirs",
                                           Q_ARG(QVariant, QVariant::fromValue(QStringList{projRelayDir, projRelayWebDir, projRelayInfraDir}))));
-        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
+        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 (3)"));
         QCOMPARE(newBotNameField->property("text").toString(), QFileInfo(projRelayDir).fileName());
 
         auto *removeSecondCreateDirBtn = findVisualItem(createPopupContent, "createRemoveDirBtn_1");
         QVERIFY(removeSecondCreateDirBtn);
         QVERIFY(QMetaObject::invokeMethod(removeSecondCreateDirBtn, "clicked"));
-        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 · 2"));
+        QCOMPARE(createCountBadge->property("text").toString(), QStringLiteral("负责目录 (2)"));
 
         newBotNameField->setProperty("text", QStringLiteral("Relay 运维"));
         QVERIFY(confirmCreateBotBtn->isEnabled());
@@ -387,7 +387,7 @@ private slots:
         QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
         auto *settingsCountBadge = findVisualItem(settingsPopupContent, "settingsDirCountBadge");
         QVERIFY(settingsCountBadge);
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 2"));
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 (2)"));
 
         {
             const int revBeforeAddDir = controller.hostBot().value("revision", -1).toInt();
@@ -400,7 +400,7 @@ private slots:
             controller.saveBot({{"decisionMode", mode}});
             QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("decisionMode").toString() == mode && !controller.busy(), 10000);
         }
-        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 · 3"));
+        QCOMPARE(settingsCountBadge->property("text").toString(), QStringLiteral("负责目录 (3)"));
         QTRY_VERIFY(findVisualItem(botPane, "botProjectDirChip_2") != nullptr);
 
         {
@@ -679,6 +679,75 @@ private slots:
             controller.receiveLine(QJsonObject{{"event", "hostBot"}, {"snapshot", liveSnap}});
         };
         const auto find = [botPane](const QString &name) { return findVisualItem(botPane, name); };
+        // The native interaction, not a generic dock action, owns the choices.
+        auto native = task("worker", "needs_you");
+        native.insert("pendingAction", QJsonObject{{"kind", "approval"}, {"requestId", "act-test"},
+            {"prompt", "请进入子会话核对原始请求和权限范围后再决定。"}, {"options", QJsonArray{}}});
+        inject({}, {native});
+        QTRY_VERIFY(decisionDock->isVisible() && !find("dockRejectBtn")->isVisible() && !find("dockApproveBtn")->isVisible());
+        // Scoped persistence is an explicit selection, never a generic approve/reject pair.
+        native.insert("pendingAction", QJsonObject{{"kind", "approval"}, {"requestId", "act-apps"},
+            {"prompt", "连接器 app_test · 工具 example，跨会话"}, {"options", QJsonArray{QJsonObject{
+                {"id", "delegate_mcp_always"}, {"label", "委托 Bot 判断始终允许"}, {"tone", "primary"}}}}});
+        inject({}, {native});
+        QTRY_VERIFY(find("dockApproveBtn")->isVisible() && !find("dockRejectBtn")->isVisible());
+        QCOMPARE(find("dockApproveBtn")->property("text").toString(), QString("委托 Bot 判断始终允许"));
+
+        // BOT-TOPOLOGY-01: queued placeholders cannot preview the wrong worker.
+        const auto single = task("impl", "running");
+        inject({}, {single});
+        QTRY_VERIFY(find("botItem_impl"));
+        auto parent = write;
+        parent.insert("nodeId", "dispatch:impl");
+        auto child = review;
+        child.insert("nodeId", "dispatch:review");
+        child.insert("layer", 1);
+        child.insert("agentKind", "codex");
+        child.insert("dependsOn", QJsonArray{"dispatch:impl"});
+        child.insert("status", "queued");
+        child.insert("itemId", QJsonValue::Null);
+        QJsonObject dynamic{{"groupId", "dispatch:impl"}, {"title", "Implementation"}, {"mode", "graph"},
+                            {"status", "running"}, {"nodes", QJsonArray{parent, child}},
+                            {"edges", QJsonArray{QJsonObject{{"fromNodeId", "dispatch:impl"}, {"toNodeId", "dispatch:review"}, {"kind", "depends_on"}}}}};
+        inject({dynamic}, {single});
+        QTRY_VERIFY(find("openCollabCanvasBtn_dispatch:impl") && !find("botItem_impl"));
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("1 个协作组"));
+        QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_dispatch:impl"), "clicked"));
+        auto *dynamicCanvas = botPane->findChild<QObject *>("orbisBotCollabCanvasModal");
+        QVERIFY(dynamicCanvas);
+        QTRY_VERIFY(dynamicCanvas->property("opened").toBool());
+        auto *origin = dynamicCanvas->findChild<QQuickItem *>("botCanvasOrigin");
+        QVERIFY(origin);
+        dynamicCanvas->setProperty("selectedNodeId", "dispatch:review");
+        QTRY_VERIFY(!origin->isEnabled());
+        child.insert("status", "running");
+        child.insert("itemId", "review");
+        dynamic.insert("nodes", QJsonArray{parent, child});
+        inject({dynamic}, {task("review", "running"), task("impl", "completed")});
+        QTRY_VERIFY(origin->isEnabled());
+        QTRY_COMPARE(dynamicCanvas->property("selectedNodeId").toString(), QString("dispatch:review"));
+        if (!shotDir.isEmpty()) {
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(shotDir + "/incremental-topology.png"));
+        }
+        for (const auto &id : {QString("review"), QString("impl")}) {
+            if (id == "impl") {
+                QTRY_VERIFY(!dynamicCanvas->property("visible").toBool());
+                QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_dispatch:impl"), "clicked"));
+                QTRY_VERIFY(dynamicCanvas->property("opened").toBool());
+                dynamicCanvas->setProperty("selectedNodeId", "dispatch:impl");
+            }
+            QTRY_VERIFY(origin->isEnabled());
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, origin->mapToScene(QPointF(6, origin->height() / 2)).toPoint());
+            auto *original = botPane->findChild<QObject *>("botItemPreview");
+            QVERIFY(original);
+            QTRY_VERIFY(original->property("opened").toBool());
+            QCOMPARE(original->property("sessionId").toString(), "session-" + id);
+            QVERIFY(QMetaObject::invokeMethod(original, "close"));
+            QTRY_VERIFY(!original->property("visible").toBool());
+            // A refreshed snapshot must not leave an empty modal intercepting the workbench.
+            QTRY_VERIFY(!dynamicCanvas->property("visible").toBool() && botPane->property("activeCollabGroupId").toString().isEmpty());
+        }
         // A request for an existing worker receipt is a selection, never permission to approve/reject.
         auto missing = task("worker", "needs_you");
         missing.insert("pendingAction", QJsonObject{{"kind", "select"}, {"requestId", "receipt-1"},
@@ -725,18 +794,37 @@ private slots:
         QCOMPARE(find("botGroupTime_loop")->property("text").toString(), createdLabel);
         QVERIFY(find("botMembers_loop"));
         QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
-        QTRY_VERIFY(find("botItem_impl") && find("stopBotItem_review") && find("botOrigin_review"));
+        QTRY_VERIFY(find("botItem_impl") && find("stopBotItem_review") && find("botItemHit_review"));
         QVERIFY(find("botItemTime_impl") && find("botItemTime_review"));
         QCOMPARE(find("botItemTime_impl")->property("text").toString(), createdLabel);
         QCOMPARE(find("botItemTime_review")->property("text").toString(), createdLabel);
         QCOMPARE(controller.hostBot().value("items").toList().size(), 2);
         inject({loop}, workers);
-        QTRY_VERIFY(find("botItem_impl") && find("botOrigin_review"));
-        QVERIFY(QMetaObject::invokeMethod(find("botOrigin_review"), "clicked"));
+        QTRY_VERIFY(find("botItem_impl") && find("botItemHit_review"));
+        // BOT-CARD-01: the full member surface, including its padding, is the preview action.
+        QVERIFY(!find("botOrigin_review"));
+        auto *hit = find("botItemHit_review");
+        QVERIFY(hit->isEnabled());
+        QTRY_COMPARE(hit->width(), find("botItem_review")->width());
+        QCOMPARE(hit->height(), find("botItem_review")->height());
+        // Make the expanded member visible even on the small offscreen test window.
+        window->resize(1180, 1500);
+        QTRY_VERIFY(hit->height() > 0 && hit->mapToScene(hit->boundingRect().center()).y() < window->height());
+        QTest::qWait(120);
+        const auto paddingPoint = hit->mapToScene(QPointF(6, hit->height() / 2)).toPoint();
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/workbench-members-dark.png"));
+        }
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, paddingPoint);
+        QVERIFY(hit->property("down").toBool());
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, paddingPoint);
         auto *preview = botPane->findChild<QObject *>("botItemPreview");
         QVERIFY(preview);
         QTRY_VERIFY(preview->property("opened").toBool() && !controller.activityKinds().contains("botPreview"));
+        QCOMPARE(preview->property("sessionId").toString(), QString("session-review"));
         const auto generation = preview->property("generation").toInt();
+        emit controller.botItemPreviewReady(generation, "review", {{"sessionId", "other"}, {"diff", "+wrong"}});
+        QVERIFY(!preview->property("content").toString().contains("+wrong"));
         const QVariantMap output{{"sessionId", "session-review"}, {"diff", "+only-review"},
             {"messages", QVariantList{QVariantMap{{"role", "assistant"}, {"text", "Review approved"}}}}};
         emit controller.botItemPreviewReady(generation - 1, "review", output);
@@ -744,7 +832,14 @@ private slots:
         emit controller.botItemPreviewReady(generation, "review", output);
         QVERIFY(preview->property("content").toString().contains("+only-review"));
         QVERIFY(preview->property("content").toString().contains("Review approved"));
+        QTest::qWait(120);
+        if (!shotDir.isEmpty()) {
+            window->resize(1180, 860);
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-05-item-preview-dark.png"));
+        }
         QVERIFY(QMetaObject::invokeMethod(preview, "close"));
+        window->resize(1180, 860);
         QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
         botPane->setProperty("taskFilter", "done");
         QTRY_VERIFY(!find("botCollabGroup_loop") && !find("botItem_impl"));
@@ -756,7 +851,9 @@ private slots:
         mixed.append(watch);
         mixed.append(task("solo", "running"));
         mixed.append(task("old", "failed", "loop"));
-        mixed.append(task("orphan", "failed", "truncated"));
+        auto orphan = task("orphan", "failed", "truncated");
+        orphan.remove("sessionId");
+        mixed.append(orphan);
         mixed.append(task("a", "needs_you", "graph"));
         mixed.append(task("b", "needs_you", "graph"));
         const QJsonObject graph{{"groupId", "graph"}, {"title", "same"}, {"mode", "graph"}, {"status", "needs_you"}};
@@ -765,13 +862,14 @@ private slots:
         inject({loop, graph, draft, race, graph}, mixed);
         QTRY_VERIFY(!find("botCollabGroup_race") && find("botItem_orphan"));
         QVERIFY(find("botItemTime_orphan") && !find("botItemTime_orphan")->isVisible());
+        QVERIFY(find("botItemHit_orphan") && !find("botItemHit_orphan")->isEnabled());
         QVERIFY(!find("botGroupTime_race"));
         QVERIFY(!find("botCollabGroup_graph") && !find("botItem_old") && !find("botItem_watch"));
         QVERIFY(!find("botWorkbenchEmpty")->isVisible() && decisionDock->isVisible());
         QCOMPARE(botPane->property("runningCount").toInt(), 3);
         QCOMPARE(botPane->property("needsYouCount").toInt(), 2);
         QCOMPARE(botPane->property("completedCount").toInt(), 1);
-        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("3 个协作组 · 2 项任务 · 1 项跟踪"));
+        QCOMPARE(botPane->property("workbenchSummary").toString(), QString("3 个协作组  2 项任务  1 项跟踪"));
         botPane->setProperty("taskFilter", "active");
         QTRY_VERIFY(find("botCollabGroup_graph") && find("startCollabGroup_draft") && find("botCollabGroup_loop"));
         QVERIFY(find("botItem_solo") && find("botItem_watch") && !find("botItem_orphan"));
@@ -801,6 +899,10 @@ private slots:
         QVERIFY(!canvas->findChild<QObject *>("botPickWinner"));
         QVERIFY(!canvas->findChild<QObject *>("botOverrideReview"));
         QVERIFY(!find("settleBotItem_impl"));
+        QTest::qWait(120);
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-06-collab-canvas-dark.png"));
+        }
         // A remote cancellation must close an already-open canvas, even from an older Host
         // that still sends stale node, question and previous-round rows.
         pendingGraph.insert("status", "cancelled");
@@ -847,8 +949,8 @@ private slots:
         };
         QTRY_VERIFY(rowsFit());
         QCOMPARE(find("settledTitle_recent")->property("text").toString(), title);
-        QCOMPARE(find("settledMeta_recent")->property("text").toString(), QString("已合并 · 2024-02-03 09:08"));
-        QCOMPARE(find("settledMeta_note")->property("text").toString(), QString("调研结论 · 2024-02-03 09:07"));
+        QCOMPARE(find("settledMeta_recent")->property("text").toString(), QString("已合并  2024-02-03 09:08"));
+        QCOMPARE(find("settledMeta_note")->property("text").toString(), QString("调研结论  2024-02-03 09:07"));
         QCOMPARE(find("settledMeta_empty")->property("text").toString(), QString("已结项"));
         QVERIFY(!find("settledSummary_empty")->isVisible());
         auto *summaryLabel = find("settledSummary_recent");
@@ -866,6 +968,103 @@ private slots:
         QVERIFY(!find("settledDetails_note")->isVisible());
         QVERIFY(QMetaObject::invokeMethod(find("settledToggle_recent"), "clicked"));
         QTRY_VERIFY(find("settledRow_recent")->height() == collapsedHeight && rowsFit());
+
+        // Multi-task desktop layout verification across wide (1440x920), narrow (1020x740), and Sage themes
+        if (!shotDir.isEmpty()) {
+            const QJsonObject richWrite{
+                {"nodeId", "n-impl"}, {"itemId", "rich-impl"}, {"title", "重构工作台双栏布局与状态条"},
+                {"role", "implementer"}, {"agentKind", "codex"}, {"status", "completed"},
+                {"summary", "完成响应式双栏工作台、决策区与迷你拓扑条实现"}
+            };
+            const QJsonObject richReview{
+                {"nodeId", "n-rev"}, {"itemId", "rich-rev"}, {"title", "核查深浅色阴影与焦点环对比度"},
+                {"role", "reviewer"}, {"agentKind", "claude"}, {"status", "running"},
+                {"dependsOn", QJsonArray{"n-impl"}}, {"reworkTarget", "n-impl"},
+                {"summary", "正在逐项核对 Mist / Sage 四套主题与无障碍读屏标签"}
+            };
+            const QJsonObject richVerify{
+                {"nodeId", "n-ver"}, {"itemId", "rich-ver"}, {"title", "补齐桌面与移动端自动化回归"},
+                {"role", "verifier"}, {"agentKind", "codex"}, {"status", "queued"},
+                {"dependsOn", QJsonArray{"n-rev"}}
+            };
+            const QJsonObject richGroup{
+                {"groupId", "grp-redesign"}, {"title", "Orbis Bot 全端体验改版与多端一致性审查"},
+                {"mode", "review_loop"}, {"status", "running"}, {"currentRound", 2},
+                {"createdAt", created}, {"updatedAt", created + 1800000},
+                {"nodes", QJsonArray{richWrite, richReview, richVerify}},
+                {"sharedArtifacts", QJsonArray{
+                    QJsonObject{{"title", "桌面双栏验收快照"}, {"kind", "report"}, {"summary", "宽屏 1440px 与窄窗 1020px 布局零截断"}},
+                    QJsonObject{{"title", "变更清单"}, {"kind", "diff"}, {"summary", "Main.qml, OrbisBotPane.qml, OrbisBotCollabCanvas.qml"}}
+                }}
+            };
+            QJsonObject richImplItem = task("rich-impl", "completed", "grp-redesign");
+            richImplItem.insert("title", "重构工作台双栏布局与状态条");
+            richImplItem.insert("agentKind", "codex");
+            richImplItem.insert("summary", "完成桌面双栏与无边框层级卡片重组");
+            QJsonObject richRevItem = task("rich-rev", "running", "grp-redesign");
+            richRevItem.insert("title", "核查深浅色阴影与焦点环对比度");
+            richRevItem.insert("agentKind", "claude");
+            richRevItem.insert("summary", "正在校验 4 套主题色彩规范与大字号回流");
+            QJsonObject richSolo = task("rich-solo", "needs_you");
+            richSolo.insert("title", "清理过期的离线缓存索引并释放磁盘空间");
+            richSolo.insert("agentKind", "agy");
+            richSolo.insert("summary", "预计回收 1.4 GB 临时构建缓存，需要你确认执行命令");
+            richSolo.insert("pendingAction", QJsonObject{
+                {"kind", "approval"}, {"requestId", "req-clean"},
+                {"prompt", "是否允许清理 packages/host/.cache 下的旧索引文件？"},
+                {"commandPreview", "rm -rf packages/host/.cache/stale-index-2026"}
+            });
+            QJsonObject richWatch = task("rich-watch", "running");
+            richWatch.insert("origin", "watched");
+            richWatch.insert("title", "跟踪：移动端本地化词条增量同步脚本");
+            richWatch.insert("agentKind", "claude");
+            richWatch.insert("summary", "正在比对 iOS Localizable.xcstrings 与 Android strings.xml");
+
+            liveSnap.insert("settledRecords", QJsonArray{
+                QJsonObject{{"id", "s-1"}, {"title", "工作台卡片点击区域与凸起样式统一"}, {"summary", "三端任务卡整卡含留白点击均可定位原会话，已保留嵌套按钮独立交互。"}, {"settledAt", created + 900000},
+                    {"delivery", QJsonObject{{"target", "main"}, {"commit", "e31199c"}, {"checks", "Qt/Swift/Android 单测通过"}, {"review", "已复核"}}}},
+                QJsonObject{{"id", "s-2"}, {"title", "梳理动态拓扑 DAG 与协作画布兼容性"}, {"summary", "确认 graph / dag / review_loop / race 节点结构完全兼容。"}, {"settledAt", created + 300000},
+                    {"finding", QJsonObject{{"base", "72129e6"}, {"source", "packages/windows-host/src/qml/OrbisBotCollabCanvas.qml"}}}}
+            });
+            liveSnap.insert("externalSessions", QJsonArray{
+                QJsonObject{{"agentKind", "codex"}, {"sessionId", "ext-codex-1"}, {"title", "修复 Relay 重连退避抖动"}, {"cwd", "/Volumes/WD1TB/Orbis/orbis"}, {"watched", false}},
+                QJsonObject{{"agentKind", "claude"}, {"sessionId", "ext-claude-2"}, {"title", "分析桌面端离屏渲染性能"}, {"cwd", "/Volumes/WD1TB/Orbis/orbis/packages/windows-host"}, {"watched", false}}
+            });
+
+            botPane->setProperty("taskFilter", "all");
+            inject({richGroup}, {richImplItem, richRevItem, richSolo, richWatch});
+
+            window->resize(1440, 920);
+            prefs->setProperty("material", "mist");
+            prefs->setProperty("mode", "light");
+            QTest::qWait(180);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-07-workbench-wide-light.png"));
+
+            prefs->setProperty("mode", "dark");
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-08-workbench-wide-dark.png"));
+
+            prefs->setProperty("material", "sage");
+            prefs->setProperty("mode", "light");
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-09-workbench-wide-sage.png"));
+
+            // Open rich collab canvas in wide light mode & verify open-item handoff
+            prefs->setProperty("material", "mist");
+            prefs->setProperty("mode", "light");
+            QTRY_VERIFY(find("openCollabCanvasBtn_grp-redesign"));
+            QVERIFY(QMetaObject::invokeMethod(find("openCollabCanvasBtn_grp-redesign"), "clicked"));
+            QTRY_VERIFY(canvas->property("opened").toBool());
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-10-collab-canvas-light.png"));
+            QVERIFY(QMetaObject::invokeMethod(canvas, "close"));
+            QTRY_VERIFY(!canvas->property("visible").toBool());
+
+            // Narrow desktop window (1020x760) single-lane graceful collapse
+            window->resize(1020, 760);
+            QTest::qWait(150);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-11-workbench-narrow-light.png"));
+        }
 
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();

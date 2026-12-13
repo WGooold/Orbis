@@ -119,6 +119,7 @@ it("waits for idle, independently reviews actual content, settles once, safely r
   const snapshot = HostBotSnapshotSchema.parse(await f.manager.read());
   expect(review).toContain("+ok");
   expect(review).not.toContain("forged");
+  expect(review).toContain("not-run");
   expect(snapshot.settledRecords, JSON.stringify(snapshot.items)).toHaveLength(1);
   expect(snapshot.settledRecords?.[0]).toMatchObject({ worktreeCleaned: true, delivery: { base: f.start, head, commit: head } });
   expect(snapshot.settledRecords?.[0]?.summary).toContain("未推送或部署");
@@ -127,6 +128,36 @@ it("waits for idle, independently reviews actual content, settles once, safely r
   expect(await git(snapshot.items[0]!.cwd, "rev-parse", "HEAD")).toBe(head);
   expect(await stat(item.cwd).catch(() => null)).toBeNull();
   expect((await f.done(item)).ok).toBe(false);
+});
+
+// A worker report binds the submitted head; it cannot clear a real tool request or verify itself.
+it.each(["succeeded", "failed"])("keeps a managed tool wait across a %s report until resolution", async outcome => {
+  const f = await fixture("full");
+  const item = await f.dispatch();
+  const head = await change(item.cwd);
+  const runtimeId = item.runtimeId!;
+  const requests = [{ runtimeId, sessionId: item.sessionId, agentKind: item.agentKind, requestId: "native",
+    extensionId: "codex", kind: "questionnaire" as const, title: "tool" }];
+  f.cb.listApprovals = async () => requests;
+  await f.manager.observeRuntimeUpdate({ runtimeId, reconcileApprovals: true });
+  const action = (await f.manager.read()).items[0]!.pendingAction;
+  expect(action?.kind).toBe("approval");
+  const report = await f.manager.handleLoopbackRpc({ action: "worker-done", flags: {
+    item: item.id, token: f.token(item), outcome, summary: "report" } });
+  expect(report.ok).toBe(true);
+  await f.idle(item);
+  expect((await f.manager.read()).items[0]!.pendingAction).toEqual(action);
+  expect((await f.manager.read()).settledRecords).toEqual([]);
+  expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+  f.faux.setResponses([verdict()]);
+  requests.length = 0;
+  await f.manager.observeRuntimeUpdate({ runtimeId, reconcileApprovals: true, resolvedId: "native" });
+  if (outcome === "failed") {
+    expect((await f.manager.read()).items[0]!.pendingAction?.requestId).toMatch(/^delivery-/);
+    expect(await git(f.repo, "rev-parse", "HEAD")).toBe(f.start);
+    return;
+  }
+  expect((await f.manager.read()).settledRecords).toMatchObject([{ delivery: { head } }]);
 });
 
 // Receiving idle first must not reject a late authenticated report, or bypass independent verification.
@@ -558,6 +589,89 @@ async function writeReview(f: Fixture, mode = "review_loop") {
   expect(snapshot.items).toHaveLength(1);
   return snapshot.items[0]!;
 }
+
+// The DAG must not consume a node outcome or start another worker on interruption.
+it.each(["continue", "cancel", "fail"])("retains a graph edge across intervention until %s", async action => {
+  const f = await fixture("manual");
+  const a = await writeReview(f, "graph");
+  const target = { runtimeId: a.runtimeId!, sessionId: a.sessionId! };
+  const first = { ...target, turnId: "first" };
+  const update = f.manager.observeRuntimeUpdate.bind(f.manager);
+  await update({ ...first, status: "running", turnStarted: true });
+  f.statuses.set(target.runtimeId, "idle");
+  await update({ ...first, turnCancelled: true });
+  await update({ ...target, status: "idle" });
+  await update({ ...first, turnCompleted: true, status: "idle", lastAssistantSummary: "partial" });
+  const paused = await f.manager.read();
+  expect(paused.items).toMatchObject([{ id: a.id, status: "needs_you", round: a.round, pendingAction: null }]);
+  expect(paused.collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["running", "queued"]);
+  expect(f.launches).toHaveLength(1);
+  if (action === "cancel") {
+    const result = await f.manager.handleControl({ action: "stop_collab_group", groupId: a.pipelineGroupId! });
+    expect(result.status).toBe("applied");
+    await update({ ...first, turnCancelled: true });
+    expect((await f.done(a)).ok).toBe(false);
+    expect((await f.manager.read()).collabGroups).toEqual([]);
+    expect(f.launches).toHaveLength(1);
+    return;
+  }
+  const next = { ...target, turnId: "guided" };
+  f.statuses.set(target.runtimeId, "running");
+  await update({ ...next, status: "running", turnStarted: true });
+  await update({ ...first, turnCancelled: true });
+  await update({ ...first, status: "error", turnCompleted: true });
+  expect((await f.manager.read()).items).toMatchObject([{ id: a.id, status: "running", round: a.round }]);
+  if (action === "fail") {
+    await update({ ...next, status: "error", turnCompleted: true });
+    expect((await f.manager.read()).collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["failed", "skipped"]);
+    expect(f.launches).toHaveLength(1);
+    return;
+  }
+  await f.done(a);
+  await f.done(a);
+  expect((await f.manager.read()).collabGroups?.[0]?.nodes.map(n => n.status)).toEqual(["completed", "running"]);
+  expect(f.launches).toHaveLength(2);
+});
+
+// A managed writer's original grant and authenticated report remain necessary;
+// neither a native idle nor the interrupted turn's text is a review handoff.
+it("keeps the working grant through an interrupted writer turn and gates review on a valid report", async () => {
+  const f = await fixture();
+  const writer = await writeReview(f);
+  const token = f.token(writer);
+  const runtimeId = writer.runtimeId!;
+  const first = { runtimeId, turnId: "first" };
+  await f.manager.observeRuntimeUpdate({ ...first, status: "running", turnStarted: true });
+  f.statuses.set(runtimeId, "idle");
+  await f.manager.observeRuntimeUpdate({ ...first, turnCancelled: true });
+  await f.manager.observeRuntimeUpdate({ runtimeId, status: "idle" });
+  expect((await f.manager.read()).items).toMatchObject([{ id: writer.id, status: "needs_you", pendingAction: null }]);
+  f.statuses.set(runtimeId, "running");
+  await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...first, turnCompleted: true, status: "error" });
+  await change(writer.cwd);
+  f.statuses.set(runtimeId, "idle");
+  await f.manager.observeRuntimeUpdate({ runtimeId, turnId: "guided", status: "idle", turnCompleted: true, lastAssistantSummary: "done" });
+  expect((await f.done(writer, "invalid")).ok).toBe(false);
+  expect(f.launches).toHaveLength(1);
+  expect(f.token(writer)).toBe(token);
+  expect((await f.done(writer, token)).ok).toBe(true);
+  expect(f.launches).toHaveLength(2);
+  expect(f.launches[1]?.configuration?.permissions?.sandbox).toBe("readOnly");
+
+  // The reviewer uses another session and grant even though the worktree is shared.
+  const peer = (await f.manager.read()).items.find(item => item.id !== writer.id)!;
+  const review = { runtimeId: peer.runtimeId!, sessionId: peer.sessionId!, turnId: "review" };
+  await f.manager.observeRuntimeUpdate({ ...review, status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...review, turnCancelled: true });
+  expect((await f.manager.read()).items.find(item => item.id === peer.id)?.status).toBe("needs_you");
+  await f.manager.observeRuntimeUpdate({ ...review, turnId: "again", status: "running", turnStarted: true });
+  await f.manager.observeRuntimeUpdate({ ...review, turnCompleted: true, status: "error" });
+  expect((await f.done(peer, token)).ok).toBe(false);
+  expect((await f.done(peer)).ok).toBe(true);
+  expect(f.launches).toHaveLength(2);
+});
+
 async function reviewItem(f: Fixture, writer: BotDispatchItem) {
   expect((await f.done(writer)).ok).toBe(true);
   await Promise.all([f.idle(writer), f.idle(writer)]);
@@ -588,6 +702,89 @@ async function project(f: Fixture, test = regression) {
 }
 const fix = "export const title = (s: string) => s.trim();";
 
+it("shows the independent reviewer the baseline result on the exact squash of the peer-reviewed tree", async () => {
+  const f = await fixture("full");
+  const base = await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'CYAN9\\n'; }`);
+  const writer = await writeReview(f);
+  await change(writer.cwd, "note.txt", "CYAN");
+  const head = await change(writer.cwd, "note.txt", "CYAN9");
+  const peer = await reviewItem(f, writer);
+  let input: unknown;
+  f.faux.setResponses([ctx => {
+    const message = ctx.messages.find(m => m.role === "user");
+    if (typeof message?.content === "string") input = JSON.parse(message.content);
+    return verdict();
+  }]);
+  await f.done(peer, f.token(peer), "核对修正后的提交");
+  await f.idle(peer);
+  const commit = await git(f.repo, "rev-parse", "main");
+  const tree = await git(f.repo, "rev-parse", `${head}^{tree}`);
+  expect(commit).not.toBe(head);
+  expect(await git(f.repo, "rev-parse", "main^{tree}")).toBe(tree);
+  expect(input).toMatchObject({
+    binding: `${base}:${head}:${tree}`, peerReview: { head, verdict: "approve" },
+    integration: { start: base, head, headTree: tree, method: "squash" },
+    verification: { base, commit, tree, diffCheck: "passed", test: { kind: "verify.js", result: "passed", returned: true, emptyInput: "not-true" } },
+  });
+  expect((await f.manager.read()).settledRecords).toHaveLength(1);
+});
+
+it.each(["missing", "failed", "wrong-base", "same-tree-wrong-commit", "wrong-tree", "wrong-review", "no-control", "static-only", "wrong-runner"])(
+  "pauses before publishing a same-tree squash if evidence is %s", async fault => {
+    const f = await fixture("full");
+    const base = await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'ok\\n'; }`);
+    const writer = await writeReview(f);
+    await change(writer.cwd, "note.txt", "first");
+    const head = await change(writer.cwd, "note.txt");
+    const peer = await reviewItem(f, writer);
+    const original = delivery.publish;
+    const publish = vi.spyOn(delivery, "publish").mockImplementationOnce(async (d, c, guard) => {
+      const evidence = c.verification;
+      if (fault === "missing") Reflect.deleteProperty(c, "verification");
+      if (fault === "failed" && evidence) Object.assign(evidence.test, { result: "failed" });
+      if (fault === "no-control") Reflect.deleteProperty(evidence.test, "emptyInput");
+      if (fault === "wrong-runner") evidence.test = { kind: "Vitest", result: "passed", summary: c.checks };
+      if (fault === "static-only") evidence.test = { kind: "documents", result: "not-run" };
+      if (fault === "wrong-base" && evidence) evidence.base = f.start;
+      if (fault === "same-tree-wrong-commit" && evidence) evidence.commit = head;
+      if (fault === "wrong-tree" && evidence) evidence.tree = await git(f.repo, "rev-parse", "main^{tree}");
+      if (fault === "wrong-review") d.pair!.review!.head = base;
+      await original(d, c, guard);
+    });
+    f.faux.setResponses([verdict()]);
+    await f.done(peer);
+    await f.idle(peer);
+    expect(publish).toHaveBeenCalledOnce();
+    const candidate = publish.mock.calls[0]![1];
+    expect(candidate.commit).not.toBe(head);
+    expect(await git(f.repo, "rev-parse", `${candidate.commit}^{tree}`)).toBe(await git(f.repo, "rev-parse", `${head}^{tree}`));
+    const snapshot = await f.manager.read();
+    expect(snapshot.items.find(i => i.id === writer.id)).toMatchObject({ status: "needs_you" });
+    expect(snapshot.settledRecords).toEqual([]);
+    expect(await git(f.repo, "rev-parse", "main")).toBe(base);
+    expect(await git(writer.cwd, "rev-parse", "HEAD")).toBe(head);
+  });
+
+it("does not archive if the real rerun disagrees with the recorded empty-input control", async () => {
+  const f = await fixture("full");
+  await change(f.repo, ".orbis/verify.js", `function verify(files) { return files['note.txt'] === 'ok\\n'; }`);
+  const item = await f.dispatch();
+  const head = await change(item.cwd, "note.txt");
+  const original = delivery.verifyPublished;
+  vi.spyOn(delivery, "verifyPublished").mockImplementationOnce(async (d, c) => {
+    if (c.verification.test.kind === "verify.js") c.verification.test.emptyInput = "threw";
+    await original(d, c);
+  });
+  f.faux.setResponses([verdict()]);
+  await f.done(item);
+  await f.idle(item);
+  expect(await git(f.repo, "rev-parse", "main")).toBe(head);
+  const snapshot = await f.manager.read();
+  expect(snapshot.items[0]?.pendingPrompt).toContain("合并后复验不一致");
+  expect(snapshot.settledRecords).toEqual([]);
+  expect(await git(item.cwd, "rev-parse", "HEAD")).toBe(head);
+});
+
 it.runIf(process.platform === "darwin")("delivers a real Vitest regression as one reviewed group without a custom hook or human confirmation", async () => {
   const f = await fixture("full");
   const base = await project(f);
@@ -606,6 +803,9 @@ it.runIf(process.platform === "darwin")("delivers a real Vitest regression as on
   const snapshot = HostBotSnapshotSchema.parse(await f.manager.read());
   expect(snapshot.items, JSON.stringify(snapshot.items) + JSON.stringify([...f.prompts])).toEqual([]);
   expect(input).toContain("核对标题去空格");
+  expect(input).toContain("merge-tree");
+  expect(input).toContain(await git(f.repo, "rev-parse", "main^{tree}"));
+  expect(input).toContain(await git(f.repo, "rev-parse", `${head}^{tree}`));
   expect(input).toContain("Vitest 1 通过，旧实现 1 失败");
   expect(snapshot.collabGroups).toEqual([]);
   expect(snapshot.settledRecords).toHaveLength(1);

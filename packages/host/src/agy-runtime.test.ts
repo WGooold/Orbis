@@ -271,3 +271,105 @@ it("confirms an advertised model, scopes close to the attachment and retains his
     expect(runtime.archivedCatalogSupported).toBe(false);
   } finally { await runtime.stop(); }
 });
+
+describe("AGY worker native configuration barrier (fake ACP)", () => {
+  const target = { type: "new", cwd: process.cwd() } as const;
+  const workerSelection = { model: "Neon", thinking: "highest" };
+  const options = (model = "a", effort = "low-id", labels = ["High", "Low"]) => [
+    { type: "select", id: "route", category: "model", currentValue: model,
+      options: [{ value: "a", name: "Other" }, { value: "b", name: "Neon" }] },
+    { type: "select", id: "depth", category: "thought_level", currentValue: effort,
+      options: [{ value: model === "a" ? "old-id" : "new-id", name: labels[0] }, { value: "low-id", name: labels[1] }] },
+  ];
+  const start = async (change: (params: JsonObject) => Promise<unknown>) => {
+    const f = setup();
+    const request = vi.mocked(f.client.request);
+    request.mockImplementation(async (method, params) => {
+      if (method === "session/list") return { sessions: [] };
+      if (method === "session/new") return { sessionId: "fresh", configOptions: options() };
+      if (method === "session/set_config_option") return change(params);
+      if (method === "session/prompt") return { stopReason: "end_turn" };
+      return {};
+    });
+    await f.runtime.start();
+    return { ...f, calls: (name: string) => request.mock.calls.filter(([method]) => method === name).map(([, p]) => p) };
+  };
+
+  it("waits for a correlated model reply, uses refreshed non-ordinal choices and gates the actual prompt", async () => {
+    let release!: () => void;
+    const f = await start(async p => {
+      if (p.configId === "route") await new Promise<void>(resolve => { release = resolve; });
+      return { configOptions: options("b", p.configId === "route" ? "low-id" : "new-id") };
+    });
+    try {
+      const pending = f.runtime.activate(target, { workerSelection });
+      await vi.waitFor(() => expect(f.calls("session/set_config_option")).toHaveLength(1));
+      expect(await f.runtime.sendWorkerPrompt("agy:fresh", "busy", "too early")).toBe(false);
+      expect(f.calls("session/prompt")).toHaveLength(0);
+      release();
+      const { workerBinding } = await pending;
+      expect(workerBinding).toMatchObject({ requested: workerSelection, confirmed: { model: "b", thinking: "new-id" } });
+      expect(f.calls("session/set_config_option")).toEqual([
+        { sessionId: "fresh", configId: "route", value: "b" }, { sessionId: "fresh", configId: "depth", value: "new-id" },
+      ]);
+      expect(await f.runtime.sendWorkerPrompt("agy:fresh", "stale", "wrong", { ...workerBinding!, generation: "other" })).toBe(false);
+      expect(await f.runtime.sendWorkerPrompt("agy:fresh", "go", "task", workerBinding)).toBe(true);
+      expect(f.calls("session/prompt")).toEqual([{ sessionId: "fresh", prompt: [{ type: "text", text: "task" }] }]);
+      expect(f.runtime.directoryEntries()[0]).toMatchObject({ currentTurnConfigurationSupported: false });
+    } finally { await f.runtime.stop(); }
+  });
+
+  it("bounds an unresolved write without closing the shared client or trusting its late reply", async () => {
+    let release!: (value: unknown) => void;
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const f = await start(() => new Promise(resolve => { release = resolve; started(); }));
+    vi.useFakeTimers();
+    try {
+      const activation = f.runtime.activate(target, { workerSelection });
+      await writing;
+      await vi.advanceTimersByTimeAsync(15_001);
+      const { workerBinding } = await activation;
+      expect(workerBinding?.blocked).toContain("超时");
+      await expect(f.runtime.prepareWorker("agy:fresh", workerBinding!.generation!, workerSelection)).rejects.toThrow("正在配置");
+      release({ configOptions: options("b") });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.runtime.directoryEntries()[0]?.modelSelection?.model).toBe("a");
+      expect(f.calls("session/prompt")).toHaveLength(0);
+      expect(f.client.stop).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); await f.runtime.stop(); }
+  });
+
+  it("rejects drift after activation and before the native prompt", async () => {
+    const f = await start(async p => ({ configOptions: options("b", p.configId === "route" ? "low-id" : "new-id") }));
+    try {
+      const { workerBinding } = await f.runtime.activate(target, { workerSelection });
+      expect(workerBinding?.confirmed.model).toBe("b");
+      f.client.onNotification?.("session/update", { sessionId: "fresh", update: { sessionUpdate: "config_option_update", configOptions: options("a") } });
+      expect(await f.runtime.sendWorkerPrompt("agy:fresh", "go", "task", workerBinding)).toBe(false);
+      expect(f.calls("session/prompt")).toHaveLength(0);
+    } finally { await f.runtime.stop(); }
+  });
+
+  it.each(["refusal", "timeout", "unconfirmed", "rollback", "ambiguous", "unknown rank", "stale reply"])("blocks %s before a prompt", async problem => {
+    const f = await start(async p => {
+      if (problem === "refusal") throw new Error("refused");
+      if (problem === "timeout") throw new AcpUnconfirmedError("timed out");
+      if (problem === "unconfirmed") return {};
+      if (problem === "stale reply") f.client.onNotification?.("session/update", { sessionId: "fresh", update: {
+        sessionUpdate: "config_option_update", configOptions: options("a"),
+      } });
+      if (problem === "rollback" && p.configId === "depth") return { configOptions: options("a", "old-id") };
+      const labels = problem === "ambiguous" ? ["High", "High"] : problem === "unknown rank" ? ["Red", "Blue"] : undefined;
+      return { configOptions: options("b", "low-id", labels) };
+    });
+    try {
+      const { workerBinding } = await f.runtime.activate(target, { workerSelection });
+      expect(workerBinding?.blocked).toContain("首句未发送");
+      expect(await f.runtime.sendWorkerPrompt("agy:fresh", "go", "task", workerBinding)).toBe(false);
+      expect(f.calls("session/prompt")).toHaveLength(0);
+      expect(f.calls("session/new")).toHaveLength(1);
+      expect(f.calls("session/close")).toHaveLength(0);
+    } finally { await f.runtime.stop(); }
+  });
+});

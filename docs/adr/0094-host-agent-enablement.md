@@ -57,11 +57,11 @@
 
 自动化覆盖：新装全关仍可配对；只开一项时仅该项准备、显示并可启动；逐项断言关闭时不启动、不探测、不附着或重连；迁移不误开、新来源默认关闭；关闭与在途启动竞争；暂停下更改、重启读回、保存失败；共享资源不误停；旧端连接、切换后的目录／缓存对账、重连及拒绝旧入口。App 同步另覆盖桌面与两端 App 双向收敛、并发冲突、重复请求、丢回执与重连、跨 Host 切换、旧端降级。正对照使用同一来源开启时的既有功能，不把原生服务离线当作停用证据。
 
-用户验收：待有候选包后在隔离 Host 上安装，验证新装、升级、桌面与配对 App 逐项开关及同步以及两组终端／桌面来源独立工作；实现、自动验证、部署和用户验收分别记录。
+用户验收：待在不影响现有 Host 数据的前提下验证新装、升级、桌面与配对 App 逐项开关及同步以及两组终端／桌面来源独立工作；实现、自动验证、部署和用户验收分别记录。
 
 ## HOST-AGENT-06｜桌面写入接入
 
-桌面正常模式由 `DesktopRuntime` 持有单个设置控制器，启动时将同一实例交给 `HostService`。Qt「你的 Agent」按 Host 返回的目录显示开关，点击后保持原值，应用 Host 回执或更新快照；旧修订不回写。Host 暂停时也可保存设置。OpenClaw 的启用与移除连接配置为独立操作；已有有效连接配置只在首次迁移时导入。QA 模式仍不接入正式 Gateway。
+桌面正常模式由 `DesktopRuntime` 持有单个设置控制器，启动时将同一实例交给 `HostService`。Qt「你的 Agent」按 Host 返回的目录显示开关，点击后保持原值，应用 Host 回执或更新快照；旧修订不回写。Host 暂停时也可保存设置。OpenClaw 的启用与移除连接配置为独立操作；已有有效连接配置只在首次迁移时导入。隔离测试不接入正式 Gateway。
 
 实现：[`desktop-runtime.ts`](../../packages/host/src/desktop-runtime.ts)、[`HostController.cpp`](../../packages/windows-host/src/HostController.cpp)、[`Main.qml`](../../packages/windows-host/src/qml/Main.qml)。验证：桌面单元测试及本机 macOS Qt 构建和 [控制器回归](../../.artifacts/agent-enablement-desktop/test.log)；首次测试编译因使用仅 smoke 构建提供的入口失败，改用实际 reducer 后通过。未验证 Windows 安装、iOS 或 Android UI，用户验收待完成。
 
@@ -91,7 +91,7 @@ Pi 与 Claude 的原生桥在接纳和接收请求时核对策略；停用只撤
 
 OpenCode 只在当前启用租约内创建连接监视器和会话适配器。停用撤销订阅和重试；重新启用新建连接代次，不复用已关闭的连接或重发历史操作。会话能力仍按 `agent.opencode` 单独协商。Kimi Code 的 Web／Desktop 是同一个会话来源的两种互斥接入方式，保留来源选择，去掉旧的重复启用控件；显式的旧桌面关闭在首次迁移时优先于继承配置。Linux 保留无头启动策略，不启用桌面发现或原生窗口。
 
-本轮自动证据：[Node 和隔离 OpenCode 加密往返](../../.artifacts/agent-enablement-all/node-integration-final.log)、[桌面控制器](../../.artifacts/agent-enablement-all/qt-integration-final.log)、[Swift 定向回归](../../.artifacts/agent-enablement-all/swift-integration/run.log)、[iOS 模拟器构建](../../.artifacts/agent-enablement-all/ios-integration/run.log)、[Android 定向回归](../../.artifacts/agent-enablement-all/android-integration-final/build.log)。待同一 QA Case 的新候选安装验收；未部署。
+本轮自动证据：[Node 和隔离 OpenCode 加密往返](../../.artifacts/agent-enablement-all/node-integration-final.log)、[桌面控制器](../../.artifacts/agent-enablement-all/qt-integration-final.log)、[Swift 定向回归](../../.artifacts/agent-enablement-all/swift-integration/run.log)、[iOS 模拟器构建](../../.artifacts/agent-enablement-all/ios-integration/run.log)、[Android 定向回归](../../.artifacts/agent-enablement-all/android-integration-final/build.log)。安装验收待完成；未部署。
 
 ## HOST-AGENT-11｜停用后的旧入口与后台任务
 
@@ -101,7 +101,7 @@ OpenCode 只在当前启用租约内创建连接监视器和会话适配器。�
 
 验证：[Node 类型检查及 64 项定向回归](../../.artifacts/agent-enablement-all/node-policy-delivery.log)、[Swift 14 项](../../.artifacts/agent-enablement-all/swift-policy-delivery/run.log)、[Android 23 项](../../.artifacts/agent-enablement-all/android-policy-delivery-final/build.log)、[iOS 无签名模拟器构建](../../.artifacts/agent-enablement-all/ios-policy-delivery/run.log)。未操作测试设备，仍待候选包安装与双向同步验收。
 
-扩展回归：旧安装、更新与终端用例在隔离状态中显式启用被测来源，原业务断言不变；另验证新装状态不会发现或安装停用来源。本机 Codex 环境变量不再进入合成 launcher。保留[首次扩大回归](../../.artifacts/agent-enablement-all/candidate-98a7c544-regression.log)及[本地主线对照](../../.artifacts/agent-enablement-all/expanded-main-sync-baseline.log)，同步远端主线已有的会话基线、溢出用例和 lint 修复后，[Lint、类型检查、构建与 2543 项回归通过](../../.artifacts/agent-enablement-all/expanded-core-clean.log)。22 项由现有平台条件跳过。此轮未改移动端源码，安装与交互仍由 QA 验收。
+扩展回归：旧安装、更新与终端用例在隔离状态中显式启用被测来源，原业务断言不变；另验证新装状态不会发现或安装停用来源。本机 Codex 环境变量不再进入合成 launcher。保留[首次扩大回归](../../.artifacts/agent-enablement-all/candidate-98a7c544-regression.log)及[本地主线对照](../../.artifacts/agent-enablement-all/expanded-main-sync-baseline.log)，同步远端主线已有的会话基线、溢出用例和 lint 修复后，[Lint、类型检查、构建与 2543 项回归通过](../../.artifacts/agent-enablement-all/expanded-core-clean.log)。22 项由现有平台条件跳过。此轮未改移动端源码，安装与交互仍待验收。
 
 [桌面桥端到端回归](../../.artifacts/agent-enablement-all/desktop-bridge-wire-candidate.log)运行 Qt 使用的实际 Node JSON 桥与隔离 Relay：两个合成配对客户端验证电脑启用后广播到两端、手机停用后回推电脑与另一端、旧修订不能覆盖，以及电脑暂停时保存、恢复后手机读回。此证据覆盖协议和实际进程接线，不代替平台 UI 安装验收。
 
@@ -174,7 +174,7 @@ Android 自动验证（2026-11-24，基于 `f5b1dd54` 的工作区）：[单元�
 
 iOS 自动验证：[Swift 几何回归 9 项通过](../../.artifacts/agent-dial-03-20261124/ios-swift-test/run.log)；[无签名模拟器构建成功](../../.artifacts/agent-dial-03-20261124/ios-app-build/run.log)；共享模拟器上 5 项轮盘界面用例中 2 项通过（目录错误不覆盖轮盘、配额双窗口）。另 3 项（反复拖动 Agent 后外环、硬件键浏览、合屏横屏滚动）失败，同机对 `f5b1dd54` 的[基线运行](../../.artifacts/agent-dial-03-20261124/ios-baseline-ui-tests/command.log)以相同断言和数值失败，属既有问题，原断言保留未改。界面用例的预览 Host 未协商启用管理，覆盖旧端轮盘路径。
 
-未部署，未登记 QA（需先推送候选分支）；拖动手感与视觉待用户在 Android 与 iOS 上安装验收。
+未部署；拖动手感与视觉待用户在 Android 与 iOS 上安装验收。
 
 ## AGENT-DIAL-05｜移动端轮盘下方信息区固定版位（2026-11-24）
 

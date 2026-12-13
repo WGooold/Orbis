@@ -1620,34 +1620,38 @@ ApplicationWindow {
                         : botNeedsYou > 0 ? (botNeedsYou + " 项待确认")
                         : botRunning > 0 ? (botRunning + " 个运行中")
                         : botSnap.status === "running" ? "运行中"
-                        : board.items.length + board.groups.length > 0 ? "工作台 · " + (board.items.length + board.groups.length) + " 项" : "空闲"
+                        : board.items.length + board.groups.length > 0 ? "工作台 " + (board.items.length + board.groups.length) + " 项" : "空闲"
                     readonly property color botStatusColor: !botEnabled ? Theme.inkFaint
                         : botNeedsYou > 0 ? Theme.warning
                         : (botRunning > 0 || botSnap.status === "running") ? Theme.success : Theme.inkMuted
                     property real selectionProgress: window.page === 7 || down ? 1 : 0
                     Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
                     Accessible.role: Accessible.PageTab
-                    Accessible.name: "Orbis Bot 工作台 · " + botStatusCaption
+                    Accessible.name: "Orbis Bot 工作台 " + botStatusCaption
                     Accessible.selected: window.page === 7
                     Layout.fillWidth: true
                     Layout.bottomMargin: 6
                     implicitHeight: 68
-                    leftPadding: 10
+                    leftPadding: 12
                     rightPadding: 12
                     topPadding: 0
                     bottomPadding: 0
                     hoverEnabled: true
                     onClicked: window.selectPage(7)
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
                     contentItem: Item {
                         clip: true
+                        scale: botSpotlightBtn.down ? 0.96 : 1
+                        opacity: botSpotlightBtn.down ? 0.86 : 1
+                        Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: botSpotlightBtn.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
                         RowLayout {
                             anchors.fill: parent
                             spacing: 10
                         OrbisBotAvatar {
                             id: sidebarBotAvatar
                             objectName: "sidebarBotAvatar"
-                            Layout.preferredWidth: 42
-                            Layout.preferredHeight: 42
+                            Layout.preferredWidth: 40
+                            Layout.preferredHeight: 40
                             useEntryIcon: true
                             status: botSpotlightBtn.botMascotState
                             animated: botSpotlightBtn.hovered || botSpotlightBtn.botMascotState === "running"
@@ -1655,6 +1659,7 @@ ApplicationWindow {
                         }
                         ColumnLayout {
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             spacing: 3
                             RowLayout {
                                 Layout.fillWidth: true
@@ -1669,36 +1674,30 @@ ApplicationWindow {
                                 }
                                 Rectangle {
                                     visible: botSpotlightBtn.botNeedsYou > 0
-                                    implicitHeight: 20
-                                    implicitWidth: Math.max(20, Theme.capsuleWidth(20, botBadgeLbl.implicitWidth, false, false, 0, 0))
-                                    radius: 10
-                                    color: Theme.warning
+                                    implicitHeight: 22
+                                    implicitWidth: Math.max(22, Theme.capsuleWidth(22, botBadgeLbl.implicitWidth, false, false, 0, 0))
+                                    radius: 11
+                                    color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
                                     Label {
                                         id: botBadgeLbl
                                         anchors.centerIn: parent
                                         text: String(botSpotlightBtn.botNeedsYou)
-                                        color: Theme.value("#ffffff", "#16233a", "#ffffff", "#173322")
-                                        font.pixelSize: 11
+                                        color: Theme.warning
+                                        font.pixelSize: Theme.caption
                                         font.weight: Font.DemiBold
                                         font.features: ({ "tnum": 1 })
                                     }
                                 }
                             }
-                            RowLayout {
-                                spacing: 6
-                                StatusDot {
-                                    color: botSpotlightBtn.botStatusColor
-                                    idle: botSpotlightBtn.botMascotState === "idle" || botSpotlightBtn.botMascotState === "offline"
-                                    syncing: botSpotlightBtn.botMascotState === "running"
-                                }
-                                Label {
-                                    text: botSpotlightBtn.botStatusCaption
-                                    color: botSpotlightBtn.botStatusColor
-                                    font.pixelSize: Theme.caption
-                                    font.features: ({ "tnum": 1 })
-                                    elide: Text.ElideRight
-                                    Layout.fillWidth: true
-                                }
+                            StatusLabel {
+                                Layout.fillWidth: true
+                                text: botSpotlightBtn.botStatusCaption
+                                color: botSpotlightBtn.botStatusColor
+                                dotColor: botSpotlightBtn.botStatusColor
+                                idle: botSpotlightBtn.botMascotState === "idle" || botSpotlightBtn.botMascotState === "offline"
+                                syncing: botSpotlightBtn.botMascotState === "running"
+                                font.pixelSize: Theme.caption
+                                font.features: ({ "tnum": 1 })
                             }
                         }
                         }
@@ -1721,21 +1720,9 @@ ApplicationWindow {
                             margin: 10
                             cornerRadius: Theme.radiusMd
                             inset: true
+                            shadowScale: 0.45
                             opacity: botSpotlightBtn.selectionProgress
                             focused: botSpotlightBtn.activeFocus
-                        }
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: Theme.radiusMd
-                            color: window.page === 7
-                                ? Qt.alpha(Theme.accent, Theme.dark ? 0.14 : 0.08)
-                                : (botSpotlightBtn.hovered ? Qt.alpha(Theme.accent, Theme.dark ? 0.08 : 0.04) : "transparent")
-                            border.width: 1
-                            border.color: window.page === 7
-                                ? Qt.alpha(Theme.accent, Theme.dark ? 0.45 : 0.35)
-                                : Qt.alpha(Theme.accent, botSpotlightBtn.hovered ? 0.28 : 0.14)
-                            Behavior on color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                            Behavior on border.color { enabled: window.motionEnabled; ColorAnimation { duration: Theme.durState } }
                         }
                     }
                 }
@@ -2087,8 +2074,10 @@ ApplicationWindow {
                     opacity: entryProgress
                     transform: Translate { x: 24 * (1 - pageContent.entryProgress) }
                     NumberAnimation { id: pageArrival; target: pageContent; property: "entryProgress"; from: 0; to: 1; duration: Theme.durPage; easing.type: Easing.OutCubic }
-                    width: Math.min(Theme.contentWidth, scroll.availableWidth - 80)
-                    x: (scroll.availableWidth - width) / 2; spacing: 24
+                    width: window.page === 7
+                        ? Math.min(1360, Math.max(480, scroll.availableWidth - 56))
+                        : Math.min(Theme.contentWidth, scroll.availableWidth - 80)
+                    x: Math.max(28, (scroll.availableWidth - width) / 2); spacing: 24
                     Item { Layout.preferredHeight: 22 }
 
                     ColumnLayout {

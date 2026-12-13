@@ -367,7 +367,6 @@ iOS 17 另有 `ScrollViewReader`、`scrollPosition(id:)` 与 `LegacyScrollIntera
 - **既有失败。** E2、E3、E6 保留原断言与首次证据。13 完成前，E2、E3 不计为各项的回归；对照基点为 `1bee5be8`。
 - **新增用例。** 仅针对各项新引入的易错点：等值提交不通知、重绑全部通知、两种准入语义、票据登记先于行创建、本地动作不被合并推迟。用途写在测试代码注释。
 - **设备与构建。** 模拟器与真机经共享入口借用，构建取得对应输出目录的租约。
-- **登记。** 需要用户手动回归的工作项在产出候选版本时经 `orbis-qa` 登记到共享测试看板，绑定候选版本、安装包、独立环境与步骤。
 - **交付。** 实现、自动验证、部署与用户验收分别记录，交付以用户验收完成为准。
 
 ## 7. 实施与验证记录
@@ -395,7 +394,7 @@ iOS 17 另有 `ScrollViewReader`、`scrollPosition(id:)` 与 `LegacyScrollIntera
 - 正常 UI 回归：`.artifacts/adr0082/normal-regression/tests.xcresult`，未启用锚点诊断，10 项中 9 项通过；新增静态覆盖用例的额外 transcript 计数断言为 5→7，原始失败保留。该轮行/Markdown 计数未变；`.artifacts/adr0082/static-diagnosis/tests.xcresult` 的同断言另轮通过，不能据此抹去前一轮失败。诊断边界见 `static-diagnosis/transcript-invalidation-review.json`。
 - 清理临时打印后的局部复验：`final-ui/tests.xcresult`，6 项中 5 项通过，静态覆盖的严格 transcript 断言仍为 6→7。此前 `static-repeat/tests.xcresult` 三轮也复现 6→7：稳定读取后没有真正的转录区域提交，capture/content revision 不变，`_printChanges` 只报 `@self`；行/Markdown 保持 3/6。`equality-regression` 另轮全部比较项为 true 且用例通过，尚未确认偶发额外 body 的具体输入。原断言保留，临时打印已清除，证据在 `static-repeat/transcript-cover-review.json` 与 `equality-regression/diagnostics-review`。
 - 模拟器使用共享入口，设备为 `Orbis iOS Standard 2`（iPhone 17、iOS 27.0，UDID `7FF4790F-0FF4-4072-A950-BD186648DDCE`），Debug。最初 iPad 运行的整窗手势落在常驻抽屉，不能替代原 iPhone 的阅读/返回回归，证据保留但不作同条件结论。
-- 共享测试看板登记调用返回拒绝，未创建新卡片；没有将基点 SHA 当作包含本轮未提交代码的候选。没有签名安装包、独立真机环境、部署或人工验收结果。
+- 没有签名安装包，未部署，无人工验收结果。
 
 ### 2026-11-15 调度与原生列表失效边界修复
 
@@ -412,7 +411,7 @@ iOS 17 另有 `ScrollViewReader`、`scrollPosition(id:)` 与 `LegacyScrollIntera
 - `native-build-r2/run.log` 与 `release-build/run.log`：Debug 测试构建和设备 Release 无签名构建通过。初轮 `ui/tests.xcresult` 捕获过直接调用 UICollectionView.reconfigureItems 与 diffable 数据源不兼容的 UIKit 断言，已删除该路径并恢复 snapshot.reconfigureItems；原失败与 `ui-first-crash.ips` 保留。本轮构建及模拟器资源的退出和租约释放另存各自 cleanup / recovery 证据。
 - `signpost-result.json`：macOS 独立进程未开启 Instruments 时，普通 category 的 isEnabled 为 true、dynamicTracing 为 false。此记录不代表 iOS 真机耗时或关闭路径已实测。
 
-当前规范为 ADR-0051 的 `2026-11-11/r58`；该 ADR 已登记原生候选影响的 S24、M03、M04、M24、V09，根部两份本机指南及本 ADR 的旧 r51 引用已同步。候选尚未部署，无签名安装包、独立真机配对环境、真机流式测量或用户验收；不将本轮修复和自动回归记为新基线已验收。共享看板可读取，但新建本轮测试卡片返回 `user rejected MCP tool call`，未创建；请求结果保留在 `qa-registration.json`。
+当前规范为 ADR-0051 的 `2026-11-11/r58`；该 ADR 已登记原生候选影响的 S24、M03、M04、M24、V09，根部两份本机指南及本 ADR 的旧 r51 引用已同步。候选尚未部署，无签名安装包、真机流式测量或用户验收；不将本轮修复和自动回归记为新基线已验收。
 
 ### IOS-CHAT-06 锚点诊断
 
@@ -499,7 +498,7 @@ IOS-CHAT-10-R1：`repair/final-ui/tests.xcresult` 的首入曾记录 0 帧。新
 - `release/run.log` 的无签名设备 Release 构建通过。该产物用于编译验证，不是可安装交付包。构建与模拟器的退出、残留服务核验和租约释放分别记录在各 cleanup / recovery 文件。
 - 共享池的两台 iPhone 处于既有崩溃隔离状态，入口拒绝启动；未改变隔离保护。本轮使用池内 iPad Air 11-inch (M4)、iOS 27.0、Debug。扩展覆盖用例的首次整窗右滑落在常驻目录，手势改按实际下载页的水平范围执行，原业务断言保留。
 - iPad 扩展的覆盖恢复、历史前插和 PageMotion 用例未通过；`ui-r2/`、`ui-r3/` 的原始失败保留。用先前候选源码快照和同一测试文件、设备及断言对照，`control-ui/tests.xcresult` 三项均在相同断言复现：覆盖恢复的 source/Git 恢复等待超时，历史响应维持 responses=0，PageMotion 等待 count=4 超时。对照源码来自先前的 `source.zip`，不是将 1bee5be8 冒充包含工作区实现的候选；归属及指纹见 `control-source/control-manifest.json`。这三项未计为通过，也不据此宣称 iPad 全套验收完成。
-- QA 草稿 `case_99ff49dc405d6d6b004a` 已登记，结果在 `qa-registration.json`。R3 当时尚无冻结提交、签名安装包或独立真机配对环境；真机长会话流式、前后台与 iOS 17 验收仍为待用户验证。IOS-CHAT-12/14/15 的开启条件不变，本轮未部署。
+- R3 当时尚无冻结提交或签名安装包；真机长会话流式、前后台与 iOS 17 验收仍为待用户验证。IOS-CHAT-12/14/15 的开启条件不变，本轮未部署。
 
 ### 2026-11-15 架构复核修复（R4）
 
@@ -520,7 +519,7 @@ IOS-CHAT-10-R1：`repair/final-ui/tests.xcresult` 的首入曾记录 0 帧。新
 - 负对照提交 `9825c959f7aaacaf703ec89d84e0cd2781bb6f2a` 仅撤掉原生 layout 的阅读目标和可见行起点优先规则，其他源码与固定候选一致。相同测试文件 SHA-256 为 `d6ed83839cc561e46102934dc2bdcc1e4ca7a90d93f44681dce719e8f908dd05`；同一健康 iPhone 17、iOS 27.0、Debug 运行的两个用例均在原 1pt 断言失败。上方展开的最大采样偏差为 168.333333pt，历史前插为 72pt，后者有一个 presentation 几何记录缺失。见 `negative-control-verification/`、`negative-control-summary.json`；生成工作树在进程退出、租约释放后移除，提交分支及日志保留。
 - 固定候选的上方展开、收起、历史前插三个约 1.05 秒窗口共 189 个记录点，指定行 ID 在所有点均有模型和 presentation 外框。前两者最大 minY 偏差小于 1e-12pt，历史前插为 0pt；最大相邻采样间隔分别为 33.359、33.939、38.321ms。见 `final-anchor-summary.json`。这是采样位置证据，不是实际显示帧覆盖率、正文内部像素或 cell 对象身份的证明。
 - `release/` 的无签名设备 Release 构建退出码为 0，LC_BUILD_VERSION 的最低系统为 iOS 17.0，SDK 为 27.2；输出只用于编译验证。见 `release-verification.json`，不作为可安装交付包或 iOS 17 运行证据。
-- 原 QA Case `case_99ff49dc405d6d6b004a` 已新增 Round 3 `round_447b7322fe568b8f3893`，绑定 `8da81875` 并保留早轮，见 `qa-round-final.json`。历史 checklist 的 iOS 17 原生后端门槛仍保留；本轮 candidate/reason 明确该系统使用 SwiftUI 兼容路径，未据此删除旧路径。签名包、独立手机配对环境、真机长会话、前后台与 iOS 17 运行验收仍待完成，未部署。
+- `8da81875` 在 iOS 17 上使用 SwiftUI 兼容路径，未删除旧路径，也未取消原生后端的验收要求。签名包、真机长会话、前后台与 iOS 17 运行验收仍待完成，未部署。
 
 ### 2026-11-16 代码审查复核（R5）
 
@@ -560,13 +559,13 @@ IOS-CHAT-10-R1：`repair/final-ui/tests.xcresult` 的首入曾记录 0 帧。新
 - `testChatDownloadsReturnToSameChat`：XCUI 仍能查到被覆盖页面里保留的原生文本视图，AccessibilityReachProbe 的说明已记录这一点。现改用可达性探针判断被覆盖与返回后的状态。
 - `testFullPageReturnBudgetAndNestedSourceReentry`：设置已成为根标签（S37），不经页面返回，指标没有 count。c44ccc5d 已同样调整姊妹用例。现从计数序列中去掉设置。
 
-orbis-qa 连接失败（502），本轮未登记共享测试看板。未部署；真机交互、阅读与前后台仍待用户验证。
+未部署；真机交互、阅读与前后台仍待用户验证。
 
 ### 2026-11-17 输入框回归修复
 
 S12／S17／SC55、IOS-CHAT-01／03：共用编辑器按软回车提交配置显示发送或普通换行键；显式草稿替换把 UTF-16 光标移到末尾，普通编辑和组字保留原位置。占位符复用文字容器的 inset 与 padding。移除不存在的 `usesTextLayoutManager` 属性，并明确初始容器高度的 `CGFloat` 类型。
 
-`.artifacts/ios-review-fixes-20261117/verification.json` 记录本轮编译、54 项核心定向测试和资源清理；首次编译发现的高度类型歧义保留于 `app-build/`。`testSlashSelectionAppendsArgumentsAfterReplacement` 已加入并编译，未执行 UI／真机回归。共享 QA 服务拒绝连接，登记阻塞见 `qa-registration.json`；未部署，待用户验证。
+`.artifacts/ios-review-fixes-20261117/verification.json` 记录本轮编译、54 项核心定向测试和资源清理；首次编译发现的高度类型歧义保留于 `app-build/`。`testSlashSelectionAppendsArgumentsAfterReplacement` 已加入并编译，未执行 UI／真机回归。未部署，待用户验证。
 
 ### 2026-11-17 IOS-CHAT-16 显式定位与原生运动的控制权
 
@@ -576,7 +575,7 @@ S12／S17／SC55、IOS-CHAT-01／03：共用编辑器按软回车提交配置显
 
 实现：`Orbis/ChatNativeTranscriptView.swift`。策略回归为 `Tests/ChatViewportTests.swift` 的 `explicitIntentSurvivesOldGestureIdleButYieldsToANewGesture`；原生回归为 `DeviceTests/ChatNativeSnapshotTests.swift` 的 `testLatestRequestTakesOverAnUnfinishedSyntheticInteraction`、`testQuestionRequestTakesOverAnUnfinishedSyntheticInteraction`，并复用 worker 阻塞期间抢占旧定位动画的既有用例。新增原生用例使用合成 delegate 生命周期，不代表真实 UIKit 惯性。
 
-验证证据位于 `.artifacts/ios-decelerating-jump-20261117/`：修改原生实现前的策略选集 16 项通过，候选核心定向选集 24 项通过；原生实现与测试仅通过 Swift 语法解析，尚未完成本轮 iOS 编译和设备运行。共享 QA MCP 拒绝连接，登记阻塞与本轮要求保留于 `qa-registration-status.json`、`qa-request-draft.json`。真实惯性中点击现有按钮的负对照与候选、手指按住、减少动画、跳后跟随、再次拖动及 iOS 17 兼容路径均待设备验证；未生成安装包、未部署，待用户验证。
+验证证据位于 `.artifacts/ios-decelerating-jump-20261117/`：修改原生实现前的策略选集 16 项通过，候选核心定向选集 24 项通过；原生实现与测试仅通过 Swift 语法解析，尚未完成本轮 iOS 编译和设备运行。真实惯性中点击现有按钮的负对照与候选、手指按住、减少动画、跳后跟随、再次拖动及 iOS 17 兼容路径均待设备验证；未生成安装包、未部署，待用户验证。
 
 ### 2026-11-17 IOS-CHAT-17 系统侧栏尺寸重算时保持消息定位
 
@@ -596,7 +595,7 @@ S12／S17／SC55、IOS-CHAT-01／03：共用编辑器按软回车提交配置显
 
 2026-11-22 后续修复：`ChatNativeCollapse` 改用 `CADisplayLink` 逐帧驱动，并在每一帧直接失效 hosted cell 的 intrinsic size；原 `TimelineView(.animation)` 时钟在 `UIHostingConfiguration` 中会合并更新，混入 `Date.now` 还触发 SwiftUI 的 per-frame `onChange` 限流。保留真实 cell／hosted root 的无隐式动画与对齐断言后，`testHostedDisclosureResizesCellWithoutSelfSizingAnimation` 连续 3/3 通过，`ChatNativeSnapshotTests` 全组 10/10 通过。证据：[三轮展开逐帧结果](../../.artifacts/file-preview-04/ios-test-fix-6-repeat-device/tests.xcresult)、[原生快照全组结果](../../.artifacts/file-preview-04/ios-test-full-device/tests.xcresult)、[展开高度与时间采样](../../.artifacts/file-preview-04/diag-attachments-fix-6-repeat/)。
 
-本轮直接模拟器验证已获授权。Duo 设备因既有 PosterBoard 崩溃处于共享池隔离状态，未启动；QA 服务拒绝连接，登记草案保留本轮要求。仅在隔离预览环境安装模拟器包，未部署到用户设备；实际 Duo 侧栏下三个姿态及键盘交互待用户验证。
+本轮直接模拟器验证已获授权。Duo 设备因既有 PosterBoard 崩溃处于共享池隔离状态，未启动。仅在隔离预览环境安装模拟器包，未部署到用户设备；实际 Duo 侧栏下三个姿态及键盘交互待用户验证。
 
 ## 8. 评估后不采用与范围外
 

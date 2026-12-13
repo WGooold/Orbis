@@ -11,7 +11,7 @@ const activation = options.activationFile
   ? await loadPackageQaActivation(options.activationFile, (await import("../packages/protocol/dist/qa-activation.js")).parseQaActivation)
   : undefined;
 await mkdir(output, { recursive: true });
-// Invalidate any stale QA manifest immediately, including failed repackaging.
+// Invalidate stale activation data immediately, even if repackaging later fails.
 await stageQaActivation(output, undefined);
 await writeFile(join(output, "package.json"), JSON.stringify({ name: "orbis-host-runtime", private: true, type: "module", version: "0.1.0" }, null, 2));
 await cp(join(root, "LICENSE"), join(output, "LICENSE"));

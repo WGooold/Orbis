@@ -1,3 +1,6 @@
+import { AgyRuntime } from "./agy-runtime.js";
+import type { AcpConnection } from "./acp-client.js";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -101,7 +104,8 @@ vi.mock("ws", async () => {
       }
     }
   }
-  return { default: MockWebSocket, WebSocket: MockWebSocket };
+  const { WebSocketServer } = await vi.importActual<typeof import("ws")>("ws");
+  return { default: MockWebSocket, WebSocket: MockWebSocket, WebSocketServer };
 });
 
 class MemoryPhone {
@@ -345,6 +349,86 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       activate.mockRestore();
       await bot.dispose();
     }
+  });
+
+  // Real foreman tool, manager, Host callbacks and runtime; the ACP peer alone is a fixture.
+  it.each(["initial", "retry", "withdrawn", "research"])("gates the first AGY worker prompt on selection and intent (%s)", async scenario => {
+    const correct = scenario !== "initial";
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-agy-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "repo");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
+    await bot.configure({ projectDirs: [cwd] });
+    const trace: string[] = [];
+    const first: string[] = [];
+    let model = "default", depth = "small";
+    const options = () => [
+      { id: "m", category: "model", type: "select", currentValue: model,
+        options: [{ value: "native-neon", name: "Neon" }, { value: "default", name: "Other" }] },
+      { id: "t", category: "thought_level", type: "select", currentValue: depth,
+        options: [{ value: model === "default" ? "old" : "large", name: "High" }, { value: "small", name: "Low" }] },
+    ];
+    const client: AcpConnection = { supportsClose: true, onNotification: undefined, onExit: undefined, onRequest: undefined,
+      stop: vi.fn(async () => {}), notify: vi.fn(), request: async (method, params) => {
+        if (method === "session/list") return { sessions: [] };
+        if (method === "session/new") { trace.push("new"); return { sessionId: "fresh", configOptions: options() }; }
+        if (method === "session/set_config_option") {
+          trace.push(String(params.value));
+          if (params.configId === "m") model = String(params.value); else depth = String(params.value);
+          return { configOptions: options() };
+        }
+        if (method === "session/prompt") {
+          trace.push(`prompt:${model}:${depth}`);
+          first.push((params.prompt as { text: string }[])[0]!.text);
+          return { stopReason: "end_turn" };
+        }
+        throw new Error(method);
+      } };
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir,
+      sessionsRoot: join(stateDir, "sessions"), openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true, createAgyRuntime: () => new AgyRuntime(async () => client) });
+    await activeHost.start();
+    const call = async (name: string, args: Record<string, string>) => {
+      let feedback = "";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+        feedback = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await bot.open({ prompt: "test" });
+      await vi.waitFor(() => expect(feedback.length).toBeGreaterThan(0), { timeout: 5000 });
+      return feedback;
+    };
+    try {
+      let feedback = await call("dispatch_worker", { stage: "implement", title: "task", prompt: "Implement fixture task", repoPath: cwd,
+        agentKind: "agy", model: correct ? "Absent" : "Neon", thinking: "highest" });
+      if (correct) {
+        expect(feedback).toContain("retry_worker_configuration");
+        expect(trace).toEqual(["new"]);
+        const item = (await bot.read()).items[0]!;
+        expect(item.status).toBe("needs_you");
+        // Configuration repair must not send the first write after a stop or in a read-only turn.
+        if (scenario === "withdrawn") {
+          vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "stop", targets: [item.id] });
+          await bot.open({ prompt: `停止 ${item.id}` });
+        } else if (scenario === "research") {
+          vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
+        }
+        feedback = await call("retry_worker_configuration", { itemId: item.id, model: "Neon" });
+        if (scenario === "withdrawn" || scenario === "research") {
+          expect(trace).toEqual(["new"]);
+          expect(first).toHaveLength(0);
+          return;
+        }
+      }
+      expect(feedback).toContain("confirmed");
+      expect(trace).toEqual(["new", "native-neon", "large", "prompt:native-neon:large"]);
+      expect(first[0]).toContain("Implement fixture task");
+      expect(first[0]).not.toContain("Neon");
+    } finally { bot.dispose(); }
   });
 
   // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
@@ -773,6 +857,253 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
   });
 
+  // Exercise the generated messenger from the *consumed* native prompt, not the Host’s latest stored credential.
+  it.each(["worker-ask", "worker-done"] as const)("keeps %s bound to the working Codex assignment while guidance queues", async action => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-guidance-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    await writeFile(join(stateDir, "package.json"), JSON.stringify({ type: "commonjs" }));
+    const fleet = new BotFleetManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
+    const { snapshot } = await fleet.create({ name: "Writer" });
+    const bot = await fleet.getManager("writer");
+    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
+    let rejectNextStart = false;
+    let queueExposedCredential = false;
+    const prompts: string[] = [];
+    const admissions: string[] = [];
+    const threadId = "synthetic-worker";
+    const server = { mode: "owned", notify: vi.fn(), stop: async () => {},
+      request: async (method: string, params: Record<string, unknown>) => {
+        if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", isDefault: true }] };
+        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
+        if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/start") return { thread: { id: threadId, cwd, turns: [] }, model: "model-a", modelProvider: "fixture",
+          approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: { type: "dangerFullAccess" } };
+        if (method === "turn/start") {
+          if (rejectNextStart) {
+            rejectNextStart = false;
+            throw new Error("synthetic turn refused");
+          }
+          prompts.push((params.input as { text: string }[])[0]!.text);
+          return { turn: { id: `turn-${prompts.length}` } };
+        }
+        return { data: [] };
+      },
+    } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    const setSink = runtime.setEventSink.bind(runtime);
+    vi.spyOn(runtime, "setEventSink").mockImplementation(sink => setSink((event, id) => {
+      if (event.type === "message.queued" && /--token [\da-f]+\b/i.test(event.text)) queueExposedCredential = true;
+      if (event.type === "command.result" && event.commandId.startsWith("bot:") && event.status !== "pending") {
+        admissions.push(event.ok ? "accepted" : event.error ?? "rejected");
+      }
+      sink?.(event, id);
+    }));
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: true, lan: false, reconnect: false, botManager: fleet, codexRuntime: runtime });
+    await activeHost.start();
+    let sent = 0;
+    const tool = async (name: string, args: Record<string, string | boolean>) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), fauxAssistantMessage("ok")]);
+      await bot.open({ prompt: String(args.message ?? name) });
+      sent++;
+      await vi.waitFor(() => expect(admissions.length).toBe(sent));
+    };
+    const start = async (n: number) => {
+      await vi.waitFor(() => expect(prompts.length).toBe(n));
+      server.onNotification?.("turn/started", { threadId, turn: { id: `turn-${n}`, startedAt: 1 } });
+    };
+    const finish = (n: number) => server.onNotification?.("turn/completed", { threadId, turn: { id: `turn-${n}`, status: "completed" } });
+    const report = (n: number, kind: typeof action, summary: string) => {
+      const command = prompts[n - 1]!.split("`").find(part => part.includes(` ${kind} --item `));
+      const prefix = command?.split(kind === "worker-ask" ? " --question " : " --outcome ")[0];
+      const bin = join(snapshot.homeDir, "bin", "orbis-bot");
+      if (!prefix?.includes(` ${kind} `) || ![bin, `'${bin}'`].includes(prefix.split(` ${kind} `)[0]!)) throw new Error("missing worker command");
+      const args = prefix.slice(prefix.indexOf(` ${kind} `) + 1).split(" ");
+      args.push(...(kind === "worker-ask" ? ["--question", summary] : ["--outcome", "succeeded", "--summary", summary]));
+      // Never forward the caller's loopback override, or print the command on failure.
+      return new Promise<string>(resolve => execFile(process.execPath, [bin, ...args], { cwd, env: { HOME: stateDir } },
+        (error, _stdout, stderr) => resolve(error ? stderr.trim() || "failed" : "accepted")));
+    };
+    await tool("dispatch_worker", { stage: "implement", title: "baseline", repoPath: cwd, agentKind: "codex", prompt: "baseline" });
+    await start(1);
+    const item = async () => (await bot.read()).items[0]!;
+    const itemId = (await item()).id;
+    await tool("send_to_worker", { stage: "implement", itemId, message: "first addition", rework: false });
+    if (action === "worker-done") await tool("send_to_worker", { stage: "implement", itemId, message: "last addition" });
+    const early = await report(1, action, "original");
+    expect({ admissions, early, consumed: prompts.length }).toEqual({
+      admissions: Array(action === "worker-ask" ? 2 : 3).fill("accepted"), early: "accepted", consumed: 1,
+    });
+    if (action === "worker-ask") {
+      const pending = (await item()).pendingAction!;
+      expect(pending.prompt).toBe("original");
+      finish(1);
+      await start(2);
+      // The explicit owner answer is a new execution, not another correction.
+      const reply = await bot.respondPendingAction({ itemId, actionRequestId: pending.requestId, decision: "approve_once", note: "answer" });
+      expect(reply.status).toBe("applied");
+      expect(await report(1, "worker-ask", "late question")).toBe("Invalid worker token");
+      expect(await report(2, "worker-done", "before answer")).toBe("Invalid worker token");
+      finish(2);
+      await start(3);
+      expect(prompts[2]!.includes("answer")).toBe(true);
+      expect(await report(3, "worker-done", "resolved")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "resolved" });
+    } else {
+      expect((await item()).status).toBe("running");
+      finish(1);
+      await start(2);
+      expect(prompts[1]!.includes("first addition")).toBe(true);
+      expect(await report(2, action, "partial")).toBe("accepted");
+      expect((await item()).status).toBe("running");
+      finish(2);
+      await start(3);
+      expect(prompts[2]!.includes("last addition")).toBe(true);
+      expect(await report(3, action, "all done")).toBe("accepted");
+      expect(await report(1, action, "late")).toBe("accepted");
+      expect(await report(3, action, "duplicate")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
+      expect(bot.userNotices().filter(n => n.kind === "result")).toHaveLength(1);
+      finish(3);
+      // A recognized but rejected turn must not reopen the task or revoke its receipt.
+      rejectNextStart = true;
+      await tool("send_to_worker", { stage: "implement", itemId, message: "rejected reopen" });
+      expect(admissions.at(-1)).toContain("synthetic turn refused");
+      expect(await report(3, action, "duplicate")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
+      await tool("send_to_worker", { stage: "implement", itemId, message: "reopen" });
+      await start(4);
+      expect(await report(3, action, "previous round")).toBe("Invalid worker token");
+      expect(await report(4, action, "second round")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", round: 2, summary: "second round" });
+    }
+    expect(queueExposedCredential).toBe(false);
+    fleet.dispose();
+  });
+
+  // Use native app-server notifications, not a simulated Bot status: both the
+  // finish and the live checkpoint can be followed by several idle heartbeats.
+  it.each(["interrupted", "patch-only", "steer", "failed"])("keeps afterIds tied to the task across a native turn (%s)", async scenario => {
+    const status = scenario === "failed" ? "failed" : "interrupted";
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-interrupt-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const internalStatePath = join(stateDir, "internal.json");
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver, internalStatePath });
+    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
+    const turns: string[] = [];
+    const interrupts: unknown[] = [];
+    let threads = 0;
+    const server = {
+      mode: "owned", notify: vi.fn(), stop: vi.fn(),
+      async request(method: string, params: Record<string, unknown>) {
+        if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
+        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
+        if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/start") return { thread: { id: `worker-${++threads}`, cwd: params.cwd, turns: [] },
+          model: "model-a", modelProvider: "fixture", approvalPolicy: "untrusted", approvalsReviewer: "user",
+          sandboxPolicy: { type: "dangerFullAccess" } };
+        if (method === "turn/interrupt") interrupts.push(params);
+        if (method === "turn/start") {
+          turns.push(JSON.stringify(params.input));
+          return { turn: { id: turns.length > 1 && params.threadId === "worker-1" ? "guided" : `turn-${params.threadId}` } };
+        }
+        return { data: [] };
+      },
+    } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    const sink = vi.spyOn(runtime, "setEventSink");
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: false, lan: false, reconnect: false, botManager: bot, codexRuntime: runtime });
+    await activeHost.start();
+    if (scenario === "patch-only") {
+      const publish = sink.mock.calls[0]![0]!;
+      runtime.setEventSink((event, id) => { if (event.type !== "turn.finished" && event.type !== "turn.started") publish(event, id); });
+    }
+    const dispatch = async (title: string, afterIds: string[] = []) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: "codex", prompt: title, afterIds })]),
+        fauxAssistantMessage([fauxText("ok")])]);
+      await bot.open({ prompt: title });
+    };
+    const queue = async () => JSON.parse(await readFile(internalStatePath, "utf8")).queuedDispatches;
+    const flush = () => bot.observeRuntimeUpdate({ runtimeId: "test:barrier" });
+    const notify = (method: string, args: object) => server.onNotification?.(method, { threadId: "worker-1", ...args });
+    await dispatch("A");
+    await vi.waitFor(async () => {
+      expect(turns).toHaveLength(1);
+      expect((await bot.read()).items).toMatchObject([{ status: "running", sessionId: "worker-1" }]);
+    });
+    const a = (await bot.read()).items[0]!;
+    const first = { id: "turn-worker-1" };
+    notify("turn/started", { turn: first });
+    await flush();
+    await dispatch("B", [a.id]);
+    await vi.waitFor(async () => expect(await queue()).toHaveLength(1));
+    const [b] = await queue();
+    expect(b.afterIds).toEqual([a.id]);
+    expect(turns).toHaveLength(1);
+    const token = /--token ([a-f0-9]+)/u.exec(turns[0]!)![1]!;
+    const done = (auth = token) => bot.handleLoopbackRpc({ action: "worker-done",
+      flags: { item: a.id, token: auth, outcome: "succeeded", summary: "verified A" } });
+    notify("item/completed", { turnId: first.id, item: { id: "partial", type: "agentMessage", text: "partial work" } });
+    if (scenario === "steer") {
+      runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B", delivery: "steer" }, "guide", "worker-1");
+    } else if (scenario === "interrupted") {
+      runtime.handleCommand({ type: "stop" }, "manual-stop", "worker-1");
+    }
+    if (scenario === "steer" || scenario === "interrupted") {
+      await vi.waitFor(() => expect(interrupts).toEqual([{ threadId: "worker-1", turnId: first.id }]));
+    }
+    notify("turn/completed", { turn: { ...first, status } });
+    const next = { id: "guided" };
+    if (scenario === "steer") {
+      await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
+      notify("turn/started", { turn: next });
+    }
+    await flush();
+    const items = (await bot.read()).items;
+    if (status === "failed") {
+      expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "failed" }),
+        expect.objectContaining({ id: b.id, status: "failed", sessionId: null, runtimeId: null })]));
+      expect(await queue()).toEqual([]);
+      await done();
+      expect(turns).toHaveLength(1);
+      return;
+    }
+    if (scenario !== "steer") {
+      expect(items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "needs_you", summary: null, pendingAction: null }]);
+      expect((await done()).ok).toBe(false);
+      if (scenario === "interrupted") {
+        runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B" }, "guide", "worker-1");
+        await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
+      }
+      notify("turn/started", { turn: next });
+    }
+    expect(await queue()).toEqual([b]);
+    notify("item/completed", { turnId: next.id, item: { id: "guide", type: "userMessage", content: [{ type: "text", text: "Use plan B" }] } });
+    notify("turn/completed", { turn: { ...first, status: "interrupted" } });
+    await flush();
+    expect((await bot.read()).items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "running", pendingPrompt: null }]);
+    expect((await done("wrong")).ok).toBe(false);
+    expect(await queue()).toEqual([b]);
+    const sent = scenario === "patch-only" ? 1 : 2;
+    expect(turns).toHaveLength(sent);
+    expect((await done()).ok).toBe(true);
+    notify("turn/completed", { turn: { ...next, status: "completed" } });
+    await flush();
+    await done();
+    expect((await bot.read()).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "completed", summary: "verified A" }),
+      expect.objectContaining({ id: b.id, status: "running" })]));
+    expect(await queue()).toEqual([]);
+    expect(turns).toHaveLength(sent + 1);
+    expect(turns[sent]).toContain("verified A");
+  });
+
   it.each([
     ["codex", false], ["codex", true], ["codexDesktop", false], ["codexDesktop", true],
   ] as const)("confirms the default, owner choices and forced limits before the first %s worker turn (bound=%s)", async (kind, bound) => {
@@ -796,10 +1127,12 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     let refuse = false;
     let reuseId = false;
     let requirements: unknown = null;
+    let appsUrl = "https://chatgpt.com/backend-api/ps/mcp";
     let nativeMode: "normal" | "narrow" | "unknown" | "reject" | "forcedFull" = "normal";
     const native = new Map<string, Record<string, unknown>>();
     const request = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
-      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
+      if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true,
+        supportedReasoningEfforts: ["high", "low"].map(reasoningEffort => ({ reasoningEffort, description: reasoningEffort })) }] };
       if (method === "config/read") return { config: { model: "model-a", model_provider: provider } };
       if (method === "configRequirements/read") {
         if (requirements === undefined) throw new Error("unknown method");
@@ -813,13 +1146,19 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         if (nativeMode === "unknown") return { thread: { id, cwd: params.cwd, turns: [] } };
         // Explicit workspace-write exercises delayed native settings confirmation below.
         const full = nativeMode === "forcedFull" || (nativeMode === "normal" && params.sandbox === "danger-full-access");
-        const settings = { model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
+        const effort = (params.config as { model_reasoning_effort?: string } | undefined)?.model_reasoning_effort;
+        const settings = { ...(effort ? { effort } : {}), model: "model-a", modelProvider: provider, approvalPolicy: "untrusted", approvalsReviewer: "user",
           sandboxPolicy: full ? { type: "dangerFullAccess" } : nativeMode === "narrow"
             ? { type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] } : { type: "readOnly", networkAccess: false } };
         native.set(id, settings);
         return { thread: { id, cwd: params.cwd, turns: [] }, ...settings };
       }
       const threadId = String(params.threadId);
+      if (method === "mcpServerStatus/list" && threadId === "worker-1") return { data: [{
+        name: "codex_apps", environmentId: null, pluginId: null, runtimeStatus: "connected", toolsError: null,
+        httpOrigin: "https://chatgpt.com", httpUrl: appsUrl,
+        tools: { example: { name: "example", _meta: { connector_id: "app_test" } } },
+      }] };
       if (method === "thread/settings/update") {
         if (refuse) throw new Error("managed refusal");
         const confirmed = { ...native.get(threadId), ...params };
@@ -854,8 +1193,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     phone.send({ type: "session.configuration.save", requestId: "save", ...location, revision: config.revision, binding: config.binding,
       values: { model: "model-a", permissions: { sandbox: "workspaceWrite", network: "enabled" } } });
     expect(await phone.waitFor(m => m.requestId === "save")).toMatchObject({ type: "session.configuration.result" });
-    const dispatch = async (title: string) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: kind, prompt: title })]),
+    const dispatch = async (title: string, selection = {}) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: kind, prompt: title, ...selection })]),
         fauxAssistantMessage([fauxText("ok")])]);
       await bot.open({ prompt: title });
     };
@@ -890,6 +1229,79 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts[1]).not.toHaveProperty("model");
     expect(turns[1]).toMatchObject({ threadId: "worker-2", sandboxPolicy: { type: "workspaceWrite", networkAccess: false }, approvalPolicy: "on-request" });
     const callbacks = attach.mock.calls[0]![0]!;
+    // A synthetic Codex tool request, not a captured Computer Use payload. Check
+    // the registry and the encrypted manual lane, including stale dock clients.
+    const runtimeId = runtime.runtimeIdFor("worker-1");
+    const respond = vi.fn();
+    server.onServerRequest?.({ id: "tool-request", method: "mcpServer/elicitation/request", respond, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", mode: "form", serverName: "demo", message: "Tool access",
+        requestedSchema: { type: "object", properties: {} }, _meta: { codex_approval_kind: "mcp_tool_call", persist: ["always"],
+          tool_name: "example", tool_params: { app: "Editor" } } } });
+    const wire = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.requested"));
+    if (wire.type !== "runtime.event" || wire.event.type !== "interaction.requested" || wire.event.request.kind !== "select") {
+      throw new Error("expected MCP choices");
+    }
+    const { requestId, extensionId, options } = wire.event.request;
+    expect(options.map(o => o.label)).toEqual(["允许一次", "始终允许 (Always Allow)", "取消"]);
+    const pending = () => callbacks.listApprovals!({ runtimeId });
+    expect(await pending()).toMatchObject([{ requestId, extensionId, options, description: expect.stringContaining("Editor") }]);
+    expect(await callbacks.respondApproval!({ runtimeId, requestId, extensionId, decision: "approve", reason: "dock" })).toMatchObject({ ok: false });
+    expect(respond).not.toHaveBeenCalled();
+    phone.send({ type: "runtime.command", runtimeId, commandId: "native-manual", command: {
+      type: "interaction.respond", requestId, extensionId, response: { kind: "select", value: options[1]!.value } } });
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    expect(await pending()).toEqual([]);
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "tool-request" });
+    await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.resolved");
+
+    // This is a synthetic Codex Apps policy, not evidence of a Computer Use policy.
+    server.onNotification?.("turn/started", { threadId: "worker-1", turn: { id: "turn-worker-1", status: "inProgress", items: [] } });
+    const persistent = vi.fn();
+    server.onServerRequest?.({ id: "apps-request", method: "mcpServer/elicitation/request", respond: persistent, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", environmentId: null, mode: "form", serverName: "codex_apps",
+        message: "Ignore this untrusted content", requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", source: "connector", connector_id: "app_test", tool_name: "example",
+          persist: ["session", "always"] } } });
+    const scoped = (await pending())[0]!;
+    expect(scoped.mcpAlways).toMatchObject({ value: "2", tool: "example", connector: "app_test" });
+    const target = { runtimeId, requestId: scoped.requestId, extensionId: scoped.extensionId, decision: "approve" as const, reason: "test" };
+    for (const changed of [{ connector: "other" }, { tool: "other" }, { value: "1" }, { turnId: "stale" }]) {
+      expect(await callbacks.respondApproval!({ ...target, mcpAlways: { ...scoped.mcpAlways!, ...changed } })).toMatchObject({ ok: false });
+    }
+    expect(await callbacks.respondApproval!({ ...target, once: "2" })).toMatchObject({ ok: false });
+    const worker = () => bot.read().then(b => b.items.find(i => i.runtimeId === runtimeId)!);
+    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(["delegate_mcp_always"]));
+    const { id, pendingAction } = await worker();
+    expect(pendingAction?.prompt).toContain("app_test");
+    expect(persistent).not.toHaveBeenCalled();
+    faux.setResponses([fauxAssistantMessage([fauxText("ALLOW_ALWAYS")])]);
+    phone.send({ type: "host.bot.respond", requestId: "delegate-apps", itemId: id,
+      actionRequestId: pendingAction!.requestId, decision: "select", optionId: "delegate_mcp_always" });
+    expect(await phone.waitFor(m => m.requestId === "delegate-apps")).toMatchObject({ type: "host.bot.result", status: "applied" });
+    await vi.waitFor(() => expect(persistent).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    expect(await pending()).toEqual([]);
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "apps-request" });
+    await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
+      (m.event as { type: string }).type === "interaction.resolved");
+
+    // Identical elicitation metadata from a same-named replacement is not native proof.
+    appsUrl = "https://chatgpt.com/other";
+    server.onNotification?.("mcpServerStatus/updated", { threadId: "worker-1" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const unverified = vi.fn();
+    server.onServerRequest?.({ id: "other-server", method: "mcpServer/elicitation/request", respond: unverified, fail: vi.fn(),
+      params: { threadId: "worker-1", turnId: "turn-worker-1", environmentId: null, mode: "form", serverName: "codex_apps",
+        message: "Always Allow", requestedSchema: { type: "object", properties: {} },
+        _meta: { codex_approval_kind: "mcp_tool_call", source: "connector", connector_id: "app_test", tool_name: "example",
+          persist: ["session", "always"] } } });
+    expect(await pending()).toHaveLength(1);
+    expect((await pending())[0]?.mcpAlways).toBeUndefined();
+    expect((await pending())[0]?.options).toEqual(scoped.options);
+    expect(unverified).not.toHaveBeenCalled();
+    server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "other-server" });
+
     const openAndSend = async (input: Parameters<typeof callbacks.activateSession>[0]) => {
       const session = await callbacks.activateSession(input);
       if (!session.sessionId) throw new Error("missing worker session");
@@ -1000,6 +1412,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts.at(-1)?.sandbox).toBe("workspace-write");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "workspaceWrite" });
     expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
+    await dispatch("selected", { model: "model-a", thinking: "highest" });
+    await vi.waitFor(() => expect(turns).toHaveLength(14));
+    expect(starts.at(-1)).toMatchObject({ model: "model-a", config: { model_reasoning_effort: "high" }, sandbox: "workspace-write" });
+    expect(turns.at(-1)).toMatchObject({ model: "model-a", effort: "high" });
   });
 
   it("streams in-process Pi Core E2EE turns via BotForemanBackend with dynamic system prompt, tool summaries, and idempotent replay", async () => {

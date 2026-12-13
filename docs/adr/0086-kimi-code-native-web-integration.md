@@ -22,7 +22,7 @@ Status: accepted（适配已实现；隔离链路自动验证通过；移动端�
 
 Host 本地启用后，按配置的 Kimi 数据根和可选显式回环地址选择一个服务。默认数据根沿用 `KIMI_CODE_HOME` / `~/.kimi-code`。版本化读取[官方实例登记][instances]，只使用它提供候选端口和身份；对有效且未过期的登记，仍需在认证后的 `/api/v1/meta` 核对产品版本、能力、启动时间和受支持的 API 契约。Kimi 2.6.3 的登记 `server_id` 与 `/meta.server_id` 是两个不同作用域、不能直接比较；使用登记版本与 `/meta.server_version` 精确相同且启动时间相差不超过 10 秒来绑定本次监听，两个不透明 ID 分别保留，不互相充当会话身份。只接受字面回环地址，拒绝重定向、无认证实例和不匹配的启动身份；找不到或有多个匹配而未指定时不自动选。诊断区分未启用、未运行、未授权、歧义和版本不支持，不把探针失败写成「没有会话」。
 
-REST / WS 使用本机的 Bearer 凭据，限定 Host 内部使用，不写入日志、请求回执、App 或 Relay。探测、连接和重连在 Host 启动关键路径之外，使用独立超时、字节预算和有限退避；默认禁用，用户通过 `orbis host --kimi-code` 或 `ORBIS_KIMI_CODE_ENABLED=1` 明确启用，可用 `KIMI_CODE_HOME` 和 `ORBIS_KIMI_CODE_ENDPOINT` 指定数据根和唯一实例。桌面 Host 同样读取环境变量或 Host 状态目录 `config.json`，QA 桌面 Host 不继承正式 Kimi 配置。停止 Host、取消接入或断线仅解除已建立的连接；不发送 `shutdown` / `takeover`，不释放原生锁、改变工作区信任或接管 TUI。首版只连接已有服务；KIMI-12 增加按需启动，不代为安装或登录。
+REST / WS 使用本机的 Bearer 凭据，限定 Host 内部使用，不写入日志、请求回执、App 或 Relay。探测、连接和重连在 Host 启动关键路径之外，使用独立超时、字节预算和有限退避；默认禁用，用户通过 `orbis host --kimi-code` 或 `ORBIS_KIMI_CODE_ENABLED=1` 明确启用，可用 `KIMI_CODE_HOME` 和 `ORBIS_KIMI_CODE_ENDPOINT` 指定数据根和唯一实例。桌面 Host 同样读取环境变量或 Host 状态目录 `config.json`；隔离测试不继承用户的 Kimi 配置。停止 Host、取消接入或断线仅解除已建立的连接；不发送 `shutdown` / `takeover`，不释放原生锁、改变工作区信任或接管 TUI。首版只连接已有服务；KIMI-12 增加按需启动，不代为安装或登录。
 
 ### 2. 目录、激活与会话身份
 
@@ -64,7 +64,7 @@ Kimi 作为独立 `AgentBackend`（`agentKind: "kimiCode"`）接入 Host。`sess
 - **自动验证。** [Host 加密链路测试](../../packages/host/src/host-service.test.ts) 使用 macOS arm64、真实 Kimi Code 2.6.3、隔离 HOME、合成本机模型、真实 Host / Relay 和参考客户端。当前 Relay 与 2026-11-18 发布的 Relay `20cf37fcb59e41c02e017fda7798e91bff870119` 均通过：配置、新建及恢复同一会话、发消息、审批拒绝、历史和重连、未协商隔离、精确停止及后继队列继续执行。另在旧 Windows Host `v0.1.22` 发布包的原始 JS runtime 上验证回退：同身份重连、无 Kimi 能力、旧目录仍可读取、独立 Kimi 账本不变。这不是 Windows GUI、发布版 App 或 QUIC 的实测。
 - **原生验证。** 真实 Kimi 与第二个原生 WS 客户端验证了同回合订阅、审批允许／拒绝、问答多选与自由文本、另一端先答、归档／恢复及进程重启后的身份。探针首轮的终态断言错误、订阅退出超时、目录字段与索引时序差异、审批工具时间更新及联调夹具失败均保留在本机证据索引 [`.artifacts/kimi-code-adaptation-20261119/verification.json`](../../.artifacts/kimi-code-adaptation-20261119/verification.json)。
 - **构建。** Android Debug APK 与本地签名的 iOS arm64 模拟器包已构建，未安装；移动端定向测试分别通过 38 项和 24 项。候选哈希、首次失败和复测记录见证据索引。未部署生产，未提交 TestFlight。
-- **待验收。** 浏览器 UI 与 Android / iOS 安装闭环、实际发布版 App 的互通矩阵仍待确认，不以参考客户端或本地构建代替。共享 QA 服务当前不可用，未创建或领取本轮 Case；恢复后按 #56 绑定候选和隔离环境，由用户领取验证。
+- **待验收。** 浏览器 UI 与 Android / iOS 安装闭环、实际发布版 App 的互通矩阵仍待确认，不以参考客户端或本地构建代替。
 
 [release]: https://github.com/MoonshotAI/kimi-code/releases/tag/%40moonshot-ai%2Fkimi-code%402.6.3
 [api]: https://github.com/MoonshotAI/kimi-code/blob/b0de2fbd2de04d87689225aafd3912e5d193b62d/docs/en/reference/server-api.md
@@ -75,7 +75,7 @@ Kimi 作为独立 `AgentBackend`（`agentKind: "kimiCode"`）接入 Host。`sess
 
 ## KIMI-10：桌面图形界面（[#58](https://github.com/WGooold/Orbis/issues/58)）
 
-在 Host「设置 → 常规」复用现有开关与应用按钮。保存显式选择后，运行中的 Host 按既有流程重连；暂停的 Host 不自动启动。首次未选择时继承原有本地配置；图形界面的显式选择仅覆盖桌面运行，不改 CLI 配置。共享 QA 构建不展示生产接入开关。
+在 Host「设置 → 常规」复用现有开关与应用按钮。保存显式选择后，运行中的 Host 按既有流程重连；暂停的 Host 不自动启动。首次未选择时继承原有本地配置；图形界面的显式选择仅覆盖桌面运行，不改 CLI 配置。仅在支持 Kimi Code 接入时显示开关。
 
 连接状态来自当前适配器，不从开关、安装状态或 Relay 连接推断。只显示短状态，启动说明放在按需提示中，不要求粘贴凭据。移动端继续按协商能力显示原有选择器和会话组件。
 
@@ -106,3 +106,7 @@ Host 设置在「常规 → 接入 Kimi Code」选择 Web／桌面版；CLI 用 
 先复用可认证的所选实例；认证失败、契约不符、实例歧义、显式回环地址或桌面自定义数据根不触发备用进程。Web 使用已安装的兼容 CLI 在回环后台运行 `kimi web --host 127.0.0.1 --no-open`，丢弃含凭据的原生启动输出。桌面模式只打开已验证签名和版本的官方 macOS arm64 应用，不抢焦点或切到 Web。一个 Host 内的请求合并为一次启动；停用时撤销启动权限，只清理尚未交付的自产 Web 子进程。已接入的服务继续由用户使用。首次安装、登录或模型配置仍由 Kimi 完成。
 
 **验证与交付。** 实现见 [`kimi-launch.ts`](../../packages/host/src/kimi-launch.ts)、[`kimi-runtime.ts`](../../packages/host/src/kimi-runtime.ts)；冷起并发、拒绝、复用和加密请求回归见 `kimi-web-client.test.ts`、`host-service.test.ts`；Host 按钮与状态覆盖见 `OverviewRowHoverTest.cpp`。隔离启动官方 Web 2.6.3，验证先新建、退出 Orbis 后复用、重启原生进程后恢复同一会话；macOS Qt 构建和既有总览回归通过。证据与首轮失败见 [`.artifacts/kimi-demand-launch-20261124/verification.json`](../../.artifacts/kimi-demand-launch-20261124/verification.json)。未部署；真实 Desktop 窗口和手机安装待用户验证。
+
+## KIMI-14：会话级恢复
+
+订阅超时只退订该原生会话。回答结果待核对或会话基线失效时，在当前连接上重建该会话的订阅、交互和历史，不重发回答，不影响其他会话。验证：`kimi-web-client.test.ts`、`kimi-interactions.test.ts`。

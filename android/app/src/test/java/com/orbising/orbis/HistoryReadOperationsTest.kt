@@ -279,6 +279,26 @@ class HistoryReadOperationsTest {
         assertEquals("new", nextRound.state.sessionReads.getValue("next-round").leafId)
     }
 
+    // SYNC-LEASE-01: logical source expiry must not override live wire progress.
+    @Test fun `a progressing source transfer outlives its original budget but silence still expires it`() {
+        var source = initial().beginSessionRead("r", SessionReadKind.SOURCE, "source").state
+        source = source.copy(sessionReads = source.sessionReads.mapValues { (_, read) -> read.copy(startedAt = 0) })
+        source = source.queueSessionSync("cmd", PendingSessionSync("r", "s", "sync", "preview", null, historyOperationId = "source"))
+        source = advanceSessionSyncTasks(source, 1_000).state
+        val reducer = RelayReducer()
+        for (sequence in 1..12) {
+            source = reducer.reduce(source, """{"type":"runtime.event","runtimeId":"r","sequence":$sequence,"event":{
+                "type":"session.sync.pending","commandId":"cmd","syncId":"sync","stage":"sending","leaseMs":60000}}""", channel = "msg")
+            source = advanceSessionSyncTasks(source, sequence * 40_000L).state
+            assertTrue(source.ownsHistoryRead("source"))
+        }
+        val unrelated = reducer.reduce(source, """{"type":"runtime.event","runtimeId":"r","sequence":13,"event":{
+            "type":"session.sync.pending","commandId":"cmd","syncId":"other","stage":"sending","leaseMs":60000}}""", channel = "msg")
+        assertFalse(unrelated.sessionSyncCommands.getValue("cmd").awaitingWindowReset)
+        val expired = advanceSessionSyncTasks(unrelated, 630_000).state
+        assertEquals(SessionReadPhase.FAILED, expired.sessionReads.getValue("source").phase)
+    }
+
     @Test fun `partial responses cannot extend source recovery into an unbounded logical wait`() {
         var source = initial().beginSessionRead("r", SessionReadKind.SOURCE, "source").state
         source = source.copy(sessionReads = source.sessionReads.mapValues { (_, read) -> read.copy(startedAt = 0) })

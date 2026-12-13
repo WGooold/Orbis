@@ -116,3 +116,7 @@ Host 作为协调者拥有事务资源和终态判定，设备报告本地提交
 ## 验证
 
 [测试规则](../../AGENTS.md#测试)；[StoreTests.swift](../../ios/Orbis/Tests/StoreTests.swift)；[session-sync-tasks.test.ts](../../packages/host/src/session-sync-tasks.test.ts)；[原始证据](../../.artifacts/)。
+
+### SYNC-LEASE-01｜慢速传输
+
+五分钟记录保留期不再中止活跃处理和发送；后端确认、实际写入分别更新阶段租约，设备确认期从写完开始。复用 `session.sync.pending` 通知设备，原事务 ID 和范围不变。持续发送不消耗空等待通知次数，已耗尽事务不因迟到的通知复活。Android 的来源读取不早于已获续期的当前传输到期。验证：`session-sync-tasks.test.ts`、`StoreTests.swift`、`HistoryReadOperationsTest.kt`。

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, getCurrentSystemPrompt, type TranscriptContext, type Tool } from "@earendil-works/pi-ai";
 import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { WIRE_AGENT_KINDS, type BotStatus } from "@orbis/protocol";
+import { HostBotSnapshotSchema, WIRE_AGENT_KINDS, type BotStatus } from "@orbis/protocol";
 import { Value } from "typebox/value";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import type { BotHistorySessionRecord } from "./bot-history.js";
@@ -201,10 +201,12 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     };
     const root = {
       nodeId: "implement", title: "写", role: "implementer", agentKind: "codex", prompt: "实现",
+      ...(strict ? { model: "native-model", thinking: "highest" } : {}),
       dependsOn: [], joinMode: "all", branch: "bot/implement", readOnly: false, maxReworkRounds: 5, ...refs,
     };
     const review = {
       nodeId: "review", title: "审", role: "reviewer", agentKind: "claude", prompt: "审查",
+      ...(strict ? { model: null, thinking: null } : {}),
       dependsOn: ["implement"], joinMode: "all", branch: "bot/implement", readOnly: true,
       workspaceFrom: " implement ", reworkToNodeId: " implement ", maxReworkRounds: 2,
     };
@@ -233,6 +235,10 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         groupId: draft.groupId, ...review, nodeId: "extra-review", branch: "bot/extra",
         dependsOn: ["extra"], workspaceFrom: " extra ", reworkToNodeId: " extra ",
       });
+      const saved = JSON.parse(await readFile(join(stateDir, "orbis-bot.json"), "utf8")).collabGroups[0].nodeMeta;
+      expect(saved.implement.configuration).toEqual(strict ? { model: "native-model", thinking: "highest" } : undefined);
+      expect(saved.extra.configuration).toEqual(saved.implement.configuration);
+      expect(saved.review.configuration).toBeUndefined();
       expect(reviewed.nodes[3]).toMatchObject({
         workspaceFrom: "extra", readOnly: true, reworkTarget: { nodeId: "extra", maxRounds: 2 },
       });
@@ -966,10 +972,47 @@ async function claudeDispatch(localWait = false) {
   const submit = (result: "accepted" | "rejected" | "unconfirmed" = "accepted") =>
     update({ claude: { type: "submitted", commandId, result } });
   faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage([fauxText("noted")])));
-  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt };
+  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt, faux };
 }
 
 describe("Claude interactive worker completion", () => {
+  // Both orders must retain coverage without allowing an old turn, assistant
+  // text or a duplicate RPC to release a dependent twice.
+  it.each(["before", "after"])("settles the guided report %s native confirmation", async order => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit(); await w.start();
+      const item = await w.read();
+      w.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        stage: "implement", itemId: item.id, message: "also check the second file", rework: false,
+      })]), fauxAssistantMessage("ok")]);
+      await w.manager.open({ prompt: "check both" });
+      const { promptCommandId: commandId, text } = w.sendPrompt.mock.calls[1]![0];
+      const token = /--token (\w+)/.exec(text)?.[1];
+      const guidance = /--guidance ([\w-]+)/.exec(text)?.[1];
+      expect(!!commandId && !!guidance && !!token).toBe(true);
+      expect((await w.report()).ok).toBe(true);
+      await w.end();
+      const report = (summary: string) => w.manager.handleLoopbackRpc({ action: "worker-done",
+        flags: { item: item.id, token, guidance, outcome: "succeeded", summary } });
+      if (order === "before") {
+        expect((await report("both checked")).ok).toBe(true);
+        expect((await report("duplicate")).ok).toBe(true);
+      }
+      await w.update({ claude: { type: "started", commandId: commandId!, turnId: "guided" } });
+      await w.update({ claude: { type: "finished", turnId: "guided", answered: true, summary: "not a report" } });
+      expect(w.launches).toHaveLength(1);
+      await w.update({ claude: { type: "submitted", commandId: commandId!, result: "accepted" } });
+      if (order === "after") {
+        expect(w.launches).toHaveLength(1);
+        expect((await report("both checked")).ok).toBe(true);
+      }
+      expect((await report("late")).ok).toBe(true);
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "both checked" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
   it("fails a rejected first prompt even if no turn started and a receipt later says success", async () => {
     const w = await claudeDispatch();
     try {
@@ -1523,4 +1566,256 @@ describe("idle conversation suggestions", () => {
       expect(f.write).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
+});
+
+it("persists configured manual afterIds across restart and guards an already claimed launch", async () => {
+  const state = await makeTempDir("bot-recover-config-");
+  const { resolver, faux } = makeFauxResolver();
+  const create = () => {
+    const manager = new BotManager(state, { modelResolver: resolver });
+    mockImplementationGoal(manager);
+    return manager;
+  };
+  const requested = { model: "Native", thinking: "highest" };
+  const confirmed = { model: "native-id", thinking: "xhigh" };
+  const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+  const prompts: Parameters<BotHostCallbacks["sendPrompt"]>[0][] = [];
+  const callbacks: BotHostCallbacks = {
+    availableAgents: () => ["pi"], listSessions: async () => [], runtimeStatus: () => "running",
+    activateSession: async request => {
+      const n = launches.push(request);
+      return { runtimeId: `r${n}`, sessionId: `s${n}`, agentKind: "pi", ...(request.configuration ? { binding: { requested, confirmed } } : {}) };
+    },
+    sendPrompt: async args => { prompts.push(args); return true; },
+  };
+  let bot = create();
+  bot.attachHost(callbacks);
+  const dispatch = async (title: string, options = {}) => {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: state, prompt: title, ...options })]), fauxAssistantMessage([fauxText("ok")])]);
+    await bot.open({ prompt: title });
+  };
+  await dispatch("unavailable", { agentKind: "agy" });
+  expect(launches).toHaveLength(0);
+  await dispatch("first");
+  expect(launches[0]?.configuration).toBeUndefined();
+  const first = (await bot.read()).items[0]!;
+  await dispatch("second", { ...requested, afterIds: [first.id] });
+  expect(launches).toHaveLength(1);
+  await bot.dispose();
+  const file = join(state, "orbis-bot.json"), queueFile = join(state, "bot", "internal-state.json");
+  const ledger = JSON.parse(await readFile(file, "utf8")), internal = JSON.parse(await readFile(queueFile, "utf8"));
+  ledger.items[0].status = "completed";
+  expect(internal.queuedDispatches[0].configuration).toEqual(requested);
+  internal.queuedDispatches.push({ ...internal.queuedDispatches[0], id: "interrupted", launchStarted: true });
+  await writeFile(file, JSON.stringify(ledger));
+  await writeFile(queueFile, JSON.stringify(internal));
+  bot = create();
+  bot.attachHost(callbacks);
+  try {
+    await bot.warmup();
+    await bot.warmup();
+    expect(launches).toHaveLength(2);
+    expect(launches[1]?.configuration).toEqual(requested);
+    expect(prompts[1]?.binding).toEqual({ requested, confirmed });
+    expect(prompts[1]?.text).not.toContain("Native");
+    await dispatch("already completed", { ...requested, afterIds: [first.id] });
+    expect(launches[2]?.configuration).toEqual(requested);
+    expect(prompts[2]?.binding).toEqual({ requested, confirmed });
+  } finally { await bot.dispose(); }
+});
+
+// Exercise the actual foreman tool, queue, worker receipt and strict wire projection together.
+async function incrementalDispatch() {
+  const root = await makeTempDir("orbis-incremental-");
+  const repoPath = join(root, "repo");
+  await initGitRepo(repoPath);
+  const { resolver, faux } = makeFauxResolver();
+  const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+  const sends = new Map<string, string>();
+  const start = () => {
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver, autoReleaseMs: 0 });
+    mockImplementationGoal(manager);
+    manager.attachHost({ availableAgents: () => ["codex", "claude"], listSessions: async () => [],
+      activateSession: async req => {
+        const n = launches.push(req);
+        return { agentKind: req.target.agentKind, sessionId: `s-${n}`, runtimeId: `r-${n}` };
+      }, sendPrompt: async ({ runtimeId, text }) => { sends.set(runtimeId, text); return true; }, runtimeStatus: () => "running" });
+    return manager;
+  };
+  let manager = start();
+  await manager.configure({ worktreeRoot: join(root, "worktrees"), projectDirs: [repoPath] });
+  const snapshot = async () => HostBotSnapshotSchema.parse(await manager.read());
+  const dispatch = async (title: string, afterIds: string[] = [], extra: Record<string, unknown> = {}) => {
+    faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+      stage: extra.dependencyKind === "review" ? "research" : "implement", title, repoPath, agentKind: "codex", prompt: title, afterIds, ...extra,
+    })]), fauxAssistantMessage([fauxText("ok")])]);
+    await manager.open({ prompt: title });
+    return snapshot();
+  };
+  const done = async (n: number, verdict?: string, outcome = "succeeded") => {
+    const item = (await snapshot()).items.find(i => i.sessionId === `s-${n}`)!;
+    const token = /--token ([a-f0-9]+)/u.exec(sends.get(`r-${n}`)!)![1]!;
+    faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage([fauxText("ok")])));
+    return manager.handleLoopbackRpc({ action: "worker-done", flags: {
+      item: item.id, token, outcome, summary: `result-${n}`, ...(verdict ? { verdict } : {}),
+    } });
+  };
+  return { dispatch, done, snapshot, launches, sends, repoPath, manager: () => manager,
+    restart: async () => { await manager.dispose(); manager = start(); await manager.warmup(); return snapshot(); } };
+}
+
+describe("incremental dispatch topology (ADR-0110)", () => {
+  it("keeps A standalone until B queues, survives restart, and maps each node to its own original session once", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const solo = await f.dispatch("A");
+      const a = solo.items[0]!;
+      expect(solo.collabGroups ?? []).toHaveLength(0);
+      const queued = await f.dispatch("B", [a.id, a.id]);
+      expect(queued.items).toHaveLength(1);
+      const graph = queued.collabGroups![0]!;
+      expect(graph.nodes).toMatchObject([{ itemId: a.id, status: "running" }, { itemId: null, status: "queued", cwd: null }]);
+      expect(graph.edges).toMatchObject([{ fromNodeId: graph.nodes[0]!.nodeId, toNodeId: graph.nodes[1]!.nodeId }]);
+      expect((await f.restart()).collabGroups?.[0]?.groupId).toBe(graph.groupId);
+      expect(f.launches).toHaveLength(1);
+      await f.done(1);
+      await f.done(1);
+      const live = await f.snapshot();
+      expect(f.launches).toHaveLength(2);
+      expect(new Set(live.items.map(i => i.cwd)).size).toBe(2);
+      expect(live.items.every(i => !i.pipelineGroupId)).toBe(true);
+      expect(live.collabGroups![0]!.nodes.map(n => live.items.find(i => i.id === n.itemId)?.sessionId)).toEqual(["s-1", "s-2"]);
+      expect(live.collabGroups![0]!.nodes.map(n => n.nodeId)).toEqual(graph.nodes.map(n => n.nodeId));
+      expect(f.sends.get("r-2")).toContain("result-1");
+      await f.done(2);
+      const later = await f.dispatch("B", [a.id]);
+      expect(later.collabGroups![0]!.nodes).toHaveLength(3);
+      const joined = await f.dispatch("join", [later.items[0]!.id, live.items[0]!.id]);
+      expect(joined.collabGroups![0]!.edges).toHaveLength(4);
+      expect(joined.collabGroups![0]!.nodes.at(-1)).toMatchObject({ layer: 2, status: "queued" });
+      await f.done(3);
+      const restarted = await f.restart();
+      expect(restarted.collabGroups![0]!.nodes.at(-1)?.dependsOn).toHaveLength(2);
+      expect(f.sends.get("r-4")).toContain("result-2");
+      expect(f.sends.get("r-4")).toContain("result-3");
+      expect(f.launches).toHaveLength(4);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("only reviews an explicit completed checkout with native read-only configuration and an explicit verdict", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const a = (await f.dispatch("implement")).items[0]!;
+      await f.done(1);
+      await f.dispatch("invalid", [a.id], { dependencyKind: "review", agentKind: "claude" });
+      await f.dispatch("invalid", [a.id], { dependencyKind: "review", branch: "other" });
+      await f.dispatch("invalid", [a.id, "missing"]);
+      expect(f.launches).toHaveLength(1);
+      const review = await f.dispatch("check", [a.id], { dependencyKind: "review" });
+      expect(review.collabGroups![0]!.nodes).toMatchObject([{ itemId: a.id }, { role: "reviewer", readOnly: true, cwd: a.cwd }]);
+      expect(f.launches[1]?.configuration?.permissions?.sandbox).toBe("readOnly");
+      expect(f.sends.get("r-2")).toContain((await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: a.cwd })).stdout.trim());
+      await f.done(2);
+      expect((await f.snapshot()).items[0]!.status).toBe("running");
+      await f.done(2, "request_changes");
+      expect((await f.restart()).collabGroups![0]!.nodes[1]).toMatchObject({ verdict: "request_changes", status: "completed" });
+      expect(f.launches).toHaveLength(2);
+      await execFileAsync("git", ["commit", "--allow-empty", "-m", "later"], { cwd: a.cwd });
+      await f.dispatch("stale", [a.id], { dependencyKind: "review" });
+      expect(f.launches).toHaveLength(2);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("keeps a queued review of a relay and cancels its descendants on failure without guessing by title", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const a = (await f.dispatch("same")).items[0]!;
+      await f.dispatch("same");
+      const pending = await f.dispatch("same", [a.id]);
+      const b = pending.collabGroups![0]!.nodes[1]!.nodeId.slice("dispatch:".length);
+      const review = await f.dispatch("same", [b], { dependencyKind: "review" });
+      expect(review.collabGroups![0]!.nodes).toHaveLength(3);
+      expect(review.collabGroups![0]!.nodes[2]!).toMatchObject({ role: "reviewer", status: "queued" });
+      await f.done(1);
+      await f.done(3, undefined, "failed");
+      const end = await f.snapshot();
+      expect(end.collabGroups![0]!.nodes.map(n => n.status)).toEqual(["completed", "failed", "failed"]);
+      expect(end.items).toHaveLength(4);
+      expect(f.launches).toHaveLength(3);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("attaches a read-only review to a queued relay and never creates a second writer in that checkout", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const a = (await f.dispatch("write")).items[0]!;
+      const queued = await f.dispatch("continue", [a.id]);
+      const b = queued.collabGroups![0]!.nodes[1]!.nodeId.slice("dispatch:".length);
+      // The relation narrows the requested stage, even across a queued handoff.
+      await f.dispatch("audit", [b], { dependencyKind: "review", stage: "implement" });
+      await f.done(1);
+      expect((await f.snapshot()).collabGroups![0]!.nodes[2]).toMatchObject({ role: "reviewer", status: "queued" });
+      expect(f.launches).toHaveLength(2);
+      await f.done(2);
+      const graph = (await f.snapshot()).collabGroups![0]!;
+      expect(graph.nodes[2]).toMatchObject({ role: "reviewer", status: "running", cwd: graph.nodes[1]!.cwd,
+        dependsOn: [graph.nodes[1]!.nodeId] });
+      expect(f.launches[2]?.configuration?.permissions?.sandbox).toBe("readOnly");
+      await f.done(3, "approve");
+      expect((await f.snapshot()).collabGroups![0]?.status).toBe("completed");
+      expect(f.launches).toHaveLength(3);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("revokes a queued node before launch; stale IDs and a later parent receipt cannot resurrect it", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const a = (await f.dispatch("write")).items[0]!;
+      const queued = await f.dispatch("continue", [a.id]);
+      const itemId = queued.collabGroups![0]!.nodes[1]!.nodeId.slice("dispatch:".length);
+      await f.dispatch("follow", [itemId]);
+      const cancel = () => f.manager().handleControl({ action: "cancel_queued", itemId });
+      expect((await cancel()).status).toBe("applied");
+      expect((await cancel()).status).toBe("already_resolved");
+      await f.done(1);
+      const restored = await f.restart();
+      expect(restored.items.find(i => i.title === "follow")?.status).toBe("failed");
+      expect(restored.collabGroups ?? []).toHaveLength(0);
+      expect(f.launches).toHaveLength(1);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("does not carry relations, task names or queued launches across a scope change", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const other = join(f.repoPath, "..", "other");
+      await initGitRepo(other);
+      const a = (await f.dispatch("source")).items[0]!;
+      await f.dispatch("pending", [a.id]);
+      await f.manager().configure({ projectDirs: [other] });
+      const after = await f.restart();
+      expect(after.collabGroups ?? []).toHaveLength(0);
+      expect(after.items).toHaveLength(0);
+      await f.dispatch("reject", [a.id], { repoPath: other });
+      expect(f.launches).toHaveLength(1);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
+
+  it("does not replay an interrupted queue claim after a restart", async () => {
+    const f = await incrementalDispatch();
+    try {
+      const a = (await f.dispatch("source")).items[0]!;
+      await f.dispatch("pending", [a.id]);
+      await f.manager().dispose();
+      const path = join(f.repoPath, "..", "state", "bot", "internal-state.json");
+      const state = JSON.parse(await readFile(path, "utf8"));
+      state.queuedDispatches[0].launchStarted = true;
+      await writeFile(path, JSON.stringify(state));
+      await f.restart();
+      await f.done(1);
+      const after = await f.restart();
+      expect(after.collabGroups![0]!.nodes[1]).toMatchObject({ status: "failed", summary: expect.stringContaining("中断") });
+      expect(f.launches).toHaveLength(1);
+    } finally { await f.manager().dispose(); }
+  }, 30_000);
 });

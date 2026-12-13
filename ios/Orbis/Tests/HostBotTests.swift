@@ -4,6 +4,25 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test("Workbench cards reject reassigned runtimes and never infer a target from task metadata")
+    func workbenchSessionIdentity() {
+        let live = RuntimeSummary(runtimeId: "r", name: "worker", cwd: "/repo", status: "running",
+                                  sessionId: "native", codexCatalogId: "codex-history:original")
+        func target(_ runtimeId: String?, _ sessionId: String?, secured: Bool = true) -> WorkbenchTarget? {
+            WorkbenchTarget.resolve(runtimeId: runtimeId, sessionId: sessionId, runtimes: [live],
+                                    secured: secured, cached: ["cached"])
+        }
+        #expect(target("r", nil) == .live(live))
+        #expect(target("r", "native") == .live(live))
+        #expect(target("r", "codex-history:original") == .live(live))
+        #expect(target("r", "original") == .saved("original"))
+        #expect(target(nil, "original") == .saved("original"))
+        #expect(target("missing", "  ") == nil)
+        #expect(target(nil, nil) == nil)
+        #expect(target(nil, "original", secured: false) == nil)
+        #expect(target(nil, "cached", secured: false) == .saved("cached"))
+    }
+
     @Test("Receipt recovery reaches the existing selection dock even with approval delegation")
     func receiptSelection() throws {
         let item: [String: Any] = ["id": "worker", "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
@@ -20,6 +39,18 @@ struct HostBotTests {
             actionRequestId: action.requestId, decision: "select", optionId: opt.id)
         #expect(msg["actionRequestId"] as? String == "receipt-1")
         #expect(msg["optionId"] as? String == "resubmit_receipt")
+    }
+
+    @Test("One-shot delegation must not hide a cross-session decision")
+    func explicitPersistentDecision() throws {
+        let item: [String: Any] = ["id": "worker", "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",
+            "status": "needs_you", "createdAt": 10, "updatedAt": 12,
+            "pendingAction": ["requestId": "act-apps", "kind": "approval", "title": "Check", "prompt": "app_test · example",
+                "options": [["id": "delegate_mcp_always", "label": "委托 Bot 判断始终允许", "tone": "primary"]]]]
+        let snap = try #require(parseHostBotSnapshot(["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot",
+            "status": "needs_you", "items": [item], "allowApprovalDelegation": true]))
+        #expect(snap.workbench.personalCount == 1)
+        #expect(snap.workbench.visibleItems.first?.pendingAction?.options.first?.id == "delegate_mcp_always")
     }
 
     @Test("Workbench entry highlights human decisions, not delegated permission prompts")
@@ -56,6 +87,36 @@ struct HostBotTests {
         #expect(label.contains("2024") && label.hasSuffix("09:07"))
         #expect(botWorkbenchTime(created, watched: true) != label)
         #expect(botWorkbenchTime(0) == nil && botWorkbenchTime(-1) == nil)
+    }
+
+    @Test("A single dispatch becomes a live graph; queued nodes have no session, each live member opens its own")
+    func incrementalWorkbench() throws {
+        func item(_ id: String) -> [String: Any] {
+            ["id": id, "title": "same", "repoPath": "/repo", "cwd": "/repo", "agentKind": "codex",
+             "status": "completed", "sessionId": "s-" + id]
+        }
+        var raw: [String: Any] = ["revision": 1, "name": "Bot", "enabled": true, "homeDir": "/bot", "status": "running", "items": [item("A")]]
+        #expect(try #require(parseHostBotSnapshot(raw)).workbench.items.count == 1)
+        let a: [String: Any] = ["nodeId": "dispatch:A", "itemId": "A", "title": "same", "role": "implementer", "agentKind": "codex", "status": "completed"]
+        var b: [String: Any] = ["nodeId": "dispatch:B", "title": "same", "role": "reviewer", "agentKind": "codex", "status": "queued", "dependsOn": ["dispatch:A"]]
+        func snapshot() throws -> BotWorkbench {
+            raw["collabGroups"] = [["groupId": "dispatch:A", "title": "same", "mode": "graph", "status": "running", "nodes": [a, b],
+                "edges": [["fromNodeId": "dispatch:A", "toNodeId": "dispatch:B", "kind": "depends_on"]]]]
+            return try #require(parseHostBotSnapshot(raw)).workbench
+        }
+        let queued = try snapshot()
+        #expect(queued.items.isEmpty && queued.groups.count == 1 && queued.runningCount == 1)
+        let card = try #require(queued.groups.first)
+        #expect(card.group.edges.count == 1 && card.sequence.count == 2)
+        #expect(card.sequence[1].isDispatchNode && card.sequence[1].originalItem(in: card.members) == nil)
+        b["itemId"] = "B"
+        raw["items"] = [item("B"), item("A")]
+        let stale = try #require(snapshot().groups.first)
+        #expect(stale.sequence[1].originalItem(in: stale.members) == nil)
+        b["status"] = "completed"
+        let live = try #require(snapshot().groups.first)
+        #expect(live.sequence.compactMap { $0.originalItem(in: live.members)?.sessionId } == ["s-A", "s-B"])
+        #expect(live.sequence[0].originalItem(in: live.members + live.members) == nil)
     }
 
     @Test("Workbench counts cards, not node tasks, and keeps all worker rounds addressable")

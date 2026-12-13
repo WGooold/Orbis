@@ -83,4 +83,4 @@ APP 从第一个版本起就把"已配对电脑"当成单数：`CredentialStore`
 
 启动恢复先展示本地缓存时，保留等待同一 Session 运行窗口的归属；目录随后到达即进入正常聊天并使用既有来源同步。匹配优先采用 Session 身份，旧 Runtime 标识复用到其他 Session 时继续等待原会话。缓存首屏只读取一次，其他会话的更新和重连不结束等待；用户返回、另选会话或发起新会话时结束自动恢复。启动记录随本地缓存在后台读取。
 
-实现见 [LastSessionRestorer.kt](../../android/app/src/main/java/com/orbising/orbis/LastSessionRestorer.kt) 与 [HostConnection.kt](../../android/app/src/main/java/com/orbising/orbis/HostConnection.kt)；回归见 [LastSessionRestorerTest.kt](../../android/app/src/test/java/com/orbising/orbis/LastSessionRestorerTest.kt)。保留原终止式历史回退的对照在 8 项用例中失败 3 项，修复后连同启动缓存与来源同步共 52 项定向测试通过。证据见 [本次验证目录](../../.artifacts/android-last-session-restore-20261118/)，原断言与首次失败分别保留。代码已本地实现，未部署；安装包、共享 QA 候选登记与用户验收待完成。
+实现见 [LastSessionRestorer.kt](../../android/app/src/main/java/com/orbising/orbis/LastSessionRestorer.kt) 与 [HostConnection.kt](../../android/app/src/main/java/com/orbising/orbis/HostConnection.kt)；回归见 [LastSessionRestorerTest.kt](../../android/app/src/test/java/com/orbising/orbis/LastSessionRestorerTest.kt)。保留原终止式历史回退的对照在 8 项用例中失败 3 项，修复后连同启动缓存与来源同步共 52 项定向测试通过。证据见 [本次验证目录](../../.artifacts/android-last-session-restore-20261118/)，原断言与首次失败分别保留。代码已本地实现，未部署；安装包与用户验收待完成。

@@ -82,4 +82,4 @@ Codex Desktop 仍保留已有 `quit` 命令，因为它的 Host 实现负责关�
 - Host 定向 Vitest：设备能力协商、能力投影、命令路由与旧握手回退断言通过。
 - TypeScript 类型检查通过。
 
-仍未宣称完成：真实四家原生服务的跨版本联动、Android / iOS 安装验收、Windows Host 安装验收、部署和用户验收。`SHARED-VIEW-01`–`04` 的真实验收仍按 AGENTS.md 使用隔离合成会话和共享 QA 流程，不代领测试轮次。
+仍未宣称完成：真实四家原生服务的跨版本联动、Android / iOS 安装验收、Windows Host 安装验收、部署和用户验收。`SHARED-VIEW-01`–`04` 验收使用隔离的合成会话。

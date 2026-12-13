@@ -247,6 +247,8 @@ type IntegrationCatalog = {
  */
 type ThreadState = {
   id: string;
+  /** Per-thread, never reuse the cwd-based slash command cache for permission scope. */
+  appsToolOwners?: Map<string, string>;
   cwd: string;
   name: string | undefined;
   spawnMode: "tui" | "headless";
@@ -1254,6 +1256,9 @@ export class CodexRuntime implements AgentBackend {
   }
 
   async #refreshIntegrationCatalog(thread: ThreadState): Promise<void> {
+    // Invalidate on refresh. A late reply can fill only its own detached inventory.
+    const owners = new Map<string, string>();
+    thread.appsToolOwners = owners;
     const commands: DynamicSlashCommand[] = [];
     const seen = new Set(CODEX_SLASH_COMMANDS.map((command) => command.name));
     try {
@@ -1271,6 +1276,21 @@ export class CodexRuntime implements AgentBackend {
         threadId: thread.id,
         detail: "toolsAndAuthOnly",
       }) as { data?: unknown };
+      // Untrusted elicitors can supply _meta. Verify the actual configured endpoint
+      // and tool owner from the native thread catalog, not just the server name.
+      const apps = Array.isArray(mcp.data) ? mcp.data.map(object).filter(r => r.name === "codex_apps") : [];
+      const server = apps[0];
+      if (apps.length === 1 && server && server.environmentId === null && server.pluginId === null &&
+          server.runtimeStatus === "connected" && server.toolsError === null && server.httpOrigin === "https://chatgpt.com" &&
+          server.httpUrl === "https://chatgpt.com/backend-api/ps/mcp") {
+        for (const [name, raw] of Object.entries(object(server.tools))) {
+          const tool = object(raw);
+          const meta = object(tool._meta);
+          const connector = meta.connector_id ?? meta.connectorId;
+          if (tool.name === name && typeof connector === "string" &&
+              (meta.connectorId === undefined || meta.connectorId === connector)) owners.set(name, connector);
+        }
+      }
       for (const command of mcpCommands(mcp.data)) {
         if (seen.has(command.name)) continue;
         seen.add(command.name);
@@ -1371,6 +1391,16 @@ export class CodexRuntime implements AgentBackend {
 
   isReady(): boolean {
     return this.#started;
+  }
+
+  mcpAlways(runtimeId: string, requestId: string) {
+    const pending = this.#approvals.get(requestId);
+    const policy = pending?.interaction.mcpAlways;
+    const thread = pending && this.#threads.get(pending.threadId);
+    if (!pending || !policy || pending.submitted || !pending.blocking || pending.interaction.request.expiresAt <= Date.now() ||
+        this.runtimeIdFor(pending.threadId) !== runtimeId || !thread?.turnInProgress || thread.turnId !== policy.turnId ||
+        thread.appsToolOwners?.get(policy.tool) !== policy.connector) return;
+    return policy;
   }
 
   delegableRead(runtimeId: string, requestId: string) {
@@ -2424,6 +2454,13 @@ export class CodexRuntime implements AgentBackend {
     // Reconciliation can recover a missed completion/new turn as well as history. Keep
     // turn diagnostics bound to that native owner instead of carrying a stale retry forever.
     const latestTurn = object(turns.at(-1));
+    // Recover a lost interruption for the turn we were actually tracking. An
+    // interrupted tail on initial load or after a revert is not a live event.
+    if (!epochStarted && !thread.turnInProgress && prior.turnId !== undefined &&
+        latestTurn.id === prior.turnId && latestTurn.status === "interrupted" && prior.turnStartedAt !== undefined) {
+      thread.lastTurn = { turnId: prior.turnId, startedAt: prior.turnStartedAt, outcome: "cancelled" };
+      thread.stopping = false;
+    }
     if (thread.lastError?.turnId !== undefined && thread.lastError.turnId !== latestTurn.id) {
       thread.lastError = undefined;
     }
@@ -2542,11 +2579,7 @@ export class CodexRuntime implements AgentBackend {
     const thread = threadId !== undefined
       ? this.#threads.get(threadId)
       : [...this.#threads.values()].at(-1);
-    if (thread !== undefined && this.#desktopClientProtected.has(thread.id)
-      && (command.type === "user_message" || command.type === "slash.execute")) {
-      this.#commandResult(thread.id, commandId, false, "历史已回退，桌面刷新正在恢复；请稍后重试", "failure");
-      return true;
-    }
+    if (thread && command.type === "slash.execute" && this.#rejectProtectedInput(thread, commandId)) return true;
     switch (command.type) {
       case "user_message": {
         if (thread === undefined) {
@@ -2554,33 +2587,8 @@ export class CodexRuntime implements AgentBackend {
           this.#commandResult(threadId, commandId, false, "没有活跃的 Codex 会话，请重新激活");
           return true;
         }
-        if (command.messageId && thread.observedPhoneMessages.has(command.messageId)) {
-          this.#commandResult(thread.id, commandId, false, "message_id_conflict", "message_id_conflict"); return true;
-        }
-        const permissionError = this.#permissionInputError(thread);
-        if (permissionError) {
-          void this.#recoverPermissions(thread);
-          this.#commandResult(thread.id, commandId, false, permissionError, "failure");
-          return true;
-        }
-        const decision = messageInputDecision(this.#inputState(thread), command.delivery);
-        if (decision.action === "reject") {
-          this.#commandResult(thread.id, commandId, false, decision.error, "failure");
-          return true;
-        }
-        if (decision.action === "queue") return this.#enqueueWhileBusy(thread, { ...command, delivery: decision.delivery }, commandId);
-        // 空闲：起一个新 turn。用户气泡不再由本地合成回显——app-server 持久化后发出的
-        // item/started(UserMessage) 是唯一上屏事件，clientUserMessageId 把 App 的
-        // messageId 钉到该 item 上（clientId 原样带回），与 Pi 的 message_start 单事件链同构。
-        const messageId = command.messageId ?? `user-${Date.now()}`;
-        this.#commandResult(thread.id, commandId, true, undefined, "pending");
-        void this.#startTurn(thread, command.text, command.attachments, command.messageId).then(() => {
-          this.#commandResult(thread.id, commandId, true, undefined, "success");
-        }).catch((error) => {
-          if (thread.observedPhoneMessages.has(messageId)) { this.#commandResult(thread.id, commandId, true, undefined, "success"); return; }
-          this.#failTurnStart(thread, messageId, command.text, error);
-          this.#commandResult(thread.id, commandId, false, describeError(error), error instanceof CodexRequestError && error.outcome === "unconfirmed" ? "unconfirmed" : "failure");
-        });
+        // The device protocol reports rejection via command.result; handled only means we recognized the command.
+        void this.#submitMessage(thread, command, commandId);
         return true;
       }
       case "user_message.cancel": {
@@ -2671,6 +2679,55 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
+  /** Unlike dispatchCommand, report whether the message was admitted, not whether its type was recognized. */
+  async submitBotMessage(runtimeId: string, commandId: string, command: Extract<RuntimeCommand, { type: "user_message" }>): Promise<boolean> {
+    const id = this.#threadIdOf(runtimeId);
+    const thread = id === undefined ? undefined : this.#threads.get(id);
+    if (!thread || !this.ownsRuntime(runtimeId)) return false;
+    return this.#submitMessage(thread, command, commandId);
+  }
+
+  #rejectProtectedInput(thread: ThreadState, commandId?: string): boolean {
+    if (!this.#desktopClientProtected.has(thread.id)) return false;
+    this.#commandResult(thread.id, commandId, false, "历史已回退，桌面刷新正在恢复；请稍后重试", "failure");
+    return true;
+  }
+
+  async #submitMessage(thread: ThreadState, command: Extract<RuntimeCommand, { type: "user_message" }>, commandId?: string): Promise<boolean> {
+    if (this.#rejectProtectedInput(thread, commandId)) return false;
+    if (command.messageId && thread.observedPhoneMessages.has(command.messageId)) {
+      this.#commandResult(thread.id, commandId, false, "message_id_conflict", "message_id_conflict"); return false;
+    }
+    const permissionError = this.#permissionInputError(thread);
+    if (permissionError) {
+      void this.#recoverPermissions(thread);
+      this.#commandResult(thread.id, commandId, false, permissionError, "failure");
+      return false;
+    }
+    const decision = messageInputDecision(this.#inputState(thread), command.delivery);
+    if (decision.action === "reject") {
+      this.#commandResult(thread.id, commandId, false, decision.error, "failure");
+      return false;
+    }
+    if (decision.action === "queue") return this.#enqueueWhileBusy(thread, { ...command, delivery: decision.delivery }, commandId);
+    // 空闲：起一个新 turn。用户气泡不再由本地合成回显——app-server 持久化后发出的
+    // item/started(UserMessage) 是唯一上屏事件，clientUserMessageId 把 App 的
+    // messageId 钉到该 item 上（clientId 原样带回），与 Pi 的 message_start 单事件链同构。
+    const messageId = command.messageId ?? `user-${Date.now()}`;
+    this.#commandResult(thread.id, commandId, true, undefined, "pending");
+    try {
+      await this.#startTurn(thread, command.text, command.attachments, command.messageId);
+    } catch (error) {
+      if (!thread.observedPhoneMessages.has(messageId)) {
+        this.#failTurnStart(thread, messageId, command.text, error);
+        this.#commandResult(thread.id, commandId, false, describeError(error), error instanceof CodexRequestError && error.outcome === "unconfirmed" ? "unconfirmed" : "failure");
+        return false;
+      }
+    }
+    this.#commandResult(thread.id, commandId, true, undefined, "success");
+    return true;
+  }
+
   /**
    * turn 进行中收到消息（对齐 runtime-bridge 的队列语义）：
    * - 无 delivery → 拒绝（Pi 空闲即发、忙时必须给 delivery，这里同样不给就退回）；
@@ -2685,10 +2742,10 @@ export class CodexRuntime implements AgentBackend {
   ): boolean {
     if (command.delivery === undefined) {
       this.#commandResult(thread.id, commandId, false, "runtime_busy");
-      return true;
+      return false;
     }
     if ([...thread.queueResults.values()].filter(item => item.state === "accepted" || item.state === "unconfirmed").length >= 256) {
-      this.#commandResult(thread.id, commandId, false, "queue_full", "failure"); return true;
+      this.#commandResult(thread.id, commandId, false, "queue_full", "failure"); return false;
     }
     const messageId = command.messageId ?? `queued-${Date.now()}`;
     const queued: QueuedTurn = {
@@ -2765,6 +2822,10 @@ export class CodexRuntime implements AgentBackend {
   }
 
   #queueEvent(thread: ThreadState, event: Extract<RuntimeEvent, { type: "message.queued" }>): void {
+    // The native turn needs the dispatch envelope; queue previews and replay do not.
+    if (event.queueId.startsWith("bot:") && event.text) {
+      event = { ...event, text: event.text.replace(/(--token(?:\s+|=))[\da-f]{12,}\b/gi, "$1[redacted]") };
+    }
     thread.queueResults.set(event.queueId, event);
     // Never evict an unresolved input. Terminal delivery receipts have a bounded replay window.
     while (thread.queueResults.size > 256) {
@@ -3233,6 +3294,10 @@ export class CodexRuntime implements AgentBackend {
         && thread.entries.some(entry => entry.entryId === itemId)) return true;
     }
     if (method === "turn/started" && turnId !== undefined && thread.turnOrder.includes(turnId) && thread.turnId !== turnId) return true;
+    // The next turn/start can already be in flight before its turn/started.
+    // Replaying the interruption in this gap would drain one more queued input.
+    if (method === "turn/completed" && thread.turnId === undefined && thread.turnInProgress &&
+        thread.lastTurn?.outcome === "cancelled" && thread.lastTurn.turnId === turnId) return true;
     // An older completed turn may remain in the retained prefix, but it cannot finish a
     // different currently running turn. When reconciliation has already cleared turnId,
     // accept the completion so pending approvals and failed-turn diagnostics are settled.
@@ -4432,6 +4497,9 @@ export class CodexRuntime implements AgentBackend {
           if (owner !== undefined && owner.turnId !== started.id) this.#settleCompactionTurn(thread, owner.turnId, "idle");
           thread.asyncInputs.updateTurn(started.id, "inProgress");
           if (thread.turnId !== started.id && thread.turnId !== undefined) thread.liveMessages.delete(`codex-checklist:${thread.turnId}`);
+          // An interruption can precede the first committed item. Remember even an
+          // empty turn so a replayed start cannot displace its queued successor.
+          if (!thread.turnOrder.includes(started.id)) thread.turnOrder.push(started.id);
           thread.turnId = started.id;
           if (thread.currentTurnConfiguration?.turnId !== started.id) delete thread.configurationReadAt;
           // app-server 的 startedAt 是秒级 epoch；本端事件用毫秒，统一乘 1000。
@@ -4571,7 +4639,7 @@ export class CodexRuntime implements AgentBackend {
         ? Math.min(params.autoResolutionMs, APPROVAL_TTL_MS) : APPROVAL_TTL_MS;
       const interaction = prepareCodexInteraction(request.method, params, {
         runtimeId: this.runtimeIdFor(thread.id), requestId, extensionId: "codex", expiresAt: Date.now() + timeoutMs,
-      }, typeof params.itemId === "string" ? thread.approvalItems.get(params.itemId) : undefined);
+      }, typeof params.itemId === "string" ? thread.approvalItems.get(params.itemId) : undefined, thread.appsToolOwners);
       const timer = setTimeout(() => {
         const pending = this.#approvals.get(requestId);
         if (pending === undefined) return;

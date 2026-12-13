@@ -205,7 +205,7 @@ iPad 常驻侧边栏，根页面保持挂载（M14 / ADR-0054），两条路径�
 - **二进制核对。** 对照不含 `editDraft` 符号，各候选含该符号。
 - **界面回归（Orbis iOS Standard 2）。** 草稿相关的 `testDraftSurvivesBackNavigationAndSlashRequiresSelection`、上传发送 / 失败恢复、`testDesignAlignmentRootDraftAndExplicitProtocolChoice`、`testMaterialAppearanceSwitchPersistsAcrossLaunches`、`testMaterialAppearanceRefreshesMountedHomeCard`、`testTypingOverLongTranscriptKeepsTheDraft` 通过。`testDraftHardwareReturnAndDesktopOnlySelection`（第 374 行）和 `testSendingWhileTheSessionStartsWaitsAndSubmitsOnceItIsOnline`（两版各 0/3，均止于发送后 1s 等待）在对照版同样失败，为既有失败，断言保留。`testNativeTurnFileReviewShowsSourceAndReadsOnlySelectedDetail`（第 819 行）与 `testTurnFileReviewDarkAppearance`（第 900 行）止于预览变更卡片按钮未出现，撤回本任务源码的对照构建同样失败，为既有失败。
 
-证据见 [.artifacts/ios-composer-draft-20261114](../../.artifacts/ios-composer-draft-20261114/verification.json)。部署未进行；共享测试看板 `orbis-qa` 连接失败，登记待补。iPad 真机输入体感、中文输入法组字、启动中输入后会话上线仍待用户验证。
+证据见 [.artifacts/ios-composer-draft-20261114](../../.artifacts/ios-composer-draft-20261114/verification.json)。部署未进行。iPad 真机输入体感、中文输入法组字、启动中输入后会话上线仍待用户验证。
 
 用户验收：同日真机（iPad Air 11-inch (M2)，Debug 构建含本项）打字时 CPU 仍高，未通过；主要开销在输入框测量，见 PERF-13。
 

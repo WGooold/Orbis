@@ -1,3 +1,4 @@
+import { assertWorkerSelection, resolveWorkerChoice, type WorkerSelection } from "./bot-worker-selection.js";
 /** DeepSeek Harness backend: ACP owns execution; the matching persistence API owns history. */
 import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
@@ -244,10 +245,23 @@ export class DshAcpRuntime implements AgentBackend {
     if (!id) throw new Error("DSH 没有返回会话 ID");
     await context?.onCreated?.({ sessionId: publicId(id), spawnMode: "headless" });
     let configOptions = objects(response.configOptions);
-    for (const [configId, desired] of [["model", context?.configuration?.model], ["reasoning_effort", context?.configuration?.thinking]] as const) {
+    const requested = context?.workerSelection;
+    const confirmed: WorkerSelection = {};
+    for (const [configId, name] of [["model", "model"], ["reasoning_effort", "thinking"]] as const) {
+      const rows = configOptions.filter(item => item.id === configId);
+      if (requested?.[name] !== undefined && (rows.length !== 1 || rows[0]?.type !== "select")) {
+        throw new Error(`DSH ACP ${name} 选择器缺失或不唯一`);
+      }
+      const option = rows[0];
+      const choices = optionChoices(option?.options);
+      const desired = requested?.[name] === undefined ? context?.configuration?.[name]
+        : name === "thinking" && requested.thinking === "highest"
+          ? wireOption(resolveWorkerChoice(name, requested.thinking, choices))
+          : resolveWorkerChoice(name, requested[name], choices.map(choice => ({ ...choice, value: wireOption(choice.value) })));
       if (desired === undefined) continue;
-      const option = configOptions.find(item => item.id === configId);
-      const choice = option && optionChoices(option.options).find(item => wireOption(item.value) === desired);
+      if (requested) confirmed[name] = desired;
+      context?.requireCurrent?.();
+      const choice = choices.find(item => wireOption(item.value) === desired);
       if (!choice) throw new Error("DeepSeek ACP 配置选项已失效");
       const changed = record(await this.#client.request("session/set_config_option", { sessionId: id, configId, value: choice.value }));
       configOptions = objects(changed.configOptions);
@@ -267,6 +281,10 @@ export class DshAcpRuntime implements AgentBackend {
         entryCache, preparer: new SessionSyncPreparer(),
         running: false, closing: false, cancelRequested: false, pendingStops: new Set(), updates: Promise.resolve(), streamed: new Map(), tools: new Map(), messages: new Map(), lastSeq: log.events.at(-1)?.seq ?? -1,
       };
+      if (requested) {
+        context?.requireCurrent?.();
+        assertWorkerSelection(confirmed, this.#metadata(session).modelSelection ?? {});
+      }
       this.#sessions.set(publicId(id), session);
       session.entries = session.entries.map((entry, order) => this.#toolProducer(session).entry(entry, order));
       session.source.transaction(() => {
@@ -275,7 +293,7 @@ export class DshAcpRuntime implements AgentBackend {
       });
       this.#publishMetadata(session);
       this.#emit(session, { type: "runtime.capabilities", capabilities: this.#capabilities(session) });
-      return { sessionId: publicId(id), spawnMode: "headless" };
+      return { ...(requested ? { workerBinding: { requested, confirmed } } : {}), sessionId: publicId(id), spawnMode: "headless" };
     } catch (error) {
       await this.#client.request("session/close", { sessionId: id }).catch(() => {});
       throw error;
@@ -659,6 +677,7 @@ export class DshRuntime implements AgentBackend {
   readonly #implementation: DshImplementation;
   readonly #endpointUrl: string | undefined;
   #pid: number | undefined;
+  get usesAcp(): boolean { return this.#implementation instanceof DshAcpRuntime; }
   get endpointUrl(): string | undefined { return this.#endpointUrl; }
   get pid(): number | undefined { return this.#pid; }
   setDesktopPid(pid: number | undefined): void { this.#pid = pid; }
