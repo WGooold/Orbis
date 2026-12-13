@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="用工作台卡片的例子，图解 Orbis 主 Bot 如何直接处理、并行派工、收到事件后复验，以及手机、电脑 Host 和编码 Agent 如何协作。">
+<title>Orbis Bot 怎么工作？｜流程与架构图解</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#152839; --muted:#52677a; --teal:#006e61; --line:#d5dfe4;
+  --night:#102538; --signal:#84f0d0; --blue:#9bcbff; --amber:#ffca92;
+  --mono:ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color:var(--ink); background:#f6f8f9; line-height:1.65; -webkit-text-size-adjust:100%;
+}
+* { box-sizing:border-box }
+body,h1,h2,h3,p,ol,ul,dl,dd,figure,fieldset { margin:0 }
+a { color:inherit; text-decoration:none }
+svg { display:block; width:1.35em; height:1.35em; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; flex:none }
+.sprite { position:absolute; width:0; height:0 }
+.wrap { width:min(1120px, 91%); margin-inline:auto }
+header,.brand,nav,.section-head,.switch,.example,.tip,.layer-label,summary,footer { display:flex; align-items:center }
+header,footer,.section-head,.layer-label,summary { justify-content:space-between }
+header { min-height:76px; border-bottom:1px solid var(--line) }
+.brand { gap:10px; font-size:20px; font-weight:750; letter-spacing:-.6px }
+.brand svg { width:34px; height:34px; color:var(--teal) }
+nav { gap:clamp(16px,3vw,36px); font-size:14px; color:var(--muted); font-weight:550 }
+nav span, .eyebrow, .version, .layer-label span { font:600 12px/1.4 var(--mono); letter-spacing:.06em }
+nav span { color:var(--teal); margin-right:6px }
+a:hover,summary:hover { color:var(--teal) }
+:focus-visible { outline:3px solid #178fd1; outline-offset:4px; border-radius:4px }
+section,details { scroll-margin-top:20px }
+.intro { padding:clamp(32px,5vw,64px) 0 clamp(22px,3vw,36px) }
+.eyebrow { display:flex; align-items:center; gap:9px; color:var(--teal); margin-bottom:13px }
+.eyebrow::before { content:''; width:24px; height:2px; background:currentColor }
+h1,h2 { line-height:1.24; letter-spacing:-.045em; text-wrap:balance }
+h1 { font-size:clamp(30px,4.75vw,56px); font-weight:770 }
+h1 em { font-style:normal; color:var(--teal) }
+.intro p,.section-head p { color:var(--muted); font-size:clamp(15px,1.5vw,18px); max-width:49em; margin-top:15px }
+/* The three cases use native radio controls so the map works in offline viewers without scripts. */
+.flow { position:relative; min-inline-size:0; padding:26px clamp(20px,3.1vw,40px) 0; border:0; border-radius:24px; color:white; background:radial-gradient(ellipse at 30% 40%,#153c48 0,transparent 53%),var(--night); box-shadow:0 16px 32px -25px #0b2138a8 }
+.sr,.flow input { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
+.tabline { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:14px }
+.tabline .caption { display:flex; align-items:center; gap:8px; color:#c2d4e3; font-size:13px }
+.caption svg { color:var(--signal); width:18px }
+.switch { gap:4px; padding:4px; border-radius:12px; background:#081b2a; box-shadow:inset 0 0 0 1px #e4f6ff1c }
+.switch label { padding:8px 17px; min-height:40px; display:grid; place-items:center; font-size:14px; line-height:1.35; font-weight:600; border-radius:9px; cursor:pointer; color:#bcd0df }
+.switch label:hover { background:#203c50; color:white }
+#parallel:checked ~ .tabline [for=parallel], #fix:checked ~ .tabline [for=fix], #direct:checked ~ .tabline [for=direct] { background:var(--signal); color:#0b3433 }
+#parallel:focus-visible ~ .tabline [for=parallel], #fix:focus-visible ~ .tabline [for=fix], #direct:focus-visible ~ .tabline [for=direct] { outline:2px solid white; outline-offset:3px }
+.scene { display:none }
+#parallel:checked ~ .parallel, #fix:checked ~ .fix, #direct:checked ~ .direct { display:block }
+.example { gap:12px; font-weight:600; font-size:clamp(17px,2vw,22px); margin:22px 0 14px; line-height:1.5; letter-spacing:-.02em }
+.example svg { width:23px; height:23px; color:var(--signal) }
+.fix .example svg { color:var(--amber) }
+.track { position:relative; background-image:radial-gradient(#c0e6fe20 .85px,transparent 1px); background-size:16px 16px; padding:34px 0 58px; border-block:1px solid #ffffff19 }
+.steps { list-style:none; padding:0; display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); align-items:center; min-height:142px }
+.steps li { display:flex; flex-direction:column; align-items:center; text-align:center; position:relative; gap:4px; min-width:0; font-size:14px; color:#bed1df }
+.steps strong { font-size:17px; font-weight:650; color:#fff; line-height:1.5 }
+.steps small { font-size:13px; line-height:1.55; padding:0 5px }
+.node { display:grid; place-items:center; width:58px; height:58px; margin-bottom:8px; border-radius:18px; color:var(--signal); background:#153e46; border:1px solid #60d7b968; box-shadow:0 0 0 5px #70dac009; font-size:22px }
+.node.host,.node.file { color:var(--blue); background:#1c3854; border-color:#a1d5ff65; box-shadow:none }
+.node.report { background:var(--signal); color:#0a3c36 }
+.node.fault { color:var(--amber); border-color:#ffc48975; background:#443c36; box-shadow:none }
+/* Arrows sit level with the centres of the stage icons. The branch replaces one entire stage. */
+.steps li:not(:last-child)::after { content:''; position:absolute; left:calc(50% + 42px); width:calc(100% - 84px); height:12px; top:23px; background:#8bafbc; clip-path:polygon(0 43%,calc(100% - 7px) 43%,calc(100% - 7px) 0,100% 50%,calc(100% - 7px) 100%,calc(100% - 7px) 57%,0 57%) }
+.parallel .steps li:first-child::after { width:calc(50% - 44px) }
+.steps .fork { gap:6px; padding-inline:4px; align-self:center }
+.fork .lane { width:100%; min-height:38px; border:1px solid #9bcbff47; color:#dfedfb; background:#1d3c53; display:flex; align-items:center; justify-content:space-between; border-radius:10px; padding:5px 11px; font-size:13px }
+.lane b { color:var(--blue); font:650 13px/1.5 var(--mono) }
+.steps .fork:not(:last-child)::after { left:calc(100% + 2px); top:calc(50% - 6px); width:calc(50% - 44px) }
+.fork .lane:nth-child(2) { color:#e1fff8; border-color:#84f0d04a; background:#174249 }
+.fork .lane:nth-child(2) b { color:var(--signal) }
+.parallel .steps li:not(.fork) { transform:translateY(28px) }
+.return { position:absolute; height:29px; bottom:18px; left:30%; width:40%; border:1px dashed #fdc88caa; border-top:0; border-radius:0 0 12px 12px; display:flex; justify-content:center; align-items:flex-end }
+.return::before { content:''; position:absolute; left:-5px; top:0; width:7px; height:7px; border:solid var(--amber); border-width:1.5px 1.5px 0 0; transform:rotate(-45deg) }
+.return span { font-size:12px; line-height:1.6; color:var(--amber); background:var(--night); border-radius:6px; padding:0 9px; transform:translateY(50%) }
+.fix .return { left:10%; width:60% }
+.direct .return { border:none; width:100%; left:0; justify-content:center; bottom:25px }
+.direct .return::before { display:none }
+.direct .return span { color:var(--blue) }
+.tip { min-height:92px; padding:18px 0; gap:18px; font-size:14px; line-height:1.8; color:#d0e2ee }
+.tip b { flex:none; color:var(--signal); font-size:15px; font-weight:600; border-right:1px solid #ffffff30; padding-right:18px }
+.tip code { font:13px var(--mono); color:white }
+/* System boundary: applications above, one Host and its per-Bot runtime inside, resources below. */
+#architecture { padding-top:clamp(54px,7vw,88px) }
+h2 { font-size:clamp(26px,3.55vw,40px) }
+.layout { margin-top:28px; display:grid; grid-template-columns:minmax(0,1.95fr) minmax(268px,1fr); gap:clamp(28px,4.4vw,60px); align-items:start }
+.map { padding:24px; border-radius:22px; border:1px solid var(--line); background:white; text-align:center; font-size:14px }
+.row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:stretch; gap:12px }
+.entry { display:flex; align-items:center; justify-content:center; gap:10px; color:#183953; font-weight:650; font-size:16px }
+.entry svg { color:#397394 }
+.link { color:#50677c; display:flex; align-items:center; justify-content:center; gap:7px; font-size:12px; line-height:1.45; padding:8px 0 }
+.link svg { width:18px; height:24px; color:#5785a0 }
+.enclosure { border:1px solid #c3d7ea; border-radius:17px; padding:15px; background:#f2f7fc }
+.layer-label { margin-bottom:12px; color:#235477; gap:6px; text-align:left; line-height:1.4 }
+.layer-label span { font-weight:500; letter-spacing:0; text-align:right }
+.layer-label b { font-weight:700; font-size:15px }
+.module { background:white; display:flex; flex-direction:column; align-items:center; justify-content:center; border:1px solid #d6e4ef; border-radius:10px; padding:11px 5px; gap:2px; line-height:1.6 }
+.module code,.bridge code { font:600 13px/1.6 var(--mono); color:#235477 }
+.module small,.resource small { color:var(--muted); font-size:13px }
+.bridge { padding:9px 0; flex-wrap:wrap; gap:6px }
+.runtime { background:#e3f4ee; border:1px solid #aed7c8; border-radius:13px; padding:13px }
+.runtime .layer-label { color:#185e51 }
+.runtime .module { border-color:#c8e3d8 }
+.core-row,.resources { display:grid; grid-template-columns:1fr 1.15fr 1fr; align-items:stretch; gap:24px }
+.core-row .module { position:relative }
+.core-row .module:not(:last-child)::after { content:'→'; position:absolute; width:24px; right:-25px; top:calc(50% - 13px); color:#388570; font:18px/26px sans-serif }
+.runtime .core { color:white; background:#0b6259; border-color:#0b6259 }
+.core code { color:#cbfff0; font-size:12px }
+.core b,.module b { font-size:15px }
+.resources { gap:10px; grid-template-columns:repeat(3,minmax(0,1fr)) }
+.resource { display:grid; justify-items:center; gap:3px; line-height:1.6; align-content:start }
+.resource svg { color:var(--teal); width:24px; height:24px; margin-bottom:3px }
+.resource + .resource { border-left:1px solid var(--line) }
+.map figcaption { font-size:12px; text-align:left; color:var(--muted); border-top:1px solid #e2e9ed; margin-top:18px; padding-top:13px; line-height:1.7 }
+.notes { counter-reset:note }
+.notes dt { display:flex; align-items:baseline; gap:10px; font-size:18px; line-height:1.5; font-weight:680; letter-spacing:-.02em; counter-increment:note }
+.notes dt::before { content:'0' counter(note); color:var(--teal); font:600 12px/1.5 var(--mono) }
+.notes dd { color:var(--muted); font-size:15px; line-height:1.85; margin:8px 0 0; padding:0 0 20px 25px }
+.notes dd:not(:last-child) { margin-bottom:20px; border-bottom:1px solid var(--line) }
+.notes strong { font-weight:650; color:var(--ink) }
+#sources { border-block:1px solid var(--line); margin-top:48px; font-size:14px }
+summary { list-style:none; cursor:pointer; padding:18px 2px; font-weight:620; gap:8px }
+summary::-webkit-details-marker { display:none }
+summary svg { width:18px; color:var(--teal) }
+[open] summary svg { transform:rotate(180deg) }
+.files { padding:0 0 20px; color:var(--muted); line-height:1.9; overflow-wrap:anywhere }
+.files li { display:grid; grid-template-columns:140px 1fr; gap:8px }
+.files b { color:var(--ink); font-weight:580 }
+.files code { font-size:13px }
+footer { padding:22px 0 36px; font-size:13px; gap:12px; color:var(--muted) }
+.version { letter-spacing:0; font-weight:500 }
+@media(max-width:960px) {
+  .layout { grid-template-columns:1fr }
+  .notes { display:grid; grid-template-columns:1fr 1fr; column-gap:30px }
+  .notes dt:nth-of-type(2) { grid-area:1/2 } .notes dt:nth-of-type(4) { grid-area:3/2 }
+  .notes dd { grid-row:2 } .notes dd:nth-of-type(n+3) { grid-row:4 }
+  .notes dd:nth-of-type(3) { border:none; margin-bottom:0 }
+  .fork .lane { padding-inline:7px; font-size:12px } .lane b { font-size:12px }
+  .steps small { font-size:12px }
+}
+@media(max-width:780px) {
+  .wrap { width:min(93%,660px) }
+  header { min-height:62px } nav { gap:16px; font-size:13px } nav span { display:none }
+  .brand { font-size:18px; gap:6px } .brand svg { width:29px; height:29px }
+  .flow { padding:18px 20px 0; border-radius:19px }
+  .tabline { gap:12px } .switch { width:100% } .switch label { flex:1; padding-inline:3px; min-height:38px }
+  .example { margin:17px 0 14px; align-items:flex-start; gap:9px; font-size:17px }
+  .example svg { width:20px; margin-top:2px }
+  .track { padding:16px 0 } .steps { display:flex; flex-direction:column; align-items:stretch; gap:23px }
+  .steps li,.steps .fork { display:grid; grid-template-columns:46px minmax(0,1fr); grid-template-rows:auto auto; align-items:center; text-align:left; gap:1px 12px; padding:0 }
+  .parallel .steps li:not(.fork) { transform:none }
+  .node { grid-area:1/1/3/2; margin:0; width:44px; height:44px; border-radius:14px; font-size:18px }
+  .steps strong { font-size:15px; line-height:1.55 }
+  .steps small { font-size:13px; padding:0; line-height:1.5 }
+  .steps li:not(:last-child)::after,.steps .fork:not(:last-child)::after,.parallel .steps li:first-child::after { left:14px; top:calc(100% + 6px); width:16px; transform:rotate(90deg) }
+  .steps .fork { grid-template-columns:minmax(0,1fr); gap:4px; width:calc(100% - 50px); align-self:flex-start; padding-left:13px; border-left:1px solid #71abcc; margin-left:21px }
+  .fork .lane { justify-content:flex-start; min-height:26px; padding:4px 10px; line-height:1.5; font-size:13px; border-radius:7px; position:relative }
+  .fork .lane::before { content:''; position:absolute; width:13px; left:-14px; height:1px; background:#71abcc }
+  .lane b { width:80px; font-size:12px }
+  .steps .fork:not(:last-child)::after { left:-9px }
+  .return,.fix .return,.direct .return { display:none }
+  .tip { display:block; padding:15px 0 18px; font-size:14px; line-height:1.75; min-height:0 }
+  .tip b { display:block; margin-bottom:4px; padding:0; border:0 }
+  .layout { margin-top:20px }
+  .map { padding:17px 12px; font-size:13px; border-radius:17px }
+  .entry { font-size:14px; gap:6px } .link { font-size:12px; gap:3px }
+  .layer-label b { font-size:14px } .layer-label span { font-size:11px }
+  .enclosure,.runtime { padding:11px } .row { gap:7px }
+  .module code,.bridge code { font-size:12px } .module small,.resource small { font-size:12px }
+  .files li { display:block; margin:0 0 10px } .files b { display:block }
+}
+@media(max-width:580px) {
+  .wrap { width:calc(100% - 32px) }
+  .intro { padding-top:28px } .intro p { margin-top:12px }
+  nav a:last-child { display:none }
+  .eyebrow { font-size:11px; margin-bottom:10px }
+  h1 { font-size:clamp(25px,6.9vw,34px) }
+  .notes { display:block }
+  .notes dd:not(:last-child) { padding-bottom:15px; margin-bottom:15px; border-bottom:1px solid var(--line) }
+  .notes dd:last-child { padding-bottom:0 }
+  .core-row { grid-template-columns:1fr; gap:20px }
+  .runtime .module { flex-direction:row; gap:8px; padding:9px 3px; flex-wrap:wrap }
+  .core-row .module:not(:last-child)::after { right:calc(50% - 12px); top:calc(100% - 2px); transform:rotate(90deg) }
+  .core b,.module b { font-size:14px }
+  .map .link { font-size:11px }
+  .module code { font-size:clamp(10px,3vw,12px) }
+  .resource { font-size:13px } .resources { gap:4px }
+  #sources { margin-top:30px } footer { flex-wrap:wrap; font-size:12px }
+}
+@media(max-width:370px) {
+  .wrap { width:calc(100% - 24px) } .flow { padding-inline:14px }
+  .map { padding-inline:8px } .enclosure,.runtime { padding:8px }
+  .switch label { font-size:13px } .lane b { width:69px }
+  .layer-label span { letter-spacing:-.04em } .entry { font-size:13px }
+}
+@media print {
+  :root { background:white; -webkit-print-color-adjust:exact; print-color-adjust:exact }
+  .wrap { width:100% } nav,.switch,footer a { display:none }
+  .map,.steps li, .notes, .flow { break-inside:avoid } #architecture { break-before:page; padding-top:0 }
+}
+</style>
+</head>
+<body id="top">
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="orbit" viewBox="0 0 36 36"><circle cx="18" cy="18" r="11.5" stroke-width="2.6"/><ellipse transform="rotate(-34 18 18)" cx="18" cy="18" rx="18" ry="6.5" stroke-width="2.1"/><circle cx="29.7" cy="7.4" r="3.3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="route" viewBox="0 0 24 24"><path d="M5 7v10m0-5c0-7 13 0 13-5M5 12c0 7 13 0 13 5"/><circle cx="5" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/></symbol>
+  <symbol id="chat" viewBox="0 0 24 24"><path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-6 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z"/><path d="M8 9h8m-8 4h5"/></symbol>
+  <symbol id="bot" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="5"/><path d="M12 7V3m-2 0h4M8.5 12v2m7-2v2M1 12v3m22-3v3"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-8 5 16 3-8h6"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="M8 4H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3"/><rect x="8" y="2" width="8" height="5" rx="2"/><path d="m8 14 3 3 5-6"/></symbol>
+  <symbol id="done" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="again" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8m-2-14v6h6"/></symbol>
+  <symbol id="phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M10 18h4"/></symbol>
+  <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+  <symbol id="both" viewBox="0 0 24 24"><path d="M8 3v18M4 7l4-4 4 4m4-4v18m-4-4 4 4 4-4"/></symbol>
+  <symbol id="model" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5ZM3 7l9 5 9-5m-9 5v10"/></symbol>
+  <symbol id="repo" viewBox="0 0 24 24"><path d="M6 7v10m12-10c0 9-12 3-12 10"/><circle cx="6" cy="5" r="2.5"/><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+</svg>
+<header class="wrap">
+  <a class="brand" href="#top"><svg aria-hidden="true"><use href="#orbit"/></svg>Orbis Bot</a>
+  <nav aria-label="图解目录"><a href="#flow"><span>01</span>工作流程</a><a href="#architecture"><span>02</span>系统架构</a><a href="#sources">源码依据</a></nav>
+</header>
+<main class="wrap">
+  <section id="flow" aria-labelledby="title">
+    <div class="intro">
+      <div class="eyebrow">01 / 工作流程</div>
+      <h1>一条消息，<em>Bot 怎么接手？</em></h1>
+      <p>你说目标，主 Bot 决定自己做还是并行派工，并亲自核对结果。缺少关键信息或需要授权时，它才会问你。</p>
+    </div>
+    <fieldset class="flow">
+      <legend class="sr">选择一个工作流程示例</legend>
+      <input id="parallel" name="scene" type="radio" checked aria-controls="case-parallel">
+      <input id="fix" name="scene" type="radio" aria-controls="case-fix">
+      <input id="direct" name="scene" type="radio" aria-controls="case-direct">
+      <div class="tabline">
+        <div class="caption"><svg aria-hidden="true"><use href="#route"/></svg>切换示例 · 非实时任务</div>
+        <div class="switch"><label for="parallel">并行开发</label><label for="fix">测试失败</label><label for="direct">只查代码</label></div>
+      </div>
+      <div class="scene parallel" id="case-parallel">
+        <p class="example"><svg aria-hidden="true"><use href="#chat"/></svg>“工作台卡片也要能左滑关闭、长按多选。”</p>
+        <div class="track">
+          <ol class="steps" aria-label="并行开发流程">
+            <li><span class="node"><svg aria-hidden="true"><use href="#bot"/></svg></span><strong>主 Bot 拆任务</strong><small>对齐手势和关闭规则</small></li>
+            <li class="fork"><span class="sr">三个编码会话并行：</span><span class="lane"><b>Host</b>关闭接口</span><span class="lane"><b>iOS</b>滑动与多选</span><span class="lane"><b>Android</b>滑动与多选</span></li>
+            <li><span class="node host"><svg aria-hidden="true"><use href="#pulse"/></svg></span><strong>Host 唤醒</strong><small>把任务结果送回主 Bot</small></li>
+            <li><span class="node"><svg aria-hidden="true"><use href="#check"/></svg></span><strong>主 Bot 复验</strong><small>查代码差异、跑测试</small></li>
+            <li><span class="node report"><svg aria-hidden="true"><use href="#done"/></svg></span><strong>你来验收</strong><small>看验证结果和未测项</small></li>
+          </ol>
+          <div class="return"><span>未通过，退回对应的 Agent</span></div>
+        </div>
+        <p class="tip"><b>不用一直问进度</b><span>派工后，主 Bot 结束本轮。电脑上的 Host 收到完工、失败或提问事件，再唤醒主 Bot。复验没通过，主 Bot 就把问题发回原会话。</span></p>
+      </div>
+      <div class="scene fix" id="case-fix">
+        <p class="example"><svg aria-hidden="true"><use href="#again"/></svg>假设复验发现：在 iPhone 上左滑，松手时却打开了会话。</p>
+        <div class="track">
+          <ol class="steps" aria-label="返工流程">
+            <li><span class="node fault"><svg aria-hidden="true"><use href="#search"/></svg></span><strong>定位失败</strong><small>核对触发步骤和日志</small></li>
+            <li><span class="node fault"><svg aria-hidden="true"><use href="#again"/></svg></span><strong>定向返工</strong><small>发回原 iOS 会话</small></li>
+            <li><span class="node host"><svg aria-hidden="true"><use href="#pulse"/></svg></span><strong>Host 再唤醒</strong><small>带回改动位置和摘要</small></li>
+            <li><span class="node"><svg aria-hidden="true"><use href="#check"/></svg></span><strong>重跑失败用例</strong><small>也检查点击和滚动</small></li>
+            <li><span class="node report"><svg aria-hidden="true"><use href="#chat"/></svg></span><strong>如实汇报</strong><small>区分已通过和未验证</small></li>
+          </ol>
+          <div class="return"><span>仍能复现，继续定位</span></div>
+        </div>
+        <p class="tip"><b>不用从头再做</b><span>主 Bot 用 <code>send_to_worker</code> 把复现步骤送回原会话，其他两路不必重开。若没有能跑手势测试的环境，只能报告编译或单测结果，不能说手势已经通过。</span></p>
+      </div>
+      <div class="scene direct" id="case-direct">
+        <p class="example"><svg aria-hidden="true"><use href="#chat"/></svg>“只帮我查一下，移走已结束的卡片会删代码吗？”</p>
+        <div class="track">
+          <ol class="steps" aria-label="只读调研流程">
+            <li><span class="node"><svg aria-hidden="true"><use href="#bot"/></svg></span><strong>确定范围</strong><small>只查，不改文件</small></li>
+            <li><span class="node file"><svg aria-hidden="true"><use href="#search"/></svg></span><strong>搜索入口</strong><small>找到工作台隐藏逻辑</small></li>
+            <li><span class="node file"><svg aria-hidden="true"><use href="#code"/></svg></span><strong>读实现</strong><small>检查任务台账的写入</small></li>
+            <li><span class="node"><svg aria-hidden="true"><use href="#check"/></svg></span><strong>对照测试</strong><small>核对隐藏和恢复用例</small></li>
+            <li><span class="node report"><svg aria-hidden="true"><use href="#chat"/></svg></span><strong>直接回答</strong><small>不删代码，可以找回</small></li>
+          </ol>
+          <div class="return"><span>主 Bot 直接查证 · 无需启动编码会话</span></div>
+        </div>
+        <p class="tip"><b>小事自己做</b><span>主 Bot 可以直接搜索、读文件。这里查到的是 <code>workbenchHidden</code>：它记录卡片是否展示。移走已结束的卡片不会清理工作树，也不会删除会话历史。</span></p>
+      </div>
+    </fieldset>
+  </section>
+  <section id="architecture" aria-labelledby="architecture-title">
+    <div class="section-head"><div>
+      <div class="eyebrow">02 / 系统架构</div>
+      <h2 id="architecture-title">手机是入口，电脑负责运行。</h2>
+      <p>主 Bot 决定下一步做什么。Host 连接设备、执行工具、保存状态，再把变化同步给你。</p>
+    </div></div>
+    <div class="layout">
+      <figure class="map" aria-label="Orbis Bot 组件关系图">
+        <div class="row">
+          <div class="entry"><svg aria-hidden="true"><use href="#phone"/></svg>iOS / Android</div>
+          <div class="entry"><svg aria-hidden="true"><use href="#monitor"/></svg>电脑端 · Qt</div>
+        </div>
+        <div class="row">
+          <div class="link"><svg aria-hidden="true"><use href="#both"/></svg>端到端加密 · 直连或中继</div>
+          <div class="link"><svg aria-hidden="true"><use href="#both"/></svg>本机连接</div>
+        </div>
+        <div class="enclosure">
+          <div class="layer-label"><b>电脑上的 Orbis Host</b><span>接入与调度</span></div>
+          <div class="row">
+            <div class="module"><code>HostService</code><small>设备连接、事件分发</small></div>
+            <div class="module"><code>BotFleetManager</code><small>按 ID 找到对应的 Bot</small></div>
+          </div>
+          <div class="link bridge"><svg aria-hidden="true"><use href="#both"/></svg><code>BotForemanBackend</code> 会话排队与消息回传</div>
+          <div class="runtime">
+            <div class="layer-label"><b>BotManager</b><span>每个 Bot 各有一份</span></div>
+            <div class="core-row">
+              <div class="module"><b>上下文</b><small>对话、记忆、技能</small></div>
+              <div class="module core"><b>主 Bot · Pi Core</b><code>BotCoreEngine</code></div>
+              <div class="module"><b>工具</b><small>读写、执行、派工</small></div>
+            </div>
+          </div>
+        </div>
+        <div class="link"><svg aria-hidden="true"><use href="#both"/></svg>按需调用，结果返回主 Bot</div>
+        <div class="resources">
+          <div class="resource"><svg aria-hidden="true"><use href="#model"/></svg><b>模型服务</b><small>按配置推理</small></div>
+          <div class="resource"><svg aria-hidden="true"><use href="#repo"/></svg><b>本地项目</b><small>文件与工作树</small></div>
+          <div class="resource"><svg aria-hidden="true"><use href="#code"/></svg><b>编码 Agent</b><small>Codex、Claude 等</small></div>
+        </div>
+        <figcaption>同一局域网优先直连，外出时可以走 Relay。中继只转发加密的会话内容，不运行 Bot。主 Bot 运行在电脑上，模型推理是否在本地取决于服务配置。</figcaption>
+      </figure>
+      <dl class="notes">
+        <dt>谁决定派几个 Agent？</dt>
+        <dd><strong>主 Bot 根据任务决定。</strong>它能自己改文件、跑命令，也可以并行派工或另请一个 Agent 只读审查。Host 提供这些操作，不预设每次都走同一套流程。</dd>
+        <dt>为什么只回“继续”也能接上？</dt>
+        <dd>主 Bot 会结合当前会话、任务状态和长期记忆理解这句话。每个 Bot 有自己的记录和负责目录，<strong>记住偏好不等于获得授权。</strong></dd>
+        <dt>工作台在流程里扮演什么角色？</dt>
+        <dd>Host 把任务台账整理成快照，供手机和电脑查看。你可以看进度、回应请求，也可以留在聊天页。<strong>隐藏卡片、停止任务、清理工作树是三件事。</strong></dd>
+        <dt>什么时候才算做完？</dt>
+        <dd>编码 Agent 的摘要只是线索。主 Bot 还要核对代码和测试退出码。在当前的手动合入模式下，<strong>验证通过也不会自动写入主分支。</strong>推送、部署需单独授权。</dd>
+      </dl>
+    </div>
+  </section>
+  <details id="sources">
+    <summary>源码依据与版本范围<svg aria-hidden="true"><use href="#down"/></svg></summary>
+    <div class="files">
+      <p>按 Orbis 的 <code>main @ 9bfb930c</code> 绘制。图一是流程示例，不代表工作台手势功能已经上线。页面不读取电脑的实时状态。</p>
+      <p>以下 Host 文件位于 <code>packages/host/src/</code>：</p>
+      <ul class="files">
+        <li><b>消息与多 Bot</b><code>host-service.ts · bot-foreman-backend.ts · bot-fleet.ts</code></li>
+        <li><b>上下文与推理</b><code>bot-preamble.ts · bot-core-engine.ts · bot-session-store.ts</code></li>
+        <li><b>内置工具和派工</b><code>bot-coding-tools.ts · bot-tools.ts · bot-worker-selection.ts</code></li>
+        <li><b>事件与工作台</b><code>bot-manager.ts → observeRuntimeUpdate / #wakeOrPublish / #manageWorkbench</code></li>
+        <li><b>行为回归</b><code>bot-autonomy.test.ts · bot-manager.test.ts</code></li>
+      </ul>
+      <p>跨端快照：<code>packages/protocol/src/host-bot.ts → HostBotSnapshot</code>。架构决策：<code>docs/adr/0114-bot-autonomous-control-and-workbench-decoupling.md</code>，Bot 自主编排与 Host 基础能力的分工。</p>
+    </div>
+  </details>
+</main>
+<footer class="wrap"><span class="version">Orbis Bot · main @ 9bfb930c</span><a href="#top">回到顶部 ↑</a></footer>
+</body>
+</html>
