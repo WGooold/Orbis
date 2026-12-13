@@ -415,26 +415,24 @@ struct OrbisBotTopBar: View {
                 OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                     .disabled(store.connection != .secured)
                     .accessibilityIdentifier("orbis-bot-settings")
-                Button(action: onOpenWorkbench) {
-                    Image(systemName: "rectangle.split.3x1")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(personal ? palette.warning : palette.accent)
-                        .frame(width: 44, height: 48)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .topTrailing) {
-                            if count > 0 {
-                                Text(count > 99 ? "99+" : String(count))
-                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                    .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
-                                    .foregroundStyle(personal ? palette.warning : palette.accent)
-                                    .background(palette.lift, in: Capsule())
-                            }
+                OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), action: onOpenWorkbench)
+                    .overlay(alignment: .topTrailing) {
+                        if count > 0 {
+                            let tint = personal ? palette.warning : palette.accent
+                            Text(count > 99 ? "99+" : String(count))
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                                .foregroundStyle(tint)
+                                .background(tint.opacity(0.12), in: Capsule())
+                                .background(palette.lift, in: Capsule())
+                                .overlay(Capsule().strokeBorder(palette.base, lineWidth: 1))
+                                .offset(x: 2, y: -3)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.tr("打开工作台"))
-                .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
-                .accessibilityIdentifier("orbis-bot-workbench-entry")
+                    }
+                    .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
+                    .accessibilityIdentifier("orbis-bot-workbench-entry")
             }
 
             Rectangle()
@@ -1146,7 +1144,7 @@ struct OrbisBotLiveWorkbench: View {
                     VStack(alignment: .leading, spacing: 10) {
                         if board.hintCount == 0 && external.isEmpty {
                             VStack(spacing: 8) {
-                                Image(systemName: "rectangle.split.3x1").font(.title).foregroundStyle(palette.accent)
+                                Image(systemName: "square.grid.2x2").font(.title).foregroundStyle(palette.secondary)
                                 Text(L10n.tr("暂无任务或跟踪会话")).font(.orbisBody(.semibold))
                                 Text(L10n.tr("从聊天派发任务，或在这里跟踪电脑会话。"))
                                     .font(.orbisCaption()).foregroundStyle(palette.secondary)

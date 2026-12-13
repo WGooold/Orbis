@@ -300,6 +300,9 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(settingsBtn.isHittable)
             XCTAssertGreaterThanOrEqual(entry.frame.minX, settingsBtn.frame.maxX)
             XCTAssertEqual(entry.frame.midY, settingsBtn.frame.midY, accuracy: 1)
+            // BOT-TOOLBAR-02：提醒角标不能改变圆形按钮尺寸或盖住点击区域。
+            XCTAssertEqual(entry.frame.width, settingsBtn.frame.width, accuracy: 1)
+            XCTAssertEqual(entry.frame.height, settingsBtn.frame.height, accuracy: 1)
             capture("orbis-bot-toolbar-\(suffix)", app: app)
             let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
             if UIDevice.current.userInterfaceIdiom == .phone {

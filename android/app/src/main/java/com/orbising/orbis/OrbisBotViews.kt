@@ -35,6 +35,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -698,20 +700,29 @@ internal fun OrbisBotTopBar(
                         count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
                         else -> L10n.tr("打开工作台")
                     }
-                    val color = if (personal) palette.warning else palette.accent
-                    Box(
-                        Modifier.size(RemoteUi.TouchTarget).testTag("orbis-bot-workbench-entry")
-                            .clickable(role = Role.Button, onClick = onOpenWorkbench),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(OrbisSymbols.AccountTree, contentDescription = hint, tint = color, modifier = Modifier.size(22.dp))
-                        if (count > 0) Text(
-                            if (count > 99) "99+" else count.toString(),
-                            modifier = Modifier.align(Alignment.TopEnd).clearAndSetSemantics {}
-                                .background(palette.material.lift, CircleShape).padding(horizontal = 5.dp),
-                            color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
-                            maxLines = 1,
+                    Box {
+                        NeumorphIconButton(
+                            onClick = onOpenWorkbench,
+                            icon = Icons.Rounded.GridView,
+                            contentDescription = hint,
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-workbench-entry"),
                         )
+                        if (count > 0) {
+                            val tint = if (personal) palette.warning else palette.accent
+                            Text(
+                                if (count > 99) "99+" else count.toString(),
+                                modifier = Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-3).dp)
+                                    .clearAndSetSemantics {}
+                                    .background(palette.material.lift, CircleShape)
+                                    .background(tint.copy(alpha = 0.12f), CircleShape)
+                                    .border(1.dp, palette.material.base, CircleShape)
+                                    .sizeIn(minWidth = 18.dp, minHeight = 18.dp)
+                                    .wrapContentSize().padding(horizontal = 5.dp),
+                                color = tint, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             },
@@ -1818,7 +1829,7 @@ internal fun OrbisBotLiveWorkbench(
                 if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 60.dp).testTag("orbis-bot-workbench-empty"),
                         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(OrbisSymbols.AccountTree, contentDescription = null, tint = palette.accent, modifier = Modifier.size(32.dp))
+                        Icon(Icons.Rounded.GridView, contentDescription = null, tint = palette.muted, modifier = Modifier.size(32.dp))
                         Text(L10n.tr("暂无任务或跟踪会话"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
                         Text(L10n.tr("从聊天派发任务，或在这里跟踪电脑会话。"), style = MaterialTheme.typography.bodySmall, color = palette.muted)
                     }

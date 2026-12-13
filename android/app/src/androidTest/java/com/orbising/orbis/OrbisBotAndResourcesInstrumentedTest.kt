@@ -379,6 +379,8 @@ class OrbisBotAndResourcesInstrumentedTest {
             val entryBounds = entry.fetchSemanticsNode().boundsInRoot
             assertTrue(entryBounds.left >= settingsBounds.right)
             assertEquals(settingsBounds.center.y, entryBounds.center.y, 1f)
+            // BOT-TOOLBAR-02：提醒角标不能改变圆形按钮尺寸或盖住点击区域。
+            assertEquals(settingsBounds.size, entryBounds.size)
             capture("orbis-bot-toolbar-$suffix", wholeWindow = true)
             if (InstrumentationRegistry.getInstrumentation()
                     .targetContext.resources.configuration.smallestScreenWidthDp < 600) {
@@ -387,7 +389,7 @@ class OrbisBotAndResourcesInstrumentedTest {
                 compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeRight() }
                 entry.assertIsDisplayed()
             }
-            entry.performClick()
+            entry.performTouchInput { click() }
             back.assertIsDisplayed()
             InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
             entry.assertIsDisplayed().performClick()
