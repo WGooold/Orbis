@@ -1,6 +1,6 @@
 # ADR-0112：由 Host 把关的 Bot 本地交付
 
-状态：实现候选，待总管独立验收。基于 ADR-0107 的 Bot 台账、ADR-0110 的工作台和 ADR-0111 的目录范围。
+状态：已由 [ADR-0114](0114-bot-autonomous-control-and-workbench-decoupling.md) 替代（拆除 Host 封闭式 Grant / Delivery / TaskContract 状态机，收敛为极简正交基建原语 + LLM 自主编排，保留目录边界、审批委托与无重复执行防线）。基于 ADR-0107 的 Bot 台账、ADR-0110 的工作台和 ADR-0111 的目录范围。
 
 ## 用户契约
 

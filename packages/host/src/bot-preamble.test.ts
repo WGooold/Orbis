@@ -31,7 +31,7 @@ describe("shared Bot prompt", () => {
       allowApprovalDelegation: true, availableAgents: ["codex"], skills: [{ directory: "project-docs", name: "Project Docs" }],
       soul: "回答请简短", memory: "习惯使用 TypeScript", receipts: [{ id: "r1", title: "构建", summary: "通过" }],
     });
-    for (const text of ["严禁越界读写或派工：/src/app", "低风险单次请求", "Host 独立核验", "交卷不等于合入",
+    for (const text of ["严禁越界读写或派工：/src/app", "低风险单次请求", "全权托管（full）", "亲自核对 Git diff 与真实测试通过", "交卷不等于合入",
       "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化"]) {
       expect(prompt).toContain(text);
     }

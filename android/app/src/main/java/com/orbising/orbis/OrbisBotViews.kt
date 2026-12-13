@@ -2372,7 +2372,7 @@ internal fun OrbisBotDecisionDock(
                         )
                         NeumorphTextButton(
                             text = L10n.tr("批准继续"),
-                            onClick = { onRespond(pendingItem, "approve", null) },
+                            onClick = { onRespond(pendingItem, "approve_once", null) },
                             enabled = state.e2eReady && !state.botBusy,
                             filled = true,
                             dismissOnClick = false,

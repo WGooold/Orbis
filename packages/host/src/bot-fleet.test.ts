@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider, fauxText } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
@@ -217,7 +217,13 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     await mkdir(webDir, { recursive: true });
     await mkdir(otherSecretDir, { recursive: true });
 
-    const fleet = new BotFleetManager(stateDir);
+    const faux = fauxProvider({ provider: "faux-fleet", models: [{ id: "m1", name: "M1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const modelResolver = new BotModelResolver({ modelsFactory: () => models, preferredModelId: "faux-fleet/m1" });
+    let workerSeq = 0;
+
+    const fleet = new BotFleetManager(stateDir, { modelResolver });
     fleet.attachHost({
       availableAgents: () => ["codex", "claude"],
       listSessions: async () => [
@@ -241,11 +247,14 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
       listKnownDirectories: async () => [apiDir, webDir, otherSecretDir],
       runtimeStatus: () => "idle",
       sendPrompt: async () => true,
-      activateSession: async ({ target }) => ({
-        agentKind: target.agentKind,
-        sessionId: "sess-new",
-        runtimeId: "codex:new",
-      }),
+      activateSession: async ({ target }) => {
+        workerSeq += 1;
+        return {
+          agentKind: target.agentKind,
+          sessionId: `sess-new-${workerSeq}`,
+          runtimeId: `${target.agentKind}:new-${workerSeq}`,
+        };
+      },
     });
 
     // 1. Default Orbis Bot starts unscoped ("全部工作区") and exposes all clean knownDirectories
@@ -283,31 +292,49 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
     expect(blockedWatch.status).toBe("error");
     expect(blockedWatch.message).toContain("不在当前项目 Bot 的管辖范围内");
 
-    // 5. Orchestrating inside out-of-scope repo throws BotError, while omitting repoPath or passing basename "web-app" resolves automatically
+    // 5. Dispatching inside out-of-scope repo is rejected, while omitting repoPath or passing basename "web-app" resolves automatically
     const projMgr = await fleet.getManager(created.snapshot.botId);
-    await expect(
-      projMgr.orchestrateCollaboration({
-        title: "越界派工测试",
-        draft: true,
-        repoPath: otherSecretDir,
-        nodes: [{ nodeId: "n1", title: "非法", role: "implementer", agentKind: "codex", prompt: "noop" }],
-      }),
-    ).rejects.toThrow(/不在当前项目 Bot 的管辖范围内/);
+    const dispatchViaTool = async (args: Parameters<typeof fauxToolCall>[1]) => {
+      let out: Record<string, unknown> = {};
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("dispatch_worker", args)]),
+        (ctx) => {
+          const last = ctx.messages.at(-1);
+          if (last?.role === "toolResult" && last.content[0]?.type === "text") {
+            out = JSON.parse(last.content[0].text) as Record<string, unknown>;
+          }
+          return fauxAssistantMessage([fauxText("ok")]);
+        },
+      ]);
+      await projMgr.open({ prompt: String(args.title ?? "dispatch") });
+      return out;
+    };
 
-    const byBasename = await projMgr.orchestrateCollaboration({
+    const outOfScope = await dispatchViaTool({
+      title: "越界派工测试",
+      repoPath: otherSecretDir,
+      agentKind: "codex",
+      prompt: "noop",
+    });
+    expect(outOfScope.ok).toBe(false);
+    expect(String(outOfScope.error)).toMatch(/不在当前项目 Bot 的管辖范围内/);
+
+    const byBasename = await dispatchViaTool({
       title: "按末级目录名自动定位",
-      draft: true,
       repoPath: "web-app",
-      nodes: [{ nodeId: "n1", title: "前端组件", role: "implementer", agentKind: "codex", prompt: "noop" }],
+      agentKind: "codex",
+      prompt: "noop",
     });
-    expect(byBasename.group.repoPath).toBe(webDir);
+    expect(byBasename.ok).toBe(true);
+    expect(byBasename.cwd).toBe(webDir);
 
-    const byDefault = await projMgr.orchestrateCollaboration({
+    const byDefault = await dispatchViaTool({
       title: "免路径自动取首目录",
-      draft: true,
-      nodes: [{ nodeId: "n2", title: "后端接口", role: "implementer", agentKind: "codex", prompt: "noop" }],
+      agentKind: "codex",
+      prompt: "noop",
     });
-    expect(byDefault.group.repoPath).toBe(apiDir);
+    expect(byDefault.ok).toBe(true);
+    expect(byDefault.cwd).toBe(apiDir);
 
     // The scope is per bot. A legacy folder edit must not transfer full delegation.
     const grant = await fleet.configure({ botId: projectBotId, expectedRevision: (await fleet.read(projectBotId)).revision, decisionMode: "full" });

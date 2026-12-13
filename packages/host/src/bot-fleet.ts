@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -78,7 +79,7 @@ export class BotFleetManager {
   #loaded = false;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
-  readonly #activeAskDepth = new Map<string, number>();
+  readonly #askDepth = new AsyncLocalStorage<number>();
 
   constructor(
     stateDir: string,
@@ -273,10 +274,10 @@ export class BotFleetManager {
     const templates: BotTemplate[] = [...BUILTIN_BOT_TEMPLATES];
     const mergedRuntimeIds = [
       ...new Set([...(snapshot.managedRuntimeIds ?? []), ...allTargets.runtimeIds]),
-    ].slice(0, 512);
+    ].slice(0, 256);
     const mergedSessionIds = [
       ...new Set([...(snapshot.managedSessionIds ?? []), ...allTargets.sessionIds]),
-    ].slice(0, 512);
+    ].slice(0, 256);
     const peerTargets = await this.#collectFleetTargets(snapshot.botId ?? ORBIS_DEFAULT_BOT_ID);
     const filteredExternal = snapshot.deskDigest?.externalSessions
       ? snapshot.deskDigest.externalSessions.filter((s) => {
@@ -407,7 +408,7 @@ export class BotFleetManager {
       };
     }
     await this.#callbacks?.takeForemanOffline?.(id, "bot_deleted").catch(() => undefined);
-    manager.dispose();
+    await manager.dispose();
     this.#managers.delete(id);
     this.#registry.bots = this.#registry.bots.filter((entry) => entry.id !== id);
     await writeAtomicJson(this.#registryPath, this.#registry);
@@ -574,7 +575,7 @@ export class BotFleetManager {
     if (!target.enabled) {
       return { ok: false, botId: target.id, botName: target.name, error: `目标 Bot「${target.name}」当前已停用` };
     }
-    const currentDepth = this.#activeAskDepth.get(fromBotId) ?? 0;
+    const currentDepth = this.#askDepth.getStore() ?? 0;
     if (currentDepth >= 2) {
       return { ok: false, botId: target.id, botName: target.name, error: "已达到多 Bot 协作调用深度上限" };
     }
@@ -594,20 +595,16 @@ export class BotFleetManager {
         return { ok: true, reply: res.text };
       });
     const nextDepth = currentDepth + 1;
-    this.#activeAskDepth.set(target.id, nextDepth);
-    try {
-      const res = await handler({
+    const res = await this.#askDepth.run(nextDepth, () =>
+      handler({
         fromBotId,
         targetBotId: target.id,
         targetBotName: target.name,
         prompt,
         depth: nextDepth,
-      });
-      return { ...res, botId: target.id, botName: target.name };
-    } finally {
-      if (nextDepth <= 1) this.#activeAskDepth.delete(target.id);
-      else this.#activeAskDepth.set(target.id, nextDepth - 1);
-    }
+      }),
+    );
+    return { ...res, botId: target.id, botName: target.name };
   }
 
   #normalizeBotId(botId?: string | null): string {

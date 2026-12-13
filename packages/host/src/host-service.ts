@@ -4092,7 +4092,6 @@ export class HostService {
             const owner = backend;
             const idle = this.#runtimesSnapshot().find(r => r.sessionId === createdId &&
               !beforeIds.has(r.runtimeId) && owner.ownsRuntime(r.runtimeId));
-            if (kind === AGY_KIND && requested) throw new BotWorkerStartupError(createdId, idle?.runtimeId ?? null, error);
             let closed = false;
             try { closed = !!idle && this.#botCloseRuntime(idle.runtimeId, createdId, kind); }
             catch (closeError) { throw new BotWorkerStartupError(createdId, idle?.runtimeId ?? null, closeError); }

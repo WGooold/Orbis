@@ -448,7 +448,7 @@ export class AgyRuntime implements AgentBackend {
       check();
       const options = (["model", "thinking"] as const).map(name => `${name}: ${choicesText(session.options[name]?.choices ?? [])}`);
       const reason = error instanceof Error ? error.message.slice(0, 300) : "AGY 配置未确认";
-      return { requested, confirmed: {}, generation, blocked: `${reason}；首句未发送。${options.join("；")}` };
+      return { requested, confirmed, generation, revision: session.configRevision, blocked: `${reason}；首句未发送。${options.join("；")}` };
     } finally { session.configuring = false; }
   }
 
@@ -482,9 +482,13 @@ export class AgyRuntime implements AgentBackend {
     const session = this.#active.get(id), client = this.#client;
     if (!session || !client || this.#stopping || session.closing || session.configuring || session.turn || session.queue.length || session.receipts.has(commandId)) return false;
     if (binding) {
-      if (session.workerFirstPending && (session.receipts.size || session.entries.length)) return false;
-      if (binding.blocked || binding.generation !== session.generation || binding.revision !== session.configRevision) return false;
-      this.#verifySelection(session, binding.confirmed, binding.requested);
+      if (binding.blocked) return false;
+      if (session.workerFirstPending && (session.receipts.size || session.entries.length || binding.generation !== session.generation)) return false;
+      try {
+        this.#verifySelection(session, binding.confirmed, binding.requested);
+      } catch {
+        return false;
+      }
     }
     return new Promise(resolve => {
       this.#submit(session, client, commandId, { type: "user_message", messageId: commandId, text }, binding, resolve);

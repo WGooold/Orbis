@@ -72,7 +72,18 @@ export class BotCoreEngine {
   private archivedTranscript: BotCoreTranscriptMessage[] = [];
   private forceNewSessionNextInit = false;
   private closed = false;
-  private readonly authFailedProviders = new Set<string>();
+  private static readonly AUTH_FAILURE_TTL_MS = 5 * 60_000;
+  private readonly authFailedProviders = new Map<string, number>();
+
+  private isProviderAuthFailed(provider: string): boolean {
+    const expiresAt = this.authFailedProviders.get(provider);
+    if (expiresAt === undefined) return false;
+    if (expiresAt <= Date.now()) {
+      this.authFailedProviders.delete(provider);
+      return false;
+    }
+    return true;
+  }
 
   constructor(options: BotCoreEngineOptions) {
     this.options = options;
@@ -131,9 +142,9 @@ export class BotCoreEngine {
   async resolveModel(preferredModelId?: string | null, resetProvider = false): Promise<BotModelResolution> {
     const effectivePref = this.effectivePreferredModelId(preferredModelId);
     let resolved = await this.options.modelResolver.resolve(effectivePref);
-    if (resolved.ready && !resetProvider && !effectivePref && this.authFailedProviders.has(resolved.provider)) {
+    if (resolved.ready && !resetProvider && !effectivePref && this.isProviderAuthFailed(resolved.provider)) {
       const candidates = await this.options.modelResolver.listCandidates();
-      const fallback = candidates.find((c) => !this.authFailedProviders.has(c.provider));
+      const fallback = candidates.find((c) => !this.isProviderAuthFailed(c.provider));
       if (fallback) {
         resolved = {
           ready: true,
@@ -202,10 +213,14 @@ export class BotCoreEngine {
       systemPrompt,
       messages: [{ role: "user", content, timestamp: Date.now() }],
       tools: [],
-    }, { signal, maxTokens: 64 }).result();
-    const [answer] = result.content;
-    return !signal.aborted && result.stopReason === "stop" && result.content.length === 1 &&
-      answer?.type === "text" && answer.text.trim() === expected;
+    }, { signal, maxTokens: 256 }).result();
+    if (signal.aborted || result.stopReason !== "stop" || result.content.some(c => c.type === "toolCall")) return false;
+    const text = result.content
+      .filter((c): c is { type: "text"; text: string } => c.type === "text")
+      .map(c => c.text)
+      .join("")
+      .trim();
+    return text === expected;
   }
 
   /** One isolated, tool-free decision. Never persist these inputs in chat or memory. */
@@ -217,8 +232,9 @@ export class BotCoreEngine {
       messages: [{ role: "user", content: JSON.stringify(data), timestamp: Date.now() }],
     }, { signal, maxTokens: 512 }).result();
     if (signal.aborted || result.stopReason !== "stop" || result.content.some(c => c.type === "toolCall")) return;
-    const text = result.content.map(c => c.type === "text" ? c.text : "").join("");
-    try { return JSON.parse(text); } catch { return; }
+    const raw = result.content.map(c => c.type === "text" ? c.text : "").join("").trim();
+    const fenced = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)?.[1] ?? raw;
+    try { return JSON.parse(fenced); } catch { return; }
   }
 
   /** One isolated, tool-free text reply (used by Orca-aligned ops Tidy-up). */
@@ -376,9 +392,9 @@ export class BotCoreEngine {
       ) {
         const failedProvider = this.activeModel?.provider;
         if (!failedProvider) break;
-        this.authFailedProviders.add(failedProvider);
+        this.authFailedProviders.set(failedProvider, Date.now() + BotCoreEngine.AUTH_FAILURE_TTL_MS);
         const candidates = await this.options.modelResolver.listCandidates();
-        const nextCandidate = candidates.find((c) => !this.authFailedProviders.has(c.provider));
+        const nextCandidate = candidates.find((c) => !this.isProviderAuthFailed(c.provider));
         if (!nextCandidate || run.signal.aborted) break;
         attempts += 1;
         agent.state.messages.splice(beforeCount);
@@ -466,6 +482,7 @@ export class BotCoreEngine {
   }
 
   async setModel(model: Model<Api>): Promise<void> {
+    this.authFailedProviders.delete(model.provider);
     this.activeModelReady = true;
     this.activeModel = model;
     this.activeModelLabel = typeof model.name === "string" && model.name.trim() ? model.name.trim() : model.id;
