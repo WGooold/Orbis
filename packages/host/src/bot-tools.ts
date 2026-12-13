@@ -340,7 +340,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "send_to_worker",
       "向工人发送纠偏或返工指令",
-      "向在途工人发送纠偏指令，或对已完工派单任务原位重开进入下一轮返工（round + 1）。",
+      "在途追加指导沿用本轮，须等工人按最新指导交卷。明确返工（rework=true）或重开已结束任务进入新一轮。",
       Type.Object({
         itemId: Type.String({ minLength: 1 }),
         message: Type.String({ minLength: 1 }),

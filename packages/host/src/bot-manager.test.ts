@@ -947,10 +947,47 @@ async function claudeDispatch(localWait = false) {
   const submit = (result: "accepted" | "rejected" | "unconfirmed" = "accepted") =>
     update({ claude: { type: "submitted", commandId, result } });
   faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage([fauxText("noted")])));
-  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt };
+  return { manager, read, update, report, ask, start, end, submit, launches, sendPrompt, faux };
 }
 
 describe("Claude interactive worker completion", () => {
+  // Both orders must retain coverage without allowing an old turn, assistant
+  // text or a duplicate RPC to release a dependent twice.
+  it.each(["before", "after"])("settles the guided report %s native confirmation", async order => {
+    const w = await claudeDispatch();
+    try {
+      await w.submit(); await w.start();
+      const item = await w.read();
+      w.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        itemId: item.id, message: "also check the second file", rework: false,
+      })]), fauxAssistantMessage("ok")]);
+      await w.manager.open({ prompt: "check both" });
+      const { promptCommandId: commandId, text } = w.sendPrompt.mock.calls[1]![0];
+      const token = /--token (\w+)/.exec(text)?.[1];
+      const guidance = /--guidance ([\w-]+)/.exec(text)?.[1];
+      expect(!!commandId && !!guidance && !!token).toBe(true);
+      expect((await w.report()).ok).toBe(true);
+      await w.end();
+      const report = (summary: string) => w.manager.handleLoopbackRpc({ action: "worker-done",
+        flags: { item: item.id, token, guidance, outcome: "succeeded", summary } });
+      if (order === "before") {
+        expect((await report("both checked")).ok).toBe(true);
+        expect((await report("duplicate")).ok).toBe(true);
+      }
+      await w.update({ claude: { type: "started", commandId: commandId!, turnId: "guided" } });
+      await w.update({ claude: { type: "finished", turnId: "guided", answered: true, summary: "not a report" } });
+      expect(w.launches).toHaveLength(1);
+      await w.update({ claude: { type: "submitted", commandId: commandId!, result: "accepted" } });
+      if (order === "after") {
+        expect(w.launches).toHaveLength(1);
+        expect((await report("both checked")).ok).toBe(true);
+      }
+      expect((await report("late")).ok).toBe(true);
+      expect(await w.read()).toMatchObject({ status: "completed", summary: "both checked" });
+      expect(w.launches).toHaveLength(2);
+    } finally { w.manager.dispose(); }
+  });
+
   it("fails a rejected first prompt even if no turn started and a receipt later says success", async () => {
     const w = await claudeDispatch();
     try {

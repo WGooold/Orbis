@@ -3551,15 +3551,17 @@ export class HostService {
     }
   }
 
-  #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string, binding?: WorkerBinding): boolean | Promise<boolean> {
+  async #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string, binding?: WorkerBinding, delivery?: "followUp"): Promise<boolean> {
     const clean = text.trimStart().startsWith("/") ? ` ${text}` : text;
     const cid = promptCommandId ?? `bot:${randomUUID()}`;
-    const cmd = { type: "user_message" as const, text: clean, messageId: cid };
+    const cmd = { type: "user_message" as const, text: clean, messageId: cid, ...(delivery ? { delivery } : {}) };
     if (isAgyId(runtimeId)) return this.#agy?.sendWorkerPrompt(runtimeId, cid, clean, binding) ?? false;
     // The generic backend also returns handled for synchronous rejections.
     if (runtimeId.startsWith("claude:")) return this.#claudeBackend.isReady() && this.#claudeModsBridge.sendCommand(runtimeId, cid, cmd) === "accepted";
     for (const b of this.#backends) {
-      if (b.isReady() && b.ownsRuntime(runtimeId)) return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
+      if (!b.isReady() || !b.ownsRuntime(runtimeId)) continue;
+      if (b instanceof CodexRuntime) return b.submitBotMessage(runtimeId, cid, cmd);
+      return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
     }
     return false;
   }
@@ -3892,7 +3894,7 @@ export class HostService {
         if (!this.#agy || !binding.generation || !binding.blocked) throw new BotError("没有可接续的 AGY 配置");
         return this.#agy.prepareWorker(runtimeId, binding.generation, requested, check);
       },
-      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId, binding }) => {
+      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId, binding, delivery }) => {
         if (expectedCwd !== undefined) {
           const live = this.#freshWorkerRuntime(runtimeId, sessionId, agentKind);
           if (!live?.cwd) return false;
@@ -3906,7 +3908,7 @@ export class HostService {
           if (!live || binding.blocked || this.#disabledSources.has(agentKind)) return false;
           assertWorkerSelection(binding.confirmed, workerLiveSelection(agentKind, live));
         }
-        return this.#botSendPrompt(runtimeId, text, promptCommandId, binding);
+        return this.#botSendPrompt(runtimeId, text, promptCommandId, binding, delivery);
       },
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive, freshWorkerOnly }) => {
@@ -4106,7 +4108,7 @@ export class HostService {
           const accepted = await this.#botSendPrompt(found.runtimeId, prompt, promptCommandId, binding);
           if (binding && !accepted) throw new BotError("原工人会话或配置已变化，消息未发送");
           if (kind === "claude" && !accepted) throw new BotError("Claude Code 已连接，但首句未能提交，请检查电脑端");
-          if (codexWorker && !accepted) throw new BotError("Codex 子会话未接受首句");
+          if (isWorkerPurpose && isCodexKind(kind) && !accepted) throw new BotError("Codex 子会话未接受消息");
         }
         return {
           agentKind: kind,

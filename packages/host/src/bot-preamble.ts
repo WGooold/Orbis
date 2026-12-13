@@ -108,6 +108,7 @@ export function renderWorkerDispatchPrompt(input: {
   binPath: string;
   targetCwd: string;
   workerToken: string;
+  guidanceId?: string;
   upstreamSummaries?: readonly { id: string; title: string; summary: string | null }[];
   prompt: string;
 }): string {
@@ -125,9 +126,10 @@ export function renderWorkerDispatchPrompt(input: {
   return [
     `[Orbis Bot 子会话契约 — 任务 ${input.itemId}]`,
     `你是电脑常驻总管派发的独立编码子会话（工作目录：${input.targetCwd}）。`,
+    ...(input.guidanceId ? ["这是同一任务的追加指导。完成原任务和截至本条的全部要求后，用本条交卷命令报告完整结果。"] : []),
     "只使用本条指令中的本轮回执凭据，不复用历史命令，不在摘要或回复中输出凭据。",
     `1. 不自行合并或清理工作树，不转交此类选择题。遇到需求歧义或阻塞需上游拍板时，执行：\`${cli} worker-ask --item ${input.itemId} --token ${input.workerToken} --question "<一句话问题>" [--options "选项A|选项B"]\`，随后立即结束当前回合等待回复。`,
-    `2. 完成任务或确认无法继续时，执行：\`${cli} worker-done --item ${input.itemId} --token ${input.workerToken} --outcome <succeeded|failed> [--verdict <approve|request_changes>] --summary "<核心改动与验证结果>"\` 交卷。`,
+    `2. 完成任务或确认无法继续时，执行：\`${cli} worker-done --item ${input.itemId} --token ${input.workerToken}${input.guidanceId ? ` --guidance ${input.guidanceId}` : ""} --outcome <succeeded|failed> [--verdict <approve|request_changes>] --summary "<核心改动与验证结果>"\` 交卷。`,
     "3. 严禁修改工作目录之外的其他仓库或删除 Git Worktree。",
     ...upstreamBlock,
     "",
