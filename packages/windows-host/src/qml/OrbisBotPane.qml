@@ -1281,7 +1281,7 @@ Item {
                                                                     })
                                                                 }
                                                                 const rw = n.reworkTarget
-                                                                const rwTarget = typeof rw === "string" ? rw : (rw && rw.targetNodeId ? String(rw.targetNodeId) : "")
+                                                                const rwTarget = typeof rw === "string" ? rw : (rw && (rw.nodeId || rw.targetNodeId) ? String(rw.nodeId || rw.targetNodeId) : "")
                                                                 if (rwTarget && byId[rwTarget]) {
                                                                     effEdges.push({
                                                                         fromNodeId: n.nodeId,

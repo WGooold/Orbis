@@ -30,10 +30,10 @@ metadata:
    - **发现层（Frontmatter \`name\` + \`description\`）**：常驻在当前 Bot 系统提示词中（除非设置 \`disable-model-invocation: true\` 仅允许 \`/skill:<name>\` 手动调用）。\`description\` 必须一句话写清「做什么 + 什么时候触发」。
    - **入口层（\`SKILL.md\` 正文）**：仅在命中技能并调用 \`read_skill\` 时加载，保留核心流程、硬性约束与分支路由，控制篇幅精炼。
    - **参考与资源层（\`references/*\`、\`scripts/*\`、\`assets/*\`）**：大段协议规范、多分支细则、示例模板或确定性辅助脚本拆入子文件，在 \`SKILL.md\` 中注明何时通过 \`read_skill({ skill, file })\` 按需读取，避免一次性塞满上下文。
-3. **贴合 Orbis Bot 领班边界**：
-   - Orbis Bot 自身是进程内编排领班（无直接 \`bash\` 工具）。
-   - 若技能用于**领班自身编排/审查/汇报/记忆决策**，直接在 \`SKILL.md\` 写明领班工具组合与输出规范；
-   - 若技能包含需要在业务代码仓库执行的构建、改码或 \`scripts/*\` 脚本，在 \`SKILL.md\` 中写明调用 \`dispatch_worker\` / \`orchestrate_collaboration\` 派发编码 Worker 时应注入的硬约束或脚本路径（\`~/.agents/skills/<directory>/scripts/...\`）。
+3. **贴合 Orbis Bot 能力边界**：
+   - Orbis Bot 既具备内置编码与命令工具（\`read\` / \`grep\` / \`find\` / \`ls\` / \`edit\` / \`write\` / \`bash\`），也具备工作台、历史、记忆与多 Agent 编排工具。
+   - 若技能用于**直接执行、编排、审查、汇报或记忆治理**，直接在 \`SKILL.md\` 写明工具组合与输出规范；
+   - 若技能需要派发外部编码 Worker 在隔离工作树执行，在 \`SKILL.md\` 中写明调用 \`dispatch_worker\` / \`send_to_worker\` 时应传递的关键约束或脚本路径（\`~/.agents/skills/<directory>/scripts/...\`）。
 
 详细的目录解剖、Frontmatter 字段规范（含 \`disable-model-invocation: true\`）与标准模板请按需读取 \`references/skill-spec.md\`。
 

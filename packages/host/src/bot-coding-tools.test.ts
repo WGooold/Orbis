@@ -98,6 +98,36 @@ describe("createBotCodingTools (isolated built-in tools)", () => {
     );
   });
 
+  it("allows read and bash(cwd) inside extra authorized worktree roots while still blocking unrelated directories", async () => {
+    const botHome = await makeTempDir("orbis-bot-home-");
+    const projectDir = await makeTempDir("orbis-bot-proj-");
+    const worktreeDir = await makeTempDir("orbis-bot-wt-");
+    const unrelatedDir = await makeTempDir("orbis-bot-other-");
+    await fs.writeFile(path.join(worktreeDir, "diff.txt"), "worktree-change\n", "utf8");
+    await fs.writeFile(path.join(unrelatedDir, "secret.txt"), "secret\n", "utf8");
+
+    const tools = createBotCodingTools({
+      botHomeDir: botHome,
+      getProjectDirs: () => [projectDir],
+      getExtraAllowedRoots: () => [worktreeDir],
+    });
+    const readTool = tools.find((t) => t.name === "read")!;
+    const bashTool = tools.find((t) => t.name === "bash")!;
+
+    const readRes = await readTool.execute("wt-read", { path: path.join(worktreeDir, "diff.txt") });
+    expect(readRes.content.map((c: { type: string; text?: string }) => c.text ?? "").join("")).toContain("worktree-change");
+
+    const bashRes = await bashTool.execute("wt-bash", { command: "cat diff.txt", cwd: worktreeDir });
+    expect(bashRes.content.map((c: { type: string; text?: string }) => c.text ?? "").join("")).toContain("worktree-change");
+
+    await expect(bashTool.execute("bad-bash", { command: "pwd", cwd: unrelatedDir })).rejects.toThrow(
+      /超出当前项目 Bot 的管辖目录边界/,
+    );
+    await expect(readTool.execute("bad-read", { path: path.join(unrelatedDir, "secret.txt") })).rejects.toThrow(
+      /超出当前项目 Bot 的管辖目录边界/,
+    );
+  });
+
   // BOT-LONG-01: explicit tool budgets must not silently shrink to 30 minutes.
   it("uses the requested bash timeout even for long commands", async () => {
     const dir = await makeTempDir("orbis-bot-timeout-");

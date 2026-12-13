@@ -2,7 +2,7 @@
 
 - 日期：2026-12-09
 - 状态：Proposed（实施中）
-- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0102](0102-host-resident-orbis-bot.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)、[ADR-0107](0107-proactive-foreman-orbis-bot.md)、[ADR-0111](0111-project-scoped-multi-bot-and-directory-boundaries.md)
+- 关联：[ADR-0051](0051-ui-style-motion-and-visual-stability-freeze.md)、[ADR-0064](0064-protocol-compatibility.md)、[ADR-0070](0070-unified-design-and-interaction.md)、[ADR-0102](0102-host-resident-orbis-bot.md)、[ADR-0106](0106-unified-cross-platform-agent-catalog.md)、[ADR-0107](0107-proactive-foreman-orbis-bot.md)、[ADR-0111](0111-project-scoped-multi-bot-and-directory-boundaries.md)、[ADR-0114](0114-bot-autonomous-control-and-workbench-decoupling.md)
 
 ## 背景与核心矛盾
 
