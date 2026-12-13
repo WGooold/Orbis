@@ -12,6 +12,9 @@ import type { PiCommand } from "./spawner.js";
 
 export const AGY_VERSION = "1.5.17";
 export type AgyProfile = ReturnType<typeof agyProfile>;
+export interface AgyConnection extends AcpConnection {
+  readonly brainDir?: string | undefined;
+}
 export type AgyProcessOptions = {
   env?: NodeJS.ProcessEnv; cli?: PiCommand; signal?: AbortSignal; verify?: typeof verifyAgyKey;
   onAuthorizationUrl?: (url: string) => void;
@@ -270,7 +273,7 @@ export async function writeAgySettings(profile: AgyProfile, auth: AgyAuthConfig)
 /** Headless service; only the explicit local setup flow may start browser authentication. */
 export async function openAgyProfile(stateDir: string, signal: AbortSignal, options: AgyProcessOptions & {
   key?: unknown; auth?: AgyAuthConfig;
-}): Promise<AcpConnection> {
+}): Promise<AgyConnection> {
   signal.throwIfAborted();
   const auth = parseAgyAuthConfig(options.auth ?? options.key);
   if (!auth) throw new Error(agyKeyFailure("invalid"));
@@ -307,7 +310,7 @@ export async function openAgyProfile(stateDir: string, signal: AbortSignal, opti
       if (!agyUsesGoogle(auth.authMethod)) await client.request("authenticate", { methodId: auth.authMethod }, 20_000);
       signal.throwIfAborted();
       if (!client.connected) throw new Error("ACP 已断开");
-      return client;
+      return Object.assign(client, { brainDir: profile.brain });
     } finally { signal.removeEventListener("abort", abort); }
   } catch (error) {
     if (client) await client.stop();

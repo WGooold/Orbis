@@ -125,3 +125,12 @@ AGY 仍没有建会前模型目录。不得为了探测而另建会话、借用�
 3. 先持久登记工人，再次核对代际、修订和选择；异步提交围栏之后、发出 `session/prompt` 之前再检查一次。不把 `dispatchCommand` 的 `handled` 当作送达。`modelSelection` 表示选择，`currentTurnConfigurationSupported: false` 仍然成立。
 
 选项缺失、歧义、拒绝或未确认时保留未发送的任务，提供原因及有界目录。单次选项写等待 15 秒；超时只隔离该工人，不让通用 ACP 超时逻辑终止共享连接。迟到响应不放行任务，原 RPC 未结束不得重试。仅在同一代际、同一目录、仍为空的原会话可用 `retry_worker_configuration` 接续。连接或身份丢失须人工核对，禁止自动重建、盲发或按目录清理会话。普通 App 和没有配置要求的工人不走选项写入路径。
+
+### AGY-22｜子代理库存投影
+
+`agy acp`（验证版本 `1.5.20`）未提供子代理清单 RPC 或状态通知，子会话步骤除待确认权限外也不经 ACP 推送。为对齐 Claude／Codex／DSH 在 App 的展示，`AgyRuntime` 只读观察当前隔离 profile 下的官方对话日志（`<brain>/<conversationId>/.system_generated/logs/transcript.jsonl`，遇到截断字段时回退 `transcript_full.jsonl`），并结合实时 ACP 子代理审批前缀（`<childId>:<stepId>`），复用既有协议 19 `execution.tasks` / `AgentTaskInventory` 投影至 `execution` 域；不修改协议版本，不读私有数据库，不修改 `hooks.json`，协议 18 沿用原有过滤路径。
+
+- 仅提取有界显示字段（`id`、嵌套 `parentId`、`title <= 80`、`kind <= 48`、`status`），剥离 prompt、正文与工具输出；`shell`／`monitor` 类型名归一化为 `subagent`，避免误归类为后台命令。
+- 仅按配对的 `invoke_subagent`／`manage_subagents` 工具调用及 `CHECKPOINT` 摘要识别子代理与终止关系，忽略普通命令输出中的同名文本；未暴露子会话身份的 `swarm`／`run_workflow`、不可读或超限日志诚实标记部分清单（`availability: "unknown", truncated: true`）；连接前遗留的未完成步骤标记 `unknown`，不误报运行中；断线时保留最后已知列表并标记 `availability: "unknown", truncated: false`。
+- 实现与断言：[`agy-agent-tasks.ts`](../../packages/host/src/agy-agent-tasks.ts)、[`agy-agent-tasks.test.ts`](../../packages/host/src/agy-agent-tasks.test.ts)、[`agy-runtime.ts`](../../packages/host/src/agy-runtime.ts)、[`agy-runtime.test.ts`](../../packages/host/src/agy-runtime.test.ts)、[`agy-approval.ts`](../../packages/host/src/agy-approval.ts)、[`agy-auth.ts`](../../packages/host/src/agy-auth.ts)、[`agy-client.ts`](../../packages/host/src/agy-client.ts)、[`agent-state-facts.test.ts`](../../packages/host/src/agent-state-facts.test.ts)。双端既有 `BackgroundTasksView`／`BackgroundTasksPanel` 与首页摘要无 `agentKind` 限制，无需改动 App（iOS Live Activity 白名单涉及已发版校验兼容，暂不在本项改动）。
+- 自动验证：`npm run typecheck`、改动文件 ESLint 及 11 个 Host 定向测试套件（185 项用例，含协议 18/19 兼容）通过；并对真实 `agy 1.5.20` 隔离 profile 会话日志做离线只读回放核验通过。部署与用户验收：尚未覆盖安装本机 `/Applications/OrbisHost.app`，待用户确认后部署并真机验收。

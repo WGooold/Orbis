@@ -29,8 +29,10 @@ describe("AGY-16 Antigravity auth settings", () => {
     const enterprise = agyProfile(root, "oauth-business");
     expect(api.geminiDir).toBe(join(root, "agy-acp", "home", ".gemini"));
     expect(api.appDataDir).toBe("orbis-agy");
+    expect(api.brain).toBe(join(root, "agy-acp", "home", ".gemini", "orbis-agy", "brain"));
     expect(personal.geminiDir).toContain(join("providers", "antigravity"));
     expect(personal.appDataDir).toBe("antigravity-acp");
+    expect(personal.brain).toBe(join(personal.geminiDir, "antigravity-acp", "brain"));
     expect(enterprise.lock).toBe(personal.lock);
     expect(agyProfile(root, "oauth-personal", "second-instance").lock).not.toBe(personal.lock);
     expect(agyProfile(root, "oauth-personal").lock).toBe(personal.lock);
