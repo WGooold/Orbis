@@ -12,6 +12,8 @@ export interface BotCodingToolsOptions {
   botHomeDir: string;
   /** Returns currently bound project directories (empty means unrestricted host workspace). */
   getProjectDirs: () => readonly string[];
+  /** Optional extra authorized directories (e.g. active managed worktrees derived from bound repos). */
+  getExtraAllowedRoots?: () => readonly string[];
   /** Optional fallback directory when no projectDirs are bound (defaults to os.homedir()). */
   getDefaultCwd?: () => string | null | undefined;
 }
@@ -188,7 +190,8 @@ function assertPathInScope(
   const boundDirs = options.getProjectDirs().map((d) => d.trim()).filter(Boolean);
   if (boundDirs.length === 0) return target;
 
-  const allowedRoots = [...boundDirs, options.botHomeDir];
+  const extraRoots = (options.getExtraAllowedRoots?.() ?? []).map((d) => d.trim()).filter(Boolean);
+  const allowedRoots = [...boundDirs, ...extraRoots, options.botHomeDir];
   if (allowedRoots.some((root) => isWithinDir(target, root))) return target;
 
   throw new Error(
@@ -1016,20 +1019,25 @@ function createGrepBotTool(options: BotCodingToolsOptions): AgentTool {
 function createBashBotTool(options: BotCodingToolsOptions): AgentTool {
   const parameters = Type.Object({
     command: Type.String({ description: "Shell command to execute in the workspace directory." }),
+    cwd: Type.Optional(Type.String({ description: "Optional working directory within bound project directories or active worker worktrees." })),
     timeout: Type.Optional(Type.Number({ minimum: 1, description: "Optional timeout in seconds." })),
   });
 
   return {
     name: "bash",
     label: "bash",
-    description: "Execute a shell command in the active workspace directory and return combined stdout/stderr.",
+    description: "Execute a shell command in the active workspace directory (or a specified cwd within project/worktree scope) and return combined stdout/stderr.",
     parameters: parameters as unknown as AgentTool["parameters"],
     async execute(_toolCallId, rawParams, signal, onUpdate) {
       if (signal?.aborted) throw new Error("aborted");
-      const params = (rawParams ?? {}) as { command?: string; timeout?: number };
+      const params = (rawParams ?? {}) as { command?: string; cwd?: string; timeout?: number };
       if (!params.command || !params.command.trim()) throw new Error("缺少 command 参数。");
 
-      const cwd = resolveEffectiveCwd(options);
+      const defaultCwd = resolveEffectiveCwd(options);
+      const cwd = params.cwd?.trim() ? assertPathInScope(params.cwd, defaultCwd, options) : defaultCwd;
+      if (params.cwd?.trim() && (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) {
+        throw new Error(`工作目录不存在: ${cwd}`);
+      }
       const boundDirs = options.getProjectDirs().map((d) => d.trim()).filter(Boolean);
       const { shell, args } = resolveShell();
       const timeoutMs =

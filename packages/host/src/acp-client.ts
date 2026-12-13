@@ -166,7 +166,17 @@ export class AcpClient implements AcpConnection {
         };
         const request: AcpRequest = { method: frame.method, params: record(frame.params),
           respond: result => reply({ result }), reject: message => reply({ error: { code: -32601, message } }) };
-        if (this.onRequest) this.onRequest(request);
+        if (this.onRequest) {
+          // A handler error belongs to that single request/session, not wire corruption of the shared transport.
+          try { this.onRequest(request); }
+          catch {
+            try {
+              if (request.method === "session/request_permission") request.respond({ outcome: { outcome: "cancelled" } });
+              else if (request.method === "elicitation/create") request.respond({ action: "decline" });
+              else reply({ error: { code: -32603, message: "ACP client handler failed" } });
+            } catch { /* Already disconnected or write-bounded. */ }
+          }
+        }
         else if (request.method === "session/request_permission") request.respond({ outcome: { outcome: "cancelled" } });
         else if (request.method === "elicitation/create") request.respond({ action: "decline" });
         else request.reject("Unsupported ACP client method");
@@ -178,7 +188,9 @@ export class AcpClient implements AcpConnection {
             if (pending.method === "session/load" && pending.sessionId === params.sessionId) pending.timer?.refresh();
           }
         }
-        this.onNotification?.(frame.method, params);
+        // A notification handler error is local to that event and must not tear down sibling sessions.
+        try { this.onNotification?.(frame.method, params); }
+        catch { /* Isolated from the shared ACP transport. */ }
       }
       return;
     }

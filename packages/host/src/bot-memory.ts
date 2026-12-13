@@ -613,6 +613,34 @@ export async function readTopicSummaries(homeDir: string): Promise<BotTopicSumma
   return out;
 }
 
+export async function readBotMemoryTopics(
+  homeDir: string,
+  maxContentLength = 65_536,
+): Promise<Array<{ topic: string; content: string }>> {
+  const memDir = join(homeDir, "memory");
+  const dirents = await readdir(memDir, { withFileTypes: true }).catch(() => []);
+  const mdFiles = dirents
+    .filter((d) => d.isFile() && d.name.endsWith(".md") && d.name.toLowerCase() !== "archive.md")
+    .map((d) => d.name)
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, BOT_MEMORY_TOPICS_LIMIT.files);
+
+  const out: Array<{ topic: string; content: string }> = [];
+  for (const fileName of mdFiles) {
+    const rawName = fileName.slice(0, -3);
+    let slug: string;
+    try {
+      slug = sanitizeTopicSlug(rawName);
+    } catch {
+      continue;
+    }
+    if (slug !== rawName) continue;
+    const raw = await readFile(join(memDir, fileName), "utf8").catch(() => "");
+    out.push({ topic: slug, content: raw.slice(0, maxContentLength) });
+  }
+  return out;
+}
+
 export function renderTopicIndexSection(topics: readonly BotTopicSummary[]): string[] {
   if (topics.length === 0) return [];
   const rows: string[] = [];

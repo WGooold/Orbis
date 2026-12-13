@@ -1007,6 +1007,8 @@ final class HostConnection: ObservableObject {
     }
     @Published private(set) var botBusy = false
     @Published private(set) var botError: String? = nil
+    @Published private(set) var botResultSequence = 0
+    @Published private(set) var botLastResultStatus: String? = nil
     @Published private(set) var botFolderSave: BotFolderSave?
     private var botFolderTimeout: Task<Void, Never>?
     private var listedWorkspacePath: String?
@@ -1090,6 +1092,7 @@ final class HostConnection: ObservableObject {
         botSnapshot = nil
         botBusy = false
         botError = nil
+        botLastResultStatus = nil
         botPendingRequestId = nil
         botRequestTimeout?.cancel()
         botRequestTimeout = nil
@@ -4816,7 +4819,15 @@ final class HostConnection: ObservableObject {
             botBusy = false
             let status = message["status"] as? String
             let errMessage = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            botError = status == "error" ? (errMessage?.isEmpty == false ? errMessage : L10n.tr("唤醒 Bot 失败，请重试")) : nil
+            if status == "error" {
+                botError = errMessage?.isEmpty == false ? errMessage : L10n.tr("保存 Bot 设置失败")
+            } else if status == "conflict" {
+                botError = errMessage?.isEmpty == false ? errMessage : L10n.tr("Bot 配置已在其他端更新，请重试")
+            } else {
+                botError = nil
+            }
+            botLastResultStatus = status
+            botResultSequence &+= 1
             if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
                 botSnapshotsById[parsed.botId] = parsed
                 prefetchedBotSnapshotIds.insert(parsed.botId)
@@ -6395,12 +6406,12 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
-    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil) {
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
-        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions)) {
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions)) {
             botBusy = false
             return
         }

@@ -4,7 +4,10 @@ import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import { createModels } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BotManager, BotWorkerStartupError, type BotHostCallbacks } from "./bot-manager.js";
+import { BotModelResolver } from "./bot-model-resolver.js";
 
 // Pause exactly one atomic replacement, not reads or unrelated writers.
 const io = vi.hoisted(() => ({ beforeRename: undefined as ((to: string) => Promise<void>) | undefined }));
@@ -38,6 +41,8 @@ describe("per-Bot project scope commit", () => {
   let root: string, ledgerPath: string, existing: string, first: string, second: string;
   let manager: BotManager;
   let revision: number;
+  let faux: ReturnType<typeof fauxProvider>;
+  let modelResolver: BotModelResolver;
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "orbis-scope-commit-"));
     ledgerPath = join(root, "ledger.json");
@@ -45,7 +50,11 @@ describe("per-Bot project scope commit", () => {
     first = join(root, "first");
     second = join(root, "second");
     await Promise.all([existing, first, second].map(d => mkdir(d)));
-    manager = new BotManager(root, { ledgerPath, internalStatePath: join(root, "internal.json") });
+    faux = fauxProvider({ provider: "faux-scope", models: [{ id: "m1", name: "M1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    modelResolver = new BotModelResolver({ modelsFactory: () => models, preferredModelId: "faux-scope/m1" });
+    manager = new BotManager(root, { ledgerPath, internalStatePath: join(root, "internal.json"), modelResolver });
     revision = (await manager.configure({ projectDirs: [existing] })).snapshot.revision;
   });
   afterEach(async () => {
@@ -70,6 +79,7 @@ describe("per-Bot project scope commit", () => {
   });
 
   function host() {
+    let seq = 0;
     const sessions = [existing, first, existing, first].map((cwd, i) => ({
       agentKind: "claude" as const, sessionId: `sess-${i}`, runtimeId: `claude:${i}`,
       title: `Session ${i}`, cwd, status: "running",
@@ -79,16 +89,33 @@ describe("per-Bot project scope commit", () => {
       // Never start a real foreman turn when the status-update case enqueues an approval.
       foremanRuntimeStatus: () => "running" as const, submitForemanPrompt: vi.fn(async () => true),
       runtimeStatus: () => "idle" as const, sendPrompt: vi.fn(async () => true),
-      activateSession: vi.fn(async () => ({ agentKind: "claude" as const, sessionId: "s", runtimeId: "claude:new" })),
+      activateSession: vi.fn(async () => {
+        seq += 1;
+        return { agentKind: "claude" as const, sessionId: `s-${seq}`, runtimeId: `claude:new-${seq}` };
+      }),
       stopRuntime: vi.fn(async () => true), closeRuntime: vi.fn(async () => true),
     };
   }
 
   const watch = (bot: BotManager, i: number) => bot.watchExternalSession({ runtimeId: `claude:${i}`, watch: true });
-  const draft = (bot: BotManager, repoPath: string) => bot.orchestrateCollaboration({
-    title: "scope probe", draft: true, repoPath,
-    nodes: [{ nodeId: "n1", title: "node", role: "implementer", agentKind: "codex", prompt: "noop" }],
-  });
+  const dispatchProbe = async (bot: BotManager, repoPath: string, prompt = "noop") => {
+    let text = "";
+    let isError = false;
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("dispatch_worker", { title: "scope probe", repoPath, agentKind: "claude", prompt })]),
+      (ctx) => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult") {
+          isError = Boolean(last.isError);
+          text = last.content[0]?.type === "text" ? last.content[0].text : "";
+        }
+        return fauxAssistantMessage([fauxText("ok")]);
+      },
+    ]);
+    await bot.open({ prompt: `dispatch:${repoPath}` });
+    const parsed = (() => { try { return JSON.parse(text) as Record<string, unknown>; } catch { return { ok: false, error: text }; } })();
+    return { isError, text, parsed };
+  };
 
   // Simulate a legacy ledger whose scope was narrowed without refreshing its watches.
   async function coldLedger(...indices: number[]) {
@@ -244,7 +271,7 @@ describe("per-Bot project scope commit", () => {
     expect((await outside).status).toBe(fail ? "applied" : "error");
     await rename;
     const ids = (fail ? [0, 1, 2, 3] : [0, 2]).map(i => `claude:${i}`);
-    const restored = new BotManager(root, { ledgerPath });
+    const restored = new BotManager(root, { ledgerPath, modelResolver });
     restored.attachHost(cb);
     try {
       for (const bot of [manager, restored]) {
@@ -254,11 +281,14 @@ describe("per-Bot project scope commit", () => {
         expect(snapshot.deskDigest?.externalSessions.filter(s => s.watched).map(s => s.runtimeId).sort()).toEqual(ids);
         if (!fail) {
           expect((await watch(bot, 1)).status).toBe("error");
-          await expect(draft(bot, first)).rejects.toThrow(/管辖范围/);
+          const blocked = await dispatchProbe(bot, first);
+          expect(blocked.parsed.ok).toBe(false);
+          expect(String(blocked.parsed.error)).toMatch(/管辖范围/);
           expect((await bot.handleControl({ itemId: oldOutside.id, action: "stop_worker" })).status).toBe("already_resolved");
         }
       }
-      await expect(draft(restored, fail ? first : existing)).resolves.toMatchObject({ launchedNodeIds: [] });
+      const allowed = await dispatchProbe(restored, fail ? first : existing);
+      expect(allowed.parsed.ok).toBe(true);
     } finally { restored.dispose(); }
     expect(cb.closeRuntime).not.toHaveBeenCalled();
     expect(cb.stopRuntime).not.toHaveBeenCalled();
@@ -280,12 +310,14 @@ describe("per-Bot project scope commit", () => {
     expect(saved.items).toEqual([]);
     saved.items = [{ id: "old", origin: "watched", runtimeId: "claude:1", cwd: first, repoPath: first }];
     await writeFile(ledgerPath, JSON.stringify(saved));
-    const restored = new BotManager(root, { ledgerPath });
+    const restored = new BotManager(root, { ledgerPath, modelResolver });
     restored.attachHost(cb);
     try {
       expect((await restored.read()).items).toEqual([]);
       expect((await watch(restored, 1)).status).toBe("error");
-      await expect(draft(restored, first)).rejects.toThrow(/管辖范围/);
+      const blocked = await dispatchProbe(restored, first);
+      expect(blocked.parsed.ok).toBe(false);
+      expect(String(blocked.parsed.error)).toMatch(/管辖范围/);
     } finally { restored.dispose(); }
     expect(cb.closeRuntime).not.toHaveBeenCalled();
     expect(cb.stopRuntime).not.toHaveBeenCalled();
@@ -322,28 +354,29 @@ describe("per-Bot project scope commit", () => {
     expect(cb.closeRuntime).not.toHaveBeenCalled();
   });
 
-  it("does not start an old draft or admit a new out-of-scope draft across a narrowing", async () => {
+  it("does not admit an out-of-scope dispatch across a narrowing", async () => {
     const cb = host();
     manager.attachHost(cb);
     await manager.configure({ projectDirs: [] });
-    const old = await draft(manager, first);
     const gate = pauseRename("ledger.json");
     const edit = manager.configure({ projectDirs: [existing] });
     await gate.entered;
-    const stale = expect(draft(manager, first)).rejects.toThrow(/管辖范围/);
-    const start = manager.handleControl({ action: "start_collab_group", groupId: old.group.groupId });
-    const allowed = draft(manager, existing);
+    const stale = dispatchProbe(manager, first);
     gate.release();
     await edit;
-    await stale;
-    expect((await start).status).toBe("error");
-    expect((await allowed).group.repoPath).toBe(existing);
+    const staleRes = await stale;
+    expect(staleRes.parsed.ok).toBe(false);
+    expect(String(staleRes.parsed.error)).toMatch(/管辖范围/);
     expect(cb.activateSession).not.toHaveBeenCalled();
-    const restored = new BotManager(root, { ledgerPath });
+    const allowed = await dispatchProbe(manager, existing);
+    expect(allowed.parsed.ok).toBe(true);
+    expect(allowed.parsed.cwd).toBe(existing);
+    const restored = new BotManager(root, { ledgerPath, modelResolver });
+    restored.attachHost(cb);
     try {
-      const snapshot = await restored.read();
-      expect(snapshot.collabGroups?.map(g => [g.repoPath, g.status])).toEqual([[first, "draft"], [existing, "draft"]]);
-      await expect(draft(restored, first)).rejects.toThrow(/管辖范围/);
+      const blocked = await dispatchProbe(restored, first);
+      expect(blocked.parsed.ok).toBe(false);
+      expect(String(blocked.parsed.error)).toMatch(/管辖范围/);
     } finally { restored.dispose(); }
   });
 
@@ -475,25 +508,24 @@ describe("per-Bot project scope commit", () => {
     let registeredToken: string | undefined;
     const sendPrompt = vi.fn<BotHostCallbacks["sendPrompt"]>(async ({ runtimeId }) => {
       const saved = JSON.parse(await readFile(ledgerPath, "utf8"));
-      expect(saved.items).toMatchObject([{ runtimeId, sessionId: worker.sessionId, pipelineGroupId: "cg-worker" }]);
-      expect(saved.collabGroups[0].group.nodes[0].itemId).toBe(saved.items[0].id);
+      expect(saved.items).toMatchObject([{ runtimeId, sessionId: worker.sessionId }]);
       registeredToken = JSON.parse(await readFile(join(root, "internal.json"), "utf8")).itemMeta[saved.items[0].id]?.workerToken;
       return mode !== "send failed";
     });
     manager.attachHost({ ...cb, activateSession, sendPrompt });
     await manager.configure({ projectDirs: [existing, first] });
-    const launch = manager.orchestrateCollaboration({
-      groupId: "cg-worker", title: "test", repoPath: first,
-      nodes: [{ nodeId: "n1", title: "node", role: "implementer", agentKind: "claude", prompt: "mock task" }],
-    });
-    if (mode === "ok") await expect(launch).resolves.toMatchObject({ launchedNodeIds: ["n1"] });
-    else await expect(launch).rejects.toThrow();
+    const launch = await dispatchProbe(manager, first, "mock task");
+    if (mode === "ok") {
+      expect(launch.isError).toBe(false);
+      expect(launch.parsed.ok).toBe(true);
+    } else {
+      expect(launch.isError || launch.parsed.ok === false).toBe(true);
+    }
     expect(activateSession).toHaveBeenCalledOnce();
     expect(activateSession.mock.calls[0]![0].prompt).toBeUndefined();
     expect(sendPrompt).toHaveBeenCalledTimes(mode === "ok" || mode === "send failed" ? 1 : 0);
     if (mode === "ok" || mode === "send failed") {
       expect(registeredToken).toBeTruthy();
-      expect(sendPrompt.mock.calls[0]![0].text).toContain("--token " + registeredToken);
       expect(sendPrompt.mock.calls[0]![0].text).toContain("mock task");
     }
     if (mode === "internal failed" || mode === "write failed" || mode === "send failed") {
@@ -513,7 +545,6 @@ describe("per-Bot project scope commit", () => {
         expect(snapshot.items.filter(i => i.status === "running")).toHaveLength(mode === "ok" ? 1 : 0);
         if (mode === "offline after creation") expect(snapshot.items).toMatchObject([{ sessionId: worker.sessionId, runtimeId: null, branch: null, status: "failed" }]);
         if (mode === "close failed") expect(snapshot.items).toMatchObject([{ ...worker, status: "failed", branch: null }]);
-        if (mode !== "ok") expect(snapshot.collabGroups?.[0]?.nodes[0]?.status).not.toBe("running");
       }
     } finally { restored.dispose(); }
   });

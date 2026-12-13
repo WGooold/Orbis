@@ -481,4 +481,56 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
       projectDirs: Array.from({ length: 17 }, (_, i) => `/tmp/dir-${i}`),
     }).success).toBe(false);
   });
+
+  it("validates memoryTopics in snapshot and configure patches (including deletion and reserved name rejection)", () => {
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-topic-edit",
+      expectedRevision: 2,
+      memoryTopics: [
+        { topic: "orbis", content: "- 2026-12-13 Rule: keep edits focused\n" },
+        { topic: "obsolete-topic", content: null },
+      ],
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-topic-reserved",
+      expectedRevision: 2,
+      memoryTopics: [{ topic: "archive", content: "nope" }],
+    }).success).toBe(false);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-topic-traversal",
+      expectedRevision: 2,
+      memoryTopics: [{ topic: "../evil", content: "nope" }],
+    }).success).toBe(false);
+
+    const snap: HostBotSnapshot = {
+      revision: 4,
+      enabled: true,
+      name: "Orbis Bot",
+      availableAgents: ["codex"],
+      homeDir: "/Users/test/.orbis/bot",
+      worktreeRoot: null,
+      sessionId: "orbis-bot",
+      runtimeId: ORBIS_BOT_RUNTIME_ID,
+      status: "idle",
+      soul: "Rule 1",
+      memory: "- 2026-12-13 Fact: main\n",
+      memoryTopics: [{ topic: "orbis", content: "- 2026-12-13 Fact: detail\n" }],
+      runningCount: 0,
+      needsYouCount: 0,
+      items: [],
+    };
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-topic-snap",
+      snapshot: snap,
+    }).success).toBe(true);
+  });
 });

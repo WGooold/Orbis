@@ -66,20 +66,38 @@ export interface AwakeClock {
 }
 
 export function createAwakeClock(
-  wallClock: () => number = () => Date.now(),
+  wallClock?: () => number,
   initialSettled = true,
 ): AwakeClock {
-  let lastWall = wallClock();
+  const useMonotonic = wallClock === undefined;
+  const readWall = wallClock ?? (() => Date.now());
+  let lastWall = readWall();
+  let lastMono = useMonotonic ? performance.now() : 0;
   let awakeMs = 0;
   let lastWakeAwakeMs = initialSettled ? -WAKE_SETTLE_MS : 0;
   let suspendCount = 0;
   let powerEpoch = 0;
 
   const sample = (): void => {
-    const nowWall = wallClock();
+    const nowWall = readWall();
     const delta = nowWall - lastWall;
     lastWall = nowWall;
     if (delta <= 0) return;
+    if (useMonotonic) {
+      const nowMono = performance.now();
+      const monoDelta = nowMono - lastMono;
+      lastMono = nowMono;
+      // Compare wall-clock advancement against monotonic active time so normal
+      // periodic scheduler ticks (>10s) are not misclassified as host sleep.
+      if (delta - monoDelta > SLEEP_GAP_MS) {
+        suspendCount += 1;
+        powerEpoch += 1;
+        lastWakeAwakeMs = awakeMs;
+      } else {
+        awakeMs += delta;
+      }
+      return;
+    }
     if (delta > SLEEP_GAP_MS) {
       suspendCount += 1;
       powerEpoch += 1;
@@ -95,7 +113,7 @@ export function createAwakeClock(
       return awakeMs;
     },
     wallNow() {
-      return wallClock();
+      return readWall();
     },
     settled(settleMs = WAKE_SETTLE_MS) {
       sample();

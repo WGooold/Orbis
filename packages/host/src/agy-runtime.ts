@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import {
-  RecoverableSessionSource, SessionSyncPreparer, RUNTIME_CLOSE_CAPABILITY, createToolSummary, type AgentSessionSummary, type ChatMessage,
+  RecoverableSessionSource, SessionSyncPreparer, RUNTIME_CLOSE_CAPABILITY, WIRE_LIVE_LIMIT_BYTES, createToolSummary, type AgentSessionSummary, type ChatMessage,
   type RemoteSessionEntry, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type ToolSummary,
 } from "@orbis/protocol";
 import { AcpResponseError, AcpUnconfirmedError, record, type AcpConnection, type AcpRequest, type JsonObject } from "./acp-client.js";
@@ -19,9 +19,29 @@ export const AGY_KIND = "agy" as const;
 export const isAgyId = (id: unknown): boolean => typeof id === "string" && id.startsWith("agy:");
 const publicId = (id: string) => `agy:${id}`;
 const maxProjectionBytes = 16 * 1024 * 1024;
+// Leave room in the live preview for the turn, user message and active tools.
+const assistantSegment = new Uint8Array(WIRE_LIVE_LIMIT_BYTES / 2);
+const encoder = new TextEncoder();
 const validId = (id: unknown): id is string => typeof id === "string" && /^[\w.-]{1,120}$/u.test(id);
 const validCwd = (cwd: unknown): cwd is string => typeof cwd === "string" && cwd.length <= 4096 && isAbsolute(cwd);
 const clippedTitle = (title: unknown) => typeof title === "string" ? title.slice(0, 256) : "";
+const clippedToolName = (title: unknown): string => {
+  if (typeof title !== "string") return "";
+  const trimmed = title.trim();
+  if (!trimmed) return "";
+  // ToolSummarySchema requires identity <= 256 UTF-8 bytes and <= 256 UTF-16 code units.
+  let bytes = 0;
+  let chars = 0;
+  let end = 0;
+  for (const char of trimmed) {
+    const size = Buffer.byteLength(char, "utf8");
+    if (chars + char.length > 160 || bytes + size > 256) break;
+    chars += char.length;
+    bytes += size;
+    end += char.length;
+  }
+  return trimmed.slice(0, end).trim();
+};
 const epochTime = (value: unknown) => typeof value === "string" ? Math.max(0, Date.parse(value) || 0) : 0;
 /** Model selection and Host tool approvals are configured in an opened session. Apps always send the permission container. */
 const chosenConfiguration = (values: AgentActivateContext["configuration"]): boolean => values !== undefined
@@ -31,7 +51,11 @@ type Delivery = NonNullable<Prompt["delivery"]>;
 type Queued = { id: string; command: Prompt; delivery: Delivery };
 type QueueEvent = Extract<RuntimeEvent, { type: "message.queued" }>;
 type Receipt = { fingerprint: string; status: "pending" | "success" | "failure" | "cancelled" | "unconfirmed" };
-type Turn = { id: string; startedAt: number; user: ChatMessage; assistant: ChatMessage; stops: Set<string>; commands: Set<string>; bytes: number; sent: boolean; stopping: boolean; overflow: boolean; queued?: Queued; tools: Map<string, { summary: ToolSummary; kind: string | undefined }> };
+type Turn = {
+  id: string; startedAt: number; user: ChatMessage; assistant?: ChatMessage; persistedMessages: { messageId: string; entryId: string }[];
+  stops: Set<string>; commands: Set<string>; projectedBytes: number; sent: boolean; stopping: boolean; overflow: boolean; queued?: Queued;
+  tools: Map<string, { summary: ToolSummary; kind: string | undefined }>;
+};
 type Active = {
   nativeId: string; row: AgentSessionSummary; entries: RemoteSessionEntry[]; source: RecoverableSessionSource;
   preparer: SessionSyncPreparer; receipts: Map<string, Receipt>; turn: Turn | undefined;
@@ -51,7 +75,8 @@ function append(entries: RemoteSessionEntry[], message: ChatMessage): string {
   return entryId;
 }
 
-function chunk(update: JsonObject): { role: "user" | "assistant"; type: "text" | "thinking"; text: string } | undefined {
+type TextChunk = { role: "user" | "assistant"; type: "text" | "thinking"; text: string };
+function chunk(update: JsonObject): TextChunk | undefined {
   const content = record(update.content);
   if (content.type !== "text" || typeof content.text !== "string" || !content.text) return;
   if (update.sessionUpdate === "user_message_chunk") return { role: "user", type: "text", text: content.text };
@@ -59,11 +84,19 @@ function chunk(update: JsonObject): { role: "user" | "assistant"; type: "text" |
   if (update.sessionUpdate === "agent_thought_chunk") return { role: "assistant", type: "thinking", text: content.text };
 }
 
-function addText(message: ChatMessage, type: "text" | "thinking", text: string): number {
-  const last = message.content.at(-1);
-  if (last?.type === type) { last.text += text; return message.content.length - 1; }
-  message.content.push({ type, text });
-  return message.content.length - 1;
+// ACP can replay a whole response in one chunk. encodeInto counts only whole characters that fit.
+function* textParts(previous: ChatMessage | undefined, { role, type, text }: TextChunk) {
+  const last = previous?.content[0];
+  let prefix = previous?.role === role && last?.type === type ? last.text : "";
+  while (text) {
+    const count = role === "user" ? text.length : encoder.encodeInto(text, assistantSegment.subarray(Buffer.byteLength(prefix))).read;
+    if (count) {
+      const delta = text.slice(0, count);
+      yield { start: !prefix, delta, content: [{ type, text: prefix + delta }] };
+      text = text.slice(count);
+    }
+    prefix = "";
+  }
 }
 
 export class AgyRuntime implements AgentBackend {
@@ -448,7 +481,7 @@ export class AgyRuntime implements AgentBackend {
       check();
       const options = (["model", "thinking"] as const).map(name => `${name}: ${choicesText(session.options[name]?.choices ?? [])}`);
       const reason = error instanceof Error ? error.message.slice(0, 300) : "AGY 配置未确认";
-      return { requested, confirmed: {}, generation, blocked: `${reason}；首句未发送。${options.join("；")}` };
+      return { requested, confirmed, generation, revision: session.configRevision, blocked: `${reason}；首句未发送。${options.join("；")}` };
     } finally { session.configuring = false; }
   }
 
@@ -482,9 +515,13 @@ export class AgyRuntime implements AgentBackend {
     const session = this.#active.get(id), client = this.#client;
     if (!session || !client || this.#stopping || session.closing || session.configuring || session.turn || session.queue.length || session.receipts.has(commandId)) return false;
     if (binding) {
-      if (session.workerFirstPending && (session.receipts.size || session.entries.length)) return false;
-      if (binding.blocked || binding.generation !== session.generation || binding.revision !== session.configRevision) return false;
-      this.#verifySelection(session, binding.confirmed, binding.requested);
+      if (binding.blocked) return false;
+      if (session.workerFirstPending && (session.receipts.size || session.entries.length || binding.generation !== session.generation)) return false;
+      try {
+        this.#verifySelection(session, binding.confirmed, binding.requested);
+      } catch {
+        return false;
+      }
     }
     return new Promise(resolve => {
       this.#submit(session, client, commandId, { type: "user_message", messageId: commandId, text }, binding, resolve);
@@ -664,9 +701,9 @@ export class AgyRuntime implements AgentBackend {
     const startedAt = Date.now();
     const turn: Turn = { id: randomUUID(), startedAt, stops: new Set(), commands: new Set(commandId === undefined ? [] : [commandId]),
       ...(queued ? { queued } : {}),
-      bytes: Buffer.byteLength(command.text), sent: false, stopping: false, overflow: false, tools: new Map(),
+      projectedBytes: session.bytes + Buffer.byteLength(command.text), sent: false, stopping: false, overflow: false, tools: new Map(),
       user: { messageId: userId, role: "user", content: [{ type: "text", text: command.text }], timestamp: startedAt },
-      assistant: { messageId: randomUUID(), role: "assistant", content: [], timestamp: startedAt } };
+      persistedMessages: [] };
     session.turn = turn;
     if (commandId !== undefined) this.#result(session, commandId, "pending");
     this.#live(session, turn.user);
@@ -703,26 +740,32 @@ export class AgyRuntime implements AgentBackend {
     session.source.upsertMessage({ message: { ...message, content: message.content.map(block => ({ ...block })) }, finished: false, contentComplete: false });
   }
 
+  // A completed message can leave live state before the native prompt settles.
+  #commit(session: Active, message?: ChatMessage): void {
+    const turn = session.turn!;
+    const messages = turn.persistedMessages.length ? [] : [turn.user];
+    if (message) messages.push(message);
+    if (!messages.length) return;
+    for (const item of messages) {
+      turn.persistedMessages.push({ messageId: item.messageId, entryId: append(session.entries, item) });
+      const block = item.content[0];
+      if (block && "text" in block) session.bytes += Buffer.byteLength(block.text);
+      if (item.role !== "tool") this.#send(session, { type: "message.finished", message: item });
+    }
+    session.source.reconcile(session.entries, session.entries.at(-1)!.entryId);
+    session.row.messageCount = session.entries.length;
+  }
+
   #finish(session: Active, status: Receipt["status"]): void {
     const turn = session.turn!;
     session.approvals.clear("cancelled");
     const receipt = session.receipts.get(turn.user.messageId);
     if (receipt) receipt.status = status;
     for (const id of turn.commands) this.#result(session, id, status, status === "failure" ? "Antigravity CLI 未完成回合" : undefined);
-    const persistedMessages: { messageId: string; entryId: string }[] = [];
-    const confirmed = status === "success" || status === "cancelled" && turn.assistant.content.length > 0;
+    const { persistedMessages } = turn;
+    const confirmed = status === "success" || status === "cancelled" && (!!turn.assistant || persistedMessages.length > 0);
     if (turn.queued) this.#delivery(session, turn.queued, confirmed ? "delivered" : status === "unconfirmed" ? "unconfirmed" : status === "cancelled" ? "cancelled" : "rejected");
-    if (confirmed) for (const message of [turn.user, turn.assistant]) if (message.content.length) {
-      persistedMessages.push({ messageId: message.messageId, entryId: append(session.entries, message) });
-      this.#send(session, { type: "message.finished", message });
-    }
-    for (const { summary: toolSummary } of turn.tools.values()) {
-      session.source.discardLiveMessage(toolSummary.tool.toolCallId);
-      if (confirmed && toolSummary.phase === "finished") {
-        const message: ChatMessage = { messageId: toolSummary.tool.toolCallId, role: "tool", timestamp: Date.now(), content: [], toolSummary };
-        persistedMessages.push({ messageId: message.messageId, entryId: append(session.entries, message) });
-      }
-    }
+    if (confirmed) this.#commit(session, turn.assistant);
     session.turn = undefined;
     const finished: RuntimeEvent = { type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,
       durationMs: Math.max(0, Date.now() - turn.startedAt), outcome: status === "success" ? "completed"
@@ -731,11 +774,11 @@ export class AgyRuntime implements AgentBackend {
     session.source.transaction(() => {
       session.source.observe(finished);
       session.source.discardLiveMessage(turn.user.messageId);
-      session.source.discardLiveMessage(turn.assistant.messageId);
-      session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null, persistedMessages);
+      if (turn.assistant) session.source.discardLiveMessage(turn.assistant.messageId);
+      for (const { summary } of turn.tools.values()) session.source.discardLiveMessage(summary.tool.toolCallId);
     });
     for (const id of turn.stops) this.#result(session, id, status === "cancelled" ? "success" : status === "unconfirmed" ? "unconfirmed" : "not_cancelable");
-    if (confirmed) { session.bytes += turn.bytes; session.row.modifiedAt = Date.now(); session.row.messageCount = session.entries.length; this.onCatalogChange?.(); }
+    if (persistedMessages.length) { session.row.modifiedAt = Date.now(); this.onCatalogChange?.(); }
     if (this.isReady()) this.#publish(session);
     if (status === "unconfirmed" || status === "failure") this.#declineQueue(session);
     else queueMicrotask(() => {
@@ -748,7 +791,7 @@ export class AgyRuntime implements AgentBackend {
   }
 
   #toolSummary(sessionId: string, nativeId: string, update: JsonObject, order: number, previous?: ToolSummary, turnId?: string): ToolSummary {
-    const name = typeof update.title === "string" ? update.title.trim().slice(0, 160) : "";
+    const name = clippedToolName(update.title);
     const phase = update.status === "completed" || update.status === "failed" ? "finished"
       : update.status === "in_progress" ? "running" : previous?.phase ?? "started";
     return createToolSummary({ tool: { agent: { hostId: this.hostId, agentKind: AGY_KIND, sessionId },
@@ -779,11 +822,16 @@ export class AgyRuntime implements AgentBackend {
     if (!active || !turn || turn.overflow) return;
     const previous = turn.tools.get(key);
     if ((!previous && (turn.tools.size >= 128 || update.sessionUpdate !== "tool_call")) || previous?.summary.phase === "finished") return;
+    if (!previous && turn.assistant) {
+      this.#commit(active, turn.assistant);
+      delete turn.assistant;
+    }
     const summary = this.#toolSummary(sessionId, key, update, turn.tools.size, previous?.summary, turn.id);
     const kind = update.kind == null ? previous?.kind : typeof update.kind === "string" && update.kind.length <= 32 ? update.kind : "unknown";
     turn.tools.set(key, { summary, kind });
     const message: ChatMessage = { messageId: summary.tool.toolCallId, role: "tool", timestamp: Date.now(), content: [], toolSummary: summary };
-    active.source.upsertMessage({ message, finished: summary.phase === "finished", contentComplete: summary.phase === "finished" });
+    if (summary.phase === "finished") this.#commit(active, message);
+    else this.#live(active, message);
   }
 
   #update(method: string, params: JsonObject): void {
@@ -827,30 +875,36 @@ export class AgyRuntime implements AgentBackend {
     if (replay) {
       if (replay.overflow) return;
       replay.bytes += Buffer.byteLength(piece.text);
-      if (replay.bytes > maxProjectionBytes || replay.messages.length >= 20_000) { replay.overflow = true; return; }
-      let message = replay.messages.at(-1);
-      if (!message || message.role !== piece.role) {
-        message = { messageId: `agy-replay:${replay.messages.length + 1}`, role: piece.role, timestamp: 0, content: [] };
-        replay.messages.push(message);
+      if (replay.bytes > maxProjectionBytes) { replay.overflow = true; return; }
+      for (const { start, content } of textParts(replay.messages.at(-1), piece)) {
+        if (start) {
+          if (replay.messages.length >= 20_000) { replay.overflow = true; return; }
+          replay.messages.push({ messageId: `agy-replay:${replay.messages.length + 1}`, role: piece.role, timestamp: 0, content });
+        } else replay.messages.at(-1)!.content = content;
       }
-      if (message.content.length >= 256 && message.content.at(-1)?.type !== piece.type) { replay.overflow = true; return; }
-      addText(message, piece.type, piece.text);
       return;
     }
     const session = active;
     const turn = session?.turn;
     if (!session || !turn || piece.role !== "assistant" || turn.overflow) return;
-    turn.bytes += Buffer.byteLength(piece.text);
-    if (session.bytes + turn.bytes > maxProjectionBytes || turn.assistant.content.length >= 256 && turn.assistant.content.at(-1)?.type !== piece.type) {
+    turn.projectedBytes += Buffer.byteLength(piece.text);
+    if (turn.projectedBytes > maxProjectionBytes || session.entries.length >= 20_000) {
       turn.overflow = true;
       turn.stopping = true;
       session.approvals.clear("cancelled");
       try { this.#client?.notify("session/cancel", { sessionId: session.nativeId }); } catch { /* The close handler settles the pending turn. */ }
       return;
     }
-    if (!turn.assistant.content.length) this.#send(session, { type: "message.started", message: { ...turn.assistant, content: [] } });
-    const index = addText(turn.assistant, piece.type, piece.text);
-    this.#send(session, { type: "message.delta", messageId: turn.assistant.messageId, contentType: piece.type, contentIndex: index, delta: piece.text });
-    this.#live(session, turn.assistant);
+    for (const { start, delta, content } of textParts(turn.assistant, piece)) {
+      if (start) {
+        if (turn.assistant) this.#commit(session, turn.assistant);
+        turn.assistant = { messageId: randomUUID(), role: "assistant", content: [], timestamp: Date.now() };
+        this.#send(session, { type: "message.started", message: { ...turn.assistant, content: [] } });
+      }
+      const message = turn.assistant!;
+      message.content = content;
+      this.#send(session, { type: "message.delta", messageId: message.messageId, contentType: piece.type, contentIndex: 0, delta });
+      this.#live(session, message);
+    }
   }
 }

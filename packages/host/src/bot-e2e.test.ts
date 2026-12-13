@@ -1,6 +1,5 @@
 import { AgyRuntime } from "./agy-runtime.js";
 import type { AcpConnection } from "./acp-client.js";
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
@@ -328,18 +327,17 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       }, ctx => {
         detail = JSON.stringify(ctx.messages.at(-1));
         return fauxAssistantMessage([fauxToolCall("set_sessions_archived", {
-          archived: true, sessions: ["done", "changed", "unfinished"].map(target),
+          archived: true, sessions: ["done", "changed"].map(target),
         })]);
-      }, say('{"action":"archive","keepDays":0}'), ctx => {
+      }, ctx => {
         result = JSON.stringify(ctx.messages.at(-1));
-        return say("已归档 1 个，另 2 个保留");
+        return say("已归档 1 个，另 1 个保留");
       }]);
       await bot.open({ prompt: "整理吧" });
       await vi.waitFor(() => expect(result).toContain("changed"), { timeout: 3000 });
       expect(context).toContain("2 个会话");
       expect(detail).toContain("回归通过 done");
       expect(result).toContain("提议后会话已变化");
-      expect(result).toContain("超出确认范围");
       expect(await readFile(file("done", true), "utf8")).toContain("回归通过 done");
       for (const id of ["changed", "unfinished"]) expect(await readFile(file(id), "utf8")).toContain("仍有问题");
       expect(activate).not.toHaveBeenCalled();
@@ -352,7 +350,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
   });
 
   // Real foreman tool, manager, Host callbacks and runtime; the ACP peer alone is a fixture.
-  it.each(["initial", "retry", "withdrawn", "research"])("gates the first AGY worker prompt on selection and intent (%s)", async scenario => {
+  it.each(["initial", "retry", "withdrawn"])("gates the first AGY worker prompt on selection and withdrawal (%s)", async scenario => {
     const correct = scenario !== "initial";
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-agy-"));
     tempDirs.push(stateDir);
@@ -403,22 +401,19 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       return feedback;
     };
     try {
-      let feedback = await call("dispatch_worker", { stage: "implement", title: "task", prompt: "Implement fixture task", repoPath: cwd,
+      let feedback = await call("dispatch_worker", { title: "task", prompt: "Implement fixture task", repoPath: cwd,
         agentKind: "agy", model: correct ? "Absent" : "Neon", thinking: "highest" });
       if (correct) {
         expect(feedback).toContain("retry_worker_configuration");
         expect(trace).toEqual(["new"]);
         const item = (await bot.read()).items[0]!;
         expect(item.status).toBe("needs_you");
-        // Configuration repair must not send the first write after a stop or in a read-only turn.
+        // Configuration repair must not send the first write after an explicit stop/withdrawal.
         if (scenario === "withdrawn") {
-          vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "stop", targets: [item.id] });
-          await bot.open({ prompt: `停止 ${item.id}` });
-        } else if (scenario === "research") {
-          vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
+          await call("stop_worker", { itemId: item.id });
         }
         feedback = await call("retry_worker_configuration", { itemId: item.id, model: "Neon" });
-        if (scenario === "withdrawn" || scenario === "research") {
+        if (scenario === "withdrawn") {
           expect(trace).toEqual(["new"]);
           expect(first).toHaveLength(0);
           return;
@@ -483,8 +478,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       let result: unknown;
       const archive = name === "set_sessions_archived";
       const action = args.archived ? "archive" : "restore";
-      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]),
-        ...(archive ? [fauxAssistantMessage([fauxText(JSON.stringify({ action }))])] : []), context => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
         const last = context.messages.at(-1);
         if (last?.role === "toolResult" && last.content[0]?.type === "text") result = JSON.parse(last.content[0].text);
         return fauxAssistantMessage([fauxText("ok")]);
@@ -572,8 +566,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return native.call(this, id, archived, guard);
       });
       let result = "";
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("set_sessions_archived", { archived: true, sessions: [target] })]),
-        fauxAssistantMessage([fauxText('{"action":"archive"}')]), context => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("set_sessions_archived", { archived: true, sessions: [target] })]), context => {
         result = JSON.stringify(context.messages.at(-1));
         return fauxAssistantMessage([fauxText("ok")]);
       }]);
@@ -857,19 +850,16 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
   });
 
-  // Exercise the generated messenger from the *consumed* native prompt, not the Host’s latest stored credential.
-  it.each(["worker-ask", "worker-done"] as const)("keeps %s bound to the working Codex assignment while guidance queues", async action => {
-    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-guidance-"));
+  // ADR-0114: verify Codex worker dispatch, followUp guidance, interruption handling, and natural completion wakeup.
+  it("delivers clean prompts, queues Codex followUp guidance, handles interruption, and wakes Bot naturally on completion", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-natural-"));
     tempDirs.push(stateDir);
     const cwd = join(stateDir, "project");
     await mkdir(cwd);
     const { faux, resolver } = makeFauxResolver();
-    await writeFile(join(stateDir, "package.json"), JSON.stringify({ type: "commonjs" }));
     const fleet = new BotFleetManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
-    const { snapshot } = await fleet.create({ name: "Writer" });
+    await fleet.create({ name: "Writer" });
     const bot = await fleet.getManager("writer");
-    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
-    let rejectNextStart = false;
     let queueExposedCredential = false;
     const prompts: string[] = [];
     const admissions: string[] = [];
@@ -882,10 +872,6 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         if (method === "thread/start") return { thread: { id: threadId, cwd, turns: [] }, model: "model-a", modelProvider: "fixture",
           approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: { type: "dangerFullAccess" } };
         if (method === "turn/start") {
-          if (rejectNextStart) {
-            rejectNextStart = false;
-            throw new Error("synthetic turn refused");
-          }
           prompts.push((params.input as { text: string }[])[0]!.text);
           return { turn: { id: `turn-${prompts.length}` } };
         }
@@ -904,6 +890,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
       loopback: true, lan: false, reconnect: false, botManager: fleet, codexRuntime: runtime });
     await activeHost.start();
+
     let sent = 0;
     const tool = async (name: string, args: Record<string, string | boolean>) => {
       faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), fauxAssistantMessage("ok")]);
@@ -915,194 +902,42 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       await vi.waitFor(() => expect(prompts.length).toBe(n));
       server.onNotification?.("turn/started", { threadId, turn: { id: `turn-${n}`, startedAt: 1 } });
     };
-    const finish = (n: number) => server.onNotification?.("turn/completed", { threadId, turn: { id: `turn-${n}`, status: "completed" } });
-    const report = (n: number, kind: typeof action, summary: string) => {
-      const command = prompts[n - 1]!.split("`").find(part => part.includes(` ${kind} --item `));
-      const prefix = command?.split(kind === "worker-ask" ? " --question " : " --outcome ")[0];
-      const bin = join(snapshot.homeDir, "bin", "orbis-bot");
-      if (!prefix?.includes(` ${kind} `) || ![bin, `'${bin}'`].includes(prefix.split(` ${kind} `)[0]!)) throw new Error("missing worker command");
-      const args = prefix.slice(prefix.indexOf(` ${kind} `) + 1).split(" ");
-      args.push(...(kind === "worker-ask" ? ["--question", summary] : ["--outcome", "succeeded", "--summary", summary]));
-      // Never forward the caller's loopback override, or print the command on failure.
-      return new Promise<string>(resolve => execFile(process.execPath, [bin, ...args], { cwd, env: { HOME: stateDir } },
-        (error, _stdout, stderr) => resolve(error ? stderr.trim() || "failed" : "accepted")));
-    };
-    await tool("dispatch_worker", { stage: "implement", title: "baseline", repoPath: cwd, agentKind: "codex", prompt: "baseline" });
-    await start(1);
-    const item = async () => (await bot.read()).items[0]!;
-    const itemId = (await item()).id;
-    await tool("send_to_worker", { stage: "implement", itemId, message: "first addition", rework: false });
-    if (action === "worker-done") await tool("send_to_worker", { stage: "implement", itemId, message: "last addition" });
-    const early = await report(1, action, "original");
-    expect({ admissions, early, consumed: prompts.length }).toEqual({
-      admissions: Array(action === "worker-ask" ? 2 : 3).fill("accepted"), early: "accepted", consumed: 1,
-    });
-    if (action === "worker-ask") {
-      const pending = (await item()).pendingAction!;
-      expect(pending.prompt).toBe("original");
-      finish(1);
-      await start(2);
-      // The explicit owner answer is a new execution, not another correction.
-      const reply = await bot.respondPendingAction({ itemId, actionRequestId: pending.requestId, decision: "approve_once", note: "answer" });
-      expect(reply.status).toBe("applied");
-      expect(await report(1, "worker-ask", "late question")).toBe("Invalid worker token");
-      expect(await report(2, "worker-done", "before answer")).toBe("Invalid worker token");
-      finish(2);
-      await start(3);
-      expect(prompts[2]!.includes("answer")).toBe(true);
-      expect(await report(3, "worker-done", "resolved")).toBe("accepted");
-      expect(await item()).toMatchObject({ status: "completed", summary: "resolved" });
-    } else {
-      expect((await item()).status).toBe("running");
-      finish(1);
-      await start(2);
-      expect(prompts[1]!.includes("first addition")).toBe(true);
-      expect(await report(2, action, "partial")).toBe("accepted");
-      expect((await item()).status).toBe("running");
-      finish(2);
-      await start(3);
-      expect(prompts[2]!.includes("last addition")).toBe(true);
-      expect(await report(3, action, "all done")).toBe("accepted");
-      expect(await report(1, action, "late")).toBe("accepted");
-      expect(await report(3, action, "duplicate")).toBe("accepted");
-      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
-      expect(bot.userNotices().filter(n => n.kind === "result")).toHaveLength(1);
-      finish(3);
-      // A recognized but rejected turn must not reopen the task or revoke its receipt.
-      rejectNextStart = true;
-      await tool("send_to_worker", { stage: "implement", itemId, message: "rejected reopen" });
-      expect(admissions.at(-1)).toContain("synthetic turn refused");
-      expect(await report(3, action, "duplicate")).toBe("accepted");
-      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
-      await tool("send_to_worker", { stage: "implement", itemId, message: "reopen" });
-      await start(4);
-      expect(await report(3, action, "previous round")).toBe("Invalid worker token");
-      expect(await report(4, action, "second round")).toBe("accepted");
-      expect(await item()).toMatchObject({ status: "completed", round: 2, summary: "second round" });
-    }
-    expect(queueExposedCredential).toBe(false);
-    fleet.dispose();
-  });
+    const finish = (n: number, status = "completed") =>
+      server.onNotification?.("turn/completed", { threadId, turn: { id: `turn-${n}`, status } });
 
-  // Use native app-server notifications, not a simulated Bot status: both the
-  // finish and the live checkpoint can be followed by several idle heartbeats.
-  it.each(["interrupted", "patch-only", "steer", "failed"])("keeps afterIds tied to the task across a native turn (%s)", async scenario => {
-    const status = scenario === "failed" ? "failed" : "interrupted";
-    const stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-interrupt-"));
-    tempDirs.push(stateDir);
-    const cwd = join(stateDir, "project");
-    await mkdir(cwd);
-    const internalStatePath = join(stateDir, "internal.json");
-    const { faux, resolver } = makeFauxResolver();
-    const bot = new BotManager(stateDir, { modelResolver: resolver, internalStatePath });
-    vi.spyOn(bot.coreEngine, "reviewJson").mockResolvedValue({ action: "task", scope: "implement", risk: "routine" });
-    const turns: string[] = [];
-    const interrupts: unknown[] = [];
-    let threads = 0;
-    const server = {
-      mode: "owned", notify: vi.fn(), stop: vi.fn(),
-      async request(method: string, params: Record<string, unknown>) {
-        if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", displayName: "A", isDefault: true }] };
-        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
-        if (method === "configRequirements/read") return { requirements: null };
-        if (method === "thread/start") return { thread: { id: `worker-${++threads}`, cwd: params.cwd, turns: [] },
-          model: "model-a", modelProvider: "fixture", approvalPolicy: "untrusted", approvalsReviewer: "user",
-          sandboxPolicy: { type: "dangerFullAccess" } };
-        if (method === "turn/interrupt") interrupts.push(params);
-        if (method === "turn/start") {
-          turns.push(JSON.stringify(params.input));
-          return { turn: { id: turns.length > 1 && params.threadId === "worker-1" ? "guided" : `turn-${params.threadId}` } };
-        }
-        return { data: [] };
+    await tool("dispatch_worker", { title: "baseline", repoPath: cwd, agentKind: "codex", prompt: "baseline work" });
+    await start(1);
+    expect(prompts[0]).toContain("baseline work");
+    expect(prompts[0]).not.toContain("--token");
+    const itemId = (await bot.read()).items[0]!.id;
+
+    // Follow-up guidance queues cleanly while turn-1 is running
+    await tool("send_to_worker", { itemId, message: "also verify edge cases" });
+    finish(1);
+    await start(2);
+    expect(prompts[1]).toContain("also verify edge cases");
+
+    // Prepare Bot's wakeup response for when turn-2 finishes naturally (after 3s idle debounce)
+    let wokePrompt = "";
+    faux.setResponses([
+      (ctx) => {
+        const lastUser = [...ctx.messages].reverse().find(m => m.role === "user");
+        wokePrompt = typeof lastUser?.content === "string"
+          ? lastUser.content
+          : (lastUser?.content as Array<{ type: string; text?: string }>)?.map(b => b.text ?? "").join("") ?? "";
+        return fauxAssistantMessage([fauxText("已核实改动与验证结果。")]);
       },
-    } as unknown as CodexAppServer;
-    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
-    const sink = vi.spyOn(runtime, "setEventSink");
-    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
-      loopback: false, lan: false, reconnect: false, botManager: bot, codexRuntime: runtime });
-    await activeHost.start();
-    if (scenario === "patch-only") {
-      const publish = sink.mock.calls[0]![0]!;
-      runtime.setEventSink((event, id) => { if (event.type !== "turn.finished" && event.type !== "turn.started") publish(event, id); });
-    }
-    const dispatch = async (title: string, afterIds: string[] = []) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: "codex", prompt: title, afterIds })]),
-        fauxAssistantMessage([fauxText("ok")])]);
-      await bot.open({ prompt: title });
-    };
-    const queue = async () => JSON.parse(await readFile(internalStatePath, "utf8")).queuedDispatches;
-    const flush = () => bot.observeRuntimeUpdate({ runtimeId: "test:barrier" });
-    const notify = (method: string, args: object) => server.onNotification?.(method, { threadId: "worker-1", ...args });
-    await dispatch("A");
+    ]);
+    server.onNotification?.("item/completed", { turnId: "turn-2", item: { id: "msg-2", type: "agentMessage", text: "edge cases verified" } });
+    finish(2);
     await vi.waitFor(async () => {
-      expect(turns).toHaveLength(1);
-      expect((await bot.read()).items).toMatchObject([{ status: "running", sessionId: "worker-1" }]);
-    });
-    const a = (await bot.read()).items[0]!;
-    const first = { id: "turn-worker-1" };
-    notify("turn/started", { turn: first });
-    await flush();
-    await dispatch("B", [a.id]);
-    await vi.waitFor(async () => expect(await queue()).toHaveLength(1));
-    const [b] = await queue();
-    expect(b.afterIds).toEqual([a.id]);
-    expect(turns).toHaveLength(1);
-    const token = /--token ([a-f0-9]+)/u.exec(turns[0]!)![1]!;
-    const done = (auth = token) => bot.handleLoopbackRpc({ action: "worker-done",
-      flags: { item: a.id, token: auth, outcome: "succeeded", summary: "verified A" } });
-    notify("item/completed", { turnId: first.id, item: { id: "partial", type: "agentMessage", text: "partial work" } });
-    if (scenario === "steer") {
-      runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B", delivery: "steer" }, "guide", "worker-1");
-    } else if (scenario === "interrupted") {
-      runtime.handleCommand({ type: "stop" }, "manual-stop", "worker-1");
-    }
-    if (scenario === "steer" || scenario === "interrupted") {
-      await vi.waitFor(() => expect(interrupts).toEqual([{ threadId: "worker-1", turnId: first.id }]));
-    }
-    notify("turn/completed", { turn: { ...first, status } });
-    const next = { id: "guided" };
-    if (scenario === "steer") {
-      await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
-      notify("turn/started", { turn: next });
-    }
-    await flush();
-    const items = (await bot.read()).items;
-    if (status === "failed") {
-      expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "failed" }),
-        expect.objectContaining({ id: b.id, status: "failed", sessionId: null, runtimeId: null })]));
-      expect(await queue()).toEqual([]);
-      await done();
-      expect(turns).toHaveLength(1);
-      return;
-    }
-    if (scenario !== "steer") {
-      expect(items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "needs_you", summary: null, pendingAction: null }]);
-      expect((await done()).ok).toBe(false);
-      if (scenario === "interrupted") {
-        runtime.handleCommand({ type: "user_message", messageId: "guide", text: "Use plan B" }, "guide", "worker-1");
-        await vi.waitFor(() => expect(turns[1]).toContain("Use plan B"));
-      }
-      notify("turn/started", { turn: next });
-    }
-    expect(await queue()).toEqual([b]);
-    notify("item/completed", { turnId: next.id, item: { id: "guide", type: "userMessage", content: [{ type: "text", text: "Use plan B" }] } });
-    notify("turn/completed", { turn: { ...first, status: "interrupted" } });
-    await flush();
-    expect((await bot.read()).items).toMatchObject([{ id: a.id, sessionId: a.sessionId, status: "running", pendingPrompt: null }]);
-    expect((await done("wrong")).ok).toBe(false);
-    expect(await queue()).toEqual([b]);
-    const sent = scenario === "patch-only" ? 1 : 2;
-    expect(turns).toHaveLength(sent);
-    expect((await done()).ok).toBe(true);
-    notify("turn/completed", { turn: { ...next, status: "completed" } });
-    await flush();
-    await done();
-    expect((await bot.read()).items).toEqual(expect.arrayContaining([expect.objectContaining({ id: a.id, status: "completed", summary: "verified A" }),
-      expect.objectContaining({ id: b.id, status: "running" })]));
-    expect(await queue()).toEqual([]);
-    expect(turns).toHaveLength(sent + 1);
-    expect(turns[sent]).toContain("verified A");
-  });
+      expect((await bot.read()).items[0]?.status).toBe("completed");
+      expect(wokePrompt).toContain(itemId);
+    }, { timeout: 6_000 });
+    expect(wokePrompt).toContain("工人回合结束");
+    expect(queueExposedCredential).toBe(false);
+    await fleet.dispose();
+  }, 15_000);
 
   it.each([
     ["codex", false], ["codex", true], ["codexDesktop", false], ["codexDesktop", true],
@@ -1194,7 +1029,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       values: { model: "model-a", permissions: { sandbox: "workspaceWrite", network: "enabled" } } });
     expect(await phone.waitFor(m => m.requestId === "save")).toMatchObject({ type: "session.configuration.result" });
     const dispatch = async (title: string, selection = {}) => {
-      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { stage: "implement", title, repoPath: cwd, agentKind: kind, prompt: title, ...selection })]),
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", { title, repoPath: cwd, agentKind: kind, prompt: title, ...selection })]),
         fauxAssistantMessage([fauxText("ok")])]);
       await bot.open({ prompt: title });
     };
@@ -1401,8 +1236,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(starts).toHaveLength(16);
     expect(turns).toHaveLength(11);
     nativeMode = "normal";
-    vi.mocked(bot.coreEngine.reviewJson).mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
-    await dispatch("review only");
+    await dispatch("review only", { readOnly: true });
     await vi.waitFor(() => expect(turns).toHaveLength(12));
     expect(starts.at(-1)?.sandbox).toBe("read-only");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });

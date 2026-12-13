@@ -2346,6 +2346,8 @@ void HostController::saveBot(const QVariantMap &draft) {
         const auto status = res.value("status").toString();
         const auto msg = res.value("message").toString();
         if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
+        else if (status == "error") setMessage(msg.isEmpty() ? "保存 Bot 设置失败" : msg);
+        else if (status == "unchanged") setMessage(msg.isEmpty() ? "未检测到变更" : msg);
         else setMessage(msg.isEmpty() ? "Bot 设置已保存" : msg);
     });
 }
@@ -2742,7 +2744,7 @@ void HostController::checkUpdatesInternal(bool announce) {
     m_updateCheckTicks = 0;
     emit changed();
     const QUrl siteUrl(m_siteUrl);
-    QNetworkRequest request(siteUrl); request.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION); request.setTransferTimeout(15000);
+    QNetworkRequest request(siteUrl); request.setRawHeader("User-Agent", "OrbisHost/" + orbisHostVersion().toUtf8()); request.setTransferTimeout(15000);
     auto *reply = m_network.get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, announce] {
         m_updateCheckPending = false;
@@ -2853,7 +2855,7 @@ void HostController::confirmHostUpdate() {
     m_hostUpdateReceived = 0; m_hostUpdateTotal = 0;
     setMessage("正在下载 Host 更新 " + m_updateVersion + "…");
     QNetworkRequest installerRequest{QUrl(m_updateInstallerUrl)};
-    installerRequest.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION);
+    installerRequest.setRawHeader("User-Agent", "OrbisHost/" + orbisHostVersion().toUtf8());
     installerRequest.setTransferTimeout(120000);
     auto *installerReply = m_network.get(installerRequest);
     m_updateReplies = {installerReply};
@@ -2885,7 +2887,7 @@ void HostController::confirmHostUpdate() {
         }
         setMessage("正在校验 Host 更新 " + updateVersion + "…");
         QNetworkRequest checksumRequest{QUrl(checksumUrl)};
-        checksumRequest.setRawHeader("User-Agent", "OrbisHost/" ORBIS_VERSION);
+        checksumRequest.setRawHeader("User-Agent", "OrbisHost/" + orbisHostVersion().toUtf8());
         checksumRequest.setTransferTimeout(15000);
         auto *checksumReply = m_network.get(checksumRequest);
         m_updateReplies = {checksumReply};

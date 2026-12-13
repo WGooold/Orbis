@@ -113,6 +113,15 @@ jobs:
           $compiler = Join-Path $qtBase 'Tools\mingw1310_64'
           scripts/windows/windows-host-build.ps1 -QtRoot $env:QT_ROOT_DIR -CompilerRoot $compiler
 
+      - name: Preserve native test failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-test-diagnostics-attempt-${{ github.run_attempt }}
+          path: .artifacts/windows-native-test-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
+
   gate:
     name: Platform checks
     if: always()
@@ -157,7 +166,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ matrix.ref }}
-      - name: Measure cold, warm and source-only Docker builds
+      - name: Measure Relay cache invalidation and image size
         env:
           BENCHMARK_LABEL: ${{ matrix.label }}
         run: |
@@ -167,9 +176,17 @@ jobs:
           output = Path('.artifacts/docker-benchmark')
           output.mkdir(parents=True, exist_ok=True)
           sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-          command = ['docker', 'build', '--progress=plain', '--build-arg', f'ORBIS_RELEASE_COMMIT={sha}', '-t', 'orbis-ci-benchmark', '.']
+          optimized = os.environ['BENCHMARK_LABEL'] == 'optimized'
+          def cached(text, pattern, count=1):
+              steps = re.findall(r'^(#\d+) .*RUN ' + pattern, text, re.M)
+              return len(steps) == count and all(re.search(r'^' + step + r' CACHED$', text, re.M) for step in steps)
           results = []
-          for phase in ('cold', 'warm', 'source-change'):
+          for phase in ('cold', 'warm', 'host-change', 'commit-only', 'source-change'):
+              commit = sha + '-probe' if phase == 'commit-only' else sha
+              command = ['docker', 'build', '--progress=plain', '--build-arg', f'ORBIS_RELEASE_COMMIT={commit}', '-t', 'orbis-ci-benchmark', '.']
+              if phase == 'host-change':
+                  with Path('packages/host/src/host-service.ts').open('a') as stream:
+                      stream.write('\n// unrelated Host cache probe\n')
               if phase == 'source-change':
                   with Path('packages/relay/src/web/styles.css').open('a') as stream:
                       stream.write('\n/* CI cache probe */\n')
@@ -178,23 +195,34 @@ jobs:
               with log.open('w') as stream:
                   result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
               text = log.read_text()
-              install = re.search(r'^(#\d+) .*RUN npm ci', text, re.M)
-              cached = bool(install and re.search(r'^' + re.escape(install[1]) + r' CACHED$', text, re.M))
-              results.append({'phase': phase, 'seconds': round(time.monotonic() - started, 3), 'exit_code': result.returncode, 'dependency_layer_cached': cached})
+              dependencies = cached(text, r'npm ci\b', 2 if optimized else 1)
+              compiled = cached(text, r'npx --no-install tsc -b\b')
+              row = {'phase': phase, 'seconds': round(time.monotonic() - started, 3), 'exit_code': result.returncode,
+                     'dependency_layer_cached': dependencies, 'typescript_cached': compiled}
+              if not result.returncode:
+                  image = json.loads(subprocess.check_output(['docker', 'image', 'inspect', 'orbis-ci-benchmark']))[0]
+                  row['image_bytes'] = image['Size']
+                  row['commit_matches'] = f'ORBIS_RELEASE_COMMIT={commit}' in image['Config']['Env']
+              results.append(row)
               (output / 'results.json').write_text(json.dumps({'label': os.environ['BENCHMARK_LABEL'], 'sha': sha, 'results': results}, indent=2) + '\n')
               print(json.dumps(results[-1]), flush=True)
               if result.returncode:
                   print(text)
                   raise SystemExit(result.returncode)
-              if phase != 'cold' and (phase == 'warm' or os.environ['BENCHMARK_LABEL'] == 'optimized'):
-                  assert cached, f'{phase}: dependency installation was not cached'
+              if phase == 'warm' or (phase != 'cold' and optimized):
+                  assert dependencies, f'{phase}: dependency installation was not cached'
+              if optimized:
+                  assert row['commit_matches'], f'{phase}: stale release identity'
+                  if phase != 'cold':
+                      assert compiled, f'{phase}: TypeScript recompiled unnecessarily'
           PY
       - name: Verify image runtime and web assets
         run: |
-          docker run --rm orbis-ci-benchmark node --input-type=module -e '
+          docker run --rm -e CHECK_PROTOCOL=${{ matrix.label }} orbis-ci-benchmark node --input-type=module -e '
             import { spawn } from "node:child_process";
-            import { access } from "node:fs/promises";
-            await access("packages/relay/dist/web/styles.css");
+            import { readFile } from "node:fs/promises";
+            const css = await readFile("packages/relay/dist/web/styles.css", "utf8");
+            if (!css.includes("CI cache probe")) throw new Error("Stale website in image");
             const server = spawn(process.execPath, ["packages/relay/dist/main.js"], { stdio: "inherit" });
             try {
               let ready = false;
@@ -207,7 +235,24 @@ jobs:
                 await new Promise(resolve => setTimeout(resolve, 100));
               }
               if (!ready) throw new Error("Container did not serve the expected health response");
+              if (process.env.CHECK_PROTOCOL === "optimized") {
+                const { checkRelayProtocolCompatibility } = await import("./packages/relay/dist/protocol-smoke.js");
+                await checkRelayProtocolCompatibility("http://127.0.0.1:8787");
+              }
             } finally { server.kill("SIGTERM"); }
+          '
+      - name: Verify the separate review Host image still contains its workspace dependencies
+        if: matrix.label == 'optimized'
+        run: |
+          docker build --target dependencies -t orbis-ci-review-deps .
+          docker build --build-arg BASE_IMAGE=orbis-ci-review-deps -f scripts/review-demo/Dockerfile -t orbis-ci-review .
+          docker run --rm --workdir /app orbis-ci-review node --input-type=module -e '
+            import { access } from "node:fs/promises";
+            import "./packages/host/dist/host-service.js";
+            import "./scripts/review-demo/portal.mjs";
+            import "@orbis/e2e";
+            await access("packages/pi-extension/dist/index.js");
+            await access("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
           '
       - name: Preserve Docker benchmark evidence
         if: always()

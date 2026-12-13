@@ -1,5 +1,6 @@
 // CI-PERF-05: single-command release orchestrator preserving workflow run-path provenance.
 import { execFileSync } from "node:child_process";
+import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -16,7 +17,7 @@ export function buildReleasePlan(options) {
   if (!/^v\d+\.\d+\.\d+$/u.test(tag ?? "")) throw new Error("Expected --tag vX.Y.Z");
   if (!/^[a-f0-9]{40}$/iu.test(sha ?? "")) throw new Error("Expected 40-char --sha");
   const selected = [...new Set(platforms)];
-  if (!selected.length || selected.some(item => !(item in PLATFORM_WORKFLOWS))) {
+  if (!selected.length || selected.some(item => !Object.hasOwn(PLATFORM_WORKFLOWS, item))) {
     throw new Error("Select at least one valid platform: windows, macos, linux, android");
   }
   const androidInputs = [Boolean(androidReleaseTag), Boolean(androidApkSha256), Boolean(androidUniversalApkSha256)];
@@ -25,7 +26,7 @@ export function buildReleasePlan(options) {
   }
   return {
     tag,
-    sha,
+    sha: sha.toLowerCase(),
     buildWorkflows: selected.map(platform => ({ platform, workflow: PLATFORM_WORKFLOWS[platform] })),
     publishRelease: true,
     deployRelay,
@@ -35,33 +36,85 @@ export function buildReleasePlan(options) {
   };
 }
 
-function gh(args) {
-  return execFileSync("gh", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).trim();
+// CI-PERF-13: address the exact dispatch. A time-window search can select an
+// unrelated concurrent build (including a different signing policy) for this SHA.
+function githubApi(repo, path, body) {
+  const args = ["api", `repos/${repo}/${path}`, "-H", "X-GitHub-Api-Version: 2026-03-10"];
+  if (body) args.push("--method", "POST", "--input", "-");
+  return JSON.parse(execFileSync("gh", args, {
+    encoding: "utf8", input: JSON.stringify(body), maxBuffer: 16 * 1024 * 1024,
+  }));
 }
 
-async function waitForDispatchedRun(repo, workflow, sha, startedAfterMs) {
-  for (let attempt = 0; attempt < 60; attempt++) {
-    const payload = JSON.parse(gh(["api", `repos/${repo}/actions/runs?event=workflow_dispatch&head_sha=${sha}&per_page=30`]));
-    const match = (payload.workflow_runs ?? []).find(run =>
-      run.path === `.github/workflows/${workflow}` &&
-      Date.parse(run.created_at) >= startedAfterMs - 5000,
-    );
-    if (match) return match.id;
-    await delay(3000);
-  }
-  throw new Error(`Timed out locating dispatched run for ${workflow} on ${sha}`);
-}
-
-async function waitForCompletion(repo, runId, label) {
-  for (;;) {
-    const run = JSON.parse(gh(["api", `repos/${repo}/actions/runs/${runId}`]));
-    if (run.status === "completed") {
-      if (run.conclusion !== "success") {
-        throw new Error(`${label} (${runId}) concluded with ${run.conclusion}: ${run.html_url}`);
-      }
-      return run;
+export async function runRelease(plan, request, sleep = delay, now = () => performance.now()) {
+  // CI-PERF-21: measure observed wall time, including dispatch, queue and polling.
+  // A polling round can observe multiple builds finish together; never invent an order.
+  const started = now();
+  const timing = { tag: plan.tag, sha: plan.sha, stages: [], runs: [] };
+  function checkSource() {
+    for (const ref of ["main", plan.tag]) {
+      if (request(`commits/${ref}`).sha !== plan.sha) throw new Error(`${ref} no longer matches ${plan.sha}`);
     }
-    await delay(15000);
+  }
+  async function stage(name, specs) {
+    const start = now();
+    const phase = { name, success: false };
+    timing.stages.push(phase);
+    try {
+      checkSource();
+      const runs = specs.map(({ workflow, inputs = {}, platform }) => {
+        const { workflow_run_id: id } = request(`actions/workflows/${workflow}/dispatches`, { ref: "main", inputs });
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error(`Unknown dispatch result for ${workflow}; check Actions before retrying`);
+        console.log(`Dispatched ${workflow}: run ${id}`);
+        const entry = { workflow, platform, id, stage: name };
+        timing.runs.push(entry);
+        return entry;
+      });
+      const pending = new Set(runs);
+      while (pending.size) {
+        const round = [...pending];
+        for (const entry of round) {
+          const { workflow, id } = entry;
+          const run = request(`actions/runs/${id}`);
+          if (run.id !== id || run.path !== `.github/workflows/${workflow}` || run.head_sha !== plan.sha ||
+            run.head_branch !== "main" || run.event !== "workflow_dispatch") {
+            throw new Error(`Unexpected release provenance for ${workflow} (${id})`);
+          }
+          if (run.status !== "completed") continue;
+          entry.conclusion = run.conclusion;
+          entry.observedAfterMs = Math.round(now() - start);
+          if (run.conclusion !== "success") throw new Error(`${workflow} (${id}) concluded with ${run.conclusion}: ${run.html_url}`);
+          pending.delete(entry);
+        }
+        if (pending.size) await sleep(15_000);
+        else if (name === "build") timing.lastBuilds = round.map(entry => entry.platform);
+      }
+      phase.success = true;
+      return runs;
+    } finally {
+      phase.wallMs = Math.round(now() - start);
+    }
+  }
+
+  try {
+    const builds = await stage("build", plan.buildWorkflows);
+    const inputs = Object.fromEntries(builds.map(({ platform, id }) => [`${platform}_build_run_id`, String(id)]));
+    await stage("publish", [{ workflow: "client-release.yml", inputs: { ...inputs, release_tag: plan.tag } }]);
+    console.log(`Published release ${plan.tag}`);
+    if (plan.deployRelay) {
+      delete inputs.android_build_run_id;
+      if (plan.androidReleaseTag) {
+        inputs.android_release_tag = plan.androidReleaseTag;
+        inputs.android_apk_sha256 = plan.androidApkSha256;
+        inputs.android_universal_apk_sha256 = plan.androidUniversalApkSha256;
+      }
+      await stage("deploy", [{ workflow: "relay-deploy.yml", inputs }]);
+      console.log(`Deployed Relay and website downloads for ${plan.tag}`);
+    }
+    return timing;
+  } finally {
+    timing.wallMs = Math.round(now() - started);
+    console.log(JSON.stringify({ releaseTiming: timing }));
   }
 }
 
@@ -79,7 +132,7 @@ async function main() {
       "dry-run": { type: "boolean", default: false },
     },
   });
-  const sha = values.sha ?? gh(["rev-parse", `refs/tags/${values.tag}^{commit}`]);
+  const sha = values.sha ?? execFileSync("git", ["rev-parse", "--verify", `refs/tags/${values.tag}^{commit}`], { encoding: "utf8" }).trim();
   const plan = buildReleasePlan({
     tag: values.tag,
     sha,
@@ -94,46 +147,7 @@ async function main() {
     return;
   }
 
-  const runIds = {};
-  const dispatchedAt = Date.now();
-  for (const { platform, workflow } of plan.buildWorkflows) {
-    gh(["workflow", "run", workflow, "--repo", values.repo, "--ref", "main"]);
-    runIds[platform] = await waitForDispatchedRun(values.repo, workflow, plan.sha, dispatchedAt);
-    console.log(`Dispatched ${workflow}: run ${runIds[platform]}`);
-  }
-  await Promise.all(
-    plan.buildWorkflows.map(({ platform, workflow }) => waitForCompletion(values.repo, runIds[platform], workflow)),
-  );
-
-  const releaseArgs = ["workflow", "run", "client-release.yml", "--repo", values.repo, "--ref", "main", "-f", `release_tag=${plan.tag}`];
-  if (runIds.windows) releaseArgs.push("-f", `windows_build_run_id=${runIds.windows}`);
-  if (runIds.macos) releaseArgs.push("-f", `macos_build_run_id=${runIds.macos}`);
-  if (runIds.linux) releaseArgs.push("-f", `linux_build_run_id=${runIds.linux}`);
-  if (runIds.android) releaseArgs.push("-f", `android_build_run_id=${runIds.android}`);
-  const publishAt = Date.now();
-  gh(releaseArgs);
-  const publishRunId = await waitForDispatchedRun(values.repo, "client-release.yml", plan.sha, publishAt);
-  await waitForCompletion(values.repo, publishRunId, "client-release.yml");
-  console.log(`Published release ${plan.tag} via run ${publishRunId}`);
-
-  if (plan.deployRelay) {
-    const deployArgs = ["workflow", "run", "relay-deploy.yml", "--repo", values.repo, "--ref", "main"];
-    if (runIds.windows) deployArgs.push("-f", `windows_build_run_id=${runIds.windows}`);
-    if (runIds.macos) deployArgs.push("-f", `macos_build_run_id=${runIds.macos}`);
-    if (runIds.linux) deployArgs.push("-f", `linux_build_run_id=${runIds.linux}`);
-    if (plan.androidReleaseTag) {
-      deployArgs.push(
-        "-f", `android_release_tag=${plan.androidReleaseTag}`,
-        "-f", `android_apk_sha256=${plan.androidApkSha256}`,
-        "-f", `android_universal_apk_sha256=${plan.androidUniversalApkSha256}`,
-      );
-    }
-    const deployAt = Date.now();
-    gh(deployArgs);
-    const deployRunId = await waitForDispatchedRun(values.repo, "relay-deploy.yml", plan.sha, deployAt);
-    await waitForCompletion(values.repo, deployRunId, "relay-deploy.yml");
-    console.log(`Deployed Relay and website downloads via run ${deployRunId}`);
-  }
+  await runRelease(plan, (path, body) => githubApi(values.repo, path, body));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

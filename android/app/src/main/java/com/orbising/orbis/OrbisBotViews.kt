@@ -2372,7 +2372,7 @@ internal fun OrbisBotDecisionDock(
                         )
                         NeumorphTextButton(
                             text = L10n.tr("批准继续"),
-                            onClick = { onRespond(pendingItem, "approve", null) },
+                            onClick = { onRespond(pendingItem, "approve_once", null) },
                             enabled = state.e2eReady && !state.botBusy,
                             filled = true,
                             dismissOnClick = false,
@@ -2921,15 +2921,27 @@ internal fun OrbisBotSettingsSheet(
     val context = LocalContext.current
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
+    var activeDocKey by rememberSaveable { mutableStateOf("soul") }
     var soulText by rememberSaveable { mutableStateOf("") }
-    var selectedAvatarId by rememberSaveable { mutableStateOf("mochi") }
-    var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var savedSoul by rememberSaveable { mutableStateOf("") }
     var memoryText by rememberSaveable { mutableStateOf("") }
+    var savedMemory by rememberSaveable { mutableStateOf("") }
+    var topicNames by remember { mutableStateOf(emptyList<String>()) }
+    var savedTopics by remember { mutableStateOf(emptyMap<String, String>()) }
+    var draftTopics by remember { mutableStateOf(emptyMap<String, String>()) }
+    var selectedAvatarId by rememberSaveable { mutableStateOf("mochi") }
+    var savedAvatarId by rememberSaveable { mutableStateOf("mochi") }
+    var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var savedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
-    var workerPermissions by remember(state.hostId, snap?.botId, snap?.revision, snap?.codexWorkerPermissionSettings) {
+    var savedAllowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
+    var workerPermissions by remember(state.hostId, snap?.botId) {
         mutableStateOf(snap?.codexWorkerPermissions.orEmpty())
     }
-    var editingPermissions by remember(state.hostId, snap?.botId, snap?.revision) { mutableStateOf(false) }
+    var savedWorkerPermissions by remember(state.hostId, snap?.botId) {
+        mutableStateOf(snap?.codexWorkerPermissions.orEmpty())
+    }
+    var editingPermissions by remember(state.hostId, snap?.botId) { mutableStateOf(false) }
     val permissionSettings = snap?.codexWorkerPermissionSettings.orEmpty()
     if (editingPermissions && permissionSettings.isNotEmpty()) {
         SessionControlDialog(L10n.tr("Codex 子会话权限"), { editingPermissions = false }) {
@@ -2944,34 +2956,86 @@ internal fun OrbisBotSettingsSheet(
         }
     }
     var autoTidyUp by rememberSaveable { mutableStateOf(true) }
+    var savedAutoTidyUp by rememberSaveable { mutableStateOf(true) }
     var lookAroundEnabled by rememberSaveable { mutableStateOf(false) }
+    var savedLookAroundEnabled by rememberSaveable { mutableStateOf(false) }
     var loadedBotId by rememberSaveable { mutableStateOf("") }
     var loadedRevision by rememberSaveable { mutableIntStateOf(-1) }
-    var pendingSaveFromRevision by rememberSaveable { mutableIntStateOf(-1) }
+    var pendingSaveResultSeq by rememberSaveable { mutableIntStateOf(-1) }
     var confirmResetOpen by rememberSaveable { mutableStateOf(false) }
     var confirmDeleteOpen by rememberSaveable { mutableStateOf(false) }
+    var confirmDeleteTopic by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val activeTopicName = activeDocKey.removePrefix("topic:").takeIf { activeDocKey.startsWith("topic:") && it.isNotEmpty() }
 
     LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot) {
-        if (state.e2eReady && state.supportsHostBot && snap == null) model.refreshHostBot()
+        if (state.e2eReady && state.supportsHostBot) model.refreshHostBot()
     }
     LaunchedEffect(snap?.botId, snap?.revision) {
         if (snap != null) {
-            if (snap.botId == loadedBotId && pendingSaveFromRevision >= 0 && snap.revision > pendingSaveFromRevision) {
-                pendingSaveFromRevision = -1
-                onDismiss()
-                return@LaunchedEffect
-            }
-            if (snap.botId != loadedBotId || snap.revision != loadedRevision) {
-                pendingSaveFromRevision = -1
+            val botSwitched = loadedBotId.isNotEmpty() && loadedBotId != snap.botId
+            if (!botSwitched && snap.revision == loadedRevision) return@LaunchedEffect
+            val isInitial = botSwitched || loadedRevision < 0
+            val nextTopicNames = snap.memoryTopics.map { it.topic }
+            val nextSavedTopics = snap.memoryTopics.associate { it.topic to it.content }
+            val nextAvatarId = resolvedBotAvatarId(snap.avatarId)
+            val nextPerms = snap.codexWorkerPermissions
+
+            if (isInitial) {
                 soulText = snap.soul
                 memoryText = snap.memory
-                selectedAvatarId = resolvedBotAvatarId(snap.avatarId)
+                draftTopics = nextSavedTopics
+                selectedAvatarId = nextAvatarId
                 editedProjectDirs = snap.projectDirs
                 allowApprovalDelegation = snap.allowApprovalDelegation
                 autoTidyUp = snap.autoTidyUp
                 lookAroundEnabled = snap.lookAroundEnabled
-                loadedBotId = snap.botId
-                loadedRevision = snap.revision
+                workerPermissions = nextPerms
+                editingPermissions = false
+                if (botSwitched || (activeTopicName != null && activeTopicName !in nextSavedTopics)) {
+                    activeDocKey = "soul"
+                }
+            } else {
+                // Preserve locally modified fields on background snapshot updates for the same bot.
+                if (soulText == savedSoul) soulText = snap.soul
+                if (memoryText == savedMemory) memoryText = snap.memory
+                if (selectedAvatarId == savedAvatarId) selectedAvatarId = nextAvatarId
+                if (editedProjectDirs == savedProjectDirs) editedProjectDirs = snap.projectDirs
+                if (allowApprovalDelegation == savedAllowApprovalDelegation) allowApprovalDelegation = snap.allowApprovalDelegation
+                if (autoTidyUp == savedAutoTidyUp) autoTidyUp = snap.autoTidyUp
+                if (lookAroundEnabled == savedLookAroundEnabled) lookAroundEnabled = snap.lookAroundEnabled
+                if (workerPermissions == savedWorkerPermissions) workerPermissions = nextPerms
+                draftTopics = nextTopicNames.associateWith { topic ->
+                    val prevDraft = draftTopics[topic]
+                    val prevSaved = savedTopics[topic]
+                    val wasDirty = prevDraft != null && prevSaved != null && prevDraft != prevSaved
+                    if (wasDirty) prevDraft!! else nextSavedTopics[topic].orEmpty()
+                }
+                if (activeTopicName != null && activeTopicName !in nextSavedTopics) {
+                    activeDocKey = "memory"
+                }
+            }
+
+            savedSoul = snap.soul
+            savedMemory = snap.memory
+            topicNames = nextTopicNames
+            savedTopics = nextSavedTopics
+            savedAvatarId = nextAvatarId
+            savedProjectDirs = snap.projectDirs
+            savedAllowApprovalDelegation = snap.allowApprovalDelegation
+            savedAutoTidyUp = snap.autoTidyUp
+            savedLookAroundEnabled = snap.lookAroundEnabled
+            savedWorkerPermissions = nextPerms
+            loadedBotId = snap.botId
+            loadedRevision = snap.revision
+        }
+    }
+    LaunchedEffect(state.botResultSequence) {
+        if (pendingSaveResultSeq >= 0 && state.botResultSequence > pendingSaveResultSeq) {
+            pendingSaveResultSeq = -1
+            val status = state.botLastResultStatus
+            if (status == "applied" || status == "unchanged") {
+                onDismiss()
             }
         }
     }
@@ -3089,8 +3153,7 @@ internal fun OrbisBotSettingsSheet(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(L10n.tr("任务结项后自动释放后台进程"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
-                                Text(L10n.tr("不影响手动打开的跟踪会话"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                Text(L10n.tr("自动整理记忆"), style = MaterialTheme.typography.titleMedium, color = palette.ink)
                             }
                             NeumorphSwitch(
                                 checked = autoTidyUp,
@@ -3119,23 +3182,155 @@ internal fun OrbisBotSettingsSheet(
                     }
                 }
 
-                NeumorphTextField(
-                    soulText,
-                    { soulText = it },
-                    modifier = Modifier.fillMaxWidth().testTag("orbis-bot-soul-input"),
-                    label = { Text(L10n.tr("行为准则 (SOUL.md)")) },
-                    minLines = 3,
-                    maxLines = 5,
-                    enabled = state.e2eReady && !state.botBusy,
-                )
-                NeumorphTextField(
-                    memoryText,
-                    { memoryText = it },
-                    modifier = Modifier.fillMaxWidth().testTag("orbis-bot-memory-input"),
-                    label = { Text(L10n.tr("长期记忆 (MEMORY.md)")) },
-                    minLines = 3,
-                    maxLines = 5,
-                    enabled = state.e2eReady && !state.botBusy,
+                // Rules & Memory (SOUL.md / MEMORY.md / memory/*.md)
+                val activeDocValue = when {
+                    activeDocKey == "soul" -> soulText
+                    activeDocKey == "memory" -> memoryText
+                    activeTopicName != null -> draftTopics[activeTopicName] ?: savedTopics[activeTopicName].orEmpty()
+                    else -> soulText
+                }
+                val activeDocLabel = when {
+                    activeDocKey == "soul" -> "SOUL.md"
+                    activeDocKey == "memory" -> "MEMORY.md"
+                    activeTopicName != null -> "memory/$activeTopicName.md"
+                    else -> "SOUL.md"
+                }
+                val activeDocTag = when {
+                    activeDocKey == "soul" -> "orbis-bot-soul-input"
+                    activeDocKey == "memory" -> "orbis-bot-memory-input"
+                    else -> "orbis-bot-topic-input"
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            L10n.tr("准则与记忆"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.muted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            activeDocValue.length.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
+                        )
+                        if (activeTopicName != null) {
+                            Text(
+                                L10n.tr("删除专题"),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.danger,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = state.e2eReady && !state.botBusy && snap != null) {
+                                        confirmDeleteTopic = activeTopicName
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("orbis-bot-delete-topic"),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val docTabs = buildList {
+                            add(Triple("soul", "SOUL.md", soulText != savedSoul))
+                            add(Triple("memory", "MEMORY.md", memoryText != savedMemory))
+                            topicNames.forEach { topic ->
+                                val draftVal = draftTopics[topic] ?: savedTopics[topic].orEmpty()
+                                add(Triple("topic:$topic", "$topic.md", draftVal != savedTopics[topic].orEmpty()))
+                            }
+                        }
+                        docTabs.forEach { (key, label, dirty) ->
+                            val selected = activeDocKey == key
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) palette.material.lift else palette.material.base,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) palette.accent.copy(alpha = 0.65f) else palette.hairline,
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { activeDocKey = key }
+                                    .testTag("orbis-bot-doc-tab-$key"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) palette.accent else palette.muted,
+                                        maxLines = 1,
+                                    )
+                                    if (dirty) {
+                                        Box(
+                                            Modifier
+                                                .size(6.dp)
+                                                .background(palette.warning, CircleShape),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    NeumorphTextField(
+                        activeDocValue,
+                        { nextText ->
+                            when {
+                                activeDocKey == "soul" -> soulText = nextText
+                                activeDocKey == "memory" -> memoryText = nextText
+                                activeTopicName != null -> draftTopics = draftTopics + (activeTopicName to nextText)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag(activeDocTag),
+                        label = { Text(activeDocLabel) },
+                        minLines = 6,
+                        maxLines = 14,
+                        enabled = state.e2eReady && !state.botBusy,
+                    )
+                }
+
+                if (!state.botError.isNullOrBlank()) {
+                    Text(
+                        state.botError,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.danger,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    )
+                }
+            }
+
+            if (confirmDeleteTopic != null && snap != null) {
+                val targetTopic = confirmDeleteTopic!!
+                AlertDialog(
+                    onDismissRequest = { confirmDeleteTopic = null },
+                    title = { Text(L10n.tr("确认删除专题")) },
+                    text = { Text("memory/$targetTopic.md") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDeleteTopic = null
+                            activeDocKey = "memory"
+                            model.configureHostBot(
+                                rev = snap.revision,
+                                memoryTopics = listOf(HostBotMemoryTopicPatch(topic = targetTopic, content = null)),
+                            )
+                        }) { Text(L10n.tr("确认删除"), color = palette.danger) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDeleteTopic = null }) { Text(L10n.tr("取消")) }
+                    },
                 )
             }
 
@@ -3178,24 +3373,44 @@ internal fun OrbisBotSettingsSheet(
                     L10n.tr("保存"),
                     {
                         snap?.let {
-                            pendingSaveFromRevision = it.revision
+                            val soulPatch = soulText.takeIf { v -> v != savedSoul }
+                            val memoryPatch = memoryText.takeIf { v -> v != savedMemory }
+                            val topicPatches = topicNames.mapNotNull { topic ->
+                                val draftVal = draftTopics[topic] ?: savedTopics[topic].orEmpty()
+                                if (draftVal != savedTopics[topic].orEmpty()) HostBotMemoryTopicPatch(topic, draftVal) else null
+                            }
+                            val delegationPatch = allowApprovalDelegation.takeIf { v -> v != savedAllowApprovalDelegation }
+                            val tidyPatch = autoTidyUp.takeIf { v -> v != savedAutoTidyUp }
+                            val lookAroundPatch = lookAroundEnabled.takeIf { v -> v != savedLookAroundEnabled }
+                            val avatarPatch = selectedAvatarId.takeIf { v -> v != savedAvatarId }
+                            val dirsPatch = editedProjectDirs.takeIf { v -> v != savedProjectDirs }
+                            val permPatch = workerPermissions.takeIf { values ->
+                                permissionSettings.isNotEmpty() && values != it.codexWorkerPermissions
+                            }
+                            if (soulPatch == null && memoryPatch == null && topicPatches.isEmpty() &&
+                                delegationPatch == null && tidyPatch == null && lookAroundPatch == null &&
+                                avatarPatch == null && dirsPatch == null && permPatch == null
+                            ) {
+                                onDismiss()
+                                return@let
+                            }
+                            pendingSaveResultSeq = state.botResultSequence
                             model.configureHostBot(
                                 rev = it.revision,
-                                soul = soulText,
-                                mem = memoryText,
-                                allowApprovalDelegation = allowApprovalDelegation,
-                                codexWorkerPermissions = workerPermissions.takeIf { values ->
-                                    permissionSettings.isNotEmpty() && values != it.codexWorkerPermissions
-                                },
-                                autoTidyUp = autoTidyUp,
-                                lookAroundEnabled = lookAroundEnabled,
-                                avatarId = selectedAvatarId,
-                                projectDirs = editedProjectDirs,
+                                soul = soulPatch,
+                                mem = memoryPatch,
+                                allowApprovalDelegation = delegationPatch,
+                                codexWorkerPermissions = permPatch,
+                                autoTidyUp = tidyPatch,
+                                lookAroundEnabled = lookAroundPatch,
+                                avatarId = avatarPatch,
+                                projectDirs = dirsPatch,
+                                memoryTopics = topicPatches.takeIf { list -> list.isNotEmpty() },
                             )
                         }
                     },
                     modifier = Modifier.testTag("orbis-bot-save"),
-                    enabled = state.e2eReady && !state.botBusy && snap != null && snap.revision == loadedRevision && snap.botId == loadedBotId,
+                    enabled = state.e2eReady && !state.botBusy && snap != null && snap.botId == loadedBotId,
                     filled = true,
                     dismissOnClick = false,
                 )

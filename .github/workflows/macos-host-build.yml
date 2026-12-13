@@ -16,7 +16,7 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       run_checks: ${{ steps.gate.outputs.run_checks }}
     steps:
@@ -27,7 +27,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode core)
+          verdict=$(node scripts/ci-verified-checks.mjs --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --mode core --wait-seconds 360)
           echo "$verdict"
           if printf '%s' "$verdict" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("verified") else 1)'; then
             echo "run_checks=false" >> "$GITHUB_OUTPUT"
@@ -167,22 +167,25 @@ jobs:
           trap cleanup EXIT
           python3 -m unittest discover -s scripts -p test_macos_dmg.py
           rm -rf .artifacts/host "$build" "$dmg_root"
+          mkdir -p .artifacts/host-diagnostics
+          stage_start=$SECONDS
+          record_time() {
+            printf '%s\t%d\n' "$1" "$((SECONDS - stage_start))" | tee -a .artifacts/host-diagnostics/timings.tsv
+            stage_start=$SECONDS
+          }
           launcher_args=()
           if command -v sccache >/dev/null 2>&1; then
             launcher_args=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
           fi
           cmake -S packages/windows-host -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR" -DCMAKE_OSX_ARCHITECTURES="${{ matrix.architecture }}" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 "${launcher_args[@]}"
+          record_time configure
           cmake --build "$build" --parallel
-          ctest --test-dir "$build" --parallel 4 --output-on-failure
-          mkdir -p .artifacts/host
-          cp -R "$build/Orbis Host.app" ".artifacts/host/OrbisHost.app"
-          "$QT_ROOT_DIR/bin/macdeployqt" .artifacts/host/OrbisHost.app -qmldir="$GITHUB_WORKSPACE/packages/windows-host/src/qml" -verbose=1
-          node scripts/package-host-runtime.mjs ".artifacts/host/OrbisHost.app/Contents/Resources/runtime"
-          chmod +x .artifacts/host/OrbisHost.app/Contents/Resources/runtime/node/node
-          cp LICENSE .artifacts/host/OrbisHost.app/Contents/Resources/LICENSE
-          cp packages/windows-host/README.md .artifacts/host/OrbisHost.app/Contents/Resources/README.md
-          cp packages/windows-host/THIRD-PARTY-NOTICES.md .artifacts/host/OrbisHost.app/Contents/Resources/THIRD-PARTY-NOTICES.md
-          cp -R packages/windows-host/licenses .artifacts/host/OrbisHost.app/Contents/Resources/licenses
+          record_time compile
+          if command -v sccache >/dev/null 2>&1; then
+            sccache --show-stats > .artifacts/host-diagnostics/compiler-cache.txt || echo '::warning::Compiler cache statistics unavailable'
+          fi
+          bash scripts/macos-stage-host.sh "$build"
+          record_time ctest-and-staging
           if [ "$ORBIS_SIGNING_MODE" = developer-id ]; then
             python3 scripts/macos-sign.py sign-app --app .artifacts/host/OrbisHost.app \
               --identity "$ORBIS_MACOS_IDENTITY" --team-id "$ORBIS_MACOS_TEAM_ID" \
@@ -191,6 +194,7 @@ jobs:
             codesign --force --deep --sign - .artifacts/host/OrbisHost.app
           fi
           codesign --verify --deep --strict .artifacts/host/OrbisHost.app
+          record_time sign-and-verify-app
           python3 - <<'PY'
           import os, pathlib, subprocess
           root = pathlib.Path('.artifacts/host').resolve()
@@ -214,6 +218,7 @@ jobs:
           PY
           ORBIS_COMPATIBLE_RUNTIME="$GITHUB_WORKSPACE/.artifacts/host/OrbisHost.app/Contents/Resources/runtime" \
             npx vitest run packages/host/src/host-protocol-compatibility.test.ts --maxWorkers=1 --testTimeout=30000
+          record_time smoke-and-compatibility
           version=$(sed -nE 's/^project\(OrbisHost VERSION ([0-9.]+).*$/\1/p' packages/windows-host/CMakeLists.txt)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           dmg="OrbisHost-$version-${{ matrix.artifact }}.dmg"
@@ -247,12 +252,14 @@ jobs:
           done
           hdiutil verify "$staged_dmg"
           mv "$staged_dmg" ".artifacts/host/$dmg"
+          record_time create-and-verify-dmg
           if [ "$ORBIS_SIGNING_MODE" = developer-id ]; then
             python3 scripts/macos-sign.py notarize-dmg --dmg ".artifacts/host/$dmg" \
               --identity "$ORBIS_MACOS_IDENTITY" --team-id "$ORBIS_MACOS_TEAM_ID" \
               --keychain "$ORBIS_MACOS_KEYCHAIN" --profile orbis-macos \
               --report .artifacts/host-diagnostics/notarization.json
           fi
+          record_time sign-and-notarize-dmg
           # Stapling changes the DMG bytes; checksum only the assessed final image.
           (cd .artifacts/host && shasum -a 256 "$dmg" > "$dmg.sha256")
       - name: Remove signing credentials
@@ -265,6 +272,7 @@ jobs:
           rm -f "$RUNNER_TEMP/orbis-signing.p12"
       - uses: actions/upload-artifact@v4
         with:
+          compression-level: 0
           name: OrbisHost-${{ matrix.artifact }}
           if-no-files-found: error
           path: |
@@ -273,6 +281,9 @@ jobs:
             .artifacts/host/smoke/*.log
             .artifacts/host/smoke/*.png
             .artifacts/host-diagnostics/*.json
+            .artifacts/host-diagnostics/timings.tsv
+            .artifacts/host-diagnostics/compiler-cache.txt
+            .artifacts/host-diagnostics/ctest.log
       - name: Preserve macOS signing and smoke diagnostics
         if: failure()
         uses: actions/upload-artifact@v4

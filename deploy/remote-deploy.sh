@@ -5,11 +5,17 @@
 # entry point. This script never runs on a developer machine.
 set -Eeuo pipefail
 
+prepare_only=0
+if [[ "${1:-}" == --prepare-image ]]; then
+  prepare_only=1
+  shift
+fi
 release="${1:?release id is required}"
 archive="${2:?source archive path is required}"
 app="${3:-/opt/orbis}"
 public_health_url="${4:-https://relay.example.com/healthz}"
 downloads_archive="${5:-}"
+prepared_image="${6:-}"
 
 if [[ ! "$release" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   echo "Invalid release id: $release" >&2
@@ -20,11 +26,42 @@ if [[ ! -f "$archive" ]]; then
   exit 2
 fi
 
+image="orbis-relay:$release"
+build_image() {
+  docker build --build-arg "ORBIS_RELEASE_COMMIT=$release" -t "$image" -f Dockerfile "$@" .
+}
+
+# CI-PERF-12: build only in a private staging directory, even on a retry of the
+# active release. Emit only the immutable image ID on stdout, not build logs.
+if [[ "$prepare_only" == 1 ]]; then
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "$stage"' EXIT
+  mkdir "$stage/context"
+  tar -xzf "$archive" -C "$stage/context"
+  cd "$stage/context"
+  build_image --iidfile "$stage/image" >&2
+  cat "$stage/image"
+  exit 0
+fi
+
+if [[ -n "$downloads_archive" || -n "$prepared_image" ]]; then
+  # A missing, stale or replaced image must never trigger a second, different build.
+  if [[ -z "$downloads_archive" || ! "$prepared_image" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo 'Expected both the Host archive and its staged Relay image ID' >&2
+    exit 2
+  fi
+  actual_image=$(docker image inspect --format '{{.Id}}' "$image")
+  if [[ "$actual_image" != "$prepared_image" ]]; then
+    echo 'The staged Relay image changed before deployment' >&2
+    exit 2
+  fi
+  image="$prepared_image"
+fi
+
 shared="$app/shared"
 env_file="$shared/relay.env"
 data_dir="$shared/data"
 release_dir="$app/releases/$release"
-image="orbis-relay:$release"
 candidate="orbis-relay-candidate-$release"
 previous="orbis-relay-previous-$(date +%s)"
 active_container="orbis-relay"
@@ -94,7 +131,7 @@ fi
 
 cd "$release_dir"
 # Build the archived source, never a developer machine dist directory.
-docker build --build-arg "ORBIS_RELEASE_COMMIT=$release" -t "$image" -f Dockerfile .
+if [[ -z "$prepared_image" ]]; then build_image; fi
 
 # Start an isolated candidate first. It has no host port and receives no public
 # traffic, but proves that the built image can load the persisted state and pass

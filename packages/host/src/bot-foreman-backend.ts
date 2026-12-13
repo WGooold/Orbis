@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { extname, isAbsolute } from "node:path";
+import { basename, extname, isAbsolute } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   BotThinkingLevelSchema,
@@ -281,6 +281,7 @@ export class BotForemanBackend {
       const notices = [...manager.userNotices()];
       for (const msg of restored) {
         if (msg.role === "user") {
+          if (msg.text.trimStart().startsWith("[后台事件：")) continue;
           while (notices.length && notices[0]!.timestamp < msg.timestamp) appendEntry(entries, noticeMessage(notices.shift()!));
         }
         index += 1;
@@ -418,6 +419,7 @@ export class BotForemanBackend {
 
   // Provenance is a Host fact, never inferred from a prefix in model text.
   readonly #backgroundCommands = new WeakSet<PromptCommand>();
+  readonly #silentTriggers = new WeakSet<PromptCommand>();
 
   publishNotice(botId: string, notice: BotNotice): void {
     const session = this.#active.get(botRuntimeId(botId));
@@ -434,7 +436,7 @@ export class BotForemanBackend {
   async submitPrompt(
     botId: string,
     promptText: string,
-    options?: { displayText?: string; delivery?: DeliveryMode; directOwner?: boolean },
+    options?: { displayText?: string; delivery?: DeliveryMode; directOwner?: boolean; silentTrigger?: boolean },
   ): Promise<boolean> {
     const online = await this.ensureBotOnline(botId);
     if (!online) return false;
@@ -451,6 +453,7 @@ export class BotForemanBackend {
     };
 
     if (!options?.directOwner) this.#backgroundCommands.add(syntheticCommand);
+    if (options?.silentTrigger) this.#silentTriggers.add(syntheticCommand);
     if (session.run || session.queue.length > 0) {
       const item: QueuedMessage = {
         id: syntheticCommand.messageId!,
@@ -465,7 +468,7 @@ export class BotForemanBackend {
       } else {
         session.queue.push(item);
       }
-      this.#recordDelivery(session, item, "accepted");
+      if (!options?.silentTrigger) this.#recordDelivery(session, item, "accepted");
       return true;
     }
 
@@ -694,13 +697,16 @@ export class BotForemanBackend {
     internalPromptOverride?: string,
   ): Promise<void> {
     const startedAt = Date.now();
-    const userMessage: ChatMessage = {
-      messageId: userId,
-      ...(command.messageId ? { clientMessageId: command.messageId } : {}),
-      role: "user",
-      content: [{ type: "text", text: command.text }],
-      timestamp: startedAt,
-    };
+    const silentTrigger = this.#silentTriggers.has(command);
+    const userMessage: ChatMessage | undefined = silentTrigger
+      ? undefined
+      : {
+          messageId: userId,
+          ...(command.messageId ? { clientMessageId: command.messageId } : {}),
+          role: "user",
+          content: [{ type: "text", text: command.text }],
+          timestamp: startedAt,
+        };
     const run: ActiveRun = {
       userId,
       turn: this.#newTurn(userMessage),
@@ -713,7 +719,7 @@ export class BotForemanBackend {
 
     if (commandId) this.#result(session, commandId, "pending");
     this.#startTurn(session, run.turn);
-    if (queued) {
+    if (queued && !silentTrigger) {
       // The first turn has published its live bubble before retiring the queue row.
       this.#recordDelivery(session, queued, "delivered");
     }
@@ -1112,8 +1118,12 @@ function formatBotToolInputSummary(toolName: string, args?: Record<string, unkno
     return undefined;
   };
   switch (toolName) {
-    case "bash":
-      return pickString("command")?.replace(/\s+/g, " ").slice(0, 140);
+    case "bash": {
+      const cmd = pickString("command")?.replace(/\s+/g, " ");
+      const cwd = pickString("cwd");
+      const label = cmd ? (cwd ? `[${basename(cwd)}] ${cmd}` : cmd) : cwd;
+      return label?.slice(0, 140);
+    }
     case "read":
     case "edit":
     case "write":
@@ -1126,10 +1136,13 @@ function formatBotToolInputSummary(toolName: string, args?: Record<string, unkno
       return pattern ? (p ? `${pattern} (${p})` : pattern) : p;
     }
     case "dispatch_worker":
-    case "orchestrate_collaboration":
-      return pickString("title", "repoPath");
+      return pickString("title", "cwd", "repoPath");
     case "send_to_worker":
       return pickString("message", "itemId")?.slice(0, 120);
+    case "manage_workbench":
+      return pickString("action");
+    case "cleanup_worktree":
+      return pickString("itemId", "cwd");
     default:
       return pickString("path", "title", "query", "skill", "itemId", "runtimeId", "sessionId");
   }

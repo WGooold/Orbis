@@ -39,14 +39,17 @@ export function isReadOperation(operation: unknown): operation is string {
   return typeof operation === "string" && ["pwd", "/bin/pwd", "/bin/ls", "/bin/ls -1"].includes(operation);
 }
 
+const ONE_SHOT_APPROVAL_LABELS = new Set(["允许一次", "allow once", "allow_once"]);
+
 /** A model may veto, never extend, the adapter's exact one-shot capability. */
 export function eligibleApproval(item: BotDispatchItem, req: BotPendingApproval): boolean {
+  const chosenLabel = req.options?.find(o => o.value === req.readOnly?.once)?.label?.trim().toLowerCase() ?? "";
   return item.origin !== "watched" && !!item.sessionId && item.sessionId === req.sessionId &&
     item.runtimeId === req.runtimeId && item.agentKind === "codex" && req.agentKind === "codex" &&
     req.extensionId === "codex" && req.kind === "select" && req.toolName === "commandExecution" &&
     !!req.readOnly && isReadOperation(req.readOnly.operation) && req.readOnly.cwd === item.cwd &&
     !!req.requestId && /^\d+$/.test(req.readOnly.once) &&
-    req.options?.find(o => o.value === req.readOnly?.once)?.label === "允许一次";
+    ONE_SHOT_APPROVAL_LABELS.has(chosenLabel);
 }
 
 /** Per manager, deadline includes queue time. Hold the slot until actual exit even

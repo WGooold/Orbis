@@ -48,6 +48,37 @@ QQuickItem *findButtonWithText(QQuickItem *root, const QString &text) {
  */
 class TokenUsageDesktopTest : public QObject {
     Q_OBJECT
+    // CI-PERF-20: Node resolves the Windows home via USERPROFILE, not HOME.
+    // Both bridge scans must read only this test's synthetic Claude and Bot logs.
+    static auto isolateUsageHome(const QString &fakeHome) {
+        struct EnvBackup {
+            const char *key;
+            bool wasSet;
+            QByteArray value;
+        };
+        QList<EnvBackup> backups;
+        const auto overrideEnv = [&backups](const char *key, const QByteArray &val, bool unset = false) {
+            backups.append({key, qEnvironmentVariableIsSet(key), qgetenv(key)});
+            if (unset) qunsetenv(key);
+            else qputenv(key, val);
+        };
+        const QByteArray fakeHomeUtf8 = QDir::toNativeSeparators(fakeHome).toUtf8();
+        overrideEnv("HOME", fakeHome.toUtf8());
+        overrideEnv("USERPROFILE", fakeHomeUtf8);
+        overrideEnv("XDG_DATA_HOME", QDir::toNativeSeparators(fakeHome + "/.local/share").toUtf8());
+        overrideEnv("APPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Roaming").toUtf8());
+        overrideEnv("LOCALAPPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Local").toUtf8());
+        for (const char *clearKey : {"CODEX_HOME", "PI_CODING_AGENT_DIR", "DSH_HOME", "ORBIS_DSH_SESSIONS_ROOT", "CLAUDE_CONFIG_DIR"}) {
+            overrideEnv(clearKey, {}, true);
+        }
+        overrideEnv("ORBIS_LAN_PORT", "0");
+        return qScopeGuard([backups]() {
+            for (auto it = backups.crbegin(); it != backups.crend(); ++it) {
+                if (!it->wasSet) qunsetenv(it->key);
+                else qputenv(it->key, it->value);
+            }
+        });
+    }
 private slots:
     void initTestCase() {
         qputenv("ORBIS_NO_KEYCHAIN", "1");
@@ -132,32 +163,7 @@ private slots:
             piFile.close();
         }
 
-        struct EnvBackup {
-            const char *key;
-            bool wasSet;
-            QByteArray value;
-        };
-        QList<EnvBackup> backups;
-        const auto overrideEnv = [&backups](const char *key, const QByteArray &val, bool unset = false) {
-            backups.append({key, qEnvironmentVariableIsSet(key), qgetenv(key)});
-            if (unset) qunsetenv(key);
-            else qputenv(key, val);
-        };
-        const QByteArray fakeHomeUtf8 = QDir::toNativeSeparators(fakeHome).toUtf8();
-        overrideEnv("HOME", fakeHome.toUtf8());
-        overrideEnv("USERPROFILE", fakeHomeUtf8);
-        overrideEnv("XDG_DATA_HOME", QDir::toNativeSeparators(fakeHome + "/.local/share").toUtf8());
-        overrideEnv("APPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Roaming").toUtf8());
-        overrideEnv("LOCALAPPDATA", QDir::toNativeSeparators(fakeHome + "/AppData/Local").toUtf8());
-        for (const char *clearKey : {"CODEX_HOME", "PI_CODING_AGENT_DIR", "DSH_HOME", "ORBIS_DSH_SESSIONS_ROOT", "CLAUDE_CONFIG_DIR"}) {
-            overrideEnv(clearKey, {}, true);
-        }
-        auto restoreHome = qScopeGuard([backups]() {
-            for (auto it = backups.crbegin(); it != backups.crend(); ++it) {
-                if (!it->wasSet) qunsetenv(it->key);
-                else qputenv(it->key, it->value);
-            }
-        });
+        const auto restoreHome = isolateUsageHome(fakeHome);
 
         {
             QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);
@@ -514,16 +520,7 @@ private slots:
             };
         };
 
-        const QByteArray oldHome = qgetenv("HOME");
-        const QByteArray oldLanPort = qgetenv("ORBIS_LAN_PORT");
-        qputenv("HOME", fakeHome.toUtf8());
-        qputenv("ORBIS_LAN_PORT", "0");
-        auto restoreHome = qScopeGuard([oldHome, oldLanPort]() {
-            if (oldHome.isEmpty()) qunsetenv("HOME");
-            else qputenv("HOME", oldHome);
-            if (oldLanPort.isNull()) qunsetenv("ORBIS_LAN_PORT");
-            else qputenv("ORBIS_LAN_PORT", oldLanPort);
-        });
+        const auto restoreHome = isolateUsageHome(fakeHome);
 
         {
             QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);

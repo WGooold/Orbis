@@ -1358,4 +1358,151 @@ class HostBotTest {
         assertEquals("default", backToDefault.nextState.botSnapshot?.botId)
         assertEquals(emptyList<String>(), backToDefault.nextState.botSnapshot?.projectDirs)
     }
+
+    @Test
+    fun homeOverlayLayersKeepBaseOverlayMountedUnderNestedDetailPages() {
+        // Bot -> Normal Sessions: Sessions sits on the base layer.
+        val sessionsOnly = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = null), sessionsOnly)
+        assertEquals(HomeOverlay.Sessions, sessionsOnly.active)
+
+        // Bot -> Normal Sessions -> Chat: Sessions remains mounted on base while Chat pushes on top.
+        val chatOverSessions = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = true,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = HomeOverlay.Chat), chatOverSessions)
+        assertEquals(HomeOverlay.Chat, chatOverSessions.active)
+
+        // Bot -> Normal Sessions -> Downloads: Downloads pushes on top of Sessions.
+        val downloadsOverSessions = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = true,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = HomeOverlay.Downloads), downloadsOverSessions)
+        assertEquals(HomeOverlay.Downloads, downloadsOverSessions.active)
+
+        // Bot -> Settings -> Resources: Resources pushes on top of Settings.
+        val resourcesOverSettings = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = false,
+            resourcesOpen = true,
+            sessionsOverlayOpen = false,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = true,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = HomeOverlay.Resources), resourcesOverSettings)
+        assertEquals(HomeOverlay.Resources, resourcesOverSettings.active)
+
+        // Direct Chat over Bot or Classic root: no base layer.
+        val directChat = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = true,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = false,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = null, top = HomeOverlay.Chat), directChat)
+        assertEquals(HomeOverlay.Chat, directChat.active)
+    }
+
+    @Test
+    fun parsesMemoryTopicsSerializesPatchesAndSurfacesConflictResults() {
+        val snap = parseHostBotSnapshot(
+            Json.parseToJsonElement(
+                """
+                {
+                  "revision": 7,
+                  "enabled": true,
+                  "name": "Orbis Bot",
+                  "homeDir": "/tmp/bot",
+                  "status": "idle",
+                  "soul": "Keep concise",
+                  "memory": "- 2026-12-13 Rule: worktree\n",
+                  "memoryTopics": [
+                    { "topic": "orbis", "content": "- 2026-12-13 Fact: main\n" }
+                  ],
+                  "items": []
+                }
+                """.trimIndent()
+            ).jsonObject
+        )!!
+        assertEquals(
+            listOf(HostBotMemoryTopicUi(topic = "orbis", content = "- 2026-12-13 Fact: main\n")),
+            snap.memoryTopics,
+        )
+
+        val payload = buildHostBotConfigurePayload(
+            v = 19,
+            rev = 7,
+            reqId = "cfg-topics",
+            memory = "- updated\n",
+            memoryTopics = listOf(
+                HostBotMemoryTopicPatch(topic = "orbis", content = "- edited\n"),
+                HostBotMemoryTopicPatch(topic = "old", content = null),
+            ),
+        )
+        val topics = payload["memoryTopics"] as JsonArray
+        assertEquals(2, topics.size)
+        assertEquals("orbis", (topics[0] as JsonObject)["topic"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("- edited\n", (topics[0] as JsonObject)["content"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("old", (topics[1] as JsonObject)["topic"]?.jsonPrimitive?.contentOrNull)
+        assertTrue((topics[1] as JsonObject)["content"] is JsonNull)
+
+        val conflictWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "cfg-topics",
+              "status": "conflict",
+              "message": "Bot 配置已在其他端更新",
+              "snapshot": {
+                "revision": 8,
+                "enabled": true,
+                "name": "Orbis Bot",
+                "homeDir": "/tmp/bot",
+                "status": "idle",
+                "soul": "Keep concise",
+                "memory": "- 2026-12-13 Rule: worktree\n",
+                "items": []
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val reduced = reduceHostBotWireMessage(RemoteState(botSnapshot = snap), conflictWire, "cfg-topics", "失败")!!
+        assertEquals(1, reduced.nextState.botResultSequence)
+        assertEquals("conflict", reduced.nextState.botLastResultStatus)
+        assertEquals("Bot 配置已在其他端更新", reduced.nextState.botError)
+    }
 }

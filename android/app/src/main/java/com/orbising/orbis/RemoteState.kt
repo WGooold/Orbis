@@ -734,6 +734,8 @@ data class RemoteState(
     val botFolderSave: BotFolderSave? = null,
     val botBusy: Boolean = false,
     val botError: String? = null,
+    val botResultSequence: Int = 0,
+    val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,
     val hostResourcesLoading: Boolean = false,

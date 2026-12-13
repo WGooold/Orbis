@@ -110,6 +110,94 @@ class PageNavigationInstrumentedTest {
         assertEquals(1, outerBacks)
     }
 
+    @Test fun returningFromChatOpenedInNormalSessionsRevealsSessionsWithoutReplayingEntrance() {
+        var sessionsOpen by mutableStateOf(false)
+        var chatOpen by mutableStateOf(false)
+        var sessionsMounts = 0
+        var sessionsDisposals = 0
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            OrbisTheme {
+                val layers = resolveHomeOverlayLayers(
+                    launchIntroActive = false,
+                    addingHost = false,
+                    hasOfflineHistory = false,
+                    presentChatOverlay = chatOpen,
+                    allDownloadsOpen = false,
+                    resourcesOpen = false,
+                    sessionsOverlayOpen = sessionsOpen,
+                    providersOverlayOpen = false,
+                    settingsOverlayOpen = false,
+                )
+                OrbisPageHost(
+                    onBack = { if (layers.top == HomeOverlay.Chat) chatOpen = false },
+                    underlay = {
+                        OrbisPageHost(
+                            onBack = { if (layers.base == HomeOverlay.Sessions) sessionsOpen = false },
+                            underlay = { Text("Bot root") },
+                            open = layers.base != null,
+                            contentKey = layers.base,
+                        ) {
+                            if (layers.base == HomeOverlay.Sessions) {
+                                DisposableEffect(Unit) {
+                                    sessionsMounts++
+                                    onDispose { sessionsDisposals++ }
+                                }
+                                Text("普通会话")
+                            }
+                        }
+                    },
+                    open = layers.top != null,
+                    contentKey = layers.top,
+                ) {
+                    if (layers.top == HomeOverlay.Chat) Text("会话页")
+                }
+            }
+        }
+        compose.onNodeWithText("Bot root").assertIsDisplayed()
+
+        // 1. Open Normal Sessions over Bot root and let entrance finish.
+        compose.runOnIdle { sessionsOpen = true }
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithText("普通会话").assertIsDisplayed()
+        assertEquals(0f, compose.onNodeWithText("普通会话").fetchSemanticsNode().boundsInRoot.left, 0.5f)
+        assertEquals(1, sessionsMounts)
+        assertEquals(0, sessionsDisposals)
+
+        // 2. Enter Chat from Normal Sessions.
+        compose.runOnIdle { chatOpen = true }
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithText("会话页").assertIsDisplayed()
+        assertEquals(1, sessionsMounts)
+        assertEquals(0, sessionsDisposals)
+
+        // 3. Return from Chat via back action: Sessions must immediately rest at x=0 without
+        //    exposing Bot root or replaying its entrance animation.
+        compose.runOnIdle { chatOpen = false }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("普通会话").assertIsDisplayed()
+        assertEquals(0f, compose.onNodeWithText("普通会话").fetchSemanticsNode().boundsInRoot.left, 0.5f)
+        assertEquals(1, sessionsMounts)
+        assertEquals(0, sessionsDisposals)
+
+        // 4. Re-enter Chat and return via swipe-back: Sessions stays mounted and at rest.
+        compose.runOnIdle { chatOpen = true }
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithText("会话页").assertIsDisplayed()
+        swipeBack()
+        compose.mainClock.advanceTimeBy(1_500)
+        compose.onNodeWithText("普通会话").assertIsDisplayed()
+        assertEquals(0f, compose.onNodeWithText("普通会话").fetchSemanticsNode().boundsInRoot.left, 0.5f)
+        assertEquals(1, sessionsMounts)
+        assertEquals(0, sessionsDisposals)
+
+        // 5. Return from Normal Sessions goes back to Bot root.
+        compose.runOnIdle { sessionsOpen = false }
+        compose.mainClock.advanceTimeByFrame()
+        compose.onNodeWithText("Bot root").assertIsDisplayed()
+        assertEquals(1, sessionsDisposals)
+    }
+
     private fun systemBack() = InstrumentationRegistry.getInstrumentation().runOnMainSync {
         val current = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
             .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).single() as ComponentActivity
