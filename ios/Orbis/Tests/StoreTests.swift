@@ -1806,6 +1806,24 @@ struct StoreTests {
         #expect(transport.sent.count == count)
     }
 
+    // SYNC-LEASE-01: more than ten advancing deliveries are not ten idle notices.
+    @Test func slowWritesExtendOnlyTheirOwnTransaction() {
+        let start = Date(timeIntervalSince1970: 0)
+        var task = SessionSyncTransaction(runtimeId: "r", sessionId: "s", commandId: "c", range: "preview",
+            boundary: nil, leaf: nil, command: [:], known: nil, historyPrefetch: nil,
+            firstSentAt: start, sentAt: start, deadline: start.addingTimeInterval(150))
+        for n in 1...12 {
+            let now = start.addingTimeInterval(Double(n * 40))
+            let renewed = task.renew(stage: "sending", lease: 60, now: now)
+            #expect(renewed)
+            #expect(task.deadline > now)
+        }
+        #expect(task.deadline == start.addingTimeInterval(570))
+        task.exhausted = true
+        let late = task.renew(stage: "sending", lease: 60, now: start.addingTimeInterval(600))
+        #expect(!late)
+    }
+
     @Test func pendingNoticesCannotExtendALeaseForever() async throws {
         let (store, transport) = setup(); await transport.ready([runtime("a")])
         let request = try #require(transport.syncCommands.last)

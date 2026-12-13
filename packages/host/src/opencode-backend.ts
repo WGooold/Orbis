@@ -316,6 +316,10 @@ export class OpenCodeBackend implements AgentBackend {
     }
     try {
       if (command.sessionId !== record.nativeId) throw new Error("session_mismatch");
+      if (!record.source.version.ready) {
+        record.full = true;
+        this.#schedule(record, this.#attempt);
+      }
       const source = record.source.published();
       const snapshot = record.preparer.select({ entries: record.entries, sessionId: record.nativeId, leafId: source.checkpoint.head.leafId,
         source, request: { ...command, range: command.range ?? "preview" } });
@@ -499,7 +503,7 @@ export class OpenCodeBackend implements AgentBackend {
     this.#schedule(record, attempt);
   }
 
-  #schedule(record: RecordState, attempt: Attempt): void {
+  #schedule(record: RecordState, attempt: Attempt, recovery = false): void {
     if (record.timer) return;
     record.timer = setTimeout(() => {
       record.timer = undefined;
@@ -518,8 +522,11 @@ export class OpenCodeBackend implements AgentBackend {
           }
         }
       }).catch(() => {
-        // A failed read is not an authoritative empty state. Re-establish the stream and all baselines.
-        if (this.#attempt === attempt && this.#records.get(record.nativeId) === record) attempt.controller.abort();
+        // Re-read only the affected session. The subscription has its own failure path.
+        if (this.#attempt !== attempt || this.#records.get(record.nativeId) !== record) return;
+        record.full = true;
+        if (!recovery) this.#schedule(record, attempt, true);
+        else if (record.runtime) record.source.setAvailability(false, false);
       });
     }, REFRESH_MS);
     record.timer.unref();

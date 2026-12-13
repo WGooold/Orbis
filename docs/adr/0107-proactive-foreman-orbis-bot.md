@@ -194,3 +194,7 @@
 - 桌面端：`packages/windows-host/src/qml/OrbisBotPane.qml`、`packages/windows-host/src/qml/OrbisBotCollabCanvas.qml`、`packages/windows-host/src/qml/OrbisBotMascot.qml`、`packages/windows-host/src/qml/Main.qml`
 - iOS 客户端：`ios/Orbis/Orbis/HostBot.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`、`ios/Orbis/Orbis/OrbisBotCollabCanvas.swift`、`ios/Orbis/Orbis/OrbisStore.swift`、`ios/Orbis/Orbis/ChatView.swift`、`ios/Orbis/Orbis/ExternalImport.swift`、`ios/Orbis/Tests/HostBotTests.swift`
 - Android 客户端：`android/app/src/main/java/com/orbising/orbis/HostBot.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotCollabCanvas.kt`、`android/app/src/main/java/com/orbising/orbis/MainActivity.kt`、`android/app/src/main/java/com/orbising/orbis/ExternalImport.kt`、`android/app/src/test/java/com/orbising/orbis/HostBotTest.kt`
+
+### BOT-LONG-01｜显式命令时长
+
+内置 bash 按指定秒数执行，不将较长的显式预算截为 30 分钟；未指定不加总时限，用户中止仍生效。验证：`bot-coding-tools.test.ts`。

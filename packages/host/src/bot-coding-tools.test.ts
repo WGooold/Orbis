@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildIsolatedBotToolEnv, createBotCodingTools } from "./bot-coding-tools.js";
 
 const tempDirs: string[] = [];
@@ -96,6 +96,17 @@ describe("createBotCodingTools (isolated built-in tools)", () => {
     await expect(readTool.execute("c5", { path: "escape-link.txt" })).rejects.toThrow(
       /超出当前项目 Bot 的管辖目录边界/,
     );
+  });
+
+  // BOT-LONG-01: explicit tool budgets must not silently shrink to 30 minutes.
+  it("uses the requested bash timeout even for long commands", async () => {
+    const dir = await makeTempDir("orbis-bot-timeout-");
+    const bash = createBotCodingTools({ botHomeDir: dir, getProjectDirs: () => [dir] }).find(t => t.name === "bash")!;
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await bash.execute("long", { command: "echo done", timeout: 7200 });
+      expect(schedule).toHaveBeenCalledWith(expect.any(Function), 7_200_000);
+    } finally { schedule.mockRestore(); }
   });
 
   it("isolates bash environment from Pi CLI state and ~/.pi/agent/bin", async () => {

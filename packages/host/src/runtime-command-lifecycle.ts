@@ -6,7 +6,7 @@ export type RuntimeCommandRecord = {
   deviceId: string; runtimeId: string; commandId: string; requestId?: string;
   at: number; fingerprint: string; terminal: boolean; receipt: Receipt;
 };
-type Entry = RuntimeCommandRecord & { importTarget?: ExternalImportTarget; messageKey?: string; deadline: number; timer?: ReturnType<typeof setTimeout> };
+type Entry = RuntimeCommandRecord & { isPrompt: boolean; importTarget?: ExternalImportTarget; messageKey?: string; deadline: number; timer?: ReturnType<typeof setTimeout> };
 
 /** Device-private admission and receipts. A timeout ends waiting, never proves non-execution. */
 export class RuntimeCommandLifecycle {
@@ -43,7 +43,7 @@ export class RuntimeCommandLifecycle {
     if (messageKey && this.#messageIds.has(messageKey)) return { kind: "reject", error: "message_id_conflict" };
     if (this.#entries.size >= this.#capacity) return { kind: "reject", error: "host_busy" };
     const at = this.#now();
-    const entry: Entry = { deviceId, runtimeId, commandId, fingerprint, at, terminal: false,
+    const entry: Entry = { deviceId, runtimeId, commandId, fingerprint, at, terminal: false, isPrompt: command.type === "user_message",
       ...(importTarget === undefined ? {} : { importTarget }),
       ...(command.type === "interaction.respond" ? { requestId: command.requestId } : {}),
       receipt: { type: "command.result", commandId, ok: true, status: "pending" }, deadline: at + this.#timeout };
@@ -62,16 +62,18 @@ export class RuntimeCommandLifecycle {
   }
 
   /** Definite terminals cannot regress; an unknown result can still be resolved by native evidence. */
-  receive(runtimeId: string, event: Receipt): RuntimeCommandRecord | undefined {
+  receive(runtimeId: string, event: Receipt, turnBound = false): RuntimeCommandRecord | undefined {
     if (!event.commandId) return undefined;
     const entry = this.#entries.get(this.#key(runtimeId, event.commandId));
     if (!entry || entry.terminal && !(entry.receipt.type === "command.result" && entry.receipt.status === "unconfirmed")) return undefined;
     if (entry.terminal && event.type === "command.result" && event.status === "pending") return undefined;
     entry.receipt = event;
     entry.terminal = event.type === "runtime.error" || event.status !== "pending";
-    if (entry.terminal) {
+    // For turn-bound adapters a real pending receipt ends admission. Only the
+    // owning turn, offline or shutdown may settle it, not the admission clock.
+    if (entry.terminal || (entry.isPrompt && turnBound)) {
       clearTimeout(entry.timer); delete entry.timer;
-      entry.deadline = this.#now() + this.#retention;
+      entry.deadline = entry.terminal ? this.#now() + this.#retention : Infinity;
     }
     return entry;
   }

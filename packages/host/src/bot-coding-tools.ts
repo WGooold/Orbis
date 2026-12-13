@@ -1034,7 +1034,7 @@ function createBashBotTool(options: BotCodingToolsOptions): AgentTool {
       const { shell, args } = resolveShell();
       const timeoutMs =
         typeof params.timeout === "number" && Number.isFinite(params.timeout) && params.timeout > 0
-          ? Math.min(Math.floor(params.timeout * 1000), 30 * 60 * 1000)
+          ? Math.floor(params.timeout * 1000)
           : undefined;
 
       const env = buildIsolatedBotToolEnv(boundDirs);
@@ -1076,13 +1076,18 @@ function createBashBotTool(options: BotCodingToolsOptions): AgentTool {
           if (child.pid) killProcessTree(child.pid);
         };
 
-        const timer =
-          timeoutMs !== undefined
-            ? setTimeout(() => {
-                timedOut = true;
-                if (child.pid) killProcessTree(child.pid);
-              }, timeoutMs)
-            : null;
+        // Node turns an overflowing setTimeout delay into 1 ms. Schedule long
+        // explicit budgets in chunks instead of shortening them.
+        let timer: NodeJS.Timeout | undefined;
+        const schedule = (remaining: number) => {
+          const delay = Math.min(remaining, 2_147_483_647);
+          timer = setTimeout(() => {
+            if (remaining > delay) return schedule(remaining - delay);
+            timedOut = true;
+            if (child.pid) killProcessTree(child.pid);
+          }, delay);
+        };
+        if (timeoutMs !== undefined) schedule(timeoutMs);
 
         signal?.addEventListener("abort", onAbort, { once: true });
         child.stdout?.on("data", onData);

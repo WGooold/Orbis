@@ -107,3 +107,7 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 [release]: https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.17
 [schema]: https://agentclientprotocol.com/protocol/schema
 [models-api]: https://ai.google.dev/api/models
+
+### AGY-20｜长回合和单请求隔离
+
+`session/prompt` 等待回合结束，不设总时长或静默时长；长工具和等待期间仍可同步、停止。`session/load` 仅由目标会话的 `session/update` 续期。控制请求超时只取消对应 ID 并报告未确认，不重发、不关闭共享进程。确认关闭会话时释放其未结 prompt；进程退出、协议损坏或显式停机仍清理整条连接。验证：`agy-long-turn.test.ts`、`agy-runtime.test.ts`。

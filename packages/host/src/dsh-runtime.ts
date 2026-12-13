@@ -659,6 +659,7 @@ export class DshRuntime implements AgentBackend {
   readonly #implementation: DshImplementation;
   readonly #endpointUrl: string | undefined;
   #pid: number | undefined;
+  get usesAcp(): boolean { return this.#implementation instanceof DshAcpRuntime; }
   get endpointUrl(): string | undefined { return this.#endpointUrl; }
   get pid(): number | undefined { return this.#pid; }
   setDesktopPid(pid: number | undefined): void { this.#pid = pid; }

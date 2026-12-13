@@ -7,7 +7,7 @@ import { WebSocketServer } from "ws";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createKimiLauncher, type KimiLauncher } from "./kimi-launch.js";
 import { KimiRuntime } from "./kimi-runtime.js";
-import { kimiSourceKey } from "./kimi-sessions.js";
+import { KimiSessions, kimiSourceKey } from "./kimi-sessions.js";
 import { assertKimiMayStart, KimiWebClient, KimiWebConnector } from "./kimi-web-client.js";
 
 const roots: string[] = [];
@@ -79,6 +79,43 @@ afterEach(async () => {
 });
 
 describe("Kimi Code local Web client", () => {
+  // KIMI-14: a missing subscription reply must not reset another session on the same WS.
+  it("isolates subscription timeout and recovers a missing baseline on the same socket", async () => {
+    const value = await fixture();
+    const kimi = new KimiRuntime({ ...value, stateDir: value.homeDir, expectedContracts: contracts });
+    const prefix = `kimi-code:${await kimiSourceKey(value.homeDir)}:`;
+    const live = prefix + "session_live", slow = prefix + "session_slow";
+    const calls: string[] = [];
+    const read = vi.spyOn(KimiSessions.prototype, "read").mockImplementation(async id => ({ id, workspace_id: "local", title: id,
+      created_at: now, updated_at: now, busy: false, main_turn_active: false,
+      archived: false, agent_config: { model: "model" }, metadata: { cwd: value.homeDir } }));
+    const local = vi.spyOn(KimiSessions.prototype, "requireLocal").mockResolvedValue(value.homeDir);
+    const sockets = servers.at(-1)!.sockets;
+    sockets.on("connection", socket => socket.on("message", data => {
+      const { request_id, session_id, type } = JSON.parse(data.toString());
+      calls.push(`${type}:${session_id}`);
+      if (session_id === "session_slow" && type === "subscribe") return;
+      socket.send(JSON.stringify({ type: "response", request_id, code: 0 }));
+      if (type === "subscribe") socket.send(JSON.stringify({ type: "turns", session_id, agent_id: "main", turns: [], has_more: false }));
+    }));
+    try {
+      kimi.start(); await vi.waitFor(() => expect(kimi.isReady()).toBe(true));
+      await kimi.activate({ type: "resume", sessionId: live });
+      const socket = [...sockets.clients][0]!;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const result = expect(kimi.activate({ type: "resume", sessionId: slow })).rejects.toThrow("会话订阅未确认");
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5001); await result; vi.useRealTimers();
+      expect(kimi.isReady()).toBe(true);
+      expect(kimi.ownsRuntime(live)).toBe(true);
+      socket.send(JSON.stringify({ type: "turns.removed", session_id: "session_live", agent_id: "main" }));
+      await vi.waitFor(() => expect(calls.filter(x => x === "subscribe:session_live")).toHaveLength(2));
+      expect(calls).toContain("unsubscribe:session_slow");
+      expect([...sockets.clients]).toEqual([socket]);
+      await expect(kimi.activate({ type: "resume", sessionId: live })).resolves.toMatchObject({ sessionId: live });
+    } finally { vi.useRealTimers(); read.mockRestore(); local.mockRestore(); await kimi.stop(); }
+  });
+
   it("discovers one authenticated registered loopback service and uses bounded REST/WS", async () => {
     const value = await fixture({ id: "01KIMICODEOTHER123456789ABC" });
     const client = await KimiWebClient.connect({ ...value, expectedContracts: contracts });

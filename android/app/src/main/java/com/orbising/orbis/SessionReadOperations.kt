@@ -457,6 +457,9 @@ internal fun RemoteState.expireWaitingSessionReads(now: Long): RemoteState {
     for (operation in sessionReads.values.filter { it.kind == SessionReadKind.SOURCE && it.phase.active && now - it.startedAt >= 150_000 }) {
         val task = operation.commandId?.let(next.sessionSyncCommands::get)
         if (task != null) {
+            // Once the coordinator acknowledges this exact read, its wire task owns
+            // expiry. A new partial range without that evidence keeps the original budget.
+            if (task.historyOperationId == operation.operationId && task.attempts > 0 && task.pendingNotices > 0) continue
             next = next.failSessionSync(operation.commandId!!, SESSION_SYNC_TIMEOUT_MESSAGE)
             if (task.attempts > 0) next = next.copy(sessionSyncCommands = next.sessionSyncCommands +
                 (operation.commandId to task.copy(exhaustedAt = now, slow = true)))

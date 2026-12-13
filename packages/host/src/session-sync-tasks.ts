@@ -30,7 +30,7 @@ type Stage = "queued" | "processing" | "sending" | "delivered" | "failed";
 type Task = {
   deviceId: string; runtimeId: string; commandId: string; command: SessionSyncRequest;
   fingerprint: string; semanticFingerprint: string; createdAt: number; notBefore: number;
-  lastDispatch: number; lastProgressAt: number;
+  lastDispatch: number; lastProgressAt: number; lastNoticeAt?: number;
   attempts: number; stage: Stage; backendId: string; reserved: number;
   /** 设备确认已 applied（ADR-0037 §4）；只有它能证明事务提交成功。 */
   acknowledged: boolean;
@@ -241,15 +241,21 @@ export class SessionSyncTasks {
       const link = this.#options.link(task.deviceId);
       this.#log(task, "response", `entries=${event.entries.length} plaintextBytes=${payload.byteLength} wireBytes=${sessionSyncWireBytes(payload.byteLength)} queueBytes=${link?.sessionSyncQueuedBytes ?? 0} elapsedMs=${start - task.createdAt}`);
       const accepted = link?.sendSessionSnapshot(payload, (written) => {
-        if (!this.#current(task) || task.stage !== "sending") return;
+        if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
         if (!written) this.#fail(task, "session_sync_path_lost");
         else {
           task.stage = "delivered";
+          task.lastProgressAt = this.#now();
           task.reserved = 0;
           this.#log(task, "socket", `sendMs=${this.#now() - start}`);
           this.#schedule();
         }
-      }, () => { if (this.#current(task)) task.lastProgressAt = this.#now(); }, {
+      }, () => {
+        if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
+        task.lastProgressAt = this.#now();
+        // Notify the device on actual writes, not on a periodic heartbeat.
+        if (task.lastProgressAt - (task.lastNoticeAt ?? task.createdAt) >= DELIVERY_LEASE_MS / 2) this.#notifyPending(task);
+      }, {
         type: "runtime.event", eventType: event.type, runtimeId, sessionId: event.sessionId, payloadBytes: payload.byteLength,
       }, task.command.range) ?? false;
       if (!accepted && task.stage === "sending") {
@@ -260,7 +266,10 @@ export class SessionSyncTasks {
     } else if (event.type === "command.result") {
       // A success ACK is independent of snapshot delivery. It does not release the reservation.
       if (event.ok || event.status === "pending") {
-        task.lastProgressAt = this.#now();
+        if (task.stage === "processing") {
+          task.lastProgressAt = this.#now();
+          if (task.lastProgressAt - (task.lastNoticeAt ?? task.createdAt) >= PROCESSING_LEASE_MS / 2) this.#notifyPending(task);
+        }
         if (!task.baseline) this.#options.sendEvent(task.deviceId, runtimeId, { ...event, commandId: task.commandId });
       } else if (task.stage === "processing") this.#fail(task, "session_sync_backend_failed", event.error);
     } else if (event.type === "runtime.error" && task.stage === "processing") {
@@ -288,6 +297,7 @@ export class SessionSyncTasks {
 
   /** 重复请求的协调者回应：不是终态，也不产生第二份工作，只告诉设备"我还在"。 */
   #notifyPending(task: Task): void {
+    task.lastNoticeAt = this.#now();
     const stage: "queued" | "processing" | "sending" | "delivered" = task.stage === "failed" ? "queued" : task.stage;
     const leaseMs = stage === "sending" ? DELIVERY_LEASE_MS : PROCESSING_LEASE_MS;
     this.#options.sendEvent(task.deviceId, task.runtimeId, {
@@ -331,7 +341,9 @@ export class SessionSyncTasks {
   }
   #expire(): void {
     for (const task of this.#tasks.values()) {
-      if (this.#now() - task.createdAt < RETAIN_MS) continue;
+      // Active processing and writes have their own idle leases below. Retention
+      // only bounds queued requests and the replay window after settlement.
+      if (task.stage === "processing" || task.stage === "sending" || this.#now() - task.lastProgressAt < RETAIN_MS) continue;
       if (this.#pending(task)) this.#options.error(task.deviceId, task.commandId, "session_sync_expired");
       this.#remove(task);
     }

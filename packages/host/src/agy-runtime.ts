@@ -587,7 +587,8 @@ export class AgyRuntime implements AgentBackend {
       turn.sent = true;
       // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
       const text = command.attachments?.length ? `${command.text}\n\nAttachments (local paths): ${JSON.stringify(command.attachments)}` : command.text;
-      const result = record(await client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 30 * 60_000));
+      // Like DSH ACP, the response ends the whole turn, not just admission. A quiet tool can run for hours.
+      const result = record(await client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 0));
       status = turn.overflow ? "unconfirmed" : result.stopReason === "cancelled" ? "cancelled"
         : ["end_turn", "max_tokens", "max_turn_requests", "refusal"].includes(String(result.stopReason)) ? "success" : "unconfirmed";
     } catch (error) { status = error instanceof AcpUnconfirmedError ? "unconfirmed" : "failure"; }

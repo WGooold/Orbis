@@ -118,3 +118,7 @@ try {
 Host 只为 App 新建的会话写入 `orbis.app.session: 1`，不记录设备 ID、不修改已存在会话的元数据。[TUI 扩展](../../packages/host/src/opencode-tui-tabs-plugin.ts)监听原生 `session.created`，确认是未归档的根会话后用 [OpenCode 2.3.2 的 `ui.tabs.open`](https://github.com/anomalyco/opencode/blob/c0ad18b402eb2827fc1ee71c171b1177b3fc02d1/packages/plugin/src/tui/context.ts#L490-L529) 在后台加标签。标签、运行指示、未读状态和持久化由 OpenCode 自己管理。停用只停止继续同步，保留已有标签和历史。同一 TUI 中已手动关掉的标签不会被重加；加载时只尝试找回仍在运行的 App 会话，不批量把旧历史加进标签栏。
 
 [原生 PTY 回归](../../packages/host/src/opencode-tui-tabs.native.test.ts)使用隔离的服务和模拟模型，在先打开的 2.3.2 TUI 内检查新标签与实际渲染的运行、完成指示，同时确认不切换当前标签。复跑需先编译 Host，并将 `ORBIS_OPENCODE_TEST_BINARY` 指向 2.3.2 的原生可执行文件（非登录包装脚本）；测试仅在 macOS/Linux 的 Unix PTY 上运行，不读取用户配置或凭据。
+
+### OC-ISOLATION-01｜单会话读取失败
+
+局部读取失败时只为该会话重新读取原生基线；再次失败后可显式同步恢复。只有共享事件流自身断开才重建全部订阅。验证：`opencode-backend.test.ts`。

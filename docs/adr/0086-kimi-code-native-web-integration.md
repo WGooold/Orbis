@@ -106,3 +106,7 @@ Host 设置在「常规 → 接入 Kimi Code」选择 Web／桌面版；CLI 用 
 先复用可认证的所选实例；认证失败、契约不符、实例歧义、显式回环地址或桌面自定义数据根不触发备用进程。Web 使用已安装的兼容 CLI 在回环后台运行 `kimi web --host 127.0.0.1 --no-open`，丢弃含凭据的原生启动输出。桌面模式只打开已验证签名和版本的官方 macOS arm64 应用，不抢焦点或切到 Web。一个 Host 内的请求合并为一次启动；停用时撤销启动权限，只清理尚未交付的自产 Web 子进程。已接入的服务继续由用户使用。首次安装、登录或模型配置仍由 Kimi 完成。
 
 **验证与交付。** 实现见 [`kimi-launch.ts`](../../packages/host/src/kimi-launch.ts)、[`kimi-runtime.ts`](../../packages/host/src/kimi-runtime.ts)；冷起并发、拒绝、复用和加密请求回归见 `kimi-web-client.test.ts`、`host-service.test.ts`；Host 按钮与状态覆盖见 `OverviewRowHoverTest.cpp`。隔离启动官方 Web 2.6.3，验证先新建、退出 Orbis 后复用、重启原生进程后恢复同一会话；macOS Qt 构建和既有总览回归通过。证据与首轮失败见 [`.artifacts/kimi-demand-launch-20261124/verification.json`](../../.artifacts/kimi-demand-launch-20261124/verification.json)。未部署；真实 Desktop 窗口和手机安装待用户验证。
+
+## KIMI-14：会话级恢复
+
+订阅超时只退订该原生会话。回答结果待核对或会话基线失效时，在当前连接上重建该会话的订阅、交互和历史，不重发回答，不影响其他会话。验证：`kimi-web-client.test.ts`、`kimi-interactions.test.ts`。
