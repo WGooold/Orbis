@@ -714,7 +714,8 @@ private func previewUploadWhileWaiting(_ store: OrbisStore, failing: Bool) async
 private final class PreviewStorage: SecureStorage {
     var hosts: [HostPairing]
     init(empty: Bool, twoHosts: Bool = false) {
-        hosts = empty ? [] : [HostPairing(hostId: "preview-host", hostName: "工作电脑", hostPub: Base64URL.encode(Data(repeating: 2, count: 32)),
+        let longHostName = ProcessInfo.processInfo.arguments.contains("--preview-bot-sidebar-long")
+        hosts = empty ? [] : [HostPairing(hostId: "preview-host", hostName: longHostName ? "MacBook Pro M4 Max · 设计与研发主力工作站" : "工作电脑", hostPub: Base64URL.encode(Data(repeating: 2, count: 32)),
             pskRoot: Base64URL.encode(Data(repeating: 1, count: 32)), relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "preview-device", credential: "preview-only"), lan: [])]
         if twoHosts && !empty {
             hosts.append(HostPairing(hostId: "preview-host-2", hostName: "家里的电脑", hostPub: Base64URL.encode(Data(repeating: 4, count: 32)),
@@ -796,17 +797,98 @@ private final class PreviewTransport: OrbisTransport {
     private var closedWorkbenchItems: Set<String> = []
     private var closedWorkbenchRecords: Set<String> = []
     private var botRevision = 1
+    private var botActiveId = "default"
     private var botSoul = "优先在隔离分支完成改动并验证。"
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
     private var botSessionId = "bot-session-1"
     private var resourceOrphanCleaned = false
     private var workspaceRenames: [String: String] = [:]
     private var resourceTerminatedIds: Set<String> = []
+    private func previewBotSummaries() -> [[String: Any]] {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("--preview-bot-sidebar") || args.contains("--preview-bot-sidebar-long") else {
+            return []
+        }
+        var list: [[String: Any]] = [
+            [
+                "id": "default",
+                "name": "Orbis Bot",
+                "specialty": "电脑常驻总管",
+                "avatarId": "mochi",
+                "enabled": true,
+                "status": "idle",
+                "runtimeId": "preview-codex",
+                "sessionId": botSessionId,
+                "homeDir": "/Projects/.orbis-bot",
+                "runningCount": 1,
+                "needsYouCount": 0,
+                "isDefault": true,
+                "projectDirs": [] as [String],
+            ],
+            [
+                "id": "reviewer",
+                "name": "审查助手",
+                "specialty": "严查边界条件与回归",
+                "avatarId": "loupe",
+                "enabled": true,
+                "status": "needs_you",
+                "runtimeId": "orbis-bot:reviewer",
+                "homeDir": "/Projects/.orbis-bot/reviewer",
+                "runningCount": 0,
+                "needsYouCount": 2,
+                "isDefault": false,
+                "projectDirs": ["/Projects/orbis"],
+            ],
+            [
+                "id": "design-guard",
+                "name": "跨平台设计规范与回归质量守护总管 Bot",
+                "specialty": "跨端视觉一致性与交互规范",
+                "avatarId": "boba",
+                "enabled": true,
+                "status": "running",
+                "runtimeId": "orbis-bot:design-guard",
+                "homeDir": "/Projects/.orbis-bot/design-guard",
+                "runningCount": 2,
+                "needsYouCount": 0,
+                "isDefault": false,
+                "projectDirs": ["/Projects/orbis-mobile-design-system", "/Projects/website"],
+            ],
+            [
+                "id": "release-ops",
+                "name": "发版巡检",
+                "specialty": "签名与构建检查",
+                "avatarId": "rocket",
+                "enabled": false,
+                "status": "idle",
+                "runtimeId": "orbis-bot:release-ops",
+                "homeDir": "/Projects/.orbis-bot/release-ops",
+                "runningCount": 0,
+                "needsYouCount": 0,
+                "isDefault": false,
+                "projectDirs": ["/Projects/release-pipeline"],
+            ],
+        ]
+        if args.contains("--preview-bot-sidebar-long") {
+            list += [
+                ["id": "docs-keeper", "name": "文档与架构守护者", "avatarId": "cloud", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:docs", "runningCount": 0, "needsYouCount": 0, "isDefault": false, "projectDirs": ["/Projects/orbis/docs"]],
+                ["id": "perf-watch", "name": "性能剖析与主线程监控", "avatarId": "pixel", "enabled": true, "status": "running", "runtimeId": "orbis-bot:perf", "runningCount": 1, "needsYouCount": 0, "isDefault": false, "projectDirs": ["/Projects/orbis-bench"]],
+                ["id": "i18n-sync", "name": "多语言文案同步助手", "avatarId": "sprout", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:i18n", "runningCount": 0, "needsYouCount": 1, "isDefault": false, "projectDirs": ["/Projects/orbis/localization"]],
+                ["id": "qa-runner", "name": "移动端 UI 回归巡检机器人", "avatarId": "pebble", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:qa", "runningCount": 0, "needsYouCount": 0, "isDefault": false, "projectDirs": ["/Projects/orbis-qa"]],
+            ]
+        }
+        return list
+    }
     private func previewBotSnapshot() -> [String: Any] {
+        let bots = previewBotSummaries()
+        let activeBot = bots.first(where: { ($0["id"] as? String) == botActiveId }) ?? bots.first
         var snapshot: [String: Any] = [
+            "botId": botActiveId,
+            "isDefault": (activeBot?["isDefault"] as? Bool) ?? true,
+            "avatarId": (activeBot?["avatarId"] as? String) ?? "mochi",
+            "bots": bots,
             "revision": botRevision,
             "enabled": true,
-            "name": "Orbis Bot",
+            "name": (activeBot?["name"] as? String) ?? "Orbis Bot",
             "homeDir": "/Projects/.orbis-bot",
             "worktreeRoot": "/Projects/worktrees",
             "sessionId": botSessionId,
@@ -1274,6 +1356,16 @@ private final class PreviewTransport: OrbisTransport {
             if self.claudeIdentity {
                 runtimes[0]["agentKind"] = "claude"
                 runtimes[0]["name"] = "Claude Code"
+            }
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-sidebar-long") {
+                runtimes += [
+                    ["runtimeId": "preview-claude-long", "sessionId": "session-claude-long",
+                     "sessionName": "重构跨平台侧栏信息分组与安全区适配细节", "name": "Claude Code",
+                     "cwd": "/Projects/orbis-mobile-design-system", "status": "running", "agentKind": "claude"],
+                    ["runtimeId": "preview-kimi-1", "sessionId": "session-kimi-1",
+                     "sessionName": "排查离线缓存索引重建耗时", "name": "Kimi Code",
+                     "cwd": "/Projects/orbis-core", "status": "idle", "agentKind": "kimiCode"],
+                ]
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-home-long-list") {
                 runtimes += (4...15).map { index in
@@ -1780,6 +1872,11 @@ private final class PreviewTransport: OrbisTransport {
                       "snapshot": previewExtensionsSnapshot()], "ctl")
         } else if object["type"] as? String == "host.bot.read" {
             receive?(["type": "host.bot.snapshot", "requestId": object["requestId"]!,
+                      "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.select" {
+            if let botId = object["botId"] as? String, !botId.isEmpty { botActiveId = botId }
+            botRevision += 1
+            receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "snapshot": previewBotSnapshot()], "ctl")
         } else if object["type"] as? String == "host.bot.open" {
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,

@@ -918,6 +918,214 @@ class OrbisBotAndResourcesInstrumentedTest {
         }
     }
 
+    @Test
+    fun botSidebarLayoutScenarios() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "bot-sidebar")
+        val owner = ViewModelStore()
+        val model = RemoteViewModel(app)
+        owner.put("bot-sidebar", model)
+
+        fun buildBots(longList: Boolean): List<BotSummaryUi> {
+            val base = listOf(
+                BotSummaryUi(
+                    id = "default",
+                    name = "Orbis Bot",
+                    specialty = "电脑常驻总管",
+                    avatarId = "mochi",
+                    enabled = true,
+                    status = "idle",
+                    runtimeId = "pi:default-bot",
+                    sessionId = "pi-sess-default",
+                    homeDir = "/Users/dev/.orbis-host/bot/home",
+                    runningCount = 1,
+                    needsYouCount = 0,
+                    isDefault = true,
+                ),
+                BotSummaryUi(
+                    id = "reviewer",
+                    name = "审查助手",
+                    specialty = "严查边界条件与回归",
+                    avatarId = "loupe",
+                    enabled = true,
+                    status = "needs_you",
+                    runtimeId = "orbis-bot:reviewer",
+                    homeDir = "/Users/dev/.orbis-host/bots/reviewer/home",
+                    runningCount = 0,
+                    needsYouCount = 2,
+                    isDefault = false,
+                    projectDirs = listOf("/Projects/orbis"),
+                ),
+                BotSummaryUi(
+                    id = "design-guard",
+                    name = "跨平台设计规范与回归质量守护总管 Bot",
+                    specialty = "跨端视觉一致性与交互规范",
+                    avatarId = "boba",
+                    enabled = true,
+                    status = "running",
+                    runtimeId = "orbis-bot:design-guard",
+                    homeDir = "/Users/dev/.orbis-host/bots/design-guard/home",
+                    runningCount = 2,
+                    needsYouCount = 0,
+                    isDefault = false,
+                    projectDirs = listOf("/Projects/orbis-mobile-design-system", "/Projects/website"),
+                ),
+                BotSummaryUi(
+                    id = "release-ops",
+                    name = "发版巡检",
+                    specialty = "签名与构建检查",
+                    avatarId = "rocket",
+                    enabled = false,
+                    status = "idle",
+                    runtimeId = "orbis-bot:release-ops",
+                    homeDir = "/Users/dev/.orbis-host/bots/release-ops/home",
+                    runningCount = 0,
+                    needsYouCount = 0,
+                    isDefault = false,
+                    projectDirs = listOf("/Projects/release-pipeline"),
+                ),
+            )
+            if (!longList) return base
+            return base + listOf(
+                BotSummaryUi(id = "docs-keeper", name = "文档与架构守护者", avatarId = "cloud", enabled = true, status = "idle", runtimeId = "orbis-bot:docs", projectDirs = listOf("/Projects/orbis/docs")),
+                BotSummaryUi(id = "perf-watch", name = "性能剖析与主线程监控", avatarId = "pixel", enabled = true, status = "running", runtimeId = "orbis-bot:perf", runningCount = 1, projectDirs = listOf("/Projects/orbis-bench")),
+                BotSummaryUi(id = "i18n-sync", name = "多语言文案同步助手", avatarId = "sprout", enabled = true, status = "idle", runtimeId = "orbis-bot:i18n", needsYouCount = 1, projectDirs = listOf("/Projects/orbis/localization")),
+                BotSummaryUi(id = "qa-runner", name = "移动端 UI 回归巡检机器人", avatarId = "pebble", enabled = true, status = "idle", runtimeId = "orbis-bot:qa", projectDirs = listOf("/Projects/orbis-qa")),
+            )
+        }
+
+        val defaultBotRt = RuntimeSummary(
+            runtimeId = "pi:default-bot",
+            name = "Orbis Bot",
+            cwd = "/Users/dev/.orbis-host/bot/home",
+            status = "idle",
+            sessionId = "pi-sess-default",
+            agentKind = "pi",
+        )
+        val normalRuntimesBase = listOf(
+            RuntimeSummary(runtimeId = "codex:user-1", name = "梳理项目中的页面结构", cwd = "/Projects/website", status = "running", sessionId = "sess-1", agentKind = "pi"),
+            RuntimeSummary(runtimeId = "dsh:user-2", name = "检查服务端连接状态", cwd = "/Projects/orbis", status = "idle", sessionId = "sess-2", agentKind = "dsh"),
+        )
+        val normalRuntimesExtra = listOf(
+            RuntimeSummary(runtimeId = "claude:user-3", name = "重构跨平台侧栏信息分组与安全区适配细节", cwd = "/Projects/orbis-mobile-design-system", status = "running", sessionId = "sess-3", agentKind = "claude"),
+            RuntimeSummary(runtimeId = "kimi:user-4", name = "排查离线缓存索引重建耗时", cwd = "/Projects/orbis-core", status = "idle", sessionId = "sess-4", agentKind = "kimiCode"),
+        )
+
+        fun buildState(longList: Boolean): Pair<RemoteState, List<HostSnapshot>> {
+            val bots = buildBots(longList)
+            val normals = if (longList) normalRuntimesBase + normalRuntimesExtra else normalRuntimesBase
+            val hostName = if (longList) "MacBook Pro M4 Max · 设计与研发主力工作站" else "工作电脑"
+            val snap = HostBotSnapshotUi(
+                botId = "default",
+                isDefault = true,
+                revision = 1,
+                enabled = true,
+                name = "Orbis Bot",
+                avatarId = "mochi",
+                homeDir = "/Users/dev/.orbis-host/bot/home",
+                runtimeId = "pi:default-bot",
+                sessionId = "pi-sess-default",
+                managedRuntimeIds = setOf("pi:default-bot"),
+                managedSessionIds = setOf("pi-sess-default"),
+                bots = bots,
+            )
+            val allRuntimes = (listOf(defaultBotRt) + normals).associateBy { it.runtimeId }
+            val state = RemoteState(
+                hostId = "host-sidebar",
+                hostName = hostName,
+                e2eReady = true,
+                path = "relay",
+                supportsHostBot = true,
+                selectedRuntimeId = "pi:default-bot",
+                botSnapshot = snap,
+                runtimes = allRuntimes,
+                sessions = allRuntimes.values.associate { rt ->
+                    (rt.sessionId ?: rt.runtimeId) to SessionCatalogEntry(
+                        sessionId = rt.sessionId ?: rt.runtimeId,
+                        name = rt.name,
+                        cwd = rt.cwd,
+                        modifiedAt = 20_000L,
+                    )
+                },
+            ).withReadyHomeFixture()
+            val pairing = HostPairing(
+                hostId = "host-sidebar",
+                hostName = hostName,
+                hostPub = "test-pub",
+                pskRoot = "test-root",
+                relayUrl = "wss://relay.example",
+                deviceId = "dev-sidebar",
+                credential = "test-cred",
+            )
+            val secondPairing = pairing.copy(hostId = "host-home", hostName = "家里的电脑")
+            return state to listOf(HostSnapshot(pairing, state), HostSnapshot(secondPairing, state.copy(hostId = "host-home", hostName = "家里的电脑")))
+        }
+
+        var darkMode by mutableStateOf(false)
+        var longMode by mutableStateOf(false)
+        val initial = buildState(false)
+        var liveState by mutableStateOf(initial.first)
+        var liveHosts by mutableStateOf(initial.second)
+
+        try {
+            AppLocalization.configure(app)
+            AppLocalization.select(AppLanguage.Chinese)
+            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+
+            compose.setContent {
+                OrbisTheme(darkTheme = darkMode) {
+                    Box(Modifier.fillMaxSize()) {
+                        RemoteApp(
+                            state = liveState,
+                            hosts = liveHosts,
+                            pairingError = null,
+                            pairingInProgress = false,
+                            model = model,
+                        )
+                    }
+                }
+            }
+            compose.waitForIdle()
+
+            // Open drawer (Light)
+            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-drawer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-item-default").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-item-reviewer").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-create-btn").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-sessions").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-providers").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-settings").assertIsDisplayed()
+            capture("bot-sidebar-light", wholeWindow = true)
+
+            // Switch to Dark mode
+            compose.runOnIdle { darkMode = true }
+            compose.waitForIdle()
+            capture("bot-sidebar-dark", wholeWindow = true)
+
+            // Switch to Long list + Long names (Light)
+            val longData = buildState(true)
+            compose.runOnIdle {
+                darkMode = false
+                longMode = true
+                liveState = longData.first
+                liveHosts = longData.second
+            }
+            compose.waitForIdle()
+            compose.onNodeWithTag("orbis-bot-drawer-settings").assertIsDisplayed()
+            capture("bot-sidebar-long-light", wholeWindow = true)
+
+            // Scroll the middle list down to verify long-list scrolling + anchored footer
+            compose.onNodeWithTag("orbis-bot-drawer-item-qa-runner").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-drawer-settings").assertIsDisplayed()
+            capture("bot-sidebar-long-scrolled", wholeWindow = true)
+        } finally {
+            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+            compose.runOnIdle { owner.clear() }
+            app.dispose()
+        }
+    }
+
     private fun capture(name: String, wholeWindow: Boolean = false) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
