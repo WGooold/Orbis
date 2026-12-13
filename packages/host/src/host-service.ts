@@ -3548,14 +3548,16 @@ export class HostService {
     }
   }
 
-  #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string): boolean {
+  async #botSendPrompt(runtimeId: string, text: string, promptCommandId?: string, delivery?: "followUp"): Promise<boolean> {
     const clean = text.trimStart().startsWith("/") ? ` ${text}` : text;
     const cid = promptCommandId ?? `bot:${randomUUID()}`;
-    const cmd = { type: "user_message" as const, text: clean, messageId: cid };
+    const cmd = { type: "user_message" as const, text: clean, messageId: cid, ...(delivery ? { delivery } : {}) };
     // The generic backend also returns handled for synchronous rejections.
     if (runtimeId.startsWith("claude:")) return this.#claudeBackend.isReady() && this.#claudeModsBridge.sendCommand(runtimeId, cid, cmd) === "accepted";
     for (const b of this.#backends) {
-      if (b.isReady() && b.ownsRuntime(runtimeId)) return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
+      if (!b.isReady() || !b.ownsRuntime(runtimeId)) continue;
+      if (b instanceof CodexRuntime) return b.submitBotMessage(runtimeId, cid, cmd);
+      return b.dispatchCommand(runtimeId, cid, cmd) === "handled";
     }
     return false;
   }
@@ -3850,7 +3852,7 @@ export class HostService {
         if ((this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || rt.status === "waiting_local_interaction") return "needs_you";
         return rt.status === "running" ? "running" : "idle";
       },
-      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId }) => {
+      sendPrompt: async ({ runtimeId, sessionId, agentKind, text, expectedCwd, promptCommandId, delivery }) => {
         if (expectedCwd !== undefined) {
           const live = this.#freshWorkerRuntime(runtimeId, sessionId, agentKind);
           if (!live?.cwd) return false;
@@ -3859,7 +3861,7 @@ export class HostService {
             catch { return false; }
           }
         }
-        return this.#botSendPrompt(runtimeId, text, promptCommandId);
+        return this.#botSendPrompt(runtimeId, text, promptCommandId, delivery);
       },
       stopRuntime: async ({ runtimeId }) => this.#botStopRuntime(runtimeId),
       closeRuntime: async ({ runtimeId, agentKind, sessionId, archive, freshWorkerOnly }) => {
@@ -4029,9 +4031,9 @@ export class HostService {
           releaseProvider?.();
         }
         if (prompt && found.runtimeId) {
-          const accepted = this.#botSendPrompt(found.runtimeId, prompt, promptCommandId);
+          const accepted = await this.#botSendPrompt(found.runtimeId, prompt, promptCommandId);
           if (kind === "claude" && !accepted) throw new BotError("Claude Code 已连接，但首句未能提交，请检查电脑端");
-          if (codexWorker && !accepted) throw new BotError("Codex 子会话未接受首句");
+          if (isWorkerPurpose && isCodexKind(kind) && !accepted) throw new BotError("Codex 子会话未接受消息");
         }
         return {
           agentKind: kind,

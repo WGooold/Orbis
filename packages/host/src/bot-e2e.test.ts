@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -95,7 +96,8 @@ vi.mock("ws", async () => {
       }
     }
   }
-  return { default: MockWebSocket, WebSocket: MockWebSocket };
+  const { WebSocketServer } = await vi.importActual<typeof import("ws")>("ws");
+  return { default: MockWebSocket, WebSocket: MockWebSocket, WebSocketServer };
 });
 
 class MemoryPhone {
@@ -484,6 +486,132 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(closeRes.ok).toBe(true);
     expect(closeRes.terminatedCount).toBe(1);
     expect(closeRes.snapshot?.workspaces.flatMap((w) => w.sessions).some((s) => s.runtimeId === "orbis-bot")).toBe(false);
+  });
+
+  // Exercise the generated messenger from the *consumed* native prompt, not the Host’s latest stored credential.
+  it.each(["worker-ask", "worker-done"] as const)("keeps %s bound to the working Codex assignment while guidance queues", async action => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-guidance-"));
+    tempDirs.push(stateDir);
+    const cwd = join(stateDir, "project");
+    await mkdir(cwd);
+    const { faux, resolver } = makeFauxResolver();
+    await writeFile(join(stateDir, "package.json"), JSON.stringify({ type: "commonjs" }));
+    const fleet = new BotFleetManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
+    const { snapshot } = await fleet.create({ name: "Writer" });
+    const bot = await fleet.getManager("writer");
+    let rejectNextStart = false;
+    let queueExposedCredential = false;
+    const prompts: string[] = [];
+    const admissions: string[] = [];
+    const threadId = "synthetic-worker";
+    const server = { mode: "owned", notify: vi.fn(), stop: async () => {},
+      request: async (method: string, params: Record<string, unknown>) => {
+        if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", isDefault: true }] };
+        if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
+        if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/start") return { thread: { id: threadId, cwd, turns: [] }, model: "model-a", modelProvider: "fixture",
+          approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: { type: "dangerFullAccess" } };
+        if (method === "turn/start") {
+          if (rejectNextStart) {
+            rejectNextStart = false;
+            throw new Error("synthetic turn refused");
+          }
+          prompts.push((params.input as { text: string }[])[0]!.text);
+          return { turn: { id: `turn-${prompts.length}` } };
+        }
+        return { data: [] };
+      },
+    } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    const setSink = runtime.setEventSink.bind(runtime);
+    vi.spyOn(runtime, "setEventSink").mockImplementation(sink => setSink((event, id) => {
+      if (event.type === "message.queued" && /--token [\da-f]+\b/i.test(event.text)) queueExposedCredential = true;
+      if (event.type === "command.result" && event.commandId.startsWith("bot:") && event.status !== "pending") {
+        admissions.push(event.ok ? "accepted" : event.error ?? "rejected");
+      }
+      sink?.(event, id);
+    }));
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      loopback: true, lan: false, reconnect: false, botManager: fleet, codexRuntime: runtime });
+    await activeHost.start();
+    let sent = 0;
+    const tool = async (name: string, args: Record<string, string | boolean>) => {
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), fauxAssistantMessage("ok")]);
+      await bot.open({ prompt: String(args.message ?? name) });
+      sent++;
+      await vi.waitFor(() => expect(admissions.length).toBe(sent));
+    };
+    const start = async (n: number) => {
+      await vi.waitFor(() => expect(prompts.length).toBe(n));
+      server.onNotification?.("turn/started", { threadId, turn: { id: `turn-${n}`, startedAt: 1 } });
+    };
+    const finish = (n: number) => server.onNotification?.("turn/completed", { threadId, turn: { id: `turn-${n}`, status: "completed" } });
+    const report = (n: number, kind: typeof action, summary: string) => {
+      const command = prompts[n - 1]!.split("`").find(part => part.includes(` ${kind} --item `));
+      const prefix = command?.split(kind === "worker-ask" ? " --question " : " --outcome ")[0];
+      const bin = join(snapshot.homeDir, "bin", "orbis-bot");
+      if (!prefix?.includes(` ${kind} `) || ![bin, `'${bin}'`].includes(prefix.split(` ${kind} `)[0]!)) throw new Error("missing worker command");
+      const args = prefix.slice(prefix.indexOf(` ${kind} `) + 1).split(" ");
+      args.push(...(kind === "worker-ask" ? ["--question", summary] : ["--outcome", "succeeded", "--summary", summary]));
+      // Never forward the caller's loopback override, or print the command on failure.
+      return new Promise<string>(resolve => execFile(process.execPath, [bin, ...args], { cwd, env: { HOME: stateDir } },
+        (error, _stdout, stderr) => resolve(error ? stderr.trim() || "failed" : "accepted")));
+    };
+    await tool("dispatch_worker", { title: "baseline", repoPath: cwd, agentKind: "codex", prompt: "baseline" });
+    await start(1);
+    const item = async () => (await bot.read()).items[0]!;
+    const itemId = (await item()).id;
+    await tool("send_to_worker", { itemId, message: "first addition", rework: false });
+    if (action === "worker-done") await tool("send_to_worker", { itemId, message: "last addition" });
+    const early = await report(1, action, "original");
+    expect({ admissions, early, consumed: prompts.length }).toEqual({
+      admissions: Array(action === "worker-ask" ? 2 : 3).fill("accepted"), early: "accepted", consumed: 1,
+    });
+    if (action === "worker-ask") {
+      const pending = (await item()).pendingAction!;
+      expect(pending.prompt).toBe("original");
+      finish(1);
+      await start(2);
+      // The explicit owner answer is a new execution, not another correction.
+      const reply = await bot.respondPendingAction({ itemId, actionRequestId: pending.requestId, decision: "approve_once", note: "answer" });
+      expect(reply.status).toBe("applied");
+      expect(await report(1, "worker-ask", "late question")).toBe("Invalid worker token");
+      expect(await report(2, "worker-done", "before answer")).toBe("Invalid worker token");
+      finish(2);
+      await start(3);
+      expect(prompts[2]!.includes("answer")).toBe(true);
+      expect(await report(3, "worker-done", "resolved")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "resolved" });
+    } else {
+      expect((await item()).status).toBe("running");
+      finish(1);
+      await start(2);
+      expect(prompts[1]!.includes("first addition")).toBe(true);
+      expect(await report(2, action, "partial")).toBe("accepted");
+      expect((await item()).status).toBe("running");
+      finish(2);
+      await start(3);
+      expect(prompts[2]!.includes("last addition")).toBe(true);
+      expect(await report(3, action, "all done")).toBe("accepted");
+      expect(await report(1, action, "late")).toBe("accepted");
+      expect(await report(3, action, "duplicate")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
+      expect(bot.userNotices().filter(n => n.kind === "result")).toHaveLength(1);
+      finish(3);
+      // A recognized but rejected turn must not reopen the task or revoke its receipt.
+      rejectNextStart = true;
+      await tool("send_to_worker", { itemId, message: "rejected reopen" });
+      expect(admissions.at(-1)).toContain("synthetic turn refused");
+      expect(await report(3, action, "duplicate")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", summary: "all done" });
+      await tool("send_to_worker", { itemId, message: "reopen" });
+      await start(4);
+      expect(await report(3, action, "previous round")).toBe("Invalid worker token");
+      expect(await report(4, action, "second round")).toBe("accepted");
+      expect(await item()).toMatchObject({ status: "completed", round: 2, summary: "second round" });
+    }
+    expect(queueExposedCredential).toBe(false);
+    fleet.dispose();
   });
 
   it.each(["codex", "codexDesktop"] as const)("confirms the default, owner choices and forced limits before the first %s worker turn", async kind => {

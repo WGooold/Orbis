@@ -416,6 +416,80 @@ describe("worker edge debounce", () => {
     expect((await f.manager.read()).items[0]?.status).toBe("completed");
   });
 
+  // Rejection of a later send must restore the last delivered requirement, even
+  // after reload. Its coverage marker grants no access across Bots or items.
+  it.each(["reject", "throw"])("restores guided receipts after send %s and reload", async failure => {
+    const f = await fixture(1500, "alpha", true);
+    const messages: string[] = [];
+    f.callbacks.sendPrompt = async ({ text }) => {
+      messages.push(text);
+      if (messages.length === 1) return true;
+      if (failure === "throw") throw new Error("synthetic dispatch error");
+      return false;
+    };
+    for (const message of ["delivered", "not sent"]) {
+      f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        itemId: "item-A", message, rework: false,
+      })]), fauxAssistantMessage("ok")]);
+      await f.manager.open({ prompt: message });
+    }
+    expect(messages.length).toBe(2);
+    const [accepted, rejected] = messages.map(text => /--guidance ([\w-]+)/.exec(text)?.[1]);
+    expect(!!accepted && !!rejected && accepted !== rejected).toBe(true);
+    await f.manager.dispose();
+    const manager = await f.start();
+    const read = async () => (await manager.read()).items.find(i => i.id === "item-A")!;
+    const flags = { ...f.done.flags, guidance: accepted, summary: "delivered result", question: "check?" };
+    for (const action of ["worker-ask", "worker-done"]) {
+      for (const bad of [{ botId: "bravo", flags }, { flags: { ...flags, item: "item-B" } }, { flags: { ...flags, token: "wrong" } }]) {
+        expect((await manager.handleLoopbackRpc({ ...f.done, action, ...bad })).ok).toBe(false);
+      }
+    }
+    expect((await manager.handleLoopbackRpc({ ...f.done, flags: { ...flags, guidance: rejected } })).text).toContain("尚未结项");
+    expect((await manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, summary: "" } })).ok).toBe(false);
+    expect((await manager.handleLoopbackRpc(f.done)).text).toContain("尚未结项");
+    expect((await read()).status).toBe("running");
+    f.callbacks.runtimeStatus = () => "idle";
+    await manager.observeRuntimeUpdate({ runtimeId: f.runtimeId, sessionId: f.id, turnCompleted: true,
+      turnId: "initial", status: "idle", lastAssistantSummary: "not a report" });
+    expect((await read()).status).not.toBe("completed");
+    if (failure === "throw") {
+      expect((await manager.handleLoopbackRpc({ ...f.done, action: "worker-ask", flags: { ...f.done.flags, question: "check?" } })).ok).toBe(true);
+      expect((await read()).pendingAction?.prompt).toBe("check?");
+    } else {
+      expect((await manager.handleLoopbackRpc({ ...f.done, flags })).ok).toBe(true);
+      expect(await read()).toMatchObject({ status: "completed", summary: "delivered result" });
+    }
+  });
+
+  // A queued correction can start after a new execution was authorized. It
+  // must not close that execution via a turn summary, even across an idle gap.
+  it("does not settle rework from a queued earlier turn's prose", async () => {
+    const f = await fixture();
+    const rt = { runtimeId: f.runtimeId, sessionId: f.id };
+    await f.manager.observeRuntimeUpdate({ ...rt, turnId: "initial", turnStarted: true });
+    let latest = "";
+    f.callbacks.sendPrompt = async ({ text }) => { latest = text; return true; };
+    for (const rework of [false, true]) {
+      const message = rework ? "new round" : "earlier correction";
+      f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+        itemId: "item-A", message, rework,
+      })]), fauxAssistantMessage("ok")]);
+      await f.manager.open({ prompt: message });
+    }
+    expect((await f.manager.read()).items[0]?.round).toBe(2);
+    expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(false);
+    clock();
+    await f.manager.observeRuntimeUpdate({ ...rt, turnStarted: true, turnId: "earlier" });
+    f.callbacks.runtimeStatus = () => "idle";
+    await f.manager.observeRuntimeUpdate({ ...rt, status: "idle", turnId: "earlier", turnCompleted: true, lastAssistantSummary: "old" });
+    await tick(f.manager, 3_000);
+    expect((await f.manager.read()).items[0]?.status).not.toBe("completed");
+    const token = /--token (\w+)/.exec(latest)?.[1];
+    expect((await f.manager.handleLoopbackRpc({ ...f.done, flags: { ...f.done.flags, token, summary: "fresh" } })).ok).toBe(true);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: "fresh" });
+  });
+
   // Upgrading must give an old idle card an action, without changing its actual result.
   it("restores a pre-retry idle card and accepts an immediate, truthful failure only once", async () => {
     const f = await fixture();

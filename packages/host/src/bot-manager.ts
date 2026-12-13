@@ -190,6 +190,10 @@ type PersistedItemMeta = {
   result?: string;
   handoff?: Workspace & { requirement: string; submitted?: string };
   workerToken: string;
+  /** Latest in-flight instruction, not an authorization. Only its prompt can attest coverage. */
+  guidanceId?: string;
+  /** After a queued handoff, a bare turn end cannot identify the assignment it ran. */
+  receiptRequired?: boolean;
   turnId?: string;
   previousTurns?: string[];
   /** turn.finished can precede the idle metadata. Only a matching idle may drain it. */
@@ -336,6 +340,7 @@ export type BotHostCallbacks = {
   }) => Promise<{ agentKind: AgentKind; sessionId: string | null; runtimeId: string; workerPermissionNotice?: string; localWait?: boolean }>;
   sendPrompt: (params: {
     promptCommandId?: string;
+    delivery?: "followUp";
     runtimeId: string;
     agentKind: AgentKind;
     sessionId: string;
@@ -1640,6 +1645,8 @@ export class BotManager {
           if (v && typeof v === "object" && typeof v.workerToken === "string") {
             itemMeta[k] = {
               workerToken: v.workerToken,
+              ...(typeof v.guidanceId === "string" && v.guidanceId ? { guidanceId: v.guidanceId } : {}),
+              ...(v.receiptRequired === true ? { receiptRequired: true } : {}),
               ...(typeof v.result === "string" ? { result: v.result.slice(0, 256) } : {}),
               ...(v.handoff?.manualTree === true ? { handoff: v.handoff } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
@@ -2515,11 +2522,16 @@ export class BotManager {
     }
 
     if (this.#delivery(ledger, item.id)) return { ok: false, error: "请通过托管验收与返工流程处理" };
-    const priorMeta = internal.itemMeta[item.id];
-    if (priorMeta?.handoff) { delete priorMeta.handoff; await this.#saveInternalState(internal); }
     const meta = internal.itemMeta[item.id];
     if (meta?.approval) return { ok: false, error: "请先处理当前请求" };
-    const token = meta?.workerToken ? randomBytes(12).toString("hex") : undefined;
+    const rework = args.rework === true || (!!meta?.workerToken && (item.status === "completed" || item.status === "failed"));
+    // A live instruction extends the same assignment. A reply to a question, a
+    // resumed session or a rework starts a new execution with a fresh capability.
+    const guiding = !rework && item.status === "running" && !!item.runtimeId && !!item.sessionId &&
+      !!meta?.workerToken && !meta.activeQuestion && !meta.reportedOutcome && !meta.inferredIdle;
+    const guidanceId = guiding ? randomUUID() : undefined;
+    const token = guiding ? meta.workerToken : meta?.workerToken ? randomBytes(12).toString("hex") : undefined;
+    const codexFollowUp = !!token && isCodexKind(item.agentKind);
     const body =
       args.attachments && args.attachments.length > 0
         ? `${args.message}\n\n[参考文件绝对路径：${args.attachments.join(", ")}]`
@@ -2527,17 +2539,22 @@ export class BotManager {
 
     const promptCommandId = item.agentKind === "claude" && item.origin !== "watched" ? `bot:${randomBytes(16).toString("hex")}` : undefined;
     let localWait = item.agentKind === "claude" && item.status === "needs_you" && !item.pendingAction;
-    // A new owner-authorized turn retires the previous worker capability.
     const promptText = token ? renderWorkerDispatchPrompt({
-      itemId: item.id, binPath: this.#binPath, targetCwd: item.cwd, workerToken: token, prompt: body,
+      itemId: item.id, binPath: this.#binPath, targetCwd: item.cwd, workerToken: token, prompt: body, ...(guidanceId ? { guidanceId } : {}),
     }) : body;
     let runtimeId = item.runtimeId;
     let sessionId = item.sessionId;
     const previousToken = meta?.workerToken;
+    const previousGuidance = meta?.guidanceId;
+    const previousPrompt = meta?.claudePrompt;
     let delivered = false;
     try {
       if (token && meta) {
         meta.workerToken = token;
+        if (guidanceId) meta.guidanceId = guidanceId;
+        else delete meta.guidanceId;
+        // A deferred native report belongs only to the prompt which accepted it.
+        if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
         await this.#saveInternalState(internal);
         if (!this.#canManageItem(ledger, item) || this.#callbacks !== cb || !ledger.enabled) {
           return { ok: false, error: "任务已不可用" };
@@ -2565,14 +2582,19 @@ export class BotManager {
           agentKind: item.agentKind,
           sessionId,
           ...(token ? { expectedCwd: item.cwd } : {}),
+          ...(codexFollowUp ? { delivery: "followUp" } : {}),
           text: promptText,
         });
-        if (!sent) return { ok: false, error: `任务 ${item.id} 会话不在线` };
+        if (!sent) return { ok: false, error: `任务 ${item.id} 会话未接受消息` };
       }
       delivered = true;
     } finally {
       if (!delivered && meta && previousToken && internal.itemMeta[item.id] === meta) {
         meta.workerToken = previousToken;
+        if (previousGuidance) meta.guidanceId = previousGuidance;
+        else delete meta.guidanceId;
+        if (previousPrompt) meta.claudePrompt = previousPrompt;
+        else delete meta.claudePrompt;
         await this.#saveInternalState(internal);
       }
     }
@@ -2580,25 +2602,30 @@ export class BotManager {
     this.#cancelEdges(item);
     this.#cancelAutoRelease(item.id);
     if (meta) {
+      delete meta.handoff;
       delete meta.invalidReceipt;
-      meta.previousTurns = previousWorkerTurns(meta);
-      delete meta.turnId;
+      // Codex turns queued before a rework or answer may not have a turnId yet.
+      if (codexFollowUp) meta.receiptRequired = true;
+      if (!guiding) {
+        meta.previousTurns = previousWorkerTurns(meta);
+        delete meta.turnId;
+        meta.awaitingTurnStart = true;
+      }
       delete meta.inferredIdle;
       delete meta.finished;
       delete meta.activeQuestion;
       delete meta.reportedOutcome;
-    delete meta.result;
+      delete meta.result;
       delete meta.autoReleaseAt;
-      meta.awaitingTurnStart = true;
-      if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
+      if (promptCommandId && !token) meta.claudePrompt = { commandId: promptCommandId };
       await this.#saveInternalState(internal);
     }
     item.status = localWait ? "needs_you" : "running";
     item.pendingPrompt = localWait ? CLAUDE_LOCAL_WAIT : null;
     item.pendingAction = null;
-    if (promptCommandId) item.summary = null;
-    if (args.rework) item.round = Math.min(99, (item.round ?? 1) + 1);
-    recordActivity(item, args.rework ? "开始返工" : "已回复子会话");
+    if (promptCommandId || rework) item.summary = null;
+    if (rework) item.round = Math.min(99, (item.round ?? 1) + 1);
+    recordActivity(item, rework ? "开始返工" : guiding ? "已追加指导" : "已回复子会话");
     item.updatedAt = Date.now();
     await this.#saveLedger(ledger);
     this.#notify(await this.read());
@@ -5124,7 +5151,10 @@ export class BotManager {
         }
         if (update.claude) {
           if (prompt?.turnId) delete meta.awaitingTurnStart;
-          if (update.claude.type === "finished" && update.claude.turnId === prompt?.turnId && update.claude.answered && update.claude.summary) item.summary = update.claude.summary.slice(0, 1024);
+          if (!meta.guidanceId && update.claude.type === "finished" && update.claude.turnId === prompt?.turnId &&
+              update.claude.answered && update.claude.summary) {
+            item.summary = workerDisplayText(update.claude.summary, meta).slice(0, 1024);
+          }
           await this.#saveInternalState(internal);
         }
         if (meta.activeQuestion) {
@@ -5152,6 +5182,7 @@ export class BotManager {
         if (prompt?.accepted && prompt.turnId && prompt.answered) {
           if (prompt.report) {
             await this.#workerReceipt({ action: "worker-done", flags: { item: item.id, token: meta.workerToken, outcome: "succeeded",
+              ...(meta.guidanceId ? { guidance: meta.guidanceId } : {}),
               summary: prompt.report.summary, ...(prompt.report.verdict ? { verdict: prompt.report.verdict } : {}) } });
             return;
           }
@@ -5251,7 +5282,7 @@ export class BotManager {
   #offerReceipt(item: BotDispatchItem, meta: PersistedItemMeta, reason?: string) {
     meta.inferredIdle = true;
     item.status = "needs_you";
-    const retry = item.origin !== "watched" && !!meta.workerToken && !!item.runtimeId && !!item.sessionId;
+    const retry = item.origin !== "watched" && !meta.guidanceId && !!meta.workerToken && !!item.runtimeId && !!item.sessionId;
     item.pendingPrompt = reason ?? (meta.invalidReceipt ? "本轮回执格式有误，未被接受。" : "尚未收到本轮有效回执。") +
       (retry ? "可请求原子会话仅补交已有结果，或打开会话检查。" : "请打开原会话检查结果。");
     item.pendingAction = retry ? {
@@ -5265,7 +5296,8 @@ export class BotManager {
     meta: PersistedItemMeta, failed: boolean, summary?: string | null) {
     this.#cancelEdges(item);
     delete meta.finished;
-    if (!failed && (!summary || meta.invalidReceipt || meta.inferredIdle)) {
+    // Neither turn prose nor a receipt-only re-prompt proves that queued guidance ran.
+    if (!failed && (!summary || meta.guidanceId || meta.receiptRequired || meta.invalidReceipt || meta.inferredIdle)) {
       if (item.status === "needs_you") return;
       this.#offerReceipt(item, meta);
       recordActivity(item, meta.invalidReceipt ? "回执格式有误" : "未收到有效回执");
@@ -5310,6 +5342,7 @@ export class BotManager {
       body && typeof body === "object"
         ? (body as { botId?: unknown; action?: unknown; flags?: Record<string, string>; rest?: string[] })
         : {};
+    if (req.botId !== undefined && req.botId !== this.#botId) return { ok: false, error: "Wrong worker bot" };
     const action = typeof req.action === "string" ? req.action : "";
     const flags = req.flags && typeof req.flags === "object" ? req.flags : {};
     if (!Object.values(flags).every(value => typeof value === "string")) return { ok: false, error: "Invalid flags" };
@@ -5363,6 +5396,8 @@ export class BotManager {
       this.#cancelAutoRelease(item.id);
       internal.itemMeta[item.id] = {
         workerToken: meta.workerToken,
+        ...(meta.guidanceId ? { guidanceId: meta.guidanceId } : {}),
+        ...(meta.receiptRequired ? { receiptRequired: true } : {}),
         // The question's own idle may still be needed to route a managed reply.
         ...(meta.turnId ? { turnId: meta.turnId } : {}),
         ...(meta.previousTurns ? { previousTurns: meta.previousTurns } : {}),
@@ -5408,10 +5443,13 @@ export class BotManager {
       };
     }
 
+    // Authentication and coverage are independent: an earlier prompt can ask
+    // for help, but cannot settle requirements the worker has not received.
+    const coversLatest = flags.guidance === meta.guidanceId;
     const summary = workerDisplayText(text, meta);
     if (!summary || ((flags.outcome || d) && flags.outcome !== "succeeded" && flags.outcome !== "failed")) {
       // Never attribute unauthenticated traffic (including a previous turn) to this card.
-      if (!meta.reportedOutcome && !meta.approval && !meta.activeQuestion &&
+      if (coversLatest && !meta.reportedOutcome && !meta.approval && !meta.activeQuestion &&
           (item.status === "running" || meta.inferredIdle)) {
         meta.invalidReceipt = true;
         if (item.status === "needs_you" && meta.inferredIdle) {
@@ -5421,6 +5459,13 @@ export class BotManager {
       }
       return { ok: false, error: !summary ? "Missing worker summary" : "Invalid outcome" };
     }
+    if (!coversLatest) {
+      if (!meta.guidanceId) return { ok: false, error: "Unexpected worker guidance" };
+      if (meta.reportedOutcome || meta.activeQuestion || (item.status !== "running" && !meta.inferredIdle)) {
+        return { ok: true, text: "Already handled" };
+      }
+      return { ok: true, text: "收到此前指令的回执，任务仍有追加指导，尚未结项。请按最新指导完成后使用该条交卷命令。" };
+    }
     const outcome = flags.outcome === "failed" ? "failed" : "succeeded";
     const verdict = flags.verdict === "approve" || flags.verdict === "request_changes" ? flags.verdict : undefined;
     if (item.agentKind === "claude" && item.origin !== "watched") {
@@ -5429,12 +5474,14 @@ export class BotManager {
           ? { ok: true, text: "Claude Code 任务已结算" }
           : { ok: false, error: "不能用迟到的交卷更改已结算的 Claude Code 任务" };
       }
-      if (outcome === "succeeded" && !(meta.claudePrompt?.accepted && meta.claudePrompt.turnId && meta.claudePrompt.answered && !meta.claudePrompt.localWait && !item.pendingPrompt)) {
+      const awaitingOnlyReceipt = meta.inferredIdle && !meta.approval && !meta.activeQuestion && !item.pendingAction;
+      if (outcome === "succeeded" && !(meta.claudePrompt?.accepted && meta.claudePrompt.turnId && meta.claudePrompt.answered &&
+          !meta.claudePrompt.localWait && (!item.pendingPrompt || awaitingOnlyReceipt))) {
         const prompt = meta?.claudePrompt;
         if (!prompt || !flags.token || meta?.activeQuestion) return { ok: false, error: "Claude Code 任务消息尚未确认" };
         // A tool invocation usually precedes turn.complete, and can even
         // precede the submit receipt. A report is not proof of either.
-        prompt.report = { summary: summary.slice(0, 1024), ...(verdict ? { verdict } : {}) };
+        prompt.report ??= { summary: summary.slice(0, 1024), ...(verdict ? { verdict } : {}) };
         await this.#saveInternalState(internal);
         return { ok: true, text: `已记录 [${item.id}] 交卷，等待 Claude Code 确认本轮执行结果` };
       }
@@ -5654,7 +5701,7 @@ export class BotManager {
       const cb = this.#callbacks;
       const { runtimeId, sessionId, agentKind } = item;
       if (input.decision !== "select" || input.optionId !== "resubmit_receipt" || !ledger.enabled ||
-          !meta?.inferredIdle || !meta.workerToken || meta.approval || meta.activeQuestion || meta.reportedOutcome ||
+          !meta?.inferredIdle || !meta.workerToken || meta.guidanceId || meta.approval || meta.activeQuestion || meta.reportedOutcome ||
           !cb || !runtimeId || !sessionId || item.origin === "watched") return unavailable();
       if (delivery) {
         if (delivery.phase !== "working" || (delivery.pair?.reviewerId === item.id) !== Boolean(delivery.pair?.waiting)) return unavailable();
