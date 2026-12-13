@@ -415,24 +415,24 @@ struct OrbisBotTopBar: View {
                 OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                     .disabled(store.connection != .secured)
                     .accessibilityIdentifier("orbis-bot-settings")
-                OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), action: onOpenWorkbench)
-                    .overlay(alignment: .topTrailing) {
-                        if count > 0 {
-                            let tint = personal ? palette.warning : palette.accent
-                            Text(count > 99 ? "99+" : String(count))
-                                .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
-                                .foregroundStyle(tint)
-                                .background(tint.opacity(0.12), in: Capsule())
-                                .background(palette.lift, in: Capsule())
-                                .overlay(Capsule().strokeBorder(palette.base, lineWidth: 1))
-                                .offset(x: 2, y: -3)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
+                ZStack(alignment: .topTrailing) {
+                    OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), action: onOpenWorkbench)
+                        .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
+                        .accessibilityIdentifier("orbis-bot-workbench-entry")
+                    if count > 0 {
+                        let tint = personal ? palette.warning : palette.accent
+                        Text(count > 99 ? "99+" : String(count))
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                            .foregroundStyle(tint)
+                            .background(tint.opacity(0.12), in: Capsule())
+                            .background(palette.lift, in: Capsule())
+                            .overlay(Capsule().strokeBorder(palette.base, lineWidth: 1))
+                            .offset(x: 2, y: -3)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                    .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
-                    .accessibilityIdentifier("orbis-bot-workbench-entry")
+                }
             }
 
             Rectangle()
