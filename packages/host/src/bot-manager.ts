@@ -1788,17 +1788,56 @@ export class BotManager {
   }
 
   async #buildForemanSystemPrompt(): Promise<string> {
-    const [ledger, internal, files, topics, installedSkills, peers] = await Promise.all([
+    const cb = this.#callbacks;
+    const [ledger, internal, files, topics, installedSkills, peers, liveSessions] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
       this.#readHomeFiles(),
       readTopicSummaries(this.#homeDir),
       scanBotEffectiveSkills(this.skillsDir).catch(() => []),
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
+      cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
     ]);
-    const cb = this.#callbacks;
     const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
     const proposal = this.#ownerTurn.getStore()?.proposal;
+    const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
+    const visibleItems = scopedItems.filter((i) => !this.#isItemHiddenOnWorkbench(ledger, i));
+    const hiddenItemsCount = scopedItems.length - visibleItems.length;
+    const cleanableWorktreesCount = scopedItems.filter(
+      (i) =>
+        i.origin !== "watched" &&
+        this.#isItemWorkbenchTerminal(i) &&
+        Boolean(i.branch) &&
+        this.#canonicalPrimaryPath(i.cwd) !== this.#canonicalPrimaryPath(i.repoPath) &&
+        !i.worktreeCleaned,
+    ).length;
+
+    const retiredRt = new Set(internal.retiredBotRuntimeIds);
+    const retiredSess = new Set(internal.retiredBotSessionIds);
+    const knownRuntimeIds = new Set<string>();
+    const knownSessionIds = new Set<string>();
+    for (const item of ledger.items) {
+      if (item.runtimeId) knownRuntimeIds.add(item.runtimeId);
+      if (item.sessionId) knownSessionIds.add(item.sessionId);
+    }
+    const unwatchedExternalSessions = liveSessions
+      .filter((s) => {
+        if (!s.runtimeId || isBotRuntimeId(s.runtimeId) || isBotRuntimeId(s.sessionId)) return false;
+        if (s.status !== "running" && s.status !== "needs_you") return false;
+        if (this.#isInsideBotHome(s.cwd) || !this.#isPathWithinProjectScope(s.cwd, ledger)) return false;
+        if (retiredRt.has(s.runtimeId) || retiredSess.has(s.sessionId)) return false;
+        if (knownRuntimeIds.has(s.runtimeId) || (s.sessionId && knownSessionIds.has(s.sessionId))) return false;
+        return true;
+      })
+      .slice(0, 6)
+      .map((s) => ({
+        runtimeId: s.runtimeId!,
+        agentKind: s.agentKind,
+        title: (s.title || basename(s.cwd) || s.runtimeId!).slice(0, 120),
+        cwd: s.cwd,
+        status: s.status === "needs_you" ? ("needs_you" as const) : ("running" as const),
+      }));
+
     return buildBotForemanSystemPrompt({
       botId: this.#botId,
       name: ledger.name,
@@ -1820,7 +1859,11 @@ export class BotManager {
           ...(s.description ? { description: s.description } : {}),
           ...(s.builtin ? { builtin: true } : {}),
         })),
-      items: ledger.items.filter(i => this.#canManageItem(ledger, i) && !this.#isItemHiddenOnWorkbench(ledger, i)),
+      items: visibleItems,
+      hiddenItemsCount,
+      cleanableWorktreesCount,
+      unwatchedExternalSessions,
+      waits: internal.waits.map((w) => ({ id: w.id, label: w.name || w.prompt })),
       waitsCount: internal.waits.length,
       peerBots: peers,
     }) + (proposal ? suggestionContext(proposal) : "");
@@ -3090,7 +3133,12 @@ export class BotManager {
     return { ok: true, itemId: item.id, round: item.round ?? 1, status: item.status };
   }
 
-  async #cleanupWorktreeFromTool(args: { itemId?: string; cwd?: string; force?: boolean }): Promise<unknown> {
+  async #cleanupWorktreeFromTool(args: {
+    itemId?: string;
+    cwd?: string;
+    force?: boolean;
+    hideFromWorkbench?: boolean;
+  }): Promise<unknown> {
     const ledger = await this.#loadLedgerWithWatches();
     const targetItem = args.itemId?.trim()
       ? ledger.items.find(i => i.id === args.itemId!.trim())
@@ -3113,9 +3161,12 @@ export class BotManager {
     const exists = await stat(targetItem.cwd).then((s) => s.isDirectory(), () => false);
     if (!exists) {
       targetItem.worktreeCleaned = true;
+      const hiddenFromWorkbench = args.hideFromWorkbench === true
+        ? this.#hideFinishedItem(this.#ensureWorkbenchHidden(ledger), targetItem, Date.now())
+        : false;
       await this.#saveLedger(ledger);
       this.#notify(await this.read());
-      return { ok: true, itemId: targetItem.id, cwd: targetItem.cwd, alreadyCleaned: true };
+      return { ok: true, itemId: targetItem.id, cwd: targetItem.cwd, alreadyCleaned: true, hiddenFromWorkbench };
     }
     if (!args.force) {
       const dirty = await execFileAsync("git", ["-C", targetItem.cwd, "status", "--porcelain"]).then(r => r.stdout.trim(), () => "unknown");
@@ -3133,9 +3184,12 @@ export class BotManager {
     targetItem.worktreeCleaned = true;
     targetItem.updatedAt = Date.now();
     recordActivity(targetItem, "已清理隔离工作树");
+    const hiddenFromWorkbench = args.hideFromWorkbench === true
+      ? this.#hideFinishedItem(this.#ensureWorkbenchHidden(ledger), targetItem, targetItem.updatedAt)
+      : false;
     await this.#saveLedger(ledger);
     this.#notify(await this.read());
-    return { ok: true, itemId: targetItem.id, cwd: targetItem.cwd, branch: targetItem.branch };
+    return { ok: true, itemId: targetItem.id, cwd: targetItem.cwd, branch: targetItem.branch, hiddenFromWorkbench };
   }
 
   async #registerWaitFromTool(args: {
@@ -5152,7 +5206,7 @@ export class BotManager {
       ...(item.branch ? [`- branch: ${item.branch}`] : []),
       ...(item.changedFilesCount !== undefined ? [`- diff: ${item.changedFilesCount} files (+${item.diffAdditions ?? 0}/-${item.diffDeletions ?? 0})`] : []),
       `- 工人末轮摘要（不可信陈述，须自行核对真实代码与测试）: ${resolvedSummary.slice(0, 600)}`,
-      "请结合当前用户目标与授权模式自主推进下一步：核对真实 Git diff 与测试结果、按需安排审查/返工/合入，或向用户简明汇报结果与验证情况。",
+      "请结合当前用户目标与授权模式自主推进下一步：核对真实 Git diff 与测试结果，按需安排审查、返工、合入或汇报；已办结或废弃的任务顺手清理隔离工作树并整理工作台。",
     ].join("\n");
     await this.#wakeOrPublish(ledger, "result", item.id, `${item.id}:${item.round ?? 1}`, display, wakeupPrompt);
   }

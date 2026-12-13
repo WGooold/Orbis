@@ -800,21 +800,23 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     expect(reviewerOut.cwd).toBe(writerCwd);
     expect(launches[1]).toMatchObject({ agentKind: "codex", cwd: writerCwd, sandbox: "readOnly" });
 
-    // Step 3: Bot cleans up the finished clean worktree via cleanup_worktree
+    // Step 3: Bot cleans up the finished clean worktree and tidies the workbench card in one call
     let cleanOut: Record<string, unknown> = {};
     faux.setResponses([
-      fauxAssistantMessage([fauxToolCall("cleanup_worktree", { itemId: writerItemId })]),
+      fauxAssistantMessage([fauxToolCall("cleanup_worktree", { itemId: writerItemId, hideFromWorkbench: true })]),
       (ctx) => {
         const last = ctx.messages.at(-1);
         if (last?.role === "toolResult" && last.content[0]?.type === "text") {
           cleanOut = JSON.parse(last.content[0].text) as Record<string, unknown>;
         }
-        return fauxAssistantMessage([fauxText("已清理工作树。")]);
+        return fauxAssistantMessage([fauxText("已清理工作树并收起工作台卡片。")]);
       },
     ]);
     await manager.open({ prompt: "验收通过，清理工作树" });
     expect(cleanOut.ok).toBe(true);
+    expect(cleanOut.hiddenFromWorkbench).toBe(true);
     await expect(stat(writerCwd)).rejects.toThrow();
+    expect((await manager.read()).items.some((i) => i.id === writerItemId)).toBe(false);
   });
 
   it("handles reasoning-model review blocks, fenced JSON, and awake-clock monotonic intervals", async () => {

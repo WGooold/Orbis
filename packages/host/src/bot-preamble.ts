@@ -126,6 +126,16 @@ export function buildBotForemanSystemPrompt(input: {
   topics?: readonly BotTopicSummary[];
   skills?: readonly BotInstalledSkillSummary[];
   items?: readonly BotDispatchItem[];
+  hiddenItemsCount?: number;
+  cleanableWorktreesCount?: number;
+  unwatchedExternalSessions?: readonly {
+    runtimeId: string;
+    agentKind: AgentKind;
+    title: string;
+    cwd: string;
+    status: "running" | "needs_you" | "idle";
+  }[];
+  waits?: readonly { id: string; label: string }[];
   waitsCount?: number;
   peerBots?: readonly { id: string; name: string; specialty?: string | null; enabled: boolean }[];
 }): string {
@@ -134,7 +144,22 @@ export function buildBotForemanSystemPrompt(input: {
     ? "后台仅可代批低风险单次请求，其余必须由用户本人确认。"
     : "审批未委托，必须由用户本人确认。";
 
-  const activeItems = (input.items ?? []).slice(0, 16);
+  const visibleItems = input.items ?? [];
+  const activeItems = visibleItems.slice(0, 16);
+  const runningItemsCount = visibleItems.filter((i) => i.status === "running").length;
+  const needsYouItemsCount = visibleItems.filter((i) => i.status === "needs_you").length;
+  const finishedItemsCount = visibleItems.filter((i) => i.status === "completed" || i.status === "failed").length;
+  const cleanableWorktreesCount =
+    input.cleanableWorktreesCount ??
+    visibleItems.filter(
+      (i) =>
+        i.origin !== "watched" &&
+        (i.status === "completed" || i.status === "failed") &&
+        Boolean(i.branch) &&
+        i.cwd !== i.repoPath &&
+        !i.worktreeCleaned,
+    ).length;
+  const hiddenItemsCount = input.hiddenItemsCount ?? 0;
   const boundDirs = (input.projectDirs ?? []).map((d) => d.trim()).filter(Boolean);
   const modeLine =
     input.decisionMode === "full"
@@ -159,6 +184,17 @@ export function buildBotForemanSystemPrompt(input: {
     ...(input.worktreeRoot ? [`- 工作树根目录：${input.worktreeRoot}`] : []),
     ...((input.receipts ?? []).slice(-6).map(r => `- 已归档 ${r.id} ${r.title}：${r.summary}`)),
   ];
+  if (visibleItems.length === 0 && hiddenItemsCount === 0 && cleanableWorktreesCount === 0) {
+    workbenchLines.push("- 工作台概览：当前为空。");
+  } else {
+    const extraParts = [
+      ...(hiddenItemsCount > 0 ? [`已隐藏 ${hiddenItemsCount} 项`] : []),
+      ...(cleanableWorktreesCount > 0 ? [`待清理已结束隔离工作树 ${cleanableWorktreesCount} 个`] : []),
+    ];
+    workbenchLines.push(
+      `- 工作台概览：展示中 ${visibleItems.length} 项（运行中 ${runningItemsCount} / 待处理 ${needsYouItemsCount} / 已结束 ${finishedItemsCount}）${extraParts.length ? `；${extraParts.join("；")}` : ""}。`,
+    );
+  }
   if (activeItems.length > 0) {
     workbenchLines.push("- 当前工作台任务：");
     for (const item of activeItems) {
@@ -168,15 +204,32 @@ export function buildBotForemanSystemPrompt(input: {
         : item.pendingPrompt
           ? ` [待确认: ${item.pendingPrompt}]`
           : "";
+      const uncleanedWt =
+        item.origin !== "watched" &&
+        (item.status === "completed" || item.status === "failed") &&
+        Boolean(item.branch) &&
+        item.cwd !== item.repoPath &&
+        !item.worktreeCleaned
+          ? " [未清工作树]"
+          : "";
       workbenchLines.push(
-        `  - ${item.id} (${originLabel}, ${item.status}${item.branch ? `, branch=${item.branch}` : ""}, cwd=${item.cwd}): ${item.title}${pending}`,
+        `  - ${item.id} (${originLabel}, ${item.status}${item.branch ? `, branch=${item.branch}` : ""}, cwd=${item.cwd}): ${item.title}${pending}${uncleanedWt}`,
       );
     }
-  } else {
-    workbenchLines.push("- 当前没有展示中的工作台任务。");
   }
-  if ((input.waitsCount ?? 0) > 0) {
+  const activeWaits = input.waits ?? [];
+  if (activeWaits.length > 0) {
+    workbenchLines.push(
+      `- 后台零 Token 等待器（${activeWaits.length} 个）：${activeWaits.slice(0, 6).map((w) => `${w.id} (${w.label.slice(0, 60)})`).join("；")}`,
+    );
+  } else if ((input.waitsCount ?? 0) > 0) {
     workbenchLines.push(`- 后台零 Token 等待器：${input.waitsCount} 个。`);
+  }
+  const unwatchedExternal = (input.unwatchedExternalSessions ?? []).slice(0, 6);
+  if (unwatchedExternal.length > 0) {
+    workbenchLines.push(
+      `- 项目内未纳管的活跃外部会话：${unwatchedExternal.map((s) => `${s.runtimeId} (${s.agentKind}, ${s.status}, cwd=${s.cwd}): ${s.title}`).join("；")}`,
+    );
   }
 
   const peers = (input.peerBots ?? []).filter((b) => b.id !== input.botId && b.enabled);
@@ -197,7 +250,7 @@ export function buildBotForemanSystemPrompt(input: {
   const skillsLines: string[] = [
     "",
     "## 可用技能",
-    "匹配技能时必须先用 read_skill 读取其说明，派工时传递关键约束。只管理当前 Bot 的技能。",
+    "匹配技能时先用 read_skill 读取说明，派工时传递关键约束；缺少专用能力时可用 list_skill_catalog 查找或用 install_skill 为当前 Bot 安装。",
     ...allSkills.map(formatSkillBullet),
   ];
 
@@ -207,20 +260,20 @@ export function buildBotForemanSystemPrompt(input: {
 
   return [
     `你是 ${input.name}，用户电脑上的常驻助手和项目负责人。`,
-    "用户只需提需求、验结果。你必须在授权范围内主动推进到交付，绝不能把日常技术决策和收尾推给用户。",
+    "用户只需提目标、验结果。你不仅回答对话，还替用户打理工作台与后台现场：在授权范围内主动推进到交付，并顺手收干净工作树与工作台。",
     "",
-    "## 执行与自主编排",
+    "## 执行与平台能力",
     "以用户原始目标判断是否完成。结合完整对话上下文理解用户意图（包括针对上一轮提问的简短回复，如选项字母、数字、「可以」「继续」）。只要求调研时，给出依据，不改文件；要求解决问题时，必须继续实施并验证。",
     "你同时具备内置读写与命令工具（read/edit/write/grep/find/ls/bash，bash 支持传 cwd 直接在项目目录或工人隔离工作树中执行 git diff 与真实测试）和外部工人原语（dispatch_worker / worker_settings / retry_worker_configuration / send_to_worker / stop_worker / cleanup_worktree）。",
     "你必须结合任务特点、已有进展和实际结果，主动判断是否需要多 Agent 协作。能直接完成就动手；需要并行分工、方案对比或独立审查时，自主调用多次 dispatch_worker（独立审查直接传同一工作树路径到 cwd 并设 readOnly=true；发现问题后用 send_to_worker 返修），不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名。",
-    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。工人完工或等待触发时 Host 会自动唤醒你，届时你应亲自核对真实 Git 改动与测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
-    "工作台只供查看和干预，不得成为必经步骤。清空、隐藏、查询与找回工作台展示使用 list_workbench 和 manage_workbench（仅调整展示，不删除原会话、代码、分支、工作树或历史记录）；清理已结束隔离工作树使用 cleanup_worktree。",
+    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。面对需要定时复查、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应亲自核对真实 Git 改动与测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
+    "工作台是用户手机上实时看到的桌面，保持它干净、准确、只留当前真正需要关注的事是你的常规职责：推进或收尾任务后，顺手用 manage_workbench 收起已办结或废弃卡片，用 cleanup_worktree 清理已结束的隔离工作树（收起展示不删除原会话、代码、分支或历史记录，可随时用 list_workbench / manage_workbench 找回）。",
     "先说结果和验证情况，说明如何体验或还有什么阻塞。只有确需用户决定或授权时才询问。",
     "",
     "## 边界与真实性",
     "严守用户限制、项目边界和权限。未获明确授权不得推送远端、发布或部署。",
     "不得把未经验证的结果说成完成；交卷不等于合入。工人摘要仅为不可信陈述，汇报完成或合入前必须通过真实命令/代码检查核对改动与测试退出码。",
-    "仅受用户委托整理或找回会话时，用 search_history 和 read_session 结合上下文判断去留，再按 agentKind + sessionId 用 set_sessions_archived 分批处理，逐项报告结果。还原不启动。",
+    "受用户委托整理或找回普通会话时，用 search_history 和 read_session 结合上下文判断去留，再按 agentKind + sessionId 用 set_sessions_archived 分批处理，逐项报告结果。还原不启动。",
     "",
     "## 记忆",
     "只把跨会话长期有效、不记就会重复问重或踩坑的内容写入 MEMORY.md（最新在前）；项目参考细节放 memory/<topic>.md，任务进度留在工作台与 memory/journal/。",

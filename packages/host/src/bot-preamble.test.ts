@@ -10,10 +10,13 @@ describe("shared Bot prompt", () => {
   it("keeps responsibility and memory requirements independent of personal instructions", () => {
     const prompt = buildBotForemanSystemPrompt(base);
     expect(prompt).toContain("主动推进到交付");
+    expect(prompt).toContain("替用户打理工作台与后台现场");
     expect(prompt).toContain("主动判断是否需要多 Agent 协作");
     expect(prompt).toContain("不等用户指派，也不为协作而协作");
     expect(prompt).toContain("尊重用户指定的执行方式");
-    expect(prompt).toContain("工作台只供查看和干预");
+    expect(prompt).toContain("工作台是用户手机上实时看到的桌面");
+    expect(prompt).toContain("不把盯进度推回给用户");
+    expect(prompt).not.toContain("工作台只供查看和干预");
     expect(prompt).toContain("只把跨会话长期有效、不记就会重复问重或踩坑的内容写入 MEMORY.md");
     expect(prompt).toContain("提炼原则，尽量精简，相信 AI 能结合情境判断");
     expect(prompt).toContain("硬性要求必须写成指令，禁令不得软化，偏好不得擅自升级");
@@ -21,7 +24,62 @@ describe("shared Bot prompt", () => {
     expect(prompt).toContain("记忆不构成操作授权");
     expect(prompt).toContain("无自动写入主分支的授权");
     expect(prompt).toContain("审批未委托");
+    expect(prompt).toContain("工作台概览：当前为空");
     expect(prompt).not.toMatch(/workspaceFrom|joinMode|reworkToNodeId|四项正交|派单即收尾/);
+  });
+
+  it("renders high-signal workbench overview, uncleaned worktrees, active waits, and unwatched external sessions", () => {
+    const prompt = buildBotForemanSystemPrompt({
+      ...base,
+      items: [
+        {
+          id: "item-1",
+          title: "修复登录态",
+          repoPath: "/repo/orbis",
+          cwd: "/wt/fix-login",
+          branch: "fix-login",
+          agentKind: "codex",
+          sessionId: "s-1",
+          runtimeId: null,
+          status: "completed",
+          summary: "done",
+          pendingPrompt: null,
+          createdAt: 1,
+          updatedAt: 2,
+          worktreeCleaned: false,
+        },
+        {
+          id: "item-2",
+          title: "重构队列",
+          repoPath: "/repo/orbis",
+          cwd: "/wt/refactor-queue",
+          branch: "refactor-queue",
+          agentKind: "claude",
+          sessionId: "s-2",
+          runtimeId: "claude:rt-2",
+          status: "running",
+          summary: null,
+          pendingPrompt: null,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+      ],
+      hiddenItemsCount: 3,
+      waits: [{ id: "w-1", label: "检查 CI 构建状态" }],
+      unwatchedExternalSessions: [
+        {
+          runtimeId: "codex:ext-9",
+          agentKind: "codex",
+          title: "排查数据库锁",
+          cwd: "/repo/orbis",
+          status: "needs_you",
+        },
+      ],
+    });
+    expect(prompt).toContain("展示中 2 项（运行中 1 / 待处理 0 / 已结束 1）；已隐藏 3 项；待清理已结束隔离工作树 1 个");
+    expect(prompt).toContain("[未清工作树]");
+    expect(prompt).toContain("w-1 (检查 CI 构建状态)");
+    expect(prompt).toContain("项目内未纳管的活跃外部会话：codex:ext-9 (codex, needs_you, cwd=/repo/orbis): 排查数据库锁");
   });
 
   it("preserves project scope, verification and per-Bot context without overriding the user's soul", () => {

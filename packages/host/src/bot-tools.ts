@@ -52,7 +52,7 @@ export interface BotForemanToolCallbacks {
     attachments?: string[];
   }): Promise<unknown>;
   stopWorker(args: { itemId: string }): Promise<unknown>;
-  cleanupWorktree?(args: { itemId?: string; cwd?: string; force?: boolean }): Promise<unknown>;
+  cleanupWorktree?(args: { itemId?: string; cwd?: string; force?: boolean; hideFromWorkbench?: boolean }): Promise<unknown>;
 
   // 3. Approvals & 0-Token waits
   listApprovals(): Promise<unknown>;
@@ -212,7 +212,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "set_sessions_archived",
       "归档或还原普通会话",
-      "仅按用户委托，用 search_history 返回的准确身份逐项归档（archived=true）或取消归档（false，不启动）。只处理可核验的离线普通会话。",
+      "按 search_history 返回的准确身份批量归档（archived=true）或取消归档（false，不启动）可核验的离线普通会话。",
       Type.Object({
         archived: Type.Boolean(),
         sessions: Type.Array(Type.Object({
@@ -235,7 +235,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "list_workbench",
             "查看工作台任务与隐藏列表",
-            "查询当前工作台展示中及已移出隐藏的任务和历史回执记录，支持按状态筛选并随时找回。",
+            "查看工作台当前展示项、已隐藏项与结项回执，了解待收尾、待清理或可找回的任务。",
             Type.Object({
               includeHidden: Type.Optional(Type.Boolean({ description: "是否包含已移出工作台的隐藏项，默认 true" })),
               status: Type.Optional(
@@ -256,8 +256,8 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       ? [
           makeTool(
             "manage_workbench",
-            "清空、隐藏或找回工作台展示项",
-            "管理工作台展示视图：clear_finished 一键清空所有已结束任务（无论成功、失败或是否已合入）；hide 隐藏指定已结束任务；restore 按 ID 找回隐藏项；restore_all 全部恢复显示。仅调整展示状态，绝不删除原会话、代码、分支、工作树或历史记录；正在运行或待用户处理的任务保持显示。",
+            "整理工作台展示项",
+            "整理用户实时看到的工作台桌面：clear_finished 一键收起全部已结束项；hide 收起指定已结束项；restore / restore_all 随时找回隐藏项。仅调整展示，不删除原会话、代码、分支、工作树或历史记录。",
             Type.Object({
               action: Type.Union([
                 Type.Literal("clear_finished"),
@@ -279,21 +279,21 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "watch_session",
       "跟踪外部会话",
-      "非侵入地将电脑上正在运行的外部编码会话纳入工作台跟踪。",
+      "将电脑上正在运行的外部编码会话纳入工作台实时跟踪，方便手机端同步进度与处理确认。",
       Type.Object({ runtimeId: Type.String({ minLength: 1 }) }),
       (args: { runtimeId: string }) => cb.watchSession(args),
     ),
     makeTool(
       "unwatch_session",
       "取消跟踪外部会话",
-      "将外部会话移出跟踪列表，不关闭电脑原会话进程。",
+      "将外部会话移出工作台跟踪，不关闭电脑原会话进程。",
       Type.Object({ runtimeId: Type.String({ minLength: 1 }) }),
       (args: { runtimeId: string }) => cb.unwatchSession(args),
     ),
     makeTool(
       "resume_session",
       "恢复历史编码会话",
-      "按历史 sessionId 恢复指定编码 Agent 会话，可选直接纳入跟踪列表。",
+      "按历史 sessionId 恢复指定编码 Agent 会话，可选直接纳入工作台跟踪。",
       Type.Object({
         sessionId: Type.String({ minLength: 1 }),
         agentKind: AgentKindUnion,
@@ -316,7 +316,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "拉起一个外部编码 Agent 会话执行指定任务。默认在 Git 仓库下自动创建隔离工作树（worktree=true）；若需在已有工作树上派独立审查或接力，直接传该工作树路径到 cwd（并可设 readOnly=true）。可多次并行调用实现多 Agent 协作、写审或方案对比，完成后 Host 会自动唤醒总管继续下一步。",
+      "在独立工作树中拉起外部编码 Agent 执行任务（传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查）。支持并行调用实现分工、写审或方案对比，完工后自动唤醒你核验推进。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),
@@ -371,13 +371,14 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "cleanup_worktree",
             "清理已结束任务的隔离工作树",
-            "安全移除指定已结束任务的隔离 Git 工作树（可选 force=true 强制清理未提交改动）。仅允许清理 Bot 派生的隔离工作树，绝不动主仓库或运行中的任务。",
+            "清理已结束任务的隔离 Git 工作树（可选 force=true 强制清理未提交改动，hideFromWorkbench=true 同步从工作台收起该卡片），不触碰主仓库或运行中任务。",
             Type.Object({
               itemId: Type.Optional(Type.String({ minLength: 1, description: "目标任务 ID" })),
               cwd: Type.Optional(Type.String({ minLength: 1, description: "或直接传入目标隔离工作树绝对路径" })),
               force: Type.Optional(Type.Boolean({ description: "是否强制移除含未提交改动的工作树，默认 false" })),
+              hideFromWorkbench: Type.Optional(Type.Boolean({ description: "清理完成后同步从工作台收起该任务卡片，默认 false" })),
             }),
-            (args: { itemId?: string; cwd?: string; force?: boolean }) => cb.cleanupWorktree!(args),
+            (args: { itemId?: string; cwd?: string; force?: boolean; hideFromWorkbench?: boolean }) => cb.cleanupWorktree!(args),
           ),
         ]
       : []),
@@ -411,7 +412,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "wait_condition",
       "登记零 Token 守卫等待",
-      "登记定时提醒或命令退出码周期检查（等待期间零大模型消耗，条件触发时唤醒总管继续）。",
+      "登记定时复查或命令退出码周期检查（等待期间零模型消耗，条件满足或到期时自动唤醒你继续推进）。",
       Type.Object({
         label: Type.String({ minLength: 1 }),
         afterSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 86400 })),
@@ -579,7 +580,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "list_skill_catalog",
             "查看本机 Skill 目录库",
-            "列出本机中央技能库（~/.agents/skills）中已有的全部 Skill 及当前 Bot 自身的启用状态。",
+            "检索本机技能库（~/.agents/skills）中可复用的 Skill 及当前 Bot 启用状态。",
             Type.Object({
               query: Type.Optional(Type.String()),
             }),
@@ -593,7 +594,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "install_skill",
             "创建或安装当前 Bot 专属 Skill",
-            "将新 Skill 安装入中央技能库（~/.agents/skills）并仅对当前 Bot 启用。支持 markdown 直接编写、sourceDir 本地导入或 repoUrl 克隆。",
+            "为当前 Bot 编写或安装新 Skill（支持直接写 markdown、sourceDir 本地导入或 repoUrl 克隆）以沉淀复用能力。",
             Type.Object({
               directory: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
               markdown: Type.Optional(Type.String({ minLength: 1 })),
