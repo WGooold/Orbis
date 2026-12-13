@@ -572,6 +572,9 @@ internal fun RemoteApp(
     val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy, botError = state.botError)
     val renderRuntimeList: @Composable ((() -> Unit)?) -> Unit = { onBack ->
         runtimeListStateHolder.SaveableStateProvider(if (onBack != null) "bot-standard-sessions" else "runtime-list") {
+            BackHandler(enabled = LocalPageActive.current && newSessionOpen) {
+                closeSessionDraft()
+            }
             RuntimeListScreen(
                 onBack = onBack,
                 providedDrawerState = compactDrawerState,
@@ -790,24 +793,26 @@ internal fun RemoteApp(
         (state.selectedRuntimeId == null || isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime.runtimeId, state.runtimes, state.botSnapshot)) &&
         state.selectedOfflineSessionId == null &&
         !addingHost && !allDownloadsOpen && !resourcesOpen && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
-    val page = when {
-        launchIntro != null -> null
-        addingHost -> HomeOverlay.Pairing
-        state.selectedRuntimeId == null && state.selectedOfflineSessionId != null -> HomeOverlay.OfflineHistory
-        shouldPresentChatOverlay(
+    val overlayLayers = resolveHomeOverlayLayers(
+        launchIntroActive = launchIntro != null,
+        addingHost = addingHost,
+        hasOfflineHistory = state.selectedRuntimeId == null && state.selectedOfflineSessionId != null,
+        presentChatOverlay = shouldPresentChatOverlay(
             selectedRuntimeId = state.selectedRuntimeId,
             isEmbeddedBotChat = isEmbeddedBotChat,
             activeBotRuntimeId = activeBotRuntime?.runtimeId,
             runtimes = state.runtimes,
             botSnapshot = state.botSnapshot,
-        ) -> HomeOverlay.Chat
-        allDownloadsOpen -> HomeOverlay.Downloads
-        resourcesOpen -> HomeOverlay.Resources
-        sessionsOverlayOpen -> HomeOverlay.Sessions
-        providersOverlayOpen -> HomeOverlay.Providers
-        settingsOverlayOpen -> HomeOverlay.Settings
-        else -> null
-    }
+        ),
+        allDownloadsOpen = allDownloadsOpen,
+        resourcesOpen = resourcesOpen,
+        sessionsOverlayOpen = sessionsOverlayOpen,
+        providersOverlayOpen = providersOverlayOpen,
+        settingsOverlayOpen = settingsOverlayOpen,
+    )
+    val basePage = overlayLayers.base
+    val topPage = overlayLayers.top
+    val page = overlayLayers.active
     OrbisSystemBars(
         surface = MaterialTheme.colorScheme.surface,
         darkTheme = LocalOrbisDarkTheme.current,
@@ -917,7 +922,7 @@ internal fun RemoteApp(
                             FeedbackAction.RECHECK -> model.retryFeedbackConnection()
                             FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
                                 AppUpdateController.triggerOneClickOrFallback(context)
-                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
+                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
                                 else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
                             FeedbackAction.UNDO -> Unit
                         }
@@ -928,30 +933,71 @@ internal fun RemoteApp(
                             .fillMaxWidth()
                             .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
                     ) {
+                        // Two fixed page layers keep primary overlays (Sessions / Providers / Settings) mounted
+                        // under pushed detail pages (Chat / Downloads / Resources / Pairing / OfflineHistory), so
+                        // returning from a session opened inside Sessions reveals Sessions directly instead of
+                        // exposing rootHome (Bot) and replaying Sessions' entrance animation.
                         OrbisPageHost(
                             onBack = {
-                                when (page) {
+                                when (topPage) {
                                     HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
                                     HomeOverlay.OfflineHistory -> {
                                         model.selectOfflineSession(null)
-                                        if (homeTab == HomeTab.Bot && activeBotRuntime != null) model.selectRuntime(activeBotRuntime.runtimeId)
+                                        if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
+                                            model.selectRuntime(activeBotRuntime.runtimeId)
+                                        }
                                     }
                                     HomeOverlay.Chat -> returnFromChatOverlay()
                                     HomeOverlay.Downloads -> allDownloadsOpen = false
                                     HomeOverlay.Resources -> resourcesOpen = false
-                                    HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
-                                    HomeOverlay.Providers -> providersOverlayOpen = false
-                                    HomeOverlay.Settings -> settingsOverlayOpen = false
-                                    null -> Unit
+                                    else -> Unit
                                 }
                             },
-                            underlay = rootHome,
-                            open = page != null,
-                            contentKey = page,
-                            canNavigateBack = page != HomeOverlay.Pairing || !pairingInProgress,
-                            expandFrom = draftOrigin.takeIf { page == HomeOverlay.Chat },
+                            underlay = {
+                                OrbisPageHost(
+                                    onBack = {
+                                        when (basePage) {
+                                            HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
+                                            HomeOverlay.Providers -> providersOverlayOpen = false
+                                            HomeOverlay.Settings -> settingsOverlayOpen = false
+                                            else -> Unit
+                                        }
+                                    },
+                                    underlay = rootHome,
+                                    open = basePage != null,
+                                    contentKey = basePage,
+                                ) {
+                                    when (basePage) {
+                                        HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
+                                        HomeOverlay.Providers -> ProviderDialScreen(
+                                            state = state, hosts = hosts,
+                                            onSelectHost = model::selectHost,
+                                            onLoad = model::loadAgentProviders,
+                                            onEnable = model::switchAgentProvider,
+                                            onQuerySubscription = model::querySubscription,
+                                            showBack = true,
+                                            onAgentEnabled = model::setAgentEnabled,
+                                            onAgentRefresh = model::refreshAgentEnablement,
+                                            onDismissAgentReview = model::dismissAgentDialReview,
+                                            onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
+                                        )
+                                        HomeOverlay.Settings -> StatusScreen(
+                                            state, model, model.pairingStatus(),
+                                            onBack = { settingsOverlayOpen = false },
+                                            root = false,
+                                            onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
+                                            onOpenResources = { resourcesOpen = true },
+                                        )
+                                        else -> Unit
+                                    }
+                                }
+                            },
+                            open = topPage != null,
+                            contentKey = topPage,
+                            canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
+                            expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
                         ) {
-                            when (page) {
+                            when (topPage) {
                                 HomeOverlay.Pairing -> PairingScreen(
                                     error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
                                     pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
@@ -992,27 +1038,7 @@ internal fun RemoteApp(
                                         model.selectRuntime(rid)
                                     },
                                 )
-                                HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
-                                HomeOverlay.Providers -> ProviderDialScreen(
-                                    state = state, hosts = hosts,
-                                    onSelectHost = model::selectHost,
-                                    onLoad = model::loadAgentProviders,
-                                    onEnable = model::switchAgentProvider,
-                                    onQuerySubscription = model::querySubscription,
-                                    showBack = true,
-                                    onAgentEnabled = model::setAgentEnabled,
-                                    onAgentRefresh = model::refreshAgentEnablement,
-                                    onDismissAgentReview = model::dismissAgentDialReview,
-                                    onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
-                                )
-                                HomeOverlay.Settings -> StatusScreen(
-                                    state, model, model.pairingStatus(),
-                                    onBack = { settingsOverlayOpen = false },
-                                    root = false,
-                                    onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
-                                    onOpenResources = { resourcesOpen = true },
-                                )
-                                null -> Unit
+                                else -> Unit
                             }
                         }
                         FeedbackOverlay(
@@ -1025,7 +1051,7 @@ internal fun RemoteApp(
                                 FeedbackAction.UNDO -> { homeTab = HomeTab.Chat; openNewSessionDraft() }
                                 FeedbackAction.REPAIR -> addingHost = true
                                 FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                                FeedbackAction.SETTINGS -> if (effectiveBotMode) { settingsOverlayOpen = true } else { homeTab = HomeTab.Settings }
+                                FeedbackAction.SETTINGS -> if (effectiveBotMode) { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true } else { homeTab = HomeTab.Settings }
                             }
                         }
                     }
@@ -1036,13 +1062,46 @@ internal fun RemoteApp(
     }
     if (mobileAgentExtensionsEnabled && extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
-    BackHandler(enabled = LocalPageActive.current && newSessionOpen && (page == null || page == HomeOverlay.Sessions)) {
-        closeSessionDraft()
-    }
 }
 
 /** Pages that slide in over the home list. */
-private enum class HomeOverlay { Chat, Sessions, Downloads, Pairing, OfflineHistory, Resources, Providers, Settings }
+internal enum class HomeOverlay { Chat, Sessions, Downloads, Pairing, OfflineHistory, Resources, Providers, Settings }
+
+internal data class HomeOverlayLayers(
+    val base: HomeOverlay? = null,
+    val top: HomeOverlay? = null,
+) {
+    val active: HomeOverlay? get() = top ?: base
+}
+
+internal fun resolveHomeOverlayLayers(
+    launchIntroActive: Boolean,
+    addingHost: Boolean,
+    hasOfflineHistory: Boolean,
+    presentChatOverlay: Boolean,
+    allDownloadsOpen: Boolean,
+    resourcesOpen: Boolean,
+    sessionsOverlayOpen: Boolean,
+    providersOverlayOpen: Boolean,
+    settingsOverlayOpen: Boolean,
+): HomeOverlayLayers {
+    val base = when {
+        sessionsOverlayOpen -> HomeOverlay.Sessions
+        providersOverlayOpen -> HomeOverlay.Providers
+        settingsOverlayOpen -> HomeOverlay.Settings
+        else -> null
+    }
+    val top = when {
+        launchIntroActive -> null
+        addingHost -> HomeOverlay.Pairing
+        hasOfflineHistory -> HomeOverlay.OfflineHistory
+        presentChatOverlay -> HomeOverlay.Chat
+        allDownloadsOpen -> HomeOverlay.Downloads
+        resourcesOpen -> HomeOverlay.Resources
+        else -> null
+    }
+    return HomeOverlayLayers(base = base, top = top)
+}
 
 internal data class FirstDraftSend(val hostId: String?, val send: PendingSend, val source: androidx.compose.ui.geometry.Rect)
 

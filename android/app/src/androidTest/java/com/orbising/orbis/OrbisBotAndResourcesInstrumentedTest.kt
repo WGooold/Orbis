@@ -872,6 +872,30 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("home-runtime-codex:user-1").assertIsDisplayed()
             compose.onNodeWithTag("home-runtime-pi:default-bot").assertDoesNotExist()
             capture("multibot-05b-normal-sessions-page", wholeWindow = true)
+
+            // Open a normal session from 普通会话, then return: 普通会话 must stay mounted at x=0
+            // without flashing Bot root or replaying its slide-in entrance.
+            val sessionsRestingLeft = compose.onNodeWithText("普通会话").fetchSemanticsNode().boundsInRoot.left
+            compose.runOnIdle {
+                liveState = liveState.copy(selectedRuntimeId = "codex:user-1").withReadyHomeFixture()
+            }
+            compose.waitForIdle()
+            compose.onNodeWithText("用户主仓库会话").assertIsDisplayed()
+            compose.mainClock.autoAdvance = false
+            compose.runOnIdle {
+                liveState = liveState.copy(selectedRuntimeId = null).withReadyHomeFixture()
+            }
+            compose.mainClock.advanceTimeByFrame()
+            compose.onNodeWithText("普通会话").assertIsDisplayed()
+            assertEquals(
+                "Returning from Chat opened inside 普通会话 must not replay 普通会话 entrance over Bot",
+                sessionsRestingLeft,
+                compose.onNodeWithText("普通会话").fetchSemanticsNode().boundsInRoot.left,
+                1f,
+            )
+            compose.mainClock.autoAdvance = true
+            compose.waitForIdle()
+
             compose.onNodeWithContentDescription("返回").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed()

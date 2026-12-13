@@ -1358,4 +1358,82 @@ class HostBotTest {
         assertEquals("default", backToDefault.nextState.botSnapshot?.botId)
         assertEquals(emptyList<String>(), backToDefault.nextState.botSnapshot?.projectDirs)
     }
+
+    @Test
+    fun homeOverlayLayersKeepBaseOverlayMountedUnderNestedDetailPages() {
+        // Bot -> Normal Sessions: Sessions sits on the base layer.
+        val sessionsOnly = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = null), sessionsOnly)
+        assertEquals(HomeOverlay.Sessions, sessionsOnly.active)
+
+        // Bot -> Normal Sessions -> Chat: Sessions remains mounted on base while Chat pushes on top.
+        val chatOverSessions = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = true,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = HomeOverlay.Chat), chatOverSessions)
+        assertEquals(HomeOverlay.Chat, chatOverSessions.active)
+
+        // Bot -> Normal Sessions -> Downloads: Downloads pushes on top of Sessions.
+        val downloadsOverSessions = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = true,
+            resourcesOpen = false,
+            sessionsOverlayOpen = true,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Sessions, top = HomeOverlay.Downloads), downloadsOverSessions)
+        assertEquals(HomeOverlay.Downloads, downloadsOverSessions.active)
+
+        // Bot -> Settings -> Resources: Resources pushes on top of Settings.
+        val resourcesOverSettings = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = false,
+            allDownloadsOpen = false,
+            resourcesOpen = true,
+            sessionsOverlayOpen = false,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = true,
+        )
+        assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = HomeOverlay.Resources), resourcesOverSettings)
+        assertEquals(HomeOverlay.Resources, resourcesOverSettings.active)
+
+        // Direct Chat over Bot or Classic root: no base layer.
+        val directChat = resolveHomeOverlayLayers(
+            launchIntroActive = false,
+            addingHost = false,
+            hasOfflineHistory = false,
+            presentChatOverlay = true,
+            allDownloadsOpen = false,
+            resourcesOpen = false,
+            sessionsOverlayOpen = false,
+            providersOverlayOpen = false,
+            settingsOverlayOpen = false,
+        )
+        assertEquals(HomeOverlayLayers(base = null, top = HomeOverlay.Chat), directChat)
+        assertEquals(HomeOverlay.Chat, directChat.active)
+    }
 }
