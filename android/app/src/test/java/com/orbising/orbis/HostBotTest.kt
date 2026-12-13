@@ -5,6 +5,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HostBotTest {
+    // A stale runtime must never open the next task that reused it, or fall back to a draft.
+    @Test
+    fun workbenchTargetsOnlyTheOriginalSession() {
+        val live = RuntimeSummary(runtimeId = "r", name = "worker", cwd = "/repo", status = "running",
+            sessionId = "native", codexCatalogId = "codex-history:original")
+        val state = RemoteState(hostId = "h", e2eReady = true, runtimes = mapOf("r" to live))
+        for (id in listOf(null, "native", "codex-history:original")) {
+            assertEquals(WorkbenchTarget.Live(live), state.workbenchTarget("r", id))
+        }
+        assertEquals(WorkbenchTarget.Saved("h", "original"), state.workbenchTarget("r", "original"))
+        assertEquals(WorkbenchTarget.Saved("h", "original"), state.workbenchTarget(null, "original"))
+        assertNull(state.workbenchTarget("missing", "  "))
+        assertNull(state.workbenchTarget(null, null))
+        assertNull(state.copy(hostId = null).workbenchTarget(null, "original"))
+        assertNull(state.copy(e2eReady = false).workbenchTarget(null, "original"))
+    }
+
     // Recovery is a selection in the existing dock, not a delegable approval.
     @Test
     fun receiptSelectionReachesPersonalDockAndPreservesRequestIdentity() {

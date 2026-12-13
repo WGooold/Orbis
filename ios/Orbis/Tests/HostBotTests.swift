@@ -4,6 +4,25 @@ import Testing
 
 @Suite("HostBot (ADR-0107 v2)")
 struct HostBotTests {
+    @Test("Workbench cards reject reassigned runtimes and never infer a target from task metadata")
+    func workbenchSessionIdentity() {
+        let live = RuntimeSummary(runtimeId: "r", name: "worker", cwd: "/repo", status: "running",
+                                  sessionId: "native", codexCatalogId: "codex-history:original")
+        func target(_ runtimeId: String?, _ sessionId: String?, secured: Bool = true) -> WorkbenchTarget? {
+            WorkbenchTarget.resolve(runtimeId: runtimeId, sessionId: sessionId, runtimes: [live],
+                                    secured: secured, cached: ["cached"])
+        }
+        #expect(target("r", nil) == .live(live))
+        #expect(target("r", "native") == .live(live))
+        #expect(target("r", "codex-history:original") == .live(live))
+        #expect(target("r", "original") == .saved("original"))
+        #expect(target(nil, "original") == .saved("original"))
+        #expect(target("missing", "  ") == nil)
+        #expect(target(nil, nil) == nil)
+        #expect(target(nil, "original", secured: false) == nil)
+        #expect(target(nil, "cached", secured: false) == .saved("cached"))
+    }
+
     @Test("Receipt recovery reaches the existing selection dock even with approval delegation")
     func receiptSelection() throws {
         let item: [String: Any] = ["id": "worker", "title": "Check", "agentKind": "codex", "repoPath": "/repo", "cwd": "/repo",

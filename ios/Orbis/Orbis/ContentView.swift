@@ -675,10 +675,11 @@ private struct NavigationRoot: View, Equatable {
     }
 
     private func openBotWorkerItem(_ item: BotDispatchItemUi) {
-        LiveActivityCoordinator.shared.cancelQueuedOpen()
-        if let rid = item.runtimeId, let rt = store.runtimes.first(where: { $0.runtimeId == rid }) {
-            openRuntime(rt)
-        } else if let sid = item.sessionId, !sid.isEmpty {
+        switch store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) {
+        case .live(let runtime):
+            openRuntime(runtime)
+        case .saved(let sid):
+            LiveActivityCoordinator.shared.cancelQueuedOpen()
             if let existing = store.sessions.first(where: { $0.sessionId == sid }) {
                 if store.connection == .secured {
                     store.activate(existing)
@@ -689,6 +690,8 @@ private struct NavigationRoot: View, Equatable {
                 let synthetic = SessionSummary(sessionId: sid, name: item.title, cwd: item.cwd, createdAt: item.createdAt, modifiedAt: item.updatedAt, messageCount: 0, agentKind: item.agentKind, hostname: nil)
                 store.activate(synthetic)
             }
+        case nil:
+            return
         }
     }
 

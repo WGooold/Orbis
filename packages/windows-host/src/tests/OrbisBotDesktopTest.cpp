@@ -725,18 +725,37 @@ private slots:
         QCOMPARE(find("botGroupTime_loop")->property("text").toString(), createdLabel);
         QVERIFY(find("botMembers_loop"));
         QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
-        QTRY_VERIFY(find("botItem_impl") && find("stopBotItem_review") && find("botOrigin_review"));
+        QTRY_VERIFY(find("botItem_impl") && find("stopBotItem_review") && find("botItemHit_review"));
         QVERIFY(find("botItemTime_impl") && find("botItemTime_review"));
         QCOMPARE(find("botItemTime_impl")->property("text").toString(), createdLabel);
         QCOMPARE(find("botItemTime_review")->property("text").toString(), createdLabel);
         QCOMPARE(controller.hostBot().value("items").toList().size(), 2);
         inject({loop}, workers);
-        QTRY_VERIFY(find("botItem_impl") && find("botOrigin_review"));
-        QVERIFY(QMetaObject::invokeMethod(find("botOrigin_review"), "clicked"));
+        QTRY_VERIFY(find("botItem_impl") && find("botItemHit_review"));
+        // BOT-CARD-01: the full member surface, including its padding, is the preview action.
+        QVERIFY(!find("botOrigin_review"));
+        auto *hit = find("botItemHit_review");
+        QVERIFY(hit->isEnabled());
+        QTRY_COMPARE(hit->width(), find("botItem_review")->width());
+        QCOMPARE(hit->height(), find("botItem_review")->height());
+        // Make the expanded member visible even on the small offscreen test window.
+        window->resize(1180, 1500);
+        QTRY_VERIFY(hit->height() > 0 && hit->mapToScene(hit->boundingRect().center()).y() < window->height());
+        QTest::qWait(120);
+        const auto paddingPoint = hit->mapToScene(QPointF(6, hit->height() / 2)).toPoint();
+        if (!shotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(shotDir + "/workbench-members-dark.png"));
+        }
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, paddingPoint);
+        QVERIFY(hit->property("down").toBool());
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, paddingPoint);
         auto *preview = botPane->findChild<QObject *>("botItemPreview");
         QVERIFY(preview);
         QTRY_VERIFY(preview->property("opened").toBool() && !controller.activityKinds().contains("botPreview"));
+        QCOMPARE(preview->property("sessionId").toString(), QString("session-review"));
         const auto generation = preview->property("generation").toInt();
+        emit controller.botItemPreviewReady(generation, "review", {{"sessionId", "other"}, {"diff", "+wrong"}});
+        QVERIFY(!preview->property("content").toString().contains("+wrong"));
         const QVariantMap output{{"sessionId", "session-review"}, {"diff", "+only-review"},
             {"messages", QVariantList{QVariantMap{{"role", "assistant"}, {"text", "Review approved"}}}}};
         emit controller.botItemPreviewReady(generation - 1, "review", output);
@@ -745,6 +764,7 @@ private slots:
         QVERIFY(preview->property("content").toString().contains("+only-review"));
         QVERIFY(preview->property("content").toString().contains("Review approved"));
         QVERIFY(QMetaObject::invokeMethod(preview, "close"));
+        window->resize(1180, 860);
         QVERIFY(QMetaObject::invokeMethod(find("botMembers_loop"), "clicked"));
         botPane->setProperty("taskFilter", "done");
         QTRY_VERIFY(!find("botCollabGroup_loop") && !find("botItem_impl"));
@@ -756,7 +776,9 @@ private slots:
         mixed.append(watch);
         mixed.append(task("solo", "running"));
         mixed.append(task("old", "failed", "loop"));
-        mixed.append(task("orphan", "failed", "truncated"));
+        auto orphan = task("orphan", "failed", "truncated");
+        orphan.remove("sessionId");
+        mixed.append(orphan);
         mixed.append(task("a", "needs_you", "graph"));
         mixed.append(task("b", "needs_you", "graph"));
         const QJsonObject graph{{"groupId", "graph"}, {"title", "same"}, {"mode", "graph"}, {"status", "needs_you"}};
@@ -765,6 +787,7 @@ private slots:
         inject({loop, graph, draft, race, graph}, mixed);
         QTRY_VERIFY(!find("botCollabGroup_race") && find("botItem_orphan"));
         QVERIFY(find("botItemTime_orphan") && !find("botItemTime_orphan")->isVisible());
+        QVERIFY(find("botItemHit_orphan") && !find("botItemHit_orphan")->isEnabled());
         QVERIFY(!find("botGroupTime_race"));
         QVERIFY(!find("botCollabGroup_graph") && !find("botItem_old") && !find("botItem_watch"));
         QVERIFY(!find("botWorkbenchEmpty")->isVisible() && decisionDock->isVisible());

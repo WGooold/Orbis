@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -274,6 +275,40 @@ class OrbisBotAndResourcesInstrumentedTest {
         entry.assertIsDisplayed()
     }
 
+    // BOT-CARD-02: completed, unavailable and external origins share the same scroll surface.
+    @Test
+    fun workbenchCardTargetsAndScrollCancellation() {
+        val task = BotDispatchItemUi(id = "done", title = "Result", repoPath = "/repo", cwd = "/repo",
+            branch = null, agentKind = "codex", sessionId = "s", runtimeId = null, status = "completed")
+        val ext = BotDeskSessionUi("external", "remote", "codex", "External", "/repo", "running")
+        val snap = sampleBotSnapshot().copy(
+            items = listOf(task, task.copy(id = "empty", sessionId = null)) +
+                List(12) { task.copy(id = "other$it", sessionId = "s$it") },
+            deskDigest = BotDeskDigestUi(externalSessions = listOf(ext)),
+        )
+        val actions = mutableListOf<String>()
+        compose.setContent {
+            OrbisTheme(darkTheme = false) {
+                OrbisBotLiveWorkbench(
+                    state = RemoteState(hostId = "host", botSnapshot = snap, e2eReady = true),
+                    onOpenItem = { actions += "item:${it.sessionId}" },
+                    onOpenExternalRuntime = { _, sid -> actions += "external:$sid" },
+                    onWatchSession = { rid, watch -> actions += "watch:$rid:$watch" },
+                    onRespond = { _, _, _ -> error("unexpected decision") }, onReturn = {},
+                )
+            }
+        }
+        val done = compose.onNodeWithTag("orbis-bot-item-done").assertHasClickAction()
+        compose.onNodeWithTag("orbis-bot-upgrade-review-done").assertDoesNotExist()
+        compose.onNodeWithTag("orbis-bot-upgrade-compare-done").assertDoesNotExist()
+        compose.onNodeWithTag("orbis-bot-item-empty").assertHasNoClickAction()
+        done.performTouchInput { click(Offset(center.x, 6.dp.toPx())) }
+        done.performTouchInput { swipeUp() }
+        compose.onNodeWithTag("orbis-bot-watch-external").performScrollTo().performTouchInput { click() }
+        compose.onNodeWithTag("orbis-bot-external-external").performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf("item:s", "watch:external:true", "external:remote"), actions) }
+    }
+
     private fun verifyOrbisBot(dark: Boolean) {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "orbis-bot-$dark")
         val owner = ViewModelStore()
@@ -282,6 +317,7 @@ class OrbisBotAndResourcesInstrumentedTest {
         val suffix = if (dark) "dark" else "light"
         var settingsOpen by mutableStateOf(false)
         val openedRuntimes = mutableListOf<String>()
+        val responses = mutableListOf<String>()
 
         try {
             AppLocalization.configure(app)
@@ -346,7 +382,7 @@ class OrbisBotAndResourcesInstrumentedTest {
                                     onOpenItem = { item -> item.runtimeId?.let(openedRuntimes::add) },
                                     onOpenExternalRuntime = { rid, _ -> openedRuntimes += rid },
                                     onWatchSession = { _, _ -> },
-                                    onRespond = { _, _, _ -> },
+                                    onRespond = { item, decision, _ -> responses += "${item.id}:$decision" },
                                     onReturn = onReturn,
                                 )
                             },
@@ -403,8 +439,18 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithText("补充 Android 回归用例").performScrollTo().assertIsDisplayed()
             capture("orbis-bot-workbench-$suffix", wholeWindow = true)
 
-            compose.onNodeWithTag("orbis-bot-open-origin-item-approval").performScrollTo().performClick()
-            compose.runOnIdle { assertEquals(listOf("rt-claude"), openedRuntimes) }
+            // BOT-CARD-01: padding opens the exact worker, not its approval; child actions never bubble.
+            compose.onNodeWithTag("orbis-bot-open-origin-item-approval").assertDoesNotExist()
+            val approval = compose.onNodeWithTag("orbis-bot-item-item-approval")
+            approval.performScrollTo().assertHasClickAction().performTouchInput { click(Offset(6.dp.toPx(), center.y)) }
+            compose.onNodeWithTag("orbis-bot-dock-reject").performScrollTo().performTouchInput { click() }
+            compose.runOnIdle {
+                assertEquals(listOf("rt-claude"), openedRuntimes)
+                assertEquals(listOf("item-approval:reject"), responses)
+            }
+            compose.onNodeWithTag("orbis-bot-decision-dock").performClick()
+            compose.onNodeWithTag("orbis-bot-item-item-running").performScrollTo().performClick()
+            compose.runOnIdle { assertEquals(listOf("rt-claude", "rt-claude", "rt-codex"), openedRuntimes) }
 
             back.performClick()
             settings.performClick()
