@@ -723,22 +723,31 @@ private struct BotInitialSyncAwareEmptyView: View {
     var formationCoordinator: OrbisBotFormationCoordinator? = nil
     var onFocusComposer: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
     @State private var graceElapsed = false
 
     var body: some View {
-        let p = OrbisPalette(scheme)
+        let p = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         Group {
             if !syncingUnconfirmed || graceElapsed {
-                VStack(spacing: 14) {
+                VStack(spacing: 18) {
                     VStack(spacing: 10) {
-                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, status: status, size: 54)
-                        Text(bot.name).font(.orbisBody(.semibold)).foregroundStyle(p.text)
+                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, status: status, size: 64, animated: !syncingUnconfirmed)
+                        Text(bot.name)
+                            .font(.orbisTitle())
+                            .foregroundStyle(p.text)
                         Text(syncingUnconfirmed ? L10n.tr("正在同步对话…") : L10n.tr("随时待命，直接交代任务或挑选协作阵型"))
                             .font(.orbisCaption())
                             .foregroundStyle(p.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    if !syncingUnconfirmed, let coordinator = formationCoordinator {
+                        OrbisBotCoordinatorEmptyCards(coordinator: coordinator, onPicked: onFocusComposer)
+                            .frame(maxWidth: 420)
                     }
                 }
-                .padding(24)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
             } else {
                 Color.clear
             }

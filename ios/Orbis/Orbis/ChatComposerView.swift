@@ -462,10 +462,10 @@ struct ChatComposerView: View, Equatable {
                     }
                     .padding(.horizontal, 4).padding(.bottom, 4)
                 }
-                .neuSurface(inset: false, radius: 24, intensity: 0.45, concentric: false, press: false)
+                .neuSurface(inset: true, radius: 24, intensity: 0.45, concentric: false, press: false)
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
-                        .strokeBorder(focused ? accent : p.outline, lineWidth: focused ? 1.5 : 1)
+                        .strokeBorder(focused ? accent.opacity(0.65) : .clear, lineWidth: 1.5)
                 )
                 .orbisAnchor(sendFlight.composer)
                 .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
