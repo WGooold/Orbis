@@ -275,6 +275,7 @@ internal fun OrbisBotCollabMiniStrip(
 internal fun OrbisBotCollabCanvasDialog(
     group: BotCollabGroupUi,
     items: List<BotDispatchItemUi>,
+    canOpen: (BotDispatchItemUi) -> Boolean,
     availableAgents: List<String> = emptyList(),
     connected: Boolean,
     palette: OrbisPalette,
@@ -505,14 +506,12 @@ internal fun OrbisBotCollabCanvasDialog(
                 !alreadyHasReviewer &&
                 group.status in setOf("draft", "running", "needs_you")
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(palette.material.lift)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            BotWorkbenchCard(
+                modifier = Modifier.testTag("orbis-bot-node-${selectedNode.nodeId}"),
+                onOpen = linkedItem?.takeIf(canOpen)?.let { item ->
+                    { onDismiss(); onOpenItem(item) }
+                },
+                spacing = 10.dp,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -607,35 +606,31 @@ internal fun OrbisBotCollabCanvasDialog(
                     )
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (linkedItem != null) {
-                        CollabActionButton(L10n.tr("打开原会话"), primary = false, enabled = connected, palette = palette) {
-                            onDismiss()
-                            onOpenItem(linkedItem)
+                if (canAttachReviewer || selectedNode.status == "failed") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (canAttachReviewer) {
+                            CollabActionButton(
+                                label = L10n.tr("加道只读审查"),
+                                primary = false,
+                                enabled = connected,
+                                palette = palette,
+                                testTag = "orbis-bot-collab-attach-review-${selectedNode.nodeId}",
+                            ) {
+                                onControl("attach_collab_reviewer", group.groupId, selectedNode.nodeId, null)
+                            }
                         }
-                    }
-                    if (canAttachReviewer) {
-                        CollabActionButton(
-                            label = L10n.tr("加道只读审查"),
-                            primary = false,
-                            enabled = connected,
-                            palette = palette,
-                            testTag = "orbis-bot-collab-attach-review-${selectedNode.nodeId}",
-                        ) {
-                            onControl("attach_collab_reviewer", group.groupId, selectedNode.nodeId, null)
-                        }
-                    }
-                    if (selectedNode.status == "failed") {
-                        CollabActionButton(L10n.tr("重跑节点"), primary = true, enabled = connected, palette = palette) {
-                            onControl("retry_collab_node", group.groupId, selectedNode.nodeId, null)
-                        }
-                        CollabActionButton(L10n.tr("跳过节点"), primary = false, enabled = connected, palette = palette) {
-                            onControl("skip_collab_node", group.groupId, selectedNode.nodeId, null)
+                        if (selectedNode.status == "failed") {
+                            CollabActionButton(L10n.tr("重跑节点"), primary = true, enabled = connected, palette = palette) {
+                                onControl("retry_collab_node", group.groupId, selectedNode.nodeId, null)
+                            }
+                            CollabActionButton(L10n.tr("跳过节点"), primary = false, enabled = connected, palette = palette) {
+                                onControl("skip_collab_node", group.groupId, selectedNode.nodeId, null)
+                            }
                         }
                     }
                 }

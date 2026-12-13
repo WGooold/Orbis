@@ -286,6 +286,25 @@ func botWorkbenchTime(_ createdAt: Int64, watched: Bool = false) -> String? {
     return L10n.tr(watched ? "开始跟踪于 {0}" : "创建于 {0}", sessionTimeTitle(createdAt, absoluteTime: true))
 }
 
+// The runtime may have been reassigned since the Bot snapshot was produced.
+// A dispatch, node or directory alone never identifies a session.
+enum WorkbenchTarget: Equatable {
+    case live(RuntimeSummary)
+    case saved(String)
+
+    static func resolve(runtimeId: String?, sessionId: String?, runtimes: [RuntimeSummary],
+                        secured: Bool, cached: Set<String>) -> Self? {
+        let sid = sessionId.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        if let runtimeId, !runtimeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let runtime = runtimes.first(where: { $0.runtimeId == runtimeId }),
+           sid == nil || runtime.sessionId == sid || runtime.directorySessionId == sid {
+            return .live(runtime)
+        }
+        guard let sid, secured || cached.contains(sid) else { return nil }
+        return .saved(sid)
+    }
+}
+
 /// A display-only partition. Never filter the snapshot used by the canvas or decision dock.
 struct BotWorkbench {
     let groups: [BotWorkbenchGroup]

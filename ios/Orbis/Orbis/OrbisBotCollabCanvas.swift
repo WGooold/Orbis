@@ -344,6 +344,10 @@ struct OrbisBotCollabCanvasSheet: View {
     @ViewBuilder
     private func nodeInspectorCard(group: BotCollabGroupUi, node: BotCollabNodeUi, palette: OrbisPalette) -> some View {
         let linkedItem = node.itemId.flatMap { id in groupCard?.members.first(where: { $0.id == id }) }
+        let open: (() -> Void)? = linkedItem.flatMap { item in
+            guard store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil else { return nil }
+            return { dismiss(); onOpenNodeItem(item) }
+        }
         let canSwapAgent = group.status == "draft" || node.status == "queued"
         let alreadyHasReviewer = group.nodes.contains {
             ($0.role == "reviewer" || ($0.reworkTargetNodeId?.isEmpty == false)) && $0.dependsOn.contains(node.nodeId)
@@ -362,6 +366,8 @@ struct OrbisBotCollabCanvasSheet: View {
                     .foregroundStyle(group.status == "draft" ? palette.accent : collabStatusColor(node.status, palette: palette))
             }
 
+            .allowsHitTesting(false)
+
             HStack(spacing: 8) {
                 Text(L10n.tr("角色 {0}", collabRoleDisplayName(node.role)))
                     .font(.orbisCaption())
@@ -379,6 +385,8 @@ struct OrbisBotCollabCanvasSheet: View {
                         .foregroundStyle(palette.accent)
                 }
             }
+
+            .allowsHitTesting(false)
 
             if canSwapAgent && candidateAgents.count > 1 {
                 VStack(alignment: .leading, spacing: 6) {
@@ -428,39 +436,35 @@ struct OrbisBotCollabCanvasSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                     .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                    .allowsHitTesting(false)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if let linkedItem {
-                        actionButton(L10n.tr("打开原会话"), primary: false, palette: palette) {
-                            dismiss()
-                            onOpenNodeItem(linkedItem)
+            if canAttachReviewer || node.status == "failed" {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if canAttachReviewer {
+                            actionButton(
+                                L10n.tr("加道只读审查"),
+                                primary: false,
+                                palette: palette,
+                                identifier: "orbis-bot-collab-attach-review-\(node.nodeId)"
+                            ) {
+                                store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
+                            }
                         }
-                    }
-                    if canAttachReviewer {
-                        actionButton(
-                            L10n.tr("加道只读审查"),
-                            primary: false,
-                            palette: palette,
-                            identifier: "orbis-bot-collab-attach-review-\(node.nodeId)"
-                        ) {
-                            store.controlHostBot(action: "attach_collab_reviewer", groupId: group.groupId, nodeId: node.nodeId)
-                        }
-                    }
-                    if node.status == "failed" {
-                        actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
-                            store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
-                        }
-                        actionButton(L10n.tr("跳过节点"), primary: false, palette: palette) {
-                            store.controlHostBot(action: "skip_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                        if node.status == "failed" {
+                            actionButton(L10n.tr("重跑节点"), primary: true, palette: palette) {
+                                store.controlHostBot(action: "retry_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                            }
+                            actionButton(L10n.tr("跳过节点"), primary: false, palette: palette) {
+                                store.controlHostBot(action: "skip_collab_node", groupId: group.groupId, nodeId: node.nodeId)
+                            }
                         }
                     }
                 }
             }
         }
-        .padding(12)
-        .neuSurface(inset: false, radius: 14, intensity: 0.4)
+        .modifier(WorkbenchCard(title: node.title, identifier: "orbis-bot-node-\(node.nodeId)", open: open))
     }
 
     @ViewBuilder

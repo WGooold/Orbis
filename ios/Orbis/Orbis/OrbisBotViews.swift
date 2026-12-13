@@ -1100,6 +1100,44 @@ private func workbenchProgress(_ card: BotWorkbenchGroup) -> String {
     return parts.joined(separator: " · ")
 }
 
+@MainActor
+extension OrbisStore {
+    func workbenchTarget(runtimeId: String?, sessionId: String?) -> WorkbenchTarget? {
+        WorkbenchTarget.resolve(runtimeId: runtimeId, sessionId: sessionId, runtimes: runtimes,
+                                secured: connection == .secured, cached: activeConnection.cachedSessionIds)
+    }
+}
+
+/// Keep the full-size origin button behind the content, not around other buttons.
+/// Disclosure, approval and tracking remain independent controls; scrolling cancels a press.
+struct WorkbenchCard: ViewModifier {
+    let title: String
+    let identifier: String
+    let open: (() -> Void)?
+    @Environment(\.orbisSurface) private var parent
+
+    func body(content: Content) -> some View {
+        let padding = OrbisRadius.cardPadding + 4
+        let body = content.frame(maxWidth: .infinity, alignment: .leading)
+        if let open {
+            body.padding(padding)
+                .orbisNested(layer: min(3, (parent?.layer ?? 0) + 1),
+                             innerRadius: max(0, (parent?.innerRadius ?? OrbisRadius.card) - padding))
+                .background {
+                    Button(action: open) { Color.clear }
+                        .buttonStyle(OrbisSelectionButtonStyle(selected: false, selecting: false))
+                        .accessibilityLabel(title)
+                        .accessibilityHint(L10n.tr("打开原会话"))
+                        .accessibilityIdentifier(identifier)
+                }
+        } else {
+            body.neuSurface(radius: OrbisRadius.card, padding: padding)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(identifier)
+        }
+    }
+}
+
 /// Full-page management surface. One scroll owner for decisions, cards and the archive.
 struct OrbisBotLiveWorkbench: View {
     @ObservedObject var store: OrbisStore
@@ -1269,18 +1307,16 @@ struct OrbisBotLiveWorkbench: View {
                 }
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.lift))
+        .neuSurface(radius: OrbisRadius.card, padding: OrbisRadius.cardPadding)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-collab-group-\(group.groupId)")
     }
 
     @ViewBuilder
     private func workbenchItemRow(_ item: BotDispatchItemUi, palette: OrbisPalette, grouped: Bool = false) -> some View {
-        let canOpen = (item.runtimeId != nil && store.runtimes.contains(where: { $0.runtimeId == item.runtimeId })) || (item.sessionId?.isEmpty == false)
+        let canOpen = store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil
         let isRunning = item.status == "running"
         let isNeedsYou = item.status == "needs_you"
-        let canUpgradeStandalone = !grouped && item.status == "completed" && !item.isWatched && (item.pipelineGroupId ?? "").isEmpty
         let statusLine: String = {
             if isNeedsYou { return grouped ? L10n.tr("待确认") : (item.pendingPrompt ?? L10n.tr("等待确认")) }
             if isRunning { return item.activitySummary ?? (item.isWatched ? L10n.tr("跟踪中") : L10n.tr("执行中")) }
@@ -1330,50 +1366,27 @@ struct OrbisBotLiveWorkbench: View {
                 }
             }
 
+            .allowsHitTesting(false)
             BotActivityLog(lines: item.activityLog)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    if canOpen {
-                        workbenchActionButton(title: L10n.tr("打开原会话"), primary: false, palette: palette) {
-                            onOpenItem(item)
-                        }
-                        .accessibilityIdentifier("orbis-bot-open-session-\(item.id)")
-                    }
-
-                    if item.isWatched && isRunning, let rid = item.runtimeId {
-                        workbenchActionButton(title: L10n.tr("取消跟踪"), primary: false, palette: palette) {
-                            store.watchHostBotSession(runtimeId: rid, watch: false)
-                        }
-                    } else if !item.isWatched && isRunning {
-                        workbenchActionButton(title: L10n.tr("停止"), primary: false, palette: palette) {
-                            store.controlHostBot(action: "stop_worker", itemId: item.id)
-                        }
-                    }
-
-                    if canUpgradeStandalone {
-                        workbenchActionButton(title: L10n.tr("找人审查"), primary: false, palette: palette) {
-                            store.controlHostBot(action: "upgrade_item_review", itemId: item.id)
-                        }
-                        .accessibilityIdentifier("orbis-bot-upgrade-review-\(item.id)")
-
-                        workbenchActionButton(title: L10n.tr("换模型对比"), primary: false, palette: palette) {
-                            store.controlHostBot(action: "upgrade_item_compare", itemId: item.id)
-                        }
-                        .accessibilityIdentifier("orbis-bot-upgrade-compare-\(item.id)")
-                    }
+            if item.isWatched && isRunning, let rid = item.runtimeId, !rid.isEmpty {
+                workbenchActionButton(title: L10n.tr("取消跟踪"), primary: false, palette: palette) {
+                    store.watchHostBotSession(runtimeId: rid, watch: false)
+                }
+            } else if !item.isWatched && isRunning {
+                workbenchActionButton(title: L10n.tr("停止"), primary: false, palette: palette) {
+                    store.controlHostBot(action: "stop_worker", itemId: item.id)
                 }
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.lift))
-        .accessibilityIdentifier("orbis-bot-item-\(item.id)")
+        .modifier(WorkbenchCard(title: item.title, identifier: "orbis-bot-item-\(item.id)",
+                                open: canOpen ? { onOpenItem(item) } : nil))
     }
 
     @ViewBuilder
     private func externalSessionRow(_ ext: BotDeskSessionUi, palette: OrbisPalette) -> some View {
+        let canOpen = store.workbenchTarget(runtimeId: ext.runtimeId, sessionId: ext.sessionId) != nil
         HStack(spacing: 8) {
-            OrbisBotStatusDot(status: ext.status, palette: palette)
+            OrbisBotStatusDot(status: ext.status, palette: palette).allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 2) {
                 Text(ext.title)
                     .font(.orbisLabel(.medium))
@@ -1384,17 +1397,15 @@ struct OrbisBotLiveWorkbench: View {
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
+            .allowsHitTesting(false)
             Spacer(minLength: 4)
-            workbenchActionButton(title: L10n.tr("打开原会话"), primary: false, palette: palette) {
-                onOpenExternalSession(ext)
-            }
             workbenchActionButton(title: L10n.tr("加入跟踪"), primary: true, palette: palette) {
                 store.watchHostBotSession(runtimeId: ext.runtimeId, watch: true)
             }
             .accessibilityIdentifier("orbis-bot-watch-\(ext.runtimeId)")
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.lift))
+        .modifier(WorkbenchCard(title: ext.title, identifier: "orbis-bot-external-\(ext.runtimeId)",
+                                open: canOpen ? { onOpenExternalSession(ext) } : nil))
     }
 
     private func workbenchActionButton(title: String, primary: Bool, palette: OrbisPalette, action: @escaping () -> Void) -> some View {
@@ -1443,6 +1454,7 @@ struct OrbisBotDecisionDock: View {
 
     @ViewBuilder
     private func itemDecisionCard(item: BotDispatchItemUi, remainingCount: Int, palette: OrbisPalette) -> some View {
+        let canOpen = store.workbenchTarget(runtimeId: item.runtimeId, sessionId: item.sessionId) != nil
         let action = item.pendingAction
         let reqId = action?.requestId ?? "act-\(item.id)"
         let localWait = action == nil && item.agentKind == "claude"
@@ -1466,17 +1478,10 @@ struct OrbisBotDecisionDock: View {
                         .background(palette.warning.opacity(0.16), in: Capsule())
                 }
                 Spacer(minLength: 4)
-                Button {
-                    onOpenItem(item)
-                } label: {
-                    Text(L10n.tr("查看原会话"))
-                        .font(.orbisCaption(.medium))
-                        .foregroundStyle(palette.accent)
-                }
-                .buttonStyle(.plain)
             }
-
+            .allowsHitTesting(false)
             Text(promptText)
+                .allowsHitTesting(false)
                 .font(.orbisCaption())
                 .foregroundStyle(palette.secondary)
                 .lineLimit(3)
@@ -1515,7 +1520,10 @@ struct OrbisBotDecisionDock: View {
                 }
             }
         }
-        .modifier(DecisionDockContainerModifier(borderColor: palette.warning.opacity(0.45)))
+        .modifier(WorkbenchCard(title: item.title, identifier: "orbis-bot-decision-dock",
+                                open: canOpen ? { onOpenItem(item) } : nil))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder
@@ -1590,7 +1598,11 @@ struct OrbisBotDecisionDock: View {
                 }
             }
         }
-        .modifier(DecisionDockContainerModifier(borderColor: (isDraft ? palette.accent : palette.warning).opacity(0.45)))
+        .neuSurface(radius: OrbisRadius.card, padding: OrbisRadius.cardPadding + 4)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-decision-dock")
     }
 
     private func dockButton(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
@@ -1604,23 +1616,6 @@ struct OrbisBotDecisionDock: View {
         }
         .buttonStyle(.plain)
         .disabled(store.connection != .secured)
-    }
-}
-
-private struct DecisionDockContainerModifier: ViewModifier {
-    let borderColor: Color
-    func body(content: Content) -> some View {
-        content
-            .padding(12)
-            .neuSurface(inset: false, radius: 16, intensity: 0.5)
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 1)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("orbis-bot-decision-dock")
     }
 }
 
@@ -1997,9 +1992,10 @@ struct OrbisBotWorkspaceView: View {
     }
 
     private func openExternalSession(_ ext: BotDeskSessionUi) {
-        if let rt = store.runtimes.first(where: { $0.runtimeId == ext.runtimeId }) {
-            onOpenDirectRuntime(rt)
-        } else {
+        switch store.workbenchTarget(runtimeId: ext.runtimeId, sessionId: ext.sessionId) {
+        case .live(let runtime):
+            onOpenDirectRuntime(runtime)
+        case .saved:
             let synthetic = BotDispatchItemUi(
                 id: ext.runtimeId, title: ext.title, repoPath: ext.cwd, cwd: ext.cwd, branch: nil,
                 agentKind: ext.agentKind, sessionId: ext.sessionId, runtimeId: ext.runtimeId,
@@ -2007,6 +2003,8 @@ struct OrbisBotWorkspaceView: View {
                 origin: "watched"
             )
             onOpenWorkerItem(synthetic)
+        case nil:
+            return
         }
     }
 

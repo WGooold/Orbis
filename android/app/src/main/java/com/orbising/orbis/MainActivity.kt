@@ -550,15 +550,10 @@ internal fun RemoteApp(
         model.openSession(hostId, sessionId)
     }
     fun openBotWorkerItem(item: BotDispatchItemUi) {
-        cancelLaunchIntro()
-        allDownloadsOpen = false
-        val rid = item.runtimeId?.takeIf { it in state.runtimes }
-        if (rid != null) {
-            viewingBotWorkerOverlay = true
-            model.selectRuntime(rid)
-        } else if (!item.sessionId.isNullOrBlank() && state.hostId != null) {
-            viewingBotWorkerOverlay = true
-            model.openSession(state.hostId, item.sessionId)
+        when (val target = state.workbenchTarget(item.runtimeId, item.sessionId)) {
+            is WorkbenchTarget.Live -> openDirectRuntime(target.runtime)
+            is WorkbenchTarget.Saved -> openBotExternalSession(target.sessionId)
+            null -> return
         }
     }
     fun returnFromChatOverlay() {
