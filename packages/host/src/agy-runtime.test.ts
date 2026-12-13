@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { RuntimeEventSchema, type RuntimeEvent } from "@orbis/protocol";
-import { AcpUnconfirmedError, type AcpConnection, type JsonObject } from "./acp-client.js";
+import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { AgyRuntime } from "./agy-runtime.js";
 
@@ -88,6 +88,50 @@ describe("Antigravity ACP backend", () => {
         .rejects.toThrow("未提供新建前的模型或权限目录");
       await expect(runtime.activate({ type: "new", cwd: process.cwd() }, { configuration: { permissions: { sandbox: "readOnly" } } }))
         .rejects.toThrow("未提供新建前的模型或权限目录");
+    } finally { await runtime.stop(); }
+  });
+
+  // Regression: multi-byte Chinese/emoji tool titles under 160 UTF-16 chars can exceed 256 UTF-8 bytes
+  // and must be UTF-8 bounded without splitting surrogate pairs so ToolSummarySchema never throws.
+  it("clips multi-byte tool titles to valid UTF-8 ToolSummary identities during replay and live turns", async () => {
+    const { runtime, client, events, finish } = setup();
+    const chineseCommand = `grep -n "负责目录\\|行为准则\\|偏好与准则\\|共享交接包\\|节点任务\\|待确认\\|切换执行模型\\|查看说明\\|展开\\|收起\\|Bot 对话与工作台\\|多会话直连列表\\|暂无任务\\|近期结项记录" /Volumes/WD1TB/Orbis/orbis/localization/mobile.json | head -n 80`;
+    const emojiTitle = `${"a".repeat(159)}😀tail`;
+    const baseRequest = vi.mocked(client.request).getMockImplementation()!;
+    vi.mocked(client.request).mockImplementation(async (method, params) => {
+      if (method === "session/load") {
+        client.onNotification?.("session/update", { sessionId: "existing", update: { sessionUpdate: "tool_call", toolCallId: "t-zh", title: chineseCommand, status: "pending" } });
+        client.onNotification?.("session/update", { sessionId: "existing", update: { sessionUpdate: "tool_call_update", toolCallId: "t-zh", status: "completed" } });
+        client.onNotification?.("session/update", { sessionId: "existing", update: { sessionUpdate: "tool_call", toolCallId: "t-emoji", title: emojiTitle, status: "completed" } });
+        return {};
+      }
+      return baseRequest(method, params);
+    });
+    await runtime.start();
+    try {
+      expect(Buffer.byteLength(chineseCommand.slice(0, 160), "utf8")).toBeGreaterThan(256);
+      await expect(runtime.activate({ type: "resume", sessionId: "agy:existing" })).resolves.toEqual({ sessionId: "agy:existing", spawnMode: "headless" });
+      runtime.dispatchCommand("agy:existing", "read", { type: "session.sync", sessionId: "agy:existing", syncId: "mb", range: "preview" });
+      const snapshot = events.find(event => event.type === "session.snapshot");
+      expect(snapshot?.type).toBe("session.snapshot");
+      const names = (snapshot?.type === "session.snapshot" ? snapshot.entries : [])
+        .map(entry => record(record(entry.data.message).toolSummary).toolName)
+        .filter((name): name is string => typeof name === "string");
+      expect(names).toHaveLength(2);
+      for (const name of names) {
+        expect(Buffer.byteLength(name, "utf8")).toBeLessThanOrEqual(256);
+        expect(name.length).toBeLessThanOrEqual(160);
+        expect(Buffer.from(name, "utf8").toString("utf8")).toBe(name);
+      }
+      expect(names[0]).toContain("负责目录");
+      expect(names[1]).toBe("a".repeat(159));
+
+      // Also verify live turn tool_call updates with >256-byte CJK titles.
+      runtime.dispatchCommand("agy:existing", "send", { type: "user_message", text: "go" });
+      client.onNotification?.("session/update", { sessionId: "existing", update: { sessionUpdate: "tool_call", toolCallId: "live-zh", title: "中".repeat(120), status: "in_progress" } });
+      client.onNotification?.("session/update", { sessionId: "existing", update: { sessionUpdate: "tool_call_update", toolCallId: "live-zh", status: "completed" } });
+      finish({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: "turn.finished", outcome: "completed" })));
     } finally { await runtime.stop(); }
   });
 });
