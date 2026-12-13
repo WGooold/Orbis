@@ -375,9 +375,9 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.onNodeWithTag("orbis-bot-decision-dock").assertDoesNotExist()
             if (InstrumentationRegistry.getInstrumentation()
                     .targetContext.resources.configuration.smallestScreenWidthDp < 600) {
-                compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeRight() }
-                back.assertIsDisplayed()
                 compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeLeft() }
+                back.assertIsDisplayed()
+                compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeRight() }
                 entry.assertIsDisplayed()
             }
             entry.performClick()
@@ -677,7 +677,24 @@ class OrbisBotAndResourcesInstrumentedTest {
             // 1. Initially on Default Bot (single-page Bot chat), bottom tabs are hidden and drawer owns Bot switcher + active normal sessions + single 普通会话 entry
             compose.onNodeWithTag("home-tab-bot").assertDoesNotExist()
             compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
-            compose.onNodeWithTag("orbis-bot-drawer-btn").assertIsDisplayed().performClick()
+            // BOT-SWIPE-01: exercise the real nested drawer and pager, not just the page buttons.
+            val pages = compose.onNodeWithTag("orbis-bot-pages")
+            val drawer = compose.onNodeWithTag("orbis-bot-drawer")
+            val menu = compose.onNodeWithTag("orbis-bot-drawer-btn")
+            menu.assertIsDisplayed()
+            pages.performTouchInput { swipeRight(startX = centerX, endX = centerX + 32.dp.toPx()) }
+            drawer.assertIsNotDisplayed()
+            pages.performTouchInput { swipeLeft() }
+            compose.onNodeWithTag("orbis-bot-live-workbench").assertIsDisplayed()
+            drawer.assertIsNotDisplayed()
+            pages.performTouchInput { swipeRight() }
+            menu.assertIsDisplayed()
+            drawer.assertIsNotDisplayed()
+            pages.performTouchInput { swipeRight() }
+            compose.onNodeWithTag("orbis-bot-drawer-item-reviewer").assertIsDisplayed()
+            drawer.performTouchInput { swipeLeft() }
+            drawer.assertIsNotDisplayed()
+            menu.assertIsDisplayed().performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-drawer").assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-drawer-item-default").assertIsDisplayed()

@@ -60,8 +60,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -76,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.orbising.orbis.NeumorphDialog as AlertDialog
@@ -2535,6 +2540,7 @@ internal fun BotWorkspacePages(
     botId: String? = null,
     requestedWorkbench: Boolean?,
     onPageRequestConsumed: () -> Unit,
+    onOpenDrawer: (() -> Unit)? = null,
     workbench: @Composable (onReturn: () -> Unit) -> Unit,
     chat: @Composable (onOpen: () -> Unit) -> Unit,
 ) {
@@ -2561,9 +2567,40 @@ internal fun BotWorkspacePages(
     }
     val active = LocalPageActive.current
     BackHandler(enabled = active && pager.currentPage == 0) { navigate(1) }
+
+    // The pager claims horizontal drags before the surrounding drawer. Only hand off
+    // unused rightward motion from chat, never the swipe returning from the workbench.
+    val openDrawer by rememberUpdatedState(onOpenDrawer)
+    val threshold = with(LocalDensity.current) { 56.dp.toPx() }
+    val drawerSwipe = remember(pager, threshold) {
+        object : NestedScrollConnection {
+            private var distance = 0f
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput) return Offset.Zero
+                if (pager.settledPage != 1 || consumed.x != 0f || available.x < 0f) {
+                    distance = 0f
+                    return Offset.Zero
+                }
+                distance += available.x
+                return Offset(available.x, 0f)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val shouldOpen = distance >= threshold && pager.settledPage == 1
+                distance = 0f
+                if (!shouldOpen) return Velocity.Zero
+                openDrawer?.invoke()
+                return Velocity(available.x, 0f)
+            }
+        }
+    }
     HorizontalPager(
         state = pager, beyondViewportPageCount = 1, userScrollEnabled = phone,
-        modifier = Modifier.fillMaxSize().testTag("orbis-bot-pages"),
+        // Keep saved page IDs stable, but place the workbench to the right of Bot chat.
+        reverseLayout = true,
+        modifier = Modifier.fillMaxSize().testTag("orbis-bot-pages")
+            .then(if (active && phone && onOpenDrawer != null) Modifier.nestedScroll(drawerSwipe) else Modifier),
     ) { index ->
         val visible = pager.currentPage == index
         CompositionLocalProvider(LocalPageActive provides (active && visible)) {
@@ -2627,6 +2664,7 @@ internal fun OrbisBotWorkspaceScreen(
             botId = snap?.botId,
             requestedWorkbench = requestedWorkbench,
             onPageRequestConsumed = onPageRequestConsumed,
+            onOpenDrawer = if (showDrawerButton) onOpenDrawer else null,
             workbench = { onReturn ->
                 OrbisBotTheme {
                     OrbisBotLiveWorkbench(
