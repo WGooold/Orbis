@@ -604,7 +604,12 @@ export class AgyRuntime implements AgentBackend {
       case "user_message.cancel": {
         const index = session.queue.findIndex(item => item.id === command.messageId);
         const item = index < 0 ? undefined : session.queue.splice(index, 1)[0];
-        if (!item) { this.#result(session, commandId, "not_cancelable"); break; }
+        if (!item) {
+          if (session.deliveries.get(command.messageId)?.state === "delivered") {
+            this.#send(session, { type: "command.result", commandId, status: "already_delivered", ok: false });
+          } else this.#result(session, commandId, "not_cancelable");
+          break;
+        }
         const receipt = session.receipts.get(item.id);
         if (receipt) receipt.status = "cancelled";
         this.#delivery(session, item, "cancelled");
@@ -728,11 +733,17 @@ export class AgyRuntime implements AgentBackend {
             session.generation !== binding.generation) throw new AcpUnconfirmedError("AGY configuration changed");
         this.#verifySelection(session, binding.confirmed, binding.requested);
       }
+      if (client.connected === false) throw new Error("Antigravity CLI 已离线");
       turn.sent = true;
       // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
       const text = command.attachments?.length ? `${command.text}\n\nAttachments (local paths): ${JSON.stringify(command.attachments)}` : command.text;
       // Like DSH ACP, the response ends the whole turn, not just admission. A quiet tool can run for hours.
       const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 0);
+      if (queued) {
+        // The turn now owns this input on ACP. Publish its live bubble before retiring the queue row.
+        session.source.flushPending();
+        this.#delivery(session, queued, "delivered");
+      }
       if (binding) delete session.workerFirstPending;
       accepted?.(true);
       const result = record(await pending);
@@ -771,7 +782,14 @@ export class AgyRuntime implements AgentBackend {
     for (const id of turn.commands) this.#result(session, id, status, status === "failure" ? "Antigravity CLI 未完成回合" : undefined);
     const { persistedMessages } = turn;
     const confirmed = status === "success" || status === "cancelled" && (!!turn.assistant || persistedMessages.length > 0);
-    if (turn.queued) this.#delivery(session, turn.queued, confirmed ? "delivered" : status === "unconfirmed" ? "unconfirmed" : status === "cancelled" ? "cancelled" : "rejected");
+    const userPersisted = confirmed || persistedMessages.length > 0;
+    if (turn.queued) {
+      if (userPersisted) {
+        if (session.deliveries.get(turn.queued.id)?.state !== "delivered") this.#delivery(session, turn.queued, "delivered");
+      } else {
+        this.#delivery(session, turn.queued, status === "unconfirmed" ? "unconfirmed" : status === "cancelled" ? "cancelled" : "rejected");
+      }
+    }
     if (confirmed) this.#commit(session, turn.assistant);
     session.turn = undefined;
     const finished: RuntimeEvent = { type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,

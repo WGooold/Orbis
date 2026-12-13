@@ -357,6 +357,129 @@ it("serializes follow-ups and interrupt-send and does not replay on an unconfirm
   } finally { await runtime.stop(); }
 });
 
+// Regression: an AGY queued message must retire from the queue as soon as its session/prompt starts,
+// without waiting for the entire turn to finish, while keeping remaining queued items waiting.
+it("retires only the dispatched queued message while its prompt is still running, including across resync and replay", async () => {
+  const { client, runtime, events, finish } = setup();
+  const id = "agy:fresh";
+  const calls = () => vi.mocked(client.request).mock.calls.filter(([method]) => method === "session/prompt");
+  const states = (queueId: string) => events.flatMap(e => e.type === "message.queued" && e.queueId === queueId ? [e.state] : []);
+  const send = (messageId: string, delivery?: "followUp" | "steer", commandId = messageId) => runtime.dispatchCommand(id, commandId,
+    { type: "user_message", text: messageId, messageId, ...(delivery ? { delivery } : {}) });
+  const sync = () => {
+    const offset = events.length;
+    runtime.dispatchCommand(id, `read-${offset}`, { type: "session.sync", sessionId: id, syncId: `sync-${offset}`, range: "preview" });
+    const slice = events.slice(offset);
+    const snapshot = slice.find(e => e.type === "session.snapshot");
+    const delivery = slice.find(e => e.type === "delivery.snapshot");
+    if (!snapshot || !delivery) throw new Error("missing AGY snapshots");
+    return {
+      waiting: delivery.items.filter(item => item.state === "accepted").map(item => item.queueId),
+      live: snapshot.live?.messages.filter(row => row.message.role === "user").map(row => row.message.messageId) ?? [],
+      users: snapshot.entries.map(entry => entry.data.message as ChatMessage).filter(m => m.role === "user").map(m => m.messageId),
+    };
+  };
+  await runtime.start();
+  try {
+    await runtime.activate({ type: "new", cwd: process.cwd() });
+    send("busy");
+    send("A", "followUp");
+    send("B", "followUp");
+    expect(sync().waiting).toEqual(["A", "B"]);
+
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(calls()).toHaveLength(2));
+
+    expect(runtime.directoryEntries()[0]?.status).toBe("running");
+    expect(events.filter(e => e.type === "turn.finished")).toHaveLength(1);
+    expect(states("A")).toEqual(["accepted", "delivered"]);
+    expect(states("B")).toEqual(["accepted"]);
+    const deliveredIndex = events.findIndex(e => e.type === "message.queued" && e.queueId === "A" && e.state === "delivered");
+    expect(events.slice(0, deliveredIndex).some(e => e.type === "session.patch"
+      && e.live?.messages.some(row => row.message.messageId === "A"))).toBe(true);
+
+    send("A", "followUp", "replay-A");
+    expect(events).toContainEqual(expect.objectContaining({ type: "command.result", commandId: "replay-A", ok: true, status: "pending" }));
+    expect(states("A")).toEqual(["accepted", "delivered"]);
+
+    runtime.dispatchCommand(id, "cancel-A", { type: "user_message.cancel", messageId: "A" });
+    expect(events).toContainEqual(expect.objectContaining({ type: "command.result", commandId: "cancel-A", ok: false, status: "already_delivered" }));
+
+    runtime.announce(id);
+    expect(events.filter(e => e.type === "delivery.snapshot").at(-1)).toMatchObject({
+      complete: true, items: [expect.objectContaining({ queueId: "A", state: "delivered" }), expect.objectContaining({ queueId: "B", state: "accepted" })],
+    });
+    expect(sync()).toEqual({ waiting: ["B"], live: ["A"], users: ["busy"] });
+
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(calls()).toHaveLength(3));
+    expect(states("A")).toEqual(["accepted", "delivered"]);
+    expect(states("B")).toEqual(["accepted", "delivered"]);
+    expect(sync()).toEqual({ waiting: [], live: ["B"], users: ["busy", "A"] });
+
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(runtime.directoryEntries()[0]?.status).toBe("idle"));
+    expect(sync()).toEqual({ waiting: [], live: [], users: ["busy", "A", "B"] });
+    expect(states("A")).toEqual(["accepted", "delivered"]);
+    expect(states("B")).toEqual(["accepted", "delivered"]);
+  } finally { await runtime.stop(); }
+});
+
+// Regression: a dispatched queued turn rolls back delivery if cancelled/failed before persistence,
+// stays delivered once its user message is persisted mid-turn, and never marks delivered if blocked at the fence.
+it("handles queued rollback, mid-turn persistence, and pre-send fence refusal accurately", async () => {
+  const { client, runtime, events, finish, fail } = setup();
+  const id = "agy:fresh";
+  const calls = () => vi.mocked(client.request).mock.calls.filter(([method]) => method === "session/prompt");
+  const states = (queueId: string) => events.flatMap(e => e.type === "message.queued" && e.queueId === queueId ? [e.state] : []);
+  const send = (messageId: string, delivery?: "followUp" | "steer") => runtime.dispatchCommand(id, messageId,
+    { type: "user_message", text: messageId, messageId, ...(delivery ? { delivery } : {}) });
+  await runtime.start();
+  try {
+    await runtime.activate({ type: "new", cwd: process.cwd() });
+    // 1) Steer dispatches -> retires immediately -> cancelled without output rolls back to cancelled.
+    send("first");
+    send("aborted-early", "steer");
+    finish({ stopReason: "cancelled" });
+    await vi.waitFor(() => expect(calls()).toHaveLength(2));
+    expect(states("aborted-early")).toEqual(["accepted", "delivered"]);
+    finish({ stopReason: "cancelled" });
+    await vi.waitFor(() => expect(runtime.directoryEntries()[0]?.status).toBe("idle"));
+    expect(states("aborted-early")).toEqual(["accepted", "delivered", "cancelled"]);
+
+    // 2) Queued prompt that already committed a completed tool (and thus persisted its user message) stays delivered on failure.
+    send("second");
+    send("persisted-fail", "followUp");
+    finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(calls()).toHaveLength(4));
+    expect(states("persisted-fail")).toEqual(["accepted", "delivered"]);
+    client.onNotification?.("session/update", { sessionId: "fresh", update: { sessionUpdate: "tool_call", toolCallId: "t-p", title: "Read", status: "in_progress" } });
+    client.onNotification?.("session/update", { sessionId: "fresh", update: { sessionUpdate: "tool_call_update", toolCallId: "t-p", status: "completed" } });
+    fail(new Error("late failure"));
+    await vi.waitFor(() => expect(runtime.directoryEntries()[0]?.status).toBe("idle"));
+    expect(states("persisted-fail")).toEqual(["accepted", "delivered"]);
+  } finally { await runtime.stop(); }
+
+  // 3) Pre-send fence refusal must never emit delivered.
+  const fenced = setup();
+  const fencedEvents: RuntimeEvent[] = [];
+  const fencedRuntime = new AgyRuntime(async () => fenced.client, "local", async (_sessionId, msgId) => msgId !== "blocked");
+  fencedRuntime.setEventSink(event => { RuntimeEventSchema.parse(event); fencedEvents.push(event); });
+  await fencedRuntime.start();
+  try {
+    await fencedRuntime.activate({ type: "new", cwd: process.cwd() });
+    const fencedCalls = () => vi.mocked(fenced.client.request).mock.calls.filter(([method]) => method === "session/prompt");
+    fencedRuntime.dispatchCommand(id, "seed", { type: "user_message", text: "seed", messageId: "seed" });
+    await vi.waitFor(() => expect(fencedCalls()).toHaveLength(1));
+    fencedRuntime.dispatchCommand(id, "blocked", { type: "user_message", text: "blocked", messageId: "blocked", delivery: "followUp" });
+    fenced.finish({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(fencedRuntime.directoryEntries()[0]?.status).toBe("idle"));
+    const blockedStates = fencedEvents.flatMap(e => e.type === "message.queued" && e.queueId === "blocked" ? [e.state] : []);
+    expect(blockedStates).toEqual(["accepted", "unconfirmed"]);
+    expect(fencedCalls()).toHaveLength(1);
+  } finally { await fencedRuntime.stop(); }
+});
+
 it("confirms an advertised model, scopes close to the attachment and retains history identity", async () => {
   const { client, runtime, events } = setup();
   await runtime.start();
