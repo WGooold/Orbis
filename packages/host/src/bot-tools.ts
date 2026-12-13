@@ -49,6 +49,7 @@ export interface BotForemanToolCallbacks {
     inheritCwd?: string;
   }): Promise<unknown>;
   sendToWorker(args: {
+    stage: TaskScope;
     itemId: string;
     message: string;
     attachments?: string[];
@@ -149,6 +150,10 @@ function makeTool<TArgs>(
     },
   };
 }
+
+const TaskStage = Type.Union([Type.Literal("research"), Type.Literal("branch"), Type.Literal("implement")], {
+  description: "结合上下文、用户限制与本节点实际任务：research 仅调查/审查；branch 实施但只留分支；implement 完成实施（可先调研）。局部保护不等于只读。这不是授权。",
+});
 
 const AgentKindUnion = Type.Union([
   Type.Literal("claude"),
@@ -304,9 +309,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       "派发编码工人任务",
       "在隔离工作树（或指定 inheritCwd 原工作树换将）拉起编码工人，支持 afterIds 跨引擎串联与 attachments 截图附件透传。凡新任务依赖已有任务的成果，即使上游已完成，也必须通过 afterIds 关联，系统会自动传递上游交卷摘要，无需手动转述。",
       Type.Object({
-        stage: Type.Union([Type.Literal("research"), Type.Literal("branch"), Type.Literal("implement")], {
-          description: "结合上下文、用户限制与本节点实际任务：research 仅调查/审查；branch 实施但只留分支；implement 完成实施（可先调研）。局部保护不等于只读。这不是授权。",
-        }),
+        stage: TaskStage,
         title: Type.String({ minLength: 1 }),
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；若当前项目 Bot 已绑定管辖目录可传目录名或省略" })),
         prompt: Type.String({ minLength: 1 }),
@@ -331,14 +334,15 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "send_to_worker",
       "向工人发送纠偏或返工指令",
-      "向在途工人发送纠偏指令，或对已完工派单任务原位重开进入下一轮返工（round + 1）。",
+      "向实施工人发送纠偏或返工指令（round + 1）。不能切换沙箱；仅核查、复审请用 dispatch_worker 新建只读会话。",
       Type.Object({
+        stage: TaskStage,
         itemId: Type.String({ minLength: 1 }),
         message: Type.String({ minLength: 1 }),
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         rework: Type.Optional(Type.Boolean()),
       }),
-      (args: { itemId: string; message: string; attachments?: string[]; rework?: boolean }) => cb.sendToWorker(args),
+      (args: { stage: TaskScope; itemId: string; message: string; attachments?: string[]; rework?: boolean }) => cb.sendToWorker(args),
     ),
     makeTool(
       "stop_worker",

@@ -417,6 +417,12 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     expect(attached.status).toBe("applied");
     expect(attached.snapshot.collabGroups![0]!.nodes).toHaveLength(2);
 
+    const unsafe = await manager.handleControl({ action: "start_collab_group", groupId: "cg-mgr-draft" });
+    expect(unsafe.status).toBe("error");
+    expect(unsafe.snapshot.collabGroups![0]!.status).toBe("draft");
+    const switched = await manager.handleControl({ action: "set_collab_node_agent", groupId: "cg-mgr-draft",
+      nodeId: attached.snapshot.collabGroups![0]!.nodes[1]!.nodeId, agentKind: "codex" });
+    expect(switched.status).toBe("applied");
     const started = await manager.handleControl({
       action: "start_collab_group",
       groupId: "cg-mgr-draft",
@@ -520,7 +526,7 @@ describe("ADR-0107 & ADR-0110 orthogonal multi-agent collaboration engine (bot-c
     const upgradedGroup = upgraded.snapshot.collabGroups!.find((g) => g.title === "修复首页闪烁")!;
     expect(upgradedGroup).toBeDefined();
     expect(upgradedGroup.nodes[0]!.status).toBe("completed");
-    expect(upgradedGroup.nodes[1]!.agentKind).toBe("claude");
+    expect(upgradedGroup.nodes[1]!.agentKind).toBe("codex");
     expect(upgradedGroup.nodes[1]!.status).toBe("running");
     expect(launchedRevCwd).toBe(stateDir);
     manager.dispose();

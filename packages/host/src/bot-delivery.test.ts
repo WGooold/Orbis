@@ -1051,10 +1051,12 @@ it("reports integration conflicts, refuses cleanup, and can retry from chat with
 });
 
 
-it("does not accept a guessed, ambiguous or mismatched reference", () => {
+it("defers natural-language disambiguation to the model but rejects missing and mismatched IDs", () => {
   const items = [{ id: "item-12345678", title: "标题" }, { id: "item-98765432", title: "颜色" }];
   const attempt = { action: "resume", id: items[0]!.id };
-  for (const phrase of ["之前那个收尾吧", "标题和颜色都合入", "处理 item-98765432", "处理 item-ffffffff"]) {
+  expect(parseTaskIntent({ action: "unclear" }, "之前那个收尾吧", items)).toEqual({ action: "unclear" });
+  expect(parseTaskIntent(attempt, "Finish the heading, not 颜色", items)).toEqual(attempt);
+  for (const phrase of ["处理 item-98765432", "处理 item-ffffffff"]) {
     expect(parseTaskIntent(attempt, phrase, items)).toEqual({ action: "unresolved" });
   }
   expect(parseTaskIntent(attempt, "把标题那件事收个尾", items)).toEqual(attempt);
@@ -1089,6 +1091,143 @@ it("does not remove an unverified group's working trees even through old force c
   }
   expect(await readFile(join(other, "mine"), "utf8")).toBe("keep");
   expect((await f.manager.read()).settledRecords).toEqual([]);
+});
+
+it("resolves a translation among multiple manual handoffs without selecting a quoted title", async () => {
+  const f = await fixture("manual");
+  const a = await f.dispatch("修复文件上传");
+  const b = await f.dispatch("修改列表颜色");
+  await full(f);
+  const grants = async () => Object.keys(JSON.parse(await readFile(join(f.state, "orbis-bot.json"), "utf8")).deliveries);
+  interpret(f.manager, { action: "unclear" });
+  await f.manager.open({ prompt: "Finish that one" });
+  expect(await grants()).toEqual([]);
+  interpret(f.manager, { action: "resume", id: a.id });
+  await f.manager.open({ prompt: "Finish the upload fix, not ‘修改列表颜色’." });
+  expect(await grants()).toEqual([a.id]);
+  expect(vi.mocked(f.manager.coreEngine.reviewJson).mock.lastCall?.[1]).toMatchObject({
+    tasks: [{ id: b.id }, { id: a.id }], chat: expect.any(Array),
+  });
+});
+
+it.each(["owner", "stage"])("refuses an in-place read-only follow-up narrowed by %s without touching the writer", async source => {
+  const f = await fixture("manual");
+  const writer = await manualItem(f);
+  expect(f.launches[0]?.configuration?.permissions?.sandbox).toBe("dangerFullAccess");
+  const send = vi.spyOn(f.cb, "sendPrompt");
+  const state = async () => JSON.parse(await readFile(join(f.state, "bot/internal-state.json"), "utf8")).itemMeta[writer.id];
+  const before = await state();
+  expect(before.handoff).toBeDefined();
+  interpret(f.manager, goal(source === "owner" ? "research" : "implement"));
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", {
+    stage: source === "owner" ? "implement" : "research", itemId: writer.id, message: "复查", rework: true,
+  })]), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: source === "owner" ? "Review only, no edits." : "先找人只读检查，再修复。" });
+  expect(send).not.toHaveBeenCalled();
+  expect(f.launches).toHaveLength(1);
+  expect(await state()).toEqual(before);
+  interpret(f.manager, goal("research"));
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+    stage: "research", title: "复查", prompt: "复查", inheritCwd: writer.cwd,
+  })]), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: "用独立只读会话复查" });
+  expect(f.launches[1]).toMatchObject({ target: { type: "new", cwd: writer.cwd }, configuration: { permissions: { sandbox: "readOnly" } } });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[0].runtimeId).not.toBe(writer.runtimeId);
+});
+
+it("never falls back to a prompt-only reviewer or a native agent without a read-only sandbox", async () => {
+  const f = await fixture("full");
+  f.cb.availableAgents = () => ["claude", "codex"];
+  interpret(f.manager, goal("research"));
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", {
+    stage: "implement", agentKind: "claude", title: "audit", prompt: "check",
+  })]), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: "Claude 请只读审查" });
+  f.cb.availableAgents = () => ["claude"];
+  await f.dispatch("复查", [], "复查", "research");
+  f.cb.availableAgents = () => ["claude", "codex"];
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("orchestrate_collaboration", {
+    title: "写审", mode: "review_loop", nodes: [
+      { nodeId: "a", title: "实现", role: "implementer", agentKind: "codex", prompt: "实现" },
+      { nodeId: "b", title: "审查", role: "reviewer", agentKind: "claude", dependsOn: ["a"], prompt: "核对" },
+    ],
+  })]), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: "安排写审" });
+  expect(f.launches).toEqual([]);
+  expect((await f.manager.read()).items).toEqual([]);
+});
+
+it.each(["manual", "full"] as const)("routes an ordinary %s clarification to the owner when semantic review fails", async mode => {
+  const f = await fixture(mode);
+  const i = await f.dispatch();
+  const turn = { runtimeId: i.runtimeId!, turnId: "question" };
+  await f.manager.observeRuntimeUpdate({ ...turn, status: "running", turnStarted: true });
+  if (mode === "manual") interpret(f.manager, { kind: "detail", choice: "bad" });
+  else vi.mocked(f.manager.coreEngine.reviewJson).mockRejectedValueOnce(new Error("offline"));
+  const send = vi.spyOn(f.cb, "sendPrompt");
+  f.cb.respondApproval = vi.fn(async () => ({ ok: true }));
+  const question = "标题用哪一种对齐方式？";
+  const asked = await f.manager.handleLoopbackRpc({ action: "worker-ask",
+    flags: { item: i.id, token: f.token(i), question, options: "左对齐|右对齐" } });
+  expect(asked.ok).toBe(true);
+  f.statuses.set(i.runtimeId!, "idle");
+  await f.manager.observeRuntimeUpdate({ ...turn, status: "idle", turnCompleted: true });
+  const item = (await f.manager.read()).items[0]!;
+  expect(item).toMatchObject({ status: "needs_you", pendingAction: { kind: "select", prompt: question } });
+  const action = { itemId: item.id, actionRequestId: item.pendingAction!.requestId, decision: "select" as const, optionId: "右对齐" };
+  f.faux.setResponses([fauxAssistantMessage([fauxToolCall("resolve_approval", action)]), fauxAssistantMessage("ok")]);
+  await f.manager.open({ prompt: "有哪些问题？" });
+  expect((await f.manager.respondPendingAction({ ...action, optionId: "未知选项" })).status).not.toBe("applied");
+  expect(send).not.toHaveBeenCalled();
+  expect((await f.manager.respondPendingAction(action)).status).toBe("applied");
+  expect(send).toHaveBeenCalledOnce();
+  expect(send.mock.calls[0]?.[0]).toMatchObject({ runtimeId: i.runtimeId, expectedCwd: i.cwd });
+  if (mode === "full") expect(send.mock.calls[0]?.[0].text).toContain("第 2 项");
+  expect(f.cb.respondApproval).not.toHaveBeenCalled();
+  expect((await f.manager.respondPendingAction(action)).status).toBe("already_resolved");
+});
+
+it.each(["chat", "stop", "mid-start-chat", "mid-start-stop"])("waits for owner intent before sending a manual successor: %s", async kind => {
+  const f = await fixture("manual");
+  const first = await f.dispatch("first");
+  await f.dispatch("next", [first.id]);
+  const queued = async () => JSON.parse(await readFile(join(f.state, "bot/internal-state.json"), "utf8")).queuedDispatches;
+  const id = (await queued())[0].id;
+  const send = vi.spyOn(f.cb, "sendPrompt");
+  let resolveIntent!: (value: unknown) => void;
+  let started!: () => void;
+  const entered = new Promise<void>(resolve => { started = resolve; });
+  vi.mocked(f.manager.coreEngine.reviewJson).mockImplementationOnce(() => new Promise(resolve => { resolveIntent = resolve; started(); }));
+  const stop = kind.endsWith("stop");
+  const owner = stop ? "撤回第二个任务" : "What time is it?";
+  f.faux.setResponses([fauxAssistantMessage("ok")]);
+  let pending!: ReturnType<BotManager["promptFromOwner"]>;
+  const mid = kind.startsWith("mid");
+  if (mid) {
+    const activate = f.cb.activateSession;
+    f.cb.activateSession = async request => {
+      const created = await activate(request);
+      pending = f.manager.promptFromOwner(owner, owner);
+      await entered;
+      request.requireCurrent?.();
+      return created;
+    };
+  } else {
+    pending = f.manager.promptFromOwner(owner, owner);
+    await entered;
+  }
+  const done = f.done(first);
+  await entered;
+  await vi.waitFor(async () => expect((await f.manager.read()).items.find(i => i.id === first.id)?.status).toBe("completed"));
+  expect(send).not.toHaveBeenCalled();
+  expect(f.launches).toHaveLength(mid ? 2 : 1);
+  expect((await queued())[0]?.id).toBe(id);
+  resolveIntent(stop ? { action: "stop", targets: [id] } : { action: "chat" });
+  await Promise.all([pending, done]);
+  expect(send).toHaveBeenCalledTimes(stop ? 0 : 1);
+  expect((await f.manager.read()).items.find(i => i.id === id)?.status).toBe(stop ? "failed" : "running");
+  expect(await queued()).toEqual([]);
 });
 
 it("does not relay a worker's merge question to the owner's approval dock", async () => {

@@ -862,14 +862,26 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     expect(memAfterRetire).not.toContain("alpha-flag");
     expect(memAfterRetire).toContain("beta-flag");
 
-    // Revoke beta-flag -> creates 14-day tombstone; if bot tries to re-add beta-flag without user mentioning it, re-add guard strips it!
+    // Neither a quoted fact nor a background prompt lifts the 14-day tombstone.
     await manager.handleControl({ action: "revoke_memory", memoryEntry: "beta-flag" });
     expect((await manager.read()).memory).not.toContain("beta-flag");
 
-    await writeFile(join(manager.homeDir, "MEMORY.md"), `${(await manager.read()).memory}- 规则5：废弃的旧实验标记 beta-flag\n`, "utf8");
+    const fact = "规则5：废弃的旧实验标记 beta-flag";
+    const restored = `${(await manager.read()).memory}- ${fact}\n`;
+    await writeFile(join(manager.homeDir, "MEMORY.md"), restored, "utf8");
     faux.setResponses([fauxAssistantMessage([fauxText("好的，已检查状态。")])]);
-    await manager.open({ prompt: "普通状态问询" });
+    await manager.open({ prompt: `别再写回「${fact}」` });
     expect((await manager.read()).memory).not.toContain("beta-flag");
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("memory_update", { target: "memory", entry: fact })]),
+      fauxAssistantMessage([fauxText("已检查。")]),
+    ]);
+    await manager.promptFromBackground(fact);
+    expect((await manager.read()).memory).not.toContain("beta-flag");
+    expect((await manager.configure({ memory: restored }, { actor: "bot" })).status).toBe("error");
+    expect((await manager.configure({ memory: restored }, { actor: "owner" })).status).toBe("applied");
+    await manager.drainPendingNotices();
+    expect((await manager.read()).memory).toContain("beta-flag");
 
     // 4. An explicit reminder does not wake the model or copy shell output.
     const flagFile = join(root, "ready.flag");

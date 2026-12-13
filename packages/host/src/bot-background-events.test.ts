@@ -37,7 +37,7 @@ async function tick(manager: BotManager, ms: number) {
   await manager.observeRuntimeUpdate({ runtimeId: "test:barrier" });
 }
 
-async function fixture(timeout = 1500, id = "alpha", twoSessions = false) {
+async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withContract = false) {
   const root = await mkdtemp(join(tmpdir(), "bot-routing-"));
   roots.push(root);
   const ledgerPath = join(root, "ledger.json");
@@ -49,7 +49,8 @@ async function fixture(timeout = 1500, id = "alpha", twoSessions = false) {
   if (twoSessions) items.push({ ...item, id: "item-B", sessionId: "other", runtimeId: "codex:other" });
   await writeFile(ledgerPath, JSON.stringify({ version: 2, enabled: true, allowApprovalDelegation: true,
     runtimeId: botRuntimeId(id), sessionId: botRuntimeId(id), items }));
-  await writeFile(internalStatePath, JSON.stringify({ version: 2, itemMeta: { "item-A": { workerToken: `secret-${id}` } },
+  await writeFile(internalStatePath, JSON.stringify({ version: 2, itemMeta: { "item-A": { workerToken: `secret-${id}`,
+    ...(withContract ? { contract: { turn: "486594bd-0f65-4405-a816-81d844763727", requirement: "修复标题", scope: "implement", risk: "routine" } } : {}) } },
     pendingNotices: [{ kind: "settled", itemId: item.id, text: "legacy-internal-prompt", createdAt: 10 }] }));
   const faux = fauxProvider({ provider: "faux-orbis", models: [{ id: "mock", name: "Mock" }] });
   const models = createModels();
@@ -385,7 +386,7 @@ describe("worker edge debounce", () => {
 
   // A worker can call the CLI as soon as the Host hands off the prompt, before sendPrompt returns.
   it("publishes the follow-up credential before handoff and keeps the first valid result", async () => {
-    const f = await fixture();
+    const f = await fixture(1500, "alpha", false, true);
     let stored = false;
     let early!: ReturnType<BotManager["handleLoopbackRpc"]>;
     f.callbacks.sendPrompt = async ({ text }) => {
@@ -395,9 +396,9 @@ describe("worker edge debounce", () => {
       await new Promise(resolve => setImmediate(resolve));
       return true;
     };
-    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
-    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("已送达")]);
-    await f.manager.open({ prompt: "继续检查" });
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "implement", risk: "routine" });
+    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { stage: "implement", itemId: "item-A", message: "继续修复", rework: true })]), fauxAssistantMessage("已送达")]);
+    await f.manager.open({ prompt: "继续修复" });
     expect(stored).toBe(true);
     expect((await early).ok).toBe(true);
     expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(false);
@@ -407,11 +408,11 @@ describe("worker edge debounce", () => {
 
   // An unsent follow-up did not transfer ownership of this round.
   it("does not revoke the current receipt when a follow-up cannot be sent", async () => {
-    const f = await fixture();
+    const f = await fixture(1500, "alpha", false, true);
     f.send.mockResolvedValue(false);
-    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "research", risk: "routine" });
-    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { itemId: "item-A", message: "继续检查", rework: true })]), fauxAssistantMessage("未送达")]);
-    await f.manager.open({ prompt: "继续检查" });
+    vi.spyOn(f.manager.coreEngine, "reviewJson").mockResolvedValueOnce({ action: "task", scope: "implement", risk: "routine" });
+    f.faux.setResponses([fauxAssistantMessage([fauxToolCall("send_to_worker", { stage: "implement", itemId: "item-A", message: "继续修复", rework: true })]), fauxAssistantMessage("未送达")]);
+    await f.manager.open({ prompt: "继续修复" });
     expect(f.send).toHaveBeenCalledOnce();
     expect(JSON.parse(await readFile(f.internalStatePath, "utf8")).itemMeta["item-A"].workerToken === f.done.flags.token).toBe(true);
     expect((await f.manager.handleLoopbackRpc(f.done)).ok).toBe(true);

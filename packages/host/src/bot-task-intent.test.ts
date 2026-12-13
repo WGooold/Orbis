@@ -8,7 +8,10 @@ const tasks = [{ id: "item-12345678", title: "Alpha" }, { id: "cg-abcdef01", tit
 it("limits semantic references to exact live identities without treating an ID as an instruction", () => {
   const resume = { action: "resume", id: tasks[0]!.id };
   expect(parseTaskIntent(resume, "reprends Alpha", tasks)).toEqual(resume);
-  expect(parseTaskIntent(resume, "reprends Alpha", [...tasks, { ...tasks[2]!, title: "Alpha" }]).action).toBe("unresolved");
+  expect(parseTaskIntent(resume, "reprends le premier, pas Beta", tasks)).toEqual(resume);
+  expect(parseTaskIntent(resume, "继续上一条", [...tasks, { ...tasks[0]! }]).action).toBe("unresolved");
+  expect(parseTaskIntent(resume, "继续 item-12345678 而不是 cg-abcdef01", tasks)).toEqual(resume);
+  expect(parseTaskIntent(resume, "继续上一条", tasks.slice(1)).action).toBe("unresolved");
   expect(parseTaskIntent({ ...resume, id: tasks[2]!.id }, "Gamma", tasks).action).toBe("unresolved");
   expect(parseTaskIntent({ action: "chat" }, "Did you mean ‘merge item-12345678’?", tasks)).toEqual({ action: "chat" });
   const stop = { action: "stop", targets: ["cg-abcdef01", "item-12121212"] };
@@ -16,6 +19,9 @@ it("limits semantic references to exact live identities without treating an ID a
   expect(parseTaskIntent(stop, message, tasks)).toEqual(stop);
   const scoped = { action: "stop", targets: ["cg-abcdef01"] };
   expect(parseTaskIntent(scoped, "Stop cg-abcdef01, not item-12121212", tasks)).toEqual(scoped);
+  expect(parseTaskIntent(scoped, "Stop the second one, not Alpha", tasks)).toEqual(scoped);
+  expect(parseTaskIntent(stop, "后两项暂停", tasks)).toEqual(stop);
+  expect(parseTaskIntent(stop, "后两项暂停", tasks.slice(0, 2)).action).toBe("unclear");
   expect(parseTaskIntent({ ...stop, targets: "all" }, message, tasks).action).toBe("unclear");
   expect(parseTaskIntent({ ...stop, targets: ["item-12345678"] }, message, tasks).action).toBe("unclear");
 });
@@ -25,6 +31,7 @@ it("never accepts capabilities or legacy free text in place of a contract", () =
   expect(validContract(goal)).toBe(true);
   expect(validContract({ requirement: goal.requirement })).toBe(false);
   expect(validContract({ ...goal, mode: "full" })).toBe(false);
+  expect(() => limitStage(goal, "invalid" as never)).toThrow("阶段");
   expect(limitStage(goal, "implement")).toEqual(goal);
   expect(limitStage(goal, "research")).toEqual({ ...goal, scope: "research" });
   expect(limitStage({ ...goal, scope: "research" }, "implement").scope).toBe("research");

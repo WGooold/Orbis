@@ -177,21 +177,6 @@ export function similarityScore(aNorm: string, bNorm: string): number {
   return union === 0 ? 0 : intersection / union;
 }
 
-export function ownerMentionedFact(ownerPrompt: string, factNorm: string): boolean {
-  if (!ownerPrompt.trim() || !factNorm) return false;
-  const promptNorm = normalizeMemoryFact(ownerPrompt);
-  if (!promptNorm) return false;
-  if (promptNorm.includes(factNorm)) return true;
-  const factGrams = extractGrams(factNorm);
-  if (factGrams.size === 0) return false;
-  const promptGrams = extractGrams(promptNorm);
-  let matched = 0;
-  for (const g of factGrams) {
-    if (promptGrams.has(g)) matched += 1;
-  }
-  return matched / factGrams.size >= 0.5;
-}
-
 export function recordForgottenDiff(
   prevMemory: string,
   nextMemory: string,
@@ -222,7 +207,6 @@ export function recordForgottenDiff(
 export function applyReaddGuard(params: {
   memory: string;
   forgotten: readonly ForgottenMemoryEntry[];
-  lastOwnerPrompt?: string;
   now?: number;
 }): {
   cleanedMemory: string;
@@ -239,7 +223,6 @@ export function applyReaddGuard(params: {
   const lines = splitContentLines(params.memory);
   const kept: string[] = [];
   const strippedLines: string[] = [];
-  const pardonedNorms = new Set<string>();
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -248,30 +231,22 @@ export function applyReaddGuard(params: {
       continue;
     }
     const norm = normalizeMemoryFact(trimmed);
-    const matches = norm.length >= 2
-      ? activeForgotten.filter((f) => similarityScore(norm, f.norm) >= 0.8)
-      : [];
-    if (matches.length === 0) {
+    // Similarity is only a duplicate check, never evidence of permission.
+    if (norm.length >= 2 && activeForgotten.some(f => similarityScore(norm, f.norm) >= 0.8)) {
+      strippedLines.push(line);
+    } else {
       kept.push(line);
-      continue;
     }
-    if (params.lastOwnerPrompt && ownerMentionedFact(params.lastOwnerPrompt, norm)) {
-      kept.push(line);
-      for (const m of matches) pardonedNorms.add(m.norm);
-      continue;
-    }
-    strippedLines.push(line);
   }
 
-  const nextForgotten = activeForgotten.filter((f) => !pardonedNorms.has(f.norm));
   if (strippedLines.length === 0) {
-    return { cleanedMemory: params.memory, strippedLines: [], nextForgotten };
+    return { cleanedMemory: params.memory, strippedLines: [], nextForgotten: activeForgotten };
   }
   const joined = kept.join("\n").trimEnd();
   return {
     cleanedMemory: joined ? `${joined}\n` : "",
     strippedLines,
-    nextForgotten,
+    nextForgotten: activeForgotten,
   };
 }
 

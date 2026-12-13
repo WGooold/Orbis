@@ -727,8 +727,6 @@ export class BotForemanBackend {
     this.#publishMetadata(session);
     this.#options.onBotStateChanged?.(session.botId);
 
-    session.manager.recordOwnerPrompt(command.text);
-
     let receiptStatus: Receipt["status"] = "success";
     try {
       const { images, nonImagePaths } = await loadImageAttachments(command.attachments);
