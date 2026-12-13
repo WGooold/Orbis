@@ -530,47 +530,25 @@ internal fun OrbisBotTopBar(
                 scrolledContainerColor = Color.Transparent,
             ),
             navigationIcon = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (showDrawerButton && onOpenDrawer != null) {
-                        Box(modifier = Modifier.padding(start = 6.dp)) {
-                            NeumorphIconButton(
-                                onClick = onOpenDrawer,
-                                icon = OrbisSymbols.Menu,
-                                contentDescription = L10n.tr("打开菜单"),
-                                size = 40.dp,
-                                modifier = Modifier.testTag("orbis-bot-drawer-btn"),
-                            )
-                            if (drawerWarningBadge || drawerActiveBadge) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(top = 6.dp, end = 6.dp)
-                                        .size(9.dp)
-                                        .background(if (drawerWarningBadge) palette.warning else palette.accent, CircleShape)
-                                        .border(1.5.dp, palette.material.base, CircleShape),
-                                )
-                            }
-                        }
-                    }
-                    val hint = when {
-                        personal -> L10n.tr("工作台 {0} 项待确认", count)
-                        count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
-                        else -> L10n.tr("打开工作台")
-                    }
-                    val color = if (personal) palette.warning else palette.accent
-                    Box(
-                        Modifier.size(RemoteUi.TouchTarget).testTag("orbis-bot-workbench-entry")
-                            .clickable(role = Role.Button, onClick = onOpenWorkbench),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(OrbisSymbols.AccountTree, contentDescription = hint, tint = color, modifier = Modifier.size(22.dp))
-                        if (count > 0) Text(
-                            if (count > 99) "99+" else count.toString(),
-                            modifier = Modifier.align(Alignment.TopEnd).clearAndSetSemantics {}
-                                .background(palette.material.lift, CircleShape).padding(horizontal = 5.dp),
-                            color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
-                            maxLines = 1,
+                if (showDrawerButton && onOpenDrawer != null) {
+                    Box(modifier = Modifier.padding(start = 6.dp)) {
+                        NeumorphIconButton(
+                            onClick = onOpenDrawer,
+                            icon = OrbisSymbols.Menu,
+                            contentDescription = L10n.tr("打开菜单"),
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-drawer-btn"),
                         )
+                        if (drawerWarningBadge || drawerActiveBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 6.dp, end = 6.dp)
+                                    .size(9.dp)
+                                    .background(if (drawerWarningBadge) palette.warning else palette.accent, CircleShape)
+                                    .border(1.5.dp, palette.material.base, CircleShape),
+                            )
+                        }
                     }
                 }
             },
@@ -715,6 +693,26 @@ internal fun OrbisBotTopBar(
                         size = 40.dp,
                         modifier = Modifier.testTag("orbis-bot-settings"),
                     )
+                    val hint = when {
+                        personal -> L10n.tr("工作台 {0} 项待确认", count)
+                        count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
+                        else -> L10n.tr("打开工作台")
+                    }
+                    val color = if (personal) palette.warning else palette.accent
+                    Box(
+                        Modifier.size(RemoteUi.TouchTarget).testTag("orbis-bot-workbench-entry")
+                            .clickable(role = Role.Button, onClick = onOpenWorkbench),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(OrbisSymbols.AccountTree, contentDescription = hint, tint = color, modifier = Modifier.size(22.dp))
+                        if (count > 0) Text(
+                            if (count > 99) "99+" else count.toString(),
+                            modifier = Modifier.align(Alignment.TopEnd).clearAndSetSemantics {}
+                                .background(palette.material.lift, CircleShape).padding(horizontal = 5.dp),
+                            color = color, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
                 }
             },
         )

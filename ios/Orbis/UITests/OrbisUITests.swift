@@ -295,6 +295,12 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(entry.isHittable)
             XCTAssertGreaterThanOrEqual(entry.frame.height, 44)
             XCTAssertFalse(backToChat.exists)
+            // BOT-TOOLBAR-01：工作台与设置同排，独立点击区域在设置右侧。
+            let settingsBtn = app.buttons["orbis-bot-settings"]
+            XCTAssertTrue(settingsBtn.isHittable)
+            XCTAssertGreaterThanOrEqual(entry.frame.minX, settingsBtn.frame.maxX)
+            XCTAssertEqual(entry.frame.midY, settingsBtn.frame.midY, accuracy: 1)
+            capture("orbis-bot-toolbar-\(suffix)", app: app)
             let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
             if UIDevice.current.userInterfaceIdiom == .phone {
                 // BOT-SWIPE-01: 同一右滑从工作台只回聊天，从聊天才打开 Bot 切换菜单。
@@ -364,7 +370,6 @@ final class OrbisUITests: XCTestCase {
             backToBot.tap()
             XCTAssertTrue(drawerBtn.waitForExistence(timeout: 5), "从普通会话返回后应回到 Bot 主对话页")
 
-            let settingsBtn = app.buttons["orbis-bot-settings"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4))
             settingsBtn.tap()
 

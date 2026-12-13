@@ -373,6 +373,13 @@ class OrbisBotAndResourcesInstrumentedTest {
             val back = compose.onNodeWithTag("orbis-bot-workbench-return")
             entry.assertIsDisplayed().assertHasClickAction()
             compose.onNodeWithTag("orbis-bot-decision-dock").assertDoesNotExist()
+            // BOT-TOOLBAR-01：工作台与设置同排，独立点击区域在设置右侧。
+            val settings = compose.onNodeWithTag("orbis-bot-settings")
+            val settingsBounds = settings.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
+            val entryBounds = entry.fetchSemanticsNode().boundsInRoot
+            assertTrue(entryBounds.left >= settingsBounds.right)
+            assertEquals(settingsBounds.center.y, entryBounds.center.y, 1f)
+            capture("orbis-bot-toolbar-$suffix", wholeWindow = true)
             if (InstrumentationRegistry.getInstrumentation()
                     .targetContext.resources.configuration.smallestScreenWidthDp < 600) {
                 compose.onNodeWithTag("orbis-bot-pages").performTouchInput { swipeLeft() }
@@ -398,7 +405,7 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.runOnIdle { assertEquals(listOf("rt-claude"), openedRuntimes) }
 
             back.performClick()
-            compose.onNodeWithTag("orbis-bot-settings").performClick()
+            settings.performClick()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
             compose.onNodeWithText("Bot 设置").assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-open-direct-sessions").assertDoesNotExist()

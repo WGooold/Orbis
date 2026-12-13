@@ -336,26 +336,6 @@ struct OrbisBotTopBar: View {
                 } else {
                     EmptyView()
                 }
-                Button(action: onOpenWorkbench) {
-                    Image(systemName: "rectangle.split.3x1")
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(personal ? palette.warning : palette.accent)
-                        .frame(width: 44, height: 48)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .topTrailing) {
-                            if count > 0 {
-                                Text(count > 99 ? "99+" : String(count))
-                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                    .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
-                                    .foregroundStyle(personal ? palette.warning : palette.accent)
-                                    .background(palette.lift, in: Capsule())
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.tr("打开工作台"))
-                .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
-                .accessibilityIdentifier("orbis-bot-workbench-entry")
             } title: {
                 HStack(spacing: 8) {
                     if useInlineSwitcher {
@@ -435,6 +415,26 @@ struct OrbisBotTopBar: View {
                 OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
                     .disabled(store.connection != .secured)
                     .accessibilityIdentifier("orbis-bot-settings")
+                Button(action: onOpenWorkbench) {
+                    Image(systemName: "rectangle.split.3x1")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(personal ? palette.warning : palette.accent)
+                        .frame(width: 44, height: 48)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .topTrailing) {
+                            if count > 0 {
+                                Text(count > 99 ? "99+" : String(count))
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
+                                    .foregroundStyle(personal ? palette.warning : palette.accent)
+                                    .background(palette.lift, in: Capsule())
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("打开工作台"))
+                .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
+                .accessibilityIdentifier("orbis-bot-workbench-entry")
             }
 
             Rectangle()
