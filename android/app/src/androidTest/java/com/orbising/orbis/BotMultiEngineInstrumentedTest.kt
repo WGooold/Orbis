@@ -320,6 +320,8 @@ class BotMultiEngineInstrumentedTest {
             compose.waitForIdle()
 
             // 6. Open Bot Settings -> 5-way engine picker + confirmation dialog on save
+            compose.onNodeWithTag("bot-session-actions").assertIsDisplayed().performClick()
+            compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings").assertIsDisplayed().performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()

@@ -584,6 +584,13 @@ ApplicationWindow {
     readonly property string inlineListOwner: page === 2 && detailPowered && host.bridgeReady ? detailProviderGroup : ""
     // Deferred: loading notifies host state that this owner is itself bound to.
     onInlineListOwnerChanged: { providerSearch.text = ""; Qt.callLater(loadInlineProviders) }
+    onDetailKindChanged: {
+        if (window.codexAddDrawerOpen) {
+            if (window.oauthPending.deviceCode) host.oauthAccount("cancel", window.oauthPending.deviceCode)
+            window.oauthPending = ({})
+            window.codexAddDrawerOpen = false
+        }
+    }
     function loadInlineProviders() { if (inlineListOwner) host.loadProviders(inlineListOwner) }
     readonly property bool canEditProviders: canEditAgent && detailPowered && !detailChange && detailProviderGroup.length > 0 && host.providerKind === detailProviderGroup
     readonly property bool canReorderProviders: canEditProviders && host.providers.length > 1 && providerSearch.text.trim().length === 0
@@ -737,7 +744,13 @@ ApplicationWindow {
     property string providerActiveModel: ""
     property string promotedNativeModel: ""
     readonly property bool officialProvider: ["codex", "claude", "kimiCode"].indexOf(providerDraft.kind) >= 0 && providerDraft.official === true && !customEndpointToggle.checked
-    readonly property var visibleProviders: host.providers.filter(function(p) { return ProviderFlow.matchesProvider(p, providerSearch.text) })
+    readonly property var unmanagedProviders: host.providers.filter(function(p) {
+        if (p.authProvider) return false
+        if (host.providerKind === "codex" && host.codexAccounts.nativeProviderId && p.id === host.codexAccounts.nativeProviderId) return false
+        if (host.providerKind === "claude" && host.claudeAccounts.nativeProviderId && p.id === host.claudeAccounts.nativeProviderId) return false
+        return true
+    })
+    readonly property var visibleProviders: unmanagedProviders.filter(function(p) { return ProviderFlow.matchesProvider(p, providerSearch.text) })
     function changePreset(id) { if (id === (providerDraft.presetId || "custom")) { presetExpanded.checked = false; return } if (providerFormDirty) { pendingPresetId = id; changePresetDialog.open() } else host.presetProvider(id) }
     function isDefaultProvider(id) { return (host.providerKind === "pi" && host.piDefaultProvider === id) || host.providers.some(row => row.id === id && row.globalDefault === true) }
     function providerSubtitle(row) {
@@ -789,6 +802,156 @@ ApplicationWindow {
     property var oauthAccounts: []
     property var oauthPending: ({})
     property var providerRoutingDraft: ({})
+    property bool codexAddDrawerOpen: false
+    property string accountRenameKind: ""
+    property string accountRenameId: ""
+    property string accountRemoveKind: ""
+    property string accountRemoveId: ""
+    property string accountRemoveLabel: ""
+    function openAccountRename(kind, accountId, currentLabel) {
+        window.accountRenameKind = kind
+        window.accountRenameId = accountId
+        accountRenameField.text = currentLabel || ""
+        accountRenameDialog.open()
+    }
+    function openAccountRemove(kind, accountId, label) {
+        window.accountRemoveKind = kind
+        window.accountRemoveId = accountId
+        window.accountRemoveLabel = label || ""
+        accountRemoveDialog.open()
+    }
+    function formatAccountPlan(plan) {
+        var raw = String(plan || "").trim()
+        if (!raw) return ""
+        if (raw === "plus") return "Plus"
+        if (raw === "pro") return "Pro"
+        if (raw === "team") return "Team"
+        if (raw === "enterprise") return "Enterprise"
+        if (raw === "free") return "Free"
+        if (raw.indexOf("max_") === 0) return "Max " + raw.slice(4).toUpperCase()
+        return raw.charAt(0).toUpperCase() + raw.slice(1)
+    }
+    function agyMethodBadge(method) {
+        if (method === "oauth-personal") return "Google"
+        if (method === "oauth-business") return "Enterprise"
+        if (method === "gemini-api-key") return "API Key"
+        if (method === "agent-platform") return "Vertex AI"
+        return ""
+    }
+    function toJsList(value) {
+        if (!value || typeof value.length !== "number") return []
+        var out = []
+        for (var i = 0; i < value.length; ++i) out.push(value[i])
+        return out
+    }
+    function codexDockAccounts() {
+        var state = host.codexAccounts || ({})
+        var rows = []
+        var nativeLogin = state.nativeLogin || null
+        var managed = toJsList(state.accounts)
+        if ((nativeLogin && !nativeLogin.savedAccountId) || (managed.length === 0 && state.activeMode === "native")) {
+            rows.push({
+                id: "__native__",
+                label: (nativeLogin && nativeLogin.email) ? nativeLogin.email : "本机 CLI 登录",
+                badge: (nativeLogin && nativeLogin.planType) ? formatAccountPlan(nativeLogin.planType) : "本机",
+                subtitle: (nativeLogin && nativeLogin.workspace) ? nativeLogin.workspace : "",
+                active: state.activeMode === "native",
+                isNative: true,
+                canRename: false,
+                canReauth: false,
+                canRemove: false,
+                providerId: state.nativeProviderId || ""
+            })
+        }
+        for (var i = 0; i < managed.length; ++i) {
+            var a = managed[i]
+            rows.push({
+                id: a.id,
+                label: a.label || a.email || a.workspace || "ChatGPT 账号",
+                badge: formatAccountPlan(a.planType) || "ChatGPT",
+                subtitle: a.detail || "",
+                active: a.active === true,
+                isNative: false,
+                canRename: true,
+                canReauth: true,
+                canRemove: true,
+                providerId: a.providerId || ""
+            })
+        }
+        return rows
+    }
+    function claudeDockAccounts() {
+        var state = host.claudeAccounts || ({})
+        var rows = []
+        var nativeLogin = state.nativeLogin || null
+        var managed = toJsList(state.accounts)
+        rows.push({
+            id: "__native__",
+            label: (nativeLogin && nativeLogin.email) ? nativeLogin.email : "本机默认登录",
+            badge: (nativeLogin && nativeLogin.planType) ? formatAccountPlan(nativeLogin.planType) : "本机",
+            subtitle: (nativeLogin && nativeLogin.organizationName) ? nativeLogin.organizationName : "",
+            active: state.activeMode === "native",
+            isNative: true,
+            canRename: false,
+            canReauth: false,
+            canRemove: false,
+            providerId: state.nativeProviderId || ""
+        })
+        for (var i = 0; i < managed.length; ++i) {
+            var a = managed[i]
+            rows.push({
+                id: a.id,
+                label: a.label || a.email || "Claude 账号",
+                badge: formatAccountPlan(a.planType) || "Claude",
+                subtitle: a.detail || "",
+                active: a.active === true,
+                isNative: false,
+                needsSignIn: a.needsSignIn === true,
+                canRename: true,
+                canReauth: true,
+                canRemove: true,
+                providerId: a.providerId || ""
+            })
+        }
+        return rows
+    }
+    function agyDockAccounts() {
+        var list = toJsList(host.agySetup.accounts)
+        var rows = []
+        for (var i = 0; i < list.length; ++i) {
+            var a = list[i]
+            var badge = agyMethodBadge(a.authMethod)
+            var subtitle = (a.email && a.email !== a.label) ? a.email : (a.gcpProject || "")
+            rows.push({
+                id: a.id,
+                label: a.label || a.email || badge || "Antigravity",
+                badge: badge,
+                subtitle: subtitle,
+                active: a.active === true && host.agySetup.source === "saved",
+                isNative: false,
+                canRename: true,
+                canReauth: a.authMethod === "oauth-personal" || a.authMethod === "oauth-business",
+                canRemove: true,
+                authMethod: a.authMethod || "oauth-personal",
+                gcpProject: a.gcpProject || "",
+                gcpLocation: a.gcpLocation || ""
+            })
+        }
+        return rows
+    }
+    function activeDetailAccountKind() {
+        if (window.detailKind === "agy") return "agy"
+        if (window.detailProviderGroup === "codex") return "codex"
+        if (window.detailProviderGroup === "claude") return "claude"
+        return ""
+    }
+    function activeDetailAccounts() {
+        var k = activeDetailAccountKind()
+        if (k === "codex") return codexDockAccounts()
+        if (k === "claude") return claudeDockAccounts()
+        if (k === "agy") return agyDockAccounts()
+        return []
+    }
     function accountOptions(accounts) { return [{id:"",label:"使用本机 CLI 登录"},{id:"$default",label:"使用默认托管账号"}].concat(accounts.map(function(a) { return {id:a.id,label:(a.email || a.workspace) + (a.isDefault ? "（默认）" : "")} })) }
     function updateProviderModel(index, key, value) {
         if (index < 0 || index >= providerModels.length) return
@@ -1675,7 +1838,9 @@ ApplicationWindow {
                                 Rectangle {
                                     visible: botSpotlightBtn.botNeedsYou > 0
                                     implicitHeight: 22
-                                    implicitWidth: Math.max(22, Theme.capsuleWidth(22, botBadgeLbl.implicitWidth, false, false, 0, 0))
+                                    implicitWidth: String(botSpotlightBtn.botNeedsYou).length <= 1
+                                        ? 22
+                                        : Theme.capsuleWidth(22, botBadgeLbl.implicitWidth, false, false, 0, 0)
                                     radius: 11
                                     color: Qt.alpha(Theme.warning, Theme.dark ? 0.22 : 0.14)
                                     Label {
@@ -1931,7 +2096,7 @@ ApplicationWindow {
                         readonly property bool starred: host.githubStarState === "starred"
                         readonly property bool webMode: host.githubStarState === "web"
                         implicitHeight: 40
-                        implicitWidth: Math.max(116, starBtnRow.implicitWidth + 28)
+                        implicitWidth: Math.max(116, Theme.capsuleWidth(40, starBtnRow.implicitWidth, true, false, 16, 0))
                         enabled: !starring
                         hoverEnabled: true
                         font.pixelSize: Theme.label
@@ -1954,6 +2119,7 @@ ApplicationWindow {
                             Row {
                                 id: starBtnRow
                                 anchors.centerIn: parent
+                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(40, true, false)
                                 spacing: 7
                                 Item {
                                     width: 16; height: 16
@@ -2233,7 +2399,7 @@ ApplicationWindow {
                                             readonly property string path: window.hostOnline ? (device.path || "offline") : "offline"
                                             readonly property string pathLabel: path === "lan" ? "局域网" : path === "relay" ? "中继" : device.lastSeen ? "离线 · " + new Date(device.lastSeen).toLocaleString(Qt.locale(), "MM-dd hh:mm") : "离线"
                                             implicitHeight: 32
-                                            implicitWidth: chipRow.implicitWidth + 24
+                                            implicitWidth: Theme.capsuleWidth(32, chipRow.implicitWidth, true, false, 6, 0)
                                             hoverEnabled: true
                                             Accessible.name: (device.label || "手机") + "，" + pathLabel
                                             onClicked: window.selectPage(1)
@@ -2245,7 +2411,9 @@ ApplicationWindow {
                                             }
                                             contentItem: RowLayout {
                                                 id: chipRow
-                                                anchors.centerIn: parent; spacing: 8
+                                                anchors.centerIn: parent
+                                                anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(32, true, false)
+                                                spacing: 8
                                                 StatusLabel {
                                                     objectName: "overviewDeviceStatus"
                                                     text: deviceChip.device.label || "手机"; color: Theme.ink; font.pixelSize: Theme.caption
@@ -2461,7 +2629,7 @@ ApplicationWindow {
                                                     objectName: "overviewAgentResource-" + agentRow.agent.kind
                                                     visible: agentRowWrapper.hasResourceChip
                                                     implicitHeight: 28
-                                                    implicitWidth: resChipRow.implicitWidth + 16
+                                                    implicitWidth: Theme.capsuleWidth(28, resChipRow.implicitWidth, false, agentRowWrapper.canExpandResource, 0, 14)
                                                     hoverEnabled: true
                                                     Accessible.name: agentRow.agent.name + " 资源占用"
                                                     onClicked: {
@@ -2477,7 +2645,9 @@ ApplicationWindow {
                                                     }
                                                     contentItem: RowLayout {
                                                         id: resChipRow
-                                                        anchors.centerIn: parent; spacing: 4
+                                                        anchors.centerIn: parent
+                                                        anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(28, false, agentRowWrapper.canExpandResource)
+                                                        spacing: 4
                                                         Label {
                                                             text: agentRowWrapper.hasLocalMetrics
                                                                 ? (window.formatResourceBytes(agentRowWrapper.resGroup.memoryBytes)
@@ -3092,7 +3262,7 @@ ApplicationWindow {
                                         Layout.fillWidth: true; spacing: 14
                                         AgentDisc { kind: window.detailKind; large: true; powered: window.agentVisualOn(window.selectedAgentRow) }
                                         ColumnLayout {
-                                            Layout.fillWidth: true; spacing: 3
+                                            Layout.fillWidth: true; Layout.minimumWidth: 0; spacing: 3
                                             Heading { objectName: "agentDetailTitle"; text: window.selectedAgentRow ? window.selectedAgentRow.label : ""; font.pixelSize: Theme.title; Layout.fillWidth: true; elide: Text.ElideRight }
                                             RowLayout {
                                                 id: detailMetaRow
@@ -3131,6 +3301,109 @@ ApplicationWindow {
                                                 Item { Layout.fillWidth: true }
                                             }
                                         }
+                                        // Header Quick-Switch Avatar Stack Pill (visual cue for multi-account switching at top of Codex/Claude/AGY)
+                                        AbstractButton {
+                                            id: headerAccountPill
+                                            objectName: "headerAccountSwitchPill"
+                                            readonly property string accountKind: window.activeDetailAccountKind()
+                                            readonly property var accountList: (accountKind === "agy" || window.detailPowered) ? window.activeDetailAccounts() : []
+                                            readonly property var activeItem: {
+                                                for (var i = 0; i < accountList.length; ++i) if (accountList[i].active) return accountList[i]
+                                                return accountList.length ? accountList[0] : null
+                                            }
+                                            readonly property color pillAccent: Theme.agent(window.detailKind)
+                                            visible: accountKind.length > 0 && accountList.length > 0
+                                            enabled: host.bridgeReady && !host.accountSwitching
+                                            Layout.maximumWidth: 96
+                                            implicitHeight: 34
+                                            implicitWidth: headerPillRow.implicitWidth + 18
+                                            hoverEnabled: true
+                                            Accessible.name: "快速切换账号"
+                                            ToolTip.visible: hovered
+                                            ToolTip.delay: 350
+                                            ToolTip.text: activeItem ? activeItem.label : "切换账号"
+                                            onClicked: headerAccountMenu.popup(headerAccountPill, headerAccountPill.width - headerAccountMenu.width, headerAccountPill.height + 4)
+                                            background: Surface {
+                                                anchors.fill: parent; anchors.margins: -6; margin: 6
+                                                cornerRadius: 17; shadowScale: 0.35
+                                                inset: headerAccountPill.down
+                                                hovered: headerAccountPill.hovered
+                                                focused: headerAccountPill.activeFocus
+                                            }
+                                            contentItem: Row {
+                                                id: headerPillRow
+                                                anchors.centerIn: parent
+                                                spacing: 6
+                                                Item {
+                                                    readonly property var dots: headerAccountPill.accountList.slice(0, 3)
+                                                    readonly property int totalDots: dots.length + (dots.length <= 1 ? 1 : 0)
+                                                    width: totalDots > 0 ? 18 + (totalDots - 1) * 11 : 0
+                                                    height: 18
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    Repeater {
+                                                        model: parent.dots
+                                                        delegate: Rectangle {
+                                                            required property var modelData
+                                                            required property int index
+                                                            x: index * 11; width: 18; height: 18; radius: 9; z: 10 - index
+                                                            color: modelData.active ? headerAccountPill.pillAccent : Theme.inkMuted
+                                                            border.width: 1.5; border.color: Theme.surfaceBase
+                                                            Label {
+                                                                anchors.centerIn: parent
+                                                                text: String(modelData.label || "?").trim().charAt(0).toUpperCase()
+                                                                font.pixelSize: 10; font.weight: Font.Bold
+                                                                color: Theme.dark ? "#16202a" : "#ffffff"
+                                                            }
+                                                        }
+                                                    }
+                                                    Rectangle {
+                                                        visible: parent.dots.length <= 1
+                                                        x: parent.dots.length * 11; width: 18; height: 18; radius: 9; z: 2
+                                                        color: Theme.surfaceLift; border.width: 1.2; border.color: Theme.hairline
+                                                        SymbolIcon { anchors.centerIn: parent; width: 11; height: 11; name: "add"; color: Theme.inkMuted }
+                                                    }
+                                                }
+                                                SymbolIcon {
+                                                    width: 14; height: 14
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    name: "swap_horiz"
+                                                    color: headerAccountPill.hovered ? headerAccountPill.pillAccent : Theme.inkMuted
+                                                }
+                                            }
+                                            Menu {
+                                                id: headerAccountMenu
+                                                objectName: "headerAccountSwitchMenu"
+                                                padding: 6
+                                                width: 248
+                                                background: Surface {
+                                                    anchors.fill: parent; anchors.margins: -14; margin: 14
+                                                    cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.8; floatsOverModal: true
+                                                }
+                                                Repeater {
+                                                    model: headerAccountPill.accountList
+                                                    delegate: SoftMenuItem {
+                                                        required property var modelData
+                                                        text: (modelData.active ? "✓  " : "    ") + modelData.label
+                                                        enabled: !host.accountSwitching && !modelData.active && modelData.needsSignIn !== true
+                                                        onTriggered: host.selectAccount(headerAccountPill.accountKind, modelData.isNative ? "" : modelData.id)
+                                                    }
+                                                }
+                                                MenuSeparator { visible: headerAccountPill.accountList.length > 0 }
+                                                SoftMenuItem {
+                                                    text: "+ 添加账号"
+                                                    onTriggered: {
+                                                        if (headerAccountPill.accountKind === "codex") {
+                                                            window.codexAddDrawerOpen = true
+                                                            if (!window.oauthPending.deviceCode) host.oauthAccount("start")
+                                                        } else if (headerAccountPill.accountKind === "claude") {
+                                                            host.startClaudeLogin()
+                                                        } else if (headerAccountPill.accountKind === "agy") {
+                                                            agyCard.addingAccount = true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         InfoHintButton {
                                             id: agentVersionInfo
                                             objectName: "agentVersionInfo"
@@ -3164,7 +3437,7 @@ ApplicationWindow {
                                         id: agyCard
                                         objectName: "agySetupCard"
                                         visible: window.detailKind === "agy" && !!source && source !== "unsupported"
-                                        Layout.fillWidth: true; spacing: 8
+                                        Layout.fillWidth: true; spacing: 10
                                         readonly property string source: host.agySetup.source || ""
                                         readonly property string verification: host.agySetup.verification || ""
                                         readonly property bool checking: host.agySetup.busy === true
@@ -3173,9 +3446,22 @@ ApplicationWindow {
                                         readonly property bool appliedGoogle: appliedMethod === "oauth-personal" || appliedMethod === "oauth-business"
                                         readonly property bool editable: source === "saved" || source === "none" || source === "vaultError"
                                         readonly property var backend: window.backendFor("agy")
+                                        property bool addingAccount: false
+                                        property string reauthAccountId: ""
+                                        readonly property var agyAccounts: window.agyDockAccounts()
+                                        readonly property bool hasSavedAccounts: agyAccounts.length > 0 && source !== "environment"
+                                        readonly property bool showAuthForm: !hasSavedAccounts || addingAccount || signingIn || verification === "loginRequired"
                                         property string selectedAuthMethod: appliedMethod
-                                        onAppliedMethodChanged: selectedAuthMethod = appliedMethod
+                                        onAppliedMethodChanged: if (!addingAccount) selectedAuthMethod = appliedMethod
+                                        onAddingAccountChanged: if (addingAccount && !reauthAccountId) selectedAuthMethod = "oauth-personal"
                                         onSelectedAuthMethodChanged: if (agyCandidate) agyCandidate.clear()
+                                        onVerificationChanged: {
+                                            if (verification === "verified" && addingAccount) {
+                                                addingAccount = false
+                                                reauthAccountId = ""
+                                                if (agyAccountAlias) agyAccountAlias.clear()
+                                            }
+                                        }
                                         readonly property bool googleLogin: selectedAuthMethod === "oauth-personal" || selectedAuthMethod === "oauth-business"
                                         readonly property bool businessLogin: selectedAuthMethod === "oauth-business"
                                         readonly property bool projectAuth: businessLogin || selectedAuthMethod === "agent-platform"
@@ -3201,155 +3487,227 @@ ApplicationWindow {
                                             }
                                         }
                                         onVisibleChanged: if (!visible) {
+                                            addingAccount = false
+                                            reauthAccountId = ""
                                             if (agyCandidate) agyCandidate.clear()
                                             if (agyLoginCode) agyLoginCode.clear()
+                                            if (agyAccountAlias) agyAccountAlias.clear()
                                             if (signingIn) host.cancelAgyLogin()
                                         }
-                                        RowLayout {
-                                            Heading { text: "接入" }
-                                            Item { Layout.fillWidth: true }
-                                            InfoHintButton { id: agyHelp; Accessible.name: "Antigravity 认证说明" }
-                                        }
-                                        Hint {
-                                            visible: agyHelp.expanded
-                                            text: "Google 账号使用订阅；可在官方 CLI 输入 /usage 查看用量。API Key 和 Agent Platform 按用量计费。"
-                                            Layout.fillWidth: true
-                                        }
-                                        RowLayout {
-                                            Layout.fillWidth: true; spacing: 8
-                                            Label { text: "登录方式"; color: Theme.inkMuted; Layout.fillWidth: true }
-                                            Label {
-                                                objectName: "agyCredentialStatus"
-                                                text: agyCard.signingIn && host.agySetup.loginMode === "oauth-business" ? "请在浏览器中登录" : agyCard.checking ? "处理中" : agyCard.source === "environment" ? "由环境变量配置"
-                                                    : agyCard.source === "saved" ? (agyCard.appliedGoogle ? "已登录 Google" : "已保存") : agyCard.source === "vaultError" ? "凭据不可用" : "未配置"
-                                                color: agyCard.checking ? Theme.accent : agyCard.source === "saved" ? Theme.success : Theme.inkMuted
+                                        AccountSwitcherDock {
+                                            id: agyAccountDock
+                                            visible: agyCard.hasSavedAccounts
+                                            kind: "agy"
+                                            title: "账号"
+                                            accounts: agyCard.agyAccounts
+                                            canAdd: agyCard.editable
+                                            busy: agyCard.checking || host.accountSwitching
+                                            addExpanded: agyCard.addingAccount || agyCard.signingIn
+                                            statusText: agyCard.checking ? "处理中"
+                                                : agyCard.backend?.ready === true ? "ACP 已连接"
+                                                : agyCard.backend?.reason === "starting" ? "正在连接"
+                                                : host.agySetup.installed !== true ? "未找到 CLI"
+                                                : !window.agentEnabled("agy") ? "未启用" : ""
+                                            statusColor: agyCard.checking ? Theme.accent : agyCard.backend?.ready === true ? Theme.success : Theme.inkMuted
+                                            onAccountSelected: function(accountId) { host.selectAgyAccount(accountId) }
+                                            onAddRequested: {
+                                                if (agyCard.signingIn) host.cancelAgyLogin()
+                                                agyCard.reauthAccountId = ""
+                                                agyCard.addingAccount = !agyCard.addingAccount
                                             }
-                                        }
-                                        SoftComboBox {
-                                            id: agyAuthMethod
-                                            objectName: "agyAuthMethod"
-                                            Layout.fillWidth: true
-                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn
-                                            textRole: "label"; valueRole: "value"
-                                            model: [
-                                                { value: "oauth-personal", label: "Google 账号" },
-                                                { value: "oauth-business", label: "Gemini Enterprise" },
-                                                { value: "gemini-api-key", label: "Gemini API Key" },
-                                                { value: "agent-platform", label: "Agent Platform / Vertex AI" }
-                                            ]
-                                            currentIndex: Math.max(0, indexOfValue(agyCard.selectedAuthMethod))
-                                            onActivated: agyCard.selectedAuthMethod = currentValue
-                                        }
-                                        Field {
-                                            id: agyCandidate; objectName: "agyApiKey"
-                                            visible: !agyCard.googleLogin && (agyCard.selectedAuthMethod === "gemini-api-key" || agyCard.selectedAuthMethod === "agent-platform")
-                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
-                                            Layout.fillWidth: true
-                                            maximumLength: 512; echoMode: TextInput.Password
-                                            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
-                                            placeholderText: agyCard.selectedAuthMethod === "agent-platform" ? "API Key（使用 ADC 时留空）" : "Gemini API Key"
-                                            Accessible.name: placeholderText
-                                            marksProviderDirty: false
-                                        }
-                                        Field {
-                                            id: agyProject; objectName: "agyGcpProject"
-                                            visible: agyCard.projectAuth
-                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
-                                            Layout.fillWidth: true; maximumLength: 256
-                                            text: host.agySetup.gcpProject || ""
-                                            marksProviderDirty: false
-                                            placeholderText: "GCP project"
-                                            Accessible.name: "GCP project"
-                                        }
-                                        Field {
-                                            id: agyLocation; objectName: "agyGcpLocation"
-                                            visible: agyCard.projectAuth
-                                            enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
-                                            Layout.fillWidth: true; maximumLength: 128
-                                            text: host.agySetup.gcpLocation || ""
-                                            marksProviderDirty: false
-                                            placeholderText: "GCP location"
-                                            Accessible.name: "GCP location"
-                                        }
-                                        Hint {
-                                            visible: !agyCard.signingIn && agyCard.googleLogin && window.agentEnabled("agy")
-                                            text: "停用 Antigravity CLI 后可重新登录。"
-                                            Layout.fillWidth: true
-                                        }
-                                        Flow {
-                                            Layout.fillWidth: true; spacing: 8
-                                            ActionButton {
-                                                objectName: "agyGoogleLogin"
-                                                visible: agyCard.googleLogin && !agyCard.signingIn
-                                                text: "使用 Google 登录"
-                                                enabled: agyCard.editable && host.bridgeReady && host.agySetup.installed === true && !agyCard.checking && !window.agentEnabled("agy")
-                                                    && (!agyCard.businessLogin || (agyProject.text.trim() && agyLocation.text.trim()))
-                                                onClicked: host.startAgyLogin(agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
-                                            }
-                                            ActionButton {
-                                                objectName: "agySaveCredential"
-                                                visible: !agyCard.googleLogin && !agyCard.signingIn
-                                                text: "验证并保存"
-                                                enabled: agyCard.editable && host.bridgeReady && !agyCard.checking
-                                                    && (agyCandidate.text.trim().length > 0 || (agyCard.projectAuth && agyProject.text.trim() && agyLocation.text.trim()))
-                                                onClicked: {
-                                                    if (agyCard.source === "saved" || agyCard.source === "vaultError") {
-                                                        agyCredentialDialog.removing = false
-                                                        agyCredentialDialog.open()
-                                                    } else {
-                                                        host.saveAgyCredential(agyCandidate.text, agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
-                                                        agyCandidate.clear()
-                                                    }
+                                            onRenameRequested: function(accountId, currentLabel) { window.openAccountRename("agy", accountId, currentLabel) }
+                                            onReauthRequested: function(accountId) {
+                                                var target = agyCard.agyAccounts.find(function(x) { return x.id === accountId })
+                                                agyCard.reauthAccountId = accountId
+                                                agyCard.addingAccount = true
+                                                if (target) {
+                                                    agyCard.selectedAuthMethod = target.authMethod || "oauth-personal"
+                                                    host.startAgyAccountLogin(agyCard.selectedAuthMethod, target.gcpProject || "", target.gcpLocation || "", accountId, target.label || "")
                                                 }
                                             }
-                                            ActionButton {
-                                                objectName: "agyRetryCredential"; text: "重新检测"
-                                                visible: !agyCard.signingIn && (agyCard.source !== "none" || agyCard.verification !== "")
-                                                enabled: host.bridgeReady && !agyCard.checking
-                                                onClicked: host.retryAgySetup()
-                                            }
-                                            ActionButton {
-                                                objectName: "agyRemoveCredential"; text: agyCard.appliedGoogle && agyCard.source === "saved" ? "退出 Google 账号" : "移除凭据"
-                                                visible: !agyCard.signingIn && (agyCard.source === "saved" || agyCard.source === "vaultError")
-                                                enabled: host.bridgeReady && !agyCard.checking && (!agyCard.appliedGoogle || !window.agentEnabled("agy"))
-                                                onClicked: { agyCredentialDialog.removing = true; agyCredentialDialog.open() }
-                                            }
-                                            ActionButton {
-                                                objectName: "agyGetKey"; text: "获取密钥"
-                                                visible: agyCard.selectedAuthMethod === "gemini-api-key" && agyCard.editable && (agyCard.source !== "saved" || agyHelp.expanded)
-                                                onClicked: Qt.openUrlExternally("https://aistudio.google.com/apikey")
-                                            }
-                                            ActionButton {
-                                                objectName: "agyOpenLoginUrl"; text: "打开 Google 登录"
-                                                visible: agyCard.verification === "loginRequired" && !!host.agySetup.authorizationUrl
-                                                onClicked: Qt.openUrlExternally(host.agySetup.authorizationUrl)
-                                            }
-                                            ActionButton {
-                                                objectName: "agyCompleteLogin"
-                                                visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
-                                                text: "完成登录"
-                                                enabled: host.bridgeReady && !agyCard.checking && agyLoginCode.text.trim().length > 0
-                                                onClicked: { host.completeAgyLogin(agyLoginCode.text); agyLoginCode.clear() }
-                                            }
-                                            ActionButton {
-                                                objectName: "agyCancelLogin"; text: "取消登录"
-                                                visible: agyCard.signingIn
-                                                enabled: host.bridgeReady && !host.agySetup.loginCancelling
-                                                onClicked: { agyLoginCode.clear(); host.cancelAgyLogin() }
-                                            }
+                                            onRemoveRequested: function(accountId, label) { window.openAccountRemove("agy", accountId, label) }
                                         }
-                                        Field {
-                                            id: agyLoginCode; objectName: "agyLoginCode"
-                                            visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
-                                            enabled: host.bridgeReady && !agyCard.checking
-                                            Layout.fillWidth: true; maximumLength: 2048; echoMode: TextInput.Password
-                                            inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
-                                            marksProviderDirty: false
-                                            placeholderText: "登录代码"
-                                            Accessible.name: "Google 登录代码"
+                                        ColumnLayout {
+                                            id: agyFormSection
+                                            visible: agyCard.showAuthForm
+                                            Layout.fillWidth: true; spacing: 8
+                                            RowLayout {
+                                                visible: !agyCard.hasSavedAccounts
+                                                Heading { text: "接入" }
+                                                Item { Layout.fillWidth: true }
+                                                InfoHintButton { id: agyHelp; Accessible.name: "Antigravity 认证说明" }
+                                            }
+                                            Hint {
+                                                visible: agyHelp.expanded
+                                                text: "Google 账号使用订阅；可在官方 CLI 输入 /usage 查看用量。API Key 和 Agent Platform 按用量计费。"
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                visible: !agyCard.hasSavedAccounts || agyCard.signingIn
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "登录方式"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label {
+                                                    objectName: "agyCredentialStatus"
+                                                    text: agyCard.signingIn && host.agySetup.loginMode === "oauth-business" ? "请在浏览器中登录" : agyCard.checking ? "处理中" : agyCard.source === "environment" ? "由环境变量配置"
+                                                        : agyCard.source === "saved" ? (agyCard.appliedGoogle ? "已登录 Google" : "已保存") : agyCard.source === "vaultError" ? "凭据不可用" : "未配置"
+                                                    color: agyCard.checking ? Theme.accent : agyCard.source === "saved" ? Theme.success : Theme.inkMuted
+                                                }
+                                            }
+                                            SoftComboBox {
+                                                id: agyAuthMethod
+                                                objectName: "agyAuthMethod"
+                                                Layout.fillWidth: true
+                                                enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn
+                                                textRole: "label"; valueRole: "value"
+                                                model: [
+                                                    { value: "oauth-personal", label: "Google 账号" },
+                                                    { value: "oauth-business", label: "Gemini Enterprise" },
+                                                    { value: "gemini-api-key", label: "Gemini API Key" },
+                                                    { value: "agent-platform", label: "Agent Platform / Vertex AI" }
+                                                ]
+                                                currentIndex: Math.max(0, indexOfValue(agyCard.selectedAuthMethod))
+                                                onActivated: agyCard.selectedAuthMethod = currentValue
+                                            }
+                                            Field {
+                                                id: agyAccountAlias; objectName: "agyAccountAlias"
+                                                visible: agyCard.addingAccount && !agyCard.signingIn
+                                                enabled: agyCard.editable && !agyCard.checking && host.bridgeReady
+                                                Layout.fillWidth: true; maximumLength: 80
+                                                marksProviderDirty: false
+                                                placeholderText: "备注名称（可选）"
+                                                Accessible.name: "账号备注名称"
+                                            }
+                                            Field {
+                                                id: agyCandidate; objectName: "agyApiKey"
+                                                visible: !agyCard.googleLogin && (agyCard.selectedAuthMethod === "gemini-api-key" || agyCard.selectedAuthMethod === "agent-platform")
+                                                enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                                Layout.fillWidth: true
+                                                maximumLength: 512; echoMode: TextInput.Password
+                                                inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                                                placeholderText: agyCard.selectedAuthMethod === "agent-platform" ? "API Key（使用 ADC 时留空）" : "Gemini API Key"
+                                                Accessible.name: placeholderText
+                                                marksProviderDirty: false
+                                            }
+                                            Field {
+                                                id: agyProject; objectName: "agyGcpProject"
+                                                visible: agyCard.projectAuth
+                                                enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                                Layout.fillWidth: true; maximumLength: 256
+                                                text: agyCard.addingAccount ? "" : (host.agySetup.gcpProject || "")
+                                                marksProviderDirty: false
+                                                placeholderText: "GCP project"
+                                                Accessible.name: "GCP project"
+                                            }
+                                            Field {
+                                                id: agyLocation; objectName: "agyGcpLocation"
+                                                visible: agyCard.projectAuth
+                                                enabled: agyCard.editable && !agyCard.checking && !agyCard.signingIn && host.bridgeReady
+                                                Layout.fillWidth: true; maximumLength: 128
+                                                text: agyCard.addingAccount ? "" : (host.agySetup.gcpLocation || "")
+                                                marksProviderDirty: false
+                                                placeholderText: "GCP location"
+                                                Accessible.name: "GCP location"
+                                            }
+                                            Hint {
+                                                visible: !agyCard.signingIn && !agyCard.addingAccount && !agyCard.hasSavedAccounts && agyCard.googleLogin && window.agentEnabled("agy")
+                                                text: "停用 Antigravity CLI 后可重新登录。"
+                                                Layout.fillWidth: true
+                                            }
+                                            Flow {
+                                                Layout.fillWidth: true; spacing: 8
+                                                ActionButton {
+                                                    objectName: "agyGoogleLogin"
+                                                    visible: agyCard.googleLogin && !agyCard.signingIn
+                                                    text: agyCard.addingAccount ? "登录新 Google 账号" : "使用 Google 登录"
+                                                    primary: agyCard.addingAccount
+                                                    enabled: agyCard.editable && host.bridgeReady && host.agySetup.installed === true && !agyCard.checking
+                                                        && (agyCard.addingAccount || agyCard.hasSavedAccounts || !window.agentEnabled("agy"))
+                                                        && (!agyCard.businessLogin || (agyProject.text.trim() && agyLocation.text.trim()))
+                                                    onClicked: {
+                                                        if (agyCard.addingAccount || agyCard.hasSavedAccounts) {
+                                                            host.startAgyAccountLogin(agyCard.selectedAuthMethod, agyProject.text, agyLocation.text, agyCard.reauthAccountId, agyAccountAlias.text)
+                                                        } else {
+                                                            host.startAgyLogin(agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
+                                                        }
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    objectName: "agySaveCredential"
+                                                    visible: !agyCard.googleLogin && !agyCard.signingIn
+                                                    text: "验证并保存"
+                                                    primary: agyCard.addingAccount
+                                                    enabled: agyCard.editable && host.bridgeReady && !agyCard.checking
+                                                        && (agyCandidate.text.trim().length > 0 || (agyCard.projectAuth && agyProject.text.trim() && agyLocation.text.trim()))
+                                                    onClicked: {
+                                                        if (agyCard.addingAccount) {
+                                                            host.saveAgyAccountCredential(agyCandidate.text, agyCard.selectedAuthMethod, agyProject.text, agyLocation.text, agyAccountAlias.text)
+                                                            agyCandidate.clear()
+                                                            agyAccountAlias.clear()
+                                                        } else if (agyCard.source === "saved" || agyCard.source === "vaultError") {
+                                                            agyCredentialDialog.removing = false
+                                                            agyCredentialDialog.open()
+                                                        } else {
+                                                            host.saveAgyCredential(agyCandidate.text, agyCard.selectedAuthMethod, agyProject.text, agyLocation.text)
+                                                            agyCandidate.clear()
+                                                        }
+                                                    }
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyRetryCredential"; text: "重新检测"
+                                                    visible: !agyCard.signingIn && !agyCard.addingAccount && (agyCard.source !== "none" || agyCard.verification !== "")
+                                                    enabled: host.bridgeReady && !agyCard.checking
+                                                    onClicked: host.retryAgySetup()
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyRemoveCredential"; text: agyCard.appliedGoogle && agyCard.source === "saved" ? "退出 Google 账号" : "移除凭据"
+                                                    visible: !agyCard.signingIn && !agyCard.hasSavedAccounts && (agyCard.source === "saved" || agyCard.source === "vaultError")
+                                                    enabled: host.bridgeReady && !agyCard.checking && (!agyCard.appliedGoogle || !window.agentEnabled("agy"))
+                                                    onClicked: { agyCredentialDialog.removing = true; agyCredentialDialog.open() }
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyGetKey"; text: "获取密钥"
+                                                    visible: agyCard.selectedAuthMethod === "gemini-api-key" && agyCard.editable && (agyCard.source !== "saved" || agyCard.addingAccount || agyHelp.expanded)
+                                                    onClicked: Qt.openUrlExternally("https://aistudio.google.com/apikey")
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyOpenLoginUrl"; text: "打开 Google 登录"
+                                                    primary: true
+                                                    visible: agyCard.verification === "loginRequired" && !!host.agySetup.authorizationUrl
+                                                    onClicked: Qt.openUrlExternally(host.agySetup.authorizationUrl)
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyCopyLoginUrl"; text: "复制链接"; symbol: "content_copy"
+                                                    visible: agyCard.verification === "loginRequired" && !!host.agySetup.authorizationUrl
+                                                    onClicked: host.copyText(host.agySetup.authorizationUrl)
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyCompleteLogin"
+                                                    visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
+                                                    text: "完成登录"
+                                                    enabled: host.bridgeReady && !agyCard.checking && agyLoginCode.text.trim().length > 0
+                                                    onClicked: { host.completeAgyLogin(agyLoginCode.text); agyLoginCode.clear() }
+                                                }
+                                                ActionButton {
+                                                    objectName: "agyCancelLogin"; text: "取消登录"
+                                                    visible: agyCard.signingIn
+                                                    enabled: host.bridgeReady && !host.agySetup.loginCancelling
+                                                    onClicked: { agyLoginCode.clear(); host.cancelAgyLogin() }
+                                                }
+                                            }
+                                            Field {
+                                                id: agyLoginCode; objectName: "agyLoginCode"
+                                                visible: agyCard.verification === "loginRequired" && agyCard.selectedAuthMethod === "oauth-personal"
+                                                enabled: host.bridgeReady && !agyCard.checking
+                                                Layout.fillWidth: true; maximumLength: 2048; echoMode: TextInput.Password
+                                                inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                                                marksProviderDirty: false
+                                                placeholderText: "登录代码"
+                                                Accessible.name: "Google 登录代码"
+                                            }
                                         }
                                         Hint { visible: agyCard.credentialMessage.length > 0; Layout.fillWidth: true; color: Theme.warning; text: agyCard.credentialMessage }
                                         RowLayout {
+                                            visible: !agyCard.hasSavedAccounts || host.agySetup.installed !== true || agyHelp.expanded
                                             Layout.fillWidth: true; spacing: 8
                                             Label { text: "ACP"; color: Theme.inkMuted; Layout.fillWidth: true }
                                             Label {
@@ -3474,16 +3832,186 @@ ApplicationWindow {
                                             Hint { text: window.installationStage(); Layout.fillWidth: true }
                                             ActionButton { text: "取消安装"; enabled: host.bridgeReady && host.agentInstallStage !== "cancelling" && host.agentInstallStage !== "restarting"; danger: true; onClicked: host.cancelInstall() }
                                         }
+                                        // MULTI-ACCOUNT-DOCK-01: first-class inline multi-account grid directly above providers for Codex & Claude Code.
+                                        ColumnLayout {
+                                            id: providerAccountSection
+                                            visible: window.detailProviderGroup === "codex" || window.detailProviderGroup === "claude"
+                                            Layout.fillWidth: true; spacing: 10
+
+                                            AccountSwitcherDock {
+                                                id: providerAccountDock
+                                                kind: window.detailProviderGroup
+                                                title: "官方账号"
+                                                accounts: window.detailProviderGroup === "codex" ? window.codexDockAccounts() : window.claudeDockAccounts()
+                                                quotas: host.providerQuotas
+                                                canAdd: true
+                                                canImportNative: window.detailProviderGroup === "codex" && !!(host.codexAccounts.nativeLogin && !host.codexAccounts.nativeLogin.savedAccountId)
+                                                busy: host.accountSwitching || host.busy || !window.canEditProviders
+                                                showRefresh: true
+                                                addExpanded: window.detailProviderGroup === "codex"
+                                                    ? (window.codexAddDrawerOpen || !!window.oauthPending.deviceCode)
+                                                    : host.claudeLogin.inProgress === true
+                                                onAccountSelected: function(accountId, isNative) {
+                                                    host.selectAccount(window.detailProviderGroup, isNative ? "" : accountId)
+                                                }
+                                                onAddRequested: {
+                                                    if (window.detailProviderGroup === "codex") {
+                                                        if (window.codexAddDrawerOpen || !!window.oauthPending.deviceCode) {
+                                                            if (window.oauthPending.deviceCode) host.oauthAccount("cancel", window.oauthPending.deviceCode)
+                                                            window.oauthPending = ({})
+                                                            window.codexAddDrawerOpen = false
+                                                        } else {
+                                                            host.clearMessage()
+                                                            window.codexAddDrawerOpen = true
+                                                            host.oauthAccount("start")
+                                                        }
+                                                    } else if (window.detailProviderGroup === "claude") {
+                                                        if (host.claudeLogin.inProgress === true) host.cancelClaudeLogin()
+                                                        else host.startClaudeLogin()
+                                                    }
+                                                }
+                                                onImportNativeRequested: host.oauthAccount("import")
+                                                onRefreshRequested: host.loadAccounts(window.detailProviderGroup)
+                                                onRenameRequested: function(accountId, currentLabel) {
+                                                    window.openAccountRename(window.detailProviderGroup, accountId, currentLabel)
+                                                }
+                                                onReauthRequested: function(accountId) {
+                                                    if (window.detailProviderGroup === "codex") {
+                                                        host.clearMessage()
+                                                        window.codexAddDrawerOpen = true
+                                                        host.oauthAccount("start", accountId)
+                                                    } else if (window.detailProviderGroup === "claude") {
+                                                        host.startClaudeLogin(accountId)
+                                                    }
+                                                }
+                                                onRemoveRequested: function(accountId, label) {
+                                                    window.openAccountRemove(window.detailProviderGroup, accountId, label)
+                                                }
+                                                onQuotaRefreshRequested: function(providerId) {
+                                                    if (providerId) host.querySubscription(providerId)
+                                                }
+                                            }
+
+                                            // Inline recessed Codex device-code login drawer
+                                            Item {
+                                                id: codexInlineLoginDrawer
+                                                objectName: "codexInlineLoginDrawer"
+                                                visible: window.detailProviderGroup === "codex" && (window.codexAddDrawerOpen || !!window.oauthPending.deviceCode)
+                                                Layout.fillWidth: true
+                                                implicitHeight: codexLoginCol.implicitHeight + 24
+                                                Surface {
+                                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
+                                                }
+                                                ColumnLayout {
+                                                    id: codexLoginCol
+                                                    anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                                    anchors.margins: 12; spacing: 10
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 10
+                                                        visible: !!window.oauthPending.deviceCode
+                                                        Label {
+                                                            objectName: "codexInlineUserCode"
+                                                            text: window.oauthPending.userCode || ""
+                                                            font.pixelSize: 22; font.bold: true
+                                                            font.family: Qt.platform.os === "osx" ? "Menlo" : "Consolas"
+                                                            color: Theme.ink
+                                                        }
+                                                        Item { Layout.fillWidth: true }
+                                                        ActionButton {
+                                                            objectName: "codexCopyDeviceCode"
+                                                            compact: true; symbol: "content_copy"; text: "复制代码"
+                                                            onClicked: host.copyText(window.oauthPending.userCode || "")
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "codexOpenDeviceUrl"
+                                                            primary: true; compact: true; symbol: "open_in_new"; text: "打开授权页"
+                                                            onClicked: Qt.openUrlExternally(window.oauthPending.verificationUrl)
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "codexCancelDeviceLogin"
+                                                            compact: true; text: "取消"
+                                                            onClicked: {
+                                                                if (window.oauthPending.deviceCode) host.oauthAccount("cancel", window.oauthPending.deviceCode)
+                                                                window.oauthPending = ({})
+                                                                window.codexAddDrawerOpen = false
+                                                            }
+                                                        }
+                                                    }
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 10
+                                                        visible: !window.oauthPending.deviceCode
+                                                        StatusLabel { text: "正在获取设备登录码"; syncing: true; dotColor: Theme.agent("codex"); color: Theme.inkMuted; Layout.fillWidth: true }
+                                                        ActionButton {
+                                                            compact: true; text: "取消"
+                                                            onClicked: window.codexAddDrawerOpen = false
+                                                        }
+                                                    }
+                                                    Hint { visible: host.message.length > 0; text: host.message; Layout.fillWidth: true; color: Theme.danger }
+                                                }
+                                            }
+
+                                            // Inline recessed Claude browser OAuth login drawer
+                                            Item {
+                                                id: claudeInlineLoginDrawer
+                                                objectName: "claudeInlineLoginDrawer"
+                                                visible: window.detailProviderGroup === "claude" && (host.claudeLogin.inProgress === true || !!host.claudeLogin.error)
+                                                Layout.fillWidth: true
+                                                implicitHeight: claudeLoginCol.implicitHeight + 24
+                                                Surface {
+                                                    anchors.fill: parent; anchors.margins: -8; margin: 8
+                                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
+                                                }
+                                                ColumnLayout {
+                                                    id: claudeLoginCol
+                                                    anchors.left: parent.left; anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                                    anchors.margins: 12; spacing: 10
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        visible: host.claudeLogin.inProgress === true
+                                                        StatusLabel {
+                                                            text: host.claudeLogin.authorizationUrl ? "等待浏览器完成授权" : "正在启动 Claude 登录"
+                                                            syncing: true; dotColor: Theme.agent("claude"); color: Theme.inkMuted
+                                                            Layout.fillWidth: true
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "claudeOpenLoginUrl"
+                                                            visible: !!host.claudeLogin.authorizationUrl
+                                                            primary: true; compact: true; symbol: "open_in_new"; text: "打开登录页"
+                                                            onClicked: Qt.openUrlExternally(host.claudeLogin.authorizationUrl)
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "claudeCopyLoginUrl"
+                                                            visible: !!host.claudeLogin.authorizationUrl
+                                                            compact: true; symbol: "content_copy"; text: "复制链接"
+                                                            onClicked: host.copyText(host.claudeLogin.authorizationUrl)
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "claudeCancelLogin"
+                                                            compact: true; text: "取消"
+                                                            onClicked: host.cancelClaudeLogin()
+                                                        }
+                                                    }
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        visible: host.claudeLogin.inProgress !== true && !!host.claudeLogin.error
+                                                        Hint { text: host.claudeLogin.error || ""; color: Theme.warning; Layout.fillWidth: true }
+                                                        ActionButton { compact: true; text: "重试"; onClicked: host.startClaudeLogin(host.claudeLogin.targetId || "") }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         // HOST-PROVIDER-INLINE-01: the Agent detail owns the whole provider catalog; there is no second-level page.
                                         ColumnLayout {
                                             id: providerSection
                                             objectName: "agentProviderSection"
                                             visible: !!window.detailProviderGroup; Layout.fillWidth: true; spacing: 8
                                             readonly property var rows: host.providerKind === window.detailProviderGroup ? window.visibleProviders : []
-                                            readonly property int total: host.providerKind === window.detailProviderGroup ? host.providers.length : 0
+                                            readonly property int total: host.providerKind === window.detailProviderGroup ? window.unmanagedProviders.length : 0
                                             RowLayout {
                                                 Layout.fillWidth: true; spacing: 8
-                                                Heading { text: "供应商" }
+                                                Heading { text: (window.detailProviderGroup === "codex" || window.detailProviderGroup === "claude") ? "API 供应商" : "供应商" }
                                                 Label {
                                                     objectName: "agentProviderCount"
                                                     Layout.fillWidth: true; elide: Text.ElideRight
@@ -4214,7 +4742,7 @@ ApplicationWindow {
                                                 id: twinChip
                                                 objectName: "twinAgentChip"
                                                 implicitHeight: 36
-                                                implicitWidth: twinChipRow.implicitWidth + 24
+                                                implicitWidth: Theme.capsuleWidth(36, twinChipRow.implicitWidth, true, false, 16, 0)
                                                 hoverEnabled: true
                                                 Accessible.name: (twinSection.twinRow ? twinSection.twinRow.label : "") + "，" + twinSection.twinState.text
                                                 onClicked: if (twinSection.twin) window.chooseAgent(twinSection.twin, 0)
@@ -4225,7 +4753,9 @@ ApplicationWindow {
                                                 }
                                                 contentItem: RowLayout {
                                                     id: twinChipRow
-                                                    anchors.centerIn: parent; spacing: 8
+                                                    anchors.centerIn: parent
+                                                    anchors.horizontalCenterOffset: Theme.capsuleOpticalShift(36, true, false)
+                                                    spacing: 8
                                                     AgentMark { kind: twinSection.twin; width: 16; height: 16; visible: hasMark }
                                                     Label { text: twinSection.twinRow ? twinSection.twinRow.label : ""; color: Theme.ink; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                                                     Label { text: twinSection.twinState.text; color: twinSection.twinState.color; font.pixelSize: Theme.caption }
@@ -4484,7 +5014,7 @@ ApplicationWindow {
                                                 delegate: Rectangle {
                                                     required property string modelData
                                                     implicitHeight: 26
-                                                    implicitWidth: prereqLbl.implicitWidth + 18
+                                                    implicitWidth: Theme.capsuleWidth(26, prereqLbl.implicitWidth, false, false, 0, 0)
                                                     radius: 13
                                                     color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
                                                     border.width: 1
@@ -4606,10 +5136,11 @@ ApplicationWindow {
                                                 Rectangle {
                                                     Layout.alignment: Qt.AlignTop
                                                     implicitHeight: 22
-                                                    implicitWidth: 76
-                                                    radius: 6
+                                                    implicitWidth: Math.max(76, Theme.capsuleWidth(22, mcpSecTagLbl.implicitWidth, false, false, 0, 0))
+                                                    radius: 11
                                                     color: Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
                                                     Label {
+                                                        id: mcpSecTagLbl
                                                         anchors.centerIn: parent
                                                         text: modelData.tag
                                                         color: Theme.ink
@@ -5541,9 +6072,31 @@ ApplicationWindow {
         standardButtons: Dialog.Cancel | Dialog.Ok
         onAccepted: host.oauthAccount("remove", accountId)
     }
+    SoftDialog {
+        id: accountRenameDialog; objectName: "accountRenameDialog"; title: "重命名账号"; anchors.centerIn: parent; modal: true; width: 410
+        Field { id: accountRenameField; objectName: "accountRenameField"; width: parent.width; maximumLength: 80; marksProviderDirty: false; placeholderText: "账号名称" }
+        footer: SoftDialogButtons {
+            ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            ActionButton { text: "保存"; primary: true; enabled: accountRenameField.text.trim().length > 0; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+            onAccepted: accountRenameDialog.accept()
+            onRejected: accountRenameDialog.reject()
+        }
+        onAccepted: host.renameAccount(window.accountRenameKind, window.accountRenameId, accountRenameField.text.trim())
+    }
+    SoftDialog {
+        id: accountRemoveDialog; objectName: "accountRemoveDialog"; title: "移除账号？"; anchors.centerIn: parent; modal: true; width: 410
+        Label { width: parent.width; text: window.accountRemoveLabel ? "将移除「" + window.accountRemoveLabel + "」的登录凭据，已保存的会话会保留。" : "将移除此账号的登录凭据，已保存的会话会保留。"; wrapMode: Text.WordWrap }
+        footer: SoftDialogButtons {
+            ActionButton { text: "取消"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            ActionButton { text: "移除"; danger: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+            onAccepted: accountRemoveDialog.accept()
+            onRejected: accountRemoveDialog.reject()
+        }
+        onAccepted: host.removeAccount(window.accountRemoveKind, window.accountRemoveId)
+    }
     Timer {
-        interval: Math.max(5000, (window.oauthPending.interval || 8) * 1000); repeat: true; running: oauthDialog.visible && !!window.oauthPending.deviceCode
-        onTriggered: { if (Date.now() >= window.oauthPending.expiresAt) { host.oauthAccount("cancel", window.oauthPending.deviceCode); window.oauthPending = ({}) } else if (!host.busy) host.oauthAccount("poll", window.oauthPending.deviceCode) }
+        interval: Math.max(5000, (window.oauthPending.interval || 8) * 1000); repeat: true; running: (oauthDialog.visible || window.codexAddDrawerOpen) && !!window.oauthPending.deviceCode
+        onTriggered: { if (Date.now() >= window.oauthPending.expiresAt) { host.oauthAccount("cancel", window.oauthPending.deviceCode); window.oauthPending = ({}); window.codexAddDrawerOpen = false } else if (!host.busy) host.oauthAccount("poll", window.oauthPending.deviceCode) }
     }
     SoftDialog {
         id: openClawAdminConfirm; objectName: "openClawAdminConfirm"
@@ -5833,7 +6386,7 @@ ApplicationWindow {
         }
         function onOauthAccountResult(operation, value) {
             if (operation === "start") window.oauthPending = value
-            else if (operation === "poll") { if (!value.pending) { window.oauthPending = ({}); host.oauthAccount("list") } }
+            else if (operation === "poll") { if (!value.pending) { window.oauthPending = ({}); window.codexAddDrawerOpen = false; host.oauthAccount("list") } }
             else if (operation !== "cancel") {
                 window.oauthAccounts = value
                 if (providerDialog.visible && window.officialProvider) {

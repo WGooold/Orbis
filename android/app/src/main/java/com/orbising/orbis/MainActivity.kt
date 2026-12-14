@@ -719,35 +719,7 @@ internal fun RemoteApp(
             },
         ) {
             if (effectiveBotMode) {
-                val density = LocalDensity.current
-                val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
-                val drawerWidthPx = with(density) { (screenWidthDp.dp * 0.85f).coerceAtMost(310.dp).toPx() }
-                val shiftPx = with(density) { 18.dp.toPx() }
-                val animatorsOn = android.animation.ValueAnimator.areAnimatorsEnabled()
-                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (!animatorsOn || drawerWidthPx <= 0f) return@graphicsLayer
-                                val rawOffset = compactDrawerState.currentOffset
-                                val progress = if (rawOffset.isNaN()) {
-                                    if (compactDrawerState.targetValue == DrawerValue.Open) 1f else 0f
-                                } else {
-                                    ((rawOffset + drawerWidthPx) / drawerWidthPx).coerceIn(0f, 1f)
-                                }
-                                if (progress <= 0.002f) return@graphicsLayer
-                                val scale = 1f - 0.055f * progress
-                                scaleX = scale
-                                scaleY = scale
-                                translationX = shiftPx * progress
-                                shape = RoundedCornerShape((24f * progress).dp)
-                                clip = true
-                            },
-                    ) {
-                        rootHomeContent()
-                    }
-                }
+                BotDrawerDepthHost(compactDrawerState, rootHomeContent)
             } else {
                 rootHomeContent()
             }
@@ -808,42 +780,40 @@ internal fun RemoteApp(
                 { addingHost = false; model.clearPairingError() }
             } else null,
         )
-        else -> {
-            // 所有首页下一级整页共用导航容器；根配对和 sheet 保持独立的呈现方式（M14）。
-            // 首页始终留在同一个组合位置，返回后立即可点。
-            Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                if (permanentDirectory) {
-                    RemoteAppPermanentDirectory(
-                        effectiveBotMode = effectiveBotMode,
-                        state = state,
-                        homeState = homeState,
-                        homeUi = homeUi,
-                        hosts = hosts,
-                        model = model,
-                        homeTab = homeTab,
-                        botTabAvailable = botTabAvailable,
-                        botBadgeTone = botBadgeTone,
-                        onCancelLaunchIntro = ::cancelLaunchIntro,
-                        onAddHost = { addingHost = true },
-                        onOpenDirectRuntime = ::openDirectRuntime,
-                        onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
-                        onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
-                        onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
-                        onCloseDownloads = { allDownloadsOpen = false },
-                        onNewSession = { host, cwd ->
-                            model.selectRuntime(null); model.selectOfflineSession(null)
-                            homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
-                            newSessionCwd = cwd; newSessionOpen = true
-                        },
-                        onSelectPermanentTab = { tab ->
-                            model.selectOfflineSession(null)
-                            allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
-                            if (tab != HomeTab.Bot) model.selectRuntime(null)
-                            switchRootTab(tab)
-                        },
-                    )
-                }
-                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+        else -> RemoteAppShellFrame(
+            permanentDirectory = permanentDirectory,
+            sidebar = {
+                RemoteAppPermanentDirectory(
+                    effectiveBotMode = effectiveBotMode,
+                    state = state,
+                    homeState = homeState,
+                    homeUi = homeUi,
+                    hosts = hosts,
+                    model = model,
+                    homeTab = homeTab,
+                    botTabAvailable = botTabAvailable,
+                    botBadgeTone = botBadgeTone,
+                    onCancelLaunchIntro = ::cancelLaunchIntro,
+                    onAddHost = { addingHost = true },
+                    onOpenDirectRuntime = ::openDirectRuntime,
+                    onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
+                    onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
+                    onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
+                    onCloseDownloads = { allDownloadsOpen = false },
+                    onNewSession = { host, cwd ->
+                        model.selectRuntime(null); model.selectOfflineSession(null)
+                        homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
+                        newSessionCwd = cwd; newSessionOpen = true
+                    },
+                    onSelectPermanentTab = { tab ->
+                        model.selectOfflineSession(null)
+                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
+                        if (tab != HomeTab.Bot) model.selectRuntime(null)
+                        switchRootTab(tab)
+                    },
+                )
+            },
+            main = {
                 val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
                 val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
                 bannerTransition.targetState = visibleBanner != null
@@ -1015,12 +985,29 @@ internal fun RemoteApp(
                         }
                     }
                 }
-                }
-            }
-        }
+            },
+        )
     }
     if (mobileAgentExtensionsEnabled && extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
+}
+
+@Composable
+private fun RemoteAppShellFrame(
+    permanentDirectory: Boolean,
+    sidebar: @Composable () -> Unit,
+    main: @Composable () -> Unit,
+) {
+    // 所有首页下一级整页共用导航容器；根配对和 sheet 保持独立的呈现方式（M14）。
+    // 首页始终留在同一个组合位置，返回后立即可点。
+    Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        if (permanentDirectory) {
+            sidebar()
+        }
+        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+            main()
+        }
+    }
 }
 
 /** Pages that slide in over the home list. */
@@ -2973,34 +2960,41 @@ internal fun ChatScreen(
                     modelLabel = sessionModel.model,
                     thinkingLevel = sessionModel.thinking,
                     isChatSyncing = displayReadPending,
-                    sessionActions = {
-                        var expanded by remember(presentationIdentity) { mutableStateOf(false) }
-                        Box {
-                            NeumorphIconButton(
-                                onClick = { expanded = true }, icon = Icons.Rounded.MoreVert,
-                                contentDescription = L10n.tr("会话操作"), size = 40.dp,
-                                modifier = Modifier.testTag("bot-session-actions"),
-                            )
-                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                if (chatItems.isNotEmpty()) DropdownMenuItem(
-                                    text = { Text(L10n.tr("会话历史")) },
-                                    onClick = { expanded = false; historyOpen = true },
+                    sessionMenuItems = { dismiss ->
+                        val palette = LocalOrbisPalette.current
+                        if (chatItems.isNotEmpty()) DropdownMenuItem(
+                            text = { Text(L10n.tr("会话历史"), color = palette.ink, fontWeight = FontWeight.Medium) },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.History, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = { dismiss(); historyOpen = true },
+                        )
+                        if (state.hostId != null) DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (activeDownloadCount > 0) L10n.tr("{0} 个文件正在下载", activeDownloadCount)
+                                    else L10n.tr("打开下载"),
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.Medium,
                                 )
-                                if (state.hostId != null) DropdownMenuItem(
-                                    text = { Text(if (activeDownloadCount > 0) L10n.tr("{0} 个文件正在下载", activeDownloadCount) else L10n.tr("打开下载")) },
-                                    onClick = { expanded = false; downloadManagerOpen = true },
-                                )
-                                if (state.e2eReady) DropdownMenuItem(
-                                    enabled = !displayReadPending,
-                                    text = { Text(L10n.tr("刷新会话")) },
-                                    onClick = {
-                                        expanded = false
-                                        model.refreshHostBot()
-                                        if (ownsCurrentComposer()) model.refreshRuntime(runtimeId, explicitRetry = true)
-                                    },
-                                )
-                            }
-                        }
+                            },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.Download, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = { dismiss(); downloadManagerOpen = true },
+                        )
+                        if (state.e2eReady) DropdownMenuItem(
+                            enabled = !displayReadPending,
+                            text = { Text(L10n.tr("刷新会话"), color = palette.ink, fontWeight = FontWeight.Medium) },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.Refresh, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                dismiss()
+                                model.refreshHostBot()
+                                if (ownsCurrentComposer()) model.refreshRuntime(runtimeId, explicitRetry = true)
+                            },
+                        )
                     },
                     chipScrollState = botChipScrollState,
                     onOpenModelConfig = if (ownsComposer && state.runtimes[runtimeId] != null) { { modelConfigurationOpen = true } } else null,

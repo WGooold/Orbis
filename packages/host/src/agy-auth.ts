@@ -42,6 +42,8 @@ export function agyProfile(stateDir: string, authMethod: AgyAuthMethod, instance
   const instance = createHash("sha256").update(instanceId).digest("hex");
   const directory = legacy ? resolve(stateDir, "agy-acp") : resolve(stateDir, "providers", "antigravity", instance);
   const home = join(directory, "home");
+  const geminiDir = legacy ? join(home, ".gemini") : directory;
+  const appDataDir = legacy ? "orbis-agy" : "antigravity-acp";
   return { directory, home, temp: join(directory, "tmp"), lock: join(directory, "owner.lock"),
-    geminiDir: legacy ? join(home, ".gemini") : directory, appDataDir: legacy ? "orbis-agy" : "antigravity-acp" };
+    geminiDir, appDataDir, brain: join(geminiDir, appDataDir, "brain") };
 }

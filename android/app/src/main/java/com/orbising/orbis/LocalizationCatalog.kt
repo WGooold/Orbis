@@ -1062,6 +1062,7 @@ internal object LocalizationCatalog {
         "尚未读取会话状态" to "Session status not loaded",
         "尚未读取到供应商清单，请刷新后重试" to "Provider list not loaded. Refresh and try again.",
         "尚未连接到电脑，连接建立后才能操作会话" to "Not connected to the computer. Connect before using session actions.",
+        "尚未选择目录" to "No folders selected",
         "尚未选择目录，点击右上角可一次多选" to "No folders yet. Tap top right to multi-select",
         "尚未配置 OpenClaw Gateway。请在电脑的 Orbis Host → OpenClaw 保存本机端口或远程地址。" to "OpenClaw Gateway is not configured. On your computer, open Orbis Host → OpenClaw and save a local port or remote address.",
         "尚未配置总管大模型，顶部活态工作台与拍板能力仍可零消耗正常使用" to "Foreman model is not configured yet; the live workbench and decision dock remain available at zero token cost",
@@ -1084,9 +1085,9 @@ internal object LocalizationCatalog {
         "工作区" to "Workspace",
         "工作区与会话" to "Workspaces & Sessions",
         "工作区内可修改；越界操作仍需单次批准。" to "Allows edits within the workspace. Operations outside it still require individual approval.",
-        "工作区写入" to "Workspace write",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "工作区写入" to "Workspace write",
         "工作区可写" to "Workspace write",
         "工作台" to "Workbench",
         "工作台 {0} 项待确认" to "Workbench · {0} awaiting confirmation",
@@ -1236,9 +1237,9 @@ internal object LocalizationCatalog {
         "已阅结项" to "Acknowledged",
         "已驳回" to "Rejected",
         "常规只读与工作树内安全请求由总管放行，高风险动作仍交你拍板" to "Routine read-only and safe worktree steps proceed automatically; high-risk actions still ask you",
-        "常驻个人总管  派单与无侵入盯守均汇聚在顶部工作台" to "Always-on foreman  Dispatches and watched sessions stay in the top workbench",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "常驻个人总管  派单与无侵入盯守均汇聚在顶部工作台" to "Always-on foreman  Dispatches and watched sessions stay in the top workbench",
         "常驻个人总管 · 跨项目记忆与任务调度" to "Always-on concierge · Cross-project memory & task dispatch",
         "常驻总管" to "Host Bot",
         "并行分治" to "Parallel DAG",
@@ -1388,9 +1389,9 @@ internal object LocalizationCatalog {
         "所选思考级别已不可用" to "Selected reasoning level is no longer available",
         "所选文件是空的" to "Selected file is empty",
         "所选模型已不可用" to "Selected model is no longer available",
-        "所选路径不是普通文件" to "Selected path is not a regular file",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "所选路径不是普通文件" to "Selected path is not a regular file",
         "所选：{0}" to "Selected: {0}",
         "手动审批" to "Manual approval",
         "手动拍板" to "Manual approval",
@@ -1540,9 +1541,9 @@ internal object LocalizationCatalog {
         "文件范围：未知；不能据此判断可读写范围。" to "File access: unknown. Readable and writable locations cannot be determined.",
         "文件范围：由外部沙箱管理；当前信息不能确定具体可读写范围。" to "File access is managed by an external sandbox. The available information does not establish its readable or writable locations.",
         "文件访问范围" to "File access scope",
-        "文件请求被电脑端拒绝。" to "Computer rejected the file request.",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "文件请求被电脑端拒绝。" to "Computer rejected the file request.",
         "文件读取请求未送达。" to "File read request was not delivered.",
         "文件超过 {0} MB 上限" to "File exceeds the {0} MB limit",
         "文件超过文本差异大小上限" to "File exceeds the text diff size limit",
@@ -1633,6 +1634,7 @@ internal object LocalizationCatalog {
         "暂时无法读取此轮文件变化。" to "This turn's file changes are temporarily unavailable.",
         "暂时无法读取轮次差异，请稍后重试" to "This turn's diff is temporarily unavailable. Try again shortly.",
         "暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开" to "Could not connect to the computer. Check the network and make sure Orbis Host is running.",
+        "更多操作" to "More actions",
         "更换会话" to "Change session",
         "更新" to "Update",
         "更新包校验失败，请重试" to "Update verification failed. Try again.",
@@ -1691,10 +1693,10 @@ internal object LocalizationCatalog {
         "未知 channel：{0}" to "Unknown channel: {0}",
         "未知 provider" to "Unknown provider",
         "未知字段" to "Unknown field",
-        "未知状态" to "Unknown status",
-        "未知角色：{0}" to "Unknown role: {0}",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "未知状态" to "Unknown status",
+        "未知角色：{0}" to "Unknown role: {0}",
         "未知错误" to "Unknown error",
         "未知（{0}）" to "Unknown ({0})",
         "未确认" to "Unconfirmed",
@@ -1843,10 +1845,10 @@ internal object LocalizationCatalog {
         "正在保存设置…" to "Saving settings…",
         "正在保存负责目录…" to "Saving assigned folders…",
         "正在停用" to "Disabling",
-        "正在准备分片传输…" to "Preparing chunked transfer…",
-        "正在准备附件…" to "Preparing attachments…",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "正在准备分片传输…" to "Preparing chunked transfer…",
+        "正在准备附件…" to "Preparing attachments…",
         "正在分片加载 {0} / {1}" to "Loading chunks {0} / {1}",
         "正在切换分支…" to "Switching branches…",
         "正在切换配置" to "Switching provider",
@@ -1995,10 +1997,10 @@ internal object LocalizationCatalog {
         "消息未送达，请连接后重试。" to "Message was not delivered. Connect and try again.",
         "消息超过 {0} 个字符，请缩短后重试" to "Message exceeds {0} characters. Shorten it and try again.",
         "消息身份冲突，请重新发送" to "Message identity conflict. Send again.",
-        "消息队列" to "Message queue",
-        "深入" to "High",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "消息队列" to "Message queue",
+        "深入" to "High",
         "深度未确认" to "Reasoning unconfirmed",
         "深色" to "Dark",
         "添加到 Pi 配置，可与其他供应商同时启用。" to "Add to Pi configuration. Multiple providers can be enabled together.",
@@ -2147,10 +2149,10 @@ internal object LocalizationCatalog {
         "目录读取超时，请重试。" to "Folder read timed out. Try again.",
         "目标 Agent 配置目录尚未初始化" to "The target Agent configuration directory is not initialized yet.",
         "目标技能目录存在未托管同名内容" to "An unmanaged item with the same name exists in the target Skill directory.",
-        "目标技能目录被非托管内容占用" to "The target Skill directory is occupied by unmanaged content.",
-        "目标电脑已变更、未连接或正在创建会话，请返回目录重试" to "Target computer changed, disconnected or is creating a session. Return to folders and try again.",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "目标技能目录被非托管内容占用" to "The target Skill directory is occupied by unmanaged content.",
+        "目标电脑已变更、未连接或正在创建会话，请返回目录重试" to "Target computer changed, disconnected or is creating a session. Return to folders and try again.",
         "目标电脑或供应商列表已变化，请刷新后重试" to "Target computer or provider list changed. Refresh and try again.",
         "目标电脑或供应商列表已变化，请刷新确认结果" to "Target computer or provider list changed. Refresh to check the result.",
         "目标路径冲突" to "Target path conflict.",
@@ -2299,10 +2301,10 @@ internal object LocalizationCatalog {
         "自动批准编辑请求；命令和其他操作仍需确认。" to "Automatically approve edits. Commands and other actions still ask.",
         "自动接受编辑" to "Accept edits automatically",
         "自动整理记忆" to "Auto-tidy memory",
-        "自动模式" to "Automatic mode",
-        "自动模式使用 WS" to "Automatic mode uses WS.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "自动模式" to "Automatic mode",
+        "自动模式使用 WS" to "Automatic mode uses WS.",
         "自定义" to "Custom",
         "自定义配置" to "Custom profile",
         "自由编排" to "Custom graph",
@@ -2451,10 +2453,10 @@ internal object LocalizationCatalog {
         "跟随输出" to "Follow output",
         "路由" to "Routing",
         "跳到最新消息" to "Jump to latest message",
-        "跳转" to "Go",
-        "跳转失败：{0}" to "Navigation failed: {0}",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "跳转" to "Go",
+        "跳转失败：{0}" to "Navigation failed: {0}",
         "跳转未送达：当前会话没有提供 /tree 命令" to "Navigation not sent: this session does not offer /tree",
         "跳过权限检查" to "Bypass permission checks",
         "跳过节点" to "Skip Node",
@@ -2603,10 +2605,10 @@ internal object LocalizationCatalog {
         "选择电脑上的文件或目录" to "Select a file or folder on the computer",
         "选择电脑目录（可多选）…" to "Select computer folders (multi-select)…",
         "选择负责目录" to "Select assigned folders",
-        "选择这个目录" to "Choose this directory",
-        "选用" to "Select",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "选择这个目录" to "Choose this directory",
+        "选用" to "Select",
         "逐次确认" to "Ask each time",
         "通知状态待核对" to "Notification status needs checking",
         "部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。" to "Some sessions cannot be closed remotely, or commands are not ready. Try again shortly.",
@@ -2725,6 +2727,7 @@ internal object LocalizationCatalog {
         "高风险命令与关键决策仍需手动确认" to "High-risk commands and key decisions still require confirmation",
         "高风险命令与架构分叉仍交由你拍板" to "High-risk commands and architectural choices still require your decision",
         "默认" to "Default",
+        "默认使用首个目录名" to "Defaults to first folder name",
         "默认深度" to "Default reasoning",
         "默认（需要时询问）" to "Default (ask when needed)",
         "（" to " (",

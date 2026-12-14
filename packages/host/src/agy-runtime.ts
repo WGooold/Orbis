@@ -6,8 +6,10 @@ import {
   RecoverableSessionSource, SessionSyncPreparer, RUNTIME_CLOSE_CAPABILITY, WIRE_LIVE_LIMIT_BYTES, createToolSummary, type AgentSessionSummary, type ChatMessage,
   type RemoteSessionEntry, type RuntimeCommand, type RuntimeEvent, type RuntimeMetadata, type ToolSummary,
 } from "@orbis/protocol";
-import { AcpResponseError, AcpUnconfirmedError, record, type AcpConnection, type AcpRequest, type JsonObject } from "./acp-client.js";
+import { AcpResponseError, AcpUnconfirmedError, record, type AcpRequest, type JsonObject } from "./acp-client.js";
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
+import { AgyAgentTasks, agyChildIdFromToolCallId } from "./agy-agent-tasks.js";
+import type { AgyConnection } from "./agy-client.js";
 import type { AgySubmissionFence } from "./agy-submission-fence.js";
 import { AgyApprovals, cancelAgyPermission } from "./agy-approval.js";
 import { AGY_APPROVAL_SETTING, agyPermissionMetadata, isAgyApprovalMode, type AgyApprovalMode } from "./agy-permissions.js";
@@ -85,7 +87,7 @@ type Turn = {
 type Active = {
   nativeId: string; row: AgentSessionSummary; entries: RemoteSessionEntry[]; source: RecoverableSessionSource;
   preparer: SessionSyncPreparer; receipts: Map<string, Receipt>; turn: Turn | undefined;
-  approvals: AgyApprovals; approvalMode: AgyApprovalMode; generation: string; closing: boolean; bytes: number; hasLiveTitle: boolean;
+  approvals: AgyApprovals; approvalMode: AgyApprovalMode; tasks: AgyAgentTasks; generation: string; closing: boolean; bytes: number; hasLiveTitle: boolean;
   queue: Queued[]; deliveries: Map<string, QueueEvent>;
   workerMutationPending?: boolean;
   workerFirstPending?: boolean;
@@ -138,7 +140,8 @@ export class AgyRuntime implements AgentBackend {
   #opening: Promise<void> | undefined;
   #cleanup: Promise<void> | undefined;
   #stopping = false;
-  #client: AcpConnection | undefined;
+  #client: AgyConnection | undefined;
+  #connectedAt = 0;
   #openingPid: number | undefined;
   #reason = "Antigravity CLI 未连接";
   #catalogComplete = false;
@@ -151,7 +154,12 @@ export class AgyRuntime implements AgentBackend {
   onMetadataChange?: (metadata: RuntimeMetadata) => void;
   onOffline?: (metadata: RuntimeMetadata, reason: string) => void;
 
-  constructor(private readonly connect: (signal: AbortSignal) => Promise<AcpConnection>, private readonly hostId = "local", private readonly fence?: AgySubmissionFence) {}
+  constructor(
+    private readonly connect: (signal: AbortSignal) => Promise<AgyConnection>,
+    private readonly hostId = "local",
+    private readonly fence?: AgySubmissionFence,
+    private readonly options?: { brainDir?: string; taskPollMs?: number },
+  ) {}
   get catalogComplete(): boolean { return this.#catalogComplete; }
   get pid(): number | undefined { return this.#client?.pid ?? this.#openingPid; }
   get isStarting(): boolean { return this.#opening !== undefined && !this.#stopping; }
@@ -172,7 +180,7 @@ export class AgyRuntime implements AgentBackend {
   }
 
   async #open(): Promise<void> {
-    let client: AcpConnection | undefined;
+    let client: AgyConnection | undefined;
     try {
       await this.#cleanup;
       if (this.#stopping) return;
@@ -194,6 +202,7 @@ export class AgyRuntime implements AgentBackend {
         this.#disconnect(reason);
       };
       this.#client = client;
+      this.#connectedAt = Date.now();
       this.#reason = "";
     } catch (error) {
       await client?.stop().catch(() => {});
@@ -230,10 +239,13 @@ export class AgyRuntime implements AgentBackend {
       external.callbacks.onDisconnect?.(externalReason);
     }
     for (const session of this.#active.values()) {
+      const staleTasks = session.tasks.stale();
+      session.tasks.dispose();
       session.approvals.clear("disconnected");
       if (session.turn) this.#finish(session, "unconfirmed");
       this.#declineQueue(session);
       session.source.flushPending();
+      this.#send(session, { type: "execution.tasks", tasks: staleTasks });
       this.onOffline?.(this.#metadata(session), this.#reason);
     }
     this.#active.clear();
@@ -325,7 +337,7 @@ export class AgyRuntime implements AgentBackend {
     }
 
     const sessionId = publicId(nativeId);
-    const ensureOpen = (): AcpConnection => {
+    const ensureOpen = (): AgyConnection => {
       const activeClient = this.#client;
       if (!activeClient || activeClient !== client || this.#stopping || this.#external.get(nativeId) !== entry) {
         throw new ActivationError("spawn_failed", this.#reason || "Antigravity CLI 已断开");
@@ -373,7 +385,7 @@ export class AgyRuntime implements AgentBackend {
     return this.#listing ??= this.#list(client).finally(() => { this.#listing = undefined; });
   }
 
-  async #list(client: AcpConnection): Promise<AgentSessionSummary[]> {
+  async #list(client: AgyConnection): Promise<AgentSessionSummary[]> {
     const sessions = new Map<string, AgentSessionSummary>();
     const cursors = new Set<string>();
     let cursor: string | undefined;
@@ -442,6 +454,8 @@ export class AgyRuntime implements AgentBackend {
       this.#capabilities(session, client);
       this.#send(session, { type: "delivery.snapshot", items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text, delivery, state, ...(error ? { error } : {}) })), complete: session.deliveries.size < 96 });
       this.#send(session, { type: "interaction.snapshot", requests: session.approvals.requests() });
+      this.#send(session, { type: "execution.tasks", tasks: session.tasks.snapshot() });
+      session.tasks.scheduleRefresh(0);
     }
   }
 
@@ -534,7 +548,22 @@ export class AgyRuntime implements AgentBackend {
     const source = new RecoverableSessionSource(id, event => this.#sink(event, id), { coalesceMs: 40 });
     const entries: RemoteSessionEntry[] = [];
     for (const message of replay.messages) append(entries, message);
-    const approvals = new AgyApprovals(id, event => this.#sink(event, id));
+    const approvals = new AgyApprovals(id, event => this.#sink(event, id), () => {
+      const current = this.#active.get(id);
+      if (current && !this.#stopping && !current.closing) current.tasks.setWaitingChildren(current.approvals.waitingChildIds());
+    });
+    const brainDir = this.options?.brainDir ?? client.brainDir;
+    const tasks = new AgyAgentTasks(nativeId, {
+      brainDir,
+      connectedAtMs: this.#connectedAt,
+      ...(this.options?.taskPollMs === undefined ? {} : { pollMs: this.options.taskPollMs }),
+      onChange: next => {
+        const current = this.#active.get(id);
+        if (current && current.tasks === tasks && !this.#stopping && !current.closing) {
+          this.#send(current, { type: "execution.tasks", tasks: next });
+        }
+      },
+    });
     const receipts = this.#recentReceipts.get(id) ?? new Map<string, Receipt>();
     this.#recentReceipts.delete(id);
     this.#recentReceipts.set(id, receipts);
@@ -543,7 +572,7 @@ export class AgyRuntime implements AgentBackend {
       if (inactive) this.#recentReceipts.delete(inactive);
     }
     const session: Active = { nativeId, row: { ...row, ...(replay.title === undefined ? {} : { name: replay.title }), messageCount: entries.length }, entries, source, preparer: new SessionSyncPreparer(), receipts, turn: undefined, queue: [], deliveries: new Map(),
-      approvals, approvalMode: "ask", generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
+      approvals, approvalMode: "ask", tasks, generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
       configuring: false, configRevision: 0, context: replay.context };
     this.#active.set(id, session);
     source.transaction(() => { source.reconcile(entries, entries.at(-1)?.entryId ?? null); source.setAvailability(true, true); });
@@ -593,21 +622,27 @@ export class AgyRuntime implements AgentBackend {
       }
     }
     const session = validId(rpc.params.sessionId) ? this.#active.get(publicId(rpc.params.sessionId)) : undefined;
-    if ((rpc.method !== "session/request_permission" && rpc.method !== "elicitation/create") || !session?.turn || session.turn.stopping || session.closing) {
+    if ((rpc.method !== "session/request_permission" && rpc.method !== "elicitation/create") || !session || session.closing) {
       this.#cancelRequest(rpc); return;
     }
     const id = record(rpc.params.toolCall).toolCallId;
-    const tracked = typeof id === "string" ? session.turn.tools.get(id) : undefined;
-    const mode = session.turn.sent && tracked?.summary.phase !== "finished" ? session.approvalMode : "ask";
+    const childId = agyChildIdFromToolCallId(id);
+    const activeChildRequest = childId !== undefined && session.tasks.has(childId) && session.tasks.hasActiveTasks();
+    if ((!session.turn || session.turn.stopping) && !activeChildRequest) {
+      this.#cancelRequest(rpc); return;
+    }
+    const tracked = typeof id === "string" && session.turn ? session.turn.tools.get(id) : undefined;
+    const mode = session.turn?.sent && tracked?.summary.phase !== "finished" ? session.approvalMode : "ask";
     session.approvals.add(rpc, mode, tracked?.kind);
   }
 
-  async #close(session: Active, client: AcpConnection, commandId: string): Promise<void> {
+  async #close(session: Active, client: AgyConnection, commandId: string): Promise<void> {
     session.closing = true;
     session.approvals.clear("owner_closed");
     try {
       await client.request("session/close", { sessionId: session.nativeId });
       if (this.#client !== client || this.#active.get(session.row.sessionId) !== session) throw new AcpUnconfirmedError("Connection changed");
+      session.tasks.dispose();
       if (session.turn) this.#finish(session, "unconfirmed");
       this.#declineQueue(session);
       this.#result(session, commandId, "success");
@@ -628,7 +663,7 @@ export class AgyRuntime implements AgentBackend {
       ...(session.context ? { contextUsage: session.context } : {}),
       currentTurnConfigurationSupported: false, steerSupported: true };
   }
-  #capabilities(session: Active, client: AcpConnection): void {
+  #capabilities(session: Active, client: AgyConnection): void {
     const commands = agyOptionCommands(session.options);
     if (client.supportsClose) commands.push({ name: RUNTIME_CLOSE_CAPABILITY, source: "builtin", closeGeneration: session.generation });
     this.#send(session, { type: "runtime.capabilities", capabilities: { commands } });
@@ -682,7 +717,7 @@ export class AgyRuntime implements AgentBackend {
     } finally { session.configuring = false; }
   }
 
-  async #workerOptionReply(session: Active, client: AcpConnection, configId: string, value: string): Promise<JsonObject> {
+  async #workerOptionReply(session: Active, client: AgyConnection, configId: string, value: string): Promise<JsonObject> {
     // The generic ACP mutation timeout kills the shared connection. Bound this wait
     // locally instead, and quarantine just this session until the original RPC settles.
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -733,7 +768,7 @@ export class AgyRuntime implements AgentBackend {
     });
   }
 
-  async #setOption(session: Active, client: AcpConnection, commandId: string, name: AgySetting, value: string): Promise<void> {
+  async #setOption(session: Active, client: AgyConnection, commandId: string, name: AgySetting, value: string): Promise<void> {
     const option = session.options[name];
     if (!option?.choices.some(item => item.value === value) || session.turn || session.configuring || session.workerMutationPending || session.queue.length) {
       this.#result(session, commandId, "failure", "configuration_unavailable"); return;
@@ -753,7 +788,7 @@ export class AgyRuntime implements AgentBackend {
     } finally { session.configuring = false; }
   }
 
-  #applyOptions(session: Active, client: AcpConnection, options: AgyOptions): void {
+  #applyOptions(session: Active, client: AgyConnection, options: AgyOptions): void {
     session.configRevision++;
     session.options = options;
     this.#publish(session);
@@ -821,6 +856,8 @@ export class AgyRuntime implements AgentBackend {
         this.#capabilities(session, client);
         this.#send(session, { type: "delivery.snapshot", items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text, delivery, state, ...(error ? { error } : {}) })), complete: session.deliveries.size < 96 });
         this.syncNotifications(runtimeId);
+        this.#send(session, { type: "execution.tasks", tasks: session.tasks.snapshot() });
+        session.tasks.scheduleRefresh(0);
         this.#result(session, commandId, "success"); break;
       case "user_message": this.#submit(session, client, commandId, command); break;
       case "stop":
@@ -840,7 +877,7 @@ export class AgyRuntime implements AgentBackend {
     return "handled";
   }
 
-  #cancelTurn(session: Active, client: AcpConnection): void {
+  #cancelTurn(session: Active, client: AgyConnection): void {
     const turn = session.turn;
     if (!turn || turn.stopping) return;
     if (turn.sent) client.notify("session/cancel", { sessionId: session.nativeId });
@@ -868,7 +905,7 @@ export class AgyRuntime implements AgentBackend {
     }
   }
 
-  #submit(session: Active, client: AcpConnection, commandId: string, command: Prompt, binding?: WorkerBinding, accepted?: (ok: boolean) => void): void {
+  #submit(session: Active, client: AgyConnection, commandId: string, command: Prompt, binding?: WorkerBinding, accepted?: (ok: boolean) => void): void {
     if (!command.text.trim() || command.attachments?.some(path => !validCwd(path))) {
       this.#result(session, commandId, "failure", "Invalid Antigravity message"); return;
     }
@@ -906,7 +943,7 @@ export class AgyRuntime implements AgentBackend {
     void this.#prompt(session, client, userId, command, commandId, undefined, binding, accepted);
   }
 
-  async #prompt(session: Active, client: AcpConnection, userId: string, command: Prompt, commandId?: string, queued?: Queued, binding?: WorkerBinding, accepted?: (ok: boolean) => void): Promise<void> {
+  async #prompt(session: Active, client: AgyConnection, userId: string, command: Prompt, commandId?: string, queued?: Queued, binding?: WorkerBinding, accepted?: (ok: boolean) => void): Promise<void> {
     const startedAt = Date.now();
     const turn: Turn = { id: randomUUID(), startedAt, stops: new Set(), commands: new Set(commandId === undefined ? [] : [commandId]),
       ...(queued ? { queued } : {}),
@@ -914,6 +951,7 @@ export class AgyRuntime implements AgentBackend {
       user: { messageId: userId, role: "user", content: [{ type: "text", text: command.text }], timestamp: startedAt },
       persistedMessages: [] };
     session.turn = turn;
+    session.tasks.setTurnRunning(true);
     if (commandId !== undefined) this.#result(session, commandId, "pending");
     this.#live(session, turn.user);
     const started = { type: "turn.started" as const, turnId: turn.id, startedAt };
@@ -989,6 +1027,7 @@ export class AgyRuntime implements AgentBackend {
     }
     if (confirmed) this.#commit(session, turn.assistant);
     session.turn = undefined;
+    session.tasks.setTurnRunning(false);
     const finished: RuntimeEvent = { type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,
       durationMs: Math.max(0, Date.now() - turn.startedAt), outcome: status === "success" ? "completed"
         : status === "cancelled" ? "cancelled" : status === "failure" ? "failed" : "unknown", persistedMessages };
@@ -1040,6 +1079,7 @@ export class AgyRuntime implements AgentBackend {
       }
       return;
     }
+    if (active) active.tasks.noteAcpToolUpdate(update);
     const turn = active?.turn;
     if (!active || !turn || turn.overflow) return;
     const previous = turn.tools.get(key);

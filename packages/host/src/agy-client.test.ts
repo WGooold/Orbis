@@ -156,6 +156,7 @@ describe("Antigravity ACP process", () => {
       await mkdir(join(root, "agy-acp"), { recursive: true, mode: 0o700 });
       await writeFile(lock, `${deadPid}\n`, { mode: 0o600 });
       const first = await connect(signal);
+      expect(first.brainDir).toBe(join(root, "agy-acp", "home", ".gemini", "orbis-agy", "brain"));
       await first.stop();
       await expect(stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
 

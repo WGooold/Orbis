@@ -1,6 +1,10 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RuntimeEventSchema, type ChatMessage, type RuntimeEvent } from "@orbis/protocol";
 import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
+import type { AgyConnection } from "./agy-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { AgyRuntime, type AgyMcpServerSpec } from "./agy-runtime.js";
 
@@ -783,5 +787,168 @@ describe("AGY external headless session channel", () => {
       await runtime.stop();
       expect(onDisconnect).toHaveBeenCalledTimes(1);
     } finally { await runtime.stop(); }
+  });
+});
+
+// AGY-22: project AGY subagents from profile transcripts and live child approval waits into execution.tasks.
+describe("AGY-22 subagent task inventory projection", () => {
+  async function writeAgyLog(brainDir: string, id: string, rows: readonly Record<string, unknown>[]) {
+    const dir = join(brainDir, id, ".system_generated", "logs");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "transcript.jsonl"), rows.map(row => JSON.stringify(row)).join("\n") + "\n", "utf8");
+  }
+
+  function setupWithBrain(brainDir: string) {
+    let finish!: (value: unknown) => void;
+    const client: AgyConnection = {
+      supportsClose: true, brainDir, onNotification: undefined, onExit: undefined, onRequest: undefined,
+      stop: vi.fn(async () => {}), notify: vi.fn(),
+      request: vi.fn(async (method) => {
+        if (method === "session/list") return { sessions: [{ sessionId: "existing", cwd: process.cwd(), title: "Existing" }] };
+        if (method === "session/new") return { sessionId: "fresh", configOptions: configuration() };
+        if (method === "session/load") return {};
+        if (method === "session/close") return {};
+        if (method === "session/prompt") return new Promise(resolve => { finish = resolve; });
+        throw new Error(method);
+      }),
+    };
+    const events: RuntimeEvent[] = [];
+    const runtime = new AgyRuntime(async () => client, "local", undefined, { taskPollMs: 40 });
+    runtime.setEventSink(event => { RuntimeEventSchema.parse(event); events.push(event); });
+    const latestTasks = () => events.flatMap(e => e.type === "execution.tasks" ? [e.tasks] : []).at(-1);
+    return { client, runtime, events, latestTasks, finish: (value: unknown) => finish(value) };
+  }
+
+  it("emits live spawn, child permission waiting (including background post-turn waits), idle, kill, and disconnect stale", async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), "orbis-agy-runtime-tasks-"));
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+    const { client, runtime, events, latestTasks, finish } = setupWithBrain(brainDir);
+    const id = "agy:fresh";
+    try {
+      await runtime.start();
+      await runtime.activate({ type: "new", cwd: process.cwd() });
+      runtime.dispatchCommand(id, "p1", { type: "user_message", text: "delegate work", messageId: "m1" });
+
+      // Parent spawns child-1 via invoke_subagent and child-1 starts working.
+      await writeAgyLog(brainDir, "fresh", [
+        {
+          step_index: 0, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: iso(100),
+          tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Code Reviewer\"", TypeName: "\"research\"", Prompt: "\"SECRET\"" } }],
+        },
+        {
+          step_index: 1, source: "MODEL", type: "GENERIC", status: "DONE", created_at: iso(200),
+          content: "Created the following subagent:\n{\"conversationId\":\"child-1\"}\n",
+        },
+      ]);
+      await writeAgyLog(brainDir, "child-1", [
+        { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: iso(250), content: "sender=fresh" },
+      ]);
+      client.onNotification?.("session/update", {
+        sessionId: "fresh",
+        update: { sessionUpdate: "tool_call", toolCallId: "tc-spawn", name: "invoke_subagent", title: "Invoke Subagent", status: "completed" },
+      });
+
+      await vi.waitFor(() => expect(latestTasks()).toEqual({
+        availability: "ready",
+        truncated: false,
+        items: [{ id: "child-1", title: "Code Reviewer", kind: "research", status: "running" }],
+      }));
+      expect(JSON.stringify(events)).not.toContain("SECRET");
+
+      // Parent turn ends while child-1 continues running in the background.
+      finish({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(runtime.directoryEntries()[0]?.status).toBe("idle"));
+
+      // Unrelated out-of-turn main permission is still cancelled.
+      const strayRespond = vi.fn();
+      client.onRequest?.({
+        method: "session/request_permission",
+        params: { sessionId: "fresh", toolCall: { toolCallId: "stray-main", title: "Shell" }, options: [oneTimeApproval] },
+        respond: strayRespond, reject: vi.fn(),
+      });
+      expect(strayRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "cancelled" } });
+
+      // Background child permission (<childId>:<stepId>) is accepted in ask mode and marks child waiting.
+      const childRespond = vi.fn();
+      client.onRequest?.({
+        method: "session/request_permission",
+        params: { sessionId: "fresh", toolCall: { toolCallId: "child-1:step-2", title: "Run tests" }, options: [oneTimeApproval] },
+        respond: childRespond, reject: vi.fn(),
+      });
+      expect(childRespond).not.toHaveBeenCalled();
+      expect(latestTasks()?.items).toEqual([{ id: "child-1", title: "Code Reviewer", kind: "research", status: "waiting" }]);
+
+      const card = events.filter(e => e.type === "interaction.requested").at(-1)?.request;
+      if (card?.kind !== "select") throw new Error("Expected child permission card");
+      runtime.dispatchCommand(id, "approve-child", {
+        type: "interaction.respond", requestId: card.requestId, extensionId: card.extensionId,
+        response: { kind: "select", value: card.options[0]!.value },
+      });
+      expect(childRespond).toHaveBeenCalledExactlyOnceWith(acceptedOnce);
+      expect(latestTasks()?.items).toEqual([{ id: "child-1", title: "Code Reviewer", kind: "research", status: "running" }]);
+
+      // Background child completes its turn -> polling transitions it to idle without another parent turn.
+      await writeAgyLog(brainDir, "child-1", [
+        { step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: iso(250), content: "sender=fresh" },
+        { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: iso(400), content: "Review complete" },
+      ]);
+      await vi.waitFor(() => expect(latestTasks()).toEqual({
+        availability: "ready",
+        truncated: false,
+        items: [{ id: "child-1", title: "Code Reviewer", kind: "research", status: "idle" }],
+      }));
+
+      // Disconnect emits stale inventory retaining last-known items with availability: "unknown", truncated: false.
+      client.onExit?.("cli exited");
+      expect(latestTasks()).toEqual({
+        availability: "unknown",
+        truncated: false,
+        items: [{ id: "child-1", title: "Code Reviewer", kind: "research", status: "idle" }],
+      });
+    } finally {
+      await runtime.stop();
+      await rm(brainDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers existing subagents on session/load and republishes them on announce and session.sync", async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), "orbis-agy-runtime-resume-"));
+    const past = "2026-12-10T10:00:00Z";
+    await writeAgyLog(brainDir, "existing", [
+      {
+        step_index: 0, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: past,
+        tool_calls: [{ name: "invoke_subagent", args: { Role: "\"Past Auditor\"", TypeName: "\"research\"" } }],
+      },
+      {
+        step_index: 1, source: "MODEL", type: "GENERIC", status: "DONE", created_at: past,
+        content: "Created the following subagent:\n{\"conversationId\":\"old-child\"}\n",
+      },
+    ]);
+    await writeAgyLog(brainDir, "old-child", [
+      { step_index: 0, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: past, content: "finished" },
+    ]);
+
+    const { runtime, events, latestTasks } = setupWithBrain(brainDir);
+    try {
+      await runtime.start();
+      await runtime.activate({ type: "resume", sessionId: "agy:existing" });
+      await vi.waitFor(() => expect(latestTasks()).toEqual({
+        availability: "ready",
+        truncated: false,
+        items: [{ id: "old-child", title: "Past Auditor", kind: "research", status: "idle" }],
+      }));
+
+      const beforeAnnounce = events.length;
+      runtime.announce("agy:existing");
+      expect(events.slice(beforeAnnounce).some(e => e.type === "execution.tasks" && e.tasks.items[0]?.id === "old-child")).toBe(true);
+
+      const beforeSync = events.length;
+      runtime.dispatchCommand("agy:existing", "sync-1", { type: "session.sync", sessionId: "agy:existing", syncId: "s1", range: "preview" });
+      expect(events.slice(beforeSync).some(e => e.type === "execution.tasks" && e.tasks.items[0]?.id === "old-child")).toBe(true);
+    } finally {
+      await runtime.stop();
+      await rm(brainDir, { recursive: true, force: true });
+    }
   });
 });

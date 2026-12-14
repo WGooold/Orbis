@@ -79,7 +79,7 @@ Item {
         visible: root.selected
         anchors.fill: parent
         anchors.margins: -3
-        radius: Math.round(width * 0.25)
+        radius: root.width >= 44 ? Theme.radiusSm : Theme.radiusXs
         color: "transparent"
         border.width: 2.5
         border.color: Theme.accent

@@ -525,14 +525,14 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(entry.isHittable)
             XCTAssertGreaterThanOrEqual(entry.frame.height, 44)
             XCTAssertFalse(backToChat.exists)
-            // BOT-TOOLBAR-01：工作台与设置同排，独立点击区域在设置右侧。
-            let settingsBtn = app.buttons["orbis-bot-settings"]
-            XCTAssertTrue(settingsBtn.isHittable)
-            XCTAssertGreaterThanOrEqual(entry.frame.minX, settingsBtn.frame.maxX)
-            XCTAssertEqual(entry.frame.midY, settingsBtn.frame.midY, accuracy: 1)
+            // BOT-TOOLBAR-01：工作台与更多菜单同排，独立点击区域在菜单右侧。
+            let menuBtn = app.buttons["bot-chat-menu"]
+            XCTAssertTrue(menuBtn.isHittable)
+            XCTAssertGreaterThanOrEqual(entry.frame.minX, menuBtn.frame.maxX)
+            XCTAssertEqual(entry.frame.midY, menuBtn.frame.midY, accuracy: 1)
             // BOT-TOOLBAR-02：提醒角标不能改变圆形按钮尺寸或盖住点击区域。
-            XCTAssertEqual(entry.frame.width, settingsBtn.frame.width, accuracy: 1)
-            XCTAssertEqual(entry.frame.height, settingsBtn.frame.height, accuracy: 1)
+            XCTAssertEqual(entry.frame.width, menuBtn.frame.width, accuracy: 1)
+            XCTAssertEqual(entry.frame.height, menuBtn.frame.height, accuracy: 1)
             capture("orbis-bot-toolbar-\(suffix)", app: app)
             let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
             if UIDevice.current.userInterfaceIdiom == .phone {
@@ -603,6 +603,9 @@ final class OrbisUITests: XCTestCase {
             backToBot.tap()
             XCTAssertTrue(drawerBtn.waitForExistence(timeout: 5), "从普通会话返回后应回到 Bot 主对话页")
 
+            XCTAssertTrue(menuBtn.waitForExistence(timeout: 4))
+            menuBtn.tap()
+            let settingsBtn = app.buttons["orbis-bot-settings"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4))
             settingsBtn.tap()
 
@@ -6259,6 +6262,9 @@ final class OrbisUITests: XCTestCase {
         saveShot("05-project-bot-workspace-scope-topbar", app: app)
 
         // Screenshot 06: Bot Settings showing editable bound projectDirs (已选 2 个)
+        let menuBtn = app.buttons["bot-chat-menu"]
+        XCTAssertTrue(menuBtn.waitForExistence(timeout: 5))
+        menuBtn.tap()
         let settingsBtn = app.buttons["orbis-bot-settings"]
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 5))
         settingsBtn.tap()
@@ -6600,6 +6606,9 @@ final class OrbisUITests: XCTestCase {
             }
 
             // 6. Open Bot Settings -> 5-way engine picker + switch confirmation dialog
+            let moreMenuBtn = app.buttons["bot-chat-menu"]
+            XCTAssertTrue(moreMenuBtn.waitForExistence(timeout: 6))
+            moreMenuBtn.tap()
             let settingsBtn = app.buttons["orbis-bot-settings"]
             XCTAssertTrue(settingsBtn.waitForExistence(timeout: 6))
             settingsBtn.tap()

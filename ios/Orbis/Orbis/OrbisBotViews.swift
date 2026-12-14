@@ -10,6 +10,64 @@ func orbisBotAccent(_ palette: OrbisPalette) -> Color {
     palette.accent
 }
 
+// CAPSULE-OPTICAL-01 (ADR-0070): concentric nested corner radius & Dynamic Island capsule optical compensation.
+func orbisConcentricRadius(outer: CGFloat, inset: CGFloat, min minRadius: CGFloat = 4) -> CGFloat {
+    max(minRadius, (outer - inset).rounded())
+}
+
+func orbisCapsuleIconPadding(height: CGFloat, glyphSize: CGFloat) -> CGFloat {
+    let h = max(16, height)
+    if glyphSize < 12 { return max(8, (h * 0.34).rounded()) }
+    return max(6, ((h - glyphSize) / 2).rounded())
+}
+
+func orbisCapsuleTextPadding(height: CGFloat) -> CGFloat {
+    max(10, (max(16, height) * 0.44).rounded())
+}
+
+func orbisCapsuleOpticalShift(height: CGFloat, hasLeadingGlyph: Bool, hasTrailingGlyph: Bool) -> CGFloat {
+    guard hasLeadingGlyph != hasTrailingGlyph else { return 0 }
+    let shift = max(1, (max(16, height) * 0.05).rounded())
+    return hasLeadingGlyph ? -shift : shift
+}
+
+/// Text-only status/origin capsule badge complying with ADR-0070 CAPSULE-OPTICAL-01.
+struct BotStatusCapsuleBadge: View {
+    let text: String
+    let tint: Color
+    let background: Color
+    var height: CGFloat = 22
+
+    var body: some View {
+        Text(text)
+            .font(.orbisCaption(.semibold))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, orbisCapsuleTextPadding(height: height))
+            .frame(height: height)
+            .background(background, in: Capsule())
+    }
+}
+
+/// Numeric count badge: pure circle for 1-character counts, optical capsule for 2+ characters.
+struct BotCountCapsuleBadge: View {
+    let text: String
+    let tint: Color
+    let background: Color
+    var height: CGFloat = 22
+
+    var body: some View {
+        let single = text.count <= 1
+        Text(text)
+            .font(.orbisCaption(.semibold).monospacedDigit())
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .padding(.horizontal, single ? 0 : orbisCapsuleTextPadding(height: height))
+            .frame(minWidth: height, minHeight: height)
+            .background(background, in: Capsule())
+    }
+}
+
 
 struct OrbisBotGlyph: View {
     var filled: Bool = false
@@ -186,6 +244,7 @@ struct OrbisBotCharacterAvatar: View {
                     ? palette.error
                     : palette.faint
         let shouldAnimate = animated && !reduceMotion && status != "offline"
+        let avatarRadius: CGFloat = size >= 44 ? 12 : 8
         ZStack(alignment: .bottomTrailing) {
             Group {
                 #if canImport(UIKit) && canImport(ImageIO)
@@ -208,10 +267,11 @@ struct OrbisBotCharacterAvatar: View {
                 #endif
             }
             .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: avatarRadius, style: .continuous))
             .opacity(status == "offline" ? 0.52 : 1.0)
             .overlay {
                 if selected {
-                    RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                    RoundedRectangle(cornerRadius: avatarRadius, style: .continuous)
                         .stroke(palette.accent, lineWidth: 2.5)
                         .padding(-3)
                 }
@@ -404,46 +464,65 @@ struct OrbisBotEnginePicker: View {
     }
 }
 
-/// Only mounted from the live ChatView, so the menu inherits the actual workspace,
-/// transfer flight and session owner. Settings and the workbench remain one tap away.
+/// Unified overflow menu in the Bot top bar: consolidates Bot Settings, Shared Workspace,
+/// History, Downloads, and Refresh so the header stays calm (Menu + Identity on left, More + Workbench on right).
 private struct BotChatMenu: View {
-    let model: ChatScreenModel
-    let actions: ChatSessionActions
+    let store: OrbisStore
+    let model: ChatScreenModel?
+    let actions: ChatSessionActions?
+    let onOpenSettings: () -> Void
     let onDownloads: () -> Void
     @Environment(\.sharedWorkspacePresentation) private var workspace
     @Environment(\.downloadFlight) private var downloadFlight
     @State private var historyOpen = false
 
     var body: some View {
-        let button = OrbisMenuIconButton(symbol: "ellipsis", label: L10n.tr("会话操作")) {
-            var items = [OrbisMenuItem(title: L10n.tr("会话历史"), symbol: "clock.arrow.circlepath",
-                                       identifier: "bot-chat-history") {
-                guard actions.isCurrent else { return }
-                historyOpen = true
-            }]
-            if let workspace, actions.connection.supportsSharedWorkspace {
+        let secured = store.connection == .secured
+        let button = OrbisMenuIconButton(symbol: "ellipsis", label: L10n.tr("更多操作")) {
+            var items: [OrbisMenuItem] = [
+                OrbisMenuItem(title: L10n.tr("Bot 设置"), symbol: "slider.horizontal.3",
+                              disabled: !secured, identifier: "orbis-bot-settings") {
+                    onOpenSettings()
+                }
+            ]
+            if let workspace, store.activeConnection.supportsSharedWorkspace {
                 items.append(OrbisMenuItem(title: L10n.tr("工作区"), symbol: "folder",
-                                           checked: workspace.isOpen, disabled: actions.connection.connection != .secured,
+                                           checked: workspace.isOpen, disabled: !secured,
                                            identifier: "orbis-bot-workspace-btn") {
-                    guard actions.isCurrent, actions.connection.supportsSharedWorkspace,
-                          actions.connection.connection == .secured else { return }
+                    guard store.activeConnection.supportsSharedWorkspace, secured else { return }
+                    if let actions, !actions.isCurrent { return }
                     workspace.toggle()
                 })
             }
-            items.append(OrbisMenuItem(title: L10n.tr("下载"), symbol: "arrow.down.to.line", identifier: "chat-downloads") {
-                if actions.isCurrent { onDownloads() }
-            })
-            items.append(OrbisMenuItem(title: L10n.tr("刷新会话"), symbol: "arrow.clockwise", identifier: "bot-chat-refresh") {
-                guard actions.isCurrent else { return }
-                actions.connection.refreshHostBot()
-                actions.refresh()
-            })
+            if model != nil, let actions {
+                items.append(OrbisMenuItem(title: L10n.tr("会话历史"), symbol: "clock.arrow.circlepath",
+                                           identifier: "bot-chat-history") {
+                    guard actions.isCurrent else { return }
+                    historyOpen = true
+                })
+            }
+            if store.selectedHostId != nil {
+                items.append(OrbisMenuItem(title: L10n.tr("下载"), symbol: "arrow.down.to.line", identifier: "chat-downloads") {
+                    if let actions, !actions.isCurrent { return }
+                    onDownloads()
+                })
+            }
+            if let actions {
+                items.append(OrbisMenuItem(title: L10n.tr("刷新会话"), symbol: "arrow.clockwise",
+                                           disabled: !secured, identifier: "bot-chat-refresh") {
+                    guard actions.isCurrent else { return }
+                    actions.connection.refreshHostBot()
+                    actions.refresh()
+                })
+            }
             return items
         }
         .accessibilityIdentifier("bot-chat-menu")
         .orbisBottomSheet(isPresented: $historyOpen) {
-            BotTranscriptHistory(model: model, actions: actions, close: { historyOpen = false })
-                .orbisSheet([.medium, .large])
+            if let model, let actions {
+                BotTranscriptHistory(model: model, actions: actions, close: { historyOpen = false })
+                    .orbisSheet([.medium, .large])
+            }
         }
         if let downloadFlight { button.downloadFlightTarget(downloadFlight) } else { button }
     }
@@ -592,7 +671,7 @@ struct OrbisBotTopBar: View {
                         ZStack {
                             OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: effectiveStatus, size: 34, showStatusDot: false, ringColor: palette.lift)
                                 .frame(width: 42, height: 42)
-                                .neuSurface(inset: false, radius: 14, intensity: 0.45)
+                                .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.45)
                         }
                         .frame(width: 46, height: 46)
                         .overlay(alignment: .topTrailing) {
@@ -612,7 +691,7 @@ struct OrbisBotTopBar: View {
                     .accessibilityLabel(L10n.tr("切换 Bot"))
                     .accessibilityIdentifier("orbis-bot-switcher-btn")
                 } else {
-                    OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: effectiveStatus, size: 36, showStatusDot: true, ringColor: palette.base)
+                    OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: effectiveStatus, size: 34, showStatusDot: false, ringColor: palette.base)
                 }
 
                 Button {
@@ -638,9 +717,11 @@ struct OrbisBotTopBar: View {
                             }
                             Text({
                                 let statusText = orbisBotStatusSummary(snap)
+                                let scope = formatBotProjectScope(snap?.projectDirs ?? [])
+                                let hasModel = !(subtitleModel ?? "").isEmpty
                                 let base: String
-                                if let scope = formatBotProjectScope(snap?.projectDirs ?? []), !scope.isEmpty {
-                                    base = "\(scope)  \(statusText)"
+                                if let scope, !scope.isEmpty {
+                                    base = hasModel ? scope : "\(scope)  \(statusText)"
                                 } else {
                                     base = statusText
                                 }
@@ -666,22 +747,14 @@ struct OrbisBotTopBar: View {
                 .accessibilityIdentifier("orbis-bot-topbar-title")
             }
         } trailing: {
-            if let runtime, store.chatScreens.actions.runtimeId == runtime.runtimeId {
-                BotChatMenu(model: store.chatScreens, actions: store.chatScreens.actions, onDownloads: onDownloads)
-            } else {
-                if store.activeConnection.supportsSharedWorkspace, let workspace {
-                    SharedWorkspaceHeaderButton(state: workspace, accent: palette.accent) { workspace.toggle() }
-                        .disabled(store.connection != .secured)
-                        .accessibilityIdentifier("orbis-bot-workspace-btn")
-                }
-                if store.selectedHostId != nil {
-                    OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
-                        .accessibilityIdentifier("chat-downloads")
-                }
-            }
-            OrbisIconButton(symbol: "slider.horizontal.3", label: L10n.tr("Bot 设置"), action: onOpenSettings)
-                .disabled(store.connection != .secured)
-                .accessibilityIdentifier("orbis-bot-settings")
+            let liveActions = runtime.flatMap { store.chatScreens.actions.runtimeId == $0.runtimeId ? store.chatScreens.actions : nil }
+            BotChatMenu(
+                store: store,
+                model: liveActions != nil ? store.chatScreens : nil,
+                actions: liveActions,
+                onOpenSettings: onOpenSettings,
+                onDownloads: onDownloads
+            )
             ZStack(alignment: .topTrailing) {
                 let activeTint: Color? = personal ? palette.warning : (count > 0 ? palette.accent : nil)
                 OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), tint: activeTint, action: onOpenWorkbench)
@@ -689,10 +762,12 @@ struct OrbisBotTopBar: View {
                     .accessibilityIdentifier("orbis-bot-workbench-entry")
                 if count > 0 {
                     let tint = personal ? palette.warning : palette.accent
-                    OrbisMotionText(count > 99 ? "99+" : String(count))
+                    let badgeText = count > 99 ? "99+" : String(count)
+                    let badgeHeight: CGFloat = 20
+                    OrbisMotionText(badgeText)
                         .font(.orbisCaption(.semibold).monospacedDigit())
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 20, minHeight: 20)
+                        .padding(.horizontal, badgeText.count <= 1 ? 0 : orbisCapsuleTextPadding(height: badgeHeight))
+                        .frame(minWidth: badgeHeight, minHeight: badgeHeight)
                         .foregroundStyle(tint)
                         .background(tint.opacity(0.14), in: Capsule())
                         .background(palette.lift, in: Capsule())
@@ -811,12 +886,11 @@ private struct OrbisBotSwitcherSheet: View {
                                 }
                                 Spacer(minLength: 4)
                                 if pending > 0 {
-                                    Text("\(pending)")
-                                        .font(.orbisCaption(.semibold).monospacedDigit())
-                                        .foregroundStyle(palette.warning)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(palette.warning.opacity(0.15), in: Capsule())
+                                    BotCountCapsuleBadge(
+                                        text: "\(pending)",
+                                        tint: palette.warning,
+                                        background: palette.warning.opacity(0.15)
+                                    )
                                 }
                                 if selected {
                                     Image(systemName: "checkmark")
@@ -829,7 +903,7 @@ private struct OrbisBotSwitcherSheet: View {
                             .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
                             .background {
                                 if selected {
-                                    Color.clear.neuSurface(inset: true, radius: 14, intensity: 0.45)
+                                    Color.clear.neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.45)
                                 }
                             }
                             .contentShape(Rectangle())
@@ -936,7 +1010,7 @@ struct OrbisBotProjectDirsSection: View {
             }
 
             if selectedDirs.isEmpty {
-                Text(isDefaultBot ? L10n.tr("全部工作区") : L10n.tr("尚未选择目录，点击右上角可一次多选"))
+                Text(isDefaultBot ? L10n.tr("全部工作区") : L10n.tr("尚未选择目录"))
                     .font(.orbisCaption())
                     .foregroundStyle(palette.secondary)
             } else {
@@ -974,7 +1048,7 @@ struct OrbisBotProjectDirsSection: View {
                         .padding(.leading, 12)
                         .padding(.trailing, 2)
                         .frame(minHeight: 48)
-                        .neuSurface(inset: false, radius: 12, intensity: 0.34)
+                        .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.34)
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("orbis-bot-selected-dir-\(idx)")
                     }
@@ -986,10 +1060,11 @@ struct OrbisBotProjectDirsSection: View {
                     HStack(spacing: 8) {
                         ForEach(suggestions, id: \.self) { dir in
                             let base = botPathBasename(dir)
+                            let chipHeight: CGFloat = 36
                             Button {
                                 toggleDir(dir)
                             } label: {
-                                HStack(spacing: 4) {
+                                HStack(spacing: 5) {
                                     Image(systemName: "plus")
                                         .font(.system(size: 12, weight: .semibold))
                                     Text(base)
@@ -997,9 +1072,13 @@ struct OrbisBotProjectDirsSection: View {
                                         .lineLimit(1)
                                 }
                                 .foregroundStyle(palette.secondary)
-                                .padding(.horizontal, 12)
+                                .padding(.leading, orbisCapsuleIconPadding(height: chipHeight, glyphSize: 12))
+                                .padding(.trailing, orbisCapsuleTextPadding(height: chipHeight))
+                                .offset(x: orbisCapsuleOpticalShift(height: chipHeight, hasLeadingGlyph: true, hasTrailingGlyph: false))
+                                .frame(height: chipHeight)
+                                .neuSurface(inset: false, radius: chipHeight / 2, intensity: 0.32)
                                 .frame(minHeight: 48)
-                                .neuSurface(inset: false, radius: 14, intensity: 0.32)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("orbis-bot-known-dir-\(base)")
@@ -1045,21 +1124,13 @@ struct OrbisBotCreateSheet: View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                OrbisBotCharacterAvatar(avatarId: selectedAvatarId, size: 54, animated: true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(trimmedName.isEmpty ? L10n.tr("新建项目 Bot") : trimmedName)
-                        .font(.orbisTitle())
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                    Text(L10n.tr("绑定项目关联文件夹，独立把控上下文与记忆"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.secondary)
-                }
+                OrbisBotCharacterAvatar(avatarId: selectedAvatarId, size: 46, animated: true)
+                Text(trimmedName.isEmpty ? L10n.tr("新建项目 Bot") : trimmedName)
+                    .font(.orbisTitle())
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
                 Spacer()
-                Button(L10n.tr("关闭")) { dismiss() }
-                    .font(.orbisLabel(.medium))
-                    .foregroundStyle(palette.secondary)
-                    .frame(minHeight: 48)
+                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismiss() }
             }
 
             ScrollView {
@@ -1224,6 +1295,7 @@ struct OrbisBotFormationSelector: View {
             Menu {
                 OrbisBotFormationMenuSection(selected: $selected)
             } label: {
+                let pillHeight: CGFloat = 30
                 HStack(spacing: 5) {
                     OrbisBotFormationIcon(preset: selected, tint: tint, size: 14)
                     Text(L10n.tr(selected.label))
@@ -1234,8 +1306,9 @@ struct OrbisBotFormationSelector: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(tint)
                 }
-                .padding(.horizontal, active ? 10 : 6)
-                .padding(.vertical, 6)
+                .padding(.leading, active ? orbisCapsuleIconPadding(height: pillHeight, glyphSize: 14) : 6)
+                .padding(.trailing, active ? orbisCapsuleIconPadding(height: pillHeight, glyphSize: 10) : 6)
+                .frame(height: pillHeight)
                 .background(active ? palette.accentSoft : Color.clear, in: Capsule())
                 .frame(minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
@@ -1312,7 +1385,7 @@ struct OrbisBotEmptyFormationCards: View {
                     HStack(spacing: 12) {
                         OrbisBotFormationIcon(preset: preset, tint: palette.accent, size: 18)
                             .frame(width: 34, height: 34)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.accentSoft))
+                            .background(RoundedRectangle(cornerRadius: orbisConcentricRadius(outer: OrbisRadius.control, inset: 10, min: 8), style: .continuous).fill(palette.accentSoft))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L10n.tr(preset.label))
                                 .font(.orbisLabel(.semibold))
@@ -1331,7 +1404,7 @@ struct OrbisBotEmptyFormationCards: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                    .neuSurface(inset: active, radius: 14, intensity: active ? 0.45 : 0.35)
+                    .neuSurface(inset: active, radius: OrbisRadius.control, intensity: active ? 0.45 : 0.35)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("orbis-bot-empty-formation-\(preset.rawValue)")
@@ -1376,7 +1449,7 @@ private func workbenchProgress(_ card: BotWorkbenchGroup) -> String {
         let active = group.nodes.filter { $0.status == "running" || $0.status == "rejected" || $0.verdict == "request_changes" }
         parts.append(active.isEmpty ? collabNodeStatusDisplayName(card.status) : active.prefix(2).map(stage).joined(separator: " + "))
     }
-    return parts.joined(separator: " · ")
+    return parts.joined(separator: "  ")
 }
 
 @MainActor
@@ -1648,6 +1721,9 @@ struct OrbisBotLiveWorkbench: View {
         OrbisHeader {
             if selecting {
                 OrbisIconButton(symbol: "xmark", label: L10n.tr("退出多选")) { selected = [] }
+            } else {
+                OrbisIconButton(symbol: "chevron.left", label: L10n.tr("返回聊天"), action: onReturn)
+                    .accessibilityIdentifier("orbis-bot-workbench-return")
             }
         } title: {
             if selecting {
@@ -1657,10 +1733,7 @@ struct OrbisBotLiveWorkbench: View {
             }
         } trailing: {
             OrbisSelectionToolbar(selecting: selecting) { _ in
-                Button(L10n.tr("返回聊天"), action: onReturn)
-                    .font(.orbisLabel(.semibold)).foregroundStyle(palette.accent)
-                    .buttonStyle(NeuButtonStyle(padding: 12))
-                    .accessibilityIdentifier("orbis-bot-workbench-return")
+                EmptyView()
             } selected: {
                 Button(L10n.tr("关闭")) { close(selected) }
                     .font(.orbisLabel(.semibold)).foregroundStyle(palette.error)
@@ -1676,50 +1749,38 @@ struct OrbisBotLiveWorkbench: View {
     @ViewBuilder
     private func workbenchMetricStrip(board: BotWorkbench, externalCount: Int, palette: OrbisPalette) -> some View {
         let dispatchedCount = board.items.count - board.watchedCount
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if board.personalCount > 0 {
-                    workbenchMetricPill(L10n.tr("{0} 项待确认", board.personalCount), tint: palette.warning, emphasized: true, palette: palette)
-                }
-                if board.runningCount > 0 {
-                    workbenchMetricPill(L10n.tr("{0} 项进行中", board.runningCount), tint: palette.accent, emphasized: true, palette: palette)
-                }
-                if !board.groups.isEmpty {
-                    workbenchMetricPill(L10n.tr("{0} 个协作组", board.groups.count), tint: palette.secondary, emphasized: false, palette: palette)
-                }
-                if dispatchedCount > 0 && board.runningCount == 0 {
-                    workbenchMetricPill(L10n.tr("{0} 项任务", dispatchedCount), tint: palette.secondary, emphasized: false, palette: palette)
-                }
-                if board.watchedCount > 0 {
-                    workbenchMetricPill(L10n.tr("{0} 项跟踪", board.watchedCount), tint: palette.secondary, emphasized: false, palette: palette)
-                }
-                if board.groups.isEmpty && board.items.isEmpty && externalCount > 0 {
-                    workbenchMetricPill(L10n.tr("电脑运行会话 {0} 个", externalCount), tint: palette.secondary, emphasized: false, palette: palette)
-                }
+        let segments: [(String, Color, Bool)] = {
+            var list: [(String, Color, Bool)] = []
+            if board.personalCount > 0 { list.append((L10n.tr("{0} 项待确认", board.personalCount), palette.warning, true)) }
+            if board.runningCount > 0 { list.append((L10n.tr("{0} 项进行中", board.runningCount), palette.accent, true)) }
+            if !board.groups.isEmpty { list.append((L10n.tr("{0} 个协作组", board.groups.count), palette.secondary, false)) }
+            if dispatchedCount > 0 && board.runningCount == 0 { list.append((L10n.tr("{0} 项任务", dispatchedCount), palette.secondary, false)) }
+            if board.watchedCount > 0 { list.append((L10n.tr("{0} 项跟踪", board.watchedCount), palette.secondary, false)) }
+            if board.groups.isEmpty && board.items.isEmpty && externalCount > 0 {
+                list.append((L10n.tr("电脑运行会话 {0} 个", externalCount), palette.secondary, false))
             }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func workbenchMetricPill(_ label: String, tint: Color, emphasized: Bool, palette: OrbisPalette) -> some View {
-        HStack(spacing: 5) {
-            if emphasized {
-                Circle()
-                    .fill(tint)
-                    .frame(width: 6, height: 6)
-            }
-            OrbisMotionText(label)
-                .font(.orbisCaption(.semibold).monospacedDigit())
-                .foregroundStyle(tint)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background {
-            if emphasized {
-                Capsule().fill(tint.opacity(palette.dark ? 0.16 : 0.10))
+            return list
+        }()
+        if !segments.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                        HStack(spacing: 5) {
+                            if seg.2 {
+                                Circle()
+                                    .fill(seg.1)
+                                    .frame(width: 6, height: 6)
+                            }
+                            OrbisMotionText(seg.0)
+                                .font(.orbisCaption(seg.2 ? .semibold : .medium).monospacedDigit())
+                                .foregroundStyle(seg.1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
             }
         }
-        .neuSurface(inset: false, radius: 14, intensity: 0.3)
     }
 
     var body: some View {
@@ -1847,12 +1908,11 @@ struct OrbisBotLiveWorkbench: View {
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(collabModeDisplayName(group.mode))
-                            .font(.orbisCaption(.semibold))
-                            .foregroundStyle(palette.accent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 2)
-                            .background(palette.accentSoft, in: Capsule())
+                        BotStatusCapsuleBadge(
+                            text: collabModeDisplayName(group.mode),
+                            tint: palette.accent,
+                            background: palette.accentSoft
+                        )
                         Text(group.title)
                             .font(.orbisBody(.semibold))
                             .foregroundStyle(palette.text)
@@ -2137,13 +2197,11 @@ struct OrbisBotDecisionDock: View {
                     .font(.orbisCaption(.semibold))
                     .foregroundStyle(palette.warning)
                 if remainingCount > 0 {
-                    Text("+\(remainingCount)")
-                        .font(.orbisCaption(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(palette.warning.opacity(0.16), in: Capsule())
+                    BotCountCapsuleBadge(
+                        text: "+\(remainingCount)",
+                        tint: palette.warning,
+                        background: palette.warning.opacity(0.16)
+                    )
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 5) {
@@ -2174,7 +2232,7 @@ struct OrbisBotDecisionDock: View {
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .neuSurface(inset: true, radius: 10, intensity: 0.35)
+                    .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: OrbisRadius.cardPadding), intensity: 0.35)
                     .allowsHitTesting(false)
             }
 
@@ -2245,13 +2303,12 @@ struct OrbisBotDecisionDock: View {
                     .foregroundStyle(palette.text)
                     .lineLimit(1)
                 if remainingCount > 0 {
-                    Text("+\(remainingCount)")
-                        .font(.orbisCaption(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(isDraft ? palette.accent : palette.warning)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background((isDraft ? palette.accent : palette.warning).opacity(0.16), in: Capsule())
+                    let badgeTint = isDraft ? palette.accent : palette.warning
+                    BotCountCapsuleBadge(
+                        text: "+\(remainingCount)",
+                        tint: badgeTint,
+                        background: badgeTint.opacity(0.16)
+                    )
                 }
                 Spacer(minLength: 4)
                 Button {
@@ -2368,7 +2425,7 @@ private struct OrbisBotSettledArchiveBar: View {
                 .tint(palette.secondary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .neuSurface(inset: true, radius: 14, intensity: 0.32)
+                .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.32)
                 .padding(.horizontal, 16)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("orbis-bot-settled-line")
@@ -2412,7 +2469,7 @@ struct OrbisBotDrawerView: View {
         let busyConnection = store.connection == .connecting || store.connection == .online
         let connectionTone: Color = store.connection == .error ? palette.error : (secured ? palette.success : palette.warning)
         let connectionSummary: String = secured
-            ? "\(L10n.tr("已连接")) · \(pathTitle(store.activePath ?? "relay"))"
+            ? "\(L10n.tr("已连接"))  \(pathTitle(store.activePath ?? "relay"))"
             : connectionTitle(store.connection)
 
         VStack(alignment: .leading, spacing: 0) {
@@ -2451,8 +2508,8 @@ struct OrbisBotDrawerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Bottom zone: compact recessed 3-tile utility dock (Sessions · Agent · Settings)
-            drawerUtilityDock(
+            // Bottom zone: secondary push-navigation entries (each opens a full-screen page)
+            drawerNavigationList(
                 normalCount: normalRuntimes.count,
                 runningNormalCount: runningNormalCount,
                 hasUpdate: updates.availableUpdate != nil,
@@ -2493,7 +2550,7 @@ struct OrbisBotDrawerView: View {
                             .foregroundStyle(palette.accent)
                     }
                     .frame(width: 36, height: 36)
-                    .neuSurface(inset: true, radius: 11, intensity: 0.35)
+                    .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 12), intensity: 0.35)
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
@@ -2539,12 +2596,11 @@ struct OrbisBotDrawerView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.faint)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                .padding(12)
+                .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(NeuButtonStyle(selected: false, radius: 18, padding: 0))
+            .buttonStyle(NeuButtonStyle(selected: false, radius: OrbisRadius.card, padding: 0))
             .orbisAnchor(hostMenuAnchor)
             .accessibilityLabel(L10n.tr("切换电脑，当前 {0}", hostName))
             .accessibilityIdentifier("orbis-bot-drawer-host")
@@ -2574,33 +2630,34 @@ struct OrbisBotDrawerView: View {
                     .font(.orbisLabel(.semibold))
                     .foregroundStyle(palette.secondary)
                 if botsCount > 1 {
-                    OrbisMotionText("\(botsCount)")
-                        .font(.orbisCaption(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.faint)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(palette.lift, in: Capsule())
+                    BotCountCapsuleBadge(
+                        text: "\(botsCount)",
+                        tint: palette.faint,
+                        background: palette.lift
+                    )
                 }
             }
             Spacer(minLength: 4)
+            let createHeight: CGFloat = 34
             Button {
                 createSheetOpen = true
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: "plus")
                         .font(.system(size: 11, weight: .semibold))
                     Text(L10n.tr("新建"))
                         .font(.orbisCaption(.semibold))
                 }
                 .foregroundStyle(palette.accent)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.leading, orbisCapsuleIconPadding(height: createHeight, glyphSize: 13))
+                .padding(.trailing, orbisCapsuleTextPadding(height: createHeight))
+                .offset(x: orbisCapsuleOpticalShift(height: createHeight, hasLeadingGlyph: true, hasTrailingGlyph: false))
+                .frame(height: createHeight)
                 .background(
                     Capsule()
                         .fill(palette.accent.opacity(palette.dark ? 0.14 : 0.08))
                 )
-                .neuSurface(inset: false, radius: 17, intensity: 0.3)
-                .frame(minHeight: 34)
+                .neuSurface(inset: false, radius: createHeight / 2, intensity: 0.3)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2665,15 +2722,11 @@ struct OrbisBotDrawerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if item.needsYouCount > 0 {
-                    Text("\(item.needsYouCount)")
-                        .font(.orbisCaption(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(
-                            palette.warning.opacity(palette.dark ? 0.22 : 0.14),
-                            in: Capsule()
-                        )
+                    BotCountCapsuleBadge(
+                        text: "\(item.needsYouCount)",
+                        tint: palette.warning,
+                        background: palette.warning.opacity(palette.dark ? 0.22 : 0.14)
+                    )
                 } else if selected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 12.5, weight: .semibold))
@@ -2692,50 +2745,55 @@ struct OrbisBotDrawerView: View {
     }
 
     @ViewBuilder
-    private func drawerUtilityDock(normalCount: Int, runningNormalCount: Int, hasUpdate: Bool, palette: OrbisPalette) -> some View {
+    private func drawerNavigationList(normalCount: Int, runningNormalCount: Int, hasUpdate: Bool, palette: OrbisPalette) -> some View {
         let sessionsBadge: String? = runningNormalCount > 0 ? "\(runningNormalCount)" : (normalCount > 0 ? "\(normalCount)" : nil)
-        HStack(spacing: 4) {
-            drawerDockTile(
-                symbol: "bubble.left",
-                title: L10n.tr("普通会话"),
-                badgeText: sessionsBadge,
-                badgeAccent: runningNormalCount > 0,
-                showWarningDot: false,
-                palette: palette,
-                action: onOpenSessions
-            )
-            .accessibilityIdentifier("orbis-bot-drawer-sessions")
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(palette.faint.opacity(0.28))
+                .frame(height: 1)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
 
-            drawerDockTile(
-                symbol: "slider.horizontal.3",
-                title: "Agent",
-                badgeText: nil,
-                badgeAccent: false,
-                showWarningDot: false,
-                palette: palette,
-                action: onOpenProviders
-            )
-            .accessibilityIdentifier("orbis-bot-drawer-providers")
+            VStack(spacing: 2) {
+                drawerNavRow(
+                    symbol: "bubble.left",
+                    title: L10n.tr("普通会话"),
+                    badgeText: sessionsBadge,
+                    badgeAccent: runningNormalCount > 0,
+                    showWarningDot: false,
+                    palette: palette,
+                    action: onOpenSessions
+                )
+                .accessibilityIdentifier("orbis-bot-drawer-sessions")
 
-            drawerDockTile(
-                symbol: "gearshape",
-                title: L10n.tr("设置"),
-                badgeText: nil,
-                badgeAccent: false,
-                showWarningDot: hasUpdate,
-                palette: palette,
-                action: onOpenSettings
-            )
-            .accessibilityIdentifier("orbis-bot-drawer-settings")
+                drawerNavRow(
+                    symbol: "slider.horizontal.3",
+                    title: "Agent",
+                    badgeText: nil,
+                    badgeAccent: false,
+                    showWarningDot: false,
+                    palette: palette,
+                    action: onOpenProviders
+                )
+                .accessibilityIdentifier("orbis-bot-drawer-providers")
+
+                drawerNavRow(
+                    symbol: "gearshape",
+                    title: L10n.tr("设置"),
+                    badgeText: nil,
+                    badgeAccent: false,
+                    showWarningDot: hasUpdate,
+                    palette: palette,
+                    action: onOpenSettings
+                )
+                .accessibilityIdentifier("orbis-bot-drawer-settings")
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, persistent ? 12 : 10)
         }
-        .padding(4)
-        .neuSurface(inset: true, radius: 18, intensity: 0.4)
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-        .padding(.bottom, persistent ? 14 : 12)
     }
 
-    private func drawerDockTile(
+    private func drawerNavRow(
         symbol: String,
         title: String,
         badgeText: String?,
@@ -2748,41 +2806,36 @@ struct OrbisBotDrawerView: View {
             OrbisHaptics.selectionChanged()
             action()
         } label: {
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 4) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 16.5, weight: .medium))
-                        .foregroundStyle(badgeAccent ? palette.accent : palette.secondary)
-                    Text(title)
-                        .font(.orbisCaption(.medium))
-                        .foregroundStyle(palette.text)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, minHeight: 56)
-                .padding(.horizontal, 4)
-
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(badgeAccent ? palette.accent : palette.secondary)
+                    .frame(width: 22)
+                Text(title)
+                    .font(.orbisBody(.medium))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 if let badgeText, !badgeText.isEmpty {
-                    Text(badgeText)
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundStyle(badgeAccent ? palette.accent : palette.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            Capsule().fill(badgeAccent ? palette.accent.opacity(palette.dark ? 0.22 : 0.14) : palette.lift)
-                        )
-                        .padding(.top, 5)
-                        .padding(.trailing, 5)
+                    BotCountCapsuleBadge(
+                        text: badgeText,
+                        tint: badgeAccent ? palette.accent : palette.secondary,
+                        background: badgeAccent ? palette.accent.opacity(palette.dark ? 0.22 : 0.14) : palette.lift
+                    )
                 } else if showWarningDot {
                     Circle()
                         .fill(palette.warning)
                         .frame(width: 7, height: 7)
-                        .padding(.top, 7)
-                        .padding(.trailing, 7)
                 }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.faint)
             }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(NeuButtonStyle(selected: false, radius: 14, padding: 0))
+        .buttonStyle(OrbisBotDrawerRowStyle(selected: false, radius: 12))
     }
 }
 
@@ -2790,7 +2843,7 @@ private struct OrbisBotDrawerRowStyle: ButtonStyle {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     let selected: Bool
-    var radius: CGFloat = 14
+    var radius: CGFloat = OrbisRadius.control
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -2832,15 +2885,16 @@ private struct OrbisBotConnectionStrip: View {
             HStack(spacing: 8) {
                 ConnectionPill(connection: store.connection, path: store.activePath, stateLabel: true)
                 Spacer(minLength: 4)
+                let btnHeight: CGFloat = 36
                 Button {
                     store.reconnectSelectedHost()
                 } label: {
                     Text(L10n.tr("重新连接"))
                         .font(.orbisCaption(.semibold))
                         .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 36)
-                        .neuSurface(inset: false, radius: 10, intensity: 0.35)
+                        .padding(.horizontal, orbisCapsuleTextPadding(height: btnHeight))
+                        .frame(height: btnHeight)
+                        .neuSurface(inset: false, radius: btnHeight / 2, intensity: 0.35)
                 }
                 .buttonStyle(.plain)
                 .disabled(store.connection == .connecting)
@@ -3148,7 +3202,7 @@ struct OrbisBotWorkspaceView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(12)
-                .neuSurface(inset: true, radius: 12, intensity: 0.35)
+                .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.35)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
             }
@@ -3196,14 +3250,17 @@ struct OrbisBotWorkspaceView: View {
                         if store.connection == .secured && snap?.enabled != false {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
+                                    let chipHeight: CGFloat = 38
                                     ForEach(quickPrompts, id: \.self) { promptText in
                                         Button { sendColdPrompt(promptText) } label: {
                                             Text(promptText)
                                                 .font(.orbisCaption(.medium))
                                                 .foregroundStyle(palette.text)
-                                                .padding(.horizontal, 14)
+                                                .padding(.horizontal, orbisCapsuleTextPadding(height: chipHeight))
+                                                .frame(height: chipHeight)
+                                                .neuSurface(inset: false, radius: chipHeight / 2, intensity: 0.35)
                                                 .frame(minHeight: 44)
-                                                .neuSurface(inset: false, radius: 16, intensity: 0.35)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -3305,7 +3362,7 @@ struct OrbisAppModeSwitcherView: View {
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, minHeight: 54)
-                        .neuSurface(inset: selected, radius: 14, intensity: 0.45)
+                        .neuSurface(inset: selected, radius: OrbisRadius.control, intensity: 0.45)
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("orbis-app-mode-\(mode.rawValue)")
@@ -3508,7 +3565,7 @@ struct OrbisBotSettingsSheet: View {
                                         .foregroundStyle(palette.secondary)
                                         .padding(10)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                                        .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), intensity: 0.3)
                                 }
                             }
                         }
@@ -3801,7 +3858,7 @@ struct OrbisBotSettingsSheet: View {
                 .font(.orbisBody())
                 .scrollContentBackground(.hidden)
                 .frame(minHeight: 180)
-                .neuSurface(inset: true, radius: OrbisRadius.control, padding: 12)
+                .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), padding: 12)
                 .accessibilityIdentifier(activeDocAccessibilityId)
         }
         .padding(16)
@@ -3811,6 +3868,9 @@ struct OrbisBotSettingsSheet: View {
     @ViewBuilder
     private func docTabButton(key: String, label: String, dirty: Bool, palette: OrbisPalette) -> some View {
         let selected = activeDocKey == key
+        let tabHeight: CGFloat = 34
+        let startPad = orbisCapsuleTextPadding(height: tabHeight)
+        let endPad = dirty ? orbisCapsuleIconPadding(height: tabHeight, glyphSize: 6) : startPad
         Button {
             OrbisHaptics.selectionChanged()
             activeDocKey = key
@@ -3825,9 +3885,11 @@ struct OrbisBotSettingsSheet: View {
                         .frame(width: 6, height: 6)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .neuSurface(inset: selected, radius: 14, intensity: selected ? 0.5 : 0.25)
+            .padding(.leading, startPad)
+            .padding(.trailing, endPad)
+            .offset(x: orbisCapsuleOpticalShift(height: tabHeight, hasLeadingGlyph: false, hasTrailingGlyph: dirty))
+            .frame(height: tabHeight)
+            .neuSurface(inset: selected, radius: tabHeight / 2, intensity: selected ? 0.5 : 0.25)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("orbis-bot-doc-tab-\(key)")
@@ -3838,7 +3900,7 @@ struct OrbisBotSettingsSheet: View {
             guard let option = setting.options.first(where: { !$0.value.isEmpty && $0.value == workerPermissions[setting.id] }) else { return nil }
             return L10n.hostText(setting.label) + ": " + L10n.hostText(option.label)
         }
-        return selected.isEmpty ? L10n.hostText("跟随原生默认") : selected.joined(separator: " · ")
+        return selected.isEmpty ? L10n.hostText("跟随原生默认") : selected.joined(separator: "  ")
     }
 
     private func syncDraft(_ snap: HostBotSnapshotUi?, forceReset: Bool) {
@@ -3920,7 +3982,7 @@ struct BotActivityLog: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .monospacedDigit()
                     .padding(10)
-                    .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                    .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: OrbisRadius.cardPadding), intensity: 0.3)
                     .padding(.top, 4)
             }
             .font(.orbisCaption(.medium))

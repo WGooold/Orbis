@@ -9,7 +9,7 @@ import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry, type StateDomain, type StateScope } from "./agent-state-registry.js";
 
 const HOST = "host-1";
-const kinds: Record<string, AgentKind> = { "codex:r1": "codex", "codex:r2": "codex", "pi:r1": "pi", "claude:r1": "claude", "claude:r2": "claude", "dsh:r1": "dsh", "codexDesktop:r1": "codexDesktop" };
+const kinds: Record<string, AgentKind> = { "codex:r1": "codex", "codex:r2": "codex", "pi:r1": "pi", "claude:r1": "claude", "claude:r2": "claude", "dsh:r1": "dsh", "codexDesktop:r1": "codexDesktop", "agy:r1": "agy" };
 
 const setup = () => {
   const registry = new AgentStateRegistry({ modelEpoch: "model-1" });
@@ -58,7 +58,7 @@ describe("AgentStateFacts 运行 / 模型 / 上下文", () => {
 
   // S33 / SC52: all backends use the same task domain; partial evidence updates known
   // children even before metadata arrives and never fabricates completion.
-  it.each(["codex", "codexDesktop", "dsh", "pi", "claude"] as const)("%s shares task reconciliation independent of main phase", agentKind => {
+  it.each(["codex", "codexDesktop", "dsh", "pi", "claude", "agy"] as const)("%s shares task reconciliation independent of main phase", agentKind => {
     const { registry, facts } = setup();
     const runtimeId = `${agentKind}:r1`;
     facts.observe(runtimeId, metadata({}, runtimeId));

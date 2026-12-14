@@ -2518,5 +2518,8 @@
   "切换底座": "Switch engine",
   "确认切换": "Switch",
   "待登录": "Sign in required",
-  "切换底座将开启新对话，记忆与工作台任务会保留。": "Switching engines starts a new chat while keeping memory and workbench tasks."
+  "切换底座将开启新对话，记忆与工作台任务会保留。": "Switching engines starts a new chat while keeping memory and workbench tasks.",
+  "更多操作": "More actions",
+  "尚未选择目录": "No folders selected",
+  "默认使用首个目录名": "Defaults to first folder name"
 }
