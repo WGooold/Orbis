@@ -43,6 +43,7 @@ import { agyAuthIssue, agyProfile, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuth
 import { AgyAccountManager, agyInstanceIdForAccount, type AgyAccountSummary } from "./agy-accounts.js";
 import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
+import { queryAgySubscriptionQuota } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { OpenClawNativeSettings } from "./openclaw-native-settings.js";
@@ -477,6 +478,10 @@ export class DesktopRuntime {
   }
   #agyHasCredential(): boolean {
     return !this.#qa && (!!this.#agyEnvironmentKey() || this.#agyVerified);
+  }
+  #agySubscriptionSupported(): boolean {
+    const auth = this.#agyAuthConfig();
+    return !this.#qa && agyUsesGoogle(auth.authMethod) && this.#agyVerified;
   }
   #agyAuthenticationMethod(): "native_oauth" | "api_key" | "none" | "unknown" {
     if (!this.#agyHasCredential()) return "none";
@@ -1472,6 +1477,8 @@ export class DesktopRuntime {
             await this.selectAgyAccount(id);
             return this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified);
           },
+          agySubscriptionSupported: () => this.#agySubscriptionSupported(),
+          queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig()),
           createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() }), hostId, agySubmissionFence(this.#stateDir)),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),

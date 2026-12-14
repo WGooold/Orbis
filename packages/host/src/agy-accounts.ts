@@ -469,7 +469,7 @@ export class AgyAccountManager {
       mode: "exclusive",
       globalDefault: account.active,
       official: account.official,
-      subscriptionSupported: false,
+      subscriptionSupported: verified && agyUsesGoogle(account.authMethod),
       category: account.official ? "official" : "custom",
       notes: account.email && account.email !== account.label ? account.email : account.gcpProject || undefined,
     }));

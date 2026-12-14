@@ -108,6 +108,7 @@ import {
   type BotDispatchItem,
   type AgentKind,
   type HostProviderSummary,
+  type SubscriptionQuota,
   type AgentSessionSummary,
   type CodexDesktopAttach,
   type CodexLaunchMode,
@@ -346,6 +347,8 @@ export type HostServiceOptions = {
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
   agyListProviders?: () => Promise<ProviderSummary[]>;
   agySwitchAccount?: (id: string) => Promise<ProviderSummary[]>;
+  agySubscriptionSupported?: () => boolean;
+  queryAgySubscription?: () => Promise<SubscriptionQuota>;
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
   /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
@@ -755,11 +758,11 @@ export class HostService {
         if (kind === "agy" && this.#options.createAgyRuntime) {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
           const agyProfiles = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy" as const, name: "Antigravity", enabled: authenticated, globalDefault: true,
-            mode: "exclusive" as const, official: true, subscriptionSupported: false }];
+            mode: "exclusive" as const, official: true, subscriptionSupported: this.#options.agySubscriptionSupported?.() === true }];
           const activeAgy = agyProfiles.find(p => p.enabled);
           summary = { agentKind: "agy", availability: "ready", current: activeAgy?.id ?? (authenticated ? "antigravity" : null),
             profiles: agyProfiles.slice(0, 64).map(p => ({ id: p.id, name: p.name, enabled: p.enabled, globalDefault: p.globalDefault === true,
-              mode: p.mode, official: p.official === true, subscriptionSupported: false })),
+              mode: p.mode, official: p.official === true, subscriptionSupported: p.subscriptionSupported === true })),
             profilesTruncated: agyProfiles.length > 64, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
               method: this.#options.agyAuthenticationMethod?.() ?? (authenticated ? "unknown" : "none"),
               credentialPresent: authenticated, bindingReady: authenticated,
@@ -2331,7 +2334,7 @@ export class HostService {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
           const providers: ProviderSummary[] = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
             mode: "exclusive", globalDefault: true, official: true,
-            subscriptionSupported: false }];
+            subscriptionSupported: this.#options.agySubscriptionSupported?.() === true }];
           send(providerResult(request, providers));
           return;
         }
@@ -2345,9 +2348,22 @@ export class HostService {
           return;
         }
         if (request.type !== "provider.subscription" || !request.id) throw new ProviderError("Antigravity 供应商请求无效");
-        // AGY-18: a client with cached support still needs a correlated, local rejection.
-        // Native Google sign-in is for ACP only; never use its credentials to query quota.
-        throw new ProviderError("Antigravity 不支持查询订阅配额");
+        if (this.#options.agyListProviders) {
+          const providers = await this.#options.agyListProviders();
+          if (request.id !== "antigravity" && !providers.some(p => p.id === request.id && p.enabled)) {
+            throw new ProviderError("Antigravity 供应商请求无效");
+          }
+        } else if (request.id !== "antigravity") {
+          throw new ProviderError("Antigravity 供应商请求无效");
+        }
+        if (this.#options.agySubscriptionSupported?.() !== true || !this.#options.queryAgySubscription) {
+          throw new ProviderError("当前 Antigravity 认证不提供 Google 账号订阅配额");
+        }
+        const quota = await this.#options.queryAgySubscription();
+        requireCurrent();
+        send({ type: "provider.subscription.result", protocolVersion: PROTOCOL_VERSION, requestId: request.requestId,
+          kind: request.kind, id: request.id, quota });
+        return;
       }
       const manager = this.#options.providers;
       if (!manager) throw new ProviderError("此 Host 尚未启用供应商管理，请升级并重启 Host");
