@@ -1518,6 +1518,41 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(firstUserContent["text"]).toBe("帮我巡检一下当前电脑工作台");
   });
 
+  // A failed AGY start used to refresh the Bot's capabilities, which started AGY again
+  // without any device request. A successful explicit retry must still attach the Bot.
+  it("does not loop AGY startup through Bot capability probes after a failed start", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-agy-ready-"));
+    tempDirs.push(stateDir);
+    const bot = new BotManager(stateDir, { modelResolver: makeFauxResolver().resolver });
+    expect(await bot.configure({ enabled: true, projectDirs: [stateDir], engineKind: "agy" })).toMatchObject({ status: "applied" });
+    const opened = vi.fn(() => ({ sessionId: "bot-recovered" }));
+    const client: AcpConnection = {
+      supportsClose: true, onNotification: undefined, onExit: undefined, onRequest: undefined,
+      stop: vi.fn(async () => {}), notify: vi.fn(), request: async method => {
+        if (method === "session/list") return { sessions: [] };
+        if (method === "session/new") return opened();
+        if (method === "session/close") return {};
+        throw new Error(method);
+      },
+    };
+    const connect = vi.fn(async () => client).mockRejectedValueOnce(new Error("fixture: unavailable"));
+    const runtime = new AgyRuntime(connect);
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot: join(stateDir, "pi"),
+      openClaw: false, loopback: false, lan: false, reconnect: false, botManager: bot,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true, createAgyRuntime: () => runtime,
+    });
+    await activeHost.start();
+    await vi.waitFor(() => expect(connect).toHaveBeenCalled());
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(runtime.isReady()).toBe(false);
+    expect(opened).not.toHaveBeenCalled();
+    expect(await activeHost.retryAgyConnection()).toBe(true);
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
   // Both foremen keep their identity across an engine change. Only the selected Bot's live
   // subscription should acquire the new controls; reopening must read the same facts.
   it("publishes external engine controls to default and secondary Bot subscribers before the first prompt", async () => {
