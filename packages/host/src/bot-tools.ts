@@ -328,18 +328,18 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       (args: { sessionId: string; agentKind: AgentKind; watch?: boolean }) => cb.resumeSession(args),
     ),
     ...(cb.workerLaunchOptions ? [makeTool("worker_launch_options", "查询派工选项",
-      "读取指定项目和 Agent 的原生启动选项，不创建会话。空目录不代表运行中可改。",
+      "在派工前查询指定项目和 Agent 的原生启动权限选项（供 dispatch_worker 的 launchPermissions 使用），不创建会话。按 Host 返回的原生选项接续，不猜 ID、顺序或能力；空目录不代表运行中可改。",
       Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
       (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
     ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
-      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。可改 model / thinking 或一个原生 permission。timing=immediate 必要时先停止当前轮。",
+      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单；可独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。timing=immediate 必要时会先停止当前轮且不自动重放；next_turn 只改后续轮，AGY 热改只影响新审批；返回 timing_unconfirmed / partial / unconfirmed 时如实报告并复查，不自动重试。",
       Type.Object({ itemId: Type.String({ minLength: 1 }), ...WorkerSelectionFields, permission: Type.Optional(PermissionChoiceSchema),
         timing: Type.Optional(Type.Union([Type.Literal("normal"), Type.Literal("immediate")])) }, { additionalProperties: false }),
       (args: WorkerSettings) => cb.workerSettings!(args))] : []),
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "在独立工作树中拉起外部编码 Agent 执行任务（传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查）。支持并行调用实现分工、写审或方案对比，完工后自动唤醒你核验推进。",
+      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。凡涉及多文件实现、独立分支开发、并行分工、跨模型写审/方案对比、长耗时构建测试，或用户指定外部 Agent 时，优先调用本工具而非在主工作区硬改或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),
@@ -372,7 +372,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "retry_worker_configuration",
             "恢复未启动的工人配置",
-            "只恢复首句确实未发送的任务，按原生配置重试或在同一工作目录重建空会话并发送原首句。",
+            "仅在首句配置受阻或原空会话失效时调用：工具会先核实首句未发，再按原生配置原地重试或在同一工作目录自动重建空会话并发送原首句（避免重复执行）；按 Host 返回的原生选项和错误接续，不得自行换引擎、模型或降档。",
             Type.Object({
               itemId: Type.String({ minLength: 1 }),
               agentKind: Type.Optional(AgentKindUnion),
@@ -446,7 +446,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "wait_condition",
       "登记零 Token 守卫等待",
-      "登记定时复查或命令退出码周期检查（等待期间零模型消耗，条件满足或到期时自动唤醒你继续推进）。",
+      "登记定时复查或命令退出码周期检查（等待期间零模型消耗，条件满足或到期时自动唤醒你继续推进），严禁用 sleep 轮询代替。",
       Type.Object({
         label: Type.String({ minLength: 1 }),
         afterSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 86400 })),

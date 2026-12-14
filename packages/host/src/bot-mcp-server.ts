@@ -6,7 +6,14 @@ export interface BotMcpTarget {
   token: string;
   getTools: () => AgentTool[];
   buildSystemPrompt: () => Promise<string>;
+  getInstructions?: () => string;
 }
+
+export const BOT_MCP_SERVER_INSTRUCTIONS = [
+  "Orbis Bot 平台编排服务器：为当前总管提供直连用户手机端工作台的派工、监控、审批、等待与记忆原语。",
+  "凡涉及多文件改动、独立分支/隔离工作树开发、长耗时构建测试、并行分工、方案对比、独立代码审查或用户指定外部 Agent（如 Codex、Claude、AGY、Pi）时，优先调用 dispatch_worker 派工，完工后由 Host 自动唤醒核验；严禁使用底座自带的内置子代理（如 Agent/Task/subagent）替代 dispatch_worker。",
+  "需要定时复查、等待命令结果、纳管电脑已有会话、跨 Bot 协作、异步决策卡或整理工作台时，主动调用 wait_condition / watch_session / ask_bot / propose_decision / manage_workbench / cleanup_worktree，禁止 sleep 轮询。",
+].join("\n");
 
 const DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05";
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
@@ -143,6 +150,7 @@ export async function handleBotMcpJsonRpc(
       requestedVersion && SUPPORTED_MCP_PROTOCOL_VERSIONS.has(requestedVersion)
         ? requestedVersion
         : DEFAULT_MCP_PROTOCOL_VERSION;
+    const instructions = target.getInstructions?.().trim() || BOT_MCP_SERVER_INSTRUCTIONS;
     return {
       status: 200,
       body: {
@@ -157,6 +165,7 @@ export async function handleBotMcpJsonRpc(
             name: "orbis-bot",
             version: "1.0.0",
           },
+          instructions,
         },
       },
     };

@@ -88,10 +88,32 @@ describe("shared Bot prompt", () => {
       allowApprovalDelegation: true, availableAgents: ["codex"], skills: [{ directory: "project-docs", name: "Project Docs" }],
       soul: "回答请简短", memory: "习惯使用 TypeScript", receipts: [{ id: "r1", title: "构建", summary: "通过" }],
     });
-    for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "timing=immediate", "全权托管（full）", "亲自核对 Git diff 与真实测试通过", "交卷不等于合入",
+    for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "worker_settings", "retry_worker_configuration", "全权托管（full）", "亲自核对 Git diff 与真实测试通过", "交卷不等于合入",
       "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化"]) {
       expect(prompt).toContain(text);
     }
-    expect(prompt).not.toMatch(/首次问候|无自动写入主分支的授权/);
+    expect(prompt).not.toMatch(/首次问候|无自动写入主分支的授权|timing=immediate/);
+  });
+
+  it("adapts tool naming and role anchoring for external bot engines without leaking Pi-only built-in tool names", () => {
+    const orbisPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "orbis" });
+    expect(orbisPrompt).toContain("read/edit/write/grep/find/ls/bash");
+    expect(orbisPrompt).not.toContain("mcp__orbis_bot__");
+
+    const claudePrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "claude" });
+    expect(claudePrompt).toContain("mcp__orbis_bot__dispatch_worker");
+    expect(claudePrompt).toContain("严禁使用 Claude 内置的 `Agent` / `Task` 子代理替代 Orbis 的 `dispatch_worker`");
+    expect(claudePrompt).not.toContain("read/edit/write/grep/find/ls/bash");
+
+    const codexPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "codex" });
+    expect(codexPrompt).toContain("Codex 底座");
+    expect(codexPrompt).toContain("严禁使用底座自带子代理替代 `dispatch_worker`");
+    expect(codexPrompt).not.toContain("read/edit/write/grep/find/ls/bash");
+
+    const agyPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "agy" });
+    expect(agyPrompt.startsWith("【核心角色覆写】")).toBe(true);
+    expect(agyPrompt).toContain("call_mcp_tool");
+    expect(agyPrompt).toContain("orbis-bot");
+    expect(agyPrompt).not.toContain("read/edit/write/grep/find/ls/bash");
   });
 });

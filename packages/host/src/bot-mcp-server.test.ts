@@ -14,6 +14,7 @@ import {
   isOrbisBotMcpToolName,
 } from "./bot-engine.js";
 import {
+  BOT_MCP_SERVER_INSTRUCTIONS,
   handleBotMcpJsonRpc,
   renderBotMcpBridgeScript,
   sanitizeToolJsonSchema,
@@ -166,9 +167,12 @@ describe("bot-mcp-server", () => {
           protocolVersion: "2024-11-05",
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "orbis-bot", version: "1.0.0" },
+          instructions: BOT_MCP_SERVER_INSTRUCTIONS,
         },
       },
     });
+    expect(BOT_MCP_SERVER_INSTRUCTIONS).toContain("dispatch_worker");
+    expect(BOT_MCP_SERVER_INSTRUCTIONS).toContain("严禁使用底座自带的内置子代理");
 
     const init2025 = await handleBotMcpJsonRpc(target, {
       jsonrpc: "2.0",

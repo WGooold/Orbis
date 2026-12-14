@@ -2661,6 +2661,7 @@ export class BotManager {
       name: ledger.name,
       homeDir: this.#homeDir,
       worktreeRoot: ledger.worktreeRoot,
+      engineKind: ledger.engineKind ?? "orbis",
       projectDirs: ledger.projectDirs ?? [],
       allowApprovalDelegation: ledger.allowApprovalDelegation,
       decisionMode: ledger.decisionMode,
