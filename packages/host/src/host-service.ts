@@ -4016,6 +4016,79 @@ export class HostService {
     return { ok: false, error: "Target session offline" };
   }
 
+  async #botQuerySubscriptionQuota(agentKind?: "codex" | "claude" | "agy"): Promise<{
+    checkedAt: number;
+    results: Array<{
+      agentKind: "codex" | "claude" | "agy";
+      providerId?: string;
+      providerName?: string;
+      status: "ok" | "unavailable" | "error";
+      quota?: SubscriptionQuota;
+      error?: string;
+    }>;
+  }> {
+    const targets: readonly ("codex" | "claude" | "agy")[] = agentKind ? [agentKind] : ["codex", "claude", "agy"];
+    const results = await Promise.all(targets.map(async kind => {
+      if (kind === "agy") {
+        if (this.#providerFactsClosing || this.#serviceClosed || this.#options.createAgyRuntime === undefined || this.#disabledSources.has(AGY_KIND)) {
+          return { agentKind: "agy" as const, status: "unavailable" as const, error: "Antigravity 未启用" };
+        }
+        const active = (await this.#options.agyListProviders?.().catch(() => []))?.find(p => p.enabled);
+        const providerId = active?.id ?? "antigravity";
+        const providerName = active?.name ?? "Antigravity";
+        if (this.#options.agySubscriptionSupported?.() !== true || !this.#options.queryAgySubscription) {
+          return { agentKind: "agy" as const, providerId, providerName, status: "unavailable" as const, error: "当前 Antigravity 认证不提供 Google 账号订阅配额" };
+        }
+        try {
+          const quota = await this.#options.queryAgySubscription();
+          return { agentKind: "agy" as const, providerId, providerName, status: "ok" as const, quota };
+        } catch (error) {
+          return {
+            agentKind: "agy" as const,
+            providerId,
+            providerName,
+            status: "error" as const,
+            error: error instanceof ProviderError ? error.message : "Antigravity 订阅配额查询失败",
+          };
+        }
+      }
+      if (!this.#providerCurrent(kind)()) {
+        return { agentKind: kind, status: "unavailable" as const, error: "此 Agent 未启用" };
+      }
+      const manager = this.#options.providers;
+      if (!manager) {
+        return { agentKind: kind, status: "unavailable" as const, error: "此 Host 尚未启用供应商管理" };
+      }
+      let active: ProviderSummary | undefined;
+      try {
+        const providers = await manager.list(kind);
+        active = providers.find(p => p.enabled);
+        if (!active) {
+          return { agentKind: kind, status: "unavailable" as const, error: "未启用官方供应商配置" };
+        }
+        if (!active.subscriptionSupported) {
+          return {
+            agentKind: kind,
+            providerId: active.id,
+            providerName: active.name,
+            status: "unavailable" as const,
+            error: "当前启用的供应商不是官方订阅，不支持配额查询",
+          };
+        }
+        const quota = await manager.querySubscription(kind, active.id);
+        return { agentKind: kind, providerId: active.id, providerName: active.name, status: "ok" as const, quota };
+      } catch (error) {
+        return {
+          agentKind: kind,
+          ...(active ? { providerId: active.id, providerName: active.name } : {}),
+          status: "error" as const,
+          error: error instanceof ProviderError ? error.message : "订阅配额查询失败",
+        };
+      }
+    }));
+    return { checkedAt: Date.now(), results };
+  }
+
   #attachBotManager(): void {
     const manager = this.#options.botManager;
     if (!manager) return;
@@ -4234,6 +4307,7 @@ export class HostService {
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision, optionId }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision, optionId),
+      querySubscriptionQuota: async ({ agentKind } = {}) => this.#botQuerySubscriptionQuota(agentKind),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         if (notice.kind === "suggestion") return; // Chat only, never an approval push.

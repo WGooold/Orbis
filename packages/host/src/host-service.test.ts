@@ -963,6 +963,100 @@ describe("host end-to-end over relay", () => {
     query.mockRestore();
   });
 
+  it("exposes subscription quota queries for codex, claude, and agy to BotManager without leaking upstream errors", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-quota-e2e-"));
+    relay = await startRelay(stateDir);
+    const paths = { pi: join(stateDir, "pi"), codex: join(stateDir, "codex"), dsh: join(stateDir, "dsh") };
+    await mkdir(paths.codex, { recursive: true });
+    await writeFile(join(paths.codex, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "local-only", account_id: "account" } }));
+    const providers = new ProviderManager(stateDir, paths);
+    const claudeOfficial = (await providers.list("claude"))[0]!;
+    await providers.switch("claude", claudeOfficial.id);
+    const codexOfficial = (await providers.list("codex"))[0]!;
+    await providers.switch("codex", codexOfficial.id);
+    const claudeQuota = {
+      checkedAt: 100,
+      windows: [
+        { name: "five_hour" as const, remainingPercent: 82, resetsAt: 200 },
+        { name: "seven_day" as const, remainingPercent: 64, resetsAt: 300 },
+      ],
+    };
+    const agyQuota = {
+      checkedAt: 101,
+      windows: [
+        { name: "five_hour" as const, remainingPercent: 75, resetsAt: 210 },
+        { name: "seven_day" as const, remainingPercent: 50, resetsAt: 310 },
+      ],
+      pools: [
+        {
+          id: "gemini",
+          label: "Gemini",
+          windows: [
+            { name: "five_hour" as const, remainingPercent: 75, resetsAt: 210 },
+            { name: "seven_day" as const, remainingPercent: 50, resetsAt: 310 },
+          ],
+        },
+      ],
+    };
+    const queryProviderSub = vi.spyOn(providers, "querySubscription").mockImplementation(async (kind) => {
+      if (kind === "claude") return claudeQuota;
+      throw new Error("raw-secret-upstream-error");
+    });
+    let agyQuotaEnabled = true;
+    const queryAgySubscription = vi.fn(async () => agyQuota);
+    const bot = new BotManager(stateDir);
+    const attach = vi.spyOn(bot, "attachHost");
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      stateDir,
+      botManager: bot,
+      providers,
+      reconnect: false,
+      lan: false,
+      createAgyRuntime: () => new AgyRuntime(async () => { throw new Error("fixture AGY process is not started"); }),
+      agyCredentialConfigured: () => true,
+      agyCredentialVerified: () => true,
+      agyListProviders: async () => [{
+        id: "agy-1", kind: "agy", name: "alice@gmail.com", enabled: true, mode: "exclusive",
+        globalDefault: true, official: true, subscriptionSupported: agyQuotaEnabled,
+      }],
+      agySubscriptionSupported: () => agyQuotaEnabled,
+      queryAgySubscription,
+    });
+    await host.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    const all = await callbacks.querySubscriptionQuota!({}) as {
+      checkedAt: number;
+      results: Array<{ agentKind: string; status: string; providerId?: string; providerName?: string; quota?: unknown; error?: string }>;
+    };
+    expect(all.results).toEqual([
+      expect.objectContaining({ agentKind: "codex", status: "error", providerId: codexOfficial.id, error: "订阅配额查询失败" }),
+      expect.objectContaining({ agentKind: "claude", status: "ok", providerId: claudeOfficial.id, quota: claudeQuota }),
+      expect.objectContaining({ agentKind: "agy", status: "ok", providerId: "agy-1", providerName: "alice@gmail.com", quota: agyQuota }),
+    ]);
+    expect(JSON.stringify(all)).not.toContain("raw-secret-upstream-error");
+
+    const agyOnly = await callbacks.querySubscriptionQuota!({ agentKind: "agy" }) as {
+      results: Array<{ agentKind: string; status: string; quota?: unknown }>;
+    };
+    expect(agyOnly.results).toHaveLength(1);
+    expect(agyOnly.results[0]).toMatchObject({ agentKind: "agy", status: "ok", quota: agyQuota });
+    expect(queryAgySubscription).toHaveBeenCalledTimes(2);
+
+    agyQuotaEnabled = false;
+    const agyUnsupported = await callbacks.querySubscriptionQuota!({ agentKind: "agy" }) as {
+      results: Array<{ agentKind: string; status: string; error?: string }>;
+    };
+    expect(agyUnsupported.results[0]).toMatchObject({
+      agentKind: "agy",
+      status: "unavailable",
+      error: "当前 Antigravity 认证不提供 Google 账号订阅配额",
+    });
+    queryProviderSub.mockRestore();
+  });
+
   afterEach(async () => {
     runtime?.close();
     device?.close();

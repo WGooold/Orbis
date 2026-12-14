@@ -437,6 +437,7 @@ export type BotHostCallbacks = {
   ensureAgyRuntime?: () => Promise<AgyRuntime>;
   peekAgyRuntime?: () => AgyRuntime | undefined;
   claudeConfigDir?: () => string;
+  querySubscriptionQuota?: (args?: { agentKind?: "codex" | "claude" | "agy" }) => Promise<unknown>;
   onExternalEngineSessionBound?: (botId: string, engineKind: BotEngineKind, engineSessionId: string) => void;
   createEngineAdapter?: (input: {
     botId: string;
@@ -2967,6 +2968,13 @@ export class BotManager {
       },
 
       memoryUndo: async ({ rowId }) => this.undoMemoryChange(rowId),
+      querySubscriptionQuota: async ({ agentKind }) => {
+        const cb = this.#callbacks;
+        if (!cb?.querySubscriptionQuota) {
+          return { ok: false, error: "当前 Host 未启用订阅配额查询能力" };
+        }
+        return cb.querySubscriptionQuota(agentKind ? { agentKind } : {});
+      },
       listBots: async () => ({ bots: this.#peerCallbacks ? await this.#peerCallbacks.listBots() : [{ id: this.#botId, name: this.#defaultName, enabled: true }] }),
       askBot: async ({ targetBot, prompt }) => this.#peerCallbacks ? this.#peerCallbacks.askBot(targetBot, prompt) : { ok: false, error: "当前 Host 未启用多 Bot 互调" },
       readSkill: async ({ skill, file }) => this.readSkill(skill, file),

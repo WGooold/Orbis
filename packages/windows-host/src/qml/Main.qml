@@ -922,6 +922,7 @@ ApplicationWindow {
             var a = list[i]
             var badge = agyMethodBadge(a.authMethod)
             var subtitle = (a.email && a.email !== a.label) ? a.email : (a.gcpProject || "")
+            var supportsQuota = a.authMethod === "oauth-personal" || a.authMethod === "oauth-business"
             rows.push({
                 id: a.id,
                 label: a.label || a.email || badge || "Antigravity",
@@ -930,8 +931,9 @@ ApplicationWindow {
                 active: a.active === true && host.agySetup.source === "saved",
                 isNative: false,
                 canRename: true,
-                canReauth: a.authMethod === "oauth-personal" || a.authMethod === "oauth-business",
+                canReauth: supportsQuota,
                 canRemove: true,
+                providerId: supportsQuota ? a.id : "",
                 authMethod: a.authMethod || "oauth-personal",
                 gcpProject: a.gcpProject || "",
                 gcpLocation: a.gcpLocation || ""
@@ -3500,8 +3502,9 @@ ApplicationWindow {
                                             kind: "agy"
                                             title: "账号"
                                             accounts: agyCard.agyAccounts
+                                            quotas: host.providerQuotas
                                             canAdd: agyCard.editable
-                                            busy: agyCard.checking || host.accountSwitching
+                                            busy: agyCard.checking || host.accountSwitching || host.busy
                                             addExpanded: agyCard.addingAccount || agyCard.signingIn
                                             statusText: agyCard.checking ? "处理中"
                                                 : agyCard.backend?.ready === true ? "ACP 已连接"
@@ -3526,6 +3529,9 @@ ApplicationWindow {
                                                 }
                                             }
                                             onRemoveRequested: function(accountId, label) { window.openAccountRemove("agy", accountId, label) }
+                                            onQuotaRefreshRequested: function(providerId) {
+                                                if (providerId) host.querySubscription(providerId, "agy")
+                                            }
                                         }
                                         ColumnLayout {
                                             id: agyFormSection

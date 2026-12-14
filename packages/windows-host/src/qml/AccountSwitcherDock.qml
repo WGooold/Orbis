@@ -55,6 +55,15 @@ ColumnLayout {
         return palette[Math.abs(h) % palette.length]
     }
 
+    function quotaPoolsFor(quota) {
+        var list = quota ? quota.pools : null
+        if (!list || typeof list.length !== "number") return []
+        var out = []
+        var n = Math.min(6, list.length)
+        for (var i = 0; i < n; ++i) out.push(list[i])
+        return out
+    }
+
     // Header: title + overlapping mini-avatar roster stack + contextual micro-actions
     RowLayout {
         Layout.fillWidth: true
@@ -234,7 +243,8 @@ ColumnLayout {
                 readonly property bool hovered: cardHover.hovered || moreBtn.hovered
                 readonly property bool clickable: !root.busy && !isActive && !needsSignIn
                 readonly property var quota: modelData.providerId ? (root.quotas[root.kind + ":" + modelData.providerId] || null) : null
-                readonly property bool showQuotaRow: isActive && !!modelData.providerId && (root.kind === "codex" || root.kind === "claude")
+                readonly property var quotaPools: root.quotaPoolsFor(quota)
+                readonly property bool showQuotaRow: isActive && !!modelData.providerId && (root.kind === "codex" || root.kind === "claude" || root.kind === "agy")
                 readonly property bool hasMenuActions: !isNative && (modelData.canRename === true || modelData.canReauth === true || modelData.canRemove === true)
 
                 objectName: "accountCard-" + root.kind + "-" + modelData.id
@@ -473,7 +483,7 @@ ColumnLayout {
                         }
                     }
 
-                    // Compact inline 5h / 7d quota bars for active Codex & Claude accounts
+                    // Compact inline 5h / 7d quota bars for active Codex, Claude & Antigravity accounts
                     RowLayout {
                         visible: slotCard.showQuotaRow
                         Layout.fillWidth: true
@@ -539,6 +549,31 @@ ColumnLayout {
                                 height: 13
                                 name: "refresh"
                                 color: Theme.inkMuted
+                            }
+                        }
+                    }
+
+                    // Per-model quota pools (e.g. Antigravity Gemini / Claude & GPT shared)
+                    ColumnLayout {
+                        visible: slotCard.showQuotaRow && slotCard.quotaPools.length > 0
+                        Layout.fillWidth: true
+                        Layout.leftMargin: 44
+                        spacing: 3
+
+                        Repeater {
+                            model: slotCard.quotaPools
+                            delegate: Label {
+                                required property var modelData
+                                required property int index
+                                objectName: "accountQuotaPool-" + root.kind + "-" + slotCard.modelData.id + "-" + (modelData.id || index)
+                                readonly property string fiveText: typeof modelData.fiveHour === "number" && isFinite(modelData.fiveHour) ? (Math.round(modelData.fiveHour) + "%") : "—"
+                                readonly property string sevenText: typeof modelData.sevenDay === "number" && isFinite(modelData.sevenDay) ? (Math.round(modelData.sevenDay) + "%") : "—"
+                                text: (modelData.label || modelData.id || "") + " · 5h " + fiveText + " · 7d " + sevenText
+                                font.pixelSize: Theme.caption
+                                color: Theme.inkMuted
+                                elide: Text.ElideRight
+                                maximumLineCount: 1
+                                Layout.fillWidth: true
                             }
                         }
                     }
