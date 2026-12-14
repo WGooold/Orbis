@@ -96,7 +96,9 @@ internal class LanTransport(
     fun sendFilePreview(payload: JsonObject): Boolean = synchronized(lock) {
         val current = attempt ?: return false
         // Opening commands need their own capability; ranges, completion and cancellation follow either.
-        if (nativeFilePreviewCommand(payload)) {
+        if (imageThumbnailCommand(payload)) {
+            if (!current.allowsImageThumbnail) return false
+        } else if (nativeFilePreviewCommand(payload)) {
             if (!current.allowsNativeFilePreview) return false
         } else if (webFilePreviewCommand(payload)) {
             if (!current.allowsFilePreview) return false
@@ -131,6 +133,7 @@ internal class LanTransport(
         var importChannel: Any? = null
         var allowsFilePreview = false
         var allowsNativeFilePreview = false
+        var allowsImageThumbnail = false
         val ready = CompletableDeferred<Boolean>()
         val down = CompletableDeferred<Unit>()
         private val handshake = DeviceHandshake(pskRoot)
@@ -176,6 +179,7 @@ internal class LanTransport(
                                         importChannel = if (announcesImportTarget(message)) importChannel ?: Any() else null
                                         allowsFilePreview = announcesFilePreview(message, deviceId)
                                         allowsNativeFilePreview = announcesFilePreview(message, deviceId, ChatFilePreview.NATIVE_FEATURE)
+                                        allowsImageThumbnail = announcesFilePreview(message, deviceId, ChatImageThumbnails.FEATURE)
                                     }
                                 }
                                 onPlaintext(text, envelope.hdr.ch)

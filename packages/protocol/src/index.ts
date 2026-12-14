@@ -59,8 +59,12 @@ export * from "./tool-message-projection.js";
 export * from "./tool-inventory-receiver.js";
 export * from "./tool-inventory-source.js";
 export * from "./message-rendering.js";
-import { NativePreviewFormatSchema, MAX_NATIVE_FILE_PREVIEW_BYTES, NATIVE_FILE_PREVIEW_BYTES, WEB_PREVIEW_RESOURCE_BYTES,
-  WebPreviewEncodingSchema, WebPreviewRequestSchema, type NativePreviewFormat, type WebPreviewRequest } from "./file-preview.js";
+import {
+  NativePreviewFormatSchema, MAX_NATIVE_FILE_PREVIEW_BYTES, NATIVE_FILE_PREVIEW_BYTES, WEB_PREVIEW_RESOURCE_BYTES,
+  WebPreviewEncodingSchema, WebPreviewRequestSchema, CHAT_THUMBNAIL_MIN_PX, CHAT_THUMBNAIL_MAX_PX,
+  CHAT_THUMBNAIL_DEFAULT_PX, CHAT_THUMBNAIL_MAX_BYTES, CHAT_THUMBNAIL_MAX_BASE64_CHARS, ThumbnailMimeTypeSchema,
+  type NativePreviewFormat, type WebPreviewRequest,
+} from "./file-preview.js";
 export * from "./file-preview.js";
 
 /**
@@ -1477,6 +1481,17 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
     protocolVersion: z.literal(PROTOCOL_VERSION),
     uploadId: TransferIdSchema,
   }),
+  /** CHAT-IMAGE-THUMB-01: request a Host-generated bounded thumbnail for a chat attachment or output image. */
+  z.strictObject({
+    type: z.literal("file.thumbnail.read"),
+    protocolVersion: z.literal(PROTOCOL_VERSION),
+    requestId: z.string().min(1).max(128),
+    referenceId: z.string().regex(/^orbis-message-file:[a-f0-9]{64}$/).optional(),
+    artifactId: z.string().uuid().optional(),
+    maxPx: z.number().int().min(CHAT_THUMBNAIL_MIN_PX).max(CHAT_THUMBNAIL_MAX_PX).default(CHAT_THUMBNAIL_DEFAULT_PX),
+  }).refine(value => (value.referenceId !== undefined) !== (value.artifactId !== undefined), {
+    message: "file.thumbnail.read requires exactly one of referenceId or artifactId",
+  }),
 ]);
 export type DeviceE2ePayload = z.infer<typeof DeviceE2ePayloadSchema>;
 
@@ -1582,6 +1597,21 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("file.preview.failed"), protocolVersion: z.literal(PROTOCOL_VERSION),
     runtimeId: z.string().min(1), commandId: z.string().min(1).max(128),
     reason: z.enum(["unavailable", "too_large", "unsupported", "busy", "invalid_request", "transfer_failed"]),
+  }),
+  /** CHAT-IMAGE-THUMB-01: Host-generated bounded thumbnail for a chat image (delivered on bulk lane). */
+  z.strictObject({
+    type: z.literal("file.thumbnail.result"),
+    protocolVersion: z.literal(PROTOCOL_VERSION),
+    requestId: z.string().min(1).max(128),
+    ok: z.boolean(),
+    mimeType: ThumbnailMimeTypeSchema.optional(),
+    width: z.number().int().positive().max(4096).optional(),
+    height: z.number().int().positive().max(4096).optional(),
+    originalSizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    sizeBytes: z.number().int().positive().max(CHAT_THUMBNAIL_MAX_BYTES).optional(),
+    sha256: z.string().regex(HASH_PATTERN).optional(),
+    data: z.string().min(1).max(CHAT_THUMBNAIL_MAX_BASE64_CHARS).optional(),
+    reason: z.enum(["unavailable", "too_large", "unsupported", "busy"]).optional(),
   }),
   /** Host 服务不了这次范围请求：读盘失败、越界、或 artifact 身份在传输中变了。 */
   z.strictObject({

@@ -154,14 +154,15 @@ internal fun buildChatListItems(
         message.content.forEachIndexed { index, block ->
             val tool = message.role == "tool" || block.type in setOf("tool_call", "toolCall")
             if (!tool && block.artifact == null && block.text.isNullOrBlank()) return@forEachIndexed
+            val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val knownStart = partKey(message, index) in reusableTurns && (assistantMessages.isNotEmpty() || start < index)
-            if (knownStart || !tool && (hasTools || block.type == "thinking" && hasText || proseCount >= CHAT_CARD_PROSE_LIMIT)) {
+            if (knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= CHAT_CARD_PROSE_LIMIT))) {
                 if (start < index) append(message, start, index)
                 flushAssistantMessages()
                 start = index
             }
             if (tool) hasTools = true
-            else proseCount++
+            else if (!attachment) proseCount++
             if (block.type == "text" && !tool && !block.text.isNullOrBlank()) hasText = true
         }
         append(message, start, message.content.size)

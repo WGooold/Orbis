@@ -4,6 +4,7 @@ import {
   type ChatMessage, type RemoteSessionEntry, type RuntimeEvent,
 } from "@orbis/protocol";
 import { MessageFileReferences, validMessageFilePathText } from "./message-file-references.js";
+import { projectUserAttachments } from "./user-attachment-references.js";
 import { projectWorkspaceOutputs } from "./workspace-output-references.js";
 
 const maxStreams = 64;
@@ -62,6 +63,9 @@ export class DeviceMessageRendering {
       };
       let normalized = options.codex ? normalizeCodexMessage(value, register, streaming) : value;
       if (!options.rich) return downgradeMessageForLegacy(normalized);
+      if (value.role === "user") {
+        return options.cwd ? projectUserAttachments(normalized, options.cwd, resolve) : normalized;
+      }
       if (streaming || value.role !== "assistant") return normalized;
       const known = new Set(normalized.content.flatMap(block => {
         const key = block.type === "render" && block.purpose === "output" && registered.get(block.file?.referenceId ?? "");

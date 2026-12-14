@@ -63,4 +63,29 @@ class UnifiedChatCardTest {
         val oneMessage = ChatMessage("packed", "assistant", original.flatMap { it.content }, 0)
         assertEquals(signature(before), signature(rows(listOf(oneMessage))))
     }
+
+    // CHAT-IMAGE-THUMB-01: output file references and artifacts stay attached to their message's card
+    // instead of triggering prose splits (which would also reset the 4-thumbnail per-message cap).
+    @Test fun `output references and artifacts do not split an assistant card`() {
+        fun outputImage(index: Int) = RemoteContent(
+            type = "render", text = "out-$index.png", renderKind = "file_reference",
+            file = MessageFileReference(fileName = "out-$index.png", referenceId = "orbis-message-file:" + index.toString(16).repeat(64)),
+            purpose = "output",
+        )
+        val artifact = RemoteArtifact(artifactId = "11111111-2222-4333-8444-555555555554", fileName = "art.png", mimeType = "image/png", size = 512L)
+        val message = ChatMessage(
+            messageId = "out-batch", role = "assistant", timestamp = 1L,
+            content = listOf(
+                RemoteContent("text", "生成了 6 张图"),
+                outputImage(1), outputImage(2), outputImage(3),
+                RemoteContent("artifact", artifact = artifact),
+                outputImage(5), outputImage(6),
+            ),
+        )
+        val cards = rows(listOf(message))
+        assertEquals(1, cards.size)
+        assertEquals(1, cards[0].messages.size)
+        assertEquals(7, cards[0].messages[0].content.size)
+        assertEquals(setOf(1, 2, 3, 4), ChatImageThumbnails.inlineThumbnailIndices(cards[0].messages[0]))
+    }
 }

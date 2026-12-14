@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.Deflater
@@ -287,6 +288,144 @@ class ChatFilePreviewTest {
         val guarded = String(PreviewWebOwner.guarded("<!DOCTYPE html><html><p>x</p></html>".toByteArray()))
         assertTrue(guarded.startsWith("<!DOCTYPE html><script>"))
         assertTrue(String(PreviewWebOwner.guarded("<p>x</p>".toByteArray())).startsWith("<script>"))
+    }
+
+    // CHAT-IMAGE-THUMB-01: bounded LIFO thumbnail queue, digest verification, caching, and full-screen handoff.
+    @Test fun chatImageThumbnailsGateCapabilityVerifyDigestAndRespectConcurrency() = runBlocking {
+        val sent = CopyOnWriteArrayList<JsonObject>()
+        val thumbs = ChatImageThumbnails(this, { sent.add(it); true }, enableTimeouts = false)
+        val refA = ChatFilePreview.Source(reference = "orbis-message-file:" + "a".repeat(64))
+        val refB = ChatFilePreview.Source(reference = "orbis-message-file:" + "b".repeat(64))
+        val refC = ChatFilePreview.Source(reference = "orbis-message-file:" + "c".repeat(64))
+        val artD = ChatFilePreview.Source(artifactId = UUID.randomUUID().toString())
+
+        // Without capability from Host, no thumbnail request is emitted.
+        thumbs.authenticated(false)
+        thumbs.request(refA)
+        assertTrue(sent.isEmpty())
+
+        thumbs.authenticated(true)
+        thumbs.request(refA)
+        thumbs.request(refB)
+        thumbs.request(refC)
+        thumbs.request(artD)
+        assertEquals(2, sent.size)
+        thumbs.cancelQueued(refC)
+        assertNull(thumbs.state(refC))
+
+        val bytesA = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte(), 0x00, 0x10)
+        val reqA = sent[0].getValue("requestId").jsonPrimitive.content
+        assertTrue(thumbs.consume(buildJsonObject {
+            put("type", "file.thumbnail.result")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("requestId", reqA)
+            put("ok", true)
+            put("mimeType", "image/jpeg")
+            put("width", 320)
+            put("height", 200)
+            put("originalSizeBytes", 204_800)
+            put("sizeBytes", bytesA.size)
+            put("sha256", digest(bytesA))
+            put("data", Base64.getEncoder().encodeToString(bytesA))
+        }))
+        // Completing refA frees a slot and dispatches artD (refC was cancelled).
+        assertEquals(3, sent.size)
+        assertNotNull(sent[2]["artifactId"])
+
+        withTimeout(2_000) {
+            while (thumbs.state(refA) is ChatImageThumbnails.EntryState.Loading) delay(5)
+        }
+        val ready = thumbs.state(refA) as? ChatImageThumbnails.EntryState.Ready
+        assertNotNull(ready)
+        assertEquals(320, ready!!.thumbnail.width)
+        assertEquals(200, ready.thumbnail.height)
+        assertArrayEquals(bytesA, ready.thumbnail.data)
+
+        // Tampered digest is rejected.
+        val reqB = sent[1].getValue("requestId").jsonPrimitive.content
+        assertTrue(thumbs.consume(buildJsonObject {
+            put("type", "file.thumbnail.result")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("requestId", reqB)
+            put("ok", true)
+            put("mimeType", "image/jpeg")
+            put("width", 100)
+            put("height", 100)
+            put("sizeBytes", bytesA.size)
+            put("sha256", "0".repeat(64))
+            put("data", Base64.getEncoder().encodeToString(bytesA))
+        }))
+        withTimeout(2_000) {
+            while (thumbs.state(refB) is ChatImageThumbnails.EntryState.Loading) delay(5)
+        }
+        assertEquals(ChatImageThumbnails.EntryState.Failed, thumbs.state(refB))
+
+        // Cached thumbnail hits memory without sending another request.
+        val beforeCache = sent.size
+        thumbs.request(refA)
+        assertEquals(beforeCache, sent.size)
+
+        // Thumbnail-only viewer opens immediately for non-v2 image types (e.g., HEIC/WebP).
+        val peer = Peer(this)
+        val viewerId = peer.receiver.openThumbnail(peer.key("photo.webp", block = "img"), bytesA)
+        val selection = checkNotNull(peer.receiver.selection.value)
+        assertEquals(viewerId, selection.id)
+        assertTrue(selection.fullScreen)
+        assertTrue(selection.thumbnailOnly)
+        assertArrayEquals(bytesA, selection.thumbnail)
+    }
+
+    // CHAT-IMAGE-THUMB-01: enforce per-message inline thumbnail cap (4) and clean queue overflow degradation.
+    @Test fun chatImageThumbnailsCapPerMessageAndDegradeQueueOverflow() = runBlocking {
+        fun imageRef(index: Int, purpose: String? = null): RemoteContent {
+            val hex = (index % 16).toString(16).repeat(64)
+            return RemoteContent(
+                type = "render", text = "img-$index.png", renderKind = "file_reference",
+                file = MessageFileReference(fileName = "img-$index.png", referenceId = "orbis-message-file:$hex"),
+                purpose = purpose,
+            )
+        }
+        val pdfRef = RemoteContent(
+            type = "render", text = "notes.pdf", renderKind = "file_reference",
+            file = MessageFileReference(fileName = "notes.pdf", referenceId = "orbis-message-file:" + "f".repeat(64)),
+        )
+        val userMessage = ChatMessage(
+            messageId = "u-many", role = "user", timestamp = 1L,
+            content = listOf(
+                RemoteContent(type = "text", text = "批量发图"),
+                imageRef(1), pdfRef, imageRef(2), imageRef(3), imageRef(4), imageRef(5), imageRef(6),
+            ),
+        )
+        assertEquals(setOf(1, 3, 4, 5), ChatImageThumbnails.inlineThumbnailIndices(userMessage))
+
+        val artifact = RemoteArtifact(
+            artifactId = UUID.randomUUID().toString(), fileName = "art.webp",
+            mimeType = "image/webp", size = 1024L,
+        )
+        val assistantMessage = ChatMessage(
+            messageId = "a-many", role = "assistant", timestamp = 2L,
+            content = listOf(
+                imageRef(1, purpose = "output"), imageRef(2, purpose = "source"),
+                imageRef(3, purpose = "output"), imageRef(4, purpose = "output"),
+                RemoteContent(type = "artifact", artifact = artifact),
+                imageRef(5, purpose = "output"),
+            ),
+        )
+        assertEquals(setOf(0, 2, 3, 4), ChatImageThumbnails.inlineThumbnailIndices(assistantMessage))
+
+        val sent = CopyOnWriteArrayList<JsonObject>()
+        val thumbs = ChatImageThumbnails(this, { sent.add(it); true }, enableTimeouts = false)
+        thumbs.authenticated(true)
+        val total = ChatImageThumbnails.MAX_CONCURRENT + ChatImageThumbnails.MAX_QUEUED + 2
+        val sources = (0 until total).map { i ->
+            ChatFilePreview.Source(reference = "orbis-message-file:" + "%064x".format(i + 1))
+        }
+        for (source in sources) thumbs.request(source)
+        assertEquals(ChatImageThumbnails.MAX_CONCURRENT, sent.size)
+        assertEquals(ChatImageThumbnails.EntryState.Skipped, thumbs.state(sources[2]))
+        assertEquals(ChatImageThumbnails.EntryState.Skipped, thumbs.state(sources[3]))
+        thumbs.cancelQueued(sources[2])
+        assertNull(thumbs.state(sources[2]))
     }
 }
 

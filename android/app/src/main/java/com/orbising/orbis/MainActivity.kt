@@ -2177,9 +2177,20 @@ internal fun ChatScreen(
     val previewConnection = model.filePreviewConnection(state.hostId).takeIf { runtime != null }
     val previewActions = remember(previewConnection, presentationIdentity) {
         previewConnection?.let { owner ->
-            FilePreviewActions(owner.browserPreview, "$runtimeId\u0000$pageSessionId\u0000${state.sessionBranchGenerations[runtimeId] ?: 0}") { key ->
-                if (model.filePreviewConnection(owner.hostId) === owner) owner.openFilePreview(runtimeId, sessionId, key)
-            }
+            FilePreviewActions(
+                preview = owner.browserPreview,
+                session = "$runtimeId\u0000$pageSessionId\u0000${state.sessionBranchGenerations[runtimeId] ?: 0}",
+                open = { key ->
+                    if (model.filePreviewConnection(owner.hostId) === owner) owner.openFilePreview(runtimeId, sessionId, key)
+                },
+                thumbnails = owner.imageThumbnails,
+                openFullScreen = { key, thumb ->
+                    if (model.filePreviewConnection(owner.hostId) === owner) owner.openFilePreview(runtimeId, sessionId, key, fullScreen = true, thumbnail = thumb)
+                },
+                openThumbnail = { key, data ->
+                    if (model.filePreviewConnection(owner.hostId) === owner) owner.openThumbnailPreview(runtimeId, sessionId, key, data)
+                },
+            )
         }
     }
     val fallbackGraph = if (conversation.messages.isEmpty()) {
@@ -5484,6 +5495,9 @@ private fun MessageBlocks(
     openInWorkspace: ((String, Boolean) -> Unit)? = null,
     workspaceCwd: String = "",
 ) {
+    val thumbnailIndices = remember(message.messageId, message.content) {
+        ChatImageThumbnails.inlineThumbnailIndices(message)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         message.content.forEachIndexed { index, block ->
             key(block.toolCallId ?: "${message.messageId}:$index:${block.type}") {
@@ -5491,9 +5505,13 @@ private fun MessageBlocks(
                 val action = block.messageFileAction()
                 if (action != null) {
                     val download = downloads.values.firstOrNull { it.sourcePath == action }
+                    val fileName = block.file?.fileName ?: block.messageRenderLabel()
+                    val allowsPreview = (message.role == "assistant" && block.purpose == "output") ||
+                        (message.role == "user" && block.renderKind == "file_reference")
                     val openFolder = openInWorkspace?.let { open -> { open(action, false) } }
-                    ChatFilePreviewCard("${message.messageId}:$index", ChatFilePreview.Source(reference = action),
-                        block.file?.fileName ?: block.messageRenderLabel(), allowsPreview = message.role == "assistant" && block.purpose == "output",
+                    ChatImageThumbnailCard("${message.messageId}:$index", ChatFilePreview.Source(reference = action),
+                        fileName, isUser = message.role == "user", allowsPreview = allowsPreview,
+                        allowsThumbnail = index in thumbnailIndices,
                         downloading = download?.status == "downloading" || download?.status == "queued", onDownload = { downloadFile(action) },
                         onOpenInWorkspace = openFolder) {
                         MessageReferenceCard(block, download, onDownload = { downloadFile(action) }, onOpenInWorkspace = openFolder)
@@ -5508,7 +5526,8 @@ private fun MessageBlocks(
                 val openFolder = if (openInWorkspace != null && artifactPath != null) {
                     { openInWorkspace(artifactPath, false) }
                 } else null
-                ChatFilePreviewCard("${message.messageId}:$index", ChatFilePreview.Source(artifactId = block.artifact.artifactId), block.artifact.fileName,
+                ChatImageThumbnailCard("${message.messageId}:$index", ChatFilePreview.Source(artifactId = block.artifact.artifactId), block.artifact.fileName,
+                    isUser = message.role == "user", allowsThumbnail = index in thumbnailIndices,
                     downloading = download?.status == "downloading" || download?.status == "queued", downloadTag = "message-artifact",
                     onDownload = { downloadArtifact(block.artifact) }, onOpenInWorkspace = openFolder) {
                     ArtifactCard(

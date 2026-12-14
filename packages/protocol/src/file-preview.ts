@@ -4,6 +4,25 @@ export const NativePreviewFormatSchema = z.enum(["jpeg", "png", "pdf", "text", "
 export type NativePreviewFormat = z.infer<typeof NativePreviewFormatSchema>;
 
 export const HOST_FEATURE_NATIVE_FILE_PREVIEW = "file.preview-v2";
+export const HOST_FEATURE_IMAGE_THUMBNAIL = "file.thumbnail-v1";
+export const CHAT_THUMBNAIL_MIN_PX = 64;
+export const CHAT_THUMBNAIL_MAX_PX = 320;
+export const CHAT_THUMBNAIL_DEFAULT_PX = 240;
+export const CHAT_THUMBNAIL_MAX_BYTES = 48 * 1024;
+export const CHAT_THUMBNAIL_MAX_BASE64_CHARS = Math.ceil(CHAT_THUMBNAIL_MAX_BYTES / 3) * 4;
+export const CHAT_THUMBNAIL_MAX_PER_MESSAGE = 4;
+export const ThumbnailMimeTypeSchema = z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+export type ThumbnailMimeType = z.infer<typeof ThumbnailMimeTypeSchema>;
+
+export function isChatImageThumbnailName(name: string): boolean {
+  switch (/\.([a-z0-9]+)$/iu.exec(name)?.[1]?.toLowerCase()) {
+    case "jpg": case "jpeg": case "png": case "webp": case "gif": case "bmp": case "heic": case "heif":
+      return true;
+    default:
+      return false;
+  }
+}
+
 export const NATIVE_FILE_PREVIEW_BYTES: Readonly<Record<NativePreviewFormat, number>> = Object.freeze({
   jpeg: 8 * 1024 * 1024, png: 8 * 1024 * 1024, pdf: 12 * 1024 * 1024, text: 256 * 1024, mp4: 16 * 1024 * 1024,
 });

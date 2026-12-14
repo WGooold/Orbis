@@ -51,7 +51,7 @@ import {
   CODEX_UNIFIED_HISTORY,
   PROTOCOL_VERSION,
   HOST_FEATURE_IMPORT_TARGET,
-  HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_RESOURCES, HOST_FEATURE_SHARED_WORKSPACE, NATIVE_FILE_PREVIEW_BYTES, FILE_PREVIEW_CHUNK_BYTES,
+  HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_IMAGE_THUMBNAIL, HOST_FEATURE_RESOURCES, HOST_FEATURE_SHARED_WORKSPACE, NATIVE_FILE_PREVIEW_BYTES, FILE_PREVIEW_CHUNK_BYTES,
   RelayToDeviceMessageSchema,
   ToolInventorySource, createToolSummary, createToolContentPage,
   selectSessionSyncSnapshot,
@@ -4921,6 +4921,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       HOST_FEATURE_IMPORT_TARGET,
       HOST_FEATURE_WEB_PREVIEW,
       HOST_FEATURE_NATIVE_FILE_PREVIEW,
+      HOST_FEATURE_IMAGE_THUMBNAIL,
       HOST_FEATURE_RESOURCES,
       HOST_FEATURE_SHARED_WORKSPACE,
       DEVICE_FEATURE_EXPLICIT_TUI,
@@ -6004,6 +6005,96 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       device.sendCommand(runtime.runtimeIdFor(thread.id), "download-image", { type: "file.download", path: referenceId });
       const offer = await next(message => (message.event as RuntimeEvent | undefined)?.type === "artifact.started");
       expect(offer).toMatchObject({ event: { artifact: { fileName: "生成图.png", path: referenceId, size: 13 } } });
+    }
+  });
+
+  // CHAT-IMAGE-THUMB-01: end-to-end thumbnail capability, user upload projection, output image thumbnails, and cross-device isolation.
+  it("announces file.thumbnail-v1 and serves bounded thumbnails for both staged user uploads and assistant output images", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-host-chat-thumbs-"));
+    relay = await startRelayLocal(stateDir);
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const uploadHash = "a".repeat(64);
+    const uploadDir = join(stateDir, ".orbis-uploads", uploadHash);
+    await mkdir(uploadDir, { recursive: true });
+    const uploadImage = join(uploadDir, "attached.png");
+    const outputImage = join(stateDir, "rendered.png");
+    await writeFile(uploadImage, tinyPng);
+    await writeFile(outputImage, tinyPng);
+
+    const thread = { id: "th-thumb", cwd: stateDir, turns: [], status: { type: "idle" } };
+    const server = { mode: "owned", request: vi.fn(async (method: string) => {
+      if (["thread/start", "thread/read", "thread/resume"].includes(method)) return { thread };
+      if (method === "config/read") return { config: {} };
+      return { data: [] };
+    }), notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer;
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    host = await HostService.create({
+      relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret",
+      stateDir, reconnect: false, lan: false, codexRuntime: runtime,
+    });
+    await host.start();
+    const phoneA = await readyDeviceLocal({ host, relay });
+    device = phoneA;
+    const phoneB = await readyDeviceLocal({ host, relay });
+    try {
+      const nextFor = async (client: TestDevice, match: (message: Record<string, unknown>) => boolean) => {
+        for (let i = 0; i < 50; i++) {
+          const message = await client.receiveMessage();
+          if (match(message)) return message;
+        }
+        throw new Error("expected message did not arrive");
+      };
+      sendRequest(phoneA, { type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_MESSAGE_RENDER] });
+      sendRequest(phoneB, { type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_MESSAGE_RENDER] });
+      sendRequest(phoneA, { type: "session.activate", protocolVersion: PROTOCOL_VERSION, requestId: "activate-thumb",
+        target: { type: "new", agentKind: "codex", cwd: stateDir } });
+      expect(await nextFor(phoneA, m => m.requestId === "activate-thumb")).toMatchObject({ type: "session.activated" });
+
+      const notify = server.onNotification!;
+      const route = { threadId: thread.id, turnId: "turn-thumb" };
+      notify("turn/started", { threadId: thread.id, turn: { id: route.turnId } });
+
+      // 1. User message with staged upload path -> projected into file_reference without leaking raw path.
+      notify("item/completed", {
+        ...route,
+        item: { id: "u-img", type: "userMessage", content: [{ type: "text", text: `帮我看下\n\n附件路径：\n${uploadImage}` }] },
+      });
+      const userFinished = await nextFor(phoneA, m => (m.event as RuntimeEvent | undefined)?.type === "message.finished");
+      const userContent = (userFinished.event as Extract<RuntimeEvent, { type: "message.finished" }>).message.content;
+      expect(userContent[0]).toEqual({ type: "text", text: "帮我看下" });
+      expect(userContent[1]).toMatchObject({ type: "render", renderKind: "file_reference", text: "attached.png", file: { fileName: "attached.png" } });
+      expect(JSON.stringify(userFinished)).not.toContain(uploadImage);
+      const userRef = userContent[1]?.type === "render" ? userContent[1].file?.referenceId : undefined;
+      expect(userRef).toMatch(/^orbis-message-file:[a-f0-9]{64}$/);
+
+      // Phone A fetches the user attachment thumbnail successfully.
+      sendRequest(phoneA, { type: "file.thumbnail.read", protocolVersion: PROTOCOL_VERSION, requestId: "req-user", referenceId: userRef, maxPx: 240 });
+      const userThumb = await nextFor(phoneA, m => m.type === "file.thumbnail.result" && m.requestId === "req-user");
+      expect(userThumb).toMatchObject({ ok: true, mimeType: "image/png", width: 1, height: 1, sizeBytes: tinyPng.byteLength });
+      expect(Buffer.from(String(userThumb.data), "base64").equals(tinyPng)).toBe(true);
+
+      // Phone B cannot use Phone A's device-scoped referenceId.
+      sendRequest(phoneB, { type: "file.thumbnail.read", protocolVersion: PROTOCOL_VERSION, requestId: "req-cross", referenceId: userRef, maxPx: 240 });
+      const crossThumb = await nextFor(phoneB, m => m.type === "file.thumbnail.result" && m.requestId === "req-cross");
+      expect(crossThumb).toMatchObject({ ok: false, reason: "unavailable" });
+
+      // 2. Assistant output image -> also serves thumbnail via its Host-issued referenceId.
+      notify("item/completed", {
+        ...route,
+        item: { id: "a-img", type: "agentMessage", text: "生成好了：![结果](rendered.png)" },
+      });
+      const outFinished = await nextFor(phoneA, m => (m.event as RuntimeEvent | undefined)?.type === "message.finished");
+      const outRefBlock = (outFinished.event as Extract<RuntimeEvent, { type: "message.finished" }>).message.content.find(b => b.type === "render");
+      const outRef = outRefBlock?.type === "render" ? outRefBlock.file?.referenceId : undefined;
+      expect(outRef).toMatch(/^orbis-message-file:[a-f0-9]{64}$/);
+      sendRequest(phoneA, { type: "file.thumbnail.read", protocolVersion: PROTOCOL_VERSION, requestId: "req-out", referenceId: outRef, maxPx: 240 });
+      const outThumb = await nextFor(phoneA, m => m.type === "file.thumbnail.result" && m.requestId === "req-out");
+      expect(outThumb).toMatchObject({ ok: true, mimeType: "image/png", width: 1, height: 1, sizeBytes: tinyPng.byteLength });
+    } finally {
+      await phoneB.close();
     }
   });
 

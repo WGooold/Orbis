@@ -378,6 +378,7 @@ private struct MessageContentView: View {
     var preparedTool: PreparedChatToolText?
     var readContext: ChatReadContext?
     var body: some View {
+        let inlineThumbnailIndices = ChatImageThumbnails.inlineThumbnailIndices(in: message)
         VStack(alignment: .leading, spacing: 12) {
             if let summary = message.toolSummary {
                 ToolSummaryView(summary: summary, readContext: readContext, persistenceKey: "summary:" + message.messageId)
@@ -413,7 +414,10 @@ private struct MessageContentView: View {
                     if let reference = content.fileAction {
                         fileCard(name: content.file?.fileName ?? content.renderLabel, label: content.renderLabel,
                                  block: blockKey, source: .reference(reference), identifier: "message-file-reference",
-                                 allowsPreview: message.role == "assistant" && content.purpose == "output",
+                                 allowsPreview: (message.role == "assistant" && content.purpose == "output") ||
+                                     (message.role == "user" && content.renderKind == "file_reference"),
+                                 allowsThumbnail: inlineThumbnailIndices.contains(index),
+                                 isUser: message.role == "user",
                                  openInWorkspace: openWorkspacePath.map { open in { open(reference, false) } }) {
                             if fileActions?.download(path: reference, displayName: content.file?.fileName) == true { downloadFlight?.launch() }
                         }
@@ -428,7 +432,8 @@ private struct MessageContentView: View {
                             return { openWorkspacePath(artifactPath, false) }
                         }()
                         fileCard(name: file.fileName, label: file.fileName, block: blockKey, source: .artifact(file.artifactId),
-                                 identifier: "message-artifact", openInWorkspace: openArtifactWorkspace) {
+                                 identifier: "message-artifact", allowsThumbnail: inlineThumbnailIndices.contains(index),
+                                 isUser: message.role == "user", openInWorkspace: openArtifactWorkspace) {
                             if fileActions?.download(artifact: file) == true { downloadFlight?.launch() }
                         }
                     }
@@ -487,9 +492,15 @@ private struct MessageContentView: View {
     }
 
     @ViewBuilder private func fileCard(name: String, label: String, block: String, source: ChatFilePreview.Source,
-                                       identifier: String, allowsPreview: Bool = true,
-                                       openInWorkspace: (() -> Void)? = nil, action: @escaping () -> Void) -> some View {
-        if !streaming, allowsPreview, let actions = readContext, let openFilePreview, ChatFilePreview.Format(fileName: name) != nil {
+                                       identifier: String, allowsPreview: Bool = true, allowsThumbnail: Bool = true,
+                                       isUser: Bool = false, openInWorkspace: (() -> Void)? = nil, action: @escaping () -> Void) -> some View {
+        if !streaming, allowsPreview, allowsThumbnail, let actions = readContext, let openFilePreview, ChatFilePreview.isThumbnailImage(name) {
+            let key = ChatFilePreview.Key(session: actions.target.identity, block: block, source: source, name: name)
+            ChatImageThumbnailCard(preview: actions.connection.transfers.browserPreview, thumbnails: actions.connection.transfers.thumbnails,
+                                   key: key, label: label, isUser: isUser, downloadIdentifier: identifier,
+                                   canOpen: { actions.isCurrent }, download: action, openInWorkspace: openInWorkspace)
+                .environment(\.openChatFilePreview, openFilePreview).id(key)
+        } else if !streaming, allowsPreview, let actions = readContext, let openFilePreview, ChatFilePreview.Format(fileName: name) != nil {
             let key = ChatFilePreview.Key(session: actions.target.identity, block: block, source: source, name: name)
             ChatFilePreviewCard(preview: actions.connection.transfers.browserPreview, key: key, label: label, downloadIdentifier: identifier,
                                 canOpen: { actions.isCurrent }, download: action, openInWorkspace: openInWorkspace)

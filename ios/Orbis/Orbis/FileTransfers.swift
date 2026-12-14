@@ -141,9 +141,10 @@ struct FileTransfer: Codable, Identifiable, Equatable {
 @MainActor
 final class FileTransfers: ObservableObject {
     let browserPreview = ChatFilePreview()
+    let thumbnails = ChatImageThumbnails()
     /// SC93/SC94: the transfer reader owns these exact authenticated reply types, including late replies.
     nonisolated static let ownedReplyTypes: Set<String> = ["_artifact.chunk", "artifact.started", "artifact.failed", "artifact.read.failed",
-        "file.upload.ready", "file.upload.read", "file.upload.progress", "file.upload.finished", "file.upload.failed"]
+        "file.upload.ready", "file.upload.read", "file.upload.progress", "file.upload.finished", "file.upload.failed", "file.thumbnail.result"]
     @Published private(set) var tasks: [FileTransfer] = [] {
         didSet {
             // ADR-0049 §6.2：上传结束（完成、失败或取消）时通知连接层，等待它的消息据此写入或转失败。
@@ -300,6 +301,7 @@ final class FileTransfers: ObservableObject {
         let changed = pairing.map(Self.pairingKey) != host.map(Self.pairingKey)
         if !connected || changed {
             browserPreview.resetConnection()
+            thumbnails.resetConnection()
             for id in diskWorkers.keys { invalidateDisk(id) }
             for index in tasks.indices where ["queued", "downloading", "uploading", "verifying"].contains(tasks[index].status) {
                 tasks[index].status = "paused"; tasks[index].transferId = nil; tasks[index].commandId = nil; tasks[index].requestId = nil

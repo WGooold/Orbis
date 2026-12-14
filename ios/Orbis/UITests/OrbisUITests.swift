@@ -6864,6 +6864,82 @@ final class OrbisUITests: XCTestCase {
         piDisabledApp.terminate()
     }
 
+    /// CHAT-IMAGE-THUMB-01: interactive visual regression on iOS Simulator covering user attachments,
+    /// assistant outputs/artifacts, 4-image per-message cap, oversized degradation, and full-screen viewers.
+    func testChatImageThumbnailsManualRegression() {
+        let app = launch("chat", arguments: ["--preview-chat-image-thumbnails", "--preview-reduce-motion"])
+        defer { app.terminate() }
+
+        let hugeCard = app.buttons["预览 huge.png"].firstMatch
+        XCTAssertTrue(hugeCard.waitForExistence(timeout: 10), "超大图应自动降级为紧凑文件行，而非停留在加载转圈")
+        XCTAssertFalse(app.otherElements["预览 huge.png"].exists, "超大图降级后不应保留缩略图容器")
+        settle()
+        capture("thumb-ios-01-bottom-degraded", app: app)
+
+        // Note: bubble containers override descendant accessibilityIdentifiers on iOS;
+        // thumbnails expose as `Other` with label "预览 <name>", collapsed file cards as `Button` with label "预览 <name>".
+        let out1Thumb = app.otherElements["预览 out-1.png"].firstMatch
+        let out3Thumb = app.otherElements["预览 out-3.webp"].firstMatch
+        let out4Thumb = app.otherElements["预览 out-4.png"].firstMatch
+        let out5Card = app.buttons["预览 out-5.png"].firstMatch
+        let transcript = app.collectionViews.firstMatch.exists ? app.collectionViews.firstMatch : app.scrollViews.firstMatch
+
+        XCTAssertTrue(out4Thumb.waitForExistence(timeout: 5), "助手第 4 张图片 artifact 应展示缩略图")
+        XCTAssertTrue(out5Card.waitForExistence(timeout: 5), "助手第 5 张输出图应直接降级为紧凑文件行，不加载缩略图")
+        XCTAssertFalse(app.otherElements["预览 out-5.png"].exists)
+
+        // Scroll up to bring out-1.png into view (and confirm the entire assistant output stayed in ONE Codex card).
+        for _ in 0..<8 where !out1Thumb.exists || !out1Thumb.isHittable {
+            transcript.swipeDown()
+            settle()
+        }
+        XCTAssertTrue(out1Thumb.waitForExistence(timeout: 5), "助手第 1 张输出图应展示缩略图")
+        capture("thumb-ios-02-assistant-outputs", app: app)
+
+        // Tap PNG thumbnail -> opens full-screen verified full-res preview.
+        out1Thumb.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.35)).tap()
+        let reader = app.descendants(matching: .any)["chat-file-preview-reader"].firstMatch
+        XCTAssertTrue(reader.waitForExistence(timeout: 6), "点击 PNG 缩略图应打开全屏预览")
+        XCTAssertTrue(app.staticTexts["out-1.png"].waitForExistence(timeout: 4))
+        settle()
+        capture("thumb-ios-03-fullscreen-png", app: app)
+        app.buttons.matching(NSPredicate(format: "label == %@", "返回")).allElementsBoundByIndex.last?.tap()
+        XCTAssertTrue(out1Thumb.waitForExistence(timeout: 4))
+
+        // Scroll slightly to find WebP thumbnail (out-3.webp) and verify thumbnail-only full-screen viewer.
+        for _ in 0..<4 where !out3Thumb.exists || !out3Thumb.isHittable {
+            transcript.swipeUp()
+            settle()
+        }
+        XCTAssertTrue(out3Thumb.waitForExistence(timeout: 5), "助手 WebP 输出图应展示缩略图")
+        out3Thumb.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.35)).tap()
+        XCTAssertTrue(reader.waitForExistence(timeout: 5), "点击 WebP 缩略图应直接打开缩略图全屏查看")
+        XCTAssertTrue(app.staticTexts["out-3.webp"].waitForExistence(timeout: 4))
+        settle()
+        capture("thumb-ios-04-fullscreen-webp", app: app)
+        app.buttons.matching(NSPredicate(format: "label == %@", "返回")).allElementsBoundByIndex.last?.tap()
+        settle()
+
+        // Scroll up to the top user message: verify first 4 user images show thumbnails, PDF stays file card, 5th image skips thumbnail.
+        let user1Thumb = app.otherElements["预览 user-1.png"].firstMatch
+        for _ in 0..<12 where !user1Thumb.exists || !user1Thumb.isHittable {
+            transcript.swipeDown()
+            settle()
+        }
+        XCTAssertTrue(user1Thumb.waitForExistence(timeout: 5), "用户第 1 张上传图应展示缩略图")
+        XCTAssertTrue(app.buttons["预览 notes.pdf"].waitForExistence(timeout: 4), "非图片 PDF 仍展示普通文件卡片且不占用图片配额")
+        capture("thumb-ios-05-user-top", app: app)
+
+        let user5Card = app.buttons["预览 user-5.png"].firstMatch
+        for _ in 0..<6 where !user5Card.exists || !user5Card.isHittable {
+            transcript.swipeUp()
+            settle()
+        }
+        XCTAssertTrue(user5Card.waitForExistence(timeout: 4), "用户第 5 张上传图应直接降级为紧凑文件行，不加载缩略图")
+        XCTAssertFalse(app.otherElements["预览 user-5.png"].exists)
+        capture("thumb-ios-06-user-cap", app: app)
+    }
+
     func testBotMultiEngineUiAndUxAcceptance() {
         let shotsDir = ProcessInfo.processInfo.environment["ORBIS_BOT_MULTI_ENGINE_SHOTS_DIR"]
             ?? "/Volumes/WD1TB/Orbis/worktrees/feat-bot-multi-engine-backends/.artifacts/ui-acceptance/ios"

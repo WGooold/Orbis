@@ -1,7 +1,7 @@
 import { isAbsolute, relative, resolve as resolvePath, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked, type Token } from "marked";
-import { nativeFilePreviewFormat, type ChatMessage, type RemoteContent } from "@orbis/protocol";
+import { isChatImageThumbnailName, nativeFilePreviewFormat, type ChatMessage, type RemoteContent } from "@orbis/protocol";
 import { validMessageFilePathText } from "./message-file-references.js";
 
 const markdown = new Marked({ gfm: true });
@@ -72,7 +72,7 @@ function workspaceOutputPath(href: string, cwd: string): { path: string; name: s
   const safePath = absolute ? relative(cwd, path) : path;
   if (!safePath || isAbsolute(safePath) || safePath.split(windows ? /[\\/]/u : sep).includes("..")) return;
   const name = safePath.split(windows ? /[\\/]/u : sep).at(-1)!;
-  if (!name || name.length > 255 || !(nativeFilePreviewFormat(name) || outputSuffix.test(name))) return;
+  if (!name || name.length > 255 || !(nativeFilePreviewFormat(name) || isChatImageThumbnailName(name) || outputSuffix.test(name))) return;
   // Register as a relative path even for an in-workspace absolute/FILE link, so the click-time realpath check also applies.
   return { path: windows ? win32.normalize(safePath) : safePath, name };
 }

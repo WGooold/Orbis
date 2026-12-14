@@ -13,7 +13,15 @@ import Foundation
 final class ChatFilePreview {
     nonisolated static let webFeature = "file.preview-web-v1"
     nonisolated static let nativeFeature = "file.preview-v2"
+    nonisolated static let thumbnailFeature = "file.thumbnail-v1"
     nonisolated static let rangeBytes = 128 * 1024
+
+    nonisolated static func isThumbnailImage(_ fileName: String) -> Bool {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif": true
+        default: false
+        }
+    }
     /// Requested but undelivered bytes for the open preview; the chat's own sync traffic narrows it.
     nonisolated static let windowBytes = 4 * rangeBytes
     nonisolated static let interactiveWindowBytes = rangeBytes
@@ -102,11 +110,15 @@ final class ChatFilePreview {
         var document: Data?
         var entry: WebResource?
         var fullScreen = false
+        /// Optional Host-generated thumbnail shown while full-resolution image loads or for thumbnail-only formats.
+        var thumbnail: Data? = nil
+        var thumbnailOnly = false
         /// The inline card shows this still image of the rendered page instead of a live WebView.
         var snapshot: CGImage?
         static func == (left: Self, right: Self) -> Bool {
             left.id == right.id && left.phase == right.phase && left.fullScreen == right.fullScreen &&
-                left.progress == right.progress && left.snapshot === right.snapshot
+                left.progress == right.progress && left.snapshot === right.snapshot &&
+                left.thumbnailOnly == right.thumbnailOnly && (left.thumbnail != nil) == (right.thumbnail != nil)
         }
     }
 
@@ -195,26 +207,40 @@ final class ChatFilePreview {
            current.phase == .loading || current.phase == .ready { fail(.unavailable) }
     }
 
-    func open(_ key: Key) {
+    @discardableResult
+    func open(_ key: Key, fullScreen: Bool = false, thumbnail: Data? = nil) -> UUID? {
         close()
-        guard let format = Format(fileName: key.name) else { return }
+        guard let format = Format(fileName: key.name) else { return nil }
         let id = UUID()
         guard offersPreview(key.name), let host else {
-            selection.send(.init(key: key, id: id, phase: .failed(host == nil ? .interrupted : .unavailable))); return
+            selection.send(.init(key: key, id: id, phase: .failed(host == nil ? .interrupted : .unavailable),
+                                 fullScreen: fullScreen, thumbnail: thumbnail))
+            return id
         }
         let opened = Active(id: id, host: host, key: key, format: format, now: now)
         active = opened
-        selection.send(.init(key: key, id: id))
+        selection.send(.init(key: key, id: id, fullScreen: fullScreen, thumbnail: thumbnail))
         let fetch = Fetch(transfer: format.isWeb ? UUID().uuidString.lowercased() : nil, resource: nil,
                           known: format.isWeb ? cache[cacheKey(opened, nil)] : nil, now: now)
-        guard issue(fetch, in: opened) else { fail(.interrupted); return }
-        guard automaticTick, active === opened else { return }
+        guard issue(fetch, in: opened) else { fail(.interrupted); return id }
+        guard automaticTick, active === opened else { return id }
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                 self?.tick()
             }
         }
+        return id
+    }
+
+    /// CHAT-IMAGE-THUMB-01: open a full-screen viewer backed solely by a verified Host thumbnail
+    /// (for formats outside `file.preview-v2`, such as HEIC/WebP/GIF, or oversized originals).
+    @discardableResult
+    func openThumbnail(_ key: Key, data: Data) -> UUID {
+        close()
+        let id = UUID()
+        selection.send(.init(key: key, id: id, phase: .ready, fullScreen: true, thumbnail: data, thumbnailOnly: true))
+        return id
     }
     func close(key: Key? = nil) {
         guard key == nil || current?.key == key else { return }
@@ -302,7 +328,8 @@ final class ChatFilePreview {
         stop()
         guard var current else { return }
         current.phase = .failed(reason); current.document = nil; current.entry = nil; current.snapshot = nil
-        current.fullScreen = false; current.progress = nil
+        current.fullScreen = current.fullScreen && current.thumbnail != nil
+        current.progress = nil
         selection.send(current)
     }
     private func stop() {
@@ -549,7 +576,7 @@ final class ChatFilePreview {
                 timer?.cancel(); timer = nil
                 if opened.format.isWeb { current.entry = resource; opened.resources[resource.path] = resource }
                 else { current.document = resource.body; active = nil }
-                current.phase = .ready; current.progress = nil; current.fullScreen = opened.format == .mp4
+                current.phase = .ready; current.progress = nil; current.fullScreen = current.fullScreen || opened.format == .mp4
                 if opened.format.isWeb, automaticTick { restartTimer(opened) }
                 selection.send(current)
             }
@@ -569,6 +596,320 @@ final class ChatFilePreview {
                 guard let self, self.active === opened else { return }
                 self.tick()
             }
+        }
+    }
+}
+
+/// CHAT-IMAGE-THUMB-01: bounded viewport-driven loader for Host-generated chat image thumbnails.
+/// Decoupled from `ChatFilePreview` so multiple thumbnails in a conversation load concurrently
+/// (up to 2 in flight) over the Host's bulk lane without cancelling an open full preview.
+@MainActor
+final class ChatImageThumbnails {
+    nonisolated static let feature = ChatFilePreview.thumbnailFeature
+    nonisolated static let defaultMaxPx = 240
+    nonisolated static let maxPx = 320
+    nonisolated static let maxBytes = 48 * 1024
+    nonisolated static let maxPerMessage = 4
+    nonisolated static let maxConcurrent = 2
+    nonisolated static let maxQueued = 12
+    nonisolated static let maxCacheEntries = 48
+    nonisolated static let maxCacheBytes = 2 * 1024 * 1024
+    nonisolated static let requestTimeoutSeconds: Int64 = 12
+
+    /// Returns the content block indices eligible for inline thumbnail loading in one message.
+    /// Excess image blocks beyond `limit` stay as compact file/path rows without fetching thumbnails.
+    nonisolated static func inlineThumbnailIndices(in message: ChatMessage, limit: Int = maxPerMessage) -> Set<Int> {
+        guard limit > 0 else { return [] }
+        var indices = Set<Int>()
+        for (index, content) in message.content.enumerated() {
+            guard indices.count < limit else { break }
+            switch content.type {
+            case "render":
+                guard content.fileAction != nil else { continue }
+                let allowsPreview = (message.role == "assistant" && content.purpose == "output") ||
+                    (message.role == "user" && content.renderKind == "file_reference")
+                guard allowsPreview else { continue }
+                let name = content.file?.fileName ?? content.renderLabel
+                if ChatFilePreview.isThumbnailImage(name) {
+                    indices.insert(index)
+                }
+            case "artifact":
+                if let file = content.artifact, ChatFilePreview.isThumbnailImage(file.fileName) {
+                    indices.insert(index)
+                }
+            default:
+                continue
+            }
+        }
+        return indices
+    }
+
+    struct Thumbnail: Equatable, Sendable {
+        let data: Data
+        let width: Int
+        let height: Int
+        let originalSizeBytes: Int?
+        let sha256: String
+    }
+
+    enum EntryState: Equatable {
+        case loading
+        case ready(Thumbnail)
+        case skipped
+        case failed
+    }
+
+    private struct QueuedItem {
+        let key: String
+        let source: ChatFilePreview.Source
+        let maxPx: Int
+    }
+
+    private struct InFlightItem {
+        let key: String
+        let host: String
+        let timeoutTask: Task<Void, Never>?
+    }
+
+    private let entriesSubject = CurrentValueSubject<[String: EntryState], Never>([:])
+    private let availableSubject = CurrentValueSubject<Bool, Never>(false)
+    private var cache: [String: Thumbnail] = [:]
+    private var cacheOrder: [String] = []
+    private var cacheBytes = 0
+    private var queue: [QueuedItem] = []
+    private var inFlight: [String: InFlightItem] = [:] // requestId -> item
+    private var activeKeys: Set<String> = []
+    private var host: String?
+    private let enableTimeouts: Bool
+    var send: ([String: Any]) -> Bool = { _ in false }
+
+    init(enableTimeouts: Bool = true) {
+        self.enableTimeouts = enableTimeouts
+    }
+
+    var isAvailable: Bool { availableSubject.value }
+    var availability: AnyPublisher<Bool, Never> { availableSubject.removeDuplicates().eraseToAnyPublisher() }
+
+    private func storageKey(for source: ChatFilePreview.Source) -> String {
+        (host ?? "") + "\n" + source.identity
+    }
+
+    func state(for source: ChatFilePreview.Source) -> EntryState? {
+        let key = storageKey(for: source)
+        if let cached = cache[key] { return .ready(cached) }
+        return entriesSubject.value[key]
+    }
+
+    func publisher(for source: ChatFilePreview.Source) -> AnyPublisher<EntryState?, Never> {
+        let identity = source.identity
+        return entriesSubject
+            .map { [weak self] map -> EntryState? in
+                guard let self, let host = self.host else { return nil }
+                let key = host + "\n" + identity
+                if let cached = self.cache[key] { return .ready(cached) }
+                return map[key]
+            }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    func authenticated(host: String, supportsThumbnail: Bool) {
+        if self.host != host {
+            resetConnection()
+            self.host = host
+            // Republish existing cache entries for this host if reconnecting to a previously seen host.
+            var snapshot: [String: EntryState] = [:]
+            let prefix = host + "\n"
+            for (key, value) in cache where key.hasPrefix(prefix) {
+                snapshot[key] = .ready(value)
+            }
+            entriesSubject.send(snapshot)
+        }
+        availableSubject.send(supportsThumbnail)
+        if !supportsThumbnail {
+            clearPending()
+        } else {
+            pump()
+        }
+    }
+
+    func resetConnection() {
+        clearPending()
+        var current = entriesSubject.value
+        var changed = false
+        for (key, value) in current where value == .loading {
+            current.removeValue(forKey: key)
+            changed = true
+        }
+        if changed { entriesSubject.send(current) }
+        availableSubject.send(false)
+    }
+
+    func request(_ source: ChatFilePreview.Source, maxPx: Int = defaultMaxPx) {
+        guard availableSubject.value, host != nil else { return }
+        let key = storageKey(for: source)
+        if cache[key] != nil {
+            if entriesSubject.value[key] != .ready(cache[key]!) {
+                var next = entriesSubject.value
+                next[key] = .ready(cache[key]!)
+                entriesSubject.send(next)
+            }
+            return
+        }
+        if activeKeys.contains(key) { return }
+        if entriesSubject.value[key] == .failed || entriesSubject.value[key] == .skipped { return }
+        queue.removeAll { $0.key == key }
+        // LIFO: most recently visible chat images load first when scrolling.
+        queue.append(QueuedItem(key: key, source: source, maxPx: max(64, min(Self.maxPx, maxPx))))
+        var next = entriesSubject.value
+        if queue.count > Self.maxQueued {
+            let dropped = queue.removeFirst()
+            if next[dropped.key] == .loading {
+                next[dropped.key] = .skipped
+            }
+        }
+        next[key] = .loading
+        entriesSubject.send(next)
+        pump()
+    }
+
+    func retry(_ source: ChatFilePreview.Source, maxPx: Int = defaultMaxPx) {
+        guard host != nil else { return }
+        let key = storageKey(for: source)
+        var next = entriesSubject.value
+        if next[key] == .failed || next[key] == .skipped {
+            next.removeValue(forKey: key)
+            entriesSubject.send(next)
+        }
+        request(source, maxPx: maxPx)
+    }
+
+    func cancelQueued(_ source: ChatFilePreview.Source) {
+        guard host != nil else { return }
+        let key = storageKey(for: source)
+        let before = queue.count
+        queue.removeAll { $0.key == key }
+        let state = entriesSubject.value[key]
+        if (queue.count != before && !activeKeys.contains(key) && state == .loading) || state == .skipped {
+            var next = entriesSubject.value
+            next.removeValue(forKey: key)
+            entriesSubject.send(next)
+        }
+    }
+
+    func consume(_ reply: [String: Any]) -> Bool {
+        let type = reply["type"] as? String ?? ""
+        if type == "protocol.error", let requestId = reply["requestId"] as? String, requestId.hasPrefix("thumb:") {
+            guard let item = inFlight.removeValue(forKey: requestId) else { return true }
+            item.timeoutTask?.cancel()
+            activeKeys.remove(item.key)
+            setState(.failed, forKey: item.key, host: item.host)
+            pump()
+            return true
+        }
+        guard type == "file.thumbnail.result", let requestId = reply["requestId"] as? String else { return false }
+        guard let item = inFlight.removeValue(forKey: requestId) else { return true }
+        item.timeoutTask?.cancel()
+        activeKeys.remove(item.key)
+        pump()
+
+        guard sessionInteger(reply["protocolVersion"]) == Int64(orbisProtocolVersion),
+              reply["ok"] as? Bool == true,
+              let base64 = reply["data"] as? String,
+              let expectedSha = reply["sha256"] as? String,
+              let width = sessionInteger(reply["width"]).map(Int.init), width > 0, width <= 4096,
+              let height = sessionInteger(reply["height"]).map(Int.init), height > 0, height <= 4096,
+              let sizeBytes = sessionInteger(reply["sizeBytes"]).map(Int.init), sizeBytes > 0, sizeBytes <= Self.maxBytes else {
+            setState(.failed, forKey: item.key, host: item.host)
+            return true
+        }
+        let originalSize = sessionInteger(reply["originalSizeBytes"]).map(Int.init)
+        let key = item.key
+        let ownerHost = item.host
+        Task.detached(priority: .utility) {
+            guard let decoded = Data(base64Encoded: base64),
+                  decoded.count == sizeBytes,
+                  decoded.count <= Self.maxBytes else {
+                await MainActor.run { [weak self] in self?.setState(.failed, forKey: key, host: ownerHost) }
+                return
+            }
+            let actualSha = SHA256.hash(data: decoded).map { String(format: "%02x", $0) }.joined()
+            guard actualSha == expectedSha else {
+                await MainActor.run { [weak self] in self?.setState(.failed, forKey: key, host: ownerHost) }
+                return
+            }
+            let thumbnail = Thumbnail(data: decoded, width: width, height: height, originalSizeBytes: originalSize, sha256: actualSha)
+            await MainActor.run { [weak self] in self?.storeVerified(thumbnail, forKey: key, host: ownerHost) }
+        }
+        return true
+    }
+
+    private func storeVerified(_ thumbnail: Thumbnail, forKey key: String, host ownerHost: String) {
+        remember(thumbnail, forKey: key)
+        if self.host == ownerHost {
+            setState(.ready(thumbnail), forKey: key, host: ownerHost)
+        }
+    }
+
+    private func setState(_ state: EntryState, forKey key: String, host ownerHost: String) {
+        guard self.host == ownerHost else { return }
+        var next = entriesSubject.value
+        next[key] = state
+        entriesSubject.send(next)
+    }
+
+    private func remember(_ thumbnail: Thumbnail, forKey key: String) {
+        if let existing = cache.removeValue(forKey: key) {
+            cacheBytes -= existing.data.count
+            cacheOrder.removeAll { $0 == key }
+        }
+        cache[key] = thumbnail
+        cacheOrder.append(key)
+        cacheBytes += thumbnail.data.count
+        while (cache.count > Self.maxCacheEntries || cacheBytes > Self.maxCacheBytes), let oldest = cacheOrder.first {
+            cacheOrder.removeFirst()
+            if let removed = cache.removeValue(forKey: oldest) {
+                cacheBytes -= removed.data.count
+            }
+        }
+    }
+
+    private func clearPending() {
+        for item in inFlight.values { item.timeoutTask?.cancel() }
+        inFlight.removeAll()
+        activeKeys.removeAll()
+        queue.removeAll()
+    }
+
+    private func pump() {
+        guard availableSubject.value, let host else { return }
+        while inFlight.count < Self.maxConcurrent, !queue.isEmpty {
+            let item = queue.removeLast()
+            if cache[item.key] != nil || activeKeys.contains(item.key) { continue }
+            let requestId = "thumb:" + UUID().uuidString.lowercased()
+            var payload: [String: Any] = [
+                "type": "file.thumbnail.read",
+                "protocolVersion": orbisProtocolVersion,
+                "requestId": requestId,
+                "maxPx": item.maxPx,
+            ]
+            switch item.source {
+            case .reference(let referenceId): payload["referenceId"] = referenceId
+            case .artifact(let artifactId): payload["artifactId"] = artifactId
+            }
+            guard send(payload) else {
+                setState(.failed, forKey: item.key, host: host)
+                continue
+            }
+            activeKeys.insert(item.key)
+            let timeoutTask: Task<Void, Never>? = enableTimeouts ? Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(Self.requestTimeoutSeconds)) } catch { return }
+                guard let self, let expired = self.inFlight.removeValue(forKey: requestId) else { return }
+                self.activeKeys.remove(expired.key)
+                self.setState(.failed, forKey: expired.key, host: expired.host)
+                self.pump()
+            } : nil
+            inFlight[requestId] = InFlightItem(key: item.key, host: host, timeoutTask: timeoutTask)
         }
     }
 }
