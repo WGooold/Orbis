@@ -648,15 +648,73 @@ Item {
                             RowLayout {
                                 id: heroTitleRow
                                 Layout.fillWidth: true
-                                spacing: 12
+                                spacing: 10
 
                                 Label {
-                                    Layout.maximumWidth: Math.max(96, heroTitleRow.width - statusBadgeWrap.implicitWidth - 12)
+                                    Layout.maximumWidth: Math.max(
+                                        96,
+                                        heroTitleRow.width
+                                            - statusBadgeWrap.implicitWidth - 10
+                                            - (botEngineBadgeBtn.visible ? (botEngineBadgeBtn.implicitWidth + 10) : 0)
+                                    )
                                     text: root.liveName
                                     color: Theme.ink
                                     font.pixelSize: Theme.title
                                     font.weight: Font.DemiBold
                                     elide: Text.ElideRight
+                                }
+
+                                AbstractButton {
+                                    id: botEngineBadgeBtn
+                                    objectName: "botEngineBadgeBtn"
+                                    readonly property bool engineUnavailable: !root.isOrbisEngine && root.externalEngineUnavailableReason.length > 0
+                                    visible: !root.isOrbisEngine
+                                    Layout.alignment: Qt.AlignVCenter
+                                    implicitHeight: 26
+                                    implicitWidth: engineUnavailable ? (botEngineBadgeRow.implicitWidth + 18) : 26
+                                    leftPadding: engineUnavailable ? 9 : 0
+                                    rightPadding: engineUnavailable ? 9 : 0
+                                    hoverEnabled: true
+                                    enabled: root.loadedRevision >= 0
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "驱动底座 " + root.engineDisplayLabel(root.liveEngineKind)
+                                        + (engineUnavailable ? (" " + root.externalEngineUnavailableReason) : "")
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 300
+                                    ToolTip.text: engineUnavailable
+                                        ? (root.engineDisplayLabel(root.liveEngineKind) + " · " + root.externalEngineUnavailableReason)
+                                        : ("驱动底座：" + root.engineDisplayLabel(root.liveEngineKind))
+                                    HoverHandler { cursorShape: botEngineBadgeBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                    onClicked: botSettingsPopup.open()
+                                    background: Rectangle {
+                                        radius: 13
+                                        color: botEngineBadgeBtn.engineUnavailable
+                                            ? Qt.alpha(Theme.warning, Theme.dark ? 0.18 : 0.11)
+                                            : (botEngineBadgeBtn.down ? Theme.surfaceBase : (botEngineBadgeBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift))
+                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                    }
+                                    contentItem: Item {
+                                        Row {
+                                            id: botEngineBadgeRow
+                                            anchors.centerIn: parent
+                                            spacing: 5
+                                            AgentMark {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                kind: root.engineMarkKind(root.liveEngineKind)
+                                                width: 14
+                                                height: 14
+                                                opacity: botEngineBadgeBtn.engineUnavailable ? 0.65 : 1.0
+                                            }
+                                            Label {
+                                                visible: botEngineBadgeBtn.engineUnavailable
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: root.externalEngineUnavailableReason
+                                                color: Theme.warning
+                                                font.pixelSize: Theme.caption
+                                                font.weight: Font.Medium
+                                            }
+                                        }
+                                    }
                                 }
 
                                 StatusLabel {
@@ -838,58 +896,6 @@ Item {
                                     Layout.preferredHeight: 14
                                     name: "keyboard_arrow_down"
                                     color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
-                                }
-                            }
-                        }
-
-                        AbstractButton {
-                            id: botEngineBadgeBtn
-                            objectName: "botEngineBadgeBtn"
-                            readonly property bool engineUnavailable: !root.isOrbisEngine && root.externalEngineUnavailableReason.length > 0
-                            visible: !root.isOrbisEngine
-                            implicitHeight: 30
-                            implicitWidth: engineUnavailable ? (botEngineBadgeRow.implicitWidth + 20) : 30
-                            leftPadding: engineUnavailable ? 10 : 0
-                            rightPadding: engineUnavailable ? 10 : 0
-                            hoverEnabled: true
-                            enabled: root.loadedRevision >= 0
-                            Accessible.role: Accessible.Button
-                            Accessible.name: "驱动底座 " + root.engineDisplayLabel(root.liveEngineKind)
-                                + (engineUnavailable ? (" " + root.externalEngineUnavailableReason) : "")
-                            ToolTip.visible: hovered
-                            ToolTip.delay: 300
-                            ToolTip.text: engineUnavailable
-                                ? (root.engineDisplayLabel(root.liveEngineKind) + " · " + root.externalEngineUnavailableReason)
-                                : ("驱动底座：" + root.engineDisplayLabel(root.liveEngineKind))
-                            HoverHandler { cursorShape: botEngineBadgeBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                            onClicked: botSettingsPopup.open()
-                            background: Rectangle {
-                                radius: 15
-                                color: botEngineBadgeBtn.engineUnavailable
-                                    ? Qt.alpha(Theme.warning, Theme.dark ? 0.18 : 0.11)
-                                    : (botEngineBadgeBtn.down ? Theme.surfaceBase : (botEngineBadgeBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift))
-                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
-                            }
-                            contentItem: Item {
-                                Row {
-                                    id: botEngineBadgeRow
-                                    anchors.centerIn: parent
-                                    spacing: 5
-                                    AgentMark {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        kind: root.engineMarkKind(root.liveEngineKind)
-                                        width: 15
-                                        height: 15
-                                        opacity: botEngineBadgeBtn.engineUnavailable ? 0.65 : 1.0
-                                    }
-                                    Label {
-                                        visible: botEngineBadgeBtn.engineUnavailable
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: root.externalEngineUnavailableReason
-                                        color: Theme.warning
-                                        font.pixelSize: Theme.caption
-                                        font.weight: Font.Medium
-                                    }
                                 }
                             }
                         }
