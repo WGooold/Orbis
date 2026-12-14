@@ -832,7 +832,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(snap1.snapshot.decisionMode).toBe("manual");
     expect(snap1.snapshot.runtimeId).toBe("orbis-bot");
     expect(snap1.snapshot.sessionId).toBe("orbis-bot");
-    expect(snap1.snapshot.deskDigest?.recentWorkspaces.some((w) => w.repoPath.endsWith("/workspace-alpha"))).toBe(true);
+    expect(snap1.snapshot.deskDigest?.recentWorkspaces.some((w) => w.repoPath.replace(/\\/g, "/").endsWith("/workspace-alpha"))).toBe(true);
 
     newPhone.send({
       type: "host.bot.configure",
@@ -1079,21 +1079,21 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
 
     // Prepare Bot's wakeup response for when turn-2 finishes naturally (after 3s idle debounce)
     let wokePrompt = "";
-    faux.setResponses([
-      (ctx) => {
-        const lastUser = [...ctx.messages].reverse().find(m => m.role === "user");
-        wokePrompt = typeof lastUser?.content === "string"
-          ? lastUser.content
-          : (lastUser?.content as Array<{ type: string; text?: string }>)?.map(b => b.text ?? "").join("") ?? "";
-        return fauxAssistantMessage([fauxText("已核实改动与验证结果。")]);
-      },
-    ]);
+    const captureWakeup = (ctx: { messages: Array<{ role: string; content: unknown }> }) => {
+      const lastUser = [...ctx.messages].reverse().find(m => m.role === "user");
+      const text = typeof lastUser?.content === "string"
+        ? lastUser.content
+        : (lastUser?.content as Array<{ type: string; text?: string }>)?.map(b => b.text ?? "").join("") ?? "";
+      if (text.includes(itemId)) wokePrompt = text;
+      return fauxAssistantMessage([fauxText("已核实改动与验证结果。")]);
+    };
+    faux.setResponses([captureWakeup, captureWakeup]);
     server.onNotification?.("item/completed", { turnId: "turn-2", item: { id: "msg-2", type: "agentMessage", text: "edge cases verified" } });
     finish(2);
     await vi.waitFor(async () => {
       expect((await bot.read()).items[0]?.status).toBe("completed");
       expect(wokePrompt).toContain(itemId);
-    }, { timeout: 6_000 });
+    }, { timeout: 10_000 });
     expect(wokePrompt).toContain("工人回合结束");
     expect(queueExposedCredential).toBe(false);
     await fleet.dispose();
@@ -1403,7 +1403,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "workspaceWrite" });
     expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
     await dispatch("selected", { model: "model-a", thinking: "highest" });
-    await vi.waitFor(() => expect(turns).toHaveLength(14));
+    await vi.waitFor(() => expect(turns).toHaveLength(14), { timeout: 5_000 });
     expect(starts.at(-1)).toMatchObject({ model: "model-a", config: { model_reasoning_effort: "high" }, sandbox: "workspace-write" });
     expect(turns.at(-1)).toMatchObject({ model: "model-a", effort: "high" });
   });

@@ -285,7 +285,15 @@ int main(int argc, char *argv[]) {
         malloc_trim(0);
 #endif
     });
+    const auto smokeHoldTrace = [&](const char *step) {
+        if (parser.isSet("smoke-hold")) {
+            std::fprintf(stderr, "[smoke-hold] %s\n", step);
+            std::fflush(stderr);
+        }
+    };
+    smokeHoldTrace("before-ensureWindow");
     if (!(unloadWhenHidden && parser.isSet("tray")) && !ensureWindow()) return 3;
+    smokeHoldTrace("after-ensureWindow");
     auto showPage = [&](std::optional<int> targetPage = std::nullopt) {
         const bool wasUnloaded = (window == nullptr);
         if (wasUnloaded && targetPage.has_value()) savedPage = *targetPage;

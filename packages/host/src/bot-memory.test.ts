@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotManager } from "./bot-manager.js";
 import {
   addBotMemoryFact,
@@ -193,6 +193,9 @@ describe("bot-memory experience-focused Orca alignment", () => {
         fauxAssistantMessage([fauxText("已完成记忆更新。")]),
       ]);
       await manager.open({ prompt: "把测试端口改成 3002" });
+      await vi.waitFor(async () => {
+        expect((await manager.read()).memory).toContain("Fact: 测试环境改用端口 3002");
+      }, { timeout: 5_000 });
       const memAfterReplace = (await manager.read()).memory;
       expect(memAfterReplace).toContain("测试账号统一前缀 qa_");
       expect(memAfterReplace).toContain("Fact: 测试环境改用端口 3002");

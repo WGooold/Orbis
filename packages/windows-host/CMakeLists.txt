@@ -90,7 +90,7 @@ if(APPLE)
   qt_add_resources(OrbisHost macos_branding PREFIX "/" FILES src/assets/orbis-macos.png)
   target_link_libraries(OrbisHost PRIVATE "-framework Security" "-framework CoreFoundation" "-framework AppKit" "-framework Metal")
 endif()
-set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml QT_QML_SKIP_CACHEGEN TRUE)
+set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
 set_source_files_properties(src/qml/ActionButton.qml PROPERTIES QT_RESOURCE_ALIAS ActionButton.qml)
 set_source_files_properties(src/qml/DiagnosticLogView.qml PROPERTIES QT_RESOURCE_ALIAS DiagnosticLogView.qml)
@@ -122,6 +122,9 @@ set(_orbis_host_qml_files
   src/qml/SymbolIcon.qml src/qml/Symbols.js src/qml/AgentMark.qml src/qml/AgentLatch.qml
   src/qml/AgentMarks.js src/qml/AgentCatalog.js src/qml/BotAvatarCatalog.js src/qml/BotWorkbench.js src/qml/MotionText.qml src/qml/Motion.js src/qml/Main.qml src/qml/ExtensionsPane.qml src/qml/OrbisBotPane.qml src/qml/OrbisBotAvatar.qml src/qml/OrbisBotCollabCanvas.qml src/qml/TokenUsagePane.qml src/qml/AccountSwitcherDock.qml
   src/qml/Card.qml src/qml/ActionButton.qml src/qml/DiagnosticLogView.qml src/qml/ResourceManagerView.qml src/qml/ProviderFlow.js)
+if(WIN32)
+  set_source_files_properties(${_orbis_host_qml_files} PROPERTIES QT_QML_SKIP_CACHEGEN TRUE)
+endif()
 qt_add_qml_module(OrbisHost URI Orbis.Host VERSION 1.0 QML_FILES ${_orbis_host_qml_files} SOURCES src/NeuSurface.cpp src/NeuSurface.h)
 qt_add_resources(OrbisHost branding PREFIX "/" FILES src/assets/orbis.png)
 set(agent_mark_dir src/assets/agents)
