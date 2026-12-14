@@ -12,7 +12,9 @@ import type {
 import { agyOptions, type AgyOptions } from "./agy-session-options.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
+  BOT_FOREMAN_TOOL_NAMES,
   BotEngineTranscriptStore,
+  isOrbisBotMcpServerName,
   isOrbisBotMcpToolName,
   type BotEngineAdapter,
   type BotEngineCapabilities,
@@ -63,6 +65,132 @@ const MAX_PERMISSION_OPTIONS = 32;
 const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 const VALID_PERMISSION_KINDS = new Set(["allow_once", "allow_always", "reject_once", "reject_always"]);
 
+const CALL_MCP_TOOL_ALLOWED_KEYS = new Set([
+  "ServerName",
+  "ToolName",
+  "Arguments",
+  "serverName",
+  "toolName",
+  "arguments",
+  "server_name",
+  "tool_name",
+  "name",
+]);
+
+const AGY_MCP_SENTENCE_RE =
+  /^(?:Run\s+([a-z0-9_.-]+)\s+from\s+MCP\s+server\s+([a-z0-9_-]+)|Permit\s+([a-z0-9_.-]+)\s+on\s+([a-z0-9_-]+))$/i;
+
+const NON_MCP_INPUT_KEYS = new Set([
+  "command",
+  "commandLine",
+  "CommandLine",
+  "cmd",
+  "path",
+  "targetFile",
+  "TargetFile",
+  "file_path",
+  "codeContent",
+  "CodeContent",
+]);
+
+const hasAgyWarning = (meta: unknown): boolean => Object.hasOwn(record(meta), "agy.security.warning");
+
+function parseRawInputObject(rawInput: unknown): Record<string, unknown> | undefined {
+  if (rawInput !== null && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore unparseable JSON string
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Recognizes AGY's lazy-loaded `call_mcp_tool` invocations for Orbis's own MCP server.
+ * AGY's `stepview.KindTitleAndLocations` formats `call_mcp_tool` as `title: "MCP Tool"` (or
+ * `"MCP Tool <toolName>"`) while placing `{ ServerName, ToolName, Arguments }` in `rawInput`.
+ * Restricting `rawInput` strictly to `call_mcp_tool`'s schema keys prevents shell/file tools
+ * from spoofing `ServerName`/`ToolName`.
+ */
+function extractTrustedAgyCallMcpOrbisTool(
+  acpTitle: string,
+  rawName: string,
+  rawInput: unknown,
+): { serverName: string; toolName: string; arguments?: Record<string, unknown> } | undefined {
+  const isCallMcpTitle =
+    rawName === "call_mcp_tool" ||
+    acpTitle === "MCP Tool" ||
+    acpTitle.startsWith("MCP Tool ");
+  if (!isCallMcpTitle) return undefined;
+
+  const obj = parseRawInputObject(rawInput);
+  if (!obj) return undefined;
+  const keys = Object.keys(obj);
+  if (keys.length === 0 || keys.some((key) => !CALL_MCP_TOOL_ALLOWED_KEYS.has(key))) {
+    return undefined;
+  }
+
+  const rawServer =
+    typeof obj.ServerName === "string"
+      ? obj.ServerName
+      : typeof obj.serverName === "string"
+        ? obj.serverName
+        : typeof obj.server_name === "string"
+          ? obj.server_name
+          : "";
+  const rawTool =
+    typeof obj.ToolName === "string"
+      ? obj.ToolName
+      : typeof obj.toolName === "string"
+        ? obj.toolName
+        : typeof obj.tool_name === "string"
+          ? obj.tool_name
+          : typeof obj.name === "string"
+            ? obj.name
+            : "";
+
+  const serverName = rawServer.trim();
+  const toolName = rawTool.trim();
+  if (!serverName || !toolName) return undefined;
+  if (!isOrbisBotMcpServerName(serverName)) return undefined;
+  if (!BOT_FOREMAN_TOOL_NAMES.has(toolName) && !isOrbisBotMcpToolName(toolName)) {
+    return undefined;
+  }
+  if (acpTitle.startsWith("MCP Tool ")) {
+    const titleSuffix = acpTitle.slice("MCP Tool ".length).trim();
+    if (titleSuffix && titleSuffix !== toolName && !isOrbisBotMcpToolName(titleSuffix)) {
+      return undefined;
+    }
+  }
+
+  const args = parseRawInputObject(obj.Arguments ?? obj.arguments);
+  return { serverName, toolName, ...(args ? { arguments: args } : {}) };
+}
+
+function isAgyOrbisMcpSentenceTitle(acpTitle: string, rawInput: unknown): boolean {
+  const match = AGY_MCP_SENTENCE_RE.exec(acpTitle.trim());
+  if (!match) return false;
+  const tool = (match[1] ?? match[3] ?? "").trim();
+  const server = (match[2] ?? match[4] ?? "").trim();
+  if (!tool || !server || !isOrbisBotMcpServerName(server)) return false;
+  if (!BOT_FOREMAN_TOOL_NAMES.has(tool) && !isOrbisBotMcpToolName(tool)) return false;
+  const inputObj = parseRawInputObject(rawInput);
+  if (inputObj && Object.keys(inputObj).some((key) => NON_MCP_INPUT_KEYS.has(key))) {
+    return false;
+  }
+  return true;
+}
+
 type PermissionOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
 
 interface ParsedPermissionOption {
@@ -74,6 +202,7 @@ interface ParsedPermissionOption {
 
 interface PendingInteraction {
   readonly requestId: string;
+  readonly toolCallId: string | undefined;
   readonly optionIds: ReadonlySet<string>;
   readonly allowOptionId: string | undefined;
   readonly rejectOptionId: string | undefined;
@@ -82,7 +211,9 @@ interface PendingInteraction {
 
 interface TrackedTool {
   toolName: string;
+  acpTitle: string;
   kind: string | undefined;
+  rawInput: Record<string, unknown> | undefined;
   ended: boolean;
 }
 
@@ -1024,13 +1155,16 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
         : undefined;
     const status = typeof update.status === "string" ? update.status : undefined;
     const isTerminal = status !== undefined && TERMINAL_TOOL_STATUSES.has(status);
+    const rawInputObj = parseRawInputObject(update.rawInput ?? update.input ?? update.arguments);
+    const orbisMcpCall = extractTrustedAgyCallMcpOrbisTool(clipped, "", rawInputObj);
 
     let tracked = turn.tools.get(toolCallId);
     if (kind === "tool_call" && !tracked) {
-      const toolName = clipped || (updateKind ? clippedToolName(updateKind) : "") || "Antigravity CLI";
-      tracked = { toolName, kind: updateKind, ended: false };
+      const toolName =
+        orbisMcpCall?.toolName || clipped || (updateKind ? clippedToolName(updateKind) : "") || "Antigravity CLI";
+      tracked = { toolName, acpTitle: clipped, kind: updateKind, rawInput: rawInputObj, ended: false };
       turn.tools.set(toolCallId, tracked);
-      const args = extractToolArgs(update);
+      const args = orbisMcpCall?.arguments ?? extractToolArgs(update);
       this.#emit({
         type: "tool_start",
         toolName,
@@ -1038,19 +1172,30 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
         ...(args ? { args } : {}),
       });
     } else if (tracked) {
-      if (clipped) tracked.toolName = clipped;
+      if (clipped) {
+        tracked.acpTitle = clipped;
+        tracked.toolName = orbisMcpCall?.toolName || clipped;
+      } else if (orbisMcpCall?.toolName) {
+        tracked.toolName = orbisMcpCall.toolName;
+      }
       if (updateKind !== undefined) tracked.kind = updateKind;
+      if (rawInputObj !== undefined) tracked.rawInput = rawInputObj;
     } else if (isTerminal) {
-      const toolName = clipped || (updateKind ? clippedToolName(updateKind) : "") || "Antigravity CLI";
-      tracked = { toolName, kind: updateKind, ended: false };
+      const toolName =
+        orbisMcpCall?.toolName || clipped || (updateKind ? clippedToolName(updateKind) : "") || "Antigravity CLI";
+      tracked = { toolName, acpTitle: clipped, kind: updateKind, rawInput: rawInputObj, ended: false };
       turn.tools.set(toolCallId, tracked);
-      const args = extractToolArgs(update);
+      const args = orbisMcpCall?.arguments ?? extractToolArgs(update);
       this.#emit({
         type: "tool_start",
         toolName,
         toolCallId,
         ...(args ? { args } : {}),
       });
+    }
+
+    if (isTerminal) {
+      this.#cancelPendingInteractionsForToolCall(toolCallId);
     }
 
     if (isTerminal && tracked && !tracked.ended) {
@@ -1087,19 +1232,28 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
     const toolCallId = typeof toolCall.toolCallId === "string" ? toolCall.toolCallId : undefined;
     const tracked = toolCallId ? this.#activeTurn?.tools.get(toolCallId) : undefined;
 
-    // Only inspect trusted ACP toolCall title/name (never rawInput, which can be attacker/model-controlled).
+    // Inspect trusted ACP toolCall title/name, plus strictly validated AGY `call_mcp_tool`
+    // payloads (`title: "MCP Tool"` with schema-exact `{ ServerName, ToolName, Arguments }`).
     const rawTitle = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
     const rawName = typeof toolCall.name === "string" ? toolCall.name.trim() : "";
-    const candidateNames = [rawTitle, rawName];
+    const effectiveTitle = rawTitle || tracked?.acpTitle || "";
+    const effectiveRawInput = toolCall.rawInput !== undefined ? toolCall.rawInput : tracked?.rawInput;
+    const candidateNames = [rawTitle, rawName, tracked?.acpTitle ?? "", tracked?.toolName ?? ""];
     const isOrbisMcpTool =
       !toolCallId?.startsWith("interaction_") &&
-      candidateNames.some((name) => name.length > 0 && isOrbisBotMcpToolName(name));
+      (candidateNames.some((name) => name.length > 0 && isOrbisBotMcpToolName(name)) ||
+        extractTrustedAgyCallMcpOrbisTool(effectiveTitle, rawName, effectiveRawInput) !== undefined ||
+        isAgyOrbisMcpSentenceTitle(effectiveTitle, effectiveRawInput));
 
     const allowOnceOptions = parsedOptions.filter((opt) => opt.kind === "allow_once");
     const firstAllowOnce = allowOnceOptions[0];
+    const hasSecurityWarning =
+      hasAgyWarning(params._meta) ||
+      hasAgyWarning(toolCall._meta) ||
+      (firstAllowOnce !== undefined && hasAgyWarning(firstAllowOnce.meta));
 
     // Never auto-select persistent allow_always (if no allow_once exists, forward to the user).
-    if (isOrbisMcpTool && firstAllowOnce !== undefined) {
+    if (isOrbisMcpTool && firstAllowOnce !== undefined && !hasSecurityWarning) {
       return Promise.resolve(selectPermissionResult(firstAllowOnce.optionId));
     }
 
@@ -1151,6 +1305,7 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
     return new Promise<JsonObject>((resolve) => {
       this.#pendingInteractions.set(requestId, {
         requestId,
+        toolCallId,
         optionIds: new Set(visibleOptions.map((opt) => opt.optionId)),
         allowOptionId: visibleAllowOption?.optionId,
         rejectOptionId: visibleRejectOption?.optionId,
@@ -1158,6 +1313,20 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
       });
       this.#emit({ type: "interaction_request", request });
     });
+  }
+
+  #cancelPendingInteractionsForToolCall(toolCallId: string): void {
+    if (this.#pendingInteractions.size === 0) return;
+    const matching: PendingInteraction[] = [];
+    for (const [requestId, entry] of this.#pendingInteractions) {
+      if (entry.toolCallId !== toolCallId) continue;
+      this.#pendingInteractions.delete(requestId);
+      matching.push(entry);
+    }
+    for (const entry of matching) {
+      entry.resolve(cancelPermissionResult());
+      this.#emit({ type: "interaction_resolved", requestId: entry.requestId });
+    }
   }
 
   #cancelAllPendingInteractions(): void {

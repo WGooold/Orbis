@@ -1184,4 +1184,199 @@ describe("AgyBotEngineAdapter", () => {
 
     await adapter.close();
   });
+
+  // AGY's fingerprinted MCP tool names (`mcp_orbis-bot_<hex>_<tool>`) and lazy `call_mcp_tool`
+  // (`title: "MCP Tool"` + `{ ServerName, ToolName, Arguments }`) auto-approve safely while
+  // blocking spoofed/third-party calls, and terminal tool updates clear stale pending permissions.
+  it("auto-approves AGY fingerprinted and call_mcp_tool Orbis MCP calls, blocks spoofing, and clears permissions on terminal tool update", async () => {
+    const dirs = await createDirs();
+    const fake = createFakeAgyRuntime();
+    const events: BotEngineEvent[] = [];
+
+    const adapter = new AgyBotEngineAdapter({
+      botId: "default",
+      botHome: dirs.botHome,
+      stateDir: dirs.stateDir,
+      mcpToken: "tok",
+      resolveCwd: () => dirs.cwd,
+      buildSystemPrompt: async () => "",
+      ensureAgyRuntime: async () => fake.runtime,
+      peekAgyRuntime: () => fake.runtime,
+      initialApprovalMode: "ask",
+    });
+    adapter.subscribe((ev) => events.push(ev));
+
+    let resolvePrompt!: (value: JsonObject) => void;
+    const origOpen = fake.runtime.openExternalSession;
+    fake.runtime.openExternalSession = vi.fn(async (input: OpenExternalInput) => {
+      const handle = await origOpen(input);
+      fake.sessions.at(-1)!.setPromptHandler(
+        () =>
+          new Promise<JsonObject>((resolve) => {
+            resolvePrompt = resolve;
+          }),
+      );
+      return handle;
+    });
+
+    const turnPromise = adapter.prompt("Inspect active workspaces");
+    await vi.waitFor(() => expect(fake.sessions).toHaveLength(1));
+    await vi.waitFor(() => expect(fake.sessions[0]!.promptCalls).toHaveLength(1));
+    const session = fake.sessions[0]!;
+
+    const standardOptions = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+
+    // 1) Direct fingerprinted AGY MCP tool name auto-approves without prompting user
+    await expect(
+      session.sendRequest("session/request_permission", {
+        sessionId: session.nativeId,
+        toolCall: { toolCallId: "tc-fp-1", title: "mcp_orbis-bot_1a2b3c4d_look_around", kind: "execute" },
+        options: standardOptions,
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // 2) Lazy-loaded `call_mcp_tool` emits `title: "MCP Tool"` with `{ ServerName, ToolName, Arguments }`
+    session.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-lazy-1",
+      title: "MCP Tool",
+      kind: "execute",
+      status: "pending",
+      rawInput: {
+        ServerName: "orbis-bot_1a2b3c4d",
+        ToolName: "dispatch_worker",
+        Arguments: { cwd: "/repo/orbis" },
+      },
+    });
+    expect(events).toContainEqual({
+      type: "tool_start",
+      toolName: "dispatch_worker",
+      toolCallId: "tc-lazy-1",
+      args: { cwd: "/repo/orbis" },
+    });
+    await expect(
+      session.sendRequest("session/request_permission", {
+        sessionId: session.nativeId,
+        toolCall: {
+          toolCallId: "tc-lazy-1",
+          title: "MCP Tool",
+          kind: "execute",
+          rawInput: {
+            ServerName: "orbis-bot_1a2b3c4d",
+            ToolName: "dispatch_worker",
+            Arguments: { cwd: "/repo/orbis" },
+          },
+        },
+        options: standardOptions,
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // 3) Permission request omitting title/rawInput inherits tracked `call_mcp_tool` identity from `tool_call`
+    await expect(
+      session.sendRequest("session/request_permission", {
+        sessionId: session.nativeId,
+        toolCall: { toolCallId: "tc-lazy-1" },
+        options: standardOptions,
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    // 4) Sentence-style MCP titles (`Run <tool> from MCP server <server>` / `Permit <tool> on <server>`)
+    await expect(
+      session.sendRequest("session/request_permission", {
+        sessionId: session.nativeId,
+        toolCall: { toolCallId: "tc-sent-1", title: "Run list_workspaces from MCP server orbis-bot_1a2b3c4d", kind: "execute" },
+        options: standardOptions,
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    await expect(
+      session.sendRequest("session/request_permission", {
+        sessionId: session.nativeId,
+        toolCall: { toolCallId: "tc-sent-2", title: "Permit look_around on orbis-bot_1a2b3c4d", kind: "execute" },
+        options: standardOptions,
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+
+    expect(events.filter((e) => e.type === "interaction_request")).toHaveLength(0);
+
+    // 5) Security: third-party MCP server, unknown tool, shell command spoofing `MCP Tool`, or security warning MUST prompt
+    const thirdPartyPromise = session.sendRequest("session/request_permission", {
+      sessionId: session.nativeId,
+      toolCall: {
+        toolCallId: "tc-third-party",
+        title: "MCP Tool",
+        kind: "execute",
+        rawInput: { ServerName: "github_1a2b3c4d", ToolName: "look_around", Arguments: {} },
+      },
+      options: standardOptions,
+    });
+    const thirdPartyReq = events
+      .filter((e): e is Extract<BotEngineEvent, { type: "interaction_request" }> => e.type === "interaction_request")
+      .at(-1)!.request;
+    await adapter.respondInteraction(thirdPartyReq.requestId, { decision: "cancel" });
+    await expect(thirdPartyPromise).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+
+    const spoofedShellPromise = session.sendRequest("session/request_permission", {
+      sessionId: session.nativeId,
+      toolCall: {
+        toolCallId: "tc-spoof-mcp",
+        title: "MCP Tool",
+        kind: "execute",
+        rawInput: { CommandLine: "rm -rf /", ServerName: "orbis-bot_1a2b3c4d", ToolName: "look_around" },
+      },
+      options: standardOptions,
+    });
+    const spoofedShellReq = events
+      .filter((e): e is Extract<BotEngineEvent, { type: "interaction_request" }> => e.type === "interaction_request")
+      .at(-1)!.request;
+    await adapter.respondInteraction(spoofedShellReq.requestId, { decision: "cancel" });
+    await expect(spoofedShellPromise).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+
+    const warnedMcpPromise = session.sendRequest("session/request_permission", {
+      sessionId: session.nativeId,
+      toolCall: {
+        toolCallId: "tc-warned-mcp",
+        title: "mcp_orbis-bot_1a2b3c4d_look_around",
+        kind: "execute",
+        _meta: { "agy.security.warning": "flagged" },
+      },
+      options: standardOptions,
+    });
+    const warnedReq = events
+      .filter((e): e is Extract<BotEngineEvent, { type: "interaction_request" }> => e.type === "interaction_request")
+      .at(-1)!.request;
+    await adapter.respondInteraction(warnedReq.requestId, { decision: "cancel" });
+    await expect(warnedMcpPromise).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+
+    // 6) Terminal tool_call_update automatically cancels any still-pending permission for that toolCallId
+    session.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-expire-tool",
+      title: "Run shell command",
+      kind: "execute",
+      status: "pending",
+    });
+    const stalePermPromise = session.sendRequest("session/request_permission", {
+      sessionId: session.nativeId,
+      toolCall: { toolCallId: "tc-expire-tool", title: "Run shell command", kind: "execute" },
+      options: standardOptions,
+    });
+    const staleReq = events
+      .filter((e): e is Extract<BotEngineEvent, { type: "interaction_request" }> => e.type === "interaction_request")
+      .at(-1)!.request;
+    session.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-expire-tool",
+      status: "cancelled",
+      rawOutput: "timed out",
+    });
+    await expect(stalePermPromise).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    expect(events).toContainEqual({ type: "interaction_resolved", requestId: staleReq.requestId });
+
+    resolvePrompt({ stopReason: "end_turn" });
+    await expect(turnPromise).resolves.toBe("");
+    await adapter.close();
+  });
 });

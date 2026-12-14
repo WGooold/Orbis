@@ -417,3 +417,262 @@ it("segments oversized persisted transcripts on restore so session.sync never tr
   expect(restoredThinking).toBe(hugeThinking);
   expect(restoredText).toBe(hugeText);
 });
+
+// Pending Bot engine interactions must expire on schedule (and on wall-clock jumps), emit
+// interaction.cancelled + empty interaction.snapshot, cancel the adapter RPC to unblock the turn,
+// and allow subsequent user_message sends without runtime_busy deadlocks.
+it("expires pending Bot interactions on timeout, clears cards, unblocks the turn, and accepts the next user message", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orbis-bot-interaction-expiry-"));
+  const listeners = new Set<(event: import("./bot-engine.js").BotEngineEvent) => void>();
+  const replies: Array<{ requestId: string; reply: import("./bot-engine.js").BotEngineInteractionReply }> = [];
+  let promptCalls = 0;
+  let releaseFirstTurn!: () => void;
+
+  const fakeAdapter: import("./bot-engine.js").BotEngineAdapter = {
+    kind: "agy",
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    isRunning: () => false,
+    getEngineSessionId: () => "agy:sess-1",
+    getCapabilities: async () => ({ ready: true }),
+    getCachedCapabilities: () => ({ ready: true }),
+    readPersistedTranscript: async () => [],
+    async prompt(text) {
+      promptCalls += 1;
+      if (promptCalls === 1) {
+        for (const l of listeners) {
+          l({
+            type: "interaction_request",
+            request: {
+              requestId: "req-timeout-1",
+              extensionId: "agy",
+              kind: "select",
+              title: "Run shell command",
+              options: [
+                { value: "allow", label: "Allow" },
+                { value: "deny", label: "Deny" },
+              ],
+            },
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseFirstTurn = resolve;
+        });
+        for (const l of listeners) l({ type: "text_delta", delta: "已取消该工具调用" });
+        return "已取消该工具调用";
+      }
+      for (const l of listeners) l({ type: "text_delta", delta: `收到：${text}` });
+      return `收到：${text}`;
+    },
+    async abort() {
+      releaseFirstTurn?.();
+    },
+    async respondInteraction(requestId, reply) {
+      replies.push({ requestId, reply });
+      for (const l of listeners) l({ type: "interaction_resolved", requestId });
+      if (requestId === "req-timeout-1") {
+        releaseFirstTurn?.();
+      }
+      return true;
+    },
+    async resetSession() {},
+    async close() {},
+  };
+
+  const manager = new BotManager(root, {
+    modelResolver: new BotModelResolver({ modelsFactory: () => createModels() }),
+  });
+  manager.attachHost({
+    availableAgents: () => ["agy"],
+    listSessions: async () => [],
+    activateSession: async () => {
+      throw new Error("unexpected activateSession");
+    },
+    sendPrompt: async () => true,
+    runtimeStatus: () => "idle",
+    createEngineAdapter: () => fakeAdapter,
+  });
+  vi.spyOn(manager, "drainPendingNotices").mockResolvedValue(undefined);
+  await manager.configure({ engineKind: "agy" });
+
+  const backend = new BotForemanBackend({
+    hostId: "host",
+    resolveBotManager: async () => manager,
+    listBotManagers: async () => [manager],
+    interactionTtlMs: 80,
+  });
+  const events: RuntimeEvent[] = [];
+  const metadataUpdates: Array<{ status: string }> = [];
+  backend.setEventSink((event) => events.push(event));
+  backend.onMetadataChange = (meta) => metadataUpdates.push({ status: meta.status });
+
+  onTestFinished(async () => {
+    await backend.stop();
+    manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const runtimeId = "orbis-bot";
+  await backend.ensureBotOnline();
+
+  backend.dispatchCommand(runtimeId, "cmd-1", {
+    type: "user_message",
+    messageId: "u-1",
+    text: "帮我跑个命令",
+  });
+
+  await vi.waitFor(() =>
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "interaction.requested",
+        request: expect.objectContaining({ requestId: "req-timeout-1" }),
+      }),
+    ),
+  );
+  expect(backend.runtimeStatus(runtimeId)).toBe("needs_you");
+  expect(metadataUpdates.at(-1)?.status).toBe("waiting_local_interaction");
+
+  // Wait for TTL expiry to fire automatically.
+  await vi.waitFor(() =>
+    expect(events).toContainEqual({
+      type: "interaction.cancelled",
+      requestId: "req-timeout-1",
+      reason: "timeout",
+    }),
+  );
+  expect(replies).toEqual([{ requestId: "req-timeout-1", reply: { decision: "cancel" } }]);
+  expect(events.filter((e) => e.type === "interaction.snapshot").at(-1)).toEqual({
+    type: "interaction.snapshot",
+    requests: [],
+  });
+  // No duplicate interaction.resolved should be emitted after timeout cancellation.
+  expect(events.some((e) => e.type === "interaction.resolved" && e.requestId === "req-timeout-1")).toBe(false);
+
+  // Turn unblocks and returns to idle so a normal follow-up message (without delivery) succeeds.
+  await vi.waitFor(() => expect(backend.runtimeStatus(runtimeId)).toBe("idle"));
+  expect(metadataUpdates.at(-1)?.status).toBe("idle");
+
+  backend.dispatchCommand(runtimeId, "cmd-2", {
+    type: "user_message",
+    messageId: "u-2",
+    text: "继续聊",
+  });
+  await vi.waitFor(() =>
+    expect(events).toContainEqual(
+      expect.objectContaining({ type: "command.result", commandId: "cmd-2", status: "success", ok: true }),
+    ),
+  );
+  expect(promptCalls).toBe(2);
+  expect(events.some((e) => e.type === "command.result" && e.commandId === "cmd-2" && e.error === "runtime_busy")).toBe(false);
+});
+
+// Even when wall clock jumps past expiresAt before setTimeout fires (e.g. macOS sleep/wake),
+// syncNotifications and late interaction.respond must prune and cancel expired interactions immediately.
+it("prunes expired Bot interactions immediately on wall-clock jump before timer fires", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orbis-bot-interaction-clock-"));
+  const listeners = new Set<(event: import("./bot-engine.js").BotEngineEvent) => void>();
+  const replies: Array<{ requestId: string; reply: import("./bot-engine.js").BotEngineInteractionReply }> = [];
+
+  const fakeAdapter: import("./bot-engine.js").BotEngineAdapter = {
+    kind: "agy",
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    isRunning: () => false,
+    getEngineSessionId: () => "agy:sess-clock",
+    getCapabilities: async () => ({ ready: true }),
+    getCachedCapabilities: () => ({ ready: true }),
+    readPersistedTranscript: async () => [],
+    async prompt() {
+      return "ok";
+    },
+    async abort() {},
+    async respondInteraction(requestId, reply) {
+      replies.push({ requestId, reply });
+      for (const l of listeners) l({ type: "interaction_resolved", requestId });
+      return true;
+    },
+    async resetSession() {},
+    async close() {},
+  };
+
+  const manager = new BotManager(root, {
+    modelResolver: new BotModelResolver({ modelsFactory: () => createModels() }),
+  });
+  manager.attachHost({
+    availableAgents: () => ["agy"],
+    listSessions: async () => [],
+    activateSession: async () => {
+      throw new Error("unexpected activateSession");
+    },
+    sendPrompt: async () => true,
+    runtimeStatus: () => "idle",
+    createEngineAdapter: () => fakeAdapter,
+  });
+  vi.spyOn(manager, "drainPendingNotices").mockResolvedValue(undefined);
+  await manager.configure({ engineKind: "agy" });
+
+  const backend = new BotForemanBackend({
+    hostId: "host",
+    resolveBotManager: async () => manager,
+    listBotManagers: async () => [manager],
+    interactionTtlMs: 60_000,
+  });
+  const events: RuntimeEvent[] = [];
+  backend.setEventSink((event) => events.push(event));
+
+  const nowSpy = vi.spyOn(Date, "now");
+  let currentNow = 1_700_000_000_000;
+  nowSpy.mockImplementation(() => currentNow);
+
+  onTestFinished(async () => {
+    nowSpy.mockRestore();
+    await backend.stop();
+    manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const runtimeId = "orbis-bot";
+  await backend.ensureBotOnline();
+
+  for (const l of listeners) {
+    l({
+      type: "interaction_request",
+      request: {
+        requestId: "req-sleep-1",
+        extensionId: "agy",
+        kind: "confirm",
+        title: "Continue?",
+      },
+    });
+  }
+  expect(backend.runtimeStatus(runtimeId)).toBe("needs_you");
+
+  // Jump wall clock past expiresAt without advancing timers.
+  currentNow += 60_001;
+  backend.dispatchCommand(runtimeId, "late-answer", {
+    type: "interaction.respond",
+    requestId: "req-sleep-1",
+    extensionId: "agy",
+    response: { kind: "confirm", value: true },
+  });
+
+  expect(events).toContainEqual({
+    type: "interaction.cancelled",
+    requestId: "req-sleep-1",
+    reason: "timeout",
+  });
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      type: "command.result",
+      commandId: "late-answer",
+      status: "failure",
+      error: "interaction_not_found",
+    }),
+  );
+  expect(replies).toEqual([{ requestId: "req-sleep-1", reply: { decision: "cancel" } }]);
+  expect(backend.runtimeStatus(runtimeId)).toBe("idle");
+});
