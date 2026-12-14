@@ -1551,6 +1551,14 @@ void HostController::finishAgySetup(const QJsonObject &info, const QString &veri
     if (info.contains("installed")) m_agySetup.insert("installed", info.value("installed").toBool());
     if (info.contains("accounts") && info.value("accounts").isArray()) m_agySetup.insert("accounts", info.value("accounts").toArray().toVariantList());
     if (info.contains("activeAccountId")) m_agySetup.insert("activeAccountId", info.value("activeAccountId").toString());
+    if (source == "none" || source == "environment" || source == "unsupported") {
+        bool clearedQuota = false;
+        for (auto it = m_providerQuotas.begin(); it != m_providerQuotas.end(); ) {
+            if (it.key().startsWith(QStringLiteral("agy:"))) { it = m_providerQuotas.erase(it); clearedQuota = true; }
+            else ++it;
+        }
+        if (clearedQuota) emit providersChanged();
+    }
     m_agySetup.insert("busy", false);
     m_agySetup.insert("verification", verification);
     emit agySetupChanged();
@@ -1977,16 +1985,23 @@ void HostController::checkProvider(const QString &id) {
         emit providerInfoReady("端点连通性", failed ? "端点无法连接或请求超时" : QString("端点可达，%1 ms，HTTP %2\n此检查不验证 API Key 或模型权限。").arg(result.value("latencyMs").toInt()).arg(result.value("httpStatus").toInt()));
     });
 }
-void HostController::querySubscription(const QString &id) {
-    const auto kind = m_providerKind;
+void HostController::querySubscription(const QString &id, const QString &kindOverride) {
+    const auto kind = kindOverride.trimmed().isEmpty() ? m_providerKind : kindOverride.trimmed();
+    if (kind.isEmpty() || id.trimmed().isEmpty()) return;
     command("provider.subscription", {{"kind", kind}, {"id", id}}, [this, kind, id](const QJsonValue &value) {
-        if (kind != m_providerKind) return;
-        bool current = false;
-        for (const auto &item : m_providers) {
-            const auto provider = item.toMap();
-            if (provider.value("id").toString() == id && provider.value("enabled").toBool()) current = true;
+        if (kind == "agy") {
+            if (m_agySetup.value("source").toString() != "saved") return;
+            const auto activeAccountId = m_agySetup.value("activeAccountId").toString();
+            if (!activeAccountId.isEmpty() && id != "antigravity" && activeAccountId != id) return;
+        } else {
+            if (kind != m_providerKind) return;
+            bool current = false;
+            for (const auto &item : m_providers) {
+                const auto provider = item.toMap();
+                if (provider.value("id").toString() == id && provider.value("enabled").toBool()) current = true;
+            }
+            if (!current) return;
         }
-        if (!current) return;
         const auto quota = value.toObject();
         QVariantMap summary;
         QStringList lines;
@@ -2002,6 +2017,37 @@ void HostController::querySubscription(const QString &id) {
                 ? "剩余 " + QString::number(window.value("remainingPercent").toDouble(), 'f', 1) + "%" : "暂不可用");
             if (window.value("resetsAt").isDouble()) line += "\n重置时间：" + QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(window.value("resetsAt").toDouble())).toString("yyyy-MM-dd HH:mm");
             lines.append(line);
+        }
+        QVariantList poolEntries;
+        QStringList poolLines;
+        for (const auto &poolValue : quota.value("pools").toArray()) {
+            const auto poolObj = poolValue.toObject();
+            const auto poolLabel = poolObj.value("label").toString().trimmed();
+            if (poolLabel.isEmpty()) continue;
+            QVariantMap poolEntry;
+            poolEntry.insert("id", poolObj.value("id").toString());
+            poolEntry.insert("label", poolLabel);
+            QString fiveText = QStringLiteral("—");
+            QString sevenText = QStringLiteral("—");
+            for (const auto &windowValue : poolObj.value("windows").toArray()) {
+                const auto w = windowValue.toObject();
+                const auto wName = w.value("name").toString();
+                if (!w.value("remainingPercent").isDouble()) continue;
+                const double pct = w.value("remainingPercent").toDouble();
+                if (wName == "five_hour") {
+                    poolEntry.insert("fiveHour", qRound(pct));
+                    fiveText = QString::number(pct, 'f', 1) + "%";
+                } else if (wName == "seven_day") {
+                    poolEntry.insert("sevenDay", qRound(pct));
+                    sevenText = QString::number(pct, 'f', 1) + "%";
+                }
+            }
+            poolEntries.append(poolEntry);
+            poolLines.append(QString("%1：5 小时 %2 · 周 %3").arg(poolLabel, fiveText, sevenText));
+        }
+        if (!poolEntries.isEmpty()) {
+            summary.insert("pools", poolEntries);
+            lines.append(QStringLiteral("模型配额池：\n") + poolLines.join("\n"));
         }
         if (!summary.isEmpty()) {
             m_providerQuotas.insert(kind + ":" + id, summary);
@@ -2269,6 +2315,7 @@ void HostController::removeAgyAccount(const QString &accountId) {
     command("agy.accounts.remove", {{"accountId", accountId}}, [this, accountId](const QJsonValue &value) {
         const auto obj = value.toObject();
         if (!obj.isEmpty()) {
+            if (m_providerQuotas.remove("agy:" + accountId) > 0) emit providersChanged();
             finishAgySetup(obj, obj.value("source").toString() == "none" ? QStringLiteral("removed") : m_agySetup.value("verification").toString());
             if (obj.value("removedHasVaultKey").toBool() && !m_agyVaultPath.isEmpty()) {
                 const auto path = m_agyVaultPath;

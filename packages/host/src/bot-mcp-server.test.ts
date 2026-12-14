@@ -436,6 +436,7 @@ describe("bot-mcp-server", () => {
       readSession: noop,
       setSessionsArchived: noop,
       lookAround: noop,
+      querySubscriptionQuota: noop,
       listWorkbench: noop,
       manageWorkbench: noop,
       watchSession: noop,
@@ -493,6 +494,7 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("orbis-bot_dispatch_worker")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp_orbis_bot_read_session")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot_ask_bot")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__query_subscription_quota")).toBe(true);
 
     // Bare unprefixed tool names must NEVER match (prevents untrusted third-party tool auto-approval)
     expect(isOrbisBotMcpToolName("dispatch_worker")).toBe(false);

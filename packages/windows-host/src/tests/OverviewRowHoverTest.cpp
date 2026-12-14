@@ -2176,6 +2176,23 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     out({ id, result: { source: "saved", installed: true, authMethod: agyActive === "agy-2" ? "oauth-business" : "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() } });
     return;
   }
+  if (method === "provider.subscription" && params.kind === "agy") {
+    out({
+      id,
+      result: {
+        checkedAt: 1765688160000,
+        windows: [
+          { name: "five_hour", remainingPercent: 75.1, resetsAt: 1765703198000 },
+          { name: "seven_day", remainingPercent: 50.1, resetsAt: 1766194075000 }
+        ],
+        pools: [
+          { id: "gemini", label: "Gemini", windows: [{ name: "five_hour", remainingPercent: 75.1, resetsAt: null }, { name: "seven_day", remainingPercent: 50.1, resetsAt: null }] },
+          { id: "3p", label: "Claude & GPT (shared)", windows: [{ name: "five_hour", remainingPercent: 100, resetsAt: null }, { name: "seven_day", remainingPercent: 100, resetsAt: null }] }
+        ]
+      }
+    });
+    return;
+  }
   if (method === "shutdown") { out({ id, result: {} }); process.exit(0); }
   out({ id, result: {} });
 });
@@ -2247,10 +2264,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         controller.cancelClaudeLogin();
         QTRY_VERIFY(!controller.claudeLogin().value("inProgress").toBool());
 
-        // 3. Antigravity (AGY): inline 2-account dock, one-click switch, and adding another Google account stays enabled while AGY is active.
+        // 3. Antigravity (AGY): inline 2-account dock, quota refresh with model pools, one-click switch, and adding another Google account stays enabled while AGY is active.
         QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("agy"))));
         QTRY_VERIFY(findVisualItem(detail, "accountCard-agy-agy-1") != nullptr);
         QTRY_VERIFY(findVisualItem(detail, "accountCard-agy-agy-2") != nullptr);
+        auto *agyQuotaRefresh = findVisualItem(detail, "accountQuotaRefresh-agy-agy-1");
+        QTRY_VERIFY(agyQuotaRefresh && agyQuotaRefresh->isVisible());
+        controller.querySubscription("agy-1", "agy");
+        QTRY_VERIFY(controller.providerQuotas().contains("agy:agy-1"));
+        const auto agyQuota = controller.providerQuotas().value("agy:agy-1").toMap();
+        QCOMPARE(agyQuota.value("fiveHour").toInt(), 75);
+        QCOMPARE(agyQuota.value("sevenDay").toInt(), 50);
+        QCOMPARE(agyQuota.value("pools").toList().size(), 2);
+        auto *agyGeminiPool = findVisualItem(detail, "accountQuotaPool-agy-agy-1-gemini");
+        QTRY_VERIFY(agyGeminiPool && agyGeminiPool->isVisible());
         auto *agyAddSlot = findVisualItem(detail, "addAccountSlot-agy");
         QVERIFY(agyAddSlot && agyAddSlot->isVisible());
         QVERIFY(headerPill->isVisible());

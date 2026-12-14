@@ -136,10 +136,33 @@ if (process.argv.includes('--login')) {
       expect(receipt).toMatchObject({ source: "saved", authMethod: "oauth-personal", verification: "verified" });
       expect(JSON.stringify(receipt)).not.toContain("fixture-code");
       expect(JSON.parse(await readFile(join(profile.geminiDir, profile.appDataDir, "settings.json"), "utf8"))).toEqual({ auth: { type: "oauth-personal" } });
+      await writeFile(
+        join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token"),
+        JSON.stringify({ token: { access_token: "desktop-agy-access", refresh_token: "desktop-agy-refresh", expiry: "2099-01-01T00:00:00Z" } }),
+      );
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+        groups: [
+          {
+            displayName: "Gemini Models",
+            buckets: [
+              { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.75, resetTime: "2099-01-01T05:00:00Z" },
+              { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.5, resetTime: "2099-01-07T00:00:00Z" },
+            ],
+          },
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } })));
+      const desktopQuota = await runtime.querySubscription("agy", "antigravity");
+      expect(desktopQuota.windows).toEqual([
+        { name: "five_hour", remainingPercent: 75, resetsAt: Date.parse("2099-01-01T05:00:00Z") },
+        { name: "seven_day", remainingPercent: 50, resetsAt: Date.parse("2099-01-07T00:00:00Z") },
+      ]);
+      expect(desktopQuota.pools).toHaveLength(1);
+      await expect(runtime.querySubscription("agy", "other-account-id")).rejects.toThrow("请先切换到该 Antigravity 账号");
       await expect(runtime.logoutAgyGoogle()).resolves.toMatchObject({ source: "none" });
+      await expect(runtime.querySubscription("agy", "antigravity")).rejects.toThrow("不提供 Google 账号订阅配额");
       await expect(readFile(join(profile.directory, "fixture-signed-in"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       await expect(readFile(profile.lock)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally { await runtime.close(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
+    } finally { await runtime.close(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
   });
 
   // CODEX-DESKTOP-MAC-RECOVERY-01: the Qt status event follows a wrapper result produced after launch,

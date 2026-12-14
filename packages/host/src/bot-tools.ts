@@ -19,6 +19,7 @@ export interface BotForemanToolCallbacks {
   readSession(args: { sessionId: string; agentKind?: AgentKind; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
   setSessionsArchived(args: { sessions: BotSessionTarget[]; archived: boolean }): Promise<unknown>;
   lookAround(): Promise<unknown>;
+  querySubscriptionQuota?(args: { agentKind?: "codex" | "claude" | "agy" }): Promise<unknown>;
   listWorkbench?(args: { includeHidden?: boolean; status?: "all" | "active" | "finished" | "hidden" }): Promise<unknown>;
   manageWorkbench?(args: {
     action: "clear_finished" | "hide" | "restore" | "restore_all";
@@ -229,6 +230,26 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       () => cb.lookAround(),
       "safe",
     ),
+    ...(cb.querySubscriptionQuota
+      ? [
+          makeTool(
+            "query_subscription_quota",
+            "查询官方订阅配额",
+            "查询本机已启用官方订阅账号的 5 小时与周配额剩余比例及重置时间（支持 codex / claude / agy，含 Antigravity 分模型池配额）；省略 agentKind 时查询全部。",
+            Type.Object({
+              agentKind: Type.Optional(
+                Type.Union([
+                  Type.Literal("codex"),
+                  Type.Literal("claude"),
+                  Type.Literal("agy"),
+                ], { description: "可选：仅查询指定 Agent（codex / claude / agy）；省略时查询全部支持的 Agent" }),
+              ),
+            }),
+            (args: { agentKind?: "codex" | "claude" | "agy" }) => cb.querySubscriptionQuota!(args),
+            "safe",
+          ),
+        ]
+      : []),
     ...(cb.listWorkbench
       ? [
           makeTool(

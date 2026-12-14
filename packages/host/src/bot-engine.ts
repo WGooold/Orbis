@@ -92,6 +92,7 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read_session",
   "set_sessions_archived",
   "look_around",
+  "query_subscription_quota",
   "list_workbench",
   "manage_workbench",
   "watch_session",
